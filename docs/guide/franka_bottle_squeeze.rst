@@ -7,8 +7,14 @@ Franka bottle squeeze
 This worked example squeezes an open PET bottle from three angles, spills
 water through its neck, and retains the dents between grips. It combines GPU VBD
 shell mechanics, self-contact, optional VBD bending plasticity, and 32,000
-XPBD fluid particles. Newton's :class:`newton.geometry.ParticleSurface`
+XPBD fluid particles with two-way pressure and wall-contact reactions.
+Newton's :class:`newton.geometry.ParticleSurface`
 reconstructs an anisotropic water surface, as in the MPM water examples.
+
+.. experimental::
+
+   The example's two-way fluid-shell coupling and its coupling controls may
+   change without prior notice.
 
 .. image:: /images/examples/example_franka_bottle_squeeze.jpg
    :width: 320
@@ -26,8 +32,8 @@ and 0°, at heights of 112, 130, and 94 mm above the bottle base.
 Each eight-second cycle settles, squeezes, holds, releases and
 withdraws. The open gripper rises above the neck before rotating and
 approaching the next grip. Plastic rest angles and water state carry across
-all three cycles. The high shell stiffness and fluid constraint
-iterations make this an offline demonstration rather than a real-time example.
+all three cycles. The coupled shell and fluid solves are configured for
+offline demonstration and recording.
 Use ``--squeeze-angles`` to select another sequence. For two grips:
 
 .. code-block:: console
@@ -50,12 +56,14 @@ within the Franka's joint velocity limits.
 Use ``--no-plasticity`` to compare with an elastic bottle under the same motion.
 Use ``--show-particles`` to inspect the underlying fluid samples.
 
-CUDA graphs capture the robot and VBD shell substeps by default, including
-self-contact and plasticity. The XPBD water loop and surface reconstruction
-execute outside capture. Use ``--no-cuda-graph`` to run the shell eagerly as
-well. This option does not claim capture of the full simulation or rendering.
+The default CUDA graph captures two complete physics substeps, including
+robot motion, VBD self-contact and plasticity, XPBD water constraints, and
+iterative fluid-shell force exchange. Replaying this graph covers all substeps
+of each frame. Surface reconstruction and viewer work run outside capture.
+Use ``--no-cuda-graph`` to execute the same physics eagerly.
 
-The default solve uses 320 VBD iterations per substep. Under-solving this stiff
+Each frame uses 64 physical substeps by default, with 320 VBD iterations and
+eight fluid constraint iterations per substep. Under-solving this stiff
 shell changes the buckling mode and the plastic loading path. Increasing the
 iteration count improves the solve without changing the supplied 3 GPa modulus.
 Because the fingers are kinematic, their prescribed closing motion can crush
@@ -166,9 +174,12 @@ with a hash-grid neighbor search. Pressure multipliers accumulate within each
 substep, position corrections use multiplier increments, and history resets
 before the next substep. Spill classification follows the deformed neck plane,
 including openings that tilt or move below the initial opening height.
-Clamping the density deficit and projecting the total
-multiplier prevents tensile pressure at the free surface. The default infinite bulk modulus gives zero
-compliance; the finite iteration count controls the remaining density error.
+The coupled solve uses the signed density residual
+:math:`C = \rho/\rho_0 - 1` and projects the accumulated multiplier onto
+non-positive values. Underfilled samples can release previously accumulated
+pressure without creating tensile pressure at the free surface. The default
+infinite bulk modulus gives zero compliance; the finite iteration count
+controls the remaining density error.
 This density solver is an example helper, separate from Newton's
 :class:`newton.solvers.SolverXPBD` for solids and rigid bodies.
 An integrated Poly6 half-space completes
@@ -176,10 +187,32 @@ missing kernel support near the bottle wall. Without this boundary term, a
 fluid particle would need extra neighbors and excessive compression to attain
 its rest density near a solid surface.
 
-Water contacts both sides of the finite shell triangles. Continuous segment
-queries prevent fast particles tunneling through the thin wall, and interior
-particles preserve their inward contact side at concave ribs. The neck has
-no closing triangles, so water can leave through its opening. A reconstructed
+The private ``_bottle_coupling.py`` adapter uses
+:class:`newton.solvers.experimental.coupled.SolverCoupledProxy` to exchange
+forces between VBD and the water helper. Water retains separate particle
+arrays; only shell vertices appear in VBD's self-contact model. Each proxy
+pass repeats the same physical substep from its saved beginning state.
+Pressure and contact corrections generate equal and opposite impulses,
+distributed to shell vertices with the contact's barycentric weights.
+Reactions at the fixed bottom are retained, while table reactions act on the
+external support.
+
+The default uses eight proxy passes per substep and native Aitken relaxation.
+``--coupling-iterations`` sets the pass count; ``--coupling-relaxation`` sets
+the initial relaxation factor in [0.1, 1]. The fluid-side proxies use ten times
+the source endpoint inertia as an iterative preconditioner. This changes
+virtual proxy masses, while VBD retains the physical PET masses, stiffness,
+and yield stress. Source and proxy endpoints agree when their force exchange
+converges; finite passes leave a coupling residual. The prescribed-boundary
+method remains in the private water helper as a test reference.
+
+Water contacts both sides of the finite shell triangles. Segment queries
+detect particle-center crossings of the thin wall, and interior particles
+preserve their inward contact side at concave ribs. These queries do not
+constitute an exact swept-sphere collision solve. The neck has
+no closing triangles, so water can leave through its opening. Open rim edges
+and vertices use finite-feature contact without extending the wall's signed
+half-space beyond the rim. A reconstructed
 surface is extracted every rendered frame with anisotropic kernels and
 marching cubes. The kernel support can cross a thin shell even when all
 particle centers are contained; reducing particle collision radii alone does
@@ -215,13 +248,15 @@ and cap mechanics. The bottle bottom is fixed, PET self-weight is neglected,
 and the Franka follows joint trajectories obtained from inverse kinematics.
 The label and neck details are visual overlays and add no stiffness.
 
-The coupling is one-way: the deforming shell supplies the water boundary, and
-water pressure does not feed back onto the shell. A quantitative bottle
-squeeze with pressure and
-force prediction requires a stable two-way solve; explicit feedback into this
-lightweight shell can suffer added-mass instability. XSPH velocity smoothing
-and wet-table drag are numerical choices, not calibrated water viscosity or
-surface chemistry.
+The experimental two-way solve is approximate at finite fluid and proxy
+iteration counts. Virtual inertia and relaxation control convergence rather
+than supplying additional physical PET mass. Interface force and position
+residuals, density error, and containment must be assessed before using the
+result for quantitative pressure or gripper-force prediction. Light flexible
+shells can suffer added-mass instability when the partitioned solve is
+under-converged. XSPH velocity smoothing and wet-table drag are numerical
+choices, not calibrated water viscosity or surface chemistry. Short stepping
+checks do not validate the complete 24-second two-way sequence.
 
 ``test_post_step()`` checks finite water positions, table penetration, initial
 containment, and absence of yielding before the squeeze. ``test_final()`` checks

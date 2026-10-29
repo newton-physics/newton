@@ -10,9 +10,10 @@ Thickness-integrated membrane stiffness and dual-width bending coefficients
 preserve those SI material values. Optional VBD plasticity retains yielded
 bending curvature; it is an ideal bending-only law, not calibrated PET.
 
-32,000 XPBD density-constrained water particles receive one-way contact from
-the shell. Newton's ParticleSurface reconstructs the liquid and clips it to
-the moving bottle and table. Water pressure does not feed back onto the shell.
+32,000 XPBD density-constrained water particles exchange wall-contact and
+pressure reactions with the shell through native particle-proxy coupling.
+Newton's ParticleSurface reconstructs the liquid and clips it to the moving
+bottle and table.
 The Franka follows checked IK waypoints with physical squeeze plates. Its
 base and the bottle bottom are fixed; the label and neck finish are visual overlays.
 
@@ -36,6 +37,7 @@ import newton.examples
 import newton.ik
 import newton.utils
 from newton.examples.multiphysics._bottle import BottleFluid, BottleSurface, bind_water_material, compute_normals
+from newton.examples.multiphysics._bottle_coupling import BottleCoupling
 from newton.solvers import SolverBase, SolverVBD
 
 _SCALE = 100.0
@@ -47,6 +49,7 @@ _POISSON_RATIO = 0.38
 _PET_DENSITY = 1380.0
 _TABLE_HEIGHT = 0.76
 _BOTTLE_CENTER = np.array([0.55, 0.0, _TABLE_HEIGHT + 0.0008])
+_PHYSICS_ORIGIN = wp.constant(wp.vec3(*_BOTTLE_CENTER))
 _BOTTLE_HEIGHT = 0.21
 _CYCLE_DURATION = 8.0
 _DEFAULT_SQUEEZE_HEIGHTS = (0.112, 0.130, 0.094)
@@ -97,7 +100,7 @@ def _damp_shell(velocities: wp.array[wp.vec3], masses: wp.array[float], damping:
 @wp.kernel
 def _scale_positions(source: wp.array[wp.vec3], output: wp.array[wp.vec3]):
     i = wp.tid()
-    output[i] = 0.01 * source[i]
+    output[i] = 0.01 * source[i] + _PHYSICS_ORIGIN
 
 
 @wp.kernel
@@ -141,7 +144,7 @@ def _update_neck(
 def _scale_transforms(source: wp.array[wp.transform], output: wp.array[wp.transform]):
     i = wp.tid()
     x = source[i]
-    output[i] = wp.transform(0.01 * wp.transform_get_translation(x), wp.transform_get_rotation(x))
+    output[i] = wp.transform(0.01 * wp.transform_get_translation(x) + _PHYSICS_ORIGIN, wp.transform_get_rotation(x))
 
 
 def _squeeze_keyframes(grips, retreats, minimum_opening):
@@ -299,10 +302,10 @@ def _water_samples(count: int, *, seed: int):
     return (points + _BOTTLE_CENTER) * _SCALE, lower * _SCALE
 
 
-def _add_robot(builder, asset, *, scale):
+def _add_robot(builder, asset, *, scale, origin=(0.0, 0.0, 0.0)):
     builder.add_urdf(
         str(asset / "urdf/fr3_franka_hand.urdf"),
-        xform=wp.transform((0.0, 0.0, _TABLE_HEIGHT * scale), wp.quat_identity()),
+        xform=wp.transform(wp.vec3((np.array([0.0, 0.0, _TABLE_HEIGHT]) - origin) * scale), wp.quat_identity()),
         floating=False,
         scale=scale,
         enable_self_collisions=False,
@@ -334,17 +337,20 @@ class Example:
             "substeps",
             "vbd_iterations",
             "fluid_iterations",
+            "coupling_iterations",
             "surface_voxel_size",
             "surface_max_grid_cells",
         ):
             if not np.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
                 raise ValueError(f"{name.replace('_', '-')} must be finite and positive")
-        if not np.isfinite(args.shell_damping) or args.shell_damping < 0.0:
-            raise ValueError("shell-damping must be finite and nonnegative")
         if args.segments < 12 or args.rings < 12:
             raise ValueError("segments and rings must each be at least 12")
         if args.cuda_graph and args.substeps % 2:
             raise ValueError("substeps must be even so captured ping-pong states return to the same buffer")
+        if not np.isfinite(args.shell_damping) or args.shell_damping < 0.0:
+            raise ValueError("shell-damping must be finite and nonnegative")
+        if not 0.1 <= args.coupling_relaxation <= 1.0:
+            raise ValueError("coupling-relaxation must be in [0.1, 1]")
         if not 0.0 < args.minimum_opening <= 0.04:
             raise ValueError("minimum-opening must be in (0, 0.04] meters per finger")
         if not 0.0 <= args.bottle_opacity <= 1.0:
@@ -371,6 +377,8 @@ class Example:
         self.sim_time = 0.0
         self.sim_substeps = args.substeps
         self.sim_dt = self.frame_dt / self.sim_substeps
+        # Keep sub-micrometer corrections resolvable in float32 coordinates.
+        self.physics_origin = _BOTTLE_CENTER.copy()
         self.shell_damping = args.shell_damping
         self.plasticity = args.plasticity
         self.show_particles = args.show_particles
@@ -388,7 +396,7 @@ class Example:
         asset = newton.utils.download_asset("franka_emika_panda")
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         SolverVBD.register_custom_attributes(builder)
-        _add_robot(builder, asset, scale=_SCALE)
+        _add_robot(builder, asset, scale=_SCALE, origin=self.physics_origin)
         self.robot_body_count = builder.body_count
         self.finger_q0 = builder.joint_q_start[builder.joint_label.index("fr3/fr3_finger_joint1")]
         self.finger_q1 = builder.joint_q_start[builder.joint_label.index("fr3/fr3_finger_joint2")]
@@ -399,7 +407,7 @@ class Example:
 
         vertices, triangles = _bottle_mesh(args.segments, args.rings)
         builder.add_cloth_mesh(
-            pos=wp.vec3(_BOTTLE_CENTER * _SCALE),
+            pos=wp.vec3((_BOTTLE_CENTER - self.physics_origin) * _SCALE),
             rot=wp.quat_identity(),
             scale=_SCALE,
             vel=wp.vec3(0.0),
@@ -435,7 +443,8 @@ class Example:
         edges = np.asarray(builder.edge_indices)
         yield_angles = _pet_bending_properties(builder, thickness=thickness[edges[:, 2:]].mean(axis=1))
         builder.custom_attributes["vbd:edge_bending_yield_angle"].values = dict(enumerate(yield_angles))
-        builder.add_ground_plane(height=_TABLE_HEIGHT * _SCALE)
+        table_height = (_TABLE_HEIGHT - self.physics_origin[2]) * _SCALE
+        builder.add_ground_plane(height=table_height)
         builder.color()
         self.model = builder.finalize()
         self.model.soft_contact_ke = 2.0e6
@@ -461,32 +470,40 @@ class Example:
 
         self.collision_pipeline = newton.CollisionPipeline(self.model, soft_contact_gap=0.15)
         self.contacts = self.collision_pipeline.contacts()
-        self.solver = SolverVBD(
-            self.model,
-            iterations=args.vbd_iterations,
-            particle_enable_bending_plasticity=args.plasticity,
-            integrate_with_external_rigid_solver=True,
-            particle_enable_self_contact=True,
-            particle_self_contact_margin=_THICKNESS * _SCALE,
-            particle_self_contact_gap=0.30,
-            particle_vertex_contact_buffer_size=32,
-            particle_edge_contact_buffer_size=64,
-            particle_topological_contact_filter_threshold=2,
-            particle_rest_shape_contact_exclusion_radius=0.08,
-            collision_frequency_type={
+        vbd_options = {
+            "iterations": args.vbd_iterations,
+            "particle_enable_bending_plasticity": args.plasticity,
+            "integrate_with_external_rigid_solver": True,
+            "particle_enable_self_contact": True,
+            "particle_self_contact_margin": _THICKNESS * _SCALE,
+            "particle_self_contact_gap": 0.30,
+            "particle_vertex_contact_buffer_size": 32,
+            "particle_edge_contact_buffer_size": 64,
+            "particle_topological_contact_filter_threshold": 2,
+            "particle_rest_shape_contact_exclusion_radius": 0.08,
+            "collision_frequency_type": {
                 SolverBase.CollisionSlot.SOFT_SELF_CONTACT: SolverBase.CollisionFrequencyType.PRE_INIT,
             },
-        )
+        }
         positions, spacing = _water_samples(args.water_particles, seed=args.seed)
         self.water = BottleFluid(
-            positions,
+            positions - self.physics_origin * _SCALE,
             spacing,
             self.state_0.particle_q,
             triangles,
-            floor=_TABLE_HEIGHT * _SCALE,
-            mouth_height=(_BOTTLE_CENTER[2] + _BOTTLE_HEIGHT) * _SCALE,
+            floor=table_height,
+            mouth_height=(_BOTTLE_CENTER[2] + _BOTTLE_HEIGHT - self.physics_origin[2]) * _SCALE,
             iterations=args.fluid_iterations,
             device=self.model.device,
+        )
+        self.solver = BottleCoupling(
+            self.model,
+            self.water,
+            vbd_options=vbd_options,
+            joint_q=self.joint_q,
+            joint_qd=self.joint_qd,
+            iterations=args.coupling_iterations,
+            relaxation=args.coupling_relaxation,
         )
 
         render_builder = newton.ModelBuilder()
@@ -549,21 +566,22 @@ class Example:
             device=self.model.device,
         )
         self.surface_triangle_count = 0
-        self.shell_graphs = []
+        self.graph = None
         if args.cuda_graph:
-            # Capture each shell buffer direction separately. The fluid loop
-            # and surface reconstruction execute outside these graphs.
-            for _ in range(2):
-                with wp.ScopedCapture(device=self.model.device) as capture:
-                    self._simulate_shell()
-                self.shell_graphs.append(capture.graph)
+            # Two complete substeps restore the state buffer identities. Reuse
+            # their graph instead of storing every substep of a frame.
+            with wp.ScopedCapture(device=self.model.device) as capture:
+                self._simulate_shell()
+                self._simulate_shell()
+            self.graph = capture.graph
 
     def _solve_robot_poses(self, builder):
         """Solve each horizontal grip and a raised retreat above the neck."""
+        center = _BOTTLE_CENTER - self.physics_origin
         ee = builder.body_label.index("fr3/fr3_link7")
         offset = wp.vec3(0.0, 0.0, 0.2104 * _SCALE)
         rotation_offset = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.25 * wp.pi)
-        target = (_BOTTLE_CENTER + np.array([0.0, 0.0, self.squeeze_heights[0]])) * _SCALE
+        target = (center + np.array([0.0, 0.0, self.squeeze_heights[0]])) * _SCALE
         objective_position = newton.ik.IKObjectivePosition(
             link_index=ee,
             link_offset=offset,
@@ -592,9 +610,9 @@ class Example:
         check_velocity = wp.zeros(self.model.joint_dof_count, dtype=float, device=self.model.device)
         grips, retreats = [], []
         retreat_height = max(max(self.squeeze_heights) + 0.14, _BOTTLE_HEIGHT + 0.06)
-        retreat = (_BOTTLE_CENTER + np.array([0.0, 0.0, retreat_height])) * _SCALE
+        retreat = (center + np.array([0.0, 0.0, retreat_height])) * _SCALE
         for angle, height in zip(self.squeeze_angles, self.squeeze_heights, strict=True):
-            target = (_BOTTLE_CENTER + np.array([0.0, 0.0, height])) * _SCALE
+            target = (center + np.array([0.0, 0.0, height])) * _SCALE
             yaw = float(np.deg2rad(angle))
             grips.append(np.r_[target, yaw, 4.0, 4.0])
             retreats.append(np.r_[retreat, yaw, 4.0, 4.0])
@@ -649,7 +667,6 @@ class Example:
             ],
             device=self.model.device,
         )
-        newton.eval_fk(self.model, self.joint_q, self.joint_qd, self.state_1)
         self.state_0.clear_forces()
         if self.shell_damping:
             wp.launch(
@@ -668,14 +685,16 @@ class Example:
         self.state_0, self.state_1 = self.state_1, self.state_0
         wp.launch(_advance_clock, 1, inputs=[self.clock, self.sim_dt], device=self.model.device)
 
+    def _simulate_frame(self):
+        for _ in range(self.sim_substeps):
+            self._simulate_shell()
+
     def simulate(self):
-        for substep in range(self.sim_substeps):
-            if self.shell_graphs:
-                wp.capture_launch(self.shell_graphs[substep % 2])
-                self.state_0, self.state_1 = self.state_1, self.state_0
-            else:
-                self._simulate_shell()
-            self.water.step(self.state_0.particle_q, self.sim_dt)
+        if self.graph is not None:
+            for _ in range(self.sim_substeps // 2):
+                wp.capture_launch(self.graph)
+        else:
+            self._simulate_frame()
 
     def step(self):
         self.simulate()
@@ -778,13 +797,13 @@ class Example:
         positions = self.water.positions.numpy()
         if not np.isfinite(positions).all():
             raise ValueError("Water positions contain nonfinite values")
-        if np.min(positions[:, 2]) < _TABLE_HEIGHT * _SCALE - 0.01:
+        if np.min(positions[:, 2]) < (_TABLE_HEIGHT - self.physics_origin[2]) * _SCALE - 0.01:
             raise ValueError("Water penetrated the table")
         if self.sim_time < 0.6:
             if np.any(np.abs(self.state_0.vbd.edge_plastic_angle.numpy()) > 1.0e-4):
                 raise ValueError("The unloaded bottle yielded before the gripper closed")
-            heights = positions[:, 2] / _SCALE - _BOTTLE_CENTER[2]
-            radii = np.linalg.norm(positions[:, :2] / _SCALE - _BOTTLE_CENTER[:2], axis=1)
+            heights = positions[:, 2] / _SCALE
+            radii = np.linalg.norm(positions[:, :2] / _SCALE, axis=1)
             if np.any(radii > _bottle_radius(heights) + 0.001):
                 raise ValueError("Water escaped through the resting bottle wall")
 
@@ -804,9 +823,7 @@ class Example:
         if self.sim_time >= self.motion_duration - self.frame_dt:
             np.testing.assert_allclose(self.joint_q.numpy()[[self.finger_q0, self.finger_q1]], 4.0, atol=1.0e-5)
         if self.plasticity and self.sim_time >= self.motion_duration - 1.0:
-            body = (self.initial_vertices[:, 2] - _BOTTLE_CENTER[2] * _SCALE > 8.0) & (
-                self.initial_vertices[:, 2] - _BOTTLE_CENTER[2] * _SCALE < 14.0
-            )
+            body = (self.initial_vertices[:, 2] > 8.0) & (self.initial_vertices[:, 2] < 14.0)
             if np.max(np.linalg.norm(shell[body] - self.initial_vertices[body], axis=1)) < _THICKNESS * _SCALE:
                 raise ValueError("The released bottle did not retain a dent larger than the PET wall thickness")
 
@@ -831,7 +848,7 @@ class Example:
         parser.add_argument("--water-particles", type=int, default=32_000)
         parser.add_argument("--segments", type=int, default=64)
         parser.add_argument("--rings", type=int, default=56)
-        parser.add_argument("--substeps", type=int, default=8)
+        parser.add_argument("--substeps", type=int, default=64)
         parser.add_argument("--vbd-iterations", type=int, default=320)
         parser.add_argument(
             "--shell-damping",
@@ -840,6 +857,15 @@ class Example:
             help="Mass-proportional numerical damping [1/s]; zero disables it (not calibrated PET)",
         )
         parser.add_argument("--fluid-iterations", type=int, default=8)
+        parser.add_argument(
+            "--coupling-iterations", type=int, default=8, help="Proxy retries over each physical substep"
+        )
+        parser.add_argument(
+            "--coupling-relaxation",
+            type=float,
+            default=1.0,
+            help="Initial Aitken relaxation of the water reaction [0.1, 1]",
+        )
         parser.add_argument(
             "--minimum-opening",
             type=float,
@@ -859,7 +885,7 @@ class Example:
             "--cuda-graph",
             action=argparse.BooleanOptionalAction,
             default=True,
-            help="Capture robot and VBD shell substeps; fluid and surface extraction execute outside capture",
+            help="Capture complete robot, VBD and water substeps in pairs; surface extraction runs when rendering",
         )
         parser.add_argument("--show-particles", action=argparse.BooleanOptionalAction, default=False)
         parser.add_argument(

@@ -9,7 +9,17 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.examples.multiphysics._bottle import BottleFluid, BottleSurface, _density_multipliers, _shell_contacts
+from newton.examples.multiphysics._bottle import (
+    BottleFluid,
+    BottleSurface,
+    _coupled_density_corrections,
+    _coupled_density_multipliers,
+    _coupled_shell_contacts,
+    _mesh_boundary_flags,
+    _sample_density_boundary,
+    _sample_shell_contacts,
+)
+from newton.examples.multiphysics._bottle_coupling import BottleCoupling
 from newton.examples.multiphysics.example_franka_bottle_squeeze import (
     _BOTTLE_CENTER,
     _BOTTLE_HEIGHT,
@@ -18,41 +28,51 @@ from newton.examples.multiphysics.example_franka_bottle_squeeze import (
     _pet_bending_properties,
     _water_samples,
 )
+from newton.solvers import SolverVBD
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
 
 def test_water_xpbd_pressure_history(test, device):
-    """Converge compliant pressure and release it without allowing tension."""
+    """Converge isolated compliant pressure and preserve its captured neighbor grid."""
     points = wp.array([[-16.0, -16.0, -10.0], [16.0, -16.0, -10.0], [0.0, 16.0, -10.0]], dtype=wp.vec3, device=device)
-    mesh = wp.Mesh(points=points, indices=wp.array([0, 1, 2], dtype=int, device=device))
-    positions = wp.zeros(1, dtype=wp.vec3, device=device)
-    grid = wp.HashGrid(8, 8, 8, device=device)
-    grid.build(positions, 1.0)
-    multipliers = wp.zeros(1, dtype=float, device=device)
-    deltas = wp.empty_like(multipliers)
-    density = wp.empty_like(multipliers)
-    gradients = wp.empty(1, dtype=wp.vec3, device=device)
+    fluid = BottleFluid(
+        [[0.0, 0.0, 0.0]],
+        1.0 / 2.6,
+        points,
+        [0, 1, 2],
+        floor=-20.0,
+        mouth_height=20.0,
+        iterations=3,
+        bulk_modulus=100.0,
+        device=device,
+    )
     # An isolated over-dense sample has no positional gradient. Finite
     # compliance must still admit a well-defined pressure equilibrium.
-    for _ in range(5):
-        wp.launch(
-            _density_multipliers,
-            1,
-            inputs=[grid.id, positions, mesh.id, 1.0, 1.0, 0.5, multipliers, deltas, density, gradients],
-            device=device,
-        )
-    test.assertLess(float(multipliers.numpy()[0]), 0.0)
-    np.testing.assert_allclose(density.numpy() - 1.0 + 0.5 * multipliers.numpy(), 0.0, atol=1.0e-6)
-    test.assertLess(float(abs(deltas.numpy()[0])), 1.0e-6)
-    for _ in range(5):
-        wp.launch(
-            _density_multipliers,
-            1,
-            inputs=[grid.id, positions, mesh.id, 1.0, 0.01, 0.5, multipliers, deltas, density, gradients],
-            device=device,
-        )
-    np.testing.assert_allclose(multipliers.numpy(), [0.0], atol=1.0e-6)
-    test.assertGreater(float(deltas.numpy()[0]), 0.0)
+    fluid.volume = 1.1 * 64.0 * np.pi * fluid.h**3 / 315.0
+    dt = 0.01
+    fluid.step(points, dt)
+    np.testing.assert_allclose(fluid.densities.numpy(), [1.1], atol=1.0e-6)
+    test.assertLess(float(fluid.multipliers.numpy()[0]), 0.0)
+    np.testing.assert_allclose(
+        fluid.densities.numpy() - 1.0 + (fluid.compliance / dt**2) * fluid.multipliers.numpy(), 0.0, atol=1.0e-6
+    )
+    test.assertLess(float(abs(fluid.multiplier_deltas.numpy()[0])), 1.0e-6)
+
+    if wp.get_device(device).is_cuda:
+        velocity, inverse_mass = wp.zeros_like(points), wp.zeros(3, dtype=float, device=device)
+        with wp.ScopedCapture(device=device) as capture:
+            fluid.step_two_way(points, velocity, inverse_mass, dt)
+        wp.capture_launch(capture.graph)
+        np.testing.assert_allclose(fluid.densities.numpy(), [1.1], atol=1.0e-6)
+        test.assertLess(float(fluid.multipliers.numpy()[0]), 0.0)
+        # Rebuilding an unrelated float32 grid must not change the captured
+        # fluid grid descriptor. Keep both the grid and its point alive.
+        unrelated_positions = wp.array([[1000.0, 1000.0, 1000.0]], dtype=wp.vec3, device=device)
+        unrelated_grid = wp.HashGrid(64, 64, 64, device=device)
+        unrelated_grid.build(unrelated_positions, 10.0)
+        wp.capture_launch(capture.graph)
+        np.testing.assert_allclose(fluid.densities.numpy(), [1.1], atol=1.0e-6)
+        test.assertLess(float(fluid.multipliers.numpy()[0]), 0.0)
 
 
 def test_water_xpbd_resting_bottle(test, device):
@@ -102,7 +122,10 @@ def test_water_xpbd_moving_mouth(test, device):
         iterations=2,
         device=device,
     )
-    fluid.step(wp.array(deformed, dtype=wp.vec3, device=device), 1.0e-5)
+    endpoint = wp.array(deformed, dtype=wp.vec3, device=device)
+    fluid.step(endpoint, 1.0e-5)
+    np.testing.assert_array_equal(fluid.shell_previous.numpy(), initial.astype(np.float32))
+    np.testing.assert_array_equal(fluid.shell_points.numpy(), endpoint.numpy())
     np.testing.assert_array_equal(fluid.inside_bottle.numpy(), [1, 0])
 
 
@@ -127,6 +150,84 @@ def test_water_shell_contact(test, device):
     points = wp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=wp.vec3, device=device)
     indices = wp.array([0, 1, 2], dtype=int, device=device)
     mesh = wp.Mesh(points=points, indices=indices)
+    mass, dt = 2.0, 0.05
+
+    def contact(
+        previous,
+        target,
+        inverse_mass,
+        *,
+        floor=-10.0,
+        contained=False,
+        mouth_height=10.0,
+        mouth_plane=None,
+        iterations=1,
+    ):
+        count = len(target)
+        q = wp.array(target, dtype=wp.vec3, device=device)
+        inside = wp.full(count, int(contained), dtype=int, device=device)
+        plane = wp.array(
+            [mouth_plane if mouth_plane is not None else (0.0, 0.0, 1.0, -mouth_height)], dtype=wp.vec4, device=device
+        )
+        boundary_flags = wp.array(_mesh_boundary_flags(indices.numpy(), len(points)), dtype=wp.uint8, device=device)
+        faces = wp.empty(count, dtype=int, device=device)
+        weights, gradients = (
+            wp.empty(count, dtype=wp.vec3, device=device),
+            wp.empty(count, dtype=wp.vec3, device=device),
+        )
+        gaps, load = wp.empty(count, dtype=float, device=device), wp.zeros(len(points), dtype=float, device=device)
+        shell_delta, reaction = wp.zeros_like(points), wp.zeros_like(points)
+        old = wp.array(previous, dtype=wp.vec3, device=device)
+        inverse_mass = wp.array(inverse_mass, dtype=float, device=device)
+        for _ in range(iterations):
+            load.zero_()
+            wp.launch(
+                _sample_shell_contacts,
+                count,
+                inputs=[
+                    mesh.id,
+                    indices,
+                    boundary_flags,
+                    points,
+                    old,
+                    q,
+                    inside,
+                    plane,
+                    0.1,
+                    1.0,
+                    faces,
+                    weights,
+                    gradients,
+                    gaps,
+                    load,
+                ],
+                device=device,
+            )
+            wp.launch(
+                _coupled_shell_contacts,
+                count,
+                inputs=[
+                    indices,
+                    q,
+                    inside,
+                    plane,
+                    0.1,
+                    floor,
+                    inverse_mass,
+                    mass,
+                    dt,
+                    faces,
+                    weights,
+                    gradients,
+                    gaps,
+                    load,
+                    shell_delta,
+                    reaction,
+                ],
+                device=device,
+            )
+        return q.numpy(), shell_delta.numpy(), reaction.numpy(), inside.numpy()
+
     # Two wall sides, crossings beyond the proximity search, an open triangle
     # boundary, and proximity-only contact without crossing the wall.
     start = [[0.2, 0.2, z] for z in (0.3, -0.3, 0.3, -0.3)]
@@ -135,71 +236,147 @@ def test_water_shell_contact(test, device):
         [[*p[:2], z] for p, z in zip(start, (-0.05, 0.05, -2.0, 2.0, -0.05, 0.05, 0.02, -0.02), strict=True)],
         dtype=np.float32,
     )
-    positions = wp.array(target, dtype=wp.vec3, device=device)
-    wp.launch(
-        _shell_contacts,
-        len(start),
-        inputs=[
-            mesh.id,
-            indices,
-            points,
-            wp.array(start, dtype=wp.vec3, device=device),
-            positions,
-            wp.zeros_like(positions),
-            wp.zeros(len(start), dtype=int, device=device),
-            wp.array([wp.vec4(0.0, 0.0, 1.0, -10.0)], dtype=wp.vec4, device=device),
-            0.1,
-            1.0,
-            -10.0,
-        ],
-        device=device,
-    )
+    # Frictionless ray contact must retain travel tangent to the wall.
+    target[:4, :2] = [[0.35, 0.25], [0.25, 0.35], [0.3, 0.25], [0.25, 0.3]]
+    q, *_ = contact(start, target, np.zeros(3))
     expected = target.copy()
     expected[[0, 1, 2, 3, 6, 7], 2] = [0.1, -0.1, 0.1, -0.1, 0.1, -0.1]
-    np.testing.assert_allclose(positions.numpy(), expected, atol=1.0e-6)
+    np.testing.assert_allclose(q, expected, atol=1.0e-6)
 
     # Continuous wall contact must cancel a predicted escape above the mouth.
-    positions = wp.array([[0.2, 0.2, 2.0]], dtype=wp.vec3, device=device)
-    inside = wp.ones(1, dtype=int, device=device)
-    wp.launch(
-        _shell_contacts,
-        1,
-        inputs=[
-            mesh.id,
-            indices,
-            points,
-            wp.array([[0.2, 0.2, -0.3]], dtype=wp.vec3, device=device),
-            positions,
-            wp.zeros(1, dtype=wp.vec3, device=device),
-            inside,
-            wp.array([wp.vec4(0.0, 0.0, 1.0, -0.5)], dtype=wp.vec4, device=device),
-            0.1,
-            1.0,
-            -10.0,
-        ],
+    q, _, _, inside = contact([[0.2, 0.2, -0.3]], [[0.2, 0.2, 2.0]], np.zeros(3), contained=True, mouth_height=0.5)
+    np.testing.assert_allclose(q, [[0.2, 0.2, -0.1]], atol=1.0e-6)
+    np.testing.assert_array_equal(inside, [1])
+
+    # Contained centers can clear a finite open edge or corner while still
+    # within the mouth guard. Neither path intersects the triangle's radius.
+    target = np.array([[0.5, -0.09, 0.09], [-0.06, -0.06, 0.09]], dtype=np.float32)
+    q, dq, reaction, inside = contact(
+        [[0.5, -0.09, 0.08], [-0.06, -0.06, 0.08]],
+        target,
+        np.zeros(3),
+        contained=True,
+        mouth_plane=(0.0, -1.0, 0.0, 0.0),
+    )
+    np.testing.assert_array_equal(q, target)
+    np.testing.assert_array_equal(dq, np.zeros((3, 3)))
+    np.testing.assert_array_equal(reaction, np.zeros((3, 3)))
+    np.testing.assert_array_equal(inside, [1, 1])
+    # A genuine overlap with that open edge must still be resolved.
+    q, *_ = contact(
+        [[0.5, -0.08, -0.08]],
+        [[0.5, -0.06, -0.06]],
+        np.zeros(3),
+        contained=True,
+        mouth_plane=(0.0, -1.0, 0.0, 0.0),
+    )
+    np.testing.assert_allclose(q, [[0.5, -0.1 / np.sqrt(2.0), -0.1 / np.sqrt(2.0)]], atol=1.0e-6)
+
+    # Compare actual participant motion with reported frictionless reactions.
+    initial = np.array([[0.2, 0.2, 0.3]], dtype=np.float32)
+    target = np.array([[0.35, 0.25, -0.05]], dtype=np.float32)
+    shell_masses = np.array([1.0, 2.0, 4.0], dtype=np.float32)
+    for finite in (False, True):
+        with test.subTest(finite_shell=finite):
+            q, dq, reaction, _ = contact(initial, target, 1.0 / shell_masses if finite else np.zeros(3))
+            np.testing.assert_allclose(q[:, :2], target[:, :2], atol=1.0e-6)
+            fluid_impulse = mass * (q - target) / dt
+            np.testing.assert_allclose(fluid_impulse.sum(0) + reaction.sum(0), 0.0, atol=2.0e-6)
+            torque = np.cross(q, fluid_impulse).sum(0)
+            torque += np.cross(points.numpy() + dq, reaction).sum(0)
+            np.testing.assert_allclose(torque, 0.0, atol=2.0e-6)
+            if finite:
+                test.assertLess(float(q[0, 2]), 0.1)
+                test.assertGreater(float(np.linalg.norm(dq)), 0.0)
+                np.testing.assert_allclose(shell_masses[:, None] * dq / dt, reaction, atol=2.0e-6)
+            else:
+                np.testing.assert_allclose(q[:, 2], [0.1], atol=1.0e-6)
+                np.testing.assert_array_equal(dq, np.zeros_like(dq))
+
+    q, dq, reaction, _ = contact([[2.0, 2.0, 0.3]], [[2.0, 2.0, -2.0]], 1.0 / shell_masses, floor=0.0)
+    np.testing.assert_allclose(q, [[2.0, 2.0, 0.1]], atol=1.0e-6)
+    np.testing.assert_array_equal(dq, np.zeros((3, 3)))
+    np.testing.assert_array_equal(reaction, np.zeros((3, 3)))
+
+    # Eight distinct, symmetric contacts share one triangle. Their symmetric
+    # reaction translates the free wall; independent diagonal solves overshoot.
+    angle = 2.0 * np.pi * np.arange(8) / 8.0
+    target = np.column_stack(
+        (1.0 / 3.0 + 0.02 * np.cos(angle), 1.0 / 3.0 + 0.02 * np.sin(angle), np.full(8, -0.05))
+    ).astype(np.float32)
+    initial = target.copy()
+    initial[:, 2] = 0.3
+    q, dq, reaction, _ = contact(initial, target, np.full(3, 3.0 / mass))
+    np.testing.assert_allclose(dq[:, 2], dq[:, 2].mean(), atol=2.0e-6)
+    np.testing.assert_allclose(q[:, 2] - dq[:, 2].mean(), 0.1, atol=2.0e-6)
+    np.testing.assert_allclose(q[:, :2], target[:, :2], atol=1.0e-6)
+    fluid_impulse = mass * (q - target) / dt
+    np.testing.assert_allclose(fluid_impulse.sum(0) + reaction.sum(0), 0.0, atol=1.0e-5)
+    np.testing.assert_allclose((mass / 3.0) * dq / dt, reaction, atol=1.0e-5)
+    torque = np.cross(q, fluid_impulse).sum(0) + np.cross(points.numpy() + dq, reaction).sum(0)
+    np.testing.assert_allclose(torque, 0.0, atol=1.0e-5)
+
+    # A boundary vertex also belongs to faces whose incident edges are
+    # interior. The middle fan face must still leave that corner clear.
+    points = wp.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.3, 0.0], [0.7, 0.7, 0.0], [0.0, 1.0, 0.0]],
+        dtype=wp.vec3,
         device=device,
     )
-    np.testing.assert_allclose(positions.numpy(), [[0.2, 0.2, -0.1]], atol=1.0e-6)
-    np.testing.assert_array_equal(inside.numpy(), [1])
+    indices = wp.array([0, 2, 3, 0, 1, 2, 0, 3, 4], dtype=int, device=device)
+    mesh = wp.Mesh(points=points, indices=indices)
+    target = np.array([[-0.06, -0.06, 0.09]], dtype=np.float32)
+    q, _, reaction, _ = contact(
+        [[-0.06, -0.06, 0.08]], target, np.zeros(5), contained=True, mouth_plane=(0.0, -1.0, 0.0, 0.0)
+    )
+    np.testing.assert_array_equal(q, target)
+    np.testing.assert_array_equal(reaction, np.zeros((5, 3)))
+
+    # Inside water transfers support through PET, even when corner contact
+    # temporarily leaves it within the external floor's contact radius.
+    points = wp.array(
+        [[0.0, -4.0, 0.08], [0.0, 4.0, 0.08], [-7.0, -4.0, 0.08], [0.0, -4.0, 4.0]], dtype=wp.vec3, device=device
+    )
+    indices = wp.array([0, 2, 1, 0, 1, 3], dtype=int, device=device)
+    mesh = wp.Mesh(points=points, indices=indices)
+    previous, target = [[-0.11, 0.0, 0.23]], np.array([[0.4, 0.0, 0.02]], dtype=np.float32)
+    far = contact(previous, target, np.zeros(4), contained=True, iterations=3)
+    near = contact(previous, target, np.zeros(4), floor=0.0, contained=True, iterations=3)
+    np.testing.assert_allclose(near[0], [[-0.1, 0.0, 0.18]], atol=2.0e-6)
+    for actual, expected in zip(near, far, strict=True):
+        np.testing.assert_allclose(actual, expected, atol=2.0e-6)
 
 
 def test_water_boundary_density(test, device):
     """Complete missing neighbor density with the integrated wall half-space."""
     points = wp.array([[-16.0, -16.0, 0.0], [16.0, -16.0, 0.0], [0.0, 16.0, 0.0]], dtype=wp.vec3, device=device)
-    mesh = wp.Mesh(points=points, indices=wp.array([0, 1, 2], dtype=int, device=device))
+    indices = wp.array([0, 1, 2], dtype=int, device=device)
+    mesh = wp.Mesh(points=points, indices=indices)
     distances = np.array([0.05, 0.25, 0.9], dtype=np.float32)
     positions = wp.array(np.column_stack(([-4.0, 0.0, 4.0], np.zeros(3), distances)), dtype=wp.vec3, device=device)
     grid = wp.HashGrid(16, 16, 16, device=device)
     grid.build(positions, 1.0)
-    multipliers = wp.zeros(3, dtype=float, device=device)
-    deltas = wp.empty_like(multipliers)
-    densities = wp.empty_like(multipliers)
+    densities = wp.empty(3, dtype=float, device=device)
     gradients = wp.empty(3, dtype=wp.vec3, device=device)
     volume = 0.001
     wp.launch(
-        _density_multipliers,
+        _sample_density_boundary,
         3,
-        inputs=[grid.id, positions, mesh.id, 1.0, volume, 0.0, multipliers, deltas, densities, gradients],
+        inputs=[
+            grid.id,
+            positions,
+            mesh.id,
+            1.0,
+            volume,
+            indices,
+            densities,
+            gradients,
+            wp.empty(3, dtype=int, device=device),
+            wp.empty_like(gradients),
+            wp.zeros(3, dtype=float, device=device),
+            wp.empty_like(gradients),
+            wp.empty_like(densities),
+        ],
         device=device,
     )
     # Independently integrate spherical caps of Poly6 with Gaussian quadrature.
@@ -212,8 +389,270 @@ def test_water_boundary_density(test, device):
     np.testing.assert_allclose(densities.numpy(), expected, atol=2.0e-7)
     np.testing.assert_allclose(gradients.numpy()[:, :2], 0.0, atol=1.0e-6)
     test.assertTrue(np.all(gradients.numpy()[:, 2] < 0.0))
-    # An underfilled free surface must never attract particles through tension.
-    np.testing.assert_array_equal(multipliers.numpy(), np.zeros(3))
+
+
+def test_water_shell_pressure(test, device):
+    """Conserve applied pressure and stabilize constraints sharing physical DOFs."""
+    vertices = np.array([[-16.0, -16.0, 0.0], [16.0, -16.0, 0.0], [0.0, 16.0, 0.0]], dtype=np.float32)
+    points = wp.array(vertices, dtype=wp.vec3, device=device)
+    indices = wp.array([0, 1, 2], dtype=int, device=device)
+    mesh = wp.Mesh(points=points, indices=indices)
+    mass, dt = 2.0, 0.05
+
+    def project(initial, volume, inverse_mass, compliance=0.0, history=None):
+        count = len(initial)
+        positions = wp.array(initial, dtype=wp.vec3, device=device)
+        grid = wp.HashGrid(8, 8, 8, device=device)
+        grid.build(positions, 1.0)
+        inverse_mass = wp.array(inverse_mass, dtype=float, device=device)
+        multipliers = wp.zeros(count, dtype=float, device=device) if history is None else history
+        increments, densities = wp.empty_like(multipliers), wp.empty_like(multipliers)
+        gradients, weights, self_gradients = (wp.empty_like(positions) for _ in range(3))
+        faces = wp.empty(count, dtype=int, device=device)
+        boundary_load = wp.zeros(3, dtype=float, device=device)
+        fluid_load = wp.empty_like(multipliers)
+        corrections = wp.empty_like(positions)
+        shell_corrections, impulses = wp.zeros_like(points), wp.zeros_like(points)
+        wp.launch(
+            _sample_density_boundary,
+            count,
+            inputs=[
+                grid.id,
+                positions,
+                mesh.id,
+                1.0,
+                volume,
+                indices,
+                densities,
+                gradients,
+                faces,
+                weights,
+                boundary_load,
+                self_gradients,
+                fluid_load,
+            ],
+            device=device,
+        )
+        wp.launch(
+            _coupled_density_multipliers,
+            count,
+            inputs=[
+                grid.id,
+                positions,
+                indices,
+                inverse_mass,
+                boundary_load,
+                self_gradients,
+                fluid_load,
+                mass,
+                1.0,
+                volume,
+                compliance,
+                multipliers,
+                increments,
+                densities,
+                gradients,
+                faces,
+                weights,
+            ],
+            device=device,
+        )
+        wp.launch(
+            _coupled_density_corrections,
+            count,
+            inputs=[
+                grid.id,
+                positions,
+                increments,
+                gradients,
+                faces,
+                weights,
+                indices,
+                inverse_mass,
+                mass,
+                1.0,
+                volume,
+                dt,
+                corrections,
+                shell_corrections,
+                impulses,
+            ],
+            device=device,
+        )
+        return (
+            corrections.numpy(),
+            shell_corrections.numpy(),
+            impulses.numpy(),
+            densities.numpy(),
+            multipliers,
+            increments.numpy(),
+        )
+
+    def check_balance(initial, delta, shell_delta, reaction, shell_masses, atol=2.0e-6):
+        fluid_impulse = mass * delta / dt
+        np.testing.assert_allclose(fluid_impulse.sum(0) + reaction.sum(0), 0.0, atol=atol)
+        torque = np.cross(initial + delta, fluid_impulse).sum(0)
+        torque += np.cross(vertices + shell_delta, reaction).sum(0)
+        np.testing.assert_allclose(torque, 0.0, atol=3.0e-5)
+        if shell_masses is not None:
+            # Infer momentum from actual displacements, independently of the reaction buffer.
+            np.testing.assert_allclose(shell_masses[:, None] * shell_delta / dt, reaction, atol=atol)
+        else:
+            np.testing.assert_array_equal(shell_delta, np.zeros_like(vertices))
+
+    initial = np.array([[0.0, 0.0, -0.5]], dtype=np.float32)
+    shell_masses = np.array([1.0, 2.0, 4.0], dtype=np.float32)
+    displacement = {}
+    # A singleton isolates wall pressure. Larger volume activates clipping;
+    # compliance exercises an unclipped pressure response.
+    for volume, compliance in ((0.63, 0.0), (1.0, 0.0), (1.0, 2.0)):
+        for finite in (False, True):
+            with test.subTest(volume=volume, compliance=compliance, finite_shell=finite):
+                inverse_mass = 1.0 / shell_masses if finite else np.zeros(3)
+                delta, shell_delta, reaction, density, _, _ = project(initial, volume, inverse_mass, compliance)
+                test.assertGreater(float(density[0]), 1.0)
+                test.assertLess(float(delta[0, 2]), 0.0)
+                check_balance(initial, delta, shell_delta, reaction, shell_masses if finite else None)
+                displacement[volume, compliance, finite] = float(np.linalg.norm(delta[0]))
+                if volume == 1.0 and compliance == 0.0:
+                    test.assertAlmostEqual(displacement[volume, compliance, finite], 0.2, places=6)
+    test.assertLess(displacement[0.63, 0.0, True], displacement[0.63, 0.0, False])
+    test.assertLess(displacement[1.0, 2.0, True], displacement[1.0, 0.0, True])
+
+    # Unloading within the same substep must release previously accumulated pressure.
+    inverse_mass = 1.0 / shell_masses
+    _, _, _, _, history, _ = project(initial, 0.63, inverse_mass)
+    compressed = float(history.numpy()[0])
+    test.assertLess(compressed, 0.0)
+    _, _, _, density, history, increment = project(initial, 0.001, inverse_mass, history=history)
+    test.assertLess(float(density[0]), 1.0)
+    np.testing.assert_allclose(history.numpy(), [0.0], atol=1.0e-6)
+    np.testing.assert_allclose(increment, [-compressed], atol=1.0e-6)
+
+    # Coincident samples isolate pressure rows sharing the same shell DOFs;
+    # there are no fluid-pair gradients. Symmetric shell masses permit translation.
+    cloud = np.repeat(initial, 8, axis=0)
+    shell_masses = np.array([0.5, 0.5, 1.0], dtype=np.float32)
+    delta, shell_delta, reaction, density, _, _ = project(cloud, 0.078, 1.0 / shell_masses)
+    test.assertTrue(np.all(density > 1.0))
+    test.assertGreater(float(np.linalg.norm(shell_delta)), 0.0)
+    test.assertLess(float(np.linalg.norm(shell_delta, axis=1).max()), 0.2)
+    check_balance(cloud, delta, shell_delta, reaction, shell_masses, atol=1.0e-5)
+
+    # Distinct samples away from the wall isolate shared fluid DOFs. A mildly
+    # compressed cube must reduce density error without expanding past rest.
+    cloud = np.array(np.meshgrid(*([[-0.25, 0.25]] * 3)), dtype=np.float32).reshape(3, -1).T
+    cloud[:, 2] -= 3.0
+    volume = 0.265
+    delta, shell_delta, reaction, density, _, _ = project(cloud, volume, np.zeros(3))
+    r2 = np.sum((cloud[:, None] + delta[:, None] - cloud[None, :] - delta[None, :]) ** 2, axis=2)
+    corrected_density = volume * 315.0 / (64.0 * np.pi) * np.maximum(1.0 - r2, 0.0) ** 3
+    corrected_density = corrected_density.sum(axis=1)
+    test.assertTrue(np.all(density > 1.0))
+    test.assertTrue(np.all(corrected_density >= 1.0 - 2.0e-6))
+    test.assertLess(float(np.max(np.abs(corrected_density - 1.0))), float(np.max(np.abs(density - 1.0))))
+    np.testing.assert_array_equal(reaction, np.zeros_like(vertices))
+    check_balance(cloud, delta, shell_delta, reaction, None, atol=1.0e-5)
+
+    # Underfilled close neighbors have no density pressure. Their short-range
+    # regularization must separate them using only internal, central forces.
+    pair = np.array([[-0.1, 0.0, -3.0], [0.1, 0.0, -3.0]], dtype=np.float32)
+    delta, shell_delta, reaction, density, history, _ = project(pair, 0.1, np.zeros(3))
+    test.assertTrue(np.all(density < 1.0))
+    np.testing.assert_array_equal(history.numpy(), np.zeros(2))
+    corrected_pair = pair + delta
+    test.assertGreater(float(np.linalg.norm(corrected_pair[1] - corrected_pair[0])), 0.2 + 1.0e-5)
+    np.testing.assert_array_equal(reaction, np.zeros_like(vertices))
+    check_balance(pair, delta, shell_delta, reaction, None)
+
+
+def test_water_shell_coupling(test, device):
+    """Retry one physical interval and replay actual finite-mass coupling."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverVBD.register_custom_attributes(builder)
+    builder.add_cloth_mesh(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0),
+        vertices=[[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [0.0, 2.0, 0.0]],
+        indices=[0, 1, 2],
+        density=1.0,
+        tri_ke=100.0,
+        tri_ka=100.0,
+        tri_kd=0.0,
+        edge_ke=0.0,
+        edge_kd=0.0,
+    )
+    builder.particle_mass[:] = [0.0, 1.0e-6, 2.0e-6]
+    builder.color()
+    model = builder.finalize(device=device)
+    initial = np.array([[0.0, 0.0, -0.08], [4.0, 0.0, -0.08]], dtype=np.float32)
+    water = BottleFluid(
+        initial, 0.1, model.particle_q, [0, 1, 2], floor=-10.0, mouth_height=100.0, iterations=2, device=device
+    )
+    physical_mass = model.particle_mass.numpy().copy()
+    solver = BottleCoupling(model, water, vbd_options={"iterations": 4, "particle_enable_self_contact": True})
+    test.assertEqual(solver.vbd_solver.model.particle_count, 3)
+    np.testing.assert_array_equal(model.particle_mass.numpy(), physical_mass)
+    np.testing.assert_array_equal(solver.view("shell").particle_mass.numpy(), physical_mass)
+    snapshots = []
+    dt = 0.001
+    for capture in (False, wp.get_device(device).is_cuda):
+        state_0, state_1 = model.state(), model.state()
+        # Physical state is caller-owned; reset only native solver history.
+        water.positions.assign(initial)
+        water.velocities.zero_()
+        water.inside_bottle.fill_(1)
+        solver.reset(state_0)
+        np.testing.assert_array_equal(state_0.particle_q.numpy(), model.particle_q.numpy())
+        np.testing.assert_array_equal(state_0.particle_qd.numpy(), np.zeros((3, 3)))
+        np.testing.assert_array_equal(water.positions.numpy(), initial)
+        # Only the first sample impacts PET. The isolated second sample checks
+        # that coupling retries never advance gravity multiple times.
+        velocity = np.array([[0.0, 0.0, 40.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+        water.velocities.assign(velocity)
+        if capture:
+            with wp.ScopedCapture(device=device) as captured:
+                for _ in range(2):
+                    state_0.clear_forces()
+                    solver.step(state_0, state_1, None, None, dt)
+                    state_0, state_1 = state_1, state_0
+            np.testing.assert_array_equal(water.positions.numpy(), initial)
+            np.testing.assert_array_equal(water.velocities.numpy(), velocity)
+            for _ in range(2):
+                wp.capture_launch(captured.graph)
+        else:
+            for _ in range(4):
+                state_0.clear_forces()
+                solver.step(state_0, state_1, None, None, dt)
+                state_0, state_1 = state_1, state_0
+        q = state_0.particle_q.numpy()
+        np.testing.assert_array_equal(q[0], model.particle_q.numpy()[0])
+        test.assertGreater(float(np.linalg.norm(q[1:] - model.particle_q.numpy()[1:])), 1.0e-5)
+        np.testing.assert_allclose(water.positions.numpy()[1], [4.0, 0.0, -0.08 - 981.0 * dt**2 * 10.0], atol=2.0e-6)
+        np.testing.assert_allclose(water.velocities.numpy()[1], [0.0, 0.0, -981.0 * dt * 4.0], atol=2.0e-4)
+        snapshot = (q, state_0.particle_qd.numpy(), water.positions.numpy(), water.velocities.numpy())
+        test.assertTrue(all(np.isfinite(array).all() for array in snapshot))
+        snapshots.append(snapshot)
+    for eager, replayed in zip(snapshots[0], snapshots[1], strict=True):
+        np.testing.assert_allclose(replayed, eager, atol=2.0e-6)
+
+    # With no fluid contact, proxies must retain source motion from an
+    # external PET force; this adapter does not reintegrate that force.
+    state_0, state_1 = model.state(), model.state()
+    water.positions.assign(np.array([[4.0, 0.0, -0.08], [5.0, 0.0, -0.08]], dtype=np.float32))
+    water.velocities.zero_()
+    water.inside_bottle.fill_(1)
+    solver.reset(state_0)
+    force = np.zeros((3, 3), dtype=np.float32)
+    force[:, 2] = 10.0 * model.particle_mass.numpy()
+    state_0.particle_f.assign(force)
+    solver.step(state_0, state_1, None, None, dt)
+    test.assertGreater(float(np.linalg.norm(state_1.particle_qd.numpy()[1:])), 0.001)
+    np.testing.assert_array_equal(water.shell_impulses.numpy(), np.zeros((3, 3)))
+    np.testing.assert_allclose(water.shell_points.numpy(), state_1.particle_q.numpy(), atol=2.0e-6)
+    np.testing.assert_allclose(water.shell_velocities.numpy(), state_1.particle_qd.numpy(), atol=2.0e-6)
 
 
 @wp.kernel
@@ -344,6 +783,8 @@ for function in (
     test_water_xpbd_moving_mouth,
     test_water_shell_contact,
     test_water_boundary_density,
+    test_water_shell_pressure,
+    test_water_shell_coupling,
     test_water_xpbd_resting_bottle,
     test_water_surface_containment,
     test_water_surface_open_mouth_and_spill,
