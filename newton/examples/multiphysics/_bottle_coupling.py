@@ -125,8 +125,9 @@ class BottleCoupling(SolverCoupledProxy):
     Native particle proxies exchange relaxed wall forces, including reactions
     at the fixed bottom. Their virtual inertia preconditions the iteration;
     VBD retains the physical PET masses. All buffers survive CUDA graph replay.
-    Restoring a physical scene requires restoring the separate water arrays
-    as well as the parent state; native ``reset`` preserves physical poses.
+    Native ``reset`` follows VBD's State flags: the default restores PET positions
+    and clears plastic offsets; ``flags=0`` preserves those fields. Water state
+    remains caller-owned and must be restored separately for a scene reset.
     """
 
     def __init__(

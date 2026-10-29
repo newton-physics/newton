@@ -62,9 +62,10 @@ iterative fluid-shell force exchange. Replaying this graph covers all substeps
 of each frame. Surface reconstruction and viewer work run outside capture.
 Use ``--no-cuda-graph`` to execute the same physics eagerly.
 
-Each frame uses 64 physical substeps by default, with 320 VBD iterations and
-eight fluid constraint iterations per substep. Under-solving this stiff
-shell changes the buckling mode and the plastic loading path. Increasing the
+Each frame uses 64 physical substeps by default. Each substep retries VBD and
+water over eight proxy passes, each with 320 VBD iterations and eight fluid
+constraint iterations. Under-solving this stiff shell changes the buckling
+mode and the plastic loading path. Increasing the
 iteration count improves the solve without changing the supplied 3 GPa modulus.
 Because the fingers are kinematic, their prescribed closing motion can crush
 even a stiff shell; this example does not enforce a gripper force limit.
@@ -115,18 +116,12 @@ The elastic portion can spring back, so the final dent is smaller than the
 maximum indentation during the squeeze. Yielding does not continually move
 the rest shape when the load is held fixed.
 
-The example registers :meth:`newton.solvers.SolverVBD.register_custom_attributes`
-before finalizing its model, authors ``model.vbd.edge_bending_yield_angle``, and
-passes ``particle_enable_bending_plasticity=True`` to
-:class:`newton.solvers.SolverVBD`. This solver option defaults to ``False``;
-``--no-plasticity`` selects the original elastic solve. Material history follows
-the normal input/output State buffers and supports CUDA graph replay.
-``solver.reset(state, flags=newton.StateFlags.PARTICLE_Q)`` clears the selected
-worlds' plastic offsets with their positions; velocity-only resets retain them.
-The mode is an ideal bending-only law with no hardening or automatic
-differentiation. Yield angles are builder-authored material inputs indexed by
-generated hinges. USD schema and importer support is not implemented; plastic
-offsets are runtime State history.
+See the :doc:`VBD solver guide </solvers/vbd>` for attribute registration,
+state-local history, selective resets and the supported bending-only law.
+The example enables plasticity explicitly; ``--no-plasticity`` selects the
+original elastic solve. Yield angles are builder-authored material inputs
+indexed by generated hinges. USD schema and importer support is not
+implemented; plastic offsets are runtime State history.
 
 Updating resting curvature after yield follows the simple shell plasticity
 approach in `TRACKS: Toward Directable Thin Shells, section 4.4
