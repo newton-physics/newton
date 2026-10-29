@@ -182,8 +182,12 @@ infinite bulk modulus gives zero compliance; the finite iteration count
 controls the remaining density error.
 This density solver is an example helper, separate from Newton's
 :class:`newton.solvers.SolverXPBD` for solids and rigid bodies.
-An integrated Poly6 half-space completes
-missing kernel support near the bottle wall. Without this boundary term, a
+An integrated Poly6 half-space profile, evaluated at the closest mesh distance,
+completes missing kernel support near the bottle wall. The density field is
+continuous across triangle edges; its radial gradient and barycentric shell
+reaction derive from the same closest-distance potential. This is a boundary
+approximation, not exact integration of finite triangles or dihedral wedges,
+and can overestimate missing support near an open rim. Without this term, a
 fluid particle would need extra neighbors and excessive compression to attain
 its rest density near a solid surface.
 

@@ -82,18 +82,17 @@ def _boundary_density(mesh: wp.uint64, point: wp.vec3, h: float):
     query = wp.mesh_query_point_no_sign(mesh, point, h)
     if query.result:
         closest = wp.mesh_eval_position(mesh, query.face, query.u, query.v)
-        normal = wp.mesh_eval_face_normal(mesh, query.face)
         offset = point - closest
         distance = wp.length(offset)
-        tangent = offset - wp.dot(offset, normal) * normal
-        if distance > 1.0e-6 and wp.length(tangent) < 0.1 * h:
-            s = wp.clamp(distance / h, 0.0, 1.0)
-            primitive = s - 4.0 / 3.0 * wp.pow(s, 3.0) + 6.0 / 5.0 * wp.pow(s, 5.0)
-            primitive += -4.0 / 7.0 * wp.pow(s, 7.0) + wp.pow(s, 9.0) / 9.0
-            density = 0.5 - 315.0 / 256.0 * primitive
-            gradient = -315.0 / (256.0 * h) * wp.pow(1.0 - s * s, 4.0) * offset / distance
-            face = query.face
-            weights = wp.vec3(query.u, query.v, 1.0 - query.u - query.v)
+        # A closest-distance cap stays continuous across triangle features.
+        # Its radial gradient has the same barycentric shell Jacobian as contact.
+        s = wp.clamp(distance / h, 0.0, 1.0)
+        primitive = s - 4.0 / 3.0 * wp.pow(s, 3.0) + 6.0 / 5.0 * wp.pow(s, 5.0)
+        primitive += -4.0 / 7.0 * wp.pow(s, 7.0) + wp.pow(s, 9.0) / 9.0
+        density = 0.5 - 315.0 / 256.0 * primitive
+        gradient = -315.0 / (256.0 * h) * wp.pow(1.0 - s * s, 4.0) * wp.normalize(offset)
+        face = query.face
+        weights = wp.vec3(query.u, query.v, 1.0 - query.u - query.v)
     return density, gradient, face, weights
 
 

@@ -348,20 +348,32 @@ def test_water_shell_contact(test, device):
 
 
 def test_water_boundary_density(test, device):
-    """Complete missing neighbor density with the integrated wall half-space."""
+    """Check the wall density field across face interiors and finite features."""
     points = wp.array([[-16.0, -16.0, 0.0], [16.0, -16.0, 0.0], [0.0, 16.0, 0.0]], dtype=wp.vec3, device=device)
     indices = wp.array([0, 1, 2], dtype=int, device=device)
     mesh = wp.Mesh(points=points, indices=indices)
-    distances = np.array([0.05, 0.25, 0.9], dtype=np.float32)
-    positions = wp.array(np.column_stack(([-4.0, 0.0, 4.0], np.zeros(3), distances)), dtype=wp.vec3, device=device)
+    samples = np.array(
+        [
+            [-4.0, 0.0, 0.05],
+            [0.0, 0.0, 0.25],
+            [4.0, 0.0, 0.9],
+            [0.0, -16.101, 0.25],
+            [0.0, -16.099, 0.25],
+            [8.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    distances = np.concatenate((samples[:3, 2], np.hypot(samples[3:5, 1] + 16.0, samples[3:5, 2]), [0.0]))
+    count = len(samples)
+    positions = wp.array(samples, dtype=wp.vec3, device=device)
     grid = wp.HashGrid(16, 16, 16, device=device)
     grid.build(positions, 1.0)
-    densities = wp.empty(3, dtype=float, device=device)
-    gradients = wp.empty(3, dtype=wp.vec3, device=device)
+    densities = wp.empty(count, dtype=float, device=device)
+    gradients = wp.empty(count, dtype=wp.vec3, device=device)
     volume = 0.001
     wp.launch(
         _sample_density_boundary,
-        3,
+        count,
         inputs=[
             grid.id,
             positions,
@@ -371,7 +383,7 @@ def test_water_boundary_density(test, device):
             indices,
             densities,
             gradients,
-            wp.empty(3, dtype=int, device=device),
+            wp.empty(count, dtype=int, device=device),
             wp.empty_like(gradients),
             wp.zeros(3, dtype=float, device=device),
             wp.empty_like(gradients),
@@ -385,10 +397,18 @@ def test_water_boundary_density(test, device):
     for distance in distances:
         z = 0.5 * (1.0 - distance) * nodes + 0.5 * (1.0 + distance)
         cap = 315.0 / 256.0 * (1.0 - z * z) ** 4
-        expected.append(0.5 * (1.0 - distance) * np.dot(weights, cap) + volume * 315.0 / (64.0 * np.pi))
-    np.testing.assert_allclose(densities.numpy(), expected, atol=2.0e-7)
-    np.testing.assert_allclose(gradients.numpy()[:, :2], 0.0, atol=1.0e-6)
-    test.assertTrue(np.all(gradients.numpy()[:, 2] < 0.0))
+        expected.append(0.5 * (1.0 - distance) * np.dot(weights, cap))
+    r2 = np.sum((samples[:, None] - samples[None, :]) ** 2, axis=2)
+    expected = np.asarray(expected) + volume * 315.0 / (64.0 * np.pi) * (np.maximum(1.0 - r2, 0.0) ** 3).sum(axis=1)
+    density, gradient = densities.numpy(), gradients.numpy()
+    np.testing.assert_allclose(density, expected, atol=2.0e-7)
+    np.testing.assert_allclose(gradient[:3, :2], 0.0, atol=1.0e-6)
+    # Crossing the old tangential cutoff must not switch wall pressure off.
+    test.assertLess(abs(float(density[3] - density[4])), 0.001)
+    derivative = (density[3] - density[4]) / (samples[3, 1] - samples[4, 1])
+    np.testing.assert_allclose(derivative, gradient[3:5, 1].mean(), atol=2.0e-4)
+    test.assertTrue(np.all(gradient[:5, 2] < 0.0))
+    np.testing.assert_array_equal(gradient[5], np.zeros(3))
 
 
 def test_water_shell_pressure(test, device):
@@ -518,6 +538,11 @@ def test_water_shell_pressure(test, device):
                     test.assertAlmostEqual(displacement[volume, compliance, finite], 0.2, places=6)
     test.assertLess(displacement[0.63, 0.0, True], displacement[0.63, 0.0, False])
     test.assertLess(displacement[1.0, 2.0, True], displacement[1.0, 0.0, True])
+
+    edge_sample = np.array([[0.0, -16.2, 0.25]], dtype=np.float32)
+    delta, shell_delta, reaction, _, _, _ = project(edge_sample, 1.0, 1.0 / shell_masses)
+    test.assertGreater(float(np.linalg.norm(delta)), 0.0)
+    check_balance(edge_sample, delta, shell_delta, reaction, shell_masses)
 
     # Unloading within the same substep must release previously accumulated pressure.
     inverse_mass = 1.0 / shell_masses
