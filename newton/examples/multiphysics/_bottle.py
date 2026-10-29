@@ -373,6 +373,9 @@ def _sample_shell_contacts(
                 if wp.length_sq(tangent) > 1.0e-12 * wp.length_sq(offset):
                     gap = distance - radius
                     gradient = offset / distance
+                    # A deformed rim can clear a particle below the mean plane.
+                    if gap >= 0.0 and wp.dot(wp.vec3(plane[0], plane[1], plane[2]), offset) > 0.0:
+                        inside = 0
         if gap < 0.0 and (distance < radius or crossed or inside != 0):
             faces[i] = query.face
             weights_out[i] = weights

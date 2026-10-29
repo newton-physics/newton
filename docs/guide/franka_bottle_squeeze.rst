@@ -216,8 +216,9 @@ preserve their inward contact side at concave ribs. These queries do not
 constitute an exact swept-sphere collision solve. The neck has
 no closing triangles, so water can leave through its opening. Open rim edges
 and vertices use finite-feature contact without extending the wall's signed
-half-space beyond the rim. A reconstructed
-surface is extracted every rendered frame with anisotropic kernels and
+half-space beyond the rim. Particles that fully clear a local rim feature
+toward the opening become spills, even below the averaged mouth plane.
+A reconstructed surface is extracted every rendered frame with anisotropic kernels and
 marching cubes. The kernel support can cross a thin shell even when all
 particle centers are contained; reducing particle collision radii alone does
 not solve this rendering artifact.

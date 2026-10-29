@@ -248,8 +248,25 @@ def test_water_shell_contact(test, device):
     np.testing.assert_allclose(q, [[0.2, 0.2, -0.1]], atol=1.0e-6)
     np.testing.assert_array_equal(inside, [1])
 
-    # Contained centers can clear a finite open edge or corner while still
-    # within the mouth guard. Neither path intersects the triangle's radius.
+    # A center can pass the open rim below the mean-plane radius guard.
+    # Its next physical step on the exterior face must not pull it back in.
+    previous, inside = [[0.5, 0.05, -0.1]], np.array([1], dtype=np.int32)
+    for target in ([[0.5, -0.09, 0.12]], [[0.5, 0.05, 0.2]]):
+        q, dq, reaction, inside = contact(
+            previous,
+            target,
+            np.zeros(3),
+            contained=bool(inside[0]),
+            mouth_plane=(0.0, -1.0, 0.0, 0.0),
+        )
+        np.testing.assert_allclose(q, target, atol=1.0e-7)
+        np.testing.assert_array_equal(dq, np.zeros((3, 3)))
+        np.testing.assert_array_equal(reaction, np.zeros((3, 3)))
+        np.testing.assert_array_equal(inside, [0])
+        previous = q
+
+    # Clear finite-edge and corner contacts release the contained flag even
+    # while the center remains within the mean-plane radius guard.
     target = np.array([[0.5, -0.09, 0.09], [-0.06, -0.06, 0.09]], dtype=np.float32)
     q, dq, reaction, inside = contact(
         [[0.5, -0.09, 0.08], [-0.06, -0.06, 0.08]],
@@ -261,9 +278,23 @@ def test_water_shell_contact(test, device):
     np.testing.assert_array_equal(q, target)
     np.testing.assert_array_equal(dq, np.zeros((3, 3)))
     np.testing.assert_array_equal(reaction, np.zeros((3, 3)))
-    np.testing.assert_array_equal(inside, [1, 1])
+    np.testing.assert_array_equal(inside, [0, 0])
+
+    # Clearance on the side below the local opening must not release water.
+    target = np.array([[0.5, -0.09, 0.09]], dtype=np.float32)
+    q, _, reaction, inside = contact(
+        [[0.5, -0.09, 0.08]],
+        target,
+        np.zeros(3),
+        contained=True,
+        mouth_plane=(0.0, 1.0, 0.0, 0.0),
+    )
+    np.testing.assert_array_equal(q, target)
+    np.testing.assert_array_equal(reaction, np.zeros((3, 3)))
+    np.testing.assert_array_equal(inside, [1])
+
     # A genuine overlap with that open edge must still be resolved.
-    q, *_ = contact(
+    q, _, _, inside = contact(
         [[0.5, -0.08, -0.08]],
         [[0.5, -0.06, -0.06]],
         np.zeros(3),
@@ -271,6 +302,7 @@ def test_water_shell_contact(test, device):
         mouth_plane=(0.0, -1.0, 0.0, 0.0),
     )
     np.testing.assert_allclose(q, [[0.5, -0.1 / np.sqrt(2.0), -0.1 / np.sqrt(2.0)]], atol=1.0e-6)
+    np.testing.assert_array_equal(inside, [1])
 
     # Compare actual participant motion with reported frictionless reactions.
     initial = np.array([[0.2, 0.2, 0.3]], dtype=np.float32)
