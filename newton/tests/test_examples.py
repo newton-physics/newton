@@ -70,6 +70,12 @@ _ISAACGYM_ASSET_DOWNLOAD_OUTPUT_RE = (
     ASSET_CACHE_REFRESH_OUTPUT_RE + INFO_LOG_PREFIX_RE + r"Cloning https://github\.com/isaac-sim/IsaacGymEnvs\.git "
     r"\(ref: main\)\.\.\.\n" + INFO_LOG_PREFIX_RE + r"Successfully downloaded folder to: [^\n]+\n?"
 )
+_MUJOCO_WARP_ASSET_DOWNLOAD_OUTPUT_RE = (
+    ASSET_CACHE_REFRESH_OUTPUT_RE
+    + INFO_LOG_PREFIX_RE
+    + r"Cloning https://github\.com/google-deepmind/mujoco_warp\.git "
+    r"\(ref: [0-9a-f]{40}\)\.\.\.\n" + INFO_LOG_PREFIX_RE + r"Successfully downloaded folder to: [^\n]+\n?"
+)
 _NUT_BOLT_DOWNLOAD_START_OUTPUT_RE = r"Downloading nut/bolt assets\.\.\.\n?"
 _NUT_BOLT_DOWNLOAD_DONE_OUTPUT_RE = r"Assets downloaded to: [^\n]+\n?"
 _PYRAMID_BUILD_OUTPUT_RE = r"Built 3 pyramids x 5 rows = 45 boxes\n?"
@@ -1567,6 +1573,22 @@ add_diffsim_example_test(
     test_options={"requires": ("pxr.Usd",), "num-frames": 4 * 120, "sim-steps": 120},  # train_iters * sim_steps
     test_options_cpu={"num-frames": 2, "sim-steps": 10},
     use_viewer=True,
+)
+
+add_diffsim_example_test(
+    name="diffsim.example_diffsim_g1",
+    devices=test_devices,
+    use_viewer=True,
+    allow_output_regexes=[(_MUJOCO_WARP_ASSET_DOWNLOAD_OUTPUT_RE, "stdout")],
+    test_options={
+        "requires": ("git", "trimesh"),
+        "world-count": 2,
+        "sim-steps": 16,
+        "eval-steps": 16,
+        "render-every": 1,
+        "num-frames": 27,
+        "mujoco_adjoint_required": True,
+    },
 )
 
 
