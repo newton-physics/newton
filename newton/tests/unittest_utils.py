@@ -7,6 +7,7 @@ import ctypes.util
 import dataclasses
 import functools
 import importlib
+import inspect
 import io
 import linecache
 import os
@@ -64,6 +65,16 @@ def missing_modules(modules) -> list[str]:
         if error is not None:
             raise error
     return [module for module in modules if not has_module(module)]
+
+
+def require_mujoco_warp_gradients() -> None:
+    """Skip tests that need the optional Differentiable MuJoCo Warp step."""
+    if missing_modules(MUJOCO_MODULES):
+        raise unittest.SkipTest("Requires MuJoCo Warp")
+    import mujoco_warp
+
+    if "d_out" not in inspect.signature(mujoco_warp.step).parameters:
+        raise unittest.SkipTest("Requires MuJoCo Warp with differentiable out-of-place step")
 
 
 def _fail_with(error: BrokenTestDependencyError):

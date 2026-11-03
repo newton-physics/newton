@@ -317,12 +317,21 @@ def quat_rotate_normalized(q: wp.quat, v: wp.vec3) -> wp.vec3:
     return _quat_rotate_exact(q[0], q[1], q[2], q[3], v[0], v[1], v[2])
 
 
+@wp.func_grad(quat_rotate_normalized)
+def _adj_quat_rotate_normalized(q: wp.quat, v: wp.vec3, adj_ret: wp.vec3):
+    # The native rotation has no automatic backward. A local rotation perturbation
+    # gives v cross R^T adj_ret, including at the identity fast path.
+    adj_v = quat_rotate_normalized(wp.quat_inverse(q), adj_ret)
+    wp.adjoint[v] += adj_v
+    norm_sq = wp.dot(q, q)
+    if norm_sq > 0.0:
+        wp.adjoint[q] += (q * wp.quat(wp.cross(v, adj_v), 0.0)) * (2.0 / norm_sq)
+
+
 @wp.func
 def quat_rotate_inv_normalized(q: wp.quat, v: wp.vec3) -> wp.vec3:
     """Rotate ``v`` by the inverse of ``q / |q|``; see :func:`quat_rotate_normalized`."""
-    if q[0] == 0.0 and q[1] == 0.0 and q[2] == 0.0 and q[3] == 1.0:
-        return v
-    return _quat_rotate_exact(-q[0], -q[1], -q[2], q[3], v[0], v[1], v[2])
+    return quat_rotate_normalized(wp.quat_inverse(q), v)
 
 
 # Coupling kernels
