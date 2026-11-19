@@ -855,6 +855,8 @@ def parse_mjcf(
     has_solreflimit_gain_baseline = solreflimit_gain_baseline_key in builder.custom_attributes
     solref_mode_key = "mujoco:solref_mode"
     has_solref_mode = solref_mode_key in builder.custom_attributes
+    joint_dof_label_key = "mujoco:joint_dof_label"
+    has_joint_dof_label = joint_dof_label_key in builder.custom_attributes
     builder_custom_attr_eq: list[ModelBuilder.CustomAttribute] = builder.get_custom_attributes_by_frequency(
         ["mujoco:equality_constraint"]
     )
@@ -2897,8 +2899,19 @@ def parse_mjcf(
                 )
                 dof_attr.pop("mujoco:dof_passive_stiffness", None)
                 dof_attr.pop("mujoco:dof_springref", None)
-                linear_dof_attrs.extend(dof_attr for _ in range(3))
-                angular_dof_attrs.extend(dof_attr for _ in range(3))
+                if has_joint_dof_label:
+                    dof_label_prefix = f"{body_label_path}/{raw_joint_name}" if body_label_path else raw_joint_name
+                    linear_dof_attrs.extend(
+                        {**dof_attr, joint_dof_label_key: f"{dof_label_prefix}:{axis}"}
+                        for axis in ("transX", "transY", "transZ")
+                    )
+                    angular_dof_attrs.extend(
+                        {**dof_attr, joint_dof_label_key: f"{dof_label_prefix}:{axis}"}
+                        for axis in ("rotX", "rotY", "rotZ")
+                    )
+                else:
+                    linear_dof_attrs.extend(dof_attr for _ in range(3))
+                    angular_dof_attrs.extend(dof_attr for _ in range(3))
                 break
             if joint_type_str == "fixed":
                 joint_type = JointType.FIXED
@@ -2924,7 +2937,14 @@ def parse_mjcf(
                     dof_attr[solreflimit_gain_baseline_key] = wp.vec2(default_joint_limit_ke, default_joint_limit_kd)
                 # ball joint has 3 angular DOFs; replicate attribute values across all of them
                 mjcf_joint_dof_slots.append((joint_name[-1], raw_joint_name, False, len(angular_dof_attrs), None))
-                angular_dof_attrs.extend(dof_attr for _ in range(3))
+                if has_joint_dof_label:
+                    dof_label_prefix = f"{body_label_path}/{raw_joint_name}" if body_label_path else raw_joint_name
+                    angular_dof_attrs.extend(
+                        {**dof_attr, joint_dof_label_key: f"{dof_label_prefix}:{axis}"}
+                        for axis in ("rotX", "rotY", "rotZ")
+                    )
+                else:
+                    angular_dof_attrs.extend(dof_attr for _ in range(3))
                 # Lift frictionloss and damping into the builder's per-DOF arrays
                 # so they reach the MuJoCo spec on export.
                 ball_friction = parse_float(joint_attrib, "frictionloss", 0.0)
@@ -3048,6 +3068,10 @@ def parse_mjcf(
                 dof_attr[solreflimit_mode_key] = imported_joint_solreflimit_mode(joint_attrib)
             if has_solreflimit_gain_baseline:
                 dof_attr[solreflimit_gain_baseline_key] = wp.vec2(limit_ke, limit_kd)
+            if has_joint_dof_label:
+                dof_attr[joint_dof_label_key] = (
+                    f"{body_label_path}/{raw_joint_name}" if body_label_path else raw_joint_name
+                )
 
             # Keep each DOF's attributes next to its axis so both share Newton's DOF order.
             if is_angular:
