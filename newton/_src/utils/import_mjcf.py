@@ -609,6 +609,14 @@ def parse_mjcf(
     A body's hinge and slide joints are merged into one Newton joint. See the
     :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
 
+    Per-DOF MJCF joint provenance is recorded in ``model.mujoco.joint_dof_label`` in Newton's
+    linear-first DOF order as ``"{body_label}/{raw_joint_name}"`` (preserving unsanitized MJCF
+    joint names, or ``"{body_name}_joint_{idx}"`` / ``"freejoint"`` when unnamed). Native
+    ``ball`` and ``free`` joints append ``:rotX``..``:rotZ`` and ``:transX``..``:rotZ`` axis
+    suffixes, whereas converted three-hinge ball joints retain the individual hinge names.
+    Synthetic base joints added by ``floating`` or ``base_joint`` overrides leave DOF labels
+    empty unless an authored free joint remains free under ``floating=True``.
+
     Args:
         builder: The :class:`ModelBuilder` to add the bodies and joints to.
         source: The filename of the MuJoCo file to parse, or the MJCF XML string content.
@@ -3157,7 +3165,10 @@ def parse_mjcf(
                 floating_label = f"{body_label_path}/floating_base"
                 if joint_type == JointType.FREE:
                     # The MJCF root is already a free joint, so keep its parameters.
-                    joint_indices.append(add_mjcf_free_joint(floating_label))
+                    joint_idx = add_mjcf_free_joint(floating_label)
+                    joint_indices.append(joint_idx)
+                    for jn in joint_name:
+                        joint_name_to_idx[jn] = joint_idx
                 else:
                     joint_indices.append(
                         builder._add_base_joint(child=link, floating=True, label=floating_label, parent=parent)
