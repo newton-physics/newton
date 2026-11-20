@@ -611,7 +611,7 @@ def parse_mjcf(
 
     Per-DOF MJCF joint provenance is recorded in ``model.mujoco.joint_dof_label`` in Newton's
     linear-first DOF order as ``"{body_label}/{raw_joint_name}"`` (preserving unsanitized MJCF
-    joint names, or ``"{body_name}_joint_{idx}"`` / ``"freejoint"`` when unnamed). Native
+    joint names, or ``"{body_name}_joint_{idx}"`` / ``"{body_name}_freejoint"`` when unnamed). Native
     ``ball`` and ``free`` joints append ``:rotX``..``:rotZ`` and ``:transX``..``:rotZ`` axis
     suffixes, whereas converted three-hinge ball joints retain the individual hinge names.
     Synthetic base joints added by ``floating`` or ``base_joint`` overrides leave DOF labels
@@ -3166,13 +3166,11 @@ def parse_mjcf(
                 if joint_type == JointType.FREE:
                     # The MJCF root is already a free joint, so keep its parameters.
                     joint_idx = add_mjcf_free_joint(floating_label)
-                    joint_indices.append(joint_idx)
                     for jn in joint_name:
                         joint_name_to_idx[jn] = joint_idx
                 else:
-                    joint_indices.append(
-                        builder._add_base_joint(child=link, floating=True, label=floating_label, parent=parent)
-                    )
+                    joint_idx = builder._add_base_joint(child=link, floating=True, label=floating_label, parent=parent)
+                joint_indices.append(joint_idx)
             else:
                 # Fixed joint to world or to parent_body
                 # When parent_body is set, _xform is already relative to parent body (computed via effective_xform)
