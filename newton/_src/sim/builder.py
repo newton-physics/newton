@@ -16684,8 +16684,9 @@ class ModelBuilder:
                             aabb_hi = np.array([hx, hy, max(z_lo, z_hi)])
                         else:
                             sc_np = np.array([sx, sy, sz])
-                            lo64 = shape_src.vertices.min(axis=0) * sc_np
-                            hi64 = shape_src.vertices.max(axis=0) * sc_np
+                            vertex_lo, vertex_hi = shape_src._get_local_bounds()
+                            lo64 = vertex_lo * sc_np
+                            hi64 = vertex_hi * sc_np
                             aabb_lo = np.minimum(lo64, hi64)
                             aabb_hi = np.maximum(lo64, hi64)
                             if st == GeoType.CONVEX_MESH:
