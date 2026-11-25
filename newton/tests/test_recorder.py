@@ -450,6 +450,69 @@ def test_model_and_state_recorder_binary(test: TestRecorder, device):
     _test_model_and_state_recorder_with_format(test, device, ".bin")
 
 
+def _record_and_play_back(model: newton.Model, file_extension: str) -> newton.Model:
+    """Record ``model`` to a file, and return the model played back from it."""
+    recorder = ViewerFile("recording.json", auto_save=False)
+    recorder.record_model(model)
+
+    with tempfile.NamedTemporaryFile(suffix=file_extension, delete=False) as tmp:
+        file_path = tmp.name
+
+    try:
+        recorder.save_recording(file_path)
+        loader = ViewerFile(file_path, auto_save=False)
+        loader.load_recording()
+        restored = newton.Model(device=model.device)
+        loader.playback_model(restored)
+    finally:
+        os.remove(file_path)
+
+    return restored
+
+
+def _test_recorder_body_shapes_round_trip(test: TestRecorder, device, file_extension: str):
+    """Restore the integer keys and the lists of ``Model.body_shapes``."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body()
+    builder.add_shape_sphere(body)
+    builder.add_shape_box(body)
+    builder.add_body()
+    model = builder.finalize(device=device)
+
+    restored = _record_and_play_back(model, file_extension)
+
+    test.assertEqual(restored.body_shapes[-1], [0])
+    test.assertEqual(restored.body_shapes[0], [1, 2])
+    test.assertEqual(restored.body_shapes[1], [])
+    test.assertEqual(sorted(restored.body_shapes), [-1, 0, 1])
+
+
+def test_recorder_body_shapes_none_round_trip(test: TestRecorder, device):
+    """Restore a ``Model.body_shapes`` that was set to ``None`` as ``None``."""
+    builder = newton.ModelBuilder()
+    builder.add_body()
+    model = builder.finalize(device=device)
+    model.body_shapes = None  # pyright: ignore[reportAttributeAccessIssue]
+
+    restored = _record_and_play_back(model, ".json")
+
+    test.assertIsNone(restored.body_shapes)
+
+
+def test_recorder_body_shapes_round_trip_json(test: TestRecorder, device):
+    """Round-trip ``Model.body_shapes`` through a JSON recording."""
+    _test_recorder_body_shapes_round_trip(test, device, ".json")
+
+
+def test_recorder_body_shapes_round_trip_binary(test: TestRecorder, device):
+    """Round-trip ``Model.body_shapes`` through a binary recording."""
+    if not HAS_CBOR2:
+        test.skipTest("cbor2 library not available for binary format testing")
+
+    _test_recorder_body_shapes_round_trip(test, device, ".bin")
+
+
 devices = get_test_devices()
 
 add_function_test(
@@ -507,6 +570,28 @@ add_function_test(
     "test_model_and_state_recorder_binary",
     test_model_and_state_recorder_binary,
     devices=devices,
+    check_output=False,  # Ignore "Please install 'psutil'" UserWarning
+)
+
+add_function_test(
+    TestRecorder,
+    "test_recorder_body_shapes_round_trip_json",
+    test_recorder_body_shapes_round_trip_json,
+    devices=["cpu"],
+)
+
+add_function_test(
+    TestRecorder,
+    "test_recorder_body_shapes_none_round_trip",
+    test_recorder_body_shapes_none_round_trip,
+    devices=["cpu"],
+)
+
+add_function_test(
+    TestRecorder,
+    "test_recorder_body_shapes_round_trip_binary",
+    test_recorder_body_shapes_round_trip_binary,
+    devices=["cpu"],
     check_output=False,  # Ignore "Please install 'psutil'" UserWarning
 )
 
