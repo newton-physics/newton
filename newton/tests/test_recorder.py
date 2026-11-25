@@ -441,6 +441,14 @@ def _test_recorder_body_shapes_round_trip(test: TestRecorder, device, file_exten
 
     try:
         recorder.save_recording(file_path)
+        if file_extension == ".json":
+            with open(file_path) as f:
+                saved = json.load(f)
+        else:
+            import cbor2  # noqa: PLC0415
+
+            with open(file_path, "rb") as f:
+                saved = cbor2.loads(f.read())
         loader = ViewerFile(file_path, auto_save=False)
         loader.load_recording()
         restored = newton.Model(device=device)
@@ -448,6 +456,9 @@ def _test_recorder_body_shapes_round_trip(test: TestRecorder, device, file_exten
     finally:
         os.remove(file_path)
 
+    # Older releases read body_shapes only as a plain dict.
+    test.assertEqual(saved["items"]["model"]["attributes"]["body_shapes"]["__type__"], "dict")
+    test.assertIs(type(restored.body_shapes), type(model.body_shapes))
     test.assertEqual(restored.body_shapes[-1], [0])
     test.assertEqual(restored.body_shapes[0], [1, 2])
     test.assertEqual(restored.body_shapes[1], [])

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, MutableMapping
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,9 @@ def _types_compatible(current, value) -> bool:
         return isinstance(value, np.ndarray) and value.dtype == current.dtype and value.ndim == current.ndim
     if isinstance(current, float) and isinstance(value, (int, float)) and not isinstance(value, bool):
         return True
+    if isinstance(current, Mapping) and not isinstance(current, MutableMapping):
+        # Readers of a read-only mapping can only use the Mapping interface, which any mapping offers.
+        return isinstance(value, Mapping)
     return isinstance(value, type(current))
 
 
