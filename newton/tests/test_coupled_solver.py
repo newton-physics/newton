@@ -3,6 +3,7 @@
 
 """Smoke tests for the coupled solver prototype."""
 
+import types
 import unittest
 from typing import ClassVar
 from unittest import mock
@@ -12,6 +13,7 @@ import warp as wp
 
 import newton
 from newton._src.geometry.flags import ParticleFlags, ShapeFlags
+from newton._src.sim.model import _BodyShapes
 from newton._src.solvers.coupled.interface import CouplingEndpointKind, CouplingInterface
 from newton._src.solvers.coupled.solver_coupled import _filter_soft_contacts_global_shape_ids_kernel
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
@@ -742,6 +744,29 @@ class TestModelView(unittest.TestCase):
         view = ModelView(self.model, "test")
         with self.assertRaisesRegex(TypeError, "body_count"):
             view.body_count = "two"
+
+    def test_setattr_accepts_any_mapping_for_body_shapes(self):
+        """Accept a dict as the override of the model's read-only ``body_shapes``, and leave the model unchanged."""
+        view = ModelView(self.model, "test")
+        override = {-1: [], 0: [1], 1: [0]}
+
+        view.body_shapes = override
+
+        self.assertIs(view.body_shapes, override)
+        self.assertEqual(self.model.body_shapes, {-1: [], 0: [0], 1: [1]})
+
+    def test_setattr_rejects_non_mapping_for_body_shapes(self):
+        """Reject an override of ``body_shapes`` that isn't a mapping, without naming a private type."""
+        view = ModelView(self.model, "test")
+        with self.assertRaisesRegex(TypeError, "override for 'body_shapes': expected Mapping, got list"):
+            view.body_shapes = [[0], [1]]
+
+    def test_setattr_requires_dict_for_assigned_body_shapes_dict(self):
+        """Keep requiring a dict as the override when the model holds a dict."""
+        self.model.body_shapes = {-1: [], 0: [0], 1: [1]}
+        view = ModelView(self.model, "test")
+        with self.assertRaisesRegex(TypeError, "override for 'body_shapes': expected dict, got mappingproxy"):
+            view.body_shapes = types.MappingProxyType({-1: [], 0: [1], 1: [0]})
 
     def test_setattr_allows_none_when_parent_is_array(self):
         view = ModelView(self.model, "test")
@@ -2639,6 +2664,7 @@ class TestSolverCoupledBasic(unittest.TestCase):
         self.assertEqual(view.shape_count, model.shape_count)
         np.testing.assert_allclose(view.body_mass.numpy(), model.body_mass.numpy()[2:3])
         np.testing.assert_array_equal(view.shape_body.numpy(), [-1, -1, 0])
+        self.assertIs(type(view.body_shapes), type(model.body_shapes))
         self.assertEqual(view.body_shapes, {-1: [], 0: [2]})
 
         self.assertEqual(view.particle_count, model.particle_count)
@@ -3268,6 +3294,245 @@ add_function_test(
     test_coupled_model_omits_rod_with_replaced_joint,
     devices=get_test_devices(),
 )
+
+
+class TestSolverCoupledBodyShapes(unittest.TestCase):
+    """Test the ``body_shapes`` that :class:`SolverCoupled` gives its entry views."""
+
+    def setUp(self):
+        world = newton.ModelBuilder()
+        body = world.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        world.add_shape_sphere(body=body, radius=0.1)
+        world.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+        world.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        builder.add_world(world)
+        builder.add_world(world)
+        builder.add_world(world)
+        builder.add_shape_box(body=-1, hx=0.1, hy=0.1, hz=0.1)
+
+        # World w holds body 2w, with shapes 2w + 1 and 2w + 2, and body 2w + 1, with none.
+        # Shapes 0 and 7 are static.
+        self.model = builder.finalize(device="cpu")
+
+    def test_one_world_entries_keep_their_bodies_and_static_shapes(self):
+        """List the static shapes, then the view's bodies under their view-local ids."""
+        coupled = SolverCoupled(
+            model=self.model,
+            entries=[
+                SolverCoupled.Entry(name="world_0", solver=SolverSemiImplicit, bodies=[0, 1]),
+                SolverCoupled.Entry(name="world_1", solver=SolverSemiImplicit, bodies=[2, 3]),
+                SolverCoupled.Entry(name="world_2", solver=SolverSemiImplicit, bodies=[4, 5]),
+            ],
+        )
+
+        body_shapes_0 = coupled.view("world_0").body_shapes
+        body_shapes_1 = coupled.view("world_1").body_shapes
+        body_shapes_2 = coupled.view("world_2").body_shapes
+
+        self.assertIs(type(body_shapes_0), _BodyShapes)
+        self.assertIs(type(body_shapes_1), _BodyShapes)
+        self.assertIs(type(body_shapes_2), _BodyShapes)
+        self.assertEqual(list(body_shapes_0.items()), [(-1, [0, 7]), (0, [1, 2]), (1, [])])
+        self.assertEqual(list(body_shapes_1.items()), [(-1, [0, 7]), (0, [3, 4]), (1, [])])
+        self.assertEqual(list(body_shapes_2.items()), [(-1, [0, 7]), (0, [5, 6]), (1, [])])
+
+    def test_entry_with_every_body_keeps_every_shape(self):
+        """List what the model lists for an entry that holds every body."""
+        coupled = SolverCoupled(
+            model=self.model,
+            entries=[SolverCoupled.Entry(name="all", solver=SolverSemiImplicit, bodies=[0, 1, 2, 3, 4, 5])],
+        )
+
+        body_shapes = coupled.view("all").body_shapes
+
+        self.assertIs(type(body_shapes), _BodyShapes)
+        self.assertEqual(
+            list(body_shapes.items()),
+            [(-1, [0, 7]), (0, [1, 2]), (1, []), (2, [3, 4]), (3, []), (4, [5, 6]), (5, [])],
+        )
+
+    def test_views_of_assigned_dict_own_their_lists(self):
+        """Give views of a dict assigned to the model a dict whose lists aren't the model's, or shared."""
+        world = newton.ModelBuilder()
+        body = world.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        world.add_shape_sphere(body=body, radius=0.1)
+        world.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        world.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder = newton.ModelBuilder()
+        builder.add_world(world)
+        builder.add_world(world)
+        # No shape is static, and only the first body of each world holds one.
+        model = builder.finalize(device="cpu")
+        model.body_shapes = {-1: [], 0: [0], 1: [], 2: [], 3: [1], 4: [], 5: []}
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="world_0", solver=SolverSemiImplicit, bodies=[0, 1, 2]),
+                SolverCoupled.Entry(name="world_1", solver=SolverSemiImplicit, bodies=[3, 4, 5]),
+            ],
+        )
+
+        body_shapes_0 = coupled.view("world_0").body_shapes
+        body_shapes_1 = coupled.view("world_1").body_shapes
+
+        self.assertIs(type(body_shapes_0), dict)
+        self.assertIs(type(body_shapes_1), dict)
+        self.assertEqual(list(body_shapes_0.items()), [(-1, []), (0, [0]), (1, []), (2, [])])
+        self.assertEqual(list(body_shapes_1.items()), [(-1, []), (0, [1]), (1, []), (2, [])])
+        self.assertIsNot(body_shapes_0[-1], model.body_shapes[-1])
+        self.assertIsNot(body_shapes_0[0], model.body_shapes[0])
+        self.assertIsNot(body_shapes_0[1], model.body_shapes[1])
+        self.assertIsNot(body_shapes_0[1], body_shapes_0[2])
+        self.assertIsNot(body_shapes_0[1], body_shapes_0[-1])
+        self.assertIsNot(body_shapes_0[-1], body_shapes_1[-1])
+        self.assertIsNot(body_shapes_0[1], body_shapes_1[1])
+
+    def test_keys_missing_from_assigned_dict_have_no_shapes(self):
+        """Give an empty list to a body, and to the static key, that a dict assigned to the model leaves out."""
+        self.model.body_shapes = {0: [1, 2], 1: [], 3: [], 4: [5, 6], 5: []}
+        coupled = SolverCoupled(
+            model=self.model,
+            entries=[
+                SolverCoupled.Entry(name="world_0", solver=SolverSemiImplicit, bodies=[0, 1]),
+                SolverCoupled.Entry(name="world_1", solver=SolverSemiImplicit, bodies=[2, 3]),
+                SolverCoupled.Entry(name="world_2", solver=SolverSemiImplicit, bodies=[4, 5]),
+            ],
+        )
+
+        body_shapes_0 = coupled.view("world_0").body_shapes
+        body_shapes_1 = coupled.view("world_1").body_shapes
+
+        self.assertEqual(list(body_shapes_0.items()), [(-1, []), (0, [1, 2]), (1, [])])
+        self.assertEqual(list(body_shapes_1.items()), [(-1, []), (0, []), (1, [])])
+
+    def test_shapes_keep_the_order_of_assigned_dict(self):
+        """Keep the order of each list of a dict assigned to the model, and order the keys by the view's bodies."""
+        self.model.body_shapes = {5: [], 4: [6, 5], 3: [], 2: [4, 3], -1: [7, 0], 1: [], 0: [2, 1]}
+        coupled = SolverCoupled(
+            model=self.model,
+            entries=[
+                SolverCoupled.Entry(name="world_0", solver=SolverSemiImplicit, bodies=[0, 1]),
+                SolverCoupled.Entry(name="world_1", solver=SolverSemiImplicit, bodies=[2, 3]),
+                SolverCoupled.Entry(name="world_2", solver=SolverSemiImplicit, bodies=[4, 5]),
+            ],
+        )
+
+        body_shapes_1 = coupled.view("world_1").body_shapes
+        body_shapes_2 = coupled.view("world_2").body_shapes
+
+        self.assertEqual(list(body_shapes_1.items()), [(-1, [7, 0]), (0, [4, 3]), (1, [])])
+        self.assertEqual(list(body_shapes_2.items()), [(-1, [7, 0]), (0, [6, 5]), (1, [])])
+
+    def test_keys_follow_view_body_order_when_it_is_not_ascending(self):
+        """Order the keys by view-local body id in a view that reorders the model's bodies."""
+        builder = newton.ModelBuilder()
+        inertia = wp.mat33(np.eye(3))
+        builder.add_ground_plane()
+        hub = builder.add_link(mass=1.0, inertia=inertia)
+        arm_upper = builder.add_link(mass=1.0, inertia=inertia)
+        arm_side = builder.add_link(mass=1.0, inertia=inertia)
+        arm_lower = builder.add_link(mass=1.0, inertia=inertia)
+        # Shape 0 is the ground. The hub holds shape 1, arm_upper 2 and 3, arm_side 4, and arm_lower 5 to 7.
+        builder.add_shape_sphere(body=hub, radius=0.1)
+        builder.add_shape_sphere(body=arm_upper, radius=0.1)
+        builder.add_shape_sphere(body=arm_upper, radius=0.1)
+        builder.add_shape_sphere(body=arm_side, radius=0.1)
+        builder.add_shape_sphere(body=arm_lower, radius=0.1)
+        builder.add_shape_sphere(body=arm_lower, radius=0.1)
+        builder.add_shape_sphere(body=arm_lower, radius=0.1)
+        root = builder.add_joint_free(hub)
+        shoulder = builder.add_joint_revolute(hub, arm_upper, axis=(0.0, 1.0, 0.0))
+        side = builder.add_joint_revolute(hub, arm_side, axis=(1.0, 0.0, 0.0))
+        elbow = builder.add_joint_revolute(arm_upper, arm_lower, axis=(0.0, 1.0, 0.0))
+        builder.add_articulation([root, shoulder, side, elbow])
+        model = builder.finalize(device="cpu")
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="hub", solver=SolverSemiImplicit, bodies=[hub], joints=[root, side]),
+                SolverCoupled.Entry(
+                    name="arms", solver=SolverFeatherstone, bodies=[arm_upper, arm_side, arm_lower], joints=[elbow]
+                ),
+            ],
+        )
+
+        body_shapes = coupled.view("arms").body_shapes
+
+        # The view lists arm_lower right after its parent arm_upper, so before arm_side.
+        np.testing.assert_array_equal(
+            coupled._entries["arms"].body_local_to_global.numpy(), [arm_upper, arm_lower, arm_side]
+        )
+        self.assertEqual(list(body_shapes.items()), [(-1, [0]), (0, [2, 3]), (1, [5, 6, 7]), (2, [4])])
+
+    def test_numpy_shape_ids_become_python_integers(self):
+        """Convert NumPy shape ids in a dict assigned to the model to Python integers."""
+        self.model.body_shapes = {
+            -1: [np.int32(0), np.int32(7)],
+            0: [1, 2],
+            1: [],
+            2: [np.int32(3), np.int32(4)],
+            3: [],
+            4: [5, 6],
+            5: [],
+        }
+        coupled = SolverCoupled(
+            model=self.model,
+            entries=[SolverCoupled.Entry(name="world_1", solver=SolverSemiImplicit, bodies=[2, 3])],
+        )
+
+        body_shapes = coupled.view("world_1").body_shapes
+
+        self.assertEqual(list(body_shapes.items()), [(-1, [0, 7]), (0, [3, 4]), (1, [])])
+        self.assertIs(type(body_shapes[-1][0]), int)
+        self.assertIs(type(body_shapes[-1][1]), int)
+        self.assertIs(type(body_shapes[0][0]), int)
+        self.assertIs(type(body_shapes[0][1]), int)
+
+    def test_entry_reads_assigned_read_only_mapping(self):
+        """Build the view from a read-only mapping assigned to the model."""
+        self.model.body_shapes = types.MappingProxyType(
+            {-1: [0, 7], 0: [1, 2], 1: [], 2: [4, 3], 3: [], 4: [5, 6], 5: []}
+        )
+        coupled = SolverCoupled(
+            model=self.model,
+            entries=[SolverCoupled.Entry(name="world_1", solver=SolverSemiImplicit, bodies=[2, 3])],
+        )
+
+        body_shapes = coupled.view("world_1").body_shapes
+
+        self.assertEqual(list(body_shapes.items()), [(-1, [0, 7]), (0, [4, 3]), (1, [])])
+
+    def test_entry_listing_shapes_keeps_only_listed_static_shapes(self):
+        """Drop the static shapes that an entry listing its shapes leaves out."""
+        coupled = SolverCoupled(
+            model=self.model,
+            entries=[SolverCoupled.Entry(name="world_1", solver=SolverSemiImplicit, bodies=[2, 3], shapes=[7])],
+        )
+
+        body_shapes = coupled.view("world_1").body_shapes
+
+        self.assertEqual(list(body_shapes.items()), [(-1, [7]), (0, [3, 4]), (1, [])])
+
+    def test_uncompacted_entry_keeps_every_body_and_only_visible_shapes(self):
+        """List every body, with only the shapes the entry sees, in a view that keeps the model's layout."""
+        # Shape 3 is on body 2, which the entry doesn't hold, so its view can't be compacted.
+        coupled = SolverCoupled(
+            model=self.model,
+            entries=[SolverCoupled.Entry(name="world_0", solver=SolverSemiImplicit, bodies=[0, 1], shapes=[3])],
+        )
+
+        view = coupled.view("world_0")
+        body_shapes = view.body_shapes
+
+        self.assertEqual(view.body_count, 6)
+        self.assertIs(type(body_shapes), _BodyShapes)
+        self.assertEqual(
+            list(body_shapes.items()),
+            [(-1, []), (0, [1, 2]), (1, []), (2, [3]), (3, []), (4, []), (5, [])],
+        )
 
 
 class TestSolverMuJoCoCouplingHooks(unittest.TestCase):

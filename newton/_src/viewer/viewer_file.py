@@ -20,6 +20,7 @@ from ..geometry import Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh
 from ..geometry.materials import MaterialPairProperties
 from ..sim import Model, ModelFlags, State
+from ..sim.model import _BodyShapes
 from ..sim.shape_contact_pairs import _ShapeContactPairs
 from .viewer import ViewerBase
 
@@ -499,6 +500,10 @@ def serialize(obj, callback, _visited=None, _path="", format_type="json", cache:
                 attributes["deformable_visual_meshes"] = attributes.pop("_deformable_visual_meshes", ())
                 attributes["deformable_visual_mesh_count"] = len(attributes["deformable_visual_meshes"])
                 attributes.pop("_deformable_visual_skin_batches", None)
+                # Record a plain dict, which every release reads.
+                body_shapes = attributes.get("body_shapes")
+                if isinstance(body_shapes, Mapping) and type(body_shapes) is not dict:
+                    attributes["body_shapes"] = dict(body_shapes.items())
             elif isinstance(obj, Model.AttributeNamespace):
                 # Runtime compatibility hooks are not model state; record the canonical arrays instead.
                 attributes = {name: value for name, value in attributes.items() if name != "_deprecated_aliases"}
@@ -756,7 +761,10 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
 
         if target_is_model and attr_name == "body_shapes" and source_value is not None:
             # Recordings store mapping keys as strings.
-            target_obj.body_shapes = {int(body): list(shapes) for body, shapes in source_value.items()}
+            rows = {int(body): shapes for body, shapes in source_value.items()}
+            # Size the packed mapping from the body count, never from a recorded key.
+            body_count = source_dict.get("body_count")
+            target_obj.body_shapes = rows if body_count is None else _BodyShapes.from_rows(rows, body_count)
             continue
 
         if target_is_model and attr_name.removeprefix("_") in {

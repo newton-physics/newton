@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, MutableMapping
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +33,14 @@ def _types_compatible(current, value) -> bool:
         return isinstance(value, np.ndarray) and value.dtype == current.dtype and value.ndim == current.ndim
     if isinstance(current, float) and isinstance(value, (int, float)) and not isinstance(value, bool):
         return True
+    if _is_read_only_mapping(current):
+        # Readers of a read-only mapping can only use the Mapping interface, which any mapping offers.
+        return isinstance(value, Mapping)
     return isinstance(value, type(current))
+
+
+def _is_read_only_mapping(value) -> bool:
+    return isinstance(value, Mapping) and not isinstance(value, MutableMapping)
 
 
 def _type_summary(value) -> str:
@@ -149,9 +157,9 @@ class ModelView:
                 )
             current = getattr(parent, name)
             if current is not None and value is not None and not _types_compatible(current, value):
+                expected = "Mapping" if _is_read_only_mapping(current) else _type_summary(current)
                 raise TypeError(
-                    f"ModelView {self.name!r} override for {name!r}: expected "
-                    f"{_type_summary(current)}, got {_type_summary(value)}"
+                    f"ModelView {self.name!r} override for {name!r}: expected {expected}, got {_type_summary(value)}"
                 )
         if name.endswith("_count") or name == "shape_contact_pairs":
             object.__getattribute__(self, "_cache").clear()
