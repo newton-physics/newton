@@ -738,6 +738,11 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
         if target_is_model and attr_name == "deformable_visual_mesh_count":
             continue  # derived from the meshes the model ends up with
 
+        if target_is_model and attr_name == "body_shapes" and source_value is not None:
+            # Recordings store mapping keys as strings.
+            target_obj.body_shapes = {int(body): list(shapes) for body, shapes in source_value.items()}
+            continue
+
         if target_is_model and attr_name.removeprefix("_") in {
             "mesh_edge_indices",
             "mesh_edge_centers",
