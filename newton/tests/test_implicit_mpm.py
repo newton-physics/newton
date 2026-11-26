@@ -1816,6 +1816,38 @@ def test_shape_adhesion_attribute(test, device):
     test.assertGreater(mean_vy[1], mean_vy[0] + 0.1)
 
 
+def test_convex_hull_collider_matches_mesh_collider(test, device):
+    """Verify a convex-hull shape collides exactly like the same shape typed as a triangle mesh."""
+    box = newton.Mesh.create_box(
+        0.5, 0.5, 0.5, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+    )
+    config = _make_mpm_config()
+    config.max_iterations = 50
+
+    def run(add_collider):
+        # particles resting on the top face of a static box, released under gravity
+        builder = _make_mpm_particle_builder()
+        if add_collider is not None:
+            add_collider(builder, -1, xform=wp.transform(wp.vec3(0.05, -0.5, 0.05), wp.quat_identity()), mesh=box)
+        model = builder.finalize(device=device)
+        solver, state = _step_mpm(model, config, step_count=10)
+        meshes = [mesh for mesh in solver._mpm_model._collider_meshes if mesh is not None]
+        return meshes, state.particle_q.numpy(), state.particle_qd.numpy()
+
+    mesh_colliders, mesh_q, mesh_qd = run(newton.ModelBuilder.add_shape_mesh)
+    hull_colliders, hull_q, hull_qd = run(newton.ModelBuilder.add_shape_convex_hull)
+    _, _, free_qd = run(None)
+
+    test.assertEqual(len(mesh_colliders), 1)
+    test.assertEqual(len(hull_colliders), 1)
+    np.testing.assert_array_equal(hull_colliders[0].points.numpy(), mesh_colliders[0].points.numpy())
+    np.testing.assert_array_equal(hull_colliders[0].indices.numpy(), mesh_colliders[0].indices.numpy())
+    np.testing.assert_allclose(hull_q, mesh_q, rtol=0.0, atol=1.0e-6)
+    np.testing.assert_allclose(hull_qd, mesh_qd, rtol=0.0, atol=1.0e-6)
+    # the collider holds the particles, so the comparison above is not one of two free falls
+    test.assertGreater(mesh_qd[:, 1].mean(), free_qd[:, 1].mean() + 0.1)
+
+
 def test_collider_face_materials(test, device):
     """Verify per-face material views of a mesh collider are writable and queried by the SDF."""
     model = _make_mpm_particle_builder().finalize(device=device)
@@ -3509,6 +3541,13 @@ add_function_test(
     TestImplicitMPM,
     "test_shape_adhesion_attribute",
     test_shape_adhesion_attribute,
+    devices=basic_devices,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_convex_hull_collider_matches_mesh_collider",
+    test_convex_hull_collider_matches_mesh_collider,
     devices=basic_devices,
 )
 

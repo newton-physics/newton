@@ -91,7 +91,7 @@ def _get_shape_mesh(
     """Get a shape mesh from a model. With ``closed_planes``, planes become slabs below their surface, as deep as
     they are wide, so that winding numbers classify the half-space below them as inside."""
 
-    if geo_type == newton.GeoType.MESH:
+    if geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH):
         src_mesh = model.shape_source[shape_id]
         vertices = src_mesh.vertices * np.array(geo_scale)
         indices = src_mesh.indices

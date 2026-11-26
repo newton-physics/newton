@@ -1,0 +1,1 @@
+Accept convex-hull shapes (`GeoType.CONVEX_MESH`) as `SolverImplicitMPM` colliders. A convex hull collides by the triangles of its source mesh, like the same shape typed `GeoType.MESH`, instead of raising `NotImplementedError`.
