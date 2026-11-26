@@ -33,38 +33,46 @@ doing useful work. Time is usually lost in one of three ways:
 How to use this guide
 ^^^^^^^^^^^^^^^^^^^^^
 
-On a first read, go through the sections in order: measure a baseline, find
-the bottleneck, then fix it. Later, jump in from the table in
+On a first read, go through the sections in order: time a baseline, profile
+to find the bottleneck, then fix it. Later, jump in from the table in
 :ref:`performance-profiling`, which maps what you see in a profiler to the
 section that addresses it. This guide covers Newton-level settings. For
 writing fast custom kernels, see Warp's `performance guide
 <https://nvidia.github.io/warp/stable/user_guide/execution_and_performance.html>`__.
 
-Quick wins
-^^^^^^^^^^
-
-These changes help most scenes and do not affect the physics:
-
-- Run without rendering when measuring stepping, for example with
-  ``--viewer null``.
-- Disable Warp debug mode and CUDA error verification. See
-  :ref:`performance-debug-settings`.
-- Capture the whole frame in a CUDA graph. See :ref:`performance-graph-capture`.
-- Keep per-step data on the device. Anything that copies data to the host
-  inside the simulation loop, such as ``array.numpy()``, ``tensor.item()``, or contact
-  visualization, stalls the GPU. See :ref:`performance-host-sync`.
-- If the workload benefits from many independent copies of a scene, such as
-  reinforcement learning environments or parameter sweeps, simulate them as
-  worlds in one model with :meth:`ModelBuilder.replicate`. See
-  :ref:`performance-multiple-worlds`.
-
 .. _performance-benchmarking:
 
-Benchmark the workload
-----------------------
+Benchmarking
+------------
 
-Start by measuring a baseline. Every later change is judged against it, for
-both speed and accuracy.
+Benchmarking answers four questions, each with its own tool:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 30 30
+
+   * - Question
+     - Tool
+     - Section
+   * - Is a change faster, and is the result still accurate?
+     - Wall-clock timing of the step loop
+     - `Time the workload`_
+   * - Where does a frame spend its time?
+     - Nsight Systems timeline
+     - `Profile the timeline`_
+   * - Why is one kernel slow?
+     - Nsight Compute
+     - `Profile a kernel`_
+   * - Did upgrading Newton make the workload slower?
+     - Newton's ASV benchmark suite
+     - `Compare Newton versions`_
+
+Start by timing the workload to get a baseline. Every later change is judged
+against it, for both speed and accuracy. Profile when the timing shows a
+problem and you need to know its cause, then time again to confirm the fix.
+
+Choose an accuracy metric
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Speed and accuracy are linked. Fewer substeps, less frequent collision
 detection, and simpler geometry all make a step cheaper, and all can change
@@ -72,44 +80,10 @@ the simulated result. A speedup only counts if the simulation still does what
 the task requires. Before you optimize, choose an accuracy metric, such as
 tracking error, penetration depth, or force balance, and a tolerance for it.
 For solver tuning, increase substeps or iterations until the metric
-converges and use that run as the reference. :ref:`Simulation Tuning`
-explains how to choose one.
-
-The command below runs an example headless and reports frames per second after
-warm-up. It stops after 10 measured seconds or 1000 total frames, including
-warm-up, whichever comes first.
-
-.. code-block:: console
-
-    uv run -m newton.examples basic_shapes --benchmark 10 --num-frames 1000
-
-The example synchronizes after each measured frame. That adds a host wait and
-prevents the host from submitting the next frame while the GPU finishes the
-current one, so timing a batch of frames can give a different throughput,
-especially for small workloads. Use the same synchronization policy for every
-run you compare.
-
-To time your own loop:
-
-1. Warm up the simulation, and replay any captured graph once. The first steps
-   compile kernels and allocate memory, which you do not want in a
-   steady-state measurement.
-2. Synchronize the device, start the timer, run a batch of frames, and
-   synchronize again before stopping the timer. Kernel launches return before
-   the GPU finishes, so without the final synchronization the timer only
-   measures how long it took to queue the work.
-3. Report startup and steady-state timing separately.
-4. Repeat the measurement and report how much it varies.
-5. Change one setting at a time.
-
-Compare runs over the same simulated duration, and check for non-finite state
-and buffer overflow before accepting a speedup. Record the hardware and
-software versions, world count, timestep, substeps, collision refresh
-frequency, solver settings, and whether the run includes rendering, sensors,
-controls, or resets. Report the accuracy metric with the timings.
-
-To track regressions in Newton itself, use the ASV suite described in the
-:doc:`development guide </guide/development>`.
+converges and use that run as the reference. Matching the reference is not
+enough on its own: also check that quantities such as actuator loads or
+impact forces stay within what the real system can withstand.
+:ref:`Simulation Tuning` explains how to choose a metric.
 
 .. _performance-debug-settings:
 
@@ -117,31 +91,74 @@ Disable debug and gradient overhead
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Warp's debug-mode compilation and CUDA error verification add checks to every
-launch. Turn them off before timing. See Warp's `debugging guide
+launch. Turn them off before timing or profiling. See Warp's `debugging guide
 <https://nvidia.github.io/warp/stable/user_guide/debugging.html>`__.
 
-Gradient support also costs memory and time, so enable it only when you
-need it. Use ``ModelBuilder.finalize(requires_grad=True)`` when
-differentiating through the simulation. By default, :class:`CollisionPipeline`
-inherits this setting for its soft contacts. For rigid-contact gradients, call
-:func:`eval_rigid_contact_kinematics` explicitly and include that work in the
-benchmark. See :ref:`Differentiable Contacts`.
+Newton models are built without gradient support by default. Keep that
+default unless the task differentiates through the simulation, because
+gradient support adds memory and time to every step. If the task needs
+gradients, see :ref:`Differentiability` and benchmark with them enabled.
 
-For custom kernels that never need gradients, set ``enable_backward=False``
-per kernel or module. Leave the global ``warp.config.enable_backward`` enabled,
-because some Newton features use gradients during forward simulation. See
-Warp's `module settings
+Warp, unlike Newton, compiles a backward version of every kernel by default.
+For your own kernels that never need gradients, set ``enable_backward=False``
+per kernel or module, which shortens compilation. Set it per kernel or module
+rather than through the global ``warp.config.enable_backward``, because some
+Newton features still require gradients during forward simulation. See Warp's `module
+settings
 <https://nvidia.github.io/warp/stable/user_guide/configuration.html#module-settings>`__.
+
+Time the workload
+^^^^^^^^^^^^^^^^^
+
+To time your step loop:
+
+1. Warm up the simulation, and replay any captured graph once. The first steps
+   compile kernels and allocate memory, which you do not want in a
+   steady-state measurement.
+2. Synchronize the device, start the timer, run a batch of frames, and
+   synchronize again before stopping the timer. Kernel launches return before
+   the GPU finishes, so without the final synchronization the timer only
+   measures how long it took to queue the work. Do not time sections
+   inside the batch with host timers. Each inner timer needs its own
+   synchronization, which stalls the host and changes the timing of the
+   batch around it. To see where time goes within a frame, use a profiler
+   as described in `Profile the timeline`_.
+3. Report startup and steady-state timing separately.
+4. Repeat the measurement and report how much it varies.
+5. Change one setting at a time.
+
+Report latency in milliseconds per frame and throughput in world-steps per
+second. A world-step is one physics substep in one world, so for a fixed
+substep count and world count, throughput is
+``frames × substeps per frame × worlds / elapsed seconds``. Throughput lets
+you compare runs with different world counts.
+
+A faster run is only a speedup if the simulation still behaves. A run that
+blows up to NaN, or drops contacts because a buffer overflowed, can look
+faster because it is doing less work. Before you trust a new number, check
+the final state and the buffer capacities (see
+:ref:`performance-buffer-capacity`), and compare your accuracy metric
+against the baseline.
+
+For a quick check of an installation or a known workload, the built-in
+examples report headless frames per second after warm-up:
+
+.. code-block:: console
+
+    uv run -m newton.examples basic_shapes --benchmark 10 --num-frames 1000
+
+The examples synchronize after every frame, so their numbers are not directly
+comparable with a loop timed as above.
 
 .. _performance-profiling:
 
-Find the bottleneck
--------------------
+Profile the timeline
+^^^^^^^^^^^^^^^^^^^^
 
 A timeline profiler shows whether the GPU is busy, idle, or waiting on the CPU,
-which tells you which of the three causes in `Where the time goes`_ applies.
-Use Nsight Systems, and pass ``--viewer null`` to measure stepping without
-rendering:
+so you can tell which of the three causes in `Where the time goes`_ applies.
+Use Nsight Systems. Optionally, pass ``--viewer null`` to keep rendering out
+of the timeline and profile simulation stepping alone:
 
 .. code-block:: console
 
@@ -152,6 +169,8 @@ Inspect the gaps in the steady-state GPU timeline and the corresponding CUDA
 API calls. To record only the steps after warm-up, limit the profiler capture
 range as described in Warp's `profiling guide
 <https://nvidia.github.io/warp/stable/user_guide/execution_and_performance/profiling.html#limiting-the-profiler-capture-range>`__.
+For a general introduction to the tool, see the `Nsight Systems User Guide
+<https://docs.nvidia.com/nsight-systems/UserGuide/index.html>`__.
 
 .. list-table::
    :header-rows: 1
@@ -167,16 +186,18 @@ range as described in Warp's `profiling guide
    * - Collision or solver work dominates
      - :ref:`Check buffer capacity <performance-buffer-capacity>`, then
        :ref:`reduce collision or solver work <performance-tradeoffs>`.
-   * - Throughput levels off as you add worlds
-     - Compare :ref:`throughput, latency, and memory <performance-multiple-worlds>`
-       across world counts.
 
 To label regions of your own code on the timeline, use
-:class:`warp.ScopedTimer` with ``use_nvtx=True``.
+:class:`warp.ScopedTimer` with ``use_nvtx=True``, as shown in Warp's
+`ScopedTimer documentation
+<https://nvidia.github.io/warp/stable/user_guide/execution_and_performance/profiling.html#scopedtimer>`__.
 
 Graph-level tracing gives whole-frame timing. To rank individual kernels inside
 a captured frame, collect a separate trace with ``--cuda-graph-trace=node``.
 Keep the two traces apart, because tracing each node adds overhead.
+
+Profile a kernel
+^^^^^^^^^^^^^^^^
 
 Once the timeline points to an expensive kernel, use Nsight Compute to profile
 a matching CUDA graph node. Replace ``KERNEL_NAME`` with the name from the
@@ -189,14 +210,52 @@ launch.
         --launch-skip 10 --launch-count 1 -o h1-kernel \
         uv run -m newton.examples robot_h1 --viewer null --num-frames 300
 
-Open ``h1-kernel.ncu-rep`` and compare compute and memory throughput in the
-GPU Speed of Light Throughput section. The resource closer to saturation is
-the one limiting the kernel.
+Open ``h1-kernel.ncu-rep`` in the Nsight Compute UI and start with these
+sections:
+
+- **GPU Speed Of Light Throughput** compares the kernel's compute and memory
+  throughput with the hardware peak. If one of them is close to the peak, the
+  kernel is compute-bound or memory-bound, and reducing that kind of work helps
+  most. If both are low, the kernel is limited by latency or does not have
+  enough parallel work.
+- **Launch Statistics** reports the grid size and *Waves Per SM*. Fewer than
+  one wave means the launch leaves part of the GPU idle. Kernels that launch
+  one thread per world, body, or contact can then often handle more worlds
+  with little increase in kernel time.
+- **Occupancy** shows how many warps each SM keeps in flight, and whether
+  registers or shared memory limit that number. Low occupancy limits how well
+  the kernel hides memory latency.
+
+These metrics describe one kernel. To find out how far the whole step scales,
+measure it at several world counts as described in
+:ref:`performance-multiple-worlds`.
+
+To map metrics back to lines of kernel source, compile with
+``wp.config.lineinfo = True``. Warp's `Nsight Compute profiling guide
+<https://nvidia.github.io/warp/stable/user_guide/execution_and_performance/profiling.html#nsight-compute-profiling>`__
+covers this and walks through a complete example.
+
+Compare Newton versions
+^^^^^^^^^^^^^^^^^^^^^^^
+
+If a workload runs slower after upgrading Newton, check whether the
+regression shows up in Newton's airspeed velocity (ASV) benchmark suite,
+described in the :doc:`development guide </guide/development>`. To compare
+two releases, run the suite against both from the repository root:
+
+.. code-block:: console
+
+    uvx --with virtualenv asv continuous --launch-method spawn v1.7.0 v1.8.0
+
+If the suite does not show the regression, consider opening a `GitHub issue
+<https://github.com/newton-physics/newton/issues>`__. Include a minimal
+script that reproduces it, timings from both versions measured as described
+in `Time the workload`_, and your hardware, driver, and Warp versions.
 
 .. _performance-graph-capture:
 
-Capture a simulation frame
---------------------------
+Reduce Python launch overhead
+-----------------------------
 
 Each kernel launch from Python costs a few microseconds of CPU time. A frame
 with several substeps can launch hundreds of kernels, and for small or
@@ -204,15 +263,15 @@ medium scenes the GPU finishes each one faster than Python can launch the
 next. A CUDA graph records the frame's launches once and replays them with a
 single host call, which removes that overhead.
 
+Capture a simulation frame
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
 Capture the full frame with :class:`warp.ScopedCapture`, including collision
 detection, control updates, and device-side metrics, and replay it with
 :func:`warp.capture_launch`. Before capturing, allocate buffers and run one
 eager warm-up frame, so that first-step allocation and initialization happen
 outside the graph. Keep the captured arrays, contacts, and solver alive for as
 long as you replay the graph.
-
-Simulation loop
-^^^^^^^^^^^^^^^
 
 The loop below takes a finalized :class:`Model`. It uses
 :class:`~solvers.SolverSemiImplicit`, captures a full frame on CUDA, and steps
@@ -395,18 +454,20 @@ Reading data back to the host, for example with ``array.numpy()``, PyTorch
 finished all queued work. The GPU then sits idle while the CPU catches up and
 launches the next step. Host reads also cannot run inside a CUDA graph.
 
-- If a kernel processes only active contacts, launch it over the buffer
-  capacity and check the contact count on the device instead of reading the
-  count on the host.
+Process per-step data where it lives. Write custom per-step logic, such as
+filtering contacts, computing rewards, or applying controls, as Warp kernels,
+or as PyTorch or JAX operations on zero-copy views from :func:`warp.to_torch`
+or :func:`warp.to_jax`, rather than as Python code on host copies of the
+arrays. Read results on the host only when the application needs them. For
+example:
+
 - Accumulate metrics and peak counts on the device, and read them
   periodically or at the end of the run.
 - Use host-side setters such as :meth:`Model.set_gravity` only for setup or
   occasional edits.
-
-Rendering can also read from the device. Render once per frame, not once per
-substep. Drawing contacts with :meth:`~viewer.ViewerBase.log_contacts` reads
-the contact count on the host. For many worlds, display a subset with
-:meth:`~viewer.ViewerBase.set_visible_worlds`. See :ref:`choosing-a-viewer`.
+- Drawing contacts with :meth:`~viewer.ViewerBase.log_contacts` reads the
+  contact count on the host, so enable it only when you need to inspect
+  contacts.
 
 .. _performance-buffer-capacity:
 
@@ -421,20 +482,34 @@ over the full capacity rather than only the active entries.
 
 Measure peak buffer use at the intended world count in a scene that exercises
 the expected load. Start with enough capacity to avoid overflow, then size each
-buffer for the measured peak plus a margin. Repeat the check when the scene,
-world count, or contact settings change.
+buffer for the measured peak plus a margin. Track ``rigid_contact_count`` and
+``soft_contact_count`` on :class:`Contacts` as a running maximum on the device
+(see :ref:`performance-host-sync`). Repeat the check when the scene, world
+count, or contact settings change.
 
-Keep ``verify_buffers=True`` while testing :class:`CollisionPipeline`
-capacities. It checks rigid narrow-phase overflow, including intermediate
-buffers. Check ``soft_contact_count`` against ``soft_contact_max`` separately,
-because ordinary particle soft contacts can overflow without a warning. Use the
-solver's diagnostics to check constraint capacity.
+Set the total capacities with the ``rigid_contact_max`` and
+``soft_contact_max`` arguments of :class:`CollisionPipeline`.
+:ref:`Convex Primitive Contacts` explains how the defaults are estimated. Keep
+``verify_buffers=True`` while testing capacities. It warns when the rigid
+narrow phase overflows, including its intermediate buffers. Ordinary particle
+soft contacts can overflow without a warning, so compare the peak
+``soft_contact_count`` with ``soft_contact_max`` yourself.
+
+Some features and solvers have their own buffers and diagnostics:
+
+- Mesh soft contacts: :ref:`full-surface-mesh-contact-costs`.
+- Hydroelastic contacts: ``buffer_fraction`` in :ref:`Hydroelastic Contacts`.
+- :class:`~solvers.SolverMuJoCo`: ``nconmax`` and ``njmax`` in
+  :ref:`Tuning MuJoCo`, and the device-side overflow flags in
+  :ref:`mujoco_overflow_observable`.
+- :class:`~solvers.SolverVBD`: per-body contact buffers in
+  :ref:`vbd-contact-buffers`.
 
 :class:`CollisionPipeline` contact capacities are totals across worlds.
 With :class:`~solvers.SolverMuJoCo` on the MuJoCo Warp backend, ``njmax``
 limits constraints per world and ``naconmax`` is the shared runtime contact
 capacity. Size shared buffers for the combined peak across worlds and per-world
-limits for the busiest world. See :ref:`mujoco_overflow_observable`.
+limits for the busiest world.
 
 .. _performance-tradeoffs:
 
@@ -479,12 +554,6 @@ graph replay.
      - Measure the speedup in a representative scene and check that bodies
        wake when needed. See :ref:`MuJoCo sleeping <mujoco-sleeping>`.
 
-A stable simulation is not necessarily a realistic one. Set task-specific
-physical limits, such as actuator loads or impact forces the real robot can
-withstand. End an episode when it exceeds those limits and record it as a
-failure. A smaller timestep can improve numerical stability without bringing
-the trajectory within the robot's operating limits.
-
 For the order in which to change these settings, see :ref:`Simulation Tuning`.
 
 .. _performance-multiple-worlds:
@@ -499,16 +568,25 @@ build any needed SDFs before replication so the copies share the results.
 Batch per-world updates in device kernels and use :ref:`Per-world reset masks`
 to reset selected worlds.
 
-Adding worlds raises throughput until the GPU is saturated. Past that point,
-each frame simply takes longer. At several world counts, measure throughput
-in world-steps per second, latency in milliseconds per frame, and peak memory.
-A world-step is one physics substep in one world. For a fixed substep count
-and world count, throughput is
-``frames × substeps per frame × worlds / elapsed seconds``. Choose the world
-count that meets the application's throughput, latency, and memory needs.
+A single small world rarely keeps a GPU fully utilized. Until the GPU is
+saturated, extra worlds add little to the latency, so throughput rises almost
+in step with the world count. Once it is saturated, latency grows with every
+added world and throughput plateaus.
 
-A model and solver run on a single device. For multiple GPUs, run one
-simulation per device.
+At several world counts, measure throughput and latency as described in
+`Time the workload`_, along with peak memory. Choose the world count that
+meets the application's throughput, latency, and memory needs.
+
+Newton does not split a simulation across GPUs: each model and its solver
+live on one device. To use several GPUs, build a separate model and solver on
+each device and divide the worlds among them.
+
+.. tip::
+
+   Rendering cost also grows with the world count, because the viewer copies
+   and draws every visible world each frame. When you need to watch a large
+   batch, render a subset with :meth:`~viewer.ViewerBase.set_visible_worlds`.
+   See :ref:`choosing-a-viewer`.
 
 Further reading
 ---------------
