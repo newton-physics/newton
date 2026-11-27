@@ -21,6 +21,7 @@ Newton Physics
    guide/diagnostics
    guide/performance
    guide/tutorials
+   FAQ <faq>
    Development <guide/development>
    Source Code Guidelines <guide/source_code_guidelines>
    Review Guidelines <guide/review_guidelines>
@@ -79,7 +80,6 @@ Newton Physics
    :hidden:
    :caption: Further Reading
 
-   FAQ <faq>
    Massless Routed Tendons <tendons>
    Migration Guide <migration>
    Isaac Lab <lab/isaac-lab>

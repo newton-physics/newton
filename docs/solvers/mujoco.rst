@@ -592,6 +592,8 @@ torsional and rolling rows share the same per-contact ``solreffriction`` and
 MuJoCo scales their regularization by the corresponding friction-coefficient
 ratios, so their effective damping deviates from ``kf`` accordingly.
 
+.. _mujoco-actuators:
+
 Actuators
 ---------
 
@@ -1536,6 +1538,8 @@ that shape's mode does not enable torsional friction. To avoid this, set
 one of its shapes enables it.
 
 
+.. _mujoco-unsupported-features:
+
 Unsupported MuJoCo features
 ---------------------------
 
@@ -1571,6 +1575,8 @@ see `Caveats`_ below for collision-radius, convex-hull fallback, and
 velocity limits; and the unsupported rows in `Joint types`_ and
 `Geometry types`_.
 
+
+.. _mujoco-caveats:
 
 Caveats
 -------
