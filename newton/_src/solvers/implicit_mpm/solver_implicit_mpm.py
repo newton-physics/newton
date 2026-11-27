@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import operator
 import re
@@ -1111,7 +1112,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """
         air_drag: float = 1.0
         """Numerical drag for the background air."""
-        enable_compliance: bool = True
+        enable_compliance: bool = dataclasses.field(default=True, kw_only=True)
         """Build the elasticity system for compliant particles (``mpm:young_modulus`` below 1e12 Pa).
 
         The system is assembled only in steps where an active particle is
