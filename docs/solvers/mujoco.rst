@@ -1083,8 +1083,19 @@ forces; slow creep remains possible below the friction limit and can depend
 on contact subdivision.
 
 Backend contact frames have scaled tangent rows and compensating friction
-coefficients. Newton reports forces in world coordinates. Raw MuJoCo sensors
-and viewers that assume unit tangent rows need special care.
+coefficients. Newton reports forces in world coordinates. Native contact
+sensors receive physical frames and forces automatically during stepping.
+This conversion runs only when enabled sensors need it. Finish native sensor
+setup before stepping or requesting a readout, and run an eager step before
+CUDA graph capture. Backend models, data, and buffer capacities stay fixed
+after initialization.
+
+For native viewers or contact export, call
+:meth:`~newton.solvers.SolverMuJoCo.get_mujoco_contact_data` to refresh a view
+with unit frames and forces in physical units. Call it once before CUDA graph
+capture to allocate its buffers. The view shares sensor outputs and history;
+do not evaluate sensors again after stepping. It is for contact readout, not
+stepping or inverse dynamics.
 
 USD and MJCF assets cannot select this response directly. Register the MuJoCo
 attributes before importing. Then set ``builder.custom_attributes["mujoco:solref_mode"].values[shape] = 0`` for
@@ -1656,7 +1667,9 @@ into ``solver.mj_data`` before each ``viewer.sync()``:
             solver.step(state_0, state_1, control, contacts, dt)
             state_0, state_1 = state_1, state_0
             if not solver.use_mujoco_cpu:
-                mujoco_warp.get_data_into(solver.mj_data, solver.mj_model, solver.mjw_data, world_id=0)
+                mujoco_warp.get_data_into(
+                    solver.mj_data, solver.mj_model, solver.get_mujoco_contact_data(), world_id=0
+                )
             viewer.sync()
 
 The viewer shows the geoms compiled at construction, so it does not follow body

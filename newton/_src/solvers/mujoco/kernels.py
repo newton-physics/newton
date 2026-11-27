@@ -1019,6 +1019,45 @@ def convert_newton_contacts_to_mjwarp_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def copy_mujoco_contact_outputs_kernel(
+    contact_count: wp.array[int],
+    contact_frame: wp.array[wp.mat33],
+    contact_friction: wp.array[vec5],
+    contact_address: wp.array2d[int],
+    nefc: wp.array[int],
+    constraint_type: wp.array2d[int],
+    constraint_id: wp.array2d[int],
+    constraint_force: wp.array2d[float],
+    elliptic_type: int,
+    copy_forces: bool,
+    frame_out: wp.array[wp.mat33],
+    friction_out: wp.array[vec5],
+    force_out: wp.array2d[float],
+):
+    """Copy physical contact coordinates while preserving other constraint forces."""
+    tid = wp.tid()
+    if copy_forces and tid < constraint_force.shape[0] * constraint_force.shape[1]:
+        world = tid // constraint_force.shape[1]
+        row = tid % constraint_force.shape[1]
+        force = constraint_force[world, row]
+        if row < nefc[world] and constraint_type[world, row] == elliptic_type:
+            cid = constraint_id[world, row]
+            # MuJoCo allocates each elliptic contact's rows contiguously.
+            axis = row - contact_address[cid, 0]
+            if axis % 3 != 0:
+                force *= wp.length(contact_frame[cid][1])
+        force_out[world, row] = force
+    if tid < contact_count[0] and tid < contact_frame.shape[0]:
+        frame = contact_frame[tid]
+        scale = wp.max(wp.length(frame[1]), 1.0e-15)
+        frame_out[tid] = wp.matrix_from_rows(frame[0], frame[1] / scale, frame[2] / scale)
+        friction = contact_friction[tid]
+        friction_out[tid] = vec5(
+            friction[0] * scale, friction[1] * scale, friction[2], friction[3] * scale, friction[4] * scale
+        )
+
+
+@wp.kernel(enable_backward=False)
 def apply_hydroelastic_compliance_kernel(
     contact_count: wp.array[int],
     pressure_contact: wp.array[bool],

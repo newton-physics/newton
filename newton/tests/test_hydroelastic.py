@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
+import tempfile
 import time
 import unittest
 from enum import Enum
@@ -2815,6 +2816,78 @@ class TestMuJoCoHydroelastic(unittest.TestCase):
         for index in (0, 1, 0):
             wp.capture_launch(graphs[index])
             np.testing.assert_allclose(state_out.body_qd.numpy(), expected[index], atol=1.0e-7, rtol=1.0e-5)
+
+    def test_native_contact_readout(self):
+        """Expose physical contact frames and wrenches without altering the solve."""
+        for mode in (SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT):
+            modes = (mode, mode)
+            with self.subTest(modes=modes):
+                model = _mujoco_model(
+                    friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING, solref_modes=modes
+                )
+                with tempfile.TemporaryDirectory() as directory:
+                    filename = f"{directory}/sensor.xml"
+                    solver = _mujoco_solver(model, save_to_mjcf=filename, kinematic_switchable_roots=False)
+                    mujoco, mjw = solver._mujoco, solver._mujoco_warp
+                    spec = mujoco.MjSpec.from_file(filename)
+                for name, fields in (
+                    ("force", (mjw.ConDataField.FORCE, mjw.ConDataField.TORQUE)),
+                    ("tangent", (mjw.ConDataField.TANGENT,)),
+                    ("velocity", (mjw.ConDataField.LINVEL, mjw.ConDataField.ANGVEL)),
+                ):
+                    spec.add_sensor(
+                        name=name,
+                        type=mujoco.mjtSensor.mjSENS_CONTACT,
+                        objtype=mujoco.mjtObj.mjOBJ_GEOM,
+                        objname=spec.geoms[0].name,
+                        reftype=mujoco.mjtObj.mjOBJ_GEOM,
+                        refname=spec.geoms[1].name,
+                        intprm=[sum(1 << int(field) for field in fields), 0, 2],
+                    )
+                solver.mj_model = spec.compile()
+                solver.mj_data = mujoco.MjData(solver.mj_model)
+                solver.mjw_model = mjw.put_model(solver.mj_model)
+                solver.mjw_model.opt.run_collision_detection = False
+                solver.mjw_data = mjw.make_data(solver.mj_model, nconmax=16, njmax=128)
+                state_in, state_out = _mujoco_states(model)
+                state_in.joint_qd.assign(np.array([0.01, 0.02, -0.1, 0.05, 0.1, 0.2], dtype=np.float32))
+                newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+                contacts = _mujoco_contacts(2)
+                solver.step(state_in, state_out, None, contacts, 0.002)
+                with wp.ScopedCapture() as step_capture:
+                    solver.step(state_in, state_out, None, contacts, 0.002)
+                wp.capture_launch(step_capture.graph)
+                wp.capture_launch(step_capture.graph)
+                data = solver.mjw_data
+                frames, forces = data.contact.frame.numpy(), data.efc.force.numpy()
+                friction = data.contact.friction.numpy()
+                automatic_sensors = data.sensordata.numpy().copy()
+                physical = solver.get_mujoco_contact_data()
+                np.testing.assert_array_equal(data.contact.frame.numpy(), frames)
+                np.testing.assert_array_equal(data.efc.force.numpy(), forces)
+                np.testing.assert_array_equal(data.contact.friction.numpy(), friction)
+                count = int(data.nacon.numpy()[0])
+                np.testing.assert_allclose(
+                    np.linalg.norm(physical.contact.frame.numpy()[:count], axis=2), 1.0, atol=2.0e-6
+                )
+                ids = wp.array(np.arange(count), dtype=int)
+                raw_world = wp.zeros(count, dtype=wp.spatial_vector)
+                solver._mujoco_warp.contact_force(solver.mjw_model, data, ids, True, raw_world)
+                world_forces = raw_world.numpy()
+                solver._mujoco_warp.get_data_into(solver.mj_data, solver.mj_model, physical)
+                mujoco.mj_sensorPos(solver.mj_model, solver.mj_data)
+                mujoco.mj_sensorVel(solver.mj_model, solver.mj_data)
+                mujoco.mj_sensorAcc(solver.mj_model, solver.mj_data)
+                np.testing.assert_allclose(automatic_sensors[0], solver.mj_data.sensordata, atol=1.0e-6, rtol=1.0e-5)
+                for cid in range(count):
+                    local_force = np.zeros(6)
+                    solver._mujoco.mj_contactForce(solver.mj_model, solver.mj_data, cid, local_force)
+                    frame = solver.mj_data.contact.frame[cid].reshape(3, 3)
+                    expected = world_forces[cid].reshape(2, 3) @ frame.T
+                    np.testing.assert_allclose(local_force, expected.flatten(), atol=1.0e-6, rtol=1.0e-5)
+                if mode == SOLREF_MODE_MJCF_DEFAULT:
+                    self.assertIs(physical, data)
+                    self.assertIsNone(solver._mjw_contact_output)
 
     def test_soft_slab_friction(self):
         """Check sticking, sliding, and world-space contact forces."""

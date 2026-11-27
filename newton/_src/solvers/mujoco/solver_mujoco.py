@@ -13,7 +13,7 @@ import warnings
 from array import array
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import IntEnum, IntFlag
 from typing import TYPE_CHECKING, Any
 
@@ -96,6 +96,7 @@ from .kernels import (
     convert_warp_coords_to_mj_kernel,
     convert_warp_particles_to_mj_kernel,
     copy_actuator_moment_kernel,
+    copy_mujoco_contact_outputs_kernel,
     copy_qpos_and_detect_tree_change_kernel,
     create_convert_mjw_contacts_to_newton_kernel,
     create_inverse_shape_mapping_kernel,
@@ -5135,6 +5136,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._mjw_qfrc_frictionloss: wp.array2d[wp.float32] | None = None
         self._last_contact_generation = wp.full(1, _GENERATION_SENTINEL, dtype=wp.int32, device=self.device)
         self._last_nacon_count = wp.zeros(1, dtype=wp.int32, device=self.device)
+        self._mjw_contact_output = None
+        self._contact_sensor_stages = None
         self._contacts_epoch = 0
         self._last_contact_timestep = None
         self._last_contacts_epoch = None
@@ -5309,14 +5312,96 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             and opt.cone == self._mujoco_warp.ConeType.ELLIPTIC
         )
 
+    def _init_mujoco_contact_sensors(self):
+        """Identify native sensors that need physical contact coordinates."""
+        model = self.mj_model
+        fields = self._mujoco_warp.ConDataField
+        scaled_fields = sum(
+            1 << int(field)
+            for field in (
+                fields.FORCE,
+                fields.TORQUE,
+                fields.TANGENT,
+                fields.LINVEL,
+                fields.ANGVEL,
+            )
+        )
+        dataspec, reduction = model.sensor_intprm[:, 0], model.sensor_intprm[:, 1]
+        scaled = (reduction != 3) & ((dataspec & scaled_fields) != 0)
+        # maxforce ranks contacts; a count-only output does not depend on the order.
+        ranked = (reduction == 2) & ((dataspec & ~(1 << int(fields.FOUND))) != 0)
+        # netforce uses global axes and force-weighted positions and torques.
+        net_fields = sum(1 << int(field) for field in (fields.FORCE, fields.TORQUE, fields.POS))
+        net = (reduction == 3) & ((dataspec & net_fields) != 0)
+        affected = (model.sensor_type == self._mujoco.mjtSensor.mjSENS_CONTACT) & (scaled | ranked | net)
+        self._contact_sensor_stages = tuple(
+            bool(np.any(affected & (model.sensor_needstage == stage))) for stage in (1, 2, 3)
+        )
+
+    def _mujoco_sensor_data(self, stage: int):
+        if self._contact_sensor_stages[stage]:
+            return self._get_mujoco_contact_data(copy_forces=stage == 2)
+        return self.mjw_data
+
+    def _mujoco_warp_step1_contact_sensors(self, model, data):
+        """Follow step1 ordering, giving only sensors physical contact frames."""
+        mjw = self._mujoco_warp
+        # Match step1's optional smooth-acceleration factorization.
+        skip_smooth = (
+            not model.opt.run_qacc_smooth
+            and model.opt.solver == mjw.SolverType.NEWTON
+            and not model.opt.disableflags & mjw.DisableBit.WARMSTART
+            and model.opt.noslip_iterations == 0
+            and model.opt.iterations > 0
+            and data.njmax > 0
+        )
+        mjw.fwd_position(model, data, factorize=not skip_smooth)
+        data.sensordata.zero_()
+        mjw.sensor_pos(model, self._mujoco_sensor_data(0))
+        if model.opt.enableflags & mjw.EnableBit.ENERGY:
+            if model.sensor_e_potential == 0:
+                mjw.energy_pos(model, data)
+        else:
+            data.energy.zero_()
+        mjw.fwd_velocity(model, data)
+        mjw.sensor_vel(model, self._mujoco_sensor_data(1))
+        if model.opt.enableflags & mjw.EnableBit.ENERGY and model.sensor_e_kinetic == 0:
+            mjw.energy_vel(model, data)
+        if not model.opt.disableflags & mjw.DisableBit.ACTUATION and model.callback.control:
+            model.callback.control(model, data)
+
+    def _mujoco_warp_step2_contact_sensors(self, model, data):
+        """Keep dynamics in solver coordinates and correct sensor inputs once."""
+        mjw = self._mujoco_warp
+        mjw.fwd_actuation(model, data)
+        mjw.fwd_acceleration(model, data)
+        mjw.solve(model, data)
+        if model.opt.run_rne_postconstraint or (
+            not model.opt.disableflags & mjw.DisableBit.SENSOR and model.sensor_rne_postconstraint
+        ):
+            mjw.rne_postconstraint(model, data)
+        mjw.sensor_acc(model, self._mujoco_sensor_data(2), skip_rne_postconstraint=True)
+        if model.opt.integrator in (mjw.IntegratorType.IMPLICIT, mjw.IntegratorType.IMPLICITFAST):
+            mjw.implicit(model, data)
+        else:
+            mjw.euler(model, data)
+
     @event_scope
     def _mujoco_warp_step(self, contacts: Contacts | None):
         hydroelastic = self._supports_hydroelastic_compliance()
+        step1, step2 = self._mujoco_warp.step1, self._mujoco_warp.step2
+        if hydroelastic and not self.mjw_model.opt.disableflags & self._mujoco_warp.DisableBit.SENSOR:
+            if self._contact_sensor_stages is None:
+                self._init_mujoco_contact_sensors()
+            if any(self._contact_sensor_stages[:2]):
+                step1 = self._mujoco_warp_step1_contact_sensors
+            if self._contact_sensor_stages[2]:
+                step2 = self._mujoco_warp_step2_contact_sensors
         if not self._use_speculative_contacts:
             if hydroelastic:
-                self._mujoco_warp.step1(self.mjw_model, self.mjw_data)
+                step1(self.mjw_model, self.mjw_data)
                 self._apply_hydroelastic_compliance(self.mjw_model, self.mjw_data, contacts)
-                self._mujoco_warp.step2(self.mjw_model, self.mjw_data)
+                step2(self.mjw_model, self.mjw_data)
             else:
                 self._mujoco_warp.step(self.mjw_model, self.mjw_data)
             return
@@ -5346,7 +5431,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.device,
         )
-        self._mujoco_warp.step1(model, data)
+        step1(model, data)
         if hydroelastic:
             self._apply_hydroelastic_compliance(model, data, contacts)
         wp.launch(
@@ -5366,7 +5451,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.device,
         )
-        self._mujoco_warp.step2(model, data)
+        step2(model, data)
 
     @event_scope
     @override
@@ -7222,6 +7307,73 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return mask if mask < (1 << 31) else mask - (1 << 32)
 
         return as_signed_int32(contype), as_signed_int32(conaffinity)
+
+    def get_mujoco_contact_data(self) -> MjWarpData | MjData:
+        """Refresh backend contact data for native viewers and export.
+
+        The MuJoCo-Warp view has unit contact frames and physical forces [N, N·m].
+        The CPU backend returns its native ``MjData``. Native contact sensors are
+        corrected automatically during ``step()``.
+
+        Finish native sensor setup before stepping or requesting a readout.
+        Call once before CUDA graph capture to allocate buffers, then refresh
+        inside each captured read. The view uses fixed backend buffers and shares
+        sensor outputs and history; do not evaluate sensors again after stepping.
+        Other constraint fields stay in solver coordinates, so this view is not
+        for stepping or inverse dynamics.
+
+        Raises:
+            RuntimeError: Output buffers need allocation during CUDA graph capture.
+
+        .. experimental::
+
+            This backend contact-readout interface may change without prior notice.
+        """
+        return self._get_mujoco_contact_data(copy_forces=True)
+
+    def _get_mujoco_contact_data(self, *, copy_forces: bool):
+        if self.use_mujoco_cpu:
+            return self.mj_data
+        data = self.mjw_data
+        if not self._supports_hydroelastic_compliance():
+            return data
+        output = self._mjw_contact_output
+        # Frame-only views initially share the solver's constraint forces.
+        allocate_force = copy_forces and (output is None or output.efc is data.efc)
+        if output is None or allocate_force:
+            if self.device.is_capturing:
+                raise RuntimeError("Call get_mujoco_contact_data() before CUDA graph capture to allocate its buffers.")
+            if output is None:
+                output = replace(
+                    data,
+                    contact=replace(
+                        data.contact,
+                        frame=wp.empty_like(data.contact.frame),
+                        friction=wp.empty_like(data.contact.friction),
+                    ),
+                )
+                self._mjw_contact_output = output
+            if allocate_force:
+                output.efc = replace(data.efc, force=wp.empty_like(data.efc.force))
+        wp.launch(
+            copy_mujoco_contact_outputs_kernel,
+            dim=max(data.naconmax, data.efc.force.size if copy_forces else 0),
+            inputs=[
+                data.nacon,
+                data.contact.frame,
+                data.contact.friction,
+                data.contact.efc_address,
+                data.nefc,
+                data.efc.type,
+                data.efc.id,
+                data.efc.force,
+                int(self._mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC),
+                copy_forces,
+            ],
+            outputs=[output.contact.frame, output.contact.friction, output.efc.force],
+            device=self.device,
+        )
+        return output
 
     def get_max_contact_count(self) -> int:
         """Return the configured rigid contact export capacity.
