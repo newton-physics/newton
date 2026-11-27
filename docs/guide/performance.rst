@@ -11,15 +11,16 @@ Performance
 This guide covers how to profile a Newton simulation step, find its
 bottlenecks, and make changes that raise throughput or lower latency, whether
 for reinforcement learning across thousands of worlds, large batched scenes, or
-real-time control loops. Much of the advice applies to both of Warp's
-backends, but the guide's main focus is running Warp on a CUDA GPU.
+real-time control loops. The advice targets Newton-level settings on the Warp
+CUDA backend, though much of it also applies to Warp's CPU backend. For writing fast custom kernels, see Warp's `performance guide
+<https://nvidia.github.io/warp/stable/user_guide/execution_and_performance.html>`__.
 
 Where the time goes
 -------------------
 
 Newton runs each simulation step as a sequence of Warp kernels on the GPU.
 The CPU only queues these kernels, so a step is fast when the GPU stays busy
-doing useful work. Time is usually lost in one of three ways:
+doing useful work. Step time is usually lost in one of three ways:
 
 - **The GPU does more work than the task needs.** Collision detection, solver
   iterations, and substeps dominate the cost of most scenes. See
@@ -30,85 +31,84 @@ doing useful work. Time is usually lost in one of three ways:
 - **The batch is too small to fill the GPU.** A single small world rarely
   uses the whole device. See :ref:`performance-multiple-worlds`.
 
-How to use this guide
-^^^^^^^^^^^^^^^^^^^^^
+Before the first step, kernel compilation and model building add a one-time
+startup cost, which matters most for short runs. See
+:ref:`performance-startup`.
 
-On a first read, go through the sections in order: time a baseline, profile
-to find the bottleneck, then fix it. Later, jump in from the table in
-:ref:`performance-profiling`, which maps what you see in a profiler to the
-section that addresses it. This guide covers Newton-level settings. For
-writing fast custom kernels, see Warp's `performance guide
-<https://nvidia.github.io/warp/stable/user_guide/execution_and_performance.html>`__.
+These causes can look alike from the outside, so measure before changing
+anything: :ref:`performance-benchmarking` shows how to time a baseline and
+tell which cause applies.
 
 .. _performance-benchmarking:
 
-Benchmarking
-------------
+Measure and profile
+-------------------
 
-Benchmarking answers four questions, each with its own tool:
+Measure from the top down. Start with the whole step loop, then narrow in
+with more detailed tools only as far as you need to:
 
 .. list-table::
    :header-rows: 1
-   :widths: 40 30 30
+   :widths: 10 40 25 25
 
-   * - Question
+   * - Step
+     - Question
      - Tool
      - Section
-   * - Is a change faster, and is the result still accurate?
+   * - 1
+     - How fast is the simulation? This is the baseline.
      - Wall-clock timing of the step loop
      - `Time the workload`_
-   * - Where does a frame spend its time?
+   * - 2
+     - Where does a frame spend its time?
      - Nsight Systems timeline
      - `Profile the timeline`_
-   * - Why is one kernel slow?
+   * - 3
+     - Why is a specific kernel slow?
      - Nsight Compute
      - `Profile a kernel`_
-   * - Did upgrading Newton make the workload slower?
-     - Newton's ASV benchmark suite
-     - `Compare Newton versions`_
 
-Start by timing the workload to get a baseline. Every later change is compared
-against it, for both speed and accuracy. Profile when the timing shows a
-problem and you need to know its cause, then time again to confirm the fix.
+Each step answers the question the previous one raises. Timing shows whether
+there is a problem, the timeline shows which part of the frame causes it, and
+Nsight Compute explains why a specific kernel is slow. Stop at the first step
+that explains the problem. Most problems with Newton-level settings already
+show up in the timeline. After each change, time the workload again and
+compare it against the baseline for both speed and accuracy.
+
+To check whether upgrading Newton slowed a workload down, use Newton's ASV
+benchmark suite instead, as described in `Compare Newton versions`_.
 
 Choose an accuracy metric
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Speed and accuracy are linked. Fewer substeps, less frequent collision
-detection, and simpler geometry all make a step cheaper, and all can change
-the simulated result. A speedup only counts if the simulation still does what
-the task requires. Before you optimize, choose an accuracy metric, such as
-tracking error, penetration depth, or force balance, and a tolerance for it.
-For solver tuning, increase substeps or iterations until the metric
-converges and use that run as the reference. Matching the reference is not
-enough on its own: also check that quantities such as actuator loads or
-impact forces stay within what the real system can withstand.
-:ref:`Simulation Tuning` explains how to choose a metric.
+Optimizations fall into two groups:
 
-.. _performance-debug-settings:
+- **Result-preserving:** CUDA graph capture, removing host synchronizations,
+  and disabling debug checks make a step faster without changing the
+  simulated result.
+- **Result-changing:** fewer substeps or solver iterations, less frequent
+  collision detection, and simpler geometry make a step cheaper, but can
+  change the result.
 
-Disable debug and gradient overhead
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+A result-changing speedup is only suitable if the simulation still does what the
+task requires. Before you optimize:
 
-Warp's debug-mode compilation and CUDA error verification add checks to every
-launch. Turn them off before timing or profiling. See Warp's `debugging guide
-<https://nvidia.github.io/warp/stable/user_guide/debugging.html>`__.
-
-Newton models are built without gradient support by default. Keep that
-default unless the task differentiates through the simulation, because
-gradient support adds memory and time to every step. If the task needs
-gradients, see :ref:`Differentiability` and benchmark with them enabled.
-
-Warp, unlike Newton, compiles a backward version of every kernel by default.
-For your own kernels that never need gradients, set ``enable_backward=False``
-per kernel or module, which shortens compilation. Set it per kernel or module
-rather than through the global ``warp.config.enable_backward``, because some
-Newton features still require gradients during forward simulation. See Warp's `module
-settings
-<https://nvidia.github.io/warp/stable/user_guide/configuration.html#module-settings>`__.
+1. **Choose a metric.** Pick an accuracy metric, such as tracking error,
+   penetration depth, or force balance, and a tolerance for it.
+   :ref:`Simulation Tuning` explains how to choose one.
+2. **Build a reference.** For solver tuning, increase substeps or iterations
+   until the metric converges, and use that run as the reference.
+3. **Check physical limits.** Matching the reference is not enough on its
+   own. Also check that quantities such as actuator loads or impact forces
+   stay within what the real system can withstand.
 
 Time the workload
 ^^^^^^^^^^^^^^^^^
+
+Before timing or profiling, check that Warp's debug-mode compilation and CUDA
+error verification are off. Both add checks to every launch. See Warp's
+`debugging guide
+<https://nvidia.github.io/warp/stable/user_guide/debugging.html>`__.
 
 To time your step loop:
 
@@ -127,18 +127,22 @@ To time your step loop:
 4. Repeat the measurement and report how much it varies.
 5. Change one setting at a time.
 
-Report latency in milliseconds per frame and throughput in world-steps per
-second. A world-step is one physics substep in one world, so for a fixed
-substep count and world count, throughput is
-``frames × substeps per frame × worlds / elapsed seconds``. Throughput lets
-you compare runs with different world counts.
+Report latency in milliseconds per frame and throughput in frames per second
+across all worlds, ``frames × worlds / elapsed seconds``. This counts the
+simulated time the application consumes, so it lets you compare runs with
+different world counts and rises when you reduce substeps or iterations. To
+compare the cost of a single substep across configurations, also report
+``frames × substeps per frame × worlds / elapsed seconds``. On its own, that
+number hides the savings from running fewer substeps.
 
-A faster run is only a speedup if the simulation still behaves. A run that
-blows up to NaN, or drops contacts because a buffer overflowed, can look
-faster because it is doing less work. Before you trust a new number, check
-the final state and the buffer capacities (see
-:ref:`performance-buffer-capacity`), and compare your accuracy metric
-against the baseline.
+A run that blows up or drops contacts can look faster because it is doing
+less work. Before you trust a faster number, check that:
+
+- The final state contains no NaNs.
+- No contact or constraint buffer overflowed. See
+  :ref:`performance-buffer-capacity`.
+- The accuracy metric stays within tolerance of the baseline. See
+  `Choose an accuracy metric`_.
 
 For a quick check of an installation or a known workload, the built-in
 examples report headless frames per second after warm-up:
@@ -336,16 +340,23 @@ start from the original conditions.
 Odd substep counts
 ^^^^^^^^^^^^^^^^^^
 
+.. warning::
+
+   With double-buffered state and an odd substep count, a captured graph
+   silently replays every frame from stale state unless the final state is
+   copied back to the input buffer. The simulation runs without errors but
+   does not advance correctly.
+
 The loop above alternates between two state buffers, A and B. Each substep
 reads one and writes the other, then swaps the Python references. During
 capture, the graph records which buffer each kernel reads and writes. With
 three substeps:
 
-.. code-block:: text
+.. parsed-literal::
 
-    substep 1: A -> B
+    substep 1: **A** -> B    every replay reads from A
     substep 2: B -> A
-    substep 3: A -> B    final state is in B
+    substep 3: A -> **B**    but the final state is in B
 
 Every replay starts by reading A again, but the newest state is in B, so the
 next frame would restart from stale data. That is why the loop copies the
@@ -377,56 +388,54 @@ anything recorded as a constant requires a new capture when it changes.
   the model separately from stepping, recapture the stepping graph
   unless the solver documents that reuse is safe. See :ref:`Runtime model updates`.
 
-For example, :class:`~solvers.SolverFeatherstone` can capture a step that skips
-the mass matrix update when ``update_mass_matrix_interval`` is greater than 1.
-Replay repeats that choice even after notification marks the matrix dirty.
-For forward simulations with kinematic joints, an armature edit and notification
-can also replace a captured buffer, so recapture even with an interval of 1.
+Solvers can also make Python-side decisions inside ``step()``, such as
+skipping an expensive update on some steps. Replay repeats the decision made
+at capture time, so check the solver's parameters before capturing, for
+example ``update_mass_matrix_interval`` on
+:class:`~solvers.SolverFeatherstone`.
 
 Some components have their own capture requirements. See
 :ref:`solver_observables`, :ref:`actuators <stateful-actuators>`,
 :ref:`deformable-selection`, and :doc:`/solvers/mujoco`.
 
+.. warning::
+
+   Capture mistakes rarely raise errors. A graph that reads a stale buffer, as
+   in the :ref:`odd substep case <performance-odd-substeps>`, or replays a
+   value frozen at capture time still runs and looks plausible, but the
+   results can be wrong. Catch these cases with a test that runs eager stepping
+   and graph replay over the same simulated duration, changes controls between
+   frames, and compares positions, velocities, and relevant solver history.
+   See :ref:`Deterministic Contacts` for repeatable contact ordering.
+
+.. testcode:: performance-loop
+   :hide:
+
+   # Compare eager stepping and graph replay for even and odd substep counts.
+   # The captured run's eager warm-up frame counts toward its frames.
+   num_frames = 20
+
+   for substeps in (4, 5):
+       eager = Simulation(model, sim_substeps=substeps, use_graph=False)
+       for _ in range(num_frames):
+           eager.step()
+       assert eager.contacts.rigid_contact_count.numpy()[0] > 0
+
+       captured = Simulation(model, sim_substeps=substeps)
+       replay_frames = num_frames - 1 if captured.graph is not None else num_frames
+       for _ in range(replay_frames):
+           captured.step()
+
+       np.testing.assert_allclose(
+           eager.state_0.body_q.numpy(), captured.state_0.body_q.numpy(), atol=1e-5
+       )
+       np.testing.assert_allclose(
+           eager.state_0.body_qd.numpy(), captured.state_0.body_qd.numpy(), atol=1e-5
+       )
+
 For custom kernels launched repeatedly outside a graph, Warp's `launch objects
 <https://nvidia.github.io/warp/stable/user_guide/runtime.html#launch-objects>`__
 reduce Python launch overhead.
-
-Validate the captured loop
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-A mistake in capture usually produces a simulation that runs and looks
-plausible but is wrong, so check it explicitly. Run eager stepping and graph
-replay over the same simulated duration, change controls between replays, and
-compare positions, velocities, and any relevant solver history. See
-:ref:`Deterministic Contacts` for repeatable contact ordering.
-
-.. dropdown:: Example: compare eager and captured stepping
-
-   The eager warm-up frame counts toward the captured run's 20 frames. The
-   check confirms that the sphere reaches the ground before comparing the
-   final states, and covers both an even and an odd substep count.
-
-   .. testcode:: performance-loop
-
-       num_frames = 20
-
-       for substeps in (4, 5):
-           eager = Simulation(model, sim_substeps=substeps, use_graph=False)
-           for _ in range(num_frames):
-               eager.step()
-           assert eager.contacts.rigid_contact_count.numpy()[0] > 0
-
-           captured = Simulation(model, sim_substeps=substeps)
-           replay_frames = num_frames - 1 if captured.graph is not None else num_frames
-           for _ in range(replay_frames):
-               captured.step()
-
-           np.testing.assert_allclose(
-               eager.state_0.body_q.numpy(), captured.state_0.body_q.numpy(), atol=1e-5
-           )
-           np.testing.assert_allclose(
-               eager.state_0.body_qd.numpy(), captured.state_0.body_qd.numpy(), atol=1e-5
-           )
 
 .. testcode:: performance-loop
    :hide:
@@ -484,8 +493,10 @@ Measure peak buffer use at the intended world count in a scene that exercises
 the expected load. Start with enough capacity to avoid overflow, then size each
 buffer for the measured peak plus a margin. Track ``rigid_contact_count`` and
 ``soft_contact_count`` on :class:`Contacts` as a running maximum on the device
-(see :ref:`performance-host-sync`). Repeat the check when the scene, world
-count, or contact settings change.
+(see :ref:`performance-host-sync`). Some capacities, including those of
+:class:`CollisionPipeline`, are totals shared by all worlds; size them for the
+combined peak. Others are per-world limits; size those for the busiest world.
+Repeat the check when the scene, world count, or contact settings change.
 
 Set the total capacities with the ``rigid_contact_max`` and
 ``soft_contact_max`` arguments of :class:`CollisionPipeline`.
@@ -504,12 +515,6 @@ Some features and solvers have their own buffers and diagnostics:
   :ref:`mujoco_overflow_observable`.
 - :class:`~solvers.SolverVBD`: per-body contact buffers in
   :ref:`vbd-contact-buffers`.
-
-:class:`CollisionPipeline` contact capacities are totals across worlds.
-With :class:`~solvers.SolverMuJoCo` on the MuJoCo Warp backend, ``njmax``
-limits constraints per world and ``naconmax`` is the shared runtime contact
-capacity. Size shared buffers for the combined peak across worlds and per-world
-limits for the busiest world.
 
 .. _performance-tradeoffs:
 
@@ -574,8 +579,13 @@ in step with the world count. Once it is saturated, latency grows with every
 added world and throughput plateaus.
 
 At several world counts, measure throughput and latency as described in
-`Time the workload`_, along with peak memory. Choose the world count that
-meets the application's throughput, latency, and memory needs.
+`Time the workload`_, along with peak device memory. When Warp allocates from
+the CUDA memory pool, which it does by default on supported devices,
+:func:`warp.get_mempool_used_mem_high` reports the peak. See Warp's guide to
+`measuring memory usage
+<https://nvidia.github.io/warp/stable/user_guide/execution_and_performance/memory_management.html#querying-memory-usage>`__.
+Choose the world count that meets the application's throughput, latency, and
+memory needs.
 
 Newton does not split a simulation across GPUs: each model and its solver
 live on one device. To use several GPUs, build a separate model and solver on
@@ -587,6 +597,42 @@ each device and divide the worlds among them.
    and draws every visible world each frame. When you need to watch a large
    batch, render a subset with :meth:`~viewer.ViewerBase.set_visible_worlds`.
    See :ref:`choosing-a-viewer`.
+
+.. _performance-startup:
+
+Reduce startup time
+-------------------
+
+Before the first step, Warp compiles the kernels each module uses, and Newton
+builds the model, including mesh approximations and SDFs. In long training
+runs this cost is small, but in short runs, tests, and interactive work it
+can exceed the time spent stepping. Measure it separately from the steady
+state, as described in `Time the workload`_.
+
+- Warp caches compiled kernels on disk and reuses them in later runs while the
+  kernel code is unchanged. In containers and cluster jobs, point the cache at
+  persistent storage, using the ``WARP_CACHE_PATH`` environment variable or
+  :data:`warp.config.kernel_cache_dir`, so that each job does not start with
+  an empty cache.
+- Warp compiles a backward version of every kernel by default. For your own
+  kernels that never need gradients, set ``enable_backward=False`` per kernel
+  or module. This shortens compilation but does not change step time, because
+  backward kernels only run when you compute gradients. Avoid the global
+  ``warp.config.enable_backward``, because some Newton features still require
+  gradients during forward simulation. See Warp's `module settings
+  <https://nvidia.github.io/warp/stable/user_guide/configuration.html#module-settings>`__.
+  Gradient support in the model is different: it adds memory and time to
+  every step. Models are built without it by default, so keep
+  ``requires_grad=False`` in :meth:`ModelBuilder.finalize` unless the task
+  differentiates through the simulation. In that case, see
+  :ref:`Differentiability` and benchmark with gradients enabled.
+- Build one world and copy it with :meth:`ModelBuilder.replicate`, approximating
+  meshes and building SDFs before replication, so this work runs once rather
+  than once per world. See :ref:`performance-multiple-worlds`.
+
+Warp's guide to `reducing compilation and startup time
+<https://nvidia.github.io/warp/stable/user_guide/execution_and_performance/reducing_compilation_and_startup_time.html>`__
+covers further options.
 
 Further reading
 ---------------
