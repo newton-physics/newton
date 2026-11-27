@@ -17,6 +17,7 @@ Runs:
 - `python -m newton.examples robot_ur10 --world-count 16`
   - 16 UR10 robotic arms appear.
 - `python -m newton.examples robot_ur10 --solver kamino`
+- `python -m newton.examples robot_ur10 --solver style3d`
 """
 
 import numpy as np
@@ -162,6 +163,15 @@ class Example:
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.bilateral_solve_interval = 8
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    affine_rigidity_ratio=1e3,
+                    joint_stiffness_ratio=1e3,
+                ),
+            )
         else:
             self.solver = newton.solvers.SolverMuJoCo(self.model, disable_contacts=True)
 
@@ -219,7 +229,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
-        parser.add_argument("--solver", choices=["mujoco", "kamino"], default="mujoco")
+        parser.add_argument("--solver", choices=["mujoco", "kamino", "style3d"], default="mujoco")
         parser.set_defaults(world_count=None)
         return parser
 

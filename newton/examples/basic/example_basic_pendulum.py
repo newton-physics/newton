@@ -14,6 +14,7 @@ Runs:
 - `python -m newton.examples basic_pendulum`
 - `python -m newton.examples basic_pendulum --solver xpbd`
 - `python -m newton.examples basic_pendulum --solver kamino`
+- `python -m newton.examples basic_pendulum --solver style3d`
 """
 
 import warp as wp
@@ -38,7 +39,7 @@ class Example:
         self.solver_type = getattr(args, "solver", "xpbd") if args is not None else "xpbd"
         if self.solver_type != "kamino":
             configure_ldl(None, args)
-        if self.solver_type == "kamino":
+        if self.solver_type in ("kamino", "style3d"):
             self.sim_substeps = 2
             self.sim_dt = self.frame_dt / self.sim_substeps
 
@@ -95,6 +96,11 @@ class Example:
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.bilateral_solve_interval = 8
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model)
 
@@ -105,7 +111,7 @@ class Example:
         # not required for MuJoCo, but required for other solvers
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
 
-        if self.solver_type == "kamino":
+        if self.solver_type in ("kamino", "style3d"):
             self.collision_pipeline = None
             self.contacts = None
         else:
@@ -122,7 +128,7 @@ class Example:
         self.graph = capture.graph
 
     def simulate(self):
-        contacts = None if self.solver_type == "kamino" else self.contacts
+        contacts = None if self.solver_type in ("kamino", "style3d") else self.contacts
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
 
@@ -184,7 +190,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--solver",
         type=str,
-        choices=["xpbd", "kamino"],
+        choices=["xpbd", "kamino", "style3d"],
         default="xpbd",
         help="Solver backend to use.",
     )

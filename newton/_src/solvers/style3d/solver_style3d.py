@@ -14,7 +14,7 @@ from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...sim import Contacts, Control, Model, ModelBuilder, State
 from ..solver import SolverBase
-from .affine_body import AffineBody
+from .affine_body import AffineBody, update_fixed_bodies
 from .builder import PDMatrixBuilder, _compute_max_neighbors
 from .collision import Collision
 from .contact import Contact
@@ -73,12 +73,18 @@ def _warn_legacy_internal_attribute(
 
 
 class SolverStyle3D(SolverBase):
-    r"""Implicit solver for cloth and free rigid bodies using affine body dynamics.
+    r"""Implicit solver for cloth and rigid bodies using affine body dynamics.
 
     Select :attr:`Dynamics.DEFORMABLE` (the default), :attr:`Dynamics.AFFINE_BODY`,
     or :attr:`Dynamics.ALL` to advance cloth, rigid bodies, or both together.
-    Joint constraints are not supported. See the :doc:`Style3D solver guide
-    </solvers/style3d>` for setup, rigidity, and contact parameters.
+    Affine bodies use one point pair per enabled ball joint and two per revolute joint.
+    Each enabled prismatic joint uses four point-segment constraints on two parallel lines.
+    Segment bounds follow the model's prismatic limits, including one-sided and unlimited travel.
+    World-fixed chains are inactive; other fixed joints use three non-collinear point pairs.
+    D6 joints constrain locked translation and rotation independently; zero-DOF D6 joints
+    behave as fixed joints. D6 limits, angular limits, and joint drives are not yet supported.
+    See the :doc:`Style3D solver guide </solvers/style3d>` for joint
+    support, setup, rigidity, and contact parameters.
 
     With affine body dynamics enabled, rigid-rigid and particle-rigid contacts
     use a normal penalty, closing-only damping, and Coulomb-limited viscous friction.
@@ -216,6 +222,9 @@ class SolverStyle3D(SolverBase):
         Zero disables the penalty. See :doc:`/solvers/style3d` for the stiffness
         formula and its distinction from contact stiffness.
         """
+
+        joint_stiffness_ratio: float = 1e2
+        """Dimensionless joint penalty ratio relative to the point pair's reference effective mass."""
 
         drag_spring_stiff: float = 1e2
         """Stiffness of the mouse-dragging spring [N/m]."""
@@ -584,11 +593,11 @@ class SolverStyle3D(SolverBase):
         from ``state_in``, including zero-mass kinematic bodies. Other zero-mass
         body outputs and bodies outside the selected dynamics remain caller-owned.
 
-        With affine body dynamics enabled, kinematic bodies predict their contact
+        With affine body dynamics enabled, kinematic bodies predict their end-of-step
         poses from ``state_in.body_q`` and ``state_in.body_qd`` alone, including
         zero-mass kinematic bodies. Gravity, forces, and torques do not affect
-        this prediction. Predicted poses are used only for contacts and are not
-        written to ``state_out``. The external driver supplies the prescribed
+        this prediction. Contacts and joint primitives evaluate their geometry
+        at these predicted poses. The external driver supplies the prescribed
         input poses and consistent velocities before each step. See
         :ref:`style3d-externally-driven-bodies` for the prediction rules.
 
@@ -676,6 +685,13 @@ class SolverStyle3D(SolverBase):
                 # Warp cannot insert a conditional or manage reduction scratch in a foreign capture.
                 conditional_correction = False
                 primary_dot = self._linear_solver.dot
+
+        if self._affine_body is not None:
+            affine_x = self._x[self._particle_count :]
+            affine_rhs = self._rhs[self._particle_count :]
+            affine_diag = self._A_diag[self._particle_count :]
+            affine_inertia = self._x_inertia[self._particle_count :]
+
         for _iter in range(self.config.iterations):
             wp.launch(
                 init_rhs_kernel,
@@ -756,12 +772,12 @@ class SolverStyle3D(SolverBase):
             if self._particle_count:
                 self._A_diag[: self._particle_count].zero_()
             if self._affine_body is not None:
+                # Orthogonality initializes the affine diagonal; joints add to it.
                 self._affine_body.eval_orthogonality(
-                    self._x[self._particle_count :],
-                    self._rhs[self._particle_count :],
-                    self._A_diag[self._particle_count :],
-                    self.config.affine_rigidity_ratio,
-                    dt,
+                    affine_x, affine_rhs, affine_diag, self.config.affine_rigidity_ratio, dt
+                )
+                self._affine_body.eval_joints(
+                    affine_x, affine_inertia, affine_rhs, affine_diag, self.config.joint_stiffness_ratio, dt
                 )
 
             if self._contact is not None:
@@ -1011,6 +1027,8 @@ class SolverStyle3D(SolverBase):
 
     def _to_internal_state(self, state: State, dt: float):
         """Populate internal solver state and refresh flags for all DOF blocks."""
+        if self._affine_body is not None:
+            update_fixed_bodies(self.model, self._affine_body._body_fixed)
         if self._particle_count > 0:
             wp.copy(self._x, state.particle_q, count=self._particle_count)
             wp.copy(self._v, state.particle_qd, count=self._particle_count)
@@ -1024,6 +1042,7 @@ class SolverStyle3D(SolverBase):
                     self.model.particle_flags,
                     self.model.body_mass,
                     self.model.body_flags,
+                    self._affine_body._body_fixed if self._affine_body is not None else None,
                 ],
                 outputs=[self._particle_flags],
                 device=self.device,
@@ -1040,7 +1059,12 @@ class SolverStyle3D(SolverBase):
             wp.copy(state_out.particle_qd, self._v, count=self._particle_count)
         if self._affine_body_count > 0:
             self._affine_body.from_internal_state(
-                state_in, state_out, self._x[self._particle_count :], self._v[self._particle_count :], dt
+                state_in,
+                state_out,
+                self._x[self._particle_count :],
+                self._v[self._particle_count :],
+                dt,
+                self._particle_flags[self._particle_count :],
             )
 
     def _update_drag_info(self, index: int, pos: wp.vec3, bary_coord: wp.vec3):

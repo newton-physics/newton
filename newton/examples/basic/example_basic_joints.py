@@ -19,6 +19,7 @@ Runs:
 - `python -m newton.examples basic_joints --solver xpbd`
 - `python -m newton.examples basic_joints --solver vbd`
 - `python -m newton.examples basic_joints --solver kamino`
+- `python -m newton.examples basic_joints --solver style3d`
 """
 
 import warp as wp
@@ -26,6 +27,13 @@ import warp as wp
 import newton
 import newton.examples
 from newton.examples.kamino.utils.ldl import add_ldl_arguments, configure_ldl
+
+SUBSTEPS = {
+    "vbd": 10,
+    "xpbd": 10,
+    "kamino": 8,
+    "style3d": 2,
+}
 
 
 @wp.func
@@ -54,7 +62,7 @@ class Example:
         self.fps = 100
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
-        self.sim_substeps = 8 if self.solver_type == "kamino" else 10
+        self.sim_substeps = SUBSTEPS[self.solver_type]
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         builder = newton.ModelBuilder()
@@ -217,6 +225,11 @@ class Example:
             solver_config.scc.bilateral_solve_interval = 5
             solver_config.scc.inequality_sweeps_per_iteration = 1
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model)
 
@@ -362,7 +375,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--solver",
         type=str,
-        choices=["xpbd", "vbd", "kamino"],
+        choices=["xpbd", "vbd", "kamino", "style3d"],
         default="xpbd",
         help="Solver backend to use.",
     )

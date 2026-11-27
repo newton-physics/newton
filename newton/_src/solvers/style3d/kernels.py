@@ -15,6 +15,7 @@ def compute_solver_flags_kernel(
     particle_flags: wp.array[wp.int32],
     body_masses: wp.array[float],
     body_flags: wp.array[wp.int32],
+    body_fixed: wp.array[bool],
     # outputs
     solver_flags: wp.array[wp.int32],
 ):
@@ -38,6 +39,8 @@ def compute_solver_flags_kernel(
         # Translate explicitly because the body and particle enums use different bit positions.
         if (source_flags & BodyFlags.PROXY) != 0:
             flags = flags | ParticleFlags.PROXY
+        if body_fixed[body]:
+            flags = flags & ~ParticleFlags.ACTIVE
 
         start = particle_count + 4 * body
         solver_flags[start + 0] = flags
@@ -258,7 +261,7 @@ def init_step_kernel(
             row = start + i
             x_prev[row] = x_curr[row]
             dx[row] = wp.vec3(0.0)
-            if body_mass[body] <= 0.0 and not is_kinematic:
+            if (particle_flags[start] & ParticleFlags.ACTIVE) == 0 and not is_kinematic:
                 x_inertia[row] = x_curr[row]
             diagonal = mass
             if i > 0:
