@@ -122,6 +122,31 @@ def _make_scc_joint_block_config() -> SolverKamino.Config:
     return make_scc_sparse_config(scc=kamino_config.SCCSolverConfig(use_schur_complement=True))
 
 
+# SCC joint-block components a captured step must select. The selection is silent, so
+# without these checks a row could fall back to the ordinary solve and still pass.
+_PERSISTENT_JOINT_BLOCKS = {
+    "joint_blocks": "persistent",
+    "packed_coupling": False,
+    "effort_limit_condensation": False,
+}
+_LARGE_BATCH_JOINT_BLOCKS = {
+    "joint_blocks": "nonpersistent",
+    "packed_coupling": True,
+    "effort_limit_condensation": True,
+}
+
+
+def _joint_block_components(solver: SolverKamino) -> dict:
+    """Report which SCC joint-block components the solver selected."""
+    path = solver._solver_kamino._solver_fd._sparse_path
+    blocks = path.joint_block_solver
+    return {
+        "joint_blocks": None if blocks is None else ("persistent" if blocks._persistent else "nonpersistent"),
+        "packed_coupling": path.packed_coupling is not None,
+        "effort_limit_condensation": path.effort_limit_condensation is not None,
+    }
+
+
 def _make_simulation(model: newton.Model, config: SolverKamino.Config, targets=None):
     """Create a never-stepped solver with fresh ping-pong states."""
     solver = SolverKamino(model, config)
@@ -154,19 +179,24 @@ class TestKaminoGraphCapture(NewtonTestCase):
         model, chain, large_batch = _build_model(), _build_chain(), _build_large_batch()
         # Each row allocates or branches differently on its first captured step.
         rows = {
-            "padmm_dense": (model, make_padmm_dense_config),
-            "padmm_sparse": (model, make_padmm_sparse_config),
-            "padmm_sparse_solver_info": (model, lambda: make_padmm_sparse_config(collect_solver_info=True)),
-            "padmm_sparse_metrics": (model, lambda: make_padmm_sparse_config(compute_solution_metrics=True)),
-            "scc_dense": (model, make_scc_dense_config),
-            "scc_sparse": (model, make_scc_sparse_config),
-            "lox": (model, _make_lox_config),
-            # Only taken while capturing, so eager stepping is the reference for its
-            # optimized solve; the Jacobian changes on every replayed step.
-            "scc_sparse_joint_blocks": (chain, _make_scc_joint_block_config),
-            "scc_sparse_joint_blocks_large_batch": (large_batch, _make_scc_joint_block_config),
+            "padmm_dense": (model, make_padmm_dense_config, None),
+            "padmm_sparse": (model, make_padmm_sparse_config, None),
+            "padmm_sparse_solver_info": (model, lambda: make_padmm_sparse_config(collect_solver_info=True), None),
+            "padmm_sparse_metrics": (model, lambda: make_padmm_sparse_config(compute_solution_metrics=True), None),
+            "scc_dense": (model, make_scc_dense_config, None),
+            "scc_sparse": (model, make_scc_sparse_config, None),
+            "lox": (model, _make_lox_config, None),
+            # Test configs for path that is only taken while capturing, so eager
+            # stepping is the reference for its optimized solve; the Jacobian
+            # changes on every replayed step.
+            "scc_sparse_joint_blocks": (chain, _make_scc_joint_block_config, _PERSISTENT_JOINT_BLOCKS),
+            "scc_sparse_joint_blocks_large_batch": (
+                large_batch,
+                _make_scc_joint_block_config,
+                _LARGE_BATCH_JOINT_BLOCKS,
+            ),
         }
-        for name, (row_model, config_factory) in rows.items():
+        for name, (row_model, config_factory, joint_block_components) in rows.items():
             with self.subTest(config=name):
                 targets = _TARGETS if row_model is model else None
                 solver, state_0, state_1, control = _make_simulation(row_model, config_factory(), targets)
@@ -178,13 +208,8 @@ class TestKaminoGraphCapture(NewtonTestCase):
                 solver, state_0, state_1, control = _make_simulation(row_model, config_factory(), targets)
                 with wp.ScopedCapture() as capture:
                     _step_twice(solver, state_0, state_1, control)
-                if name.startswith("scc_sparse_joint_blocks"):
-                    path = solver._solver_kamino._solver_fd._sparse_path
-                    self.assertIsNotNone(path.joint_block_solver)
-                    large_batch_paths = name.endswith("large_batch")
-                    self.assertEqual(path.joint_block_solver._persistent, not large_batch_paths)
-                    self.assertEqual(path.packed_coupling is not None, large_batch_paths)
-                    self.assertEqual(path.effort_limit_condensation is not None, large_batch_paths)
+                if joint_block_components is not None:
+                    self.assertEqual(_joint_block_components(solver), joint_block_components)
                 for _ in range(2):
                     wp.capture_launch(capture.graph)
                 np.testing.assert_allclose(state_0.joint_qd.numpy(), expected_qd, rtol=1.0e-4, atol=1.0e-6)
