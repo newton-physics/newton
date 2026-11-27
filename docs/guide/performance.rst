@@ -8,11 +8,11 @@
 Performance
 ===========
 
-This guide is for anyone who needs more simulation throughput or lower
-latency from Newton, whether for reinforcement learning across thousands of
-worlds, large batched scenes, or real-time control loops. It explains where a
-Newton step spends its time, how to measure it, and which changes help. It
-assumes Warp runs on a CUDA GPU and does not cover Warp's CPU backend.
+This guide covers how to profile a Newton simulation step, find its
+bottlenecks, and make changes that raise throughput or lower latency, whether
+for reinforcement learning across thousands of worlds, large batched scenes, or
+real-time control loops. Much of the advice applies to both of Warp's
+backends, but the guide's main focus is running Warp on a CUDA GPU.
 
 Where the time goes
 -------------------
@@ -67,7 +67,7 @@ Benchmarking answers four questions, each with its own tool:
      - Newton's ASV benchmark suite
      - `Compare Newton versions`_
 
-Start by timing the workload to get a baseline. Every later change is judged
+Start by timing the workload to get a baseline. Every later change is compared
 against it, for both speed and accuracy. Profile when the timing shows a
 problem and you need to know its cause, then time again to confirm the fix.
 
