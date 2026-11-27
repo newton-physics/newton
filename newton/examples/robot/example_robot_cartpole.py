@@ -37,6 +37,9 @@ class Example:
         if self.solver_type == "kamino":
             self.sim_substeps = 5
             self.sim_dt = self.frame_dt / self.sim_substeps
+        elif self.solver_type == "style3d":
+            self.sim_substeps = 2
+            self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.viewer = viewer
 
@@ -79,6 +82,11 @@ class Example:
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.bilateral_solve_interval = 8
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.solver = newton.solvers.SolverMuJoCo(self.model)
         # self.solver = newton.solvers.SolverSemiImplicit(self.model, joint_attach_ke=1600.0, joint_attach_kd=20.0)
@@ -228,7 +236,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
-        parser.add_argument("--solver", choices=["mujoco", "kamino"], default="mujoco")
+        parser.add_argument("--solver", choices=["mujoco", "kamino", "style3d"], default="mujoco")
         parser.set_defaults(world_count=100)
         return parser
 

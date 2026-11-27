@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton import NewtonDeprecationWarning
+from newton._src.solvers.style3d import affine_body as affine_body_kernels
 from newton._src.solvers.style3d import contact as contact_kernels
 from newton._src.solvers.style3d import kernels as style3d_kernels
 from newton._src.solvers.style3d.affine_body import AffineBody
@@ -358,6 +359,7 @@ class TestSolverStyle3D(unittest.TestCase):
         expected_records = 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
         module_record_bounds = (
             (style3d_kernels, 0),
+            (affine_body_kernels, 0),
             (contact_kernels, 0),
             (collision_kernels.eval_body_contact_kernel.module, 0),
             (collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
