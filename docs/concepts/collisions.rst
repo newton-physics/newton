@@ -2310,8 +2310,10 @@ Hydroelastic contacts use the same three margin-and-gap bands described in
 
 Contacts in the gap region are speculative. Their separation is nonnegative,
 so they do not produce force in the current state. Newton assigns them a contact
-stiffness from the two materials' hydroelastic stiffness and a fixed
-activation area of 0.01 m\ :sup:`2`.
+stiffness equal to the selected triangle's geometric area times the two
+materials' series-combined hydroelastic stiffness. If the row enters penetration
+before collision detection runs again, its stiffness covers only this triangle.
+With reduction enabled, a coarse contact patch can therefore be underrepresented.
 
 To recover the closest equivalent of the earlier geometric-surface behavior,
 set both ``margin=0.0`` and ``gap=0.0`` on the participating shapes. This is a
@@ -2425,8 +2427,7 @@ same pressure law on the hydroelastic faces; no separate linear stiffness law is
 applied to reduced penetrating contacts. The evaluated pressure is stored once
 per buffered face because the pair separation does not contain either shape's
 individual SDF depth. Speculative contacts do not use this stored pressure;
-their activation stiffness uses the declared ``kh`` values and a fixed
-activation area of 0.01 m\ :sup:`2`.
+their activation stiffness uses the declared ``kh`` values and their triangle area.
 
 See :github:`newton/examples/contacts/example_nut_bolt_hydro.py` for a worked
 example.
