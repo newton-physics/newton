@@ -1021,7 +1021,6 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         solver = newton.solvers.SolverMuJoCo(
             model,
             use_mujoco_cpu=False,
-            separate_worlds=True,
             disable_contacts=True,
             kinematic_switchable_roots=False,
         )
