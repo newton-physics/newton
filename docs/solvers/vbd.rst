@@ -812,29 +812,21 @@ resistance for the pair. Each bound only acts on contacts whose
 By default, normal damping resists only compression gained after contact:
 with :math:`\Delta C` the step's increase of penetration along :math:`\mathbf{n}`,
 the closing increment is :math:`\Delta C_+ = \max\!\big(\min(\Delta C,\, C),\ 0\big)`
-(with a stabilized residual, the smaller of the penetration before and after
-stabilization bounds it) and the damping reaction at the fixed point is
-:math:`f_d = (k_d / h)\,\Delta C_+`,
-excluding travel across an initial gap. While the row carries load, the
-unilateral spring and the closing damper are solved together in the normal
-ALM row. On the active closing branch, this places
-:math:`k+k_d/h` inside the ALM elimination instead of adding :math:`k_d/h`
-to the spring's effective solve stiffness. The stored normal multiplier and
-the friction limits still use the elastic reaction, excluding damping.
-Setting
-``rigid_contact_damping_bidirectional=True`` assembles the damper separately
-for every contact; while the normal row carries load, it adds the force
-:math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}` during
-separation, and its closing part uses :math:`\Delta C_+` in the same way.
-A mesh recovery contact, whose normal stiffness is infinite, has no closing
-damper in the default mode; the separately assembled damper of the two-sided
-mode still acts on it.
+(bounded by both the raw and stabilized penetrations when stabilized) and the
+damping reaction at the fixed point is :math:`f_d = (k_d / h)\,\Delta C_+`,
+excluding travel across an initial gap. For finite normal stiffness, the
+unilateral spring and closing damper are solved together in the normal ALM row
+while the row carries load, placing :math:`k + k_d / h` inside the ALM
+elimination while the stored normal multiplier and Coulomb friction limits use
+only the elastic reaction. (With ``rigid_contact_damping_bidirectional=True``,
+damping is instead :math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}`
+in both directions of the normal relative velocity, assembled separately from
+the spring.)
 The multipliers start from zero in
 every step unless ``rigid_contact_history=True`` warm-starts them from the
-matched contacts of the previous step. In a row that solves a closing damper,
-the part of a warm-started normal multiplier above the spring force of the
-step's starting penetration is stored divided by :math:`1 + k_d/(h\,k)`, so that
-the row's rebuild of its total reaction does not amplify it.
+matched contacts of the previous step; on a row that solves a closing damper,
+any retained normal multiplier above the step-start spring force is divided by
+:math:`1 + k_d/(h\,k)` before the step so the row's rebuild does not amplify it.
 
 **Particle-body attachments** are compliant augmented-Lagrangian rows of the
 same form as the joint rows (:ref:`vbd-rigid-joints`). With :math:`C =

@@ -1,0 +1,1 @@
+Improve `SolverVBD` normal-contact conditioning on jointed bodies by counting joint constraints, drives, and mimic couplings only along the directions and rotations they hold. No migration is required.

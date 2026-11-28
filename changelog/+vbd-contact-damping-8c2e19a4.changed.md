@@ -1,1 +1,1 @@
-Improve convergence of stiff normal contact damping in `SolverVBD`, including the friction of damped contacts, by solving the closing damper together with the contact spring; `rigid_contact_damping_bidirectional=True` keeps the separately assembled damper.
+Improve convergence of stiff normal contact damping and Coulomb friction on damped contacts in `SolverVBD` by solving the closing damper together with the contact spring inside the normal ALM row and by damping only compression gained after touch. No migration is required.

@@ -677,29 +677,10 @@ frictionless. Unexpected slip can also come from missing contacts or an
 incomplete solve.
 
 **Contact damping.** Body-body ``kd`` resists the compression rate of a
-contact. By default it acts only while the contact compresses, and only on
-compression gained after touch, so it softens a landing but leaves the
-rebound undamped. Set ``rigid_contact_damping_bidirectional=True`` to damp
-the rebound as well, for example to bring dropped bodies to rest. That mode
-assembles the damper separately from the contact spring, and Coulomb friction
-counts only the spring's share of the normal force; if a very stiff ``kd``
-relative to ``m / dt`` holds that share back and the contact slips, raise
-``iterations`` or reduce ``dt``.
-
-**Light bodies under load.** A contact's solve metric follows each body's
-own inertia and the stiffness of its joints, not the load the body carries,
-so a light body that carries much heavier ones builds its contact load over
-many iterations. Three stacked spheres of
-0.1, 1 and 3 kg from the ground up (``ke`` = 1e5 N/m, 60 Hz, 10 iterations)
-are thrown up by 0.47 m; 20 iterations leave 86 mm, 40 leave 6 mm and 80
-leave 1 mm, while the same spheres with the heaviest at the bottom stay
-within 0.2 mm at 10 iterations. Raise ``iterations`` or reduce ``dt`` when a
-light body supports a heavy load; for the same work a smaller step helps more:
-at 240 Hz with 10 iterations the stack above stays within 0.9 mm, where 60 Hz
-with 40 iterations leaves 6 mm. With contact damping, the separately
-assembled damper of ``rigid_contact_damping_bidirectional=True`` also carries
-such a load earlier: at ``kd`` = 1e3 N·s/m the stack above is 15 mm off at
-10 iterations instead of 0.57 m.
+contact while it closes, counting only compression gained after touch, so it
+softens landings without braking free approach across a gap. VBD solves this
+closing damper together with the contact spring in the normal row while
+bounding Coulomb friction by the spring's share of the normal load.
 
 **Torsional and rolling friction.** Body-body contacts resist spin about the
 contact normal when the
@@ -718,20 +699,10 @@ the coefficients or set them to zero if angular resistance is too strong.
 Automatic coloring uses joint and tendon connections, but does not include
 contacts. Contacting bodies may share a color, which can slow convergence.
 Compliant-ALM contacts between two dynamic bodies of the same color use a
-doubled solve metric to bound their simultaneous corrections. Bodies in
-different color groups are updated sequentially, so their contact solve
-metrics are not doubled. Closing-only
-contact damping is solved together with the contact spring, which can
-improve convergence of stiffly damped contacts and of their friction.
-Same-color pairs, and any contact with
-``rigid_contact_damping_bidirectional=True``, may still need more iterations.
-A light object held by fingers at the end of a chain of joints creeps in a
-long hold when its contacts start cold every step, with or without contact
-damping: within each step the chain is still settling when the iterations
-end, and the friction rows follow it with a lag. More iterations reduce the
-creep; a damped object that shares the fingers' color can be lost to it.
-Contact history with sticky matching holds such a grasp
-(:ref:`vbd-rigid-contact-history`).
+doubled solve metric to bound their simultaneous corrections. This can improve
+stability in dense contact networks, but those pairs may need more iterations.
+Bodies in different color groups are updated sequentially, so their contact
+solve metrics are not doubled.
 Damped grasps with same-color contacts can still fail at higher iteration
 counts.
 For small scenes with predictable contacts, consider splitting
@@ -1519,8 +1490,7 @@ them.
 Rigid contacts
 ``````````````
 
-These validation examples check body-body friction, contact damping, and
-articulated parallel-jaw grasping:
+This validation example checks normal contact damping:
 
 .. list-table::
    :header-rows: 1
@@ -1529,19 +1499,11 @@ articulated parallel-jaw grasping:
    * - Scenario
      - Example
      - What it demonstrates
-   * - Coulomb friction channels
-     - :github:`rigid_contact_friction <newton/examples/vbd/example_rigid_contact_friction.py>`
-     - Sliding, torsional, and rolling Coulomb deceleration against closed-form
-       references, plus static holding under oblique load and on a ramp.
    * - Normal contact damping
      - :github:`rigid_contact_damping <newton/examples/vbd/example_rigid_contact_damping.py>`
      - Soft first-touch landing across sub-step phases, straight settling of
        single- and mixed-color stacks, and Coulomb slip invariance between
        dynamic bodies under stiff ``kd``.
-   * - Parallel-jaw rigid pickup
-     - :github:`vbd_franka_pickup <newton/examples/vbd/example_vbd_franka_pickup.py>`
-     - A Franka arm grasps, lifts, and holds a 20 g damped cylinder or capsule
-       whose automatic color group matches the mimic-coupled fingers.
 
 .. _vbd-rules-of-thumb:
 

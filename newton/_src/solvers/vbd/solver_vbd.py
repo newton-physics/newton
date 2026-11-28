@@ -612,10 +612,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 registered, otherwise uses ``False``.
             rigid_contact_damping_bidirectional: Whether body-body contact damping, whose coefficient is the
                 mean of the two shapes' ``kd``, also acts while the bodies separate. The default ``False``
-                damps closing motion while the row carries load, excluding travel before first touch, and
-                solves that damper together with the contact spring. ``True`` also damps the rebound, so
-                contacts return less of the approach speed, and assembles the damper separately, which
-                needs more iterations for accurate contact forces and friction when the damping is stiff.
+                keeps the closing-only damping of rigid contacts (while the row carries load). ``True`` also
+                damps the rebound, so rigid contacts return less of the approach speed.
             rigid_body_contact_buffer_size: Max body-body contacts per rigid body for per-body contact lists.
             rigid_body_particle_contact_buffer_size: Capacity of the per-body soft-contact adjacency
                 list, including currently ineligible mesh candidates. If a body's list overflows, force
@@ -1357,19 +1355,18 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             # Persistent scratch for joint_f accumulation
             self._body_f_for_integration = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=self.device)
 
-            # Free joints add no constraint: only joint constraints change a body's contact-free compliance.
-            angular_compliance_capacity = (
+            # Free joints add no constraint: only joint constraints change a body's contact conditioning.
+            joint_conditioning_capacity = (
                 model.body_count if self.joint_constraint_count > 0 and model.shape_count > 0 else 0
             )
             self.body_contact_free_angular_compliance = wp.zeros(
-                angular_compliance_capacity, dtype=wp.mat33, device=self.device
+                joint_conditioning_capacity, dtype=wp.mat33, device=self.device
             )
-            # The joints' stiffness on each body's own block (same capacity), by direction and with drives,
-            # rebuilt in every contact setup because joint frames move with the bodies. A contact's normal
-            # conditioning is the body's response along the normal with these blocks, or its inertia alone.
-            self.body_joint_h_ll = wp.zeros(angular_compliance_capacity, dtype=wp.mat33, device=self.device)
-            self.body_joint_h_al = wp.zeros(angular_compliance_capacity, dtype=wp.mat33, device=self.device)
-            self.body_joint_h_aa = wp.zeros(angular_compliance_capacity, dtype=wp.mat33, device=self.device)
+            # Per-body 6x6 joint Hessian blocks (linear, coupled, angular) in world axes about the COM,
+            # rebuilt on every contact setup for directional normal-contact conditioning.
+            self.body_joint_h_ll = wp.zeros(joint_conditioning_capacity, dtype=wp.mat33, device=self.device)
+            self.body_joint_h_al = wp.zeros(joint_conditioning_capacity, dtype=wp.mat33, device=self.device)
+            self.body_joint_h_aa = wp.zeros(joint_conditioning_capacity, dtype=wp.mat33, device=self.device)
 
             # Per-body contact lists (CSR-like: per-body counts + flat index array).
             # Tight: pre_alloc = 0 when the contact source is absent (no shapes / no particles).
