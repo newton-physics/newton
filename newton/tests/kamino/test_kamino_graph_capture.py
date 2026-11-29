@@ -218,6 +218,8 @@ class TestKaminoGraphCapture(NewtonTestCase):
         """Replay a recaptured graph after the first, never-launched capture is destroyed."""
         if not wp.get_device().is_cuda:
             self.skipTest("CUDA graph capture requires a CUDA device")
+        if not wp.is_conditional_graph_supported():
+            self.skipTest("The captured solver loops require conditional CUDA graphs")
         model = _build_model()
 
         solver, state_0, state_1, control = _make_simulation(model, make_padmm_dense_config(), _TARGETS)
