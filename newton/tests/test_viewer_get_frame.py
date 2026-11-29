@@ -243,7 +243,13 @@ class TestViewerGLGetFrame(unittest.TestCase):
 
     def test_headless_frame_size_ignores_window_backing_scale(self):
         """Keep headless frames at the requested size when the hidden window is HiDPI-scaled."""
-        pyglet = import_pyglet_window()
+        _viewer_gl_unavailable_error_types(self)
+        try:
+            pyglet = import_pyglet_window()
+        except Exception as exc:
+            if not _is_viewer_gl_unavailable_error(self, exc):
+                raise
+            self.skipTest(f"pyglet window backend not available: {exc}")
 
         # A hidden pyglet window on a Retina display reports a framebuffer
         # twice the requested size; headless capture must not follow it.
