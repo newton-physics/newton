@@ -3,12 +3,19 @@
 
 import importlib
 import inspect
+import os
+import sys
 
 import warp as wp
 from asv_runner.benchmarks.mark import SkipNotImplemented, skip_benchmark_if
 
 wp.config.enable_backward = False
 wp.config.log_level = wp.LOG_WARNING
+
+parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.append(parent_dir)
+
+from benchmark_config import pr_gate_repeat
 
 import newton.examples
 from newton.examples.cable.example_cable_pile import Example as ExampleCablePile
@@ -54,7 +61,7 @@ class FastExampleCableViscoelasticRelease:
     timeout = 300
     number = 1
     rounds = 2
-    repeat = 3
+    repeat = pr_gate_repeat(3)
 
     def setup(self):
         try:
