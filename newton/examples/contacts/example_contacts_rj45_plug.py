@@ -6,15 +6,16 @@
 Use the translation gizmo to move the plug toward the socket.
 Click an axis arrow to slide along one axis, or a plane square
 for two-axis motion. The latch deflects on entry and locks
-the plug once fully inserted.
+the plug once fully inserted. To release it, right-click the
+latch and drag it down, then drag it out of the socket.
 
 Success criteria:
 - A cable-attached RJ45 plug and matching socket appear.
 - Drag the translation gizmo along the insertion axis: the latch deflects and the plug seats in the
   socket.
 - The seated latch prevents simply withdrawing the plug.
-- Depress the latch and withdraw the plug using the gizmo; the plug releases without passing through
-  the socket walls.
+- Right-click and drag the latch down to depress it, then drag it out: the plug releases without
+  passing through the socket walls, and the latch springs back.
 
 Runs:
 - `python -m newton.examples contacts_rj45_plug`
@@ -63,6 +64,12 @@ LATCH_LIMIT_UPPER = 0.3  # max outward deflection [rad]
 LATCH_SPRING_KE = 0.15  # angular return-spring stiffness [N*m/rad]
 LATCH_SPRING_KD = 0.03  # angular return-spring damping [N*m*s/rad]
 LATCH_LIMIT_KD = 1.0e-4  # angular limit damping [N*m*s/rad]
+
+LATCH_PRESS_TRAVEL = 0.003  # downward mouse drag that fully depresses the picked latch [m]
+
+# Mouse picking gains, lower than the viewer defaults so a pull on the latch does not strain its hinge.
+MOUSE_STIFFNESS = 150.0  # spring toward the cursor [1/s^2]
+MOUSE_DAMPING = 17.0  # damping of the pick point velocity [1/s]
 
 
 @wp.kernel
@@ -383,6 +390,10 @@ class Example:
 
         self.viewer.set_model(self.model)
         self.viewer.picking_enabled = True
+        picking = getattr(self.viewer, "picking", None)
+        if picking is not None:
+            picking.pick_stiffness = MOUSE_STIFFNESS
+            picking.pick_damping = MOUSE_DAMPING
 
         self.viewer.set_camera(
             pos=wp.vec3(0.125, plug_pos[1] - 0.025, 0.03),
@@ -394,6 +405,9 @@ class Example:
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
+        latch_target_index = int(self.model.joint_target_q_start.numpy()[rev_joint])
+        self._latch_target = self.control.joint_target_q[latch_target_index : latch_target_index + 1]
+        self._latch_pick_height = None
         self.collision_pipeline = newton.CollisionPipeline(self.model)
         self.contacts = self.collision_pipeline.contacts()
 
@@ -484,6 +498,19 @@ class Example:
 
         self._pick_body.assign([picked_body])
         self._pick_target.assign([gp])
+
+        # The picking force pulls the light latch mostly along the hinge and barely turns it,
+        # so a downward drag of the picked latch moves its hinge target instead.
+        press = 0.0
+        if picked_body == self._latch_body:
+            height = picking.pick_target[2]
+            if self._latch_pick_height is None:
+                self._latch_pick_height = height
+            drag = self._latch_pick_height - height
+            press = LATCH_LIMIT_LOWER * min(max(drag / LATCH_PRESS_TRAVEL, 0.0), 1.0)
+        else:
+            self._latch_pick_height = None
+        self._latch_target.fill_(press)
 
         if self.graph:
             wp.capture_launch(self.graph)
