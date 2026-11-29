@@ -287,7 +287,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
           :meth:`reset` starts from the pose-equivalent angle nearest the rest
           coordinate (the joint's :attr:`~newton.Model.joint_q` value at
           solver construction). If the joint's limits span less than a full
-          turn and :attr:`~newton.Model.joint_limit_ke` is positive, it starts
+          turn (beyond float32 rounding) and :attr:`~newton.Model.joint_limit_ke` is positive, it starts
           from the equivalent with the least limit violation instead (counting
           up to 0.1 rad past a bound as resting on that bound, and breaking
           ties toward the rest coordinate).
@@ -2898,7 +2898,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         values regardless of *flags*.
         REVOLUTE and one-axis-D6 winding re-anchors to the pose-equivalent angle
         nearest the authored rest coordinate or, when positive-stiffness limits
-        span less than a full turn, to the one with the least limit violation
+        span less than a full turn (beyond float32 rounding), to the one with the least limit violation
         (counting up to 0.1 rad past a bound as resting on it, then nearest
         rest); a pose alone cannot restore an independently intended multi-turn
         coordinate.
