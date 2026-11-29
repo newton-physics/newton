@@ -5093,20 +5093,28 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
         setup_test_output(self)
 
     @staticmethod
-    def _build_armature_dominant_chain(num_worlds: int = 1):
+    def _build_armature_dominant_chain(num_worlds: int = 1, effort_limit: float = 1.0, ground: bool = False):
         """Build a 6-joint chain with friction and effort-limited PD on every joint, armature 100x body inertia.
 
         Args:
             num_worlds: Number of worlds, each with a copy of the chain.
+            effort_limit: Effort limit of every joint.
+            ground: Whether to rest a sphere on each link on a ground plane, which adds contacts.
         """
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         SolverKamino.register_custom_attributes(builder)
+        shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5, gap=0.0, margin=0.0)
+        radius = 0.02
         parent, joints = -1, []
         for k in range(6):
             # The body inertia about each axis is 1e-3, and the armature 0.1
             body = builder.add_link(
                 mass=0.01, com=wp.vec3(0.05, 0.0, 0.0), inertia=wp.mat33(np.eye(3) * 1.0e-3), lock_inertia=True
             )
+            if ground:
+                builder.add_shape_sphere(
+                    body=body, xform=wp.transform(wp.vec3(0.05, 0.0, 0.0)), radius=radius, cfg=shape_cfg
+                )
             joints.append(
                 builder.add_joint_revolute(
                     parent,
@@ -5117,12 +5125,14 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
                     friction=0.05,
                     target_ke=100.0,
                     target_kd=10.0,
-                    effort_limit=1.0,
+                    effort_limit=effort_limit,
                     actuator_mode=newton.JointTargetMode.POSITION,
                 )
             )
             parent = body
         builder.add_articulation(joints)
+        if ground:
+            builder.add_ground_plane(height=-radius, cfg=shape_cfg)
         if num_worlds > 1:
             scene = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
             SolverKamino.register_custom_attributes(scene)
@@ -5132,24 +5142,30 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
 
     @staticmethod
     def _rollout_armature_dominant_chain(
-        model, config, num_worlds: int = 1, steps: int = 3, capture: bool = False
+        model, config, num_worlds: int = 1, steps: int = 3, capture: bool = False, seeds: tuple[int, ...] = (0,)
     ) -> tuple[SolverKamino, np.ndarray]:
         """Step the chain from fixed velocities and targets, and return the joint velocities after each step.
 
         With ``capture``, the steps run in a CUDA graph of two steps, which the joint block solver
         requires, and the velocities are returned after every second step. A first step on separate
         states allocates the solver outside the capture.
+
+        Args:
+            seeds: Seeds of the random velocities and targets; world ``w`` uses ``seeds[w % len(seeds)]``.
         """
-        rng = np.random.default_rng(0)
-        targets = rng.uniform(-0.3, 0.3, model.joint_coord_count // num_worlds)
-        initial_velocities = rng.uniform(-0.5, 0.5, model.joint_dof_count // num_worlds)
+        patterns = []
+        for seed in seeds:
+            rng = np.random.default_rng(seed)
+            targets = rng.uniform(-0.3, 0.3, model.joint_coord_count // num_worlds)
+            patterns.append((targets, rng.uniform(-0.5, 0.5, model.joint_dof_count // num_worlds)))
+        worlds = [patterns[w % len(patterns)] for w in range(num_worlds)]
         solver = SolverKamino(model, config)
         model.joint_q.zero_()
-        model.joint_qd.assign(np.tile(initial_velocities, num_worlds))
+        model.joint_qd.assign(np.concatenate([velocities for _, velocities in worlds]))
         state_in, state_out = model.state(), model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
         control = model.control()
-        control.joint_target_q.assign(np.tile(targets, num_worlds))
+        control.joint_target_q.assign(np.concatenate([targets for targets, _ in worlds]))
         velocities = []
         if capture:
             warmup_in, warmup_out = model.state(), model.state()
@@ -5182,12 +5198,7 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
                 config.scc.use_schur_complement = use_schur_complement
                 config.scc.unilateral_solver = unilateral_solver
                 configs.append(config)
-            with (
-                self.subTest(use_schur_complement=use_schur_complement, unilateral_solver=unilateral_solver),
-                mock.patch.object(
-                    EffortLimitCondensation, "publish", autospec=True, side_effect=EffortLimitCondensation.publish
-                ) as publish,
-            ):
+            with self.subTest(use_schur_complement=use_schur_complement, unilateral_solver=unilateral_solver):
                 (_, dense), (solver, sparse) = rollout(configs[0]), rollout(configs[1])
                 np.testing.assert_allclose(sparse, dense, rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense)))
                 if use_schur_complement and wp.get_device(test_context.device).is_cuda:
@@ -5197,10 +5208,46 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
                     self.assertTrue(_can_use_cooperative_articulation(path))
                     self.assertGreaterEqual(path.size.max_of_num_bilateral_joint_cts, 32)
                     self.assertGreaterEqual(path.max_alternating_iterations, 4)
-                    if unilateral_solver == "pgs":
-                        # The compact PGS solve condenses the effort limits of each world
-                        self.assertIsNotNone(path.effort_limit_condensation)
-                        self.assertGreater(publish.call_count, 0)
+
+    def test_effort_limit_condensation_with_decoupled_rows(self):
+        """Match dense SCC when the compact PGS solve condenses the decoupled effort rows of the chain.
+
+        The condensation requires contacts and certifies only interior effort rows, so the links
+        rest on the ground and the effort limit stays above the PD effort.
+        """
+        if not wp.get_device(test_context.device).is_cuda:
+            self.skipTest("The effort-limit condensation runs only on CUDA.")
+        model = self._build_armature_dominant_chain(effort_limit=100.0, ground=True)
+        configs = []
+        for factory in (make_scc_dense_config, make_scc_sparse_config):
+            config = factory(
+                collision_detector=kamino_config.CollisionDetectorConfig(
+                    max_contacts=16, max_contacts_per_world=16, max_contacts_per_pair=8
+                )
+            )
+            config.use_collision_detector = True
+            config.scc.use_schur_complement = True
+            config.scc.unilateral_solver = "pgs"
+            configs.append(config)
+        certified = []
+
+        def publish(condensation, compact_inputs, original=EffortLimitCondensation.publish):
+            # Count the worlds whose condensed candidate passed certification and gets published
+            eligible, failure = condensation.eligible.numpy(), condensation.failure.numpy()
+            certified.append(int(np.count_nonzero((eligible != 0) & (failure == 0))))
+            return original(condensation, compact_inputs)
+
+        _, dense = self._rollout_armature_dominant_chain(model, configs[0])
+        with mock.patch.object(EffortLimitCondensation, "publish", autospec=True, side_effect=publish):
+            solver, sparse = self._rollout_armature_dominant_chain(model, configs[1])
+        path = solver._solver_kamino._solver_fd._sparse_path
+        self.assertIsNotNone(solver._solver_kamino._problem_fd.joint_decoupling)
+        self.assertIsNotNone(path.effort_limit_condensation)
+        # With contacts, dense and sparse SCC differ by about 1e-4 of the velocity scale, also with tight
+        # tolerances
+        np.testing.assert_allclose(sparse, dense, rtol=0.0, atol=1.0e-3 * np.max(np.abs(dense)))
+        # Every step publishes the certified candidate, not the ordinary PGS fallback
+        self.assertEqual(certified, [1, 1, 1])
 
     def test_large_batch_matches_single_world_dense(self):
         """Match dense SCC in every world of a captured 2048-world batch of armature-dominant chains.
@@ -5210,22 +5257,27 @@ class TestSCCSparseDecoupledJointRows(NewtonTestCase):
         """
         if not wp.get_device(test_context.device).is_cuda or not wp.is_conditional_graph_supported():
             self.skipTest("The joint block solver requires CUDA conditional graphs.")
-        num_worlds = 2048
+        num_worlds, seeds = 2048, (0, 1, 2)
         config = make_scc_dense_config()
         config.scc.use_schur_complement = True
-        _, dense = self._rollout_armature_dominant_chain(self._build_armature_dominant_chain(), config, steps=4)
+        model = self._build_armature_dominant_chain()
+        # A dense single-world reference for each pattern of velocities and targets, which alternate
+        # across the batch so that results read from the wrong world don't match.
+        references = [
+            self._rollout_armature_dominant_chain(model, config, steps=4, seeds=(seed,))[1][1::2, 0] for seed in seeds
+        ]
+        dense = np.stack([references[w % len(seeds)] for w in range(num_worlds)], axis=1)
         config = make_scc_sparse_config()
         config.scc.use_schur_complement = True
         model = self._build_armature_dominant_chain(num_worlds)
-        solver, sparse = self._rollout_armature_dominant_chain(model, config, num_worlds, steps=4, capture=True)
-        dense = dense[1::2]
+        solver, sparse = self._rollout_armature_dominant_chain(
+            model, config, num_worlds, steps=4, capture=True, seeds=seeds
+        )
         self.assertIsNotNone(solver._solver_kamino._problem_fd.joint_decoupling)
         path = solver._solver_kamino._solver_fd._sparse_path
         self.assertIsNotNone(path.joint_block_solver)
         self.assertIsNotNone(path.packed_coupling)
-        np.testing.assert_allclose(
-            sparse, np.broadcast_to(dense, sparse.shape), rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense))
-        )
+        np.testing.assert_allclose(sparse, dense, rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense)))
 
     def test_raw_jacobian_transpose_matches_column_major_with_decoupled_rows(self):
         """Apply the body Jacobian of decoupled joint rows in the raw transpose product used by large batches."""
