@@ -17,6 +17,7 @@ import newton
 import newton.tests.unittest_utils
 from newton._src.solvers.kamino._src.dynamics import delassus, dual, wrenches
 from newton._src.solvers.kamino._src.kinematics import jacobians, limits
+from newton._src.solvers.kamino.config import ConstrainedDynamicsConfig
 from newton._src.solvers.semi_implicit import kernels_particle as semi_implicit_particle_kernels
 from newton._src.solvers.solver import _set_module_options_if_changed
 from newton._src.solvers.vbd import particle_vbd_kernels, vbd_coupling_kernels
@@ -479,6 +480,10 @@ def test_kamino_ignores_global_mode(test, device, case):
     _run_isolated(test, "_check_kamino_ignores_global_mode", str(device), case)
 
 
+def _linear_solver(linear_solver_type, **kwargs):
+    return ConstrainedDynamicsConfig(linear_solver_type=linear_solver_type, linear_solver_kwargs=kwargs)
+
+
 class TestSolverDeterminism(unittest.TestCase):
     def test_kamino_rejects_unsupported_deterministic_configs(self):
         """Reject unsupported determinism configurations at construction and after mutation."""
@@ -487,6 +492,9 @@ class TestSolverDeterminism(unittest.TestCase):
             ("scc solver", {"dynamics_solver": "scc"}),
             ("lox solver", {"dynamics_solver": "lox"}),
             ("padmm with sparse dynamics", {"sparse_jacobian": True, "sparse_dynamics": True}),
+            ("CR with discover_sparse", {"dynamics": _linear_solver("CR", discover_sparse=True)}),
+            ("CG with discover_sparse", {"dynamics": _linear_solver("CG", discover_sparse=True)}),
+            ("LLTBRCM with rcm_max_bfs_iters", {"dynamics": _linear_solver("LLTBRCM", rcm_max_bfs_iters=2)}),
         ):
             with self.subTest(name):
                 config_type = newton.solvers.SolverKamino.Config

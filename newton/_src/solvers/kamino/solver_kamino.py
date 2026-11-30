@@ -398,7 +398,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         ``CollisionPipeline(deterministic=True)``.\n
         Supported only with ``dynamics_solver="padmm"``, ``sparse_dynamics=False`` and
         ``use_collision_detector=False``, and not with the ``"CRF"`` linear solver or the
-        ``discover_sparse`` linear solver option.\n
+        ``discover_sparse`` and ``rcm_max_bfs_iters`` linear solver options.\n
         Pass ``wp.DeterministicMode.RUN_TO_RUN`` to enable determinism or
         ``wp.DeterministicMode.NOT_GUARANTEED`` to disable it. ``None`` (default)
         inherits ``wp.config.deterministic`` when the solver is constructed. Unsupported
@@ -651,8 +651,10 @@ class SolverKamino(SolverBase, CouplingInterface):
                     unsupported += ', which the "CRF" linear solver enables'
             elif self.use_collision_detector:
                 unsupported = "Kamino's collision detector"
-            elif self.dynamics.linear_solver_type == "CR" and self.dynamics.linear_solver_kwargs.get("discover_sparse"):
+            elif self.dynamics.linear_solver_kwargs.get("discover_sparse"):
                 unsupported = "the `discover_sparse` linear solver option"
+            elif self.dynamics.linear_solver_kwargs.get("rcm_max_bfs_iters") is not None:
+                unsupported = "the `rcm_max_bfs_iters` linear solver option"
             if unsupported is None:
                 return None
             return f"SolverKamino does not support deterministic=RUN_TO_RUN with {unsupported}"

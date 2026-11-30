@@ -526,10 +526,11 @@ in :ref:`determinism`. Supply contacts from a
 
 PADMM supports dense dynamics with either dense or sparse Jacobians. SCC,
 LOX, sparse dynamics (including the ``"CRF"`` linear solver, which enables
-them), the ``discover_sparse`` linear solver option and Kamino's collision
-detector (``use_collision_detector=True``) raise :class:`ValueError`
-for an explicit request, or warn and run ``NOT_GUARANTEED`` for an inherited
-request. The solver checks this when it is constructed.
+them), the ``discover_sparse`` and ``rcm_max_bfs_iters`` linear solver
+options and Kamino's collision detector (``use_collision_detector=True``)
+raise :class:`ValueError` for an explicit request, or warn and run
+``NOT_GUARANTEED`` for an inherited request. The solver checks this when it
+is constructed.
 Explicit ``GPU_TO_GPU`` raises :class:`ValueError`; an inherited request warns
 and selects ``RUN_TO_RUN`` before checking configuration support.
 
