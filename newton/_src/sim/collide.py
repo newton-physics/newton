@@ -65,6 +65,7 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_count_for_mask,
     _shape_contact_pair_counts,
     _shape_contact_pair_override,
+    _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
 
@@ -470,6 +471,8 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         broad_phase_pair_count: wp.array[wp.int32],
         num_contact_counters: int,
         recovery: MeshRecoveryData,
+        # Shapes to update, one per thread; null updates every shape.
+        shape_subset: wp.array[wp.int32],
         # outputs
         aabb_lower: wp.array[wp.vec3],
         aabb_upper: wp.array[wp.vec3],
@@ -482,11 +485,14 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         Fuses AABB computation, narrow-phase data preparation, contact counter
         zeroing, and generation bumping into a single kernel launch.
         """
-        shape_id = wp.tid()
+        tid = wp.tid()
+        shape_id = tid
+        if shape_subset:
+            shape_id = shape_subset[tid]
 
         # Clear collision counters and bump the contact generation before
         # either broad or narrow phase can consume their work queues.
-        if shape_id == 0:
+        if tid == 0:
             for c in range(num_contact_counters):
                 contact_counters[c] = 0
             g = contact_generation[0]
@@ -1056,15 +1062,42 @@ def _estimate_rigid_contact_max_per_world(model: Model | ModelView, rigid_contac
     """
     if rigid_contact_max <= 0 or model.shape_contact_pair_count == 0:
         return 0
+    contacts = _estimate_rigid_contacts_per_pair_world(model)
+    return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
 
-    counts = _shape_contact_pair_counts(model)
+
+def _estimate_rigid_contacts_per_pair_world(
+    model: Model | ModelView, shape_mask: np.ndarray | None = None
+) -> np.ndarray:
+    """Estimate the contacts of the shape pairs of each world, global pairs (slot zero) first.
+
+    A pair belongs to the world of its local shape. ``shape_mask`` keeps only the pairs whose two shapes are selected.
+    """
     is_mesh = _shape_may_be_mesh(model, model.shape_type.numpy(), _variant_options(model))
-    primitive_counts = _shape_contact_pair_counts(model, shape_mask=~is_mesh) if is_mesh.any() else counts
-    contacts = (
+    counts = _shape_contact_pair_counts(model, shape_mask=shape_mask)
+    primitive = ~is_mesh if shape_mask is None else np.asarray(shape_mask, dtype=bool) & ~is_mesh
+    primitive_counts = _shape_contact_pair_counts(model, shape_mask=primitive) if is_mesh.any() else counts
+    return (
         primitive_counts * _RIGID_CONTACTS_PER_PRIMITIVE_PAIR
         + (counts - primitive_counts) * _RIGID_CONTACTS_PER_MESH_PAIR
     )
-    return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
+
+
+def _estimate_rigid_contacts_per_shape(
+    model: Model | ModelView, shapes: np.ndarray, partner_mask: np.ndarray | None = None, *, keys=None
+) -> np.ndarray:
+    """Estimate the contacts of each listed shape's pairs with the shapes ``partner_mask`` selects, of equal ``keys``."""
+    is_mesh = _shape_may_be_mesh(model, model.shape_type.numpy(), _variant_options(model))
+    weights = np.array(
+        [
+            [_RIGID_CONTACTS_PER_PRIMITIVE_PAIR, _RIGID_CONTACTS_PER_MESH_PAIR],
+            [_RIGID_CONTACTS_PER_MESH_PAIR, _RIGID_CONTACTS_PER_MESH_PAIR],
+        ],
+        dtype=np.int64,
+    )
+    return _shape_contact_pair_sums_per_shape(
+        model, shapes, partner_mask, keys=keys, categories=is_mesh.astype(np.int64), weights=weights
+    )
 
 
 # Mesh-like pairs (mesh, heightfield, planar SDF) feed the triangle-pair buffer and the
@@ -2134,6 +2167,8 @@ class CollisionPipeline:
         self.shape_count = shape_count
         self.device = device
         self._compute_shape_aabbs = compute_shape_aabbs
+        # Shapes whose AABB and narrow-phase data collide() updates; None updates every shape.
+        self._updated_shapes: wp.array[wp.int32] | None = None
         self.reduce_contacts = reduce_contacts
         self._body_pair_reduction = body_pair_reduction
         self.requires_grad = requires_grad
@@ -2218,6 +2253,14 @@ class CollisionPipeline:
                 self.shape_pairs_excluded_count = 0
                 explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
                 self.broad_phase._warn_large_pair_count(explicit_pairs_host, shape_world, model.world_count)
+                # Rigid collision reads only listed shapes; particle contacts can read any shape.
+                if model.particle_count == 0:
+                    pair_shapes = explicit_pairs_host.ravel()
+                    listed = np.zeros(shape_count, dtype=bool)
+                    listed[pair_shapes[(pair_shapes >= 0) & (pair_shapes < shape_count)]] = True
+                    # The kernel's first thread resets the counters, so an empty list keeps the full launch.
+                    if 0 < np.count_nonzero(listed) < shape_count:
+                        self._updated_shapes = wp.array(np.flatnonzero(listed), dtype=wp.int32, device=device)
             elif self.broad_phase_mode == "nxn":
                 if shape_world is None:
                     raise ValueError("model.shape_world is required for broad_phase=NXN")
@@ -2923,7 +2966,6 @@ class CollisionPipeline:
             requires_grad=self.requires_grad,
             device=self.model.device,
             per_contact_shape_properties=self.narrow_phase.hydroelastic_sdf is not None,
-            requested_attributes=self.model.get_requested_contact_attributes(),
             contact_matching=self._matching_enabled,
             contact_report=self.contact_report,
             rigid_contact_surface_velocity=self._rigid_contact_surface_velocity,
@@ -3271,13 +3313,13 @@ class CollisionPipeline:
         if check_unit_scale_sdf and self._unit_scale_sdf_rescaled_host.numpy()[0]:
             raise RuntimeError("Rescaled a unit-scale texture SDF shape; set dynamic_shape_scale=True (slower).")
 
-        # Compute AABBs for all shapes, zero counters, bump generation.
+        # Compute shape AABBs, zero counters, bump generation.
         # Fuses contacts.clear() + broad_phase_pair_count.zero_() + AABB update.
         recovery_contacts = self._prepare_mesh_recovery(contacts)
         recovery = recovery_contacts or self._empty_mesh_recovery
         wp.launch(
             kernel=self._compute_shape_aabbs,
-            dim=model.shape_count,
+            dim=model.shape_count if self._updated_shapes is None else self._updated_shapes.shape[0],
             inputs=[
                 state.body_q,
                 model.shape_transform,
@@ -3297,6 +3339,7 @@ class CollisionPipeline:
                 self.broad_phase_pair_count,
                 contacts.contact_counters.shape[0],
                 recovery,
+                self._updated_shapes,
             ],
             outputs=[
                 self.narrow_phase.shape_aabb_lower,

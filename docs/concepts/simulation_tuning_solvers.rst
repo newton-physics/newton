@@ -96,7 +96,20 @@ Effort limits, target rates, armature, and friction
    armature, and friction rather than inferring support from the model arrays.
    Armature adds joint-space inertia and can lower the effective natural
    frequency of a drive, but it changes the physical model and should be
-   justified by actuator or gearbox data when possible.
+   justified by actuator or gearbox data when possible. Solvers that evaluate
+   Coriolis and centrifugal forces explicitly, such as
+   :class:`~newton.solvers.SolverFeatherstone`,
+   :class:`~newton.solvers.SolverSteel` and the ``"euler"`` and
+   ``"implicitfast"`` integrators of :class:`~newton.solvers.SolverMuJoCo`,
+   can gain energy numerically when joint speeds are high relative to ``dt``,
+   such as a freely swinging chain whose tip whips around. Scaling every link's
+   mass by one factor leaves this error unchanged only when joint armature,
+   damping and drive gains scale with it; fixed values change relative to the
+   link inertia and so change the response. A smaller ``dt`` reduces the error.
+   Armature can improve stability when it is large relative to the link
+   inertia, with the caveat above; validate it over the intended trajectory and
+   duration. More solver iterations do not address this unconstrained
+   integration error.
 
 Collision frequency
    When the solver consumes contacts from :class:`~newton.CollisionPipeline`,
@@ -161,10 +174,7 @@ repository examples spend tuning effort, not a shared solver API.
        Examples mostly tune ``iterations`` and ``rigid_contact_relaxation``.
    * - :class:`~newton.solvers.SolverVBD`
      - ``iterations``, ``friction_epsilon``,
-       ``dat_conservative_bound_relaxation``,
-       ``rigid_avbd_alpha``,
-       ``rigid_avbd_joint_alpha``, ``rigid_avbd_contact_alpha``,
-       ``rigid_avbd_gamma``, ``rigid_contact_history``,
+       ``dat_conservative_bound_relaxation``, ``rigid_contact_history``,
        ``rigid_body_contact_buffer_size``,
        ``rigid_body_particle_contact_buffer_size``,
        ``rigid_joint_linear_ke``, ``rigid_joint_angular_ke``,
@@ -187,8 +197,10 @@ repository examples spend tuning effort, not a shared solver API.
        numerical ALM conditioning parameters internally. The legacy AVBD path
        (``rigid_compliant_alm=False``) and its penalty-ramping and hard/soft
        controls were removed after their 1.6 deprecation; rigid simulations
-       that relied on them may require stiffness retuning. Alpha remains an
-       advanced stabilization override.
+       that relied on them may require stiffness retuning. The
+       ``rigid_avbd_alpha``, ``rigid_avbd_joint_alpha``,
+       ``rigid_avbd_contact_alpha``, and ``rigid_avbd_gamma`` arguments are
+       deprecated; omit them.
 
        Optional numeric contact warm-starting with
        ``rigid_contact_history=True`` requires
@@ -236,7 +248,8 @@ repository examples spend tuning effort, not a shared solver API.
        ``joint_limit_activation_gap``, ``enable_joint_friction``,
        ``enable_joint_velocity_limits``, ``velocity_limit_activation_fraction``,
        ``articulation_constraint_max``, ``free_body_constraint_max``,
-       ``propagation_constraint_max``, ``warn_constraint_overflow``, ``drive_mode``,
+       ``propagation_constraint_max``, ``warn_constraint_overflow``,
+       ``raise_constraint_overflow``, ``drive_mode``,
        ``fuse_joint_velocity_limits``, ``enable_bilateral_preelimination``,
        ``bilateral_preelimination_include_mimics``, ``friction_anchor_beta``,
        ``reuse_kinematics``,
@@ -303,7 +316,9 @@ repository examples spend tuning effort, not a shared solver API.
        Experimental contact torsion adds spin friction to the contacts of
        articulated bodies whose shapes carry a positive
        ``steel:min_torsional_patch_radius`` (imported from
-       ``physxCollision:minTorsionalPatchRadius``), bounded by the shared
+       ``physxCollision:minTorsionalPatchRadius``) and a
+       :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode` with torsional
+       friction, bounded by the shared
        Coulomb budget; the radius is an effective footprint (``2 R / 3`` for
        a uniformly loaded disk of radius ``R``). ``contact_torsion_device``
        prepares these rows on the device, which CUDA graph capture requires.
@@ -319,13 +334,28 @@ repository examples spend tuning effort, not a shared solver API.
        Joint drives are integrated implicitly by default, which keeps large
        drive gains stable at ordinary ``dt``; ``drive_mode="rows"`` solves
        them as PGS rows together with contacts and limits instead, and each
-       driven DOF then uses one row of ``articulation_constraint_max``. Rows beyond ``articulation_constraint_max``
-       (articulated bodies), ``free_body_constraint_max`` (free bodies) or
+       driven DOF then uses one row of ``articulation_constraint_max``. By default
+       ``articulation_constraint_max`` is sized from the model: the joint rows of the
+       busiest world plus three rows (four with contact torsion) per contact of the
+       collision pipeline's per-world estimate for the contacts that stay dense
+       (each contact counts toward the world that solves it: its articulation's world,
+       world 0 for a global articulation, whatever the worlds of its shapes),
+       between 32 and 256 rows unless the joint rows alone need more. With the
+       ``"immediate"`` response these are the contacts of articulated bodies. With
+       ``"propagation"`` only contacts between two links of the same articulation stay
+       dense, and contacts between different articulations use propagation rows; the
+       estimate counts every contact between two articulated bodies, an upper bound
+       when a world holds several articulations, and none when
+       ``propagation_same_articulation_rows`` is set. Rows beyond
+       ``articulation_constraint_max`` (articulated bodies),
+       ``free_body_constraint_max`` (free bodies) or
        ``propagation_constraint_max`` (propagation rows, see below) per world
        are dropped and flagged in ``constraint_overflow`` (one entry per world
        and a final entry for global articulations); call
        ``check_constraint_capacity()`` at an observation boundary, and raise the
-       capacity and reset the world when it reports a world. To check a step
+       capacity and reset the world when it reports a world.
+       ``raise_constraint_overflow=True`` also makes a later eager ``step()``
+       raise, at the cost of a small host copy per step. To check a step
        without waiting for the steps queued after it, call
        ``snapshot_constraint_status()`` after that step and
        ``check_constraint_capacity(snapshot=True)`` later; check the last
@@ -374,7 +404,20 @@ repository examples spend tuning effort, not a shared solver API.
        change, contact with a moving body or a tangentially moving mesh
        surface, reset or model notification wakes them; it saves work on
        scenes where many objects rest, and costs a few extra launches per
-       step when nothing sleeps. ``articulated_contact_response``
+       step when nothing sleeps. An island sleeps once its bodies' speeds, checked
+       at the end of each step, stay within both thresholds for
+       ``sleep_quiet_time``. Articulations with nonzero drive gains or passive
+       springs (nonzero ``joint_stiffness`` on a PRISMATIC, REVOLUTE or D6 tree
+       joint) stay awake at any speed, even when the spring is unloaded. With
+       the default contact order the residual motion of a resting stack can
+       keep it awake; a deterministic contact order
+       (``CollisionPipeline(deterministic=True)``) may reduce that motion, and
+       when angular motion is the limiting condition a larger
+       ``sleep_angular_threshold``, such as 0.3 rad/s, lets islands sleep with
+       more residual motion. It also puts to sleep bodies that genuinely turn
+       slower than the threshold, such as a slowly spinning ball or a box
+       turning on a slippery floor, so raise it only where such motion does not
+       matter. ``articulated_contact_response``
        selects how contacts of articulated bodies are solved: ``"immediate"`` rows of
        the generalized coordinates, or the ``"propagation"`` response,
        which solves them as body-space rows and propagates their impulses through each
