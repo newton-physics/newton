@@ -2653,6 +2653,7 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         """Preserve exported LSTM inference and packed CUDA weights across finalization."""
         metadata = {"effort_scale": 5.0, "num_layers": 2, "hidden_size": 8}
         net = self._make_lstm(hidden=8, layers=2)
+        net.lstm.weight_ih_l0.requires_grad_(False)
         path = self._save_pt2(net, metadata=metadata)
         with self.assertWarnsRegex(NewtonDeprecationWarning, "Torch neural-drive checkpoints") as cm:
             ctrl = DriveNeuralLSTM(model_path=path)
@@ -2661,6 +2662,7 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         self.assertEqual(ctrl._num_layers, 2)
         self.assertEqual(ctrl._hidden_size, 8)
         self._run_lstm_compute(ctrl)
+        self.assertFalse(ctrl.network.lstm.weight_ih_l0.requires_grad)
 
         for as_buffers in (False, True):
             # Legacy exports can store recurrent weights as buffers instead of parameters.
@@ -2670,9 +2672,19 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
                     owner = ctrl.network.get_submodule(parent)
                     delattr(owner, attribute)
                     owner.register_buffer(attribute, parameter.detach())
+            expected_grad_flags = {
+                name: weight.requires_grad for name, weight in ctrl.network.state_dict(keep_vars=True).items()
+            }
             for device in (self.device, wp.get_device("cpu"), self.device):
                 with self.subTest(buffers=as_buffers, device=str(device)):
                     ctrl.finalize(device, 2)
+                    self.assertEqual(
+                        {
+                            name: weight.requires_grad
+                            for name, weight in ctrl.network.state_dict(keep_vars=True).items()
+                        },
+                        expected_grad_flags,
+                    )
                     torch_device = ctrl._torch_device
                     net.to(torch_device)
                     x = self.torch.randn(2, 1, 2, device=torch_device)

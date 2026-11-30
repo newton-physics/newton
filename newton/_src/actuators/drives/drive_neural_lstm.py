@@ -62,13 +62,17 @@ def _flatten_lstm_weights(network: torch.nn.Module) -> None:
                 bidirectional=bidirectional,
                 proj_size=recurrent_size if recurrent_size != hidden_size else 0,
             )
+        # Assignment can mutate the original Parameters' gradient flags.
+        grad_flags = [weight.requires_grad for weight in weights]
         lstm.load_state_dict(dict(zip(lstm.state_dict(), weights, strict=True)), assign=True)
         lstm.flatten_parameters()
         packed_weights = [weight for layer_weights in lstm.all_weights for weight in layer_weights]
-        for owner, name, original, packed in zip(owners, names, weights, packed_weights, strict=True):
+        for owner, name, original, packed, requires_grad in zip(
+            owners, names, weights, packed_weights, grad_flags, strict=True
+        ):
             # Preserve registration and keep the packed storage alive.
             value = packed if isinstance(original, torch.nn.Parameter) else packed.detach()
-            value.requires_grad_(original.requires_grad)
+            value.requires_grad_(requires_grad)
             setattr(owner, name, value)
 
 
