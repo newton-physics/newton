@@ -1752,6 +1752,13 @@ class ViewerGL(ViewerBase):
     @override
     def _get_shape_framing_bounds(self, shapes: ViewerBase.ShapeInstances) -> tuple[np.ndarray, np.ndarray] | None:
         """Reuse prototype bounds in display units for scene and selection focus."""
+        if shapes.geo_type == nt.GeoType.CAPSULE:
+            # Capsules share one prototype across dimensions; per-instance scales
+            # encode (radius, radius, half_height) along the local Z axis.
+            scales = np.abs(shapes.scales.numpy()).reshape(-1, 3)
+            radius = scales[:, 0]
+            half_extent = np.column_stack((radius, scales[:, 1], radius + scales[:, 2])).astype(np.float32, copy=False)
+            return -half_extent, half_extent
         mesh = self.objects.get(shapes.mesh)
         if not isinstance(mesh, MeshGL) or mesh._points is None or not len(mesh._points):
             return None
@@ -1762,12 +1769,7 @@ class ViewerGL(ViewerBase):
             mesh._framing_local_bounds = (points.min(axis=0), points.max(axis=0))
             mesh._framing_bounds_points = mesh._points
         lower, upper = mesh._framing_local_bounds
-        if shapes.geo_type == nt.GeoType.CAPSULE:
-            # The logged prototype already includes radius and half-height;
-            # GL's capsule instance scales encode deformation, not axis scale.
-            scale = np.ones((len(shapes.model_shapes), 3), dtype=np.float32)
-        else:
-            scale = shapes.scales.numpy()
+        scale = shapes.scales.numpy()
         a, b = lower * scale, upper * scale
         return np.minimum(a, b), np.maximum(a, b)
 

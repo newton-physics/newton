@@ -651,6 +651,35 @@ class TestViewerCameraOrbit(unittest.TestCase):
                 np.testing.assert_allclose(ws.selection_bounds(include_contacts=False), resized, atol=1.0e-6)
                 self.assertIsNot(ws._frame_bounds_buffers, buffers)
 
+        # Two differently sized capsules share one GL batch; selection and scene
+        # framing must use each capsule's own (radius, half_height) dimensions.
+        capsule_builder = newton.ModelBuilder()
+        short_body = capsule_builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
+        short_shape = capsule_builder.add_shape_capsule(short_body, radius=0.1, half_height=0.2)
+        long_body = capsule_builder.add_body(xform=wp.transform(wp.vec3(2.0, 0.0, 0.0), wp.quat_identity()))
+        long_shape = capsule_builder.add_shape_capsule(long_body, radius=0.3, half_height=1.2)
+        capsule_model = capsule_builder.finalize(device="cpu")
+        viewer.set_model(capsule_model)
+        viewer.log_state(capsule_model.state())
+        capsule_batches = [
+            batch for batch in viewer._shape_instances.values() if batch.geo_type == newton.GeoType.CAPSULE
+        ]
+        self.assertEqual(len(capsule_batches), 1)
+        expected_short = np.array(((-0.1, -0.1, -0.3), (0.1, 0.1, 0.3)))
+        expected_long = np.array(((1.7, -0.3, -1.5), (2.3, 0.3, 1.5)))
+        expected_scene = np.array(
+            (np.minimum(expected_short[0], expected_long[0]), np.maximum(expected_short[1], expected_long[1]))
+        )
+        np.testing.assert_allclose(viewer._get_scene_bounds(), expected_scene, atol=1.0e-6)
+        viewer.gui = ViewerGui(viewer, viewer.renderer.window, workspace_enabled=False)
+        ws_caps = ViewerWorkspace(viewer.gui)
+        ws_caps.model = capsule_model
+        ws_caps.tree = ModelTree(capsule_model)
+        ws_caps.select(("shape", long_shape))
+        np.testing.assert_allclose(ws_caps.selection_bounds(include_contacts=False), expected_long, atol=1.0e-6)
+        ws_caps.select(("shape", short_shape))
+        np.testing.assert_allclose(ws_caps.selection_bounds(include_contacts=False), expected_short, atol=1.0e-6)
+
     def test_sync_pivot_to_view_tracks_fps_look(self):
         camera = Camera(pos=(0.0, 0.0, 0.0), up_axis="Z")
         camera.sync_pivot_to_view(distance=10.0)
