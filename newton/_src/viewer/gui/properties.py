@@ -93,7 +93,6 @@ class PropertyInspector:
         "tendon_guide": Frequency.TENDON_GUIDE,
         "tendon_segment": Frequency.TENDON_SEGMENT,
         "attachment_particle_body": Frequency.ATTACHMENT_PARTICLE_BODY,
-        "constraint_mimic": Frequency.CONSTRAINT_MIMIC,
         "actuator": Frequency.ACTUATOR,
     }
 
@@ -238,8 +237,6 @@ class PropertyInspector:
             add(Frequency.ATTACHMENT_PARTICLE_BODY, ws.tree.attachments_in_world(index))
         elif kind == "attachment_page":
             add(Frequency.ATTACHMENT_PARTICLE_BODY, ws.tree.meta[selected].get("indices", ()))
-        elif kind == "mimic_group":
-            add(Frequency.CONSTRAINT_MIMIC, ws.tree.mimics_in_world(index))
         elif kind == "actuator_group":
             if 0 <= index < len(model.actuators):
                 act_indices = model.actuators[index].actuator_indices
@@ -354,13 +351,9 @@ class PropertyInspector:
             ui.end_tab_bar()
         if ws._undo is not None:
             owner, attr, start, values, joint = ws._undo
-            editable = ws.can_edit_control() if ws.is_control_owner(owner) else ws.can_edit_state()
-            if editable and isinstance(owner, State) and attr in ("joint_q", "joint_qd"):
-                editable, _ = ws._joint_state_support()
+            editable = ws.is_control_owner(owner) and ws.can_edit_control()
             ui.begin_disabled(not editable)
             if w.button("Undo last edit"):
-                if isinstance(owner, State) and attr in ("joint_q", "joint_qd"):
-                    owner = ws.live_state()
                 if ws.apply_edit(owner, attr, start, values, joint_index=joint, save_undo=False):
                     ws._undo = None
             ui.end_disabled()
@@ -373,57 +366,43 @@ class PropertyInspector:
         spans on selected joints and articulations) are listed here.
         """
         ws = self.workspace
-        logged_obs = getattr(ws, "logged_observables", None)
-        observables = (
-            logged_obs()
-            if callable(logged_obs)
-            else (
-                getattr(ws.viewer, "_last_observables", None) or getattr(ws.viewer, "_last_contact_observables", None)
-            )
-        )
-        if observables is None or observables.model is not ws.model:
-            return []
         contact = (Frequency.CONTACT, Frequency.CONTACT_RIGID, Frequency.CONTACT_SOFT)
         joint_freqs = (Frequency.JOINT_COORD, Frequency.JOINT_DOF)
         result = []
-        for kind, (name, field) in observables._observable_fields().items():
-            if kind not in observables.kinds:
-                continue
-            value = getattr(observables, name, None)
-            if field.frequency in contact or not isinstance(value, wp.array) or value.ndim != 1:
-                continue
-            spec = Model.AttributeSpec(field.frequency)
-            for domain in self.domains:
-                if domain.model is ws.model and domain.frequency == field.frequency:
-                    if domain.joints and field.frequency not in joint_freqs:
-                        continue
-                    result.append((domain, name, spec, observables, name, value))
+        seen_kinds: set[str] = set()
+        for observables in ws.logged_observables():
+            for kind, (name, field) in observables._observable_fields().items():
+                if kind not in observables.kinds or kind in seen_kinds:
+                    continue
+                value = getattr(observables, name, None)
+                if field.frequency in contact or not isinstance(value, wp.array) or value.ndim != 1:
+                    continue
+                seen_kinds.add(kind)
+                spec = Model.AttributeSpec(field.frequency)
+                for domain in self.domains:
+                    if domain.model is ws.model and domain.frequency == field.frequency:
+                        if domain.joints and field.frequency not in joint_freqs:
+                            continue
+                        result.append((domain, name, spec, observables, name, value))
         return result
 
     def _observables_2d(self) -> list[tuple[AttributeRows, str, Model.AttributeSpec, wp.array]]:
         """Match 2D ``(steps, world_count + 1)`` per-world solver observables to selected worlds."""
         ws = self.workspace
-        logged_obs = getattr(ws, "logged_observables", None)
-        observables = (
-            logged_obs()
-            if callable(logged_obs)
-            else (
-                getattr(ws.viewer, "_last_observables", None) or getattr(ws.viewer, "_last_contact_observables", None)
-            )
-        )
-        if observables is None or observables.model is not ws.model:
-            return []
         result = []
-        for kind, (name, field) in observables._observable_fields().items():
-            if kind not in observables.kinds or field.frequency != Frequency.WORLD:
-                continue
-            value = getattr(observables, name, None)
-            if not isinstance(value, wp.array) or value.ndim != 2 or value.size == 0:
-                continue
-            spec = Model.AttributeSpec(field.frequency)
-            for domain in self.domains:
-                if domain.model is ws.model and domain.frequency == Frequency.WORLD and not domain.joints:
-                    result.append((domain, name, spec, value))
+        seen_kinds: set[str] = set()
+        for observables in ws.logged_observables():
+            for kind, (name, field) in observables._observable_fields().items():
+                if kind not in observables.kinds or kind in seen_kinds or field.frequency != Frequency.WORLD:
+                    continue
+                value = getattr(observables, name, None)
+                if not isinstance(value, wp.array) or value.ndim != 2 or value.size == 0:
+                    continue
+                seen_kinds.add(kind)
+                spec = Model.AttributeSpec(field.frequency)
+                for domain in self.domains:
+                    if domain.model is ws.model and domain.frequency == Frequency.WORLD and not domain.joints:
+                        result.append((domain, name, spec, value))
         return result
 
     def _draw_observables_2d(self, entries: Sequence[tuple[AttributeRows, str, Model.AttributeSpec, wp.array]]) -> None:
@@ -807,20 +786,19 @@ class PropertyInspector:
             values = np.asarray(array[start : start + count])
         else:
             values = np.asarray([array])
-        editable = component == Assignment.CONTROL or (
-            component == Assignment.STATE and (joint_state or spec.assignment == Assignment.STATE)
+        editable = (
+            component == Assignment.CONTROL
+            and spec.references is None
+            and isinstance(array, wp.array)
+            and ws.can_edit_control()
         )
-        allowed = ws.can_edit_control() if component == Assignment.CONTROL else ws.can_edit_state()
-        editable &= spec.references is None and isinstance(array, wp.array) and allowed
         reason = (
             "Return to the live frame to edit Control inputs."
             if component == Assignment.CONTROL
-            else "Pause at the live frame to edit."
+            else "Read only: simulation state is owned by the solver."
+            if component == Assignment.STATE
+            else ""
         )
-        if component == Assignment.MODEL:
-            reason = ""
-        elif component == Assignment.STATE and joint is None and spec.assignment != Assignment.STATE:
-            reason = "Solver state. Edit joint coordinates to change articulated body motion."
         if spec.references is not None and component != Assignment.MODEL:
             reason = "Reference indices are read only."
         if isinstance(owner, SolverBase.Observables):
@@ -828,15 +806,6 @@ class PropertyInspector:
             reason = "Computed by the solver during step(); read-only."
         if joint is not None:
             kind = JointType(int(ws.read(model, "joint_type", joint)[0]))
-            art = int(ws.read(model, "joint_articulation", joint)[0])
-            if joint_state and (kind == JointType.ROD or art < 0):
-                editable = False
-                reason = "This joint is advanced by the solver, outside forward kinematics."
-            elif joint_state:
-                supported, joint_reason = ws._joint_state_support()
-                if not supported:
-                    editable = False
-                    reason = joint_reason
         if spec.references is not None:
             self._references(label, values, spec, domain, start, reason)
             edit = PropertyEdit(values)
@@ -846,17 +815,13 @@ class PropertyInspector:
             and len(values) == 1
             and (variant_labels := model.body_variant_labels(start))
         ):
-            supported, variant_reason = ws._body_variant_support()
-            can_switch = supported and ws.can_edit_state()
-            edit = w.choice(
+            idx = int(values[0])
+            variant_text = variant_labels[idx] if 0 <= idx < len(variant_labels) else f"Variant {idx}"
+            w.text_value(
                 label,
-                int(values[0]),
-                {i: text or f"Variant {i}" for i, text in enumerate(variant_labels)},
-                editable=can_switch,
-                reason="Pause at the live frame to switch body variants." if supported else variant_reason,
+                variant_text or f"Variant {idx}",
+                reason="Read only: body shape variants are controlled by the application and solver.",
             )
-            if can_switch and edit.changed:
-                ws.select_body_variant(start, int(edit.value))
             ui.pop_id()
             return
         elif joint is not None and name in (

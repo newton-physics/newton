@@ -488,19 +488,11 @@ class CollisionInspector:
                 if suffix in self.NON_PER_CONTACT_SUFFIXES or suffix.startswith("diff_"):
                     continue
                 yield None, name, value, Model.AttributeSpec(frequency, references=references.get(suffix)), index, 1
-        logged_obs = getattr(self.workspace, "logged_observables", None)
-        observables = (
-            logged_obs()
-            if callable(logged_obs)
-            else (
-                getattr(self.workspace.viewer, "_last_observables", None)
-                or getattr(self.workspace.viewer, "_last_contact_observables", None)
-            )
-        )
-        if observables is not None:
-            live = self.workspace._at_live_frame()
+        live = self.workspace._at_live_frame()
+        seen_kinds: set[str] = set()
+        for observables in self.workspace.logged_observables():
             for kind, (name, field) in observables._observable_fields().items():
-                if kind not in observables.kinds:
+                if kind not in observables.kinds or kind in seen_kinds:
                     continue
                 obs_contacts = observables.contacts_for_kind(kind)
                 if live and obs_contacts not in (None, self.contacts):
@@ -512,6 +504,7 @@ class CollisionInspector:
                 row = index + (stride if not rigid and field.frequency == Frequency.CONTACT else 0)
                 if row >= len(value):
                     continue
+                seen_kinds.add(kind)
                 yield "Solver observables", name, value, Model.AttributeSpec(field.frequency), row, 1
         if not self.workspace._at_live_frame():
             return

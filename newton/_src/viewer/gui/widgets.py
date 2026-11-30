@@ -476,7 +476,7 @@ class PhysicsWidgets:
         ui.push_style_color(ui.Col_.text, ui.ImVec4(*theme.EDITOR_TEXT if editable else theme.EDITOR_READONLY_TEXT))
         ui.push_style_var(ui.StyleVar_.disabled_alpha, 1.0)
         ui.begin_disabled(not editable)
-        font = getattr(self.gui.ui, "number_font", None)
+        font = self.gui.ui.number_font
         text_height = ui.get_font_size()
         if font:
             ui.push_font(font, 13.0)
@@ -576,7 +576,7 @@ class PhysicsWidgets:
         available = ui.get_content_region_avail().x
         spacing = 6 * scale
         padding = ui.get_style().frame_padding.x
-        font = getattr(self.gui.ui, "number_font", None)
+        font = self.gui.ui.number_font
         if font:
             ui.push_font(font, 13.0)
         index_width = max(ui.calc_text_size("00000").x, ui.calc_text_size(str(value)).x) + 2 * padding
@@ -636,7 +636,7 @@ class PhysicsWidgets:
         """Draw a compact left-rounded axis/index cap meant to sit flush against a numeric field."""
         ui, scale = self.ui, self.scale
         axis_index = "XYZW".index(text[0]) if text and text[0] in "XYZW" and len(text) <= 2 else None
-        font = getattr(self.gui.ui, "number_font", None)
+        font = self.gui.ui.number_font
         height = ui.get_frame_height()
         if font:
             ui.push_font(font, 12.0)
@@ -649,7 +649,9 @@ class PhysicsWidgets:
             draw = ui.get_window_draw_list()
             end = ui.ImVec2(pos.x + width, pos.y + height)
             rounding = ui.get_style().frame_rounding
-            left_corners = ui.ImDrawFlags_.round_corners_left
+            left_corners = getattr(ui.ImDrawFlags_, "round_corners_left", None)
+            if left_corners is None:
+                left_corners = ui.ImDrawFlags_.round_left
             if axis_index is not None:
                 axis_rgb = self.axes[axis_index][:3]
                 draw.add_rect_filled(pos, end, self.color((*axis_rgb, 0.16)), rounding, left_corners)

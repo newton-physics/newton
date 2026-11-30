@@ -8,7 +8,6 @@ import gc
 import inspect
 import sys
 import unittest
-import warnings
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
@@ -38,7 +37,6 @@ from newton._src.viewer.gui.viewer_gui import ViewerGui
 from newton._src.viewer.gui.widgets import PhysicsWidgets, PropertyEdit
 from newton._src.viewer.gui.workspace import ViewerWorkspace
 from newton._src.viewer.viewer_attributes import AttributeRows
-from newton._src.viewer.viewer_bindings import InspectionBindings
 from newton._src.viewer.viewer_bvh import _bounds_lines, _query_bounds
 from newton._src.viewer.viewer_gl import ViewerGL
 from newton._src.viewer.viewer_history import FrameHistory
@@ -87,6 +85,7 @@ def _offscreen_imgui_backend(test: unittest.TestCase) -> ImGuiBackend:
     # Build draw lists without a GPU renderer.
     ui.io.backend_flags |= imgui.BackendFlags_.renderer_has_textures
     ui._frame_time = ui._frame_recovery_state = ui._pending_file_dialog = None
+    ui.number_font = None
     ui.section_errors = {}
     return ui
 
@@ -127,25 +126,27 @@ class TestViewerUI(unittest.TestCase):
                 name,
                 wp.array(values, device="cpu"),
                 frequency,
-                Assignment.STATE,
+                Assignment.CONTROL,
                 namespace="probe",
                 references=references,
             )
             if width > 1:
                 model._set_attribute_spec(
                     f"probe:{name}",
-                    model.AttributeSpec(frequency, Assignment.STATE, row_width=width, references=references),
+                    model.AttributeSpec(frequency, Assignment.CONTROL, row_width=width, references=references),
                 )
         state = model.state()
-        ws = ViewerWorkspace.__new__(ViewerWorkspace)
+        control = model.control()
+        viewer = ViewerNull()
+        viewer.set_model(model)
+        viewer.set_control(control)
+        viewer.log_state(state)
+        viewer.is_paused = lambda: True
+        gui = SimpleNamespace(ui=self.ui, _viewer=viewer, console_capture=None)
+        ws = ViewerWorkspace(gui)
         ws.model = model
-        ws.viewer = SimpleNamespace(is_paused=lambda: True, _last_state=state, _inspection_components={})
-        ws.history = ws._undo = ws._drag_undo = None
-        ws._bindings = ws._bindings_components = None
-        ws._cache, ws._live_cache, ws._drafts = {}, {}, {}
-        ws.gui = SimpleNamespace(ui=self.ui)
-        ws.widgets = widgets = PhysicsWidgets(ws.gui)
         ws.tree = ModelTree(model)
+        widgets = ws.widgets
         inspector = PropertyInspector(ws)
         number = widgets.number
         core_q, core_qd, body_q = (
@@ -168,8 +169,8 @@ class TestViewerUI(unittest.TestCase):
                 ("joint_q", [0, 1]),
                 ("joint_qd", [0, 1]),
                 ("offset", [0]),
-                ("offset", [2]),  # Unarticulated joints still own writable custom state.
-                ("offset", [3]),  # Rod material state is independent of forward kinematics.
+                ("offset", [2]),  # Unarticulated joints still own writable custom control.
+                ("offset", [3]),  # Rod material controls are independent of forward kinematics.
                 ("samples", [1]),
                 ("samples", [0, 1]),  # Exercise the compact page prefetch path too.
                 ("samples", [3]),
@@ -181,7 +182,7 @@ class TestViewerUI(unittest.TestCase):
                 ws.selection = {("joint", joint) for joint in joints}
                 qualified = f"probe:{name}"
                 spec = model._attribute_spec(qualified)
-                array = getattr(state.probe, name)
+                array = getattr(control.probe, name)
                 original = array.numpy().copy()
                 offsets = model.joint_q_start if spec.frequency == Frequency.JOINT_COORD else model.joint_qd_start
                 spans = offsets.numpy()
@@ -196,7 +197,7 @@ class TestViewerUI(unittest.TestCase):
                         domain,
                         qualified,
                         spec,
-                        state.probe,
+                        control.probe,
                         name,
                         array,
                     ),
@@ -208,7 +209,7 @@ class TestViewerUI(unittest.TestCase):
                     ui.begin("##custom_joint_fields", flags=ui.WindowFlags_.no_title_bar)
                     ui.push_id(case)
                     with patch.object(widgets, "number", capture_number):
-                        inspector._fields([field], Assignment.STATE)
+                        inspector._fields([field], Assignment.CONTROL)
                     ui.pop_id()
                     ui.end()
                     ui.end_frame()
@@ -237,7 +238,7 @@ class TestViewerUI(unittest.TestCase):
                 np.testing.assert_array_equal(state.joint_q.numpy(), core_q)
                 np.testing.assert_array_equal(state.joint_qd.numpy(), core_qd)
                 np.testing.assert_array_equal(state.body_q.numpy(), body_q)
-                self.assertIs(ws._undo[0], state.probe)
+                self.assertIs(ws._undo[0], control.probe)
                 self.assertTrue(ws.apply_edit(*ws._undo[:4], joint_index=ws._undo[4], save_undo=False))
                 np.testing.assert_array_equal(array.numpy(), original)
 
@@ -510,9 +511,7 @@ class TestViewerUI(unittest.TestCase):
         j0 = builder.add_joint_revolute(-1, body0)
         j1 = builder.add_joint_revolute(body0, body1)
         builder.add_articulation([j0, j1])
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            builder.add_constraint_mimic(j1, j0, coef0=0.0, coef1=1.0)
+        builder.set_joint_mimic(j1, j0, coeffs=(0.0, 1.0))
         builder.add_cloth_grid(
             pos=wp.vec3(0.0, 1.0, 0.5),
             rot=wp.quat_identity(),
@@ -636,7 +635,6 @@ class TestViewerUI(unittest.TestCase):
             ("tendon_guide", 0),
             ("tendon_segment", 0),
             ("attachment_particle_body", 0),
-            ("constraint_mimic", 0),
             ("actuator_collection", 0),
             ("actuator_group", 0),
             ("battery", 0),
@@ -982,7 +980,7 @@ class TestViewerUI(unittest.TestCase):
         # Stepping the solver alone does NOT implicitly expose observables to the viewer.
         obs = solver.observables(solver.supported_observables)
         solver.step(state, state, None, None, 1.0 / 60.0, observables=obs)
-        self.assertIsNone(ws.logged_observables())
+        self.assertEqual(ws.logged_observables(), ())
 
         group_calls: list[tuple[str, bool]] = []
         orig_group = ws.widgets.group
@@ -1065,7 +1063,7 @@ class TestViewerUI(unittest.TestCase):
         viewer.log_observables(obs)
         # Subsequent log_contacts(..., observables=None) must not clobber log_observables(obs).
         viewer.log_contacts(solver.contacts, state)
-        self.assertIs(ws.logged_observables(), obs)
+        self.assertEqual(ws.logged_observables(), (obs,))
 
         # Layer isolation: another layer does not inherit the primary layer's observables.
         primary_layer = viewer.layer.layer_id
@@ -1073,7 +1071,7 @@ class TestViewerUI(unittest.TestCase):
         viewer.set_model(other_model)
         self.assertIsNone(viewer._last_observables)
         viewer.activate(primary_layer)
-        self.assertIs(ws.logged_observables(), obs)
+        self.assertEqual(ws.logged_observables(), (obs,))
 
         ws._live_cache.clear()
         group_calls.clear()
@@ -1174,6 +1172,40 @@ class TestViewerUI(unittest.TestCase):
         ws.property_inspector._contexts()
         self.assertEqual([entry[1] for entry in ws.property_inspector._observables_2d()], ["solver_residual_history"])
 
+        # Passing separate observable containers to log_contacts() and log_observables() in the same frame
+        # surfaces both containers without one shadowing the other.
+        contact_only_obs = solver.observables({newton.solvers.SolverBase.ObservableKind.CONTACT_F})
+        residual_only_obs = solver.observables({newton.solvers.SolverBase.ObservableKind.SOLVER_RESIDUAL})
+        solver.contacts.rigid_contact_count.assign(np.array([1], dtype=np.int32))
+        solver.step(state, state, None, None, 1.0 / 60.0, observables=contact_only_obs)
+        solver.step(state, state, None, None, 1.0 / 60.0, observables=residual_only_obs)
+        viewer.log_contacts(solver.contacts, state, observables=contact_only_obs)
+        viewer.log_observables(residual_only_obs)
+        self.assertEqual(ws.logged_observables(), (residual_only_obs, contact_only_obs))
+        ws.collision.contacts = solver.contacts
+        contact_attrs = [name for _, name, *_ in ws.collision.contact_fields(("contact", 0))]
+        self.assertIn("contact_f", contact_attrs)
+        ws._live_cache.clear()
+        rendered_numbers.clear()
+        rendered_spatial.clear()
+        with (
+            mock.patch.object(ws.widgets, "number", side_effect=spy_number),
+            mock.patch.object(ws.widgets, "spatial_vector", side_effect=spy_spatial),
+        ):
+            self.ui.begin_frame()
+            try:
+                ui.begin("TestDualObservables")
+                try:
+                    ws._solver_properties()
+                finally:
+                    ui.end()
+            finally:
+                self.ui.end_frame()
+        self.assertTrue(any(label == "solver_residual" for label, _, _ in rendered_numbers))
+        self.assertTrue(any(is_f for _, _, is_f in rendered_spatial))
+        viewer.log_contacts(solver.contacts, state, observables=None)
+        viewer.log_observables(obs)
+
         # FrameHistory records and replays log_observables() snapshots (including active contact counts and None clears).
         history = FrameHistory(viewer)
         solver.contacts.rigid_contact_count.assign(np.array([1], dtype=np.int32))
@@ -1189,7 +1221,7 @@ class TestViewerUI(unittest.TestCase):
         history.state(state)
         viewer.log_observables(history.observables(None))
         history.end_frame()
-        self.assertIsNone(ws.logged_observables())
+        self.assertEqual(ws.logged_observables(), ())
 
         obs.solver_residual.assign(np.array([0.0, 0.05], dtype=np.float32))
         obs_contact_f[0] = [0.0, 0.0, 12.0, 0.0, 0.0, 0.0]
@@ -1198,7 +1230,7 @@ class TestViewerUI(unittest.TestCase):
         history.state(state)
         viewer.log_observables(history.observables(obs))
         history.end_frame()
-        self.assertIs(ws.logged_observables(), obs)
+        self.assertEqual(ws.logged_observables(), (obs,))
 
         ws.history = history
         history.select(0)
@@ -1219,7 +1251,7 @@ class TestViewerUI(unittest.TestCase):
         viewer.log_observables(replayed_1)
         history.end_frame()
         self.assertIsNone(replayed_1)
-        self.assertIsNone(ws.logged_observables())
+        self.assertEqual(ws.logged_observables(), ())
 
         history.select(2)
         history.begin_frame(2.0)
@@ -1227,7 +1259,7 @@ class TestViewerUI(unittest.TestCase):
         viewer.log_observables(live_2)
         history.end_frame()
         self.assertIs(live_2, obs)
-        self.assertIs(ws.logged_observables(), obs)
+        self.assertEqual(ws.logged_observables(), (obs,))
 
 
 def _make_gl_state(paused: bool = False, step_requested: bool = False) -> ViewerGL:
@@ -1541,6 +1573,7 @@ class TestViewerShapeProperties(unittest.TestCase):
         workspace = ViewerWorkspace.__new__(ViewerWorkspace)
         workspace.model, workspace.tree = model, None
         workspace._bindings = workspace._bindings_components = None
+        workspace._bvh_options = {}
         workspace.viewer = ViewerNull()
         workspace.selection, workspace.selected, workspace.message = set(), None, ""
         workspace.gui = SimpleNamespace(ui=SimpleNamespace(imgui=None))
@@ -1865,6 +1898,8 @@ class TestViewerProperties(unittest.TestCase):
         viewer.set_solver(solver)
         viewer.set_collision_pipeline(pipeline)
         ws._drafts = {}
+        ws._control_owner = None
+        ws._control_initial = {}
         viewer.log_state(state)
         self.assertIs(ws.live_state(), state)
         viewer.log_state(historical)
@@ -2464,7 +2499,9 @@ class TestViewerProperties(unittest.TestCase):
         observables = solver.observables(kinds={solver.ObservableKind.BODY_PARENT_F})
         ws = ViewerWorkspace.__new__(ViewerWorkspace)
         ws.model, ws.selected, ws.selection = model, ("body", bodies[1]), {("body", bodies[1])}
-        ws.viewer = SimpleNamespace(_last_state=model.state(), _last_contact_observables=None)
+        ws.viewer = ViewerNull()
+        ws.viewer.set_model(model)
+        ws.viewer.log_state(model.state())
         ws._cache, ws._live_cache = {}, {}
         inspector = PropertyInspector(ws)
         inspector._contexts()
@@ -2626,9 +2663,7 @@ class TestViewerProperties(unittest.TestCase):
             ],
             label="cable_tendon",
         )
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            builder.add_constraint_mimic(j1, j0, coef0=0.0, coef1=0.5, label="linked_mimic")
+        builder.set_joint_mimic(j1, j0, coeffs=(0.0, 0.5))
         builder.add_actuator(DrivePD, index=0, kp=50.0, kd=5.0)
         model = builder.finalize(device="cpu")
 
@@ -2637,8 +2672,6 @@ class TestViewerProperties(unittest.TestCase):
         self.assertIn(("tendon", 0), tree.labels)
         self.assertEqual(tree.labels[("tendon", 0)], "cable_tendon")
         self.assertIn(("attachment_group", -1), tree.labels)
-        self.assertIn(("mimic_group", -1), tree.labels)
-        self.assertEqual(tree.labels[("constraint_mimic", 0)], "linked_mimic")
         self.assertIn(("actuator_collection", 0), tree.roots)
 
         # Guides, segments, attachments, and actuators expand lazily.
@@ -2672,14 +2705,14 @@ class TestViewerProperties(unittest.TestCase):
         ws.selected, ws.selection = ("attachment_particle_body", 0), {("attachment_particle_body", 0)}
         inspector._contexts()
         self.assertEqual([d.frequency for d in inspector.domains], [Frequency.ATTACHMENT_PARTICLE_BODY])
-        ws.selected, ws.selection = ("constraint_mimic", 0), {("constraint_mimic", 0)}
+        ws.selected, ws.selection = ("joint", j1), {("joint", j1)}
         inspector._contexts()
-        self.assertEqual([d.frequency for d in inspector.domains], [Frequency.CONSTRAINT_MIMIC])
+        joint_fields = {name for name, *_ in component_attributes(model, model, Assignment.MODEL)}
+        self.assertIn("joint_mimic_joint", joint_fields)
 
-        for query, expected_key in (("cable_tendon", ("tendon", 0)), ("linked_mimic", ("constraint_mimic", 0))):
-            tree.query = query
-            tree.rebuild()
-            self.assertIn((expected_key, 1), tree.rows)
+        tree.query = "cable_tendon"
+        tree.rebuild()
+        self.assertIn((("tendon", 0), 1), tree.rows)
 
     def test_global_world_slot_and_body_variants(self) -> None:
         """Map global world -1 to the trailing WORLD slot and switch body variants with rollback."""
@@ -2737,126 +2770,26 @@ class TestViewerProperties(unittest.TestCase):
         self.assertEqual(inspector.reference_target(model, Frequency.WORLD, model.world_count), ("root", -1))
         self.assertEqual(inspector.reference_label(model, Frequency.WORLD, -1, ("root", -1)), "Shared (-1)")
 
-        # 2) Interactive body variant switching requires a bound solver and pause, and preserves
-        # both solver caches and pre-existing live runtime edits when a switch is rejected.
-        class _VariantTestSolver(newton.solvers.SolverBase):
-            def __init__(self, m: newton.Model, callback) -> None:
-                super().__init__(m)
-                self._callback = callback
-
-            def step(self, state_in, state_out, control, contacts, dt: float) -> None:
-                pass
-
-            def notify_model_changed(self, flags: int) -> None:
-                self._callback(int(flags))
-
-            def _non_graphable_model_flags(self) -> int:
-                return 0
-
+        # 2) Body motion flags and authored body variants stay read-only in the inspector,
+        # while ShapeFlags.VISIBLE remains toggleable.
+        viewer.set_solver(newton.solvers.SolverFeatherstone(model))
+        ws._bindings = ws._bindings_components = None
         paused = True
+        self.assertEqual(list(model.body_variant_labels(0)), ["cube", "sphere"])
         self.assertEqual(int(model.body_variant.numpy()[0]), 0)
-        self.assertFalse(ws.select_body_variant(0, 1))
-        self.assertEqual(int(model.body_variant.numpy()[0]), 0)
-        self.assertIn("set_solver", ws.message)
-
-        notified: list[int] = []
-        viewer._inspection_components["solver"] = _VariantTestSolver(model, notified.append)
-        ws._bindings = ws._bindings_components = None
-        paused = False
-        self.assertFalse(ws.select_body_variant(0, 1))
-        self.assertEqual(int(model.body_variant.numpy()[0]), 0)
-
-        paused = True
-        self.assertTrue(ws.select_body_variant(0, 1))
-        self.assertTrue(ws.select_body_variant(1, 1))
-        self.assertEqual(int(model.body_variant.numpy()[0]), 1)
-        self.assertTrue(notified)
-
-        # Apply pre-existing live runtime edits to shape_material_mu (0.9 -> 0.55) and body_mass (2.5)
-        # on body 0 after variant 1 is active.
-        body0_row = int(model._body_variant_rows.numpy()[0, 0])
-        live_mu = model.shape_material_mu.numpy().copy()
-        live_mu[body0_row] = 0.55
-        model.shape_material_mu.assign(live_mu)
-        live_mass = model.body_mass.numpy().copy()
-        live_mass[0] = 2.5
-        model.body_mass.assign(live_mass)
-
-        cached_mu: list[np.ndarray] = [model.shape_material_mu.numpy().copy()]
-        cached_mass: list[np.ndarray] = [model.body_mass.numpy().copy()]
-        expected_mu = cached_mu[0].copy()
-        expected_mass = cached_mass[0].copy()
-
-        def track_and_validate(_flags: int) -> None:
-            cached_mu[0] = model.shape_material_mu.numpy().copy()
-            cached_mass[0] = model.body_mass.numpy().copy()
-            if float(model.shape_material_restitution.numpy().max()) > 0.0:
-                raise ValueError("unsupported positive restitution")
-
-        viewer._inspection_components["solver"] = _VariantTestSolver(model, track_and_validate)
-        ws._bindings = ws._bindings_components = None
-
-        # Switching body 0 back to variant 0 (restitution=0.8) mutates solver caches before
-        # rejecting; rollback must restore live pre-switch values (0.55 mu, 2.5 mass) and refresh
-        # the solver from them rather than reverting to variant 1's authored defaults.
-        self.assertFalse(ws.select_body_variant(0, 0))
-        self.assertEqual(int(model.body_variant.numpy()[0]), 1)
-        np.testing.assert_allclose(model.shape_material_mu.numpy(), expected_mu)
-        np.testing.assert_allclose(model.body_mass.numpy(), expected_mass)
-        np.testing.assert_allclose(cached_mu[0], expected_mu)
-        np.testing.assert_allclose(cached_mass[0], expected_mass)
-        self.assertIn("unsupported positive restitution", ws.message)
-
-        # Explicit handling when solver recovery itself fails during rollback.
-        def always_fail(_flags: int) -> None:
-            raise RuntimeError("unrecoverable notify failure")
-
-        viewer._inspection_components["solver"] = _VariantTestSolver(model, always_fail)
-        ws._bindings = ws._bindings_components = None
-        self.assertFalse(ws.select_body_variant(0, 0))
-        self.assertEqual(int(model.body_variant.numpy()[0]), 1)
-        np.testing.assert_allclose(model.shape_material_mu.numpy(), expected_mu)
-        np.testing.assert_allclose(model.body_mass.numpy(), expected_mass)
-        self.assertIn("rollback failed", ws.message)
-
-        # 3) Body-motion edits stay read-only when CUDA step graphs cannot absorb BODY_PROPERTIES.
-        viewer._inspection_components["solver"] = newton.solvers.SolverFeatherstone(model)
-        ws._bindings = ws._bindings_components = None
-        self.assertTrue(ws._body_flag_support()[0])
+        original_body_flag = int(model.body_flags.numpy()[0])
         ws.set_flag("body", 0, int(newton.BodyFlags.KINEMATIC))
-        self.assertEqual(int(model.body_flags.numpy()[0]), int(newton.BodyFlags.KINEMATIC))
-        ws.set_flag("body", 0, int(newton.BodyFlags.DYNAMIC))
-        self.assertEqual(int(model.body_flags.numpy()[0]), int(newton.BodyFlags.DYNAMIC))
+        self.assertEqual(int(model.body_flags.numpy()[0]), original_body_flag)
+        self.assertFalse(ws.apply_edit(model, "body_variant", 0, [1]))
+        self.assertEqual(int(model.body_variant.numpy()[0]), 0)
 
-        if wp.is_cuda_available():
-            cuda_builder = newton.ModelBuilder()
-            cuda_body = cuda_builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-            j = cuda_builder.add_joint_revolute(-1, cuda_body, axis=newton.Axis.Z)
-            cuda_builder.add_articulation([j])
-            cuda_model = cuda_builder.finalize(device="cuda:0")
-            cuda_viewer = ViewerNull()
-            cuda_viewer.set_model(cuda_model)
-            cuda_viewer.is_paused = lambda: True
-            cuda_ws = ViewerWorkspace.__new__(ViewerWorkspace)
-            cuda_ws.model, cuda_ws.tree, cuda_ws.viewer = cuda_model, ModelTree(cuda_model), cuda_viewer
-            cuda_ws._bindings = cuda_ws._bindings_components = None
-            cuda_ws.history = None
-            cuda_ws._cache, cuda_ws._live_cache = {}, {}
-            cuda_ws.message = ""
-
-            cuda_viewer._inspection_components["solver"] = newton.solvers.SolverFeatherstone(cuda_model)
-            cuda_ws._bindings = cuda_ws._bindings_components = None
-            supported, reason = cuda_ws._body_flag_support()
-            self.assertFalse(supported)
-            self.assertIn("recapturing", reason)
-            cuda_ws.set_flag("body", 0, int(newton.BodyFlags.KINEMATIC))
-            self.assertEqual(int(cuda_model.body_flags.numpy()[0]), int(newton.BodyFlags.DYNAMIC))
-
-            cuda_viewer._inspection_components["solver"] = newton.solvers.SolverXPBD(cuda_model)
-            cuda_ws._bindings = cuda_ws._bindings_components = None
-            self.assertTrue(cuda_ws._body_flag_support()[0])
-            cuda_ws.set_flag("body", 0, int(newton.BodyFlags.KINEMATIC))
-            self.assertEqual(int(cuda_model.body_flags.numpy()[0]), int(newton.BodyFlags.KINEMATIC))
+        viewer._rebuild_shape_batches_for_opacity_groups = mock.Mock()
+        ws.gui = SimpleNamespace(update_shape_counts=mock.Mock())
+        original_shape_flag = int(model.shape_flags.numpy()[0])
+        ws.set_flag("shape", 0, int(newton.ShapeFlags.VISIBLE))
+        self.assertEqual(int(model.shape_flags.numpy()[0]), original_shape_flag ^ int(newton.ShapeFlags.VISIBLE))
+        ws.set_flag("shape", 0, int(newton.ShapeFlags.VISIBLE))
+        self.assertEqual(int(model.shape_flags.numpy()[0]), original_shape_flag)
 
     def test_contacts_history_and_solver_classification(self) -> None:
         """Preserve new contact fields in history, filter non-row fields, and classify maximal solvers."""
@@ -2882,10 +2815,12 @@ class TestViewerProperties(unittest.TestCase):
         contacts.soft_contact_rigid_indices.assign(np.array([[1, 2, 3], [-1, -1, -1]], dtype=np.int32))
 
         # CollisionInspector must not leak non-per-contact counters or index lists onto contact 0.
+        viewer = ViewerNull()
+        viewer.set_model(model)
         ws = ViewerWorkspace.__new__(ViewerWorkspace)
         ws.model = model
         ws.history = None
-        ws.viewer = SimpleNamespace(_last_contact_observables=None)
+        ws.viewer = viewer
         ci = CollisionInspector(ws)
         ci.contacts = contacts
         field_names = {field[1] for field in ci.contact_fields(("contact", 0))}
@@ -2921,13 +2856,17 @@ class TestViewerProperties(unittest.TestCase):
         np.testing.assert_allclose(replayed.rigid_contact_surface_velocity.numpy()[0], [1.0, 2.0, 3.0])
         np.testing.assert_array_equal(replayed.soft_contact_rigid_indices.numpy()[0], [1, 2, 3])
 
-        # Maximal-coordinate solver detection distinguishes maximal vs reduced-coordinate solvers.
+        # Maximal-coordinate solver detection distinguishes maximal vs reduced-coordinate solvers
+        # and handles subclasses via isinstance() rather than exact class-name matching.
+        class _CustomXPBD(newton.solvers.SolverXPBD):
+            pass
+
         self.assertTrue(ViewerWorkspace._uses_maximal_coordinates(newton.solvers.SolverXPBD(model)))
+        self.assertTrue(ViewerWorkspace._uses_maximal_coordinates(_CustomXPBD(model)))
         self.assertTrue(ViewerWorkspace._uses_maximal_coordinates(newton.solvers.SolverSemiImplicit(model)))
         self.assertFalse(ViewerWorkspace._uses_maximal_coordinates(newton.solvers.SolverFeatherstone(model)))
-        self.assertTrue(ViewerWorkspace._uses_maximal_coordinates(type("SolverKamino", (), {})()))
 
-    def test_frequency_discovery_and_live_joint_edits(self) -> None:
+    def test_frequency_discovery_and_live_control_edits(self) -> None:
         builder = newton.ModelBuilder()
         joints = []
         for parent in (-1, 0, 1, 0):
@@ -2970,7 +2909,8 @@ class TestViewerProperties(unittest.TestCase):
         )
         ws._bindings = ws._bindings_components = None
         ws._cache, ws._live_cache, ws._drafts = {}, {}, {}
-        ws._undo = ws.history = None
+        ws._undo = ws.history = ws._control_owner = None
+        ws._control_initial = {}
         control.joint_target_q.fill_(0.15)
         ws._capture_control_initial()
         inspector = PropertyInspector(ws)
@@ -2979,17 +2919,16 @@ class TestViewerProperties(unittest.TestCase):
             {d.frequency for d in inspector.domains},
             {Frequency.ARTICULATION, Frequency.JOINT, Frequency.JOINT_COORD, Frequency.JOINT_DOF},
         )
-        before, untouched = state.body_q.numpy().copy(), other.body_q.numpy().copy()
-        # Sibling coordinates deliberately disagree with the displayed body state.
-        state.joint_q[3:4].fill_(1.2)
-        self.assertTrue(ws.apply_edit(state, "joint_q", 1, [0.5], joint_index=1))
-        np.testing.assert_array_equal(state.body_q.numpy()[[0, 3]], before[[0, 3]])
-        self.assertGreater(np.linalg.norm(state.body_q.numpy()[[1, 2]] - before[[1, 2]]), 0.1)
-        # Only the logged State is edited; other application States are not touched.
+        # Model and State arrays are read-only at the write boundary whether paused or running.
+        before_q = state.joint_q.numpy().copy()
+        before_body_q = state.body_q.numpy().copy()
+        untouched = other.body_q.numpy().copy()
+        self.assertFalse(ws.apply_edit(state, "joint_q", 1, [0.5], joint_index=1))
+        self.assertFalse(ws.apply_edit(state.test, "offset", 2, [4, 5, 6]))
+        np.testing.assert_array_equal(state.joint_q.numpy(), before_q)
+        np.testing.assert_array_equal(state.body_q.numpy(), before_body_q)
         np.testing.assert_array_equal(other.body_q.numpy(), untouched)
-        mask, _ = ws._joint_edit_mask(1)
-        np.testing.assert_array_equal(mask.numpy(), [False, True, True, False])
-        # Mutations are guarded at the write boundary, not just by disabled widgets.
+        # Live Control edits succeed while running or paused and preserve custom namespaces.
         ws.viewer.is_paused = lambda: False
         self.assertFalse(ws.apply_edit(state, "joint_q", 1, [0.9], joint_index=1))
         self.assertTrue(ws.apply_edit(control, "joint_target_q", 1, [0.25], joint_index=1))
@@ -3001,12 +2940,11 @@ class TestViewerProperties(unittest.TestCase):
         self.assertFalse(ws.apply_edit(state.test, "offset", 1, [8, 9, 10]))
         self.assertIsNone(inspector.reference_target(model, Frequency.JOINT_COORD, 1))
         self.assertIsNone(inspector.reference_target(model, Frequency.JOINT_DOF, 1))
-        # A live edit and its undo use the same ownership-based permission check.
+        # A live Control edit and its undo use the same ownership-based permission check.
         self.assertTrue(ws.apply_edit(*ws._undo[:4], joint_index=ws._undo[4], save_undo=False))
         self.assertTrue(control.test.enabled.numpy()[1])
         ws.viewer.is_paused = lambda: True
         ws.history = SimpleNamespace(replaying=True)
-        self.assertFalse(ws.apply_edit(state, "joint_qd", 1, [2], joint_index=1))
         self.assertFalse(ws.apply_edit(control.test, "enabled", 0, [False]))
         ws.viewer.is_paused = lambda: False
         self.assertFalse(ws.apply_edit(control, "joint_target_q", 0, [1.0]))
@@ -3015,8 +2953,6 @@ class TestViewerProperties(unittest.TestCase):
         ws.history = None
         self.assertTrue(ws.apply_edit(control.test, "enabled", 0, [False]))
         self.assertFalse(control.test.enabled.numpy()[0])
-        self.assertTrue(ws.apply_edit(state.test, "offset", 2, [4, 5, 6]))
-        np.testing.assert_array_equal(state.test.offset.numpy()[2], [4, 5, 6])
         # Whole-Control actions preserve graph bindings, custom namespaces and
         # the example's configured targets, even while the simulation runs.
         pointers = (control.joint_target_q.ptr, control.test.enabled.ptr, control.drive.ptr)
@@ -3045,73 +2981,6 @@ class TestViewerProperties(unittest.TestCase):
         replacement.joint_target_q.fill_(0.9)
         self.assertTrue(ws.reset_control())
         np.testing.assert_allclose(replacement.joint_target_q.numpy(), 0.4)
-
-        steel_devices = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
-        for dev in steel_devices:
-            sb = newton.ModelBuilder()
-            b0 = sb.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(np.eye(3)))
-            b1 = sb.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(np.eye(3)))
-            j0 = sb.add_joint_revolute(-1, b0, axis=newton.Axis.Y)
-            j1 = sb.add_joint_revolute(b0, b1, parent_xform=wp.transform((1.0, 0.0, 0.0)), axis=newton.Axis.Y)
-            sb.add_articulation([j0, j1])
-            steel_model = sb.finalize(device=dev)
-            solver = newton.solvers.SolverSteel(steel_model, reuse_kinematics=True)
-            ref_solver = newton.solvers.SolverSteel(steel_model, reuse_kinematics=False)
-            s0, s1 = steel_model.state(), steel_model.state()
-            ref_s0, ref_s1 = steel_model.state(), steel_model.state()
-            dt = 1.0 / 60.0
-            if dev.startswith("cuda"):
-                with wp.ScopedCapture(device=dev) as step_ab_cap:
-                    solver.step(s0, s1, None, None, dt)
-                with wp.ScopedCapture(device=dev) as step_ba_cap:
-                    solver.step(s1, s0, None, None, dt)
-                wp.capture_launch(step_ab_cap.graph)
-            else:
-                solver.step(s0, s1, None, None, dt)
-            s0, s1 = s1, s0
-            steel_viewer = ViewerNull()
-            steel_viewer.set_model(steel_model)
-            steel_viewer.set_solver(solver)
-            steel_viewer._last_state = s0
-            steel_viewer.is_paused = lambda: True
-            steel_ws = ViewerWorkspace.__new__(ViewerWorkspace)
-            steel_ws.model, steel_ws.selected, steel_ws.world = steel_model, ("articulation", 0), 0
-            steel_ws.viewer = steel_viewer
-            steel_ws._bindings = steel_ws._bindings_components = None
-            steel_ws._cache, steel_ws._live_cache, steel_ws._drafts = {}, {}, {}
-            steel_ws._undo = steel_ws.history = None
-            steel_ws.message = ""
-            self.assertTrue(steel_ws.apply_edit(s0, "joint_q", 0, [1.1], joint_index=0))
-            self.assertTrue(steel_ws.apply_edit(s0, "joint_qd", 0, [-1.7], joint_index=0))
-            ref_s0.assign(s0)
-            if dev.startswith("cuda"):
-                wp.capture_launch(step_ba_cap.graph)
-            else:
-                solver.step(s0, s1, None, None, dt)
-            ref_solver.step(ref_s0, ref_s1, None, None, dt)
-            np.testing.assert_allclose(s1.joint_q.numpy(), ref_s1.joint_q.numpy(), atol=1e-6)
-            np.testing.assert_allclose(s1.joint_qd.numpy(), ref_s1.joint_qd.numpy(), atol=1e-5)
-
-        class _RejectingStateSolver(newton.solvers.SolverBase):
-            def step(self, state_in, state_out, control, contacts, dt, **kwargs):
-                pass
-
-            def notify_state_changed(self, state):
-                raise RuntimeError("cannot sync state")
-
-        reject_solver = _RejectingStateSolver(model)
-        ws.viewer = SimpleNamespace(
-            is_paused=lambda: True,
-            _last_state=state,
-            _inspection_components={"control": replacement, "solver": reject_solver},
-        )
-        ws._bindings = ws._bindings_components = None
-        q_before = state.joint_q.numpy().copy()
-        body_q_before = state.body_q.numpy().copy()
-        self.assertFalse(ws.apply_edit(state, "joint_q", 1, [1.25], joint_index=1))
-        self.assertIn("cannot sync state", ws.message)
-        np.testing.assert_allclose(state.joint_q.numpy(), q_before)
-        np.testing.assert_allclose(state.body_q.numpy(), body_q_before)
 
 
 class TestCollisionInspector(unittest.TestCase):
@@ -3159,15 +3028,22 @@ class TestCollisionInspector(unittest.TestCase):
                 viewer.log_contacts(contacts, state)
                 viewer.is_paused = lambda: True
                 viewer.set_collision_pipeline(pipeline)
-                ws = SimpleNamespace(
-                    viewer=viewer, model=model, history=None, selected=None, _at_live_frame=lambda: True
+                viewer.renderer = SimpleNamespace()
+                viewer.show_contacts = viewer.show_contact_pairs = True
+                viewer.show_contact_labels = False
+                gui = SimpleNamespace(
+                    ui=_offscreen_imgui_backend(self),
+                    _viewer=viewer,
+                    console_capture=None,
+                    stop_following_selection=lambda: None,
                 )
-                ws.bindings = InspectionBindings(components=viewer._inspection_components)
-                ws.select = lambda key, workspace=ws: setattr(workspace, "selected", key)
-                inspector = CollisionInspector(ws)
+                ws = ViewerWorkspace(gui)
+                ws.model = model
+                tree = ModelTree(model, bindings=ws.bindings)
+                ws.tree = tree
+                inspector = ws.collision
                 # Contacts come from the logged frame, including when the normal glyphs are hidden.
                 self.assertIs(inspector._contacts_buffer(), contacts)
-                tree = ModelTree(model)
                 inspector.attach(tree)
                 with patch.object(inspector, "read", wraps=inspector.read) as read:
                     inspector.sync()
@@ -3186,17 +3062,12 @@ class TestCollisionInspector(unittest.TestCase):
                 self.assertNotIn("world_0", label)
                 self.assertEqual(len(inspector.points(("contact", 0))), 2)
                 # F/focus consumes a numeric bounds array, including contacts.
-                ws.collision = inspector
                 viewer._last_state = state
                 ws.selected = ("contact", 0)
-                bounds = ViewerWorkspace.selection_bounds(ws)
+                bounds = ws.selection_bounds()
                 self.assertIsInstance(bounds, np.ndarray)
                 np.testing.assert_allclose(bounds.mean(axis=0), np.mean(inspector.points(ws.selected), axis=0))
                 # Selection rings do not depend on the optional text labels.
-                viewer.renderer = SimpleNamespace()
-                viewer.show_contacts = viewer.show_contact_pairs = True
-                viewer.show_contact_labels = False
-                ws.widgets = SimpleNamespace(scale=1.0)
                 inspector.overlays()
                 self.assertEqual(viewer.renderer._contact_selection, (viewer._qualify("/contacts/modes"), 0, 2))
                 self.assertEqual(viewer.renderer._contact_labels, ())
@@ -3215,8 +3086,6 @@ class TestCollisionInspector(unittest.TestCase):
                 # Opening a shape's contact list must not select a contact or
                 # make F jump away from the shape. Pagination is only for rows.
                 ws.selected = ("shape", 0)
-                ws.gui = SimpleNamespace(ui=_offscreen_imgui_backend(self))
-                ws.widgets = PhysicsWidgets(ws.gui)
                 imgui = ws.gui.ui.imgui
                 ws.gui.ui.begin_frame()
                 imgui.begin("Contacts")
@@ -3367,7 +3236,7 @@ class TestCollisionInspector(unittest.TestCase):
                 self.assertNotIn(("collision_pairs", 0), inspector.groups)
                 self.assertEqual(inspector.candidate_pairs(("contact", 0)), ())
                 # Contacts alone are useful; no empty Collision root without either source.
-                ws.bindings = InspectionBindings()
+                viewer.set_collision_pipeline(None)
                 inspector.attach(tree)
                 inspector.sync(force=True)
                 self.assertIn(inspector.root, tree.labels)
@@ -3379,7 +3248,7 @@ class TestCollisionInspector(unittest.TestCase):
                     read.assert_not_called()
                 self.assertNotIn(inspector.root, tree.roots)
                 self.assertFalse(any(inspector.handles(key) for key in tree.labels))
-                ws.bindings = InspectionBindings(components=viewer._inspection_components)
+                viewer.set_collision_pipeline(pipeline)
                 inspector.attach(tree)
                 self.assertIn(inspector.root, tree.roots)
 
@@ -3416,25 +3285,38 @@ class TestViewerRTXShortcuts(unittest.TestCase):
 
         handlers = {}
         window = SimpleNamespace(
-            event=lambda handler: handlers.setdefault(handler.__name__, handler), close=mock.Mock()
+            event=lambda handler: handlers.setdefault(handler.__name__, handler),
+            push_handlers=lambda **kwargs: handlers.update(kwargs),
+            close=mock.Mock(),
         )
         viewer = ViewerRTX.__new__(ViewerRTX)
+        viewer.__dict__.update(vars(ViewerNull()))
         viewer._window = window
         viewer._keys_down = set()
-        gui = ViewerGui.__new__(ViewerGui)
-        gui._viewer, gui.ui, gui.workspace = viewer, None, None
-        gui._loading_splash_active = gui._frame_key_down = gui._follow_held = False
-        gui.frame_camera_on_model = mock.Mock()
+        viewer._rendering_paused = False
+        viewer.camera = Camera(width=800, height=600, pos=(12.0, 5.0, 9.0), up_axis="Z")
+        viewer._get_scene_bounds = lambda: (np.array([-1.0, -1.0, -1.0]), np.array([1.0, 1.0, 1.0]))
+        unavailable_backend = SimpleNamespace(is_available=False, key_press_filter=None)
+        with mock.patch("newton._src.viewer.gui.viewer_gui.ImGuiBackend", return_value=unavailable_backend):
+            gui = ViewerGui(viewer, window, workspace_enabled=False)
         viewer.gui = gui
         viewer._register_input_events()
 
         handlers["on_key_press"](key.F, 0)
-        handlers["on_key_press"](key.F, 0)  # OS key repeat frames once.
-        self.assertEqual(gui.frame_camera_on_model.call_count, 1)
+        framed_pos = np.asarray(viewer.camera.pos, dtype=float).copy()
+        self.assertLess(np.linalg.norm(framed_pos), 10.0)
+
+        # OS key repeat while F is held must not re-frame the camera.
+        moved_pos = np.array([18.0, -7.0, 6.0], dtype=float)
+        viewer.camera.pos = wp.vec3(*moved_pos)
+        handlers["on_key_press"](key.F, 0)
+        np.testing.assert_allclose(np.asarray(viewer.camera.pos, dtype=float), moved_pos)
+
+        # Releasing F clears the latch so the next press frames the scene again.
         handlers["on_key_release"](key.F, 0)
         self.assertNotIn(key.F, viewer._keys_down)
         handlers["on_key_press"](key.F, 0)
-        self.assertEqual(gui.frame_camera_on_model.call_count, 2)
+        np.testing.assert_allclose(np.asarray(viewer.camera.pos, dtype=float), framed_pos)
 
 
 @requires("imgui_bundle", "pyglet")

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from time import perf_counter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
@@ -17,7 +18,7 @@ from ...._version import __version__
 from ...geometry.flags import ShapeFlags
 from ...geometry.raycast import raycast_kernel
 from ...geometry.types import GeoType
-from ...sim.articulation import eval_fk, eval_ik
+from ...sim.articulation import eval_ik
 from ...sim.enums import BodyFlags, JointType, ModelFlags
 from ...sim.model import Model
 from ...sim.state import State
@@ -174,7 +175,13 @@ class ViewerWorkspace:
         self._undo = None
         self._kinematic_state = None
         self._kinematic_indices = None
+        self._kinematic_articulations: tuple[int, ...] = ()
         self._joint_values = None
+        self.property_inspector = None
+        self._bvh_options: dict[str, Any] = {}
+        self._frame_bounds_key = None
+        self._status_key = None
+        self._status_font_key = None
         self.message = ""
         self.draw_ms = 0.0
         self._tree_pending = True
@@ -241,8 +248,8 @@ class ViewerWorkspace:
         self._set_history(None)
         self.model = self.tree = None
         self._bindings = self._bindings_components = None
-        if inspector := getattr(self, "property_inspector", None):
-            inspector.clear()
+        if self.property_inspector is not None:
+            self.property_inspector.clear()
         self.viewport_controls.clear_scene()
         self._control_owner = None
         self._control_initial.clear()
@@ -320,8 +327,8 @@ class ViewerWorkspace:
         self._frame_bounds_buffers = None
         self._selection_binding_key = None
         self._navigation = None
-        if inspector := getattr(self, "property_inspector", None):
-            inspector.clear()
+        if self.property_inspector is not None:
+            self.property_inspector.clear()
         if self.tree is None:
             return
         removed = self.tree.refresh_shapes()
@@ -354,7 +361,7 @@ class ViewerWorkspace:
                 self.tree.bindings = self.tree.resources.bvhs.bindings = bindings
         if self.tree is None:
             self.tree = ModelTree(self.model, bindings=bindings)
-            for name, value in getattr(self, "_bvh_options", {}).items():
+            for name, value in self._bvh_options.items():
                 setattr(self.tree.resources.bvhs, name, value)
         self.collision.attach(self.tree)
 
@@ -446,19 +453,6 @@ class ViewerWorkspace:
                     body = int(self.model.attachment_particle_body_body[index : index + 1].numpy()[0])
                     if body >= 0:
                         shapes.update(self.model.body_shapes.get(body, ()))
-            elif (
-                kind == "constraint_mimic"
-                and self.model.constraint_mimic_joint0 is not None
-                and self.model.constraint_mimic_joint1 is not None
-            ):
-                if 0 <= index < self.model.constraint_mimic_count:
-                    for j_arr in (self.model.constraint_mimic_joint0, self.model.constraint_mimic_joint1):
-                        j_idx = int(j_arr[index : index + 1].numpy()[0])
-                        if 0 <= j_idx < self.model.joint_count:
-                            joints.add(j_idx)
-                            child = int(self.model.joint_child[j_idx : j_idx + 1].numpy()[0])
-                            if child >= 0:
-                                shapes.update(self.model.body_shapes.get(child, ()))
             elif self.tree is not None and (shape := self.tree.resources.shape_owner(item)) is not None:
                 shapes.add(shape)
             elif self.collision.handles(item):
@@ -571,7 +565,7 @@ class ViewerWorkspace:
         if shapes:
             batches = getattr(self.viewer, "_shape_to_batch", None)
             frame_key = (id(batches), shapes)
-            if self._frame_bounds_buffers is None or getattr(self, "_frame_bounds_key", None) != frame_key:
+            if self._frame_bounds_buffers is None or self._frame_bounds_key != frame_key:
                 lower = np.empty((len(shapes), 3), dtype=np.float32)
                 upper = np.empty_like(lower)
                 missing = list(range(len(shapes)))
@@ -1033,7 +1027,7 @@ class ViewerWorkspace:
         if paused and history is not None:
             key += (history.first_frame, history.index, len(history.frames))
         now = perf_counter()
-        if key != getattr(self, "_status_key", None) or now - self._status_time >= 0.2:
+        if key != self._status_key or now - self._status_time >= 0.2:
             items = timeline.status_items() if timeline is not None else []
             if model is not None:
                 counts = " · ".join(
@@ -1052,11 +1046,11 @@ class ViewerWorkspace:
         items = self._status_items
         origin = ui.get_cursor_screen_pos()
         available = ui.get_content_region_avail().x
-        font = getattr(self.gui.ui, "number_font", None)
+        font = self.gui.ui.number_font
         draw = ui.get_window_draw_list()
         center_y = ui.get_window_pos().y + ui.get_window_size().y * 0.5
         font_key = (ui.get_font().font_id, font.font_id if font else None, scale)
-        if font_key != getattr(self, "_status_font_key", None):
+        if font_key != self._status_font_key:
             self._status_text_centers = {}
             self._status_font_key = font_key
         text_centers = self._status_text_centers
@@ -1496,7 +1490,6 @@ class ViewerWorkspace:
             + m.deformable_visual_mesh_count
             + m.tendon_count
             + m.attachment_particle_body_count
-            + m.constraint_mimic_count
             + m.actuator_count
         )
         count += sum(tree.custom.counts.values())
@@ -1649,8 +1642,6 @@ class ViewerWorkspace:
             "attachment_group": "folder",
             "attachment_page": "folder",
             "attachment_particle_body": "joint_fixed",
-            "mimic_group": "folder",
-            "constraint_mimic": "link",
             "actuator_collection": "folder",
             "actuator_group": "custom",
             "battery": "custom",
@@ -1668,8 +1659,6 @@ class ViewerWorkspace:
                 "attachment_group",
                 "attachment_page",
                 "attachment_particle_body",
-                "mimic_group",
-                "constraint_mimic",
                 "actuator_collection",
                 "actuator_group",
                 "battery",
@@ -1712,7 +1701,7 @@ class ViewerWorkspace:
             else "tri"
             if kind == "edge"
             else "joint"
-            if kind in ("tendon", "tendon_guide", "tendon_segment", "attachment_particle_body", "constraint_mimic")
+            if kind in ("tendon", "tendon_guide", "tendon_segment", "attachment_particle_body")
             else "custom"
             if custom
             else kind
@@ -1824,8 +1813,6 @@ class ViewerWorkspace:
             "attachment_group": "Particle-body attachments",
             "attachment_page": "Particle-body attachments",
             "attachment_particle_body": "Particle-body attachment",
-            "mimic_group": "Joint mimic constraints",
-            "constraint_mimic": "Joint mimic constraint",
             "actuator_collection": "Actuators and batteries",
             "actuator_group": "Actuator group",
             "battery": "Battery group",
@@ -1937,14 +1924,12 @@ class ViewerWorkspace:
         kind, index = key
         flags = int(self.tree.meta.get(key, {}).get("flags", 0))
         if kind == "body":
-            runtime, readonly_reason = self._body_flag_support()
-            enabled = runtime and self.can_edit_state() and not flags & int(BodyFlags.PROXY)
+            readonly_reason = "Read only: configured when the model and solver are built."
             options = (
                 (BodyFlags.DYNAMIC, "dynamic", "Dynamic: responds to forces"),
                 (BodyFlags.KINEMATIC, "kinematic", "Kinematic: prescribed motion"),
             )
         elif kind == "shape":
-            enabled = False
             readonly_reason = "Read only: configured when the model and collision pipeline are built."
             options = (
                 (ShapeFlags.COLLIDE_SHAPES, "collision", "Shape collisions"),
@@ -1961,14 +1946,12 @@ class ViewerWorkspace:
         for i, (flag, icon, label) in enumerate(options):
             if i:
                 ui.same_line(spacing=1 * widgets.scale)
-            editable = enabled or (kind == "shape" and flag == ShapeFlags.VISIBLE)
+            editable = kind == "shape" and flag == ShapeFlags.VISIBLE
             tooltip = label + (" (on)" if flags & int(flag) else " (off)")
             if not editable:
                 tooltip += (
                     "\nRead only: proxy body."
                     if kind == "body" and flags & int(BodyFlags.PROXY)
-                    else "\nPause at the live frame to edit."
-                    if kind == "body" and runtime
                     else f"\n{readonly_reason}"
                 )
             if widgets.icon_button(
@@ -1984,27 +1967,25 @@ class ViewerWorkspace:
 
     def _at_live_frame(self) -> bool:
         """Report whether the displayed timeline is at its latest frame rather than a historical snapshot."""
-        history = getattr(self, "history", None)
-        return history is None or not history.replaying
+        return self.history is None or not self.history.replaying
 
-    def logged_observables(self) -> SolverBase.Observables | None:
-        """Return solver observables explicitly supplied via ``log_observables()`` or ``log_contacts()``."""
+    def logged_observables(self) -> tuple[SolverBase.Observables, ...]:
+        """Return distinct solver observable containers from ``log_observables()`` and ``log_contacts()``."""
         if self.model is None:
-            return None
-        for attr in ("_last_observables", "_last_contact_observables"):
-            obs = getattr(self.viewer, attr, None)
-            if obs is not None and obs.model is self.model:
-                return obs
-        return None
+            return ()
+        containers: list[SolverBase.Observables] = []
+        for obs in (self.viewer._last_observables, self.viewer._last_contact_observables):
+            if obs is not None and obs.model is self.model and obs not in containers:
+                containers.append(obs)
+        return tuple(containers)
 
     def _active_world(self) -> int:
         """Resolve the world index matching the current selection or explorer root."""
-        world = getattr(self, "world", 0)
-        tree = getattr(self, "tree", None)
-        if tree is not None:
+        world = self.world
+        if self.tree is not None:
             if self.selected is not None:
-                world = tree.world_for(self.selected)
-            elif ("root", world) not in tree.roots and ("root", -1) in tree.roots:
+                world = self.tree.world_for(self.selected)
+            elif ("root", world) not in self.tree.roots and ("root", -1) in self.tree.roots:
                 world = -1
         return world
 
@@ -2026,10 +2007,6 @@ class ViewerWorkspace:
             self._live_cache[key] = np.asarray(host[:, slot]) if slot < host.shape[1] else np.empty(0, dtype=host.dtype)
         return self._live_cache[key]
 
-    def can_edit_state(self) -> bool:
-        """Allow state mutation only while paused at the newest retained frame."""
-        return self.viewer.is_paused() and self._at_live_frame()
-
     def can_edit_control(self) -> bool:
         """Allow live inputs while running or paused, but never during historical replay."""
         return self._at_live_frame()
@@ -2041,7 +2018,7 @@ class ViewerWorkspace:
         if not self._at_live_frame():
             return
         control = self.bindings.control
-        if control is not getattr(self, "_control_owner", None):
+        if control is not self._control_owner:
             self._control_owner = control
             self._control_initial = {
                 name: wp.clone(array, requires_grad=False) for name, array in _component_arrays(control).items()
@@ -2087,179 +2064,24 @@ class ViewerWorkspace:
         """Recognize the live Control and its registered namespace containers."""
         return self.bindings.owns_control(owner)
 
-    def _body_flag_support(self) -> tuple[bool, str]:
-        """Return whether the bound solver supports runtime body-motion edits and a read-only reason if not."""
-        solver = self.bindings.solver
-        if not isinstance(solver, SolverBase) or self.model is None:
-            return False, "Read only: configured when the model and collision pipeline are built."
-        if type(solver).__name__ in ("SolverImplicitMPM", "SolverKamino", "SolverStyle3D"):
-            return False, "Read only: configured when the model and solver are built."
-        if self.model.device.is_cuda and not solver.is_notify_model_changed_graphable(ModelFlags.BODY_PROPERTIES):
-            return False, "Read only: changing body motion on CUDA requires recapturing the solver step."
-        return True, ""
-
     def set_flag(self, kind: str, index: int, flag: int) -> None:
-        """Set a body motion flag or toggle shape visibility, notifying its solver or renderer.
-
-        Reject unsupported edits and proxy-body changes. Restore the original
-        array value and solver caches if notification fails.
-        """
-        if self.model is None:
+        """Toggle shape visibility in the renderer."""
+        if self.model is None or kind != "shape" or flag != int(ShapeFlags.VISIBLE):
             return
-        array = getattr(self.model, kind + "_flags")
+        array = self.model.shape_flags
         previous = int(array[index : index + 1].numpy()[0])
-        value = flag if kind == "body" else previous ^ flag
-        if kind == "body":
-            runtime, reason = self._body_flag_support()
-            if not runtime:
-                self.message = reason
-                return
-            if not self.can_edit_state():
-                self.message = "Pause at the live frame to edit."
-                return
-            if previous & int(BodyFlags.PROXY) or value == previous:
-                return
-        elif kind != "shape" or flag != int(ShapeFlags.VISIBLE):
-            return
+        value = previous ^ flag
         array[index : index + 1].fill_(value)
-        if kind == "body":
-            solver = self.bindings.solver
-            try:
-                solver.notify_model_changed(ModelFlags.BODY_PROPERTIES)
-            except Exception as exc:
-                array[index : index + 1].fill_(previous)
-                rollback_exc: Exception | None = None
-                try:
-                    solver.notify_model_changed(ModelFlags.BODY_PROPERTIES)
-                except Exception as recovery_exc:
-                    rollback_exc = recovery_exc
-                self._cache.clear()
-                self._live_cache.clear()
-                if rollback_exc is not None:
-                    self.message = (
-                        f"Solver rejected body flag change ({exc}) and rollback failed ({rollback_exc}); "
-                        "restart the simulation to resynchronize solver state."
-                    )
-                else:
-                    self.message = f"Solver rejected body flag change: {exc}"
-                return
-            if self.history is not None and self.viewer.is_paused():
-                self.history.replace_next_frame()
-            self.message = ""
-        else:
-            try:
-                self.viewer._rebuild_shape_batches_for_opacity_groups()
-                self.gui.update_shape_counts(self.model)
-            except Exception:
-                array[index : index + 1].fill_(previous)
-                raise
-        self.tree.meta[(kind, index)]["flags"] = value
-        self._cache.clear()
-        self._live_cache.clear()
-
-    _BODY_VARIANT_FLAGS: ClassVar[int] = int(
-        ModelFlags.SHAPE_TYPE_AND_SOURCE | ModelFlags.SHAPE_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES
-    )
-
-    def _body_variant_support(self) -> tuple[bool, str]:
-        """Return whether the bound solver supports runtime body-variant edits and a read-only reason if not."""
-        solver = self.bindings.solver
-        if not isinstance(solver, SolverBase) or self.model is None:
-            return False, "Read only: bind a solver with viewer.set_solver() to switch body variants."
-        if type(solver).__name__ in ("SolverImplicitMPM", "SolverStyle3D"):
-            return False, "Read only: configured when the model and solver are built."
-        if self.model.device.is_cuda and (
-            (
-                type(solver).__name__ != "SolverSteel"
-                and not solver.is_notify_model_changed_graphable(self._BODY_VARIANT_FLAGS)
-            )
-            or (
-                type(solver).__name__ == "SolverFeatherstone" and getattr(solver, "update_mass_matrix_interval", 1) != 1
-            )
-        ):
-            return False, "Read only: switching body variants on CUDA requires recapturing the solver step."
-        return True, ""
-
-    @staticmethod
-    def _snapshot_body_variant_state(model: Model, body: int) -> list[tuple[wp.array, int, int, np.ndarray]]:
-        """Snapshot the live Model slices touched by ``model.select_body_variants()`` for one body."""
-        saved: list[tuple[wp.array, int, int, np.ndarray]] = []
-        seen: set[int] = set()
-
-        def capture(array: Any, start: int, stop: int) -> None:
-            if not isinstance(array, wp.array) or stop <= start or id(array) in seen:
-                return
-            seen.add(id(array))
-            saved.append((array, start, stop, array[start:stop].numpy().copy()))
-
-        for name in ("body_variant", "body_mass", "body_inv_mass", "body_com", "body_inertia", "body_inv_inertia"):
-            capture(getattr(model, name, None), body, body + 1)
-        if model._body_variant_rows is not None and body < len(model._body_variant_rows):
-            row_start, row_count = (int(v) for v in model._body_variant_rows[body : body + 1].numpy()[0])
-            row_stop = row_start + row_count
-            if row_count > 0:
-                for name in ("_shape_variant_shape", "shape_flags", "bvh_shape_bounds", *model._variant_shape_geometry):
-                    capture(getattr(model, name, None), row_start, row_stop)
-                for _variant_values, target in model._variant_shape_custom.values():
-                    capture(target, row_start, row_stop)
-        return saved
-
-    def select_body_variant(self, body: int, variant: int) -> bool:
-        """Switch one body's active shape variant while paused at the live frame.
-
-        Require a bound solver so simulation caches stay synchronized. Restore
-        the exact live pre-switch Model slices and refresh solver caches if
-        solver notification fails.
-        """
-        supported, reason = self._body_variant_support()
-        if not supported:
-            self.message = reason
-            return False
-        if not self.can_edit_state():
-            self.message = "Pause at the live frame to switch body variants."
-            return False
-        model = self.model
-        if model is None or model.body_variant is None:
-            return False
-        labels = model.body_variant_labels(body)
-        if not (0 <= variant < len(labels)):
-            return False
-        previous = int(self.read(model, "body_variant", body)[0])
-        if variant == previous:
-            return True
-        saved = self._snapshot_body_variant_state(model, body)
-        device = model.device
-        bodies_arr = wp.array([body], dtype=wp.int32, device=device)
-        flags = model.select_body_variants(wp.array([variant], dtype=wp.int32, device=device), bodies=bodies_arr)
-        solver = self.bindings.solver
         try:
-            solver.notify_model_changed(flags)
-        except Exception as exc:
-            for array, start, stop, values in saved:
-                array[start:stop].assign(values)
-            rollback_exc: Exception | None = None
-            try:
-                solver.notify_model_changed(flags)
-            except Exception as recovery_exc:
-                rollback_exc = recovery_exc
-            self.viewer.notify_model_changed(flags)
-            self._cache.clear()
-            self._live_cache.clear()
-            if rollback_exc is not None:
-                self.message = (
-                    f"Solver rejected variant change ({exc}) and rollback failed ({rollback_exc}); "
-                    "restart the simulation to resynchronize solver state."
-                )
-            else:
-                self.message = f"Solver rejected variant change: {exc}"
-            return False
-        self.viewer.notify_model_changed(flags)
-        if self.history is not None and self.viewer.is_paused():
-            self.history.replace_next_frame()
+            self.viewer._rebuild_shape_batches_for_opacity_groups()
+            self.gui.update_shape_counts(self.model)
+        except Exception:
+            array[index : index + 1].fill_(previous)
+            raise
+        if (meta := self.tree.meta.get((kind, index))) is not None:
+            meta["flags"] = value
         self._cache.clear()
         self._live_cache.clear()
-        self.message = ""
-        return True
 
     def _inspector(self) -> None:
         """Draw property, environment, solver, and available example tabs with history edit guards."""
@@ -2453,62 +2275,56 @@ class ViewerWorkspace:
             self._breadcrumbs()
         if len(self.selection) == 1 and self.selected and self.selected[0] in ("body", "shape"):
             self._flag_buttons(self.selected)
-        if not hasattr(self, "property_inspector"):
-            from .properties import PropertyInspector  # noqa: PLC0415
-
-            self.property_inspector = PropertyInspector(self)
+        inspector = self._ensure_property_inspector()
         if self.collision.handles(self.selected):
-            self.collision.draw(self.property_inspector)
+            self.collision.draw(inspector)
             return
         if self.tree.resources.handles(self.selected):
             self.collision.contacts_tab = False
             self.tree.resources.draw(self)
             return
-        self.property_inspector.draw()
+        inspector.draw()
         if self.message:
             ui.separator()
             ui.text_wrapped(self.message)
 
+    def _ensure_property_inspector(self):
+        """Return the workspace's PropertyInspector, creating it lazily on first use."""
+        if self.property_inspector is None:
+            from .properties import PropertyInspector  # noqa: PLC0415
+
+            self.property_inspector = PropertyInspector(self)
+        return self.property_inspector
+
+    _MAXIMAL_SOLVER_CLASSES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("newton._src.solvers.xpbd.solver_xpbd", "SolverXPBD"),
+        ("newton._src.solvers.vbd.solver_vbd", "SolverVBD"),
+        ("newton._src.solvers.semi_implicit.solver_semi_implicit", "SolverSemiImplicit"),
+        ("newton._src.solvers.kamino.solver_kamino", "SolverKamino"),
+    )
+
     @classmethod
     def _uses_maximal_coordinates(cls, solver: object | None) -> bool:
         """Report whether a solver steps maximal body coordinates without updating reduced joint_q/joint_qd."""
-        name = type(solver).__name__
-        if name in ("SolverXPBD", "SolverVBD", "SolverSemiImplicit", "SolverKamino"):
-            return True
-        if isinstance(entries := getattr(solver, "_entries", None), dict):
-            return any(cls._uses_maximal_coordinates(getattr(entry, "solver", None)) for entry in entries.values())
-        return False
-
-    def _joint_state_support(self, solver: object | None = ...) -> tuple[bool, str]:
-        """Return whether the bound solver synchronizes runtime joint-state edits on resume."""
-        if solver is ...:
-            solver = self.bindings.solver
         if solver is None:
-            return True, ""
-        name = type(solver).__name__
-        if name in ("SolverImplicitMPM", "SolverStyle3D"):
-            return False, "Read only: this solver does not step articulated joint coordinates."
-        if name == "SolverMuJoCo":
-            if getattr(solver, "update_data_interval", 1) != 1:
-                return (
-                    False,
-                    "Read only: SolverMuJoCo with update_data_interval != 1 does not synchronize joint state every step.",
-                )
-            if getattr(solver, "enable_sleeping", False):
-                return False, "Read only: SolverMuJoCo sleeping caches derived tree state across steps."
-        if isinstance(entries := getattr(solver, "_entries", None), dict):
-            for entry in entries.values():
-                supported, reason = self._joint_state_support(getattr(entry, "solver", None))
-                if not supported:
-                    return False, reason
-        return True, ""
+            return False
+        for module_name, class_name in cls._MAXIMAL_SOLVER_CLASSES:
+            module = sys.modules.get(module_name)
+            solver_cls = getattr(module, class_name, None) if module is not None else None
+            if isinstance(solver_cls, type) and isinstance(solver, solver_cls):
+                return True
+        coupled_mod = sys.modules.get("newton._src.solvers.coupled.solver_coupled")
+        coupled_cls = getattr(coupled_mod, "SolverCoupled", None) if coupled_mod is not None else None
+        if isinstance(coupled_cls, type) and isinstance(solver, coupled_cls):
+            return any(cls._uses_maximal_coordinates(entry.solver) for entry in solver._entries.values())
+        return False
 
     def _solver_properties(self) -> None:
         """Show generic ``SolverBase`` metadata and logged solver observables."""
         ui, w = self.gui.ui.imgui, self.widgets
         solver = self.bindings.solver
         observables = self.logged_observables()
-        if solver is None and observables is None:
+        if solver is None and not observables:
             ui.text_wrapped("No solver or observables supplied. Call viewer.set_solver() or viewer.log_observables().")
             return
         if solver is not None:
@@ -2535,7 +2351,7 @@ class ViewerWorkspace:
                             w.text_value(label, text, reason=reason)
         self._solver_observables(solver, observables)
 
-    def _solver_observables(self, solver: Any, observables: SolverBase.Observables | None) -> None:
+    def _solver_observables(self, solver: Any, observable_containers: tuple[SolverBase.Observables, ...]) -> None:
         """Render logged solver observables through ``PropertyInspector`` and list unrequested capabilities."""
         if self.model is None:
             return
@@ -2546,9 +2362,9 @@ class ViewerWorkspace:
         entries_1d: list[tuple[AttributeRows, str, Model.AttributeSpec, object, str, Any]] = []
         entries_2d: list[tuple[AttributeRows, str, Model.AttributeSpec, wp.array]] = []
         empty_labels: list[tuple[str, str]] = []
-        if observables is not None:
+        for observables in observable_containers:
             for kind, (attr_name, field_spec) in observables._observable_fields().items():
-                if kind not in observables.kinds:
+                if kind not in observables.kinds or kind in logged_kinds:
                     continue
                 array = getattr(observables, attr_name, None)
                 if not isinstance(array, wp.array):
@@ -2678,15 +2494,16 @@ class ViewerWorkspace:
             return
         obs_reason = "Computed by the solver during step(); read-only."
         unreq_reason = "Request with solver.observables() and pass to viewer.log_observables() or log_contacts()."
+        inspector = self._ensure_property_inspector()
         with w.group("Observables", default_open=bool(logged_kinds)) as opened:
             if not opened:
                 return
             for entry in entries_1d:
                 count = len(entry[0].indices)
                 default_open = count <= 2 or (count <= 4 and getattr(entry[5].dtype, "_length_", 1) <= 3)
-                self.property_inspector._fields([entry], Assignment.STATE, flat=True, default_open=default_open)
+                inspector._fields([entry], Assignment.STATE, flat=True, default_open=default_open)
             if entries_2d:
-                self.property_inspector._draw_observables_2d(entries_2d)
+                inspector._draw_observables_2d(entries_2d)
             for label, status in empty_labels:
                 w.text_value(label, status, reason=obs_reason)
             unrequested = sorted(supported - logged_kinds)
@@ -2706,15 +2523,14 @@ class ViewerWorkspace:
     def joint_display_state(self) -> State | SimpleNamespace | None:
         """Recover reduced coordinates for maximal-coordinate solvers on demand."""
         state = self.live_state()
-        shown = getattr(self.viewer, "_last_state", None)
         if state is None:
-            return shown
+            return None
         historical = not self._at_live_frame()
         maximal = self._uses_maximal_coordinates(self.bindings.solver)
         if not maximal and not historical:
             return state
         articulations = set()
-        for kind, index in getattr(self, "selection", ()) or ((self.selected,) if self.selected else ()):
+        for kind, index in self.selection or ((self.selected,) if self.selected else ()):
             if kind == "articulation":
                 articulations.add(index)
             elif kind == "joint":
@@ -2722,53 +2538,26 @@ class ViewerWorkspace:
                 if art >= 0:
                     articulations.add(art)
         if not articulations:
-            return shown or state
+            return state
         selected = tuple(sorted(articulations))
         if self._kinematic_state is None:
             self._kinematic_state = SimpleNamespace(
                 joint_q=wp.empty_like(state.joint_q), joint_qd=wp.empty_like(state.joint_qd)
             )
-        if self._kinematic_indices is None or getattr(self, "_kinematic_articulations", None) != selected:
+        if self._kinematic_indices is None or self._kinematic_articulations != selected:
             self._kinematic_indices = wp.array(selected, dtype=int, device=self.model.device)
             self._kinematic_articulations = selected
             self._live_cache.pop("ik", None)
-        source = shown or state
-        if self._live_cache.get("ik") != id(source):
+        if self._live_cache.get("ik") != id(state):
             eval_ik(
                 self.model,
-                source,
+                state,
                 self._kinematic_state.joint_q,
                 self._kinematic_state.joint_qd,
                 indices=self._kinematic_indices,
             )
-            self._live_cache["ik"] = id(source)
+            self._live_cache["ik"] = id(state)
         return self._kinematic_state
-
-    def _joint_edit_mask(self, joint: int) -> tuple[wp.array[bool] | None, wp.array[int] | None]:
-        """Select the edited joint and its descendants, leaving sibling branches untouched."""
-        key = ("edit_branch", joint)
-        if key not in self._cache:
-            for previous in tuple(self._cache):
-                if previous[0] == "edit_branch":
-                    del self._cache[previous]
-            model = self.model
-            art = int(self.read(model, "joint_articulation", joint)[0])
-            if art < 0:
-                return None, None
-            first = int(self.read(model, "articulation_start", art)[0])
-            end = int(self.read(model, "articulation_end", art)[0])
-            ancestors = self.read(model, "joint_ancestor", first, end - first)
-            owners = self.read(model, "joint_articulation", first, end - first)
-            selected = np.zeros(end - first, dtype=bool)
-            for local, ancestor in enumerate(ancestors):
-                selected[local] = owners[local] == art and (
-                    first + local == joint or (first <= ancestor < first + local and selected[ancestor - first])
-                )
-            mask = wp.zeros(model.joint_count, dtype=bool, device=model.device)
-            mask[first:end].assign(selected)
-            indices = wp.array([art], dtype=int, device=model.device)
-            self._cache[key] = mask, indices
-        return self._cache[key]
 
     def apply_edit(
         self,
@@ -2780,43 +2569,38 @@ class ViewerWorkspace:
         joint_index: int | None = None,
         save_undo: bool = True,
     ) -> bool:
-        """Validate and apply an inspector edit without replacing device allocations.
+        """Validate and apply an in-place Control edit without replacing device allocations.
 
-        Control edits are allowed at the live frame; state edits also require a
-        pause. Joint coordinate/velocity edits update only the joint's descendant
-        branch through masked forward kinematics, then synchronize the example's
-        alternate state buffer. History is refreshed after paused edits, never
-        used as a starting point for resimulation.
+        Control edits are allowed at the live frame (running or paused) and
+        never during historical replay. Model and State arrays are read-only.
 
         Args:
-            owner: Live component or namespace container holding the array.
+            owner: Live Control or namespace container holding the array.
             attr: Unqualified array attribute on the owner.
             start: First storage row to replace; count is inferred from values.
             values: Finite replacement values, converted to the stored dtype.
-            joint_index: Owning joint for coordinate/DOF edits. If omitted, a
-                single selected joint may supply it.
+            joint_index: Unused; kept for widget callback compatibility.
             save_undo: Save the previous values. Drag gestures manage their own
                 initial undo snapshot and pass False for intermediate changes.
 
         Returns:
             True if applied; False if editing is disallowed or validation fails.
         """
-        control = self.is_control_owner(owner)
-        if not (self.can_edit_control() if control else self.can_edit_state()):
-            self.message = (
-                "Return to the live frame to edit Control inputs." if control else "Pause at the live frame to edit."
-            )
+        if not self.is_control_owner(owner):
+            self.message = "Read only: only Control inputs can be edited in the inspector."
+            return False
+        if not self.can_edit_control():
+            self.message = "Return to the live frame to edit Control inputs."
             return False
         array = getattr(owner, attr, None)
         if not isinstance(array, wp.array):
             return False
-        if control:
-            self._capture_control_initial()
-            # Optional/custom arrays can be installed after example creation.
-            # Preserve their values before the first edit as well.
-            for name, value in _component_arrays(self._control_owner).items():
-                if name not in self._control_initial:
-                    self._control_initial[name] = wp.clone(value, requires_grad=False)
+        self._capture_control_initial()
+        # Optional/custom arrays can be installed after creation.
+        # Preserve their values before the first edit as well.
+        for name, value in _component_arrays(self._control_owner).items():
+            if name not in self._control_initial:
+                self._control_initial[name] = wp.clone(value, requires_grad=False)
         row_size = int(np.prod((*array.shape[1:], *getattr(array.dtype, "_shape_", ())), dtype=int))
         count = max(1, np.asarray(values).size // max(1, row_size))
         if start < 0 or start + count > len(array):
@@ -2828,47 +2612,7 @@ class ViewerWorkspace:
         if not np.isfinite(values).all():
             self.message = "Enter finite values."
             return False
-        indices = mask = None
-        joint_state = isinstance(owner, State) and attr in ("joint_q", "joint_qd")
-        if joint_state:
-            supported, reason = self._joint_state_support()
-            if not supported:
-                self.message = reason
-                return False
-            if joint_index is None and self.selected and self.selected[0] == "joint":
-                joint_index = self.selected[1]
-            if joint_index is None:
-                return False
-            mask, indices = self._joint_edit_mask(joint_index)
-            if mask is None or int(self.read(self.model, "joint_type", joint_index)[0]) == int(JointType.ROD):
-                return False
-            if self._uses_maximal_coordinates(self.bindings.solver):
-                eval_ik(self.model, owner, owner.joint_q, owner.joint_qd, indices=indices)
-                previous = target.numpy().copy()
-        q_prev_target = prev_q_prev = None
-        if joint_state and attr == "joint_q" and isinstance(getattr(owner, "joint_q_prev", None), wp.array):
-            if start + count <= len(owner.joint_q_prev):
-                q_prev_target = owner.joint_q_prev[start : start + count]
-                prev_q_prev = q_prev_target.numpy().copy()
         target.assign(values)
-        if q_prev_target is not None:
-            q_prev_target.assign(values)
-        if joint_state:
-            eval_fk(self.model, owner.joint_q, owner.joint_qd, owner, indices=indices, joint_mask=mask)
-        if isinstance(owner, State):
-            notify_state = getattr(self.bindings.solver, "notify_state_changed", None)
-            if callable(notify_state):
-                try:
-                    notify_state(owner)
-                except Exception as exc:
-                    target.assign(previous)
-                    if q_prev_target is not None and prev_q_prev is not None:
-                        q_prev_target.assign(prev_q_prev)
-                    if joint_state:
-                        eval_fk(self.model, owner.joint_q, owner.joint_qd, owner, indices=indices, joint_mask=mask)
-                    self._live_cache.clear()
-                    self.message = f"Solver rejected state edit: {exc}"
-                    return False
         if save_undo:
             self._undo = (owner, attr, start, previous, joint_index)
         # Running edits are recorded with the next simulation frame. Avoid

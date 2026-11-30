@@ -34,6 +34,9 @@ class TimelineView:
     def __init__(self, history: FrameHistory) -> None:
         """Bind the presentation to an existing history store without owning simulation snapshots."""
         self.history = history
+        self._live_readout_value: tuple[int, float] | None = None
+        self._live_readout_history: FrameHistory | None = None
+        self._live_readout_at: float = 0.0
 
     @property
     def recording(self) -> bool:
@@ -105,7 +108,7 @@ class TimelineView:
         if self.history.live_time is None or self.history.live_frame < 0:
             return None
         now = perf_counter() if now is None else now
-        previous = getattr(self, "_live_readout_value", None)
+        previous = self._live_readout_value
         if (
             previous is None
             or viewer.is_paused()
@@ -457,7 +460,7 @@ class TimelineView:
         live = self._live_readout(viewer)
         frame_text = f"{live[0]:,}" if live is not None else "—"
         time_text = (f"{live[1]:.6f} s" if viewer.is_paused() else f"{live[1]:.3f} s") if live is not None else "—"
-        font = getattr(viewer.gui.ui, "number_font", None)
+        font = viewer.gui.ui.number_font
         frame_label_w = ui.calc_text_size("Frame").x
         time_label_w = ui.calc_text_size("Time").x
         if font:

@@ -408,17 +408,23 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 contacts.rigid_contact_shape0.assign([0, 1, 2, 0])
                 contacts.rigid_contact_shape1.assign([2, 3, 3, 0])
                 contacts.rigid_contact_normal.fill_(wp.vec3(0, 0, 1))
-                contacts.force = wp.array(
+                solver = newton.solvers.SolverXPBD(model)
+                obs = solver.observables({newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+                obs.contact_f = wp.array(
                     [wp.spatial_vector(0, 0, 1, 0, 0, 0)] * 4, dtype=wp.spatial_vector, device=device
                 )
                 viewer.show_contacts = viewer.show_contact_forces = True
 
                 def check(
-                    expected: tuple[int, ...], *, contacts: newton.Contacts = contacts, state: newton.State = state
+                    expected: tuple[int, ...],
+                    *,
+                    contacts: newton.Contacts = contacts,
+                    state: newton.State = state,
+                    obs: newton.solvers.SolverBase.Observables = obs,
                 ) -> None:
                     """Check the actual kernel outputs, including capacity beyond the live count."""
                     with mock.patch.object(viewer, "gui", gui):
-                        viewer.log_contacts(contacts, state)
+                        viewer.log_contacts(contacts, state, observables=obs)
                     visible = np.zeros(4, dtype=bool)
                     visible[list(expected)] = True
                     for points in (

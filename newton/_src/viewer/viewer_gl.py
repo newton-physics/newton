@@ -242,9 +242,9 @@ class ViewerGL(ViewerBase):
         - Hierarchical **Scene** explorer with search filtering and per-object
           visibility and flag controls.
         - **Properties**, **Environment**, **Solver**, and custom **Controls**
-          inspector tabs for viewing and editing ``State`` and ``Control``
-          fields, body flags/variants, collision pipelines, contacts, and
-          solver observables.
+          inspector tabs for inspecting ``Model``, ``State``, collision
+          pipelines, contacts, and solver observables and editing live
+          ``Control`` inputs.
         - Opt-in bounded frame history recording and timeline scrubbing.
         - Dockable scalar plots, logged images, and optional log/warning console
           (``capture_logs=True``).

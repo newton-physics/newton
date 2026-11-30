@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ...geometry.flags import ShapeFlags
-from ...geometry.types import GeoType
+from ...geometry.types import Gaussian, GeoType
 from . import theme
 
 if TYPE_CHECKING:
@@ -372,9 +372,7 @@ class ViewportControls:
         """Draw scene guides and collision-envelope controls while preserving explicit display preferences."""
         workspace = self.workspace
         ui, viewer, model = workspace.gui.ui.imgui, workspace.viewer, workspace.model
-        has_gaussians = model is not None and any(
-            type(source).__name__ == "Gaussian" for source in getattr(model, "shape_source", ())
-        )
+        has_gaussians = model is not None and any(isinstance(source, Gaussian) for source in model.shape_source)
         scene_properties = tuple(
             (name, label)
             for name, label, predicate in self.scene_guide_options

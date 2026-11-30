@@ -14,7 +14,7 @@ import unittest
 from contextlib import nullcontext
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -549,23 +549,54 @@ class TestViewerCameraOrbit(unittest.TestCase):
 
     def test_clear_model_keeps_camera_unless_switching_examples(self) -> None:
         """Frame a replacement Model only when the example browser switches examples."""
+        from newton._src.viewer.gui.viewer_gui import ViewerGui  # noqa: PLC0415
+
         viewer = _make_headless_viewer_gl_or_skip(self)
         self.addCleanup(viewer.close)
-        gui = Mock(_frame_camera_pending=False)
-        viewer.gui = gui
-        self.addCleanup(setattr, viewer, "gui", None)
+        viewer.show_ui = False
+        viewer.gui = ViewerGui(viewer, viewer.renderer.window, workspace_enabled=False)
         model = _build_viewer_model(1.0)
+        state = model.state()
         viewer.set_model(model)
+
+        navigated_pos = np.array([15.0, -8.0, 9.0], dtype=np.float32)
+        viewer.set_camera(wp.vec3(*navigated_pos), pitch=-15.0, yaw=120.0)
+        viewer.begin_frame(0.0)
+        viewer.log_state(state)
+        viewer.end_frame()
+        np.testing.assert_allclose(np.asarray(viewer.camera.pos), navigated_pos, atol=1e-5)
+
         # A custom loop and the browser's Reset keep the navigated view.
         for reset in (False, True):
-            with viewer._preserve_display_options() if reset else nullcontext():
-                viewer.clear_model()
-                viewer.set_model(model)
-            self.assertFalse(gui._frame_camera_pending)
+            with self.subTest(reset=reset):
+                with viewer._preserve_display_options() if reset else nullcontext():
+                    viewer.clear_model()
+                    viewer.set_model(model)
+                viewer.begin_frame(1.0)
+                viewer.log_state(state)
+                viewer.end_frame()
+                np.testing.assert_allclose(np.asarray(viewer.camera.pos), navigated_pos, atol=1e-5)
+
+        # Switching examples frames the new model when it does not set its own camera.
         with viewer._preserve_display_options(switching=True):
             viewer.clear_model()
             viewer.set_model(model)
-        self.assertTrue(gui._frame_camera_pending)
+        viewer.begin_frame(2.0)
+        viewer.log_state(state)
+        viewer.end_frame()
+        self.assertGreater(np.linalg.norm(np.asarray(viewer.camera.pos) - navigated_pos), 5.0)
+        self.assertLess(np.linalg.norm(np.asarray(viewer.camera.pos)), 10.0)
+
+        # Switching to an example that explicitly configures a camera preserves that camera.
+        explicit_pos = np.array([12.0, 4.0, 6.0], dtype=np.float32)
+        with viewer._preserve_display_options(switching=True):
+            viewer.clear_model()
+            viewer.set_model(model)
+            viewer.set_camera(wp.vec3(*explicit_pos), pitch=-10.0, yaw=180.0)
+        viewer.begin_frame(3.0)
+        viewer.log_state(state)
+        viewer.end_frame()
+        np.testing.assert_allclose(np.asarray(viewer.camera.pos), explicit_pos, atol=1e-5)
 
     def test_frame_gl_geometry_in_display_units(self) -> None:
         """Framing follows rendered geometry when display and simulation units differ."""

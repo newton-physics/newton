@@ -430,7 +430,7 @@ All viewer backends inherit from :class:`~newton.viewer.ViewerBase` and share a 
 
 - :meth:`~newton.viewer.ViewerBase.set_model` — assign a :class:`~newton.Model` (use :meth:`~newton.viewer.ViewerBase.set_visible_worlds` afterwards to limit the number of rendered worlds)
 - :meth:`~newton.viewer.ViewerBase.set_control` — optionally expose Control inputs to the inspector
-- :meth:`~newton.viewer.ViewerBase.set_solver` — optionally expose :class:`~newton.solvers.SolverBase` capabilities, resources, and solver-synchronized runtime edits
+- :meth:`~newton.viewer.ViewerBase.set_solver` — optionally expose :class:`~newton.solvers.SolverBase` capabilities, collision schedules, and solver observables
 - :meth:`~newton.viewer.ViewerBase.set_collision_pipeline` — optionally expose broadphase and narrowphase diagnostics
 - :meth:`~newton.viewer.ViewerBase.begin_frame` — start a new frame with the current simulation time
 - :meth:`~newton.viewer.ViewerBase.log_state` — update the viewer with the current :class:`~newton.State` (body transforms, particle positions, etc.)
@@ -728,14 +728,12 @@ Editing, history, and rebuilding
 * Control inputs can be changed while running or paused at the live frame.
   Edits modify arrays in place so captured simulation graphs retain their
   buffer bindings. Reset Control restores the values first seen by the
-  inspector.
-* Joint State coordinates and velocities and authored body shape variants can
-  be edited only while paused at the latest frame; body motion flags and body
-  shape variants also require a compatible solver bound via ``set_solver``. A
-  joint mask limits forward kinematics to the edited branch, bound solver
-  state caches are invalidated on joint edits, and rejected variant switches
-  roll back cleanly while keeping live edits intact. Unsupported or
-  read-only properties are shown locked.
+  inspector, and shape visibility can be toggled in the Scene explorer or
+  Properties header.
+* Model and State attributes (including body flags, body shape variants, and
+  joint coordinates/velocities) are shown read-only so solver-owned caches and
+  captured simulation graphs stay synchronized. For maximal-coordinate solvers,
+  joint coordinates and velocities are recovered on demand for display.
 * Recorded historical frames are display snapshots. They are read-only;
   playback reaches the latest frame before live simulation resumes. They
   are not solver checkpoints and cannot restart simulation from an arbitrary
