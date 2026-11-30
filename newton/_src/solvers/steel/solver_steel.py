@@ -625,13 +625,6 @@ def _finalize_constraint_status(
 
 
 @wp.kernel
-def _count_constraint_overflow(overflow: wp.array[wp.bool], count: wp.array[int]):
-    """Count the flagged status entries into ``count[0]``, which starts at zero."""
-    if overflow[wp.tid()]:
-        wp.atomic_add(count, 0, 1)
-
-
-@wp.kernel
 def _reset_solver_status(
     world_mask: wp.array[wp.bool],
     world_count: int,
@@ -1648,8 +1641,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     per world plus a final entry for global (world ``-1``) articulations. It also records
     contact-buffer overflow and contacts dropped by global contact reduction. The flags persist
     until :meth:`reset`. Read the flags in a device kernel (for example an RL termination term)
-    or call :meth:`check_constraint_capacity` outside graph capture; with
-    ``raise_constraint_overflow`` a later eager :meth:`step` raises once a world is flagged.
+    or call :meth:`check_constraint_capacity` outside graph capture.
 
     Global articulations are solved together with world 0. A kinematic global free body
     (for example a moving platform) contacts the bodies of every world.
@@ -1804,7 +1796,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     free_body_constraint_max = _ConstructionOption()
     propagation_constraint_max = _ConstructionOption()
     warn_constraint_overflow = _StepOption(lambda name, value: bool(value))
-    raise_constraint_overflow = _StepOption(lambda name, value: bool(value))
     row_watermark = _ConstructionOption()
     drive_mode = _ConstructionOption()
     fuse_joint_velocity_limits = _ConstructionOption()
@@ -2012,7 +2003,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         free_body_constraint_max: int = 512,
         propagation_constraint_max: int | None = None,
         warn_constraint_overflow: bool = True,
-        raise_constraint_overflow: bool = False,
         row_watermark: bool = False,
         drive_mode: Literal["augmented", "rows"] = "augmented",
         fuse_joint_velocity_limits: bool = True,
@@ -2199,21 +2189,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 compatible with CUDA graph capture. The host contact torsion preparation
                 emits its overflow warning as a :class:`~newton.NewtonWarning`
                 through :mod:`warnings` instead.
-            raise_constraint_overflow: Raise :class:`RuntimeError` from :meth:`step`, before it
-                launches any work, once an eager step has flagged a world in
-                :attr:`constraint_overflow`; the error names the capacity to raise. Off by default,
-                so the check adds no host copy or device wait to :meth:`step`; dropped rows are
-                then reported by :attr:`constraint_overflow` and :meth:`check_constraint_capacity`.
-                When on, an eager step with no unread sample counts the flagged entries after its
-                work and copies the count to pinned host memory without waiting. A later eager step
-                reads it once the device has finished that step; a nonzero count is confirmed on the
-                live status, which synchronizes the device. The raise therefore comes at the first
-                eager step after the device finishes a sampled step at or after the loss; how many
-                steps later depends on how far the host runs ahead of the device. After a raise, each
-                eager step re-checks the live status, synchronizing, and raises until a
-                :meth:`reset` clears the flagged worlds; a captured reset clears them when its graph
-                replays. Captured steps do not check: call
-                :meth:`check_constraint_capacity` after replays.
             row_watermark: Accumulate the high-water marks of the per-world row counts of
                 every row family and of the contact count on the device in every step,
                 including captured ones; read them with :meth:`constraint_row_watermarks`.
@@ -2742,7 +2717,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._free_body_constraint_max < 1:
             raise ValueError("free_body_constraint_max must be >= 1")
         self.warn_constraint_overflow = warn_constraint_overflow
-        self.raise_constraint_overflow = raise_constraint_overflow
         self._row_watermark = bool(row_watermark)
         self._row_watermarks = (
             wp.zeros(ROW_WATERMARK_CONTACT_SLOT + 1, dtype=wp.int32, device=model.device)
@@ -3258,16 +3232,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._fk_id_next_state_token = 1
         # Worlds whose step read invalid joint friction; allocated after the step's buffers to keep their layout.
         self._joint_friction_invalid = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
-        # Kinds of loss latched with constraint_overflow, and the flagged count an eager step copies to the host.
+        # Kinds of loss latched with constraint_overflow; check_constraint_capacity() names their capacities.
         self._overflow_causes = wp.zeros(
             (int(model.world_count) + 1, _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=model.device
         )
-        self._overflow_report = wp.zeros(1, dtype=wp.int32, device=model.device)
-        self._overflow_report_host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=model.device.is_cuda)
-        self._overflow_report_event = wp.Event(model.device) if model.device.is_cuda else None
-        # A recorded count not yet read, and a loss already raised that later steps re-check on the live status.
-        self._overflow_report_pending = False
-        self._overflow_raised = False
         # Allocated by the first snapshot_constraint_status(): device copies, host copies and the snapshot's event.
         self._status_snapshot = None
         self._status_snapshot_host = None
@@ -3912,10 +3880,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
-        if world_mask is None and not self.model.device.is_capturing:
-            # A masked or captured reset keeps both: the live status decides whether a later step still raises.
-            self._overflow_report_pending = False
-            self._overflow_raised = False
         if self._friction_anchors_enabled:
             self._friction_patches.reset(world_mask, int(self.model.world_count))
         self._clear_warmstart_history(world_mask)
@@ -7503,11 +7467,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
             else None
         )
-        report = (
-            self._raise_constraint_overflow and self.model.articulation_count > 0 and not self.model.device.is_capturing
-        )
-        if report:
-            self._raise_reported_overflow()
         try:
             self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
         except BaseException:
@@ -7532,60 +7491,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if observables is not None and observables.is_requested(self.ObservableKind.BODY_AWAKE):
             self._copy_body_awake(observables)
-        if report:
-            self._record_overflow_report()
         return state_out
-
-    def _record_overflow_report(self) -> None:
-        """Count the flagged status entries after an eager step into host memory, unless an earlier count is unread."""
-        if self._overflow_report_pending or self._overflow_raised:
-            return
-        device = self.model.device
-        self._overflow_report.zero_()
-        wp.launch(
-            _count_constraint_overflow,
-            dim=self.constraint_overflow.shape[0],
-            inputs=[self.constraint_overflow],
-            outputs=[self._overflow_report],
-            device=device,
-        )
-        # An asynchronous copy into pinned memory, read once the event shows the step finished.
-        wp.copy(self._overflow_report_host, self._overflow_report)
-        if self._overflow_report_event is not None:
-            wp.get_stream(device).record_event(self._overflow_report_event)
-        self._overflow_report_pending = True
-
-    def _raise_reported_overflow(self) -> None:
-        """Raise if the recorded count, once its step has finished on the device, or an earlier raise reports a loss."""
-        if not self._overflow_raised:
-            event = self._overflow_report_event
-            if not self._overflow_report_pending or (event is not None and not event.is_complete):
-                return
-            self._overflow_report_pending = False
-            if not self._overflow_report_host.numpy()[0]:
-                return
-        # A reset replayed in a graph since can have cleared the flags; confirm on the live status.
-        flagged = int(np.count_nonzero(self.constraint_overflow.numpy()))
-        self._overflow_raised = flagged > 0
-        if not flagged:
-            return
-        causes = self._overflow_causes.numpy()[self.constraint_overflow.numpy()].any(axis=0)
-        remedies = [
-            remedy
-            for cause, remedy in (
-                (_OVERFLOW_CAUSE_DENSE, "raise articulation_constraint_max"),
-                (_OVERFLOW_CAUSE_FREE_BODY, "raise free_body_constraint_max"),
-                (_OVERFLOW_CAUSE_PROPAGATION, "raise propagation_constraint_max"),
-                (_OVERFLOW_CAUSE_CONTACTS, "raise the collision pipeline's rigid_contact_max"),
-                (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
-                (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
-            )
-            if causes[cause]
-        ] or ["raise articulation_constraint_max, free_body_constraint_max or propagation_constraint_max"]
-        raise RuntimeError(
-            f"SolverSteel dropped contacts or constraint rows since the last reset (flagged worlds: {flagged}); "
-            f"{', '.join(remedies)}, or pass raise_constraint_overflow=False to keep stepping."
-        )
 
     def _advance(
         self,
@@ -8870,6 +8776,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             where = f"worlds {worlds[:16].tolist()} ({worlds.size} invalid worlds)"
             if global_flagged:
                 where += " and global (world -1) articulations"
+            causes = arrays["overflow_causes"].numpy()[flags].any(axis=0)
+            remedies = [
+                remedy
+                for cause, remedy in (
+                    (_OVERFLOW_CAUSE_DENSE, "raise articulation_constraint_max"),
+                    (_OVERFLOW_CAUSE_FREE_BODY, "raise free_body_constraint_max"),
+                    (_OVERFLOW_CAUSE_PROPAGATION, "raise propagation_constraint_max"),
+                    (_OVERFLOW_CAUSE_CONTACTS, "raise the collision pipeline's rigid_contact_max"),
+                    (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
+                    (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
+                )
+                if causes[cause]
+            ] or ["raise the row capacities"]
             raise RuntimeError(
                 f"Steel dropped contacts or constraint rows in {where} (capacity exceeded, or "
                 "contacts that cannot be solved per world). Rows beyond articulation_constraint_max, "
@@ -8878,7 +8797,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "dropped by contact reduction, need larger capacities. Contacts that couple a dynamic "
                 "global body, or a kinematic global articulation with joints, with another world cannot "
                 "be solved per world at any capacity and need a different scene layout. Reset the "
-                "affected worlds before accepting transitions."
+                f"affected worlds before accepting transitions. For the flagged worlds: {', '.join(remedies)}."
             )
 
     def _status_sources(self) -> dict[str, wp.array]:
@@ -8889,6 +8808,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "shape_friction_invalid": self._shape_mu_invalid,
             "shape_friction_rejected": self._shape_friction_rejected,
             "constraint_overflow": self.constraint_overflow,
+            "overflow_causes": self._overflow_causes,
         }
         if self._device_torsion is not None:
             sources["torsion"] = self._device_torsion.work.status
