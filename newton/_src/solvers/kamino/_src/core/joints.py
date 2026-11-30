@@ -1966,8 +1966,13 @@ class JointsData:
     h_j := a_j * dq_j^{-} + dt * tau_j_tot
     dq_b_j := inv_m_j * h_j
     ```
-    When the dual problem bounds ``inv_m_j``, it adds the momentum of the extra inertia to
-    ``h_j``, so that the bound adds inertia to the constraint but no damping.
+    When the dual problem bounds ``inv_m_j`` below ``1 / m_j``, it adds the momentum of the
+    extra inertia at the pre-step constraint velocity ``J_q_j * u^{-}``, so that the bound adds
+    inertia to the constraint but no damping:
+    ```
+    dq_b_j := inv_m_j * (h_j + (1 / inv_m_j - m_j) * J_q_j * u^{-})
+    ```
+    The stored :attr:`h_j` remains the physical momentum.
 
     For DoFs with armature, viscous damping or unbounded implicit PD, this path
     assembles ``tau_j_tot`` as follows according to the actuation type:
@@ -2024,7 +2029,8 @@ class JointsData:
     """
     Velocity bias of each effort-limit implicit-PD row [m/s, rad/s].
 
-    ``dq_b_a := inv_m_a * h_a``.
+    ``dq_b_a := inv_m_a * h_a``, or ``dq_b_a := inv_m_a * (h_a + (1 / inv_m_a - m_a) * J_a * u^{-})``
+    when the dual problem bounds ``inv_m_a`` below ``1 / m_a``, as for :attr:`dq_b_j`.
 
     Shape of ``(sum_of_num_effort_cts,)``.
     """

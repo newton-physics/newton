@@ -173,13 +173,13 @@ def _decouple_warmstart(
 def _rebase_solution(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
-    body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     # Inputs and outputs:
-    solution_body_share: wp.array[wp.float32],
+    solution_coupling_coef: wp.array[wp.float32],
     lambdas: wp.array[wp.float32],
     v_plus: wp.array[wp.float32],
 ):
-    """Express a solution in the variables of the current body share instead of those it was computed with.
+    """Express a solution in the variables of the current coupling coefficient instead of those it was computed with.
 
     The original impulses ``lambda_q = lambda_q' + c lambda_f`` and velocities ``v_f = v_f' - c v_q``
     are unchanged, so ``lambda_q'`` changes by ``(c_old - c_new) lambda_f`` and ``v_f'`` by
@@ -187,9 +187,9 @@ def _rebase_solution(
     """
     tid = wp.tid()
     dof = dofs[tid]
-    s_new = body_share[tid]
-    dc = solution_body_share[tid] - s_new  # c_old - c_new
-    solution_body_share[tid] = s_new
+    c_new = coupling_coef[tid]
+    dc = solution_coupling_coef[tid] - c_new
+    solution_coupling_coef[tid] = c_new
     lambda_sum = wp.float32(0.0)
     v_shift = -dc * v_plus[dof.dynamic_row]
     if dof.friction_row >= 0:
@@ -378,10 +378,11 @@ class DynamicJointDecoupling:
         """Body share ``s`` of each decoupled DoF, updated whenever the dual problem is built."""
 
         self.coupling_coef: wp.array[wp.float32] | None = None
-        """Coupling coefficient ``c = s - 1`` of each decoupled DoF, updated with :attr:`body_share`."""
+        """Coupling coefficient ``c = s - 1`` of each decoupled DoF, computed as ``-d / (d + r)`` to keep
+        its precision when ``s`` is close to one, and updated with :attr:`body_share`."""
 
-        self.solution_body_share: wp.array[wp.float32] | None = None
-        """Body share of each decoupled DoF with which the solver's stored solution was computed,
+        self.solution_coupling_coef: wp.array[wp.float32] | None = None
+        """Coupling coefficient of each decoupled DoF with which the solver's stored solution was computed,
         updated by :meth:`rebase_solution`."""
 
         # If a model is provided, finalize the allocations
@@ -405,7 +406,7 @@ class DynamicJointDecoupling:
         self.dofs = None
         self.body_share = None
         self.coupling_coef = None
-        self.solution_body_share = None
+        self.solution_coupling_coef = None
 
         table = self._build_dof_table(model)
         if table is None:
@@ -415,7 +416,7 @@ class DynamicJointDecoupling:
             self.dofs = wp.array(table, dtype=DecoupledJointDof)
             self.body_share = wp.zeros(table.size, dtype=wp.float32)
             self.coupling_coef = wp.zeros(table.size, dtype=wp.float32)
-            self.solution_body_share = wp.zeros(table.size, dtype=wp.float32)
+            self.solution_coupling_coef = wp.zeros(table.size, dtype=wp.float32)
 
     @staticmethod
     def _build_dof_table(model: ModelKamino) -> np.ndarray | None:
@@ -583,12 +584,12 @@ class DynamicJointDecoupling:
 
     def rebase_solution(self, lambdas: wp.array[wp.float32], v_plus: wp.array[wp.float32]):
         """
-        Expresses a stored solution in the variables of the current body share, e.g. to warm-start from it.
+        Expresses a stored solution in the variables of the current coupling coefficient, e.g. to warm-start from it.
 
-        The body share changes with the Jacobian, the body inertias and the joint compliance, and the
-        solution is in the variables of the body share it was computed with, which
-        :attr:`solution_body_share` records, see :meth:`record_solution_body_share`. Rebasing records
-        the current body share, so a second call has no effect.
+        The coupling coefficient changes with the Jacobian, the body inertias and the joint compliance, and
+        the solution is in the variables of the coupling coefficient it was computed with, which
+        :attr:`solution_coupling_coef` records, see :meth:`record_solution_coupling_coef`. Rebasing records
+        the current coupling coefficient, so a second call has no effect.
 
         Args:
             lambdas: Unpreconditioned constraint impulses of the solution, modified in place.
@@ -597,14 +598,14 @@ class DynamicJointDecoupling:
         wp.launch(
             _rebase_solution,
             dim=self.num_dofs,
-            inputs=[self.dofs, self.body_share],
-            outputs=[self.solution_body_share, lambdas, v_plus],
+            inputs=[self.dofs, self.coupling_coef],
+            outputs=[self.solution_coupling_coef, lambdas, v_plus],
             device=self.device,
         )
 
-    def record_solution_body_share(self):
-        """Records the current body share as the one of a solution that was just computed in its variables."""
-        wp.copy(self.solution_body_share, self.body_share)
+    def record_solution_coupling_coef(self):
+        """Records the current coupling coefficient as the one of a solution that was just computed in its variables."""
+        wp.copy(self.solution_coupling_coef, self.coupling_coef)
 
     def recouple_impulses(
         self,
