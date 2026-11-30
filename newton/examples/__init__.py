@@ -963,6 +963,10 @@ def _raise_benchmark_priority(realtime=False):
 def init(parser=None):
     """Initialize Newton example components from parsed arguments.
 
+    Also prints the ``INFO`` records that the calling script logs through its
+    ``__main__`` logger, like :func:`newton.utils.setup_console_logging` but
+    without changing the console format.
+
     Args:
         parser: An argparse.ArgumentParser instance (should include arguments from
               create_parser()). If None, a default parser is created.
@@ -976,8 +980,11 @@ def init(parser=None):
     import warp as wp  # noqa: PLC0415
 
     import newton.viewer  # noqa: PLC0415
+    from newton._src.diagnostics import _enable_script_logging  # noqa: PLC0415
 
     _enable_example_deprecation_warnings()
+    # An example run as a script logs through the __main__ logger, whose INFO records are otherwise dropped.
+    _enable_script_logging()
 
     # parse args
     if parser is None:

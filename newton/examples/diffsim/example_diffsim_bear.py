@@ -20,6 +20,7 @@ Runs:
 - `python -m newton.examples diffsim_bear`
 """
 
+import logging
 import math
 import os
 
@@ -31,6 +32,8 @@ from pxr import Usd, UsdGeom
 import newton
 import newton.examples
 from newton.tests.unittest_utils import most
+
+logger = logging.getLogger(__name__)
 
 PHASE_COUNT = 8
 PHASE_STEP = (2.0 * math.pi) / PHASE_COUNT
@@ -287,7 +290,7 @@ class Example:
 
         loss = self.loss.numpy()
         if self.verbose:
-            print(f"Iteration {self.train_iter}: {loss}")
+            logger.info("Iteration %s: %s", self.train_iter, loss)
         self.loss_history.append(loss[0])
         self.viewer.log_scalar("/loss", loss[0])
 
