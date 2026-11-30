@@ -668,9 +668,9 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "simulation.bench_viewer.FastViewerGL.time_rendering_frame",
             "simulation.bench_mujoco.FastAllegro.track_p95_step_time",
             "simulation.bench_mujoco.FastAllegro.track_simulate",
-            "simulation.bench_sensor_camera.FastSensorCamera.time_render_color_depth",
-            "simulation.bench_sensor_camera.FastSensorCamera.time_render_depth_only",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.time_render_color_depth",
+            "simulation.bench_sensor_camera.FastSensorCamera.track_render_color_depth",
+            "simulation.bench_sensor_camera.FastSensorCamera.track_render_depth_only",
+            "simulation.bench_sensor_camera.FastSensorCameraPixel.track_render_color_depth",
             "simulation.bench_inverse_dynamics.FastInverseDynamics.time_eval_inverse_dynamics_force",
         )
         dashboard_benchmarks = (
@@ -690,9 +690,9 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "setup.bench_model.KpiInitializeSolver.track_initialize_solver",
             "simulation.bench_teleop_mujoco.TeleopMuJoCo.track_frame_overrun_pct",
             "simulation.bench_teleop_mujoco.FastTeleopMuJoCo.track_mean_loop_ms",
-            "simulation.bench_sensor_camera.FastSensorCamera.time_render_color_only",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.time_render_color_only",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.time_render_depth_only",
+            "simulation.bench_sensor_camera.FastSensorCamera.track_render_color_only",
+            "simulation.bench_sensor_camera.FastSensorCameraPixel.track_render_color_only",
+            "simulation.bench_sensor_camera.FastSensorCameraPixel.track_render_depth_only",
             "simulation.bench_actuators.ActuatorG1.time_step",
         )
 
@@ -757,7 +757,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
         self.assertFalse((ROOT / "asv-pr.conf.json").exists())
 
     def test_pr_camera_warmup_matches_selected_outputs(self):
-        """Limit camera outputs and fixed repeats to the PR gate."""
+        """Limit camera outputs to the PR gate."""
         prefix = "simulation.bench_sensor_camera.FastSensorCamera"
         full = {
             item["name"]: item for item in self._discover_benchmarks(pr_gate=False) if item["name"].startswith(prefix)
@@ -769,13 +769,11 @@ class TestSimulationBenchmarks(unittest.TestCase):
         self.assertEqual(
             set(gated),
             {
-                f"{prefix}.time_render_color_depth",
-                f"{prefix}.time_render_depth_only",
-                f"{prefix}Pixel.time_render_color_depth",
+                f"{prefix}.track_render_color_depth",
+                f"{prefix}.track_render_depth_only",
+                f"{prefix}Pixel.track_render_color_depth",
             },
         )
-        self.assertEqual({item["repeat"] for item in full.values()}, {0})
-        self.assertEqual({item["repeat"] for item in gated.values()}, {1})
 
         with patch.dict("os.environ", {"NEWTON_ASV_PR_GATE": "1"}):
             self.assertFalse(bench_sensor_camera._pr_gate_skips_output(True, True, ((True, True),)))

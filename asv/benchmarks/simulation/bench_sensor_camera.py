@@ -8,17 +8,19 @@ cabinet scene with tiled and pixel-priority rendering in CI. The other scene
 benchmarks cover varying visual complexity and are intended for hill-climbing
 renderer performance:
 
-- ``franka_cabinet``: Isaac Lab's Franka cabinet scene; the arm pulls the top drawer open and pushes it shut.
+- ``franka_cabinet``: Isaac Lab's Franka cabinet scene; the Panda pulls the top drawer open and pushes it shut.
 - ``quadruped``: an ANYmal D quadruped trotting in place while turning.
 - ``shapes_256``: 256 primitive shapes raining onto the ground and tumbling as they fall.
 - ``cloth``: a 32x32-vertex cloth (1,922 triangles) dropping onto a sphere and draping over it.
-- ``particles``: 1,000 particles poured layer by layer between two walls.
-- ``gaussians``: a Gaussian splat object (20,000 splats) picked up, carried and set down beside another.
+- ``particles``: a block of granular material collapsing onto a box and the ground.
+- ``gaussians``: the Panda picking up a rubber duck made of 20,000 Gaussian splats from a table and putting it down.
 
-Like MuJoCo Warp's replayed benchmark trajectories, every scene moves: one world's motion is
-recorded at setup, and each frame replays it into every world at a different phase, then refits
-the shape and particle BVHs and renders. Timings therefore include the per-frame refit and
-deformable sync that a moving scene pays, but no simulation.
+Like MuJoCo Warp's render benchmarks, which replay recorded task trajectories, every scene moves:
+one world's motion is recorded at setup, by keyframes or by simulating the cloth and the
+granular material, and each frame replays it into every world at a different phase. Only the
+shape and particle BVH refit and the render, including the deformable sync it performs, are
+timed. Replaying the motion and the simulation that recorded it are not, so physics changes
+do not move the rendering numbers.
 
 Each scene is described once as a :class:`ScenePreset` in :data:`SCENES` and is
 shared between the ASV benchmark classes and the preview generator, so
@@ -54,9 +56,11 @@ import newton.utils
 from newton import ShapeFlags
 from newton.sensors import SensorCamera
 
-ISAACGYM_ENVS_REPO_URL = "https://github.com/isaac-sim/IsaacGymEnvs.git"
-ISAACGYM_SEKTION_CABINET_FOLDER = "assets/urdf/sektion_cabinet_model"
-ISAACGYM_ENVS_COMMIT = "aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3"
+# newton-assets revision holding Isaac Lab's Sektion cabinet and Panda USDs (newton-physics/newton-assets#59).
+ISAACLAB_ASSETS_REF = "e14bec37474c0898b64383df12d635589383040c"
+
+SKY_COLOR = 0xFFFFA144
+"""Packed RGBA background: the sky blue of Newton's viewer."""
 
 # Renderer configuration applied to every scene benchmark. These are benchmark
 # settings, not library defaults: SAH builds a higher-quality shape BVH
@@ -68,19 +72,10 @@ RENDER_ORDER = SensorCamera.RenderOrder.TILED
 RENDER_TILE_WIDTH = 8
 RENDER_TILE_HEIGHT = 8
 
-# Arm "ready" pose facing the cabinet drawer, from Isaac Lab's
-# FrankaCabinetDirectEnvCfg (panda_joint* values mapped to the FR3 URDF names).
-_FRANKA_CABINET_ARM_POSE = {
-    "fr3_joint1": 1.157,
-    "fr3_joint2": -1.066,
-    "fr3_joint3": -0.155,
-    "fr3_joint4": -2.239,
-    "fr3_joint5": -1.841,
-    "fr3_joint6": 1.003,
-    "fr3_joint7": 0.469,
-    "fr3_finger_joint1": 0.035,
-    "fr3_finger_joint2": 0.035,
-}
+# Arm "ready" pose of Isaac Lab's Franka tasks [rad], from FrankaCabinetEnvCfg.
+_PANDA_READY = [1.157, -1.066, -0.155, -2.239, -1.841, 1.003, 0.469]
+_PANDA_FINGERS_OPEN = 0.04
+"""Finger joint position [m] with the gripper open."""
 
 # Nominal standing configuration, from Isaac Lab's ANYmal locomotion configs.
 _ANYMAL_STANDING_POSE = {
@@ -111,7 +106,7 @@ _MANY_SHAPES_COLORS = (
 def _set_joint_positions(builder: newton.ModelBuilder, joint_positions: dict[str, float]) -> None:
     """Set initial positions of single-DOF joints by joint name.
 
-    Importers produce hierarchical labels like ``"fr3/fr3_joint1"``, so names
+    Importers produce hierarchical labels like ``"/panda/panda_joint1"``, so names
     are matched against the last path component of each joint label.
     """
     remaining = dict(joint_positions)
@@ -148,33 +143,41 @@ def _build_quadruped() -> newton.ModelBuilder:
     return builder
 
 
+def _add_panda(builder: newton.ModelBuilder, xform: wp.transform) -> None:
+    """Add Isaac Lab's Panda at ``xform`` in its ready pose."""
+    builder.add_usd(
+        str(newton.utils.download_asset("franka_emika_panda", ref=ISAACLAB_ASSETS_REF) / "usd/panda_instanceable.usd"),
+        xform=xform,
+        floating=False,
+        hide_collision_shapes=True,
+    )
+    _set_joint_positions(
+        builder,
+        {
+            **{f"panda_joint{i + 1}": value for i, value in enumerate(_PANDA_READY)},
+            "panda_finger_joint1": _PANDA_FINGERS_OPEN,
+            "panda_finger_joint2": _PANDA_FINGERS_OPEN,
+        },
+    )
+
+
 def _build_franka_cabinet() -> newton.ModelBuilder:
     """Isaac Lab's Franka cabinet (open-drawer) scene.
 
-    Layout follows FrankaCabinetDirectEnvCfg: the Sektion cabinet sits at the
-    origin raised 0.4 m, with the arm 1 m away rotated to face the drawers.
-    The cabinet URDF comes from IsaacGymEnvs (Isaac Lab itself references a
-    Nucleus-hosted USD of the same asset).
+    Layout follows FrankaCabinetEnvCfg, with its Sektion cabinet and Panda USDs: the cabinet
+    sits at the origin raised 0.4 m, with the arm 1 m away rotated to face the drawers.
     """
-    cabinet_folder = newton.examples.download_external_git_folder(
-        ISAACGYM_ENVS_REPO_URL,
-        ISAACGYM_SEKTION_CABINET_FOLDER,
-        ref=ISAACGYM_ENVS_COMMIT,
-    )
     builder = newton.ModelBuilder()
-    builder.add_urdf(
-        cabinet_folder / "urdf" / "sektion_cabinet_2.urdf",
+    builder.add_usd(
+        str(
+            newton.utils.download_asset("sektion_cabinet", ref=ISAACLAB_ASSETS_REF)
+            / "usd/sektion_cabinet_instanceable.usd"
+        ),
         xform=wp.transform(wp.vec3(0.0, 0.0, 0.4), wp.quat_identity()),
         floating=False,
-        joint_damping_mode="passive",
+        hide_collision_shapes=True,
     )
-    builder.add_urdf(
-        newton.utils.download_asset("franka_emika_panda") / "urdf/fr3_franka_hand.urdf",
-        xform=wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi)),
-        floating=False,
-        joint_damping_mode="passive",
-    )
-    _set_joint_positions(builder, _FRANKA_CABINET_ARM_POSE)
+    _add_panda(builder, wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi)))
     return builder
 
 
@@ -211,19 +214,25 @@ def _build_shapes_256() -> newton.ModelBuilder:
 
 
 _CLOTH_VERTICES = 32
-_PARTICLE_CLOUD_SIDE = 10
+_GRANULAR_EXTENT = 0.6
+"""Side of the cube of granular material [m]."""
+_GRANULAR_VOXEL_SIZE = 0.05
+"""MPM grid spacing [m]; one particle per cell along each axis."""
 _GAUSSIAN_SPLATS = 20000
+_DUCK_SCALE = 1.25
+"""Scale of the rubber duck, which is 6.2 cm long at scale 1."""
+_TABLE_HEIGHT = 0.4
 
 
 def _build_cloth() -> newton.ModelBuilder:
-    """A 32x32-vertex cloth draped over a sphere."""
+    """A 32x32-vertex cloth held flat above a sphere, set up for the VBD solver like the cloth examples."""
     builder = newton.ModelBuilder()
     builder.add_shape_sphere(
         -1, xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()), radius=0.45, color=(0.27, 0.47, 0.67)
     )
     cell = 1.6 / (_CLOTH_VERTICES - 1)
     builder.add_cloth_grid(
-        pos=wp.vec3(-0.8, -0.8, 1.0),
+        pos=wp.vec3(-0.8, -0.8, 1.3),
         rot=wp.quat_identity(),
         vel=wp.vec3(0.0),
         dim_x=_CLOTH_VERTICES - 1,
@@ -231,72 +240,133 @@ def _build_cloth() -> newton.ModelBuilder:
         cell_x=cell,
         cell_y=cell,
         mass=0.01,
+        tri_ke=1.0e4,
+        tri_ka=1.0e4,
+        tri_kd=1.0e1,
+        edge_ke=1.0,
+        particle_radius=0.02,
         color=(0.93, 0.40, 0.47),
     )
-    # Rest on the draped profile; the motion drops the cloth onto it.
-    for i, q in enumerate(builder.particle_q):
-        x, y = float(q[0]), float(q[1])
-        builder.particle_q[i] = (x, y, 0.55 + 0.45 * math.exp(-2.5 * (x * x + y * y)))
     return builder
 
 
 def _build_particles() -> newton.ModelBuilder:
-    """A 10x10x10 pile of particles between two walls."""
+    """A cube of granular material above a box collider, like ``example_mpm_granular`` at a third of its size."""
+    from newton.solvers import SolverImplicitMPM  # noqa: PLC0415
+
     builder = newton.ModelBuilder()
-    for y in (0.62, -0.62):
-        builder.add_shape_box(
-            -1,
-            xform=wp.transform(wp.vec3(0.0, y, 0.3), wp.quat_identity()),
-            hx=0.6,
-            hy=0.02,
-            hz=0.3,
-            color=(0.6, 0.6, 0.65),
-        )
-    rng = np.random.default_rng(1234)
-    spacing = 1.0 / _PARTICLE_CLOUD_SIDE
-    for iz, iy, ix in np.ndindex((_PARTICLE_CLOUD_SIDE,) * 3):
-        jitter = rng.uniform(-0.2, 0.2, 3) * spacing
-        position = (np.array([ix - 4.5, iy - 4.5, 0.0]) * spacing + [0.0, 0.0, 0.1 + iz * spacing] + jitter).tolist()
-        builder.add_particle(wp.vec3(*position), wp.vec3(0.0), 0.01, radius=0.04)
+    SolverImplicitMPM.register_custom_attributes(builder)
+    cells = round(_GRANULAR_EXTENT / _GRANULAR_VOXEL_SIZE)
+    builder.add_particle_grid(
+        pos=wp.vec3(-0.5 * _GRANULAR_EXTENT, -0.5 * _GRANULAR_EXTENT, 0.45),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=cells + 1,
+        dim_y=cells + 1,
+        dim_z=cells + 1,
+        cell_x=_GRANULAR_VOXEL_SIZE,
+        cell_y=_GRANULAR_VOXEL_SIZE,
+        cell_z=_GRANULAR_VOXEL_SIZE,
+        mass=1000.0 * _GRANULAR_VOXEL_SIZE**3,
+        jitter=_GRANULAR_VOXEL_SIZE,
+        radius_mean=0.5 * _GRANULAR_VOXEL_SIZE,
+    )
+    builder.add_shape_box(
+        -1,
+        xform=wp.transform(wp.vec3(0.225, 0.0, 0.24), wp.quat_identity()),
+        hx=0.15,
+        hy=0.6,
+        hz=0.24,
+        cfg=newton.ModelBuilder.ShapeConfig(mu=0.1),
+        color=(0.6, 0.6, 0.65),
+    )
     return builder
 
 
-def _splat_shell(seed: int, radii: tuple[float, float, float], color: tuple[float, float, float]) -> newton.Gaussian:
-    """Splats scattered over an ellipsoid shell, like a scanned object's surface."""
-    rng = np.random.default_rng(seed)
-    directions = rng.normal(size=(_GAUSSIAN_SPLATS, 3))
-    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
-    positions = directions * np.asarray(radii) * rng.uniform(0.97, 1.03, (_GAUSSIAN_SPLATS, 1))
-    rotations = rng.normal(size=(_GAUSSIAN_SPLATS, 4))
-    rotations /= np.linalg.norm(rotations, axis=1, keepdims=True)
-    # Degree-0 coefficients giving ``color`` with some variation.
-    dc = (np.asarray(color) + rng.uniform(-0.1, 0.1, (_GAUSSIAN_SPLATS, 3)) - 0.5) / 0.28209479177387814
+def _duck_splats() -> newton.Gaussian:
+    """The newton-assets rubber duck as Gaussian splats lying flat on its surface, like a scanned object."""
+    from pxr import Usd, UsdGeom  # noqa: PLC0415
+
+    stage = Usd.Stage.Open(str(newton.utils.download_asset("manipulation_objects/rubber_duck") / "model.usda"))
+    mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/root/Model/SurfaceMesh"))
+    to_world = UsdGeom.Xformable(mesh.GetPrim()).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+    points = _DUCK_SCALE * np.array([to_world.Transform(p) for p in mesh.GetPointsAttr().Get()])
+    triangles = points[np.asarray(mesh.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)]
+
+    # Sample the surface uniformly by area.
+    rng = np.random.default_rng(1)
+    cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    area = 0.5 * np.linalg.norm(cross, axis=1)
+    faces = rng.choice(len(triangles), _GAUSSIAN_SPLATS, p=area / area.sum())
+    u, v = rng.random((2, _GAUSSIAN_SPLATS))
+    flip = u + v > 1.0
+    u[flip], v[flip] = 1.0 - u[flip], 1.0 - v[flip]
+    corners = triangles[faces]
+    positions = (
+        corners[:, 0] + u[:, None] * (corners[:, 1] - corners[:, 0]) + v[:, None] * (corners[:, 2] - corners[:, 0])
+    )
+
+    # Flat splats: rotate each one's thin z axis onto its face normal.
+    normals = cross[faces] / np.linalg.norm(cross[faces], axis=1, keepdims=True)
+    half = normals + np.array([0.0, 0.0, 1.0])
+    half /= np.maximum(np.linalg.norm(half, axis=1, keepdims=True), 1.0e-6)
+    rotations = np.concatenate([np.cross([0.0, 0.0, 1.0], half), np.sum(half * [0.0, 0.0, 1.0], 1, keepdims=True)], 1)
+    rotations[normals[:, 2] < -0.999] = [1.0, 0.0, 0.0, 0.0]
+    radius = 1.2 * math.sqrt(area.sum() / _GAUSSIAN_SPLATS)
+
+    # A yellow duck with an orange bill on the front (-y) of its head.
+    head = positions[:, 2] > positions[:, 2].min() + 0.5 * np.ptp(positions[:, 2])
+    head_z, head_y = positions[head, 2], positions[head, 1]
+    beak = (
+        head
+        & (positions[:, 1] < head_y.min() + 0.3 * np.ptp(head_y))
+        & (positions[:, 2] > head_z.min() + 0.1 * np.ptp(head_z))
+        & (positions[:, 2] < head_z.min() + 0.55 * np.ptp(head_z))
+    )
+    color = np.where(beak[:, None], [0.95, 0.45, 0.1], [0.98, 0.82, 0.15]) + rng.uniform(
+        -0.04, 0.04, (_GAUSSIAN_SPLATS, 3)
+    )
     return newton.Gaussian(
         positions=positions.astype(np.float32),
         rotations=rotations.astype(np.float32),
-        scales=rng.uniform(0.008, 0.025, (_GAUSSIAN_SPLATS, 3)).astype(np.float32),
-        opacities=rng.uniform(0.3, 0.9, _GAUSSIAN_SPLATS).astype(np.float32),
-        sh_coeffs=dc.astype(np.float32),
+        scales=np.tile([radius, radius, 0.2 * radius], (_GAUSSIAN_SPLATS, 1)).astype(np.float32),
+        opacities=np.full(_GAUSSIAN_SPLATS, 0.95, dtype=np.float32),
+        # Degree-0 spherical harmonics coefficients of ``color``.
+        sh_coeffs=((color - 0.5) / 0.28209479177387814).astype(np.float32),
     )
 
 
 def _build_gaussians() -> newton.ModelBuilder:
-    """A Gaussian splat object on a free body beside a resting one and a box."""
+    """Isaac Lab's Panda at a table, beside a rubber duck made of Gaussian splats."""
     builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.4), wp.quat_identity()))
-    builder.add_shape_gaussian(body, gaussian=_splat_shell(1, (0.35, 0.35, 0.35), (0.85, 0.55, 0.3)))
-    builder.add_shape_gaussian(
+    builder.add_shape_box(
         -1,
-        xform=wp.transform(wp.vec3(0.25, -0.35, 0.3), wp.quat_identity()),
-        gaussian=_splat_shell(2, (0.3, 0.2, 0.25), (0.3, 0.6, 0.85)),
+        xform=wp.transform(wp.vec3(0.45, 0.0, 0.5 * _TABLE_HEIGHT), wp.quat_identity()),
+        hx=0.5,
+        hy=0.55,
+        hz=0.5 * _TABLE_HEIGHT,
+        color=(0.62, 0.45, 0.3),
     )
-    builder.add_shape_box(-1, xform=wp.transform(wp.vec3(-0.6, 0.5, 0.25), wp.quat_identity()), hx=0.2, hy=0.2, hz=0.25)
+    _add_panda(builder, wp.transform(wp.vec3(0.0, 0.0, _TABLE_HEIGHT), wp.quat_identity()))
+    duck = builder.add_body(xform=wp.transform(wp.vec3(*_DUCK_PICK, _DUCK_HEIGHT), wp.quat_identity()), label="duck")
+    builder.add_shape_gaussian(duck, gaussian=_duck_splats())
     return builder
 
 
-# A motion maps a one-world model and a loop phase in [0, 1) to that world's joint and
-# particle coordinates (``None`` where the world has none), which become body and particle poses.
-Motion = Callable[[newton.Model, float], tuple[np.ndarray | None, np.ndarray | None]]
+# A motion maps a one-world model and a loop phase in [0, 1) to that world's joint
+# coordinates, which become body poses.
+Motion = Callable[[newton.Model, float], np.ndarray]
+
+# A recorder records one world's motion over a loop of MOTION_FRAME_COUNT frames, from the
+# scene's builder: body poses ``[frame, body, 7]`` and particle positions ``[frame, particle, 3]``,
+# ``None`` where the world has none.
+Recorder = Callable[[newton.ModelBuilder], tuple[np.ndarray | None, np.ndarray | None]]
+
+MOTION_FRAME_COUNT = 120
+"""Frames in one loop of a scene's motion."""
+
+MOTION_FPS = 60.0
+"""Frame rate [Hz] at which the simulated motions are recorded."""
 
 
 def _keyframes(t: float, times: list[float], values: list[list[float]]) -> np.ndarray:
@@ -327,41 +397,44 @@ def _fall(t: np.ndarray, start: np.ndarray, duration: float) -> np.ndarray:
 
 # Arm joint values [rad] from inverse kinematics on the hand's TCP: hovering in front of the
 # top drawer handle, then holding the handle with the drawer opened by 0, 0.1, 0.2 and 0.3 m.
-_FRANKA_PREGRASP = [1.677, -1.416, -0.747, -2.199, -2.141, 2.066, 0.187]
-_FRANKA_PULL = [
-    [1.939, -1.331, -0.946, -1.829, -2.271, 2.207, 0.132],
-    [1.728, -1.390, -0.798, -2.123, -2.177, 2.100, 0.182],
-    [1.565, -1.475, -0.620, -2.352, -2.033, 2.001, 0.192],
-    [1.451, -1.577, -0.405, -2.517, -1.834, 1.902, 0.174],
+_PANDA_PREGRASP = [1.695, -1.393, -0.777, -2.158, -2.156, 2.093, 0.19]
+_PANDA_PULL = [
+    [1.945, -1.318, -0.959, -1.807, -2.268, 2.223, 0.135],
+    [1.729, -1.375, -0.811, -2.106, -2.178, 2.116, 0.187],
+    [1.561, -1.46, -0.634, -2.339, -2.037, 2.019, 0.198],
+    [1.443, -1.565, -0.421, -2.508, -1.842, 1.921, 0.179],
 ]
 
 
-def _franka_cabinet_motion(model: newton.Model, t: float) -> tuple[np.ndarray | None, np.ndarray | None]:
+def _set_panda(q: np.ndarray, coords: dict[str, int], arm: list[float] | np.ndarray, fingers: float) -> None:
+    q[[coords[f"panda_joint{i}"] for i in range(1, 8)]] = arm
+    q[[coords["panda_finger_joint1"], coords["panda_finger_joint2"]]] = fingers
+
+
+def _franka_cabinet_motion(model: newton.Model, t: float) -> np.ndarray:
     """Reach the top drawer, grasp it, pull it open, push it shut, release and return."""
-    ready = [_FRANKA_CABINET_ARM_POSE[f"fr3_joint{i}"] for i in range(1, 8)]
-    opened, closed = 0.04, 0.012
+    opened, closed = _PANDA_FINGERS_OPEN, 0.012
     # Columns: drawer opening [m], seven arm joints [rad], finger opening [m].
     frames = [
-        (0.00, 0.0, ready, 0.035),
-        (0.14, 0.0, _FRANKA_PREGRASP, opened),
-        (0.22, 0.0, _FRANKA_PULL[0], opened),
-        (0.28, 0.0, _FRANKA_PULL[0], closed),
-        *((0.28 + 0.08 * k, 0.1 * k, _FRANKA_PULL[k], closed) for k in (1, 2, 3)),
-        *((0.60 + 0.08 * k, 0.1 * (3 - k), _FRANKA_PULL[3 - k], closed) for k in (1, 2, 3)),
-        (0.90, 0.0, _FRANKA_PULL[0], opened),
-        (0.95, 0.0, _FRANKA_PREGRASP, opened),
-        (1.00, 0.0, ready, 0.035),
+        (0.00, 0.0, _PANDA_READY, opened),
+        (0.14, 0.0, _PANDA_PREGRASP, opened),
+        (0.22, 0.0, _PANDA_PULL[0], opened),
+        (0.28, 0.0, _PANDA_PULL[0], closed),
+        *((0.28 + 0.08 * k, 0.1 * k, _PANDA_PULL[k], closed) for k in (1, 2, 3)),
+        *((0.60 + 0.08 * k, 0.1 * (3 - k), _PANDA_PULL[3 - k], closed) for k in (1, 2, 3)),
+        (0.90, 0.0, _PANDA_PULL[0], opened),
+        (0.95, 0.0, _PANDA_PREGRASP, opened),
+        (1.00, 0.0, _PANDA_READY, opened),
     ]
-    drawer, *arm, finger = _keyframes(t, [f[0] for f in frames], [[f[1], *f[2], f[3]] for f in frames])
+    drawer, *arm, fingers = _keyframes(t, [f[0] for f in frames], [[f[1], *f[2], f[3]] for f in frames])
     coords = _joint_coordinates(model)
     q = model.joint_q.numpy()
     q[coords["drawer_top_joint"]] = drawer
-    q[[coords[f"fr3_joint{i}"] for i in range(1, 8)]] = arm
-    q[[coords["fr3_finger_joint1"], coords["fr3_finger_joint2"]]] = finger
-    return q, None
+    _set_panda(q, coords, arm, fingers)
+    return q
 
 
-def _quadruped_motion(model: newton.Model, t: float) -> tuple[np.ndarray | None, np.ndarray | None]:
+def _quadruped_motion(model: newton.Model, t: float) -> np.ndarray:
     """Trot in place, diagonal leg pairs swinging in turn, while turning once per loop."""
     coords = _joint_coordinates(model)
     q = model.joint_q.numpy()
@@ -374,10 +447,10 @@ def _quadruped_motion(model: newton.Model, t: float) -> tuple[np.ndarray | None,
         # Flex the hip and knee to lift the foot; hind legs bend the opposite way.
         q[coords[f"{leg}_HFE"]] = _ANYMAL_STANDING_POSE[f"{leg}_HFE"] + side * 0.35 * swing
         q[coords[f"{leg}_KFE"]] = _ANYMAL_STANDING_POSE[f"{leg}_KFE"] - side * 0.7 * swing
-    return q, None
+    return q
 
 
-def _shapes_256_motion(model: newton.Model, t: float) -> tuple[np.ndarray | None, np.ndarray | None]:
+def _shapes_256_motion(model: newton.Model, t: float) -> np.ndarray:
     """Rain every shape onto the ground from 3 m, tumbling about its own axis until it lands."""
     rng = np.random.default_rng(7)
     start = rng.uniform(0.0, 0.6, _MANY_SHAPES_COUNT)
@@ -388,46 +461,145 @@ def _shapes_256_motion(model: newton.Model, t: float) -> tuple[np.ndarray | None
     q[:, 2] += 3.0 * fall
     angle = 6.0 * fall[:, None]
     q[:, 3:] = _quat_multiply(np.concatenate([axes * np.sin(0.5 * angle), np.cos(0.5 * angle)], 1), q[:, 3:])
-    return q.reshape(-1), None
+    return q.reshape(-1)
 
 
-def _cloth_motion(model: newton.Model, t: float) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Drop the cloth flat onto the sphere, let it drape over it, then lift it off again."""
-    draped = model.particle_q.numpy()
-    lift = np.clip(1.6 * abs(2.0 * t - 1.0) - 0.3, 0.0, 1.0)
-    draped[:, 2] = np.maximum(draped[:, 2], 0.55 + 0.6 * lift)
-    return None, draped
+# The duck is picked at _DUCK_PICK and put down at _DUCK_PLACE [m] on the table.
+_DUCK_PICK = (0.5, -0.22)
+_DUCK_PLACE = (0.5, 0.22)
+_DUCK_HEIGHT = _TABLE_HEIGHT + _DUCK_SCALE * 0.04
+"""Height of the duck's center [m] when it rests on the table."""
+
+# Arm joint values [rad] of Isaac Lab's lift task home pose, and from inverse kinematics on the
+# hand's TCP pointing down: 0.18 m above the duck at its pick and place poses, and grasping it there.
+_PANDA_HOME = [0.0, -0.569, 0.0, -2.81, 0.0, 3.037, 0.741]
+_PANDA_ABOVE_PICK = [-0.371, 0.116, -0.044, -2.192, 0.007, 2.308, 0.366]
+_PANDA_AT_PICK = [-0.357, 0.489, -0.052, -2.216, 0.057, 2.704, 0.33]
+_PANDA_ABOVE_PLACE = [0.371, 0.116, 0.044, -2.192, -0.007, 2.308, -0.366]
+_PANDA_AT_PLACE = [0.357, 0.489, 0.052, -2.216, -0.057, 2.704, -0.33]
 
 
-def _particles_motion(model: newton.Model, t: float) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Pour the pile in from above layer by layer, bottom layer first."""
-    q = model.particle_q.numpy()
-    layer = np.arange(len(q)) // _PARTICLE_CLOUD_SIDE**2
-    q[:, 2] += 1.5 * _fall(t, 0.07 * layer, 0.2)
-    return None, q
+def _hand_pose(model: newton.Model, q: np.ndarray) -> np.ndarray:
+    state = model.state()
+    newton.eval_fk(model, wp.array(q, dtype=wp.float32, device=model.device), model.joint_qd, state)
+    hand = next(i for i, label in enumerate(model.body_label) if label.endswith("panda_hand"))
+    return state.body_q.numpy()[hand]
 
 
-def _gaussians_motion(model: newton.Model, t: float) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Pick the splat object up, carry it toward the camera, set it down and bring it back."""
-    # Columns: x, y, z [m] and yaw [rad] of the carried object.
-    x, y, z, yaw = _keyframes(
-        t,
-        [0.0, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0],
-        [
-            [0.0, 0.0, 0.4, 0.0],
-            [0.0, 0.0, 0.4, 0.0],
-            [0.0, 0.0, 0.8, 0.0],
-            [0.35, 0.45, 0.8, 1.6],
-            [0.35, 0.45, 0.4, 1.6],
-            [0.35, 0.45, 0.4, 1.6],
-            [0.35, 0.45, 0.8, 1.6],
-            [0.0, 0.0, 0.8, 0.0],
-            [0.0, 0.0, 0.4, 0.0],
-        ],
-    )
+def _gaussians_motion(model: newton.Model, t: float) -> np.ndarray:
+    """Pick the splat duck up, put it down turned at the other end of the table, then bring it back."""
+    opened, closed = _PANDA_FINGERS_OPEN, 0.033
+    # Each half loop carries the duck from ``src`` to ``dst``. Columns: phase in the half loop,
+    # arm joints [rad], finger opening [m].
+    half = 0 if t < 0.5 else 1
+    src, dst = ((_PANDA_ABOVE_PICK, _PANDA_AT_PICK), (_PANDA_ABOVE_PLACE, _PANDA_AT_PLACE))[:: 1 - 2 * half]
+    frames = [
+        (0.00, _PANDA_HOME, opened),
+        (0.12, src[0], opened),
+        (0.24, src[1], opened),
+        (0.32, src[1], closed),
+        (0.46, src[0], closed),
+        (0.62, dst[0], closed),
+        (0.74, dst[1], closed),
+        (0.82, dst[1], opened),
+        (0.94, dst[0], opened),
+        (1.00, _PANDA_HOME, opened),
+    ]
+    phase = 2.0 * t - half
+    *arm, fingers = _keyframes(phase, [f[0] for f in frames], [[*f[1], f[2]] for f in frames])
+    coords = _joint_coordinates(model)
     q = model.joint_q.numpy()
-    q[:7] = [x, y, z, *_quat_about_z(yaw)]
-    return q, None
+    _set_panda(q, coords, arm, fingers)
+
+    # The duck rides in the closed hand and stays where the hand puts it, so it rests where
+    # the first half loop put it down at the start of the second one.
+    def carried(duck: wp.transform, grasp: list[float], hand: list[float] | np.ndarray) -> wp.transform:
+        held = wp.transform_multiply(
+            wp.transform_inverse(wp.transform(*_hand_pose(model, _with_arm(q, coords, grasp)))), duck
+        )
+        return wp.transform_multiply(wp.transform(*_hand_pose(model, _with_arm(q, coords, hand))), held)
+
+    duck = wp.transform(wp.vec3(*_DUCK_PICK, _DUCK_HEIGHT), wp.quat_identity())
+    if half:
+        duck = carried(duck, _PANDA_AT_PICK, _PANDA_AT_PLACE)
+    if phase >= 0.32:
+        duck = carried(duck, src[1], dst[1] if phase >= 0.74 else arm)
+    q[coords["duck_free_joint"] : coords["duck_free_joint"] + 7] = list(duck)
+    return q
+
+
+def _with_arm(q: np.ndarray, coords: dict[str, int], arm: list[float] | np.ndarray) -> np.ndarray:
+    q = q.copy()
+    q[[coords[f"panda_joint{i}"] for i in range(1, 8)]] = arm
+    return q
+
+
+def keyframed(motion: Motion) -> Recorder:
+    """Record a joint-space ``motion`` by evaluating forward kinematics at each frame."""
+
+    def record(world: newton.ModelBuilder) -> tuple[np.ndarray | None, np.ndarray | None]:
+        model = world.finalize()
+        state = model.state()
+        body_q = []
+        for frame in range(MOTION_FRAME_COUNT):
+            joint_q = motion(model, frame / MOTION_FRAME_COUNT)
+            newton.eval_fk(model, wp.array(joint_q, dtype=wp.float32, device=model.device), model.joint_qd, state)
+            body_q.append(state.body_q.numpy())
+        return np.stack(body_q), None
+
+    return record
+
+
+def _simulate_cloth(world: newton.ModelBuilder) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Drop the cloth onto the sphere with the VBD solver, as in the cloth examples, and let it drape."""
+    world.add_ground_plane()
+    world.color(include_bending=True)
+    model = world.finalize()
+    model.soft_contact_ke = 1.0e2
+    model.soft_contact_kd = 1.0e2
+    model.soft_contact_mu = 1.0
+    solver = newton.solvers.SolverVBD(model, iterations=10)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    substeps = 10
+    dt = 1.0 / (MOTION_FPS * substeps)
+    frames = []
+    for _ in range(MOTION_FRAME_COUNT):
+        frames.append(state_0.particle_q.numpy())
+        for _ in range(substeps):
+            state_0.clear_forces()
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, dt)
+            state_0, state_1 = state_1, state_0
+    return None, np.stack(frames)
+
+
+def _simulate_granular(world: newton.ModelBuilder) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Collapse the granular cube onto the box and the ground with the implicit MPM solver.
+
+    Material and solver settings follow ``example_mpm_granular``'s defaults.
+    """
+    from newton.solvers import SolverImplicitMPM  # noqa: PLC0415
+
+    world.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5))
+    model = world.finalize()
+    model.set_gravity((0.0, 0.0, -10.0))
+    model.mpm.friction.fill_(0.68)
+    model.mpm.yield_pressure.fill_(1.0e12)
+    config = SolverImplicitMPM.Config()
+    config.voxel_size = _GRANULAR_VOXEL_SIZE
+    config.air_drag = 1.0
+    solver = SolverImplicitMPM(model, config=config)
+    state_0, state_1 = model.state(), model.state()
+    dt = 1.0 / MOTION_FPS
+    frames = []
+    for _ in range(MOTION_FRAME_COUNT):
+        frames.append(state_0.particle_q.numpy())
+        solver.step(state_0, state_1, None, None, dt)
+        solver.project_outside(state_1, state_1, dt)
+        state_0, state_1 = state_1, state_0
+    return None, np.stack(frames)
 
 
 @dataclass(frozen=True)
@@ -437,8 +609,8 @@ class ScenePreset:
     build: Callable[[], newton.ModelBuilder]
     """Builds a ModelBuilder holding a single world of scene content."""
 
-    motion: Motion
-    """The scene's looping task motion."""
+    record: Recorder
+    """Records the scene's looping task motion from a fresh :attr:`build`."""
 
     camera_eye: tuple[float, float, float]
     """Camera position [m]."""
@@ -452,26 +624,30 @@ class ScenePreset:
 
 SCENES: dict[str, ScenePreset] = {
     "quadruped": ScenePreset(
-        _build_quadruped, _quadruped_motion, camera_eye=(2.2, 2.2, 1.1), camera_target=(0.0, 0.0, 0.45)
+        _build_quadruped, keyframed(_quadruped_motion), camera_eye=(2.2, 2.2, 1.1), camera_target=(0.0, 0.0, 0.45)
     ),
     # Light comes from the camera-facing upper-front octant so it lands on the
     # cabinet drawers (which face +x) and top, both visible to the camera.
     "franka_cabinet": ScenePreset(
         _build_franka_cabinet,
-        _franka_cabinet_motion,
+        keyframed(_franka_cabinet_motion),
         camera_eye=(2.4, 1.8, 1.3),
         camera_target=(0.4, 0.0, 0.5),
         light_direction=(-1.0, -0.4, -0.45),
     ),
     "shapes_256": ScenePreset(
-        _build_shapes_256, _shapes_256_motion, camera_eye=(9.0, 9.0, 6.0), camera_target=(0.0, 0.0, 0.0)
+        _build_shapes_256, keyframed(_shapes_256_motion), camera_eye=(9.0, 9.0, 6.0), camera_target=(0.0, 0.0, 0.0)
     ),
-    "cloth": ScenePreset(_build_cloth, _cloth_motion, camera_eye=(2.0, 1.6, 1.6), camera_target=(0.0, 0.0, 0.5)),
+    "cloth": ScenePreset(_build_cloth, _simulate_cloth, camera_eye=(2.0, 1.6, 1.6), camera_target=(0.0, 0.0, 0.5)),
     "particles": ScenePreset(
-        _build_particles, _particles_motion, camera_eye=(1.8, 1.4, 1.3), camera_target=(0.0, 0.0, 0.4)
+        _build_particles, _simulate_granular, camera_eye=(1.6, -1.4, 1.2), camera_target=(0.0, 0.0, 0.3)
     ),
     "gaussians": ScenePreset(
-        _build_gaussians, _gaussians_motion, camera_eye=(2.0, 1.6, 1.2), camera_target=(0.0, 0.0, 0.35)
+        _build_gaussians,
+        keyframed(_gaussians_motion),
+        camera_eye=(1.35, -0.85, 1.0),
+        camera_target=(0.35, 0.0, 0.5),
+        light_direction=(-0.6, -0.4, -1.0),
     ),
 }
 
@@ -492,9 +668,6 @@ def _look_at_transform(
     return wp.transformf(wp.vec3f(*eye), wp.quat_from_matrix(wp.mat33f(rotation.flatten())))
 
 
-MOTION_FRAME_COUNT = 120
-"""Frames in one loop of a scene's motion."""
-
 WORLD_PHASE_STRIDE = 37
 """Frames between the motion phases of neighboring worlds, so worlds show different poses."""
 
@@ -507,23 +680,13 @@ def replay_motion(frames: wp.array2d[Any], frame: wp.int32, out: wp.array[Any]):
     out[i] = frames[(frame + world * WORLD_PHASE_STRIDE) % frames.shape[0], index]
 
 
-def record_motion(
-    world: newton.ModelBuilder, motion: Motion, device: wp.DeviceLike
-) -> tuple[wp.array | None, wp.array | None]:
-    """Record one world's body and particle poses over a loop of ``motion``; ``None`` where it has none."""
-    model = world.finalize(device=device)
-    state = model.state()
-    body_q, particle_q = [], []
-    for frame in range(MOTION_FRAME_COUNT):
-        joint_q, particles = motion(model, frame / MOTION_FRAME_COUNT)
-        if model.body_count:
-            newton.eval_fk(model, wp.array(joint_q, dtype=wp.float32, device=device), model.joint_qd, state)
-            body_q.append(state.body_q.numpy())
-        if model.particle_count:
-            particle_q.append(particles)
+def record_motion(preset: ScenePreset, device: wp.DeviceLike) -> tuple[wp.array | None, wp.array | None]:
+    """Record one world's body and particle poses over a loop; ``None`` where it has none."""
+    with wp.ScopedDevice(device):
+        frames = preset.record(preset.build())
     return tuple(
-        wp.array(np.stack(frames), dtype=dtype, device=device) if frames else None
-        for frames, dtype in ((body_q, wp.transformf), (particle_q, wp.vec3f))
+        wp.array(f, dtype=dtype, device=device) if f is not None else None
+        for f, dtype in zip(frames, (wp.transformf, wp.vec3f), strict=True)
     )
 
 
@@ -548,22 +711,24 @@ class SceneRig:
         scene = newton.ModelBuilder()
         scene.default_bvh_cfg.mesh_constructor = "cubql"
         scene.replicate(world, world_count)
-        scene.add_ground_plane(color=(0.6, 0.6, 0.6))
+        ground = scene.add_ground_plane(color=(0.6, 0.6, 0.6))
 
-        self.body_frames, self.particle_frames = record_motion(world, preset.motion, wp.get_device())
+        self.body_frames, self.particle_frames = record_motion(preset, wp.get_device())
         self.model = scene.finalize()
         self.state = self.model.state()
         self.backend = backend
 
         light_direction = wp.vec3f(*preset.light_direction) if preset.light_direction is not None else None
-        self.sensor = SensorCamera(self.model, backend=backend)
+        self.sensor = SensorCamera(
+            self.model, backend=backend, default_clear_data=SensorCamera.ClearData(clear_color=SKY_COLOR)
+        )
         self.sensor.create_default_light(enable_shadows=True, direction=light_direction)
-        # Scenes whose assets author textures (the ANYmal USD) render them. The checkerboard
-        # replaces every shape's texture, so it only goes on scenes without any.
+        # The ground shows a checkerboard, as in Newton's viewer. The checkerboard clears every other
+        # shape's texture, so scenes whose assets author textures (the ANYmal USD) keep a plain ground.
         if not any(
             isinstance(source, newton.Mesh) and source.texture is not None for source in self.model.shape_source
         ):
-            self.sensor.assign_checkerboard_material(shape_indices=np.arange(self.model.shape_count, dtype=np.int32))
+            self.sensor.assign_checkerboard_material(shape_indices=[ground])
         self.sensor.default_render_config.render_order = render_order
         self.sensor.default_render_config.tile_width = RENDER_TILE_WIDTH
         self.sensor.default_render_config.tile_height = RENDER_TILE_HEIGHT
@@ -596,12 +761,16 @@ class SceneRig:
             if frames is not None:
                 wp.launch(replay_motion, dim=len(out), inputs=[frames, frame], outputs=[out], device=self.model.device)
 
-    def step(self, frame: int):
-        """Move the scene to motion ``frame`` and refit the BVHs the camera traverses."""
-        self.pose(frame)
+    def refit(self):
+        """Refit the shape and particle BVHs the camera traverses to the current poses."""
         self.model.bvh_refit_shapes(self.state, backend=self.backend)
         if self.model.particle_count:
             self.model.bvh_refit_particles(self.state)
+
+    def step(self, frame: int):
+        """Move the scene to motion ``frame`` and refit the BVHs the camera traverses."""
+        self.pose(frame)
+        self.refit()
 
     def render(self, color: bool = True, depth: bool = True):
         """Render the current state, syncing the deformable surfaces it moved."""
@@ -645,24 +814,39 @@ class SceneBenchmark(ABC):
             self.rig.render(color=color, depth=depth)
         wp.synchronize()
 
-    def run(self, iterations: int, color: bool, depth: bool):
-        """Step through the first ``iterations`` motion frames, rendering each."""
-        for frame in range(iterations):
-            self.rig.step(frame)
+    def run(self, iterations: int, color: bool, depth: bool) -> float:
+        """Mean time [ms] to refit and render each of the first ``iterations`` motion frames.
+
+        CUDA events time only the BVH refit and the render; replaying each frame's poses runs
+        between the timed regions, so the result is the camera's cost alone.
+        """
+        events = [(wp.Event(enable_timing=True), wp.Event(enable_timing=True)) for _ in range(iterations)]
+        for frame, (start, end) in enumerate(events):
+            self.rig.pose(frame)
+            wp.record_event(start)
+            self.rig.refit()
             self.rig.render(color=color, depth=depth)
+            wp.record_event(end)
         wp.synchronize()
+        return sum(wp.get_event_elapsed_time(start, end) for start, end in events) / iterations
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
-    def time_render_color_depth(self, resolution: int, world_count: int, iterations: int):
-        self.run(iterations, color=True, depth=True)
+    def track_render_color_depth(self, resolution: int, world_count: int, iterations: int) -> float:
+        return self.run(iterations, color=True, depth=True)
+
+    track_render_color_depth.unit = "ms/frame"
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
-    def time_render_color_only(self, resolution: int, world_count: int, iterations: int):
-        self.run(iterations, color=True, depth=False)
+    def track_render_color_only(self, resolution: int, world_count: int, iterations: int) -> float:
+        return self.run(iterations, color=True, depth=False)
+
+    track_render_color_only.unit = "ms/frame"
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
-    def time_render_depth_only(self, resolution: int, world_count: int, iterations: int):
-        self.run(iterations, color=False, depth=True)
+    def track_render_depth_only(self, resolution: int, world_count: int, iterations: int) -> float:
+        return self.run(iterations, color=False, depth=True)
+
+    track_render_depth_only.unit = "ms/frame"
 
 
 class SensorCameraQuadruped(SceneBenchmark):
@@ -672,33 +856,33 @@ class SensorCameraQuadruped(SceneBenchmark):
 
 class FastSensorCamera(SceneBenchmark):
     scene = "franka_cabinet"
-    if os.environ.get("NEWTON_ASV_PR_GATE"):
-        repeat = 1
-        rounds = 2
     pr_gate_output_modes = ((True, True), (False, True))
     params = ([64], [4096], [50])
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0 or _pr_gate_skips_output(True, False, pr_gate_output_modes))
-    def time_render_color_only(self, resolution: int, world_count: int, iterations: int):
-        super().time_render_color_only(resolution, world_count, iterations)
+    def track_render_color_only(self, resolution: int, world_count: int, iterations: int) -> float:
+        return super().track_render_color_only(resolution, world_count, iterations)
+
+    track_render_color_only.unit = "ms/frame"
 
 
 class FastSensorCameraPixel(SceneBenchmark):
     scene = "franka_cabinet"
-    if os.environ.get("NEWTON_ASV_PR_GATE"):
-        repeat = 1
-        rounds = 2
     render_order = SensorCamera.RenderOrder.PIXEL_PRIORITY
     pr_gate_output_modes = ((True, True),)
     params = ([64], [4096], [50])
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0 or _pr_gate_skips_output(True, False, pr_gate_output_modes))
-    def time_render_color_only(self, resolution: int, world_count: int, iterations: int):
-        super().time_render_color_only(resolution, world_count, iterations)
+    def track_render_color_only(self, resolution: int, world_count: int, iterations: int) -> float:
+        return super().track_render_color_only(resolution, world_count, iterations)
+
+    track_render_color_only.unit = "ms/frame"
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0 or _pr_gate_skips_output(False, True, pr_gate_output_modes))
-    def time_render_depth_only(self, resolution: int, world_count: int, iterations: int):
-        super().time_render_depth_only(resolution, world_count, iterations)
+    def track_render_depth_only(self, resolution: int, world_count: int, iterations: int) -> float:
+        return super().track_render_depth_only(resolution, world_count, iterations)
+
+    track_render_depth_only.unit = "ms/frame"
 
 
 class SensorCameraShapes256(SceneBenchmark):
@@ -718,7 +902,7 @@ class SensorCameraParticles(SceneBenchmark):
 
 class SensorCameraGaussians(SceneBenchmark):
     scene = "gaussians"
-    params = ([64], [1024], [50])
+    params = ([64], [4096], [50])
 
 
 PREVIEW_WORLD_COUNTS = (1, 16)
@@ -755,15 +939,12 @@ def write_preview_images(
     return written
 
 
-def print_fps(name: str, duration: float, resolution: int, world_count: int, iterations: int):
-    title = f"{name}"
-    if iterations > 1:
-        title += " average"
-
-    average = f"{duration * 1000.0 / iterations:.2f} ms"
-
-    fps = f"({(1.0 / (duration / iterations) * world_count):,.2f} fps)"
-    print(f"{title} {'.' * (50 - len(title) - len(average))} {average} {fps if iterations > 1 else ''}")
+def print_fps(name: str, frame_ms: float, resolution: int, world_count: int, iterations: int):
+    """Print a benchmark's refit and render time per frame and the camera frames rendered per second."""
+    title = f"{name} average"
+    average = f"{frame_ms:.2f} ms"
+    fps = f"({world_count * 1000.0 / frame_ms:,.2f} fps)"
+    print(f"{title} {'.' * (50 - len(title) - len(average))} {average} {fps}")
 
 
 def print_fps_results(results: dict[tuple[str, tuple[int, int, int]], float]):
