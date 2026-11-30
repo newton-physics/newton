@@ -3186,7 +3186,17 @@ def parse_usd(
         clamping_specs = []
         for comp_class, comp_kwargs in parsed.component_specs:
             if issubclass(comp_class, InputProcessorBase):
-                input_processor_specs.append((comp_class, comp_kwargs))
+                proc_kwargs = dict(comp_kwargs)
+                for name in comp_class.JOINT_PARAMS:
+                    path = proc_kwargs.get(name)
+                    if isinstance(path, str):
+                        if path not in path_joint_map:
+                            raise ValueError(
+                                f"Actuator prim {prim.GetPath()}: '{name}' references '{path}', "
+                                "which is not a known joint"
+                            )
+                        proc_kwargs[name] = path_joint_map[path]
+                input_processor_specs.append((comp_class, proc_kwargs))
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 

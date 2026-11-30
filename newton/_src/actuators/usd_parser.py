@@ -259,7 +259,10 @@ def parse_actuator_prim(prim, *, allow_unsafe_torch_checkpoints: bool = False) -
     """Parse a USD Actuator prim into a composed actuator specification.
 
     Each detected schema directly maps to a component class with its
-    extracted params. Returns ``None`` if the prim is not a ``NewtonActuator``.
+    extracted params. A joint parameter of an input processor (see
+    :attr:`~newton.actuators.InputProcessorBase.JOINT_PARAMS`) is read from
+    the relationship of the same name, e.g. ``newton:outputJoint`` for
+    ``output_joint``. Returns ``None`` if the prim is not a ``NewtonActuator``.
 
     Args:
         prim: USD prim to parse.
@@ -358,6 +361,12 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
                 cls = entry.component_class(kwargs)
             except ValueError as exc:
                 raise ValueError(f"Actuator prim '{prim.GetPath()}': {exc}") from None
+
+        for name in getattr(cls, "JOINT_PARAMS", ()):
+            head, *rest = name.split("_")
+            targets = _get_relationship_targets(prim, "newton:" + head + "".join(part.title() for part in rest))
+            if targets:
+                kwargs[name] = targets[0]
 
         if entry.kind is ComponentKind.DRIVE:
             if drive_class is not None:
