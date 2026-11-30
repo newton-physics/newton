@@ -280,9 +280,7 @@ def parse_actuator_prim(prim, *, allow_unsafe_torch_checkpoints: bool = False) -
             - the target prim does not exist or is not a
               ``PhysicsRevoluteJoint`` / ``PhysicsPrismaticJoint``,
             - has multiple drive schemas applied,
-            - has no drive schema,
-            - authors ``newton:outputSpace`` or ``newton:inputSpace`` other
-              than ``"effort"``, or
+            - has no drive schema, or
             - has a ``NewtonNeuralControlAPI`` with an unsupported model or an
               unapproved Torch checkpoint.
     """
@@ -331,14 +329,6 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
     drive_schema_registered = True
     component_specs: list[tuple[type, dict[str, Any]]] = []
     detected: list[str] = []
-
-    for name in ("newton:outputSpace", "newton:inputSpace"):
-        attr = prim.GetAttribute(name)
-        if attr and attr.HasAuthoredValue() and attr.Get() != "effort":
-            raise ValueError(
-                f"Actuator prim '{prim.GetPath()}' authors {name} = '{attr.Get()}'; USD import supports only "
-                "effort actuators until newton-usd-schemas defines duty drives and motors"
-            )
 
     for schema_name in get_applied_api_schemas(prim):
         entry = _SCHEMA_REGISTRY.get(schema_name)
