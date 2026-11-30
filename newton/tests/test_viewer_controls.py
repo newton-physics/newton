@@ -1261,6 +1261,74 @@ class TestViewerUI(unittest.TestCase):
         self.assertIs(live_2, obs)
         self.assertEqual(ws.logged_observables(), (obs,))
 
+        # Changing VBD iterations and reallocating live observables must preserve
+        # recorded residual history shapes during log_observables() and log_contacts() replay.
+        vbd_builder = newton.ModelBuilder()
+        vbd_builder.add_ground_plane()
+        vbd_body = vbd_builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3)),
+        )
+        vbd_builder.add_shape_box(vbd_body, hx=0.1, hy=0.1, hz=0.1)
+        vbd_builder.color()
+        vbd_model = vbd_builder.finalize(device="cpu")
+        vbd_pipeline = newton.CollisionPipeline(vbd_model)
+        vbd_contacts = vbd_pipeline.contacts()
+        vbd_state_in, vbd_state_out = vbd_model.state(), vbd_model.state()
+        vbd_control = vbd_model.control()
+        vbd_solver = newton.solvers.SolverVBD(vbd_model, iterations=3)
+        vbd_viewer = ViewerNull(num_frames=10)
+        vbd_viewer.set_model(vbd_model)
+        vbd_history = FrameHistory(vbd_viewer)
+
+        vbd_obs_3 = vbd_solver.observables({vbd_solver.ObservableKind.SOLVER_RESIDUAL_HISTORY})
+        vbd_pipeline.collide(vbd_state_in, vbd_contacts)
+        vbd_solver.step(vbd_state_in, vbd_state_out, vbd_control, vbd_contacts, 1.0 / 60.0, observables=vbd_obs_3)
+        hist_3 = vbd_obs_3.solver_residual_history.numpy().copy()
+        self.assertEqual(hist_3.shape, (3, vbd_model.world_count + 1))
+        vbd_history.begin_frame(0.0)
+        vbd_history.state(vbd_state_out)
+        vbd_history.observables(vbd_obs_3)
+        vbd_history.contacts(vbd_contacts, vbd_state_out, vbd_obs_3)
+        vbd_history.end_frame()
+
+        vbd_solver.iterations = 2
+        vbd_obs_2 = vbd_solver.observables({vbd_solver.ObservableKind.SOLVER_RESIDUAL_HISTORY})
+        vbd_pipeline.collide(vbd_state_out, vbd_contacts)
+        vbd_solver.step(vbd_state_out, vbd_state_in, vbd_control, vbd_contacts, 1.0 / 60.0, observables=vbd_obs_2)
+        hist_2 = vbd_obs_2.solver_residual_history.numpy().copy()
+        self.assertEqual(hist_2.shape, (2, vbd_model.world_count + 1))
+        vbd_history.begin_frame(1.0)
+        vbd_history.state(vbd_state_in)
+        vbd_history.observables(vbd_obs_2)
+        vbd_history.contacts(vbd_contacts, vbd_state_in, vbd_obs_2)
+        vbd_history.end_frame()
+
+        # Scrub back to the 3-iteration frame while solver.iterations == 2, then forward to 2 iterations,
+        # and also verify scrubbing when solver.iterations grows above recorded rows (4 > 3).
+        for current_iters in (2, 4):
+            vbd_solver.iterations = current_iters
+            vbd_history.select(0)
+            vbd_history.begin_frame(2.0)
+            replayed_obs_0 = vbd_history.observables(vbd_obs_2)
+            _, _, replayed_cobs_0 = vbd_history.contacts(vbd_contacts, vbd_state_in, vbd_obs_2)
+            vbd_history.end_frame()
+            self.assertEqual(replayed_obs_0.solver_residual_history.shape, hist_3.shape)
+            np.testing.assert_allclose(replayed_obs_0.solver_residual_history.numpy(), hist_3)
+            self.assertEqual(replayed_cobs_0.solver_residual_history.shape, hist_3.shape)
+            np.testing.assert_allclose(replayed_cobs_0.solver_residual_history.numpy(), hist_3)
+
+            vbd_history.select(1)
+            vbd_history.begin_frame(2.0)
+            replayed_obs_1 = vbd_history.observables(vbd_obs_2)
+            _, _, replayed_cobs_1 = vbd_history.contacts(vbd_contacts, vbd_state_in, vbd_obs_2)
+            vbd_history.end_frame()
+            self.assertEqual(replayed_obs_1.solver_residual_history.shape, hist_2.shape)
+            np.testing.assert_allclose(replayed_obs_1.solver_residual_history.numpy(), hist_2)
+            self.assertEqual(replayed_cobs_1.solver_residual_history.shape, hist_2.shape)
+            np.testing.assert_allclose(replayed_cobs_1.solver_residual_history.numpy(), hist_2)
+
 
 def _make_gl_state(paused: bool = False, step_requested: bool = False) -> ViewerGL:
     # Lightweight stand-in with just the fields ViewerGL.should_step() needs.

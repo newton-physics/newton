@@ -468,6 +468,26 @@ class FrameHistory:
             state = self._display_state(("contact_state", *key[1:]), state, record.state)
         return display, state, display_observables
 
+    @staticmethod
+    def _sync_observable_shapes(display: SolverBase.Observables, recorded: dict[str, np.ndarray]) -> bool:
+        """Resize non-contact display observable arrays to match the recorded snapshot shapes."""
+        resized = False
+        for name, values in recorded.items():
+            array = getattr(display, name, None)
+            if not isinstance(array, wp.array):
+                continue
+            if display.get_attribute_frequency(name) in (
+                Model.AttributeFrequency.CONTACT,
+                Model.AttributeFrequency.CONTACT_RIGID,
+                Model.AttributeFrequency.CONTACT_SOFT,
+            ):
+                continue
+            expected_shape = values.shape[: array.ndim]
+            if array.shape != expected_shape:
+                setattr(display, name, wp.empty(expected_shape, dtype=array.dtype, device=array.device))
+                resized = True
+        return resized
+
     def _display_observables(
         self, key: HistoryKey, contacts: Contacts, record: ContactRecord
     ) -> SolverBase.Observables | None:
@@ -483,15 +503,16 @@ class FrameHistory:
         observables_key = ("observables", *key[1:])
         display = self._display.get(observables_key)
         if (
-            display is not None
-            and display._solver is solver
-            and display.kinds == kinds
-            and all(display.contacts_for_kind(kind) in (None, contacts) for kind in kinds)
+            display is None
+            or display._solver is not solver
+            or display.kinds != kinds
+            or any(display.contacts_for_kind(kind) not in (None, contacts) for kind in kinds)
         ):
-            return display
-        display = solver.observables(kinds=kinds, contacts=contacts, requires_grad=False)
-        self._display[observables_key] = display
-        self._loaded.pop(key, None)
+            display = solver.observables(kinds=kinds, contacts=contacts, requires_grad=False)
+            self._display[observables_key] = display
+            self._loaded.pop(key, None)
+        if self._sync_observable_shapes(display, record.observables):
+            self._loaded.pop(key, None)
         return display
 
     def observables(self, observables: SolverBase.Observables | None) -> SolverBase.Observables | None:
@@ -535,6 +556,8 @@ class FrameHistory:
             display = self._display[key] = solver.observables(
                 kinds=kinds, contacts=display_contacts, requires_grad=False
             )
+            self._loaded.pop(key, None)
+        if self._sync_observable_shapes(display, record.observables):
             self._loaded.pop(key, None)
         if not self._loaded_now(key):
             if display_contacts is not None and record.contact_counts is not None:
