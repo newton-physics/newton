@@ -35,23 +35,23 @@ Before the first step, kernel compilation and model building add a one-time
 startup cost, which matters most for short runs. See
 :ref:`performance-startup`.
 
-These causes can look alike from the outside, so measure before changing
-anything: :ref:`performance-benchmarking` shows how to time a baseline and
-tell which cause applies.
+These causes can look alike from the outside, so it pays to measure before
+changing anything. :ref:`performance-benchmarking` shows how to time a
+baseline and tell which cause applies.
 
 .. _performance-benchmarking:
 
 Measure and profile
 -------------------
 
-Measure from the top down. Start with the whole step loop, then narrow in
-with more detailed tools only as far as you need to:
+It is recommended measuring from the top down: start with the whole step loop,
+then narrow in with more detailed tools only as far as you need to.
 
 .. list-table::
    :header-rows: 1
    :widths: 10 40 25 25
 
-   * - Step
+   * - Stage
      - Question
      - Tool
      - Section
@@ -60,7 +60,7 @@ with more detailed tools only as far as you need to:
      - Wall-clock timing of the step loop
      - `Time the workload`_
    * - 2
-     - Where does a frame spend its time?
+     - Where does a frame/step spend its time?
      - Nsight Systems timeline
      - `Profile the timeline`_
    * - 3
@@ -68,12 +68,9 @@ with more detailed tools only as far as you need to:
      - Nsight Compute
      - `Profile a kernel`_
 
-Each step answers the question the previous one raises. Timing shows whether
-there is a problem, the timeline shows which part of the frame causes it, and
-Nsight Compute explains why a specific kernel is slow. Stop at the first step
-that explains the problem. Most problems with Newton-level settings already
-show up in the timeline. After each change, time the workload again and
-compare it against the baseline for both speed and accuracy.
+You can usually stop as soon as you know what to fix. Problems caused by
+Newton-level settings tend to show up in the timeline, so Nsight Compute is
+mainly useful when a single kernel dominates the frame.
 
 To check whether upgrading Newton slowed a workload down, use Newton's ASV
 benchmark suite instead, as described in `Compare Newton versions`_.
@@ -84,14 +81,15 @@ Choose an accuracy metric
 Optimizations fall into two groups:
 
 - **Result-preserving:** CUDA graph capture, removing host synchronizations,
-  and disabling debug checks make a step faster without changing the
+  and disabling debug checks reduce the cost of the whole frame (solver,
+  collision detection, and any other stage) without changing the
   simulated result.
 - **Result-changing:** fewer substeps or solver iterations, less frequent
-  collision detection, and simpler geometry make a step cheaper, but can
-  change the result.
+  collision detection, and simpler geometry reduce the work done by individual
+  stages, but can change the result.
 
 A result-changing speedup is only suitable if the simulation still does what the
-task requires. Before you optimize:
+task requires. Before optimizing, it is recommended to:
 
 1. **Choose a metric.** Pick an accuracy metric, such as tracking error,
    penetration depth, or force balance, and a tolerance for it.
@@ -118,20 +116,22 @@ To time your step loop:
 2. Synchronize the device, start the timer, run a batch of frames, and
    synchronize again before stopping the timer. Kernel launches return before
    the GPU finishes, so without the final synchronization the timer only
-   measures how long it took to queue the work. Do not time sections
+   measures how long it took to queue the work. Avoid timing sections
    inside the batch with host timers. Each inner timer needs its own
    synchronization, which stalls the host and changes the timing of the
-   batch around it. To see where time goes within a frame, use a profiler
-   as described in `Profile the timeline`_.
-3. Report startup and steady-state timing separately.
-4. Repeat the measurement and report how much it varies.
-5. Change one setting at a time.
+   batch around it. To see where time goes within a frame, a profiler is
+   the better tool, as described in `Profile the timeline`_.
 
-Report latency in milliseconds per frame and throughput in frames per second
-across all worlds, ``frames × worlds / elapsed seconds``. This counts the
-simulated time the application consumes, so it lets you compare runs with
-different world counts and rises when you reduce substeps or iterations. To
-compare the cost of a single substep across configurations, also report
+To keep results comparable, report startup and steady-state timing
+separately, repeat the measurement to see how much it varies, and it is helpful to change one
+setting at a time.
+
+We suggest reporting latency in milliseconds per frame and throughput in
+frames per second across all worlds, ``frames × worlds / elapsed seconds``.
+This counts the simulated time the application consumes, so it lets you
+compare runs with different world counts and rises when you reduce substeps
+or iterations. To compare the cost of a single substep across configurations,
+it also helps to report
 ``frames × substeps per frame × worlds / elapsed seconds``. On its own, that
 number hides the savings from running fewer substeps.
 
@@ -161,16 +161,16 @@ Profile the timeline
 
 A timeline profiler shows whether the GPU is busy, idle, or waiting on the CPU,
 so you can tell which of the three causes in `Where the time goes`_ applies.
-Use Nsight Systems. Optionally, pass ``--viewer null`` to keep rendering out
-of the timeline and profile simulation stepping alone:
+Nsight Systems is recommended. Optionally, pass ``--viewer null`` to keep
+rendering out of the timeline and profile simulation stepping alone:
 
 .. code-block:: console
 
     nsys profile -o h1 --trace=cuda,nvtx,osrt \
         uv run -m newton.examples robot_h1 --viewer null --num-frames 300
 
-Inspect the gaps in the steady-state GPU timeline and the corresponding CUDA
-API calls. To record only the steps after warm-up, limit the profiler capture
+A good place to start is the gaps in the steady-state GPU timeline and the
+corresponding CUDA API calls. To record only the steps after warm-up, limit the profiler capture
 range as described in Warp's `profiling guide
 <https://nvidia.github.io/warp/stable/user_guide/execution_and_performance/profiling.html#limiting-the-profiler-capture-range>`__.
 For a general introduction to the tool, see the `Nsight Systems User Guide
@@ -198,7 +198,8 @@ To label regions of your own code on the timeline, use
 
 Graph-level tracing gives whole-frame timing. To rank individual kernels inside
 a captured frame, collect a separate trace with ``--cuda-graph-trace=node``.
-Keep the two traces apart, because tracing each node adds overhead.
+It is best to keep the two traces apart, because tracing each node adds
+overhead.
 
 Profile a kernel
 ^^^^^^^^^^^^^^^^
@@ -270,9 +271,9 @@ single host call, which removes that overhead.
 Capture a simulation frame
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Capture the full frame with :class:`warp.ScopedCapture`, including collision
-detection, control updates, and device-side metrics, and replay it with
-:func:`warp.capture_launch`. Before capturing, allocate buffers and run one
+It is recommended to capture the full frame with :class:`warp.ScopedCapture`,
+including collision detection, control updates, and device-side metrics, and
+replaying it with :func:`warp.capture_launch`. Before capturing, allocate buffers and run one
 eager warm-up frame, so that first-step allocation and initialization happen
 outside the graph. Keep the captured arrays, contacts, and solver alive for as
 long as you replay the graph.
@@ -366,13 +367,14 @@ other double-buffered data, such as actuator state.
 :ref:`stateful-actuators` shows how to alternate between two graphs instead of
 copying.
 
-What replay keeps fixed
-^^^^^^^^^^^^^^^^^^^^^^^
+Graph capture limitations
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 A graph replays exactly what happened during capture: the same buffer
-addresses, scalar arguments, launch dimensions, and Python decisions. Anything
-that changes between frames must therefore live in device memory, and
-anything recorded as a constant requires a new capture when it changes.
+addresses, scalar arguments, launch dimensions, and Python decisions. The
+contents of those buffers can still change between replays. Anything that
+changes between frames must therefore live in device memory, and anything
+recorded as a constant requires a new capture when it changes.
 
 - Update controls in place, for example with
   ``control.joint_target_q.assign(targets)``, rather than replacing the array.
@@ -402,8 +404,8 @@ Some components have their own capture requirements. See
 
    Capture mistakes rarely raise errors. A graph that reads a stale buffer, as
    in the :ref:`odd substep case <performance-odd-substeps>`, or replays a
-   value frozen at capture time still runs and looks plausible, but the
-   results can be wrong. Catch these cases with a test that runs eager stepping
+   value frozen at capture time could still run and look plausible, but the
+   results would be likely wrong. A test can catch these cases if it runs eager stepping
    and graph replay over the same simulated duration, changes controls between
    frames, and compares positions, velocities, and relevant solver history.
    See :ref:`Deterministic Contacts` for repeatable contact ordering.
@@ -463,12 +465,12 @@ Reading data back to the host, for example with ``array.numpy()``, PyTorch
 finished all queued work. The GPU then sits idle while the CPU catches up and
 launches the next step. Host reads also cannot run inside a CUDA graph.
 
-Process per-step data where it lives. Write custom per-step logic, such as
-filtering contacts, computing rewards, or applying controls, as Warp kernels,
-or as PyTorch or JAX operations on zero-copy views from :func:`warp.to_torch`
-or :func:`warp.to_jax`, rather than as Python code on host copies of the
-arrays. Read results on the host only when the application needs them. For
-example:
+Where possible, process per-step data where it lives. Custom per-step logic,
+such as filtering contacts, computing rewards, or applying controls, runs best
+as Warp kernels, or as PyTorch or JAX operations on zero-copy views from
+:func:`warp.to_torch` or :func:`warp.to_jax`, rather than as Python code on
+host copies of the arrays. Reading results on the host only when the
+application needs them keeps the GPU busy. For example:
 
 - Accumulate metrics and peak counts on the device, and read them
   periodically or at the end of the run.
@@ -489,9 +491,9 @@ changes the physics. Buffers that are too large waste memory and can also
 cost time, because some kernels, such as deterministic contact sorting, work
 over the full capacity rather than only the active entries.
 
-Measure peak buffer use at the intended world count in a scene that exercises
-the expected load. Start with enough capacity to avoid overflow, then size each
-buffer for the measured peak plus a margin. Track ``rigid_contact_count`` and
+It is recommended to measure peak buffer use at the intended world count in a scene
+that exercises the expected load. Start with enough capacity to avoid
+overflow, then size each buffer for the measured peak plus a margin. Track ``rigid_contact_count`` and
 ``soft_contact_count`` on :class:`Contacts` as a running maximum on the device
 (see :ref:`performance-host-sync`). Some capacities, including those of
 :class:`CollisionPipeline`, are totals shared by all worlds; size them for the
@@ -521,10 +523,10 @@ Some features and solvers have their own buffers and diagnostics:
 Reduce collision and solver work
 --------------------------------
 
-Some savings are free. Filter pairs that should never interact, choose a broad
-phase suited to the scene, and request only the contact data the application
-uses. Shared shapes (world ``-1``) can collide with every world, so keep them
-to what the scene needs. See the
+Some savings are free: filtering pairs that should never interact, choosing a
+broad phase suited to the scene, and requesting only the contact data the
+application uses. Shared shapes (world ``-1``) can collide with every world,
+so it helps to keep them to what the scene needs. See the
 :ref:`collision performance notes <Performance>` for pipeline
 options.
 
@@ -567,11 +569,12 @@ Scale to multiple worlds
 ------------------------
 
 Running many copies of a scene in one model is usually the cheapest way to
-use a large GPU: one set of kernel launches advances every world. Build one
-world and copy it with :meth:`ModelBuilder.replicate`. Approximate meshes and
-build any needed SDFs before replication so the copies share the results.
-Batch per-world updates in device kernels and use :ref:`Per-world reset masks`
-to reset selected worlds.
+use a large GPU: one set of kernel launches advances every world. We
+recommend building one world and copying it with
+:meth:`ModelBuilder.replicate`, approximating meshes and building any needed
+SDFs before replication so the copies share the results. Per-world updates
+are cheapest when batched in device kernels, and :ref:`Per-world reset masks`
+reset selected worlds.
 
 A single small world rarely keeps a GPU fully utilized. Until the GPU is
 saturated, extra worlds add little to the latency, so throughput rises almost
@@ -610,13 +613,13 @@ can exceed the time spent stepping. Measure it separately from the steady
 state, as described in `Time the workload`_.
 
 - Warp caches compiled kernels on disk and reuses them in later runs while the
-  kernel code is unchanged. In containers and cluster jobs, point the cache at
-  persistent storage, using the ``WARP_CACHE_PATH`` environment variable or
+  kernel code is unchanged. In containers and cluster jobs, consider pointing
+  the cache at persistent storage, using the ``WARP_CACHE_PATH`` environment variable or
   :data:`warp.config.kernel_cache_dir`, so that each job does not start with
   an empty cache.
 - Warp compiles a backward version of every kernel by default. For your own
-  kernels that never need gradients, set ``enable_backward=False`` per kernel
-  or module. This shortens compilation but does not change step time, because
+  kernels that never need gradients, you can set ``enable_backward=False``
+  per kernel or module. This shortens compilation but does not change step time, because
   backward kernels only run when you compute gradients. Avoid the global
   ``warp.config.enable_backward``, because some Newton features still require
   gradients during forward simulation. See Warp's `module settings
@@ -626,9 +629,9 @@ state, as described in `Time the workload`_.
   ``requires_grad=False`` in :meth:`ModelBuilder.finalize` unless the task
   differentiates through the simulation. In that case, see
   :ref:`Differentiability` and benchmark with gradients enabled.
-- Build one world and copy it with :meth:`ModelBuilder.replicate`, approximating
-  meshes and building SDFs before replication, so this work runs once rather
-  than once per world. See :ref:`performance-multiple-worlds`.
+- Building one world and copying it with :meth:`ModelBuilder.replicate`, with
+  meshes approximated and SDFs built before replication, means this work runs
+  once rather than once per world. See :ref:`performance-multiple-worlds`.
 
 Warp's guide to `reducing compilation and startup time
 <https://nvidia.github.io/warp/stable/user_guide/execution_and_performance/reducing_compilation_and_startup_time.html>`__
