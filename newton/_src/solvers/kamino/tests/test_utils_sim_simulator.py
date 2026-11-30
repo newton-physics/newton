@@ -319,9 +319,7 @@ class TestCartpoleSimulator(unittest.TestCase):
                 sample_init_lambda_kin_j[sample, :] = single_sim.state_previous.lambda_kin_j.numpy().copy()
                 if num_joint_dofs > 0:
                     sample_init_lambda_dyn_j[sample, :] = single_sim.state_previous.lambda_dyn_j.numpy().copy()
-                if num_joint_dofs > 0:
                     sample_init_lambda_f_j[sample, :] = single_sim.state_previous.lambda_f_j.numpy().copy()
-                if num_joint_dofs > 0:
                     sample_init_lambda_tau_j[sample, :] = single_sim.state_previous.lambda_tau_j.numpy().copy()
                 sample_next_q_j[sample, :] = single_sim.state.q_j.numpy().copy()
                 sample_next_dq_j[sample, :] = single_sim.state.dq_j.numpy().copy()

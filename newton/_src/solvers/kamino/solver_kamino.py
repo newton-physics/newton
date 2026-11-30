@@ -1568,6 +1568,8 @@ class SolverKamino(SolverBase, CouplingInterface):
                 Joints not listed or with a flag of -1 use the joint actuation type from the model
                 (treating all actuator types equally, as only passive vs actuated matters in FK).
         """
+        from ._src.core.state import JOINT_MULTIPLIER_ATTRIBUTES  # noqa: PLC0415
+
         # Register State attributes
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -1598,7 +1600,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         )
         # Joint dynamic, friction, and effort-limit multipliers, one entry per joint DoF.
         # Values for DoFs for which the specific effect is not active are supposed to be zeroed.
-        for name in ("joint_lambdas_dyn", "joint_lambdas_f", "joint_lambdas_tau"):
+        for name in JOINT_MULTIPLIER_ATTRIBUTES:
             builder.add_custom_attribute(
                 ModelBuilder.CustomAttribute(
                     name=name,
