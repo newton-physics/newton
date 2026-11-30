@@ -880,53 +880,43 @@ class RenderContext:
                 self._texture_data_source.append(data)
             return texture_hashes[texture_hash]
 
-        def source_ids(shape, shape_type: int) -> tuple[int, int]:
-            """Texture and mesh-data id of one shape source, loading data that is not loaded yet."""
-            if not isinstance(shape, Mesh):
-                return -1, -1
-            texture_data_id = texture_id(shape.texture, shape.texture_hash)
-            # A convex hull renders its collision mesh, whose vertices may be deduplicated, so
-            # the per-vertex UVs and normals of its source mesh do not match the hit faces.
-            if shape_type == GeoType.CONVEX_MESH or (shape.uvs is None and shape.normals is None):
-                return texture_data_id, -1
-            if shape not in mesh_hashes:
-                mesh_hashes[shape] = len(self._mesh_data_source)
-
-                data = MeshData()
-                if shape.uvs is not None:
-                    # Apply the mesh's authored tiling, offset, and rotation, as the viewers do.
-                    transform = np.asarray(shape.texture_transform, dtype=np.float32)
-                    uvs = np.asarray(shape.uvs, dtype=np.float32) @ transform[:, :2].T + transform[:, 2]
-                    data.uvs = wp.array(uvs, dtype=wp.vec2f, device=self.device)
-                if shape.normals is not None:
-                    data.normals = wp.array(shape.normals, dtype=wp.vec3f, device=self.device)
-                self._mesh_data_source.append(data)
-            return texture_data_id, mesh_hashes[shape]
-
-        def ids(sources: Sequence, shape_types: Sequence[int]) -> tuple[list[int], list[int]]:
-            """Texture and mesh-data ids of each source.
-
-            Replicated worlds share their source objects, so each distinct source is
-            resolved once instead of hashing its texture and vertices for every shape.
-            """
-            resolved = {}
+        def ids(sources: Sequence, shape_types: Sequence) -> tuple[list[int], list[int]]:
+            """Texture and mesh-data ids of each source, loading data that is not loaded yet."""
             texture_data_ids = []
             mesh_data_ids = []
             for shape, shape_type in zip(sources, shape_types, strict=True):
-                key = (id(shape), shape_type)
-                if key not in resolved:
-                    resolved[key] = source_ids(shape, shape_type)
-                texture_data_id, mesh_data_id = resolved[key]
-                texture_data_ids.append(texture_data_id)
-                mesh_data_ids.append(mesh_data_id)
+                if not isinstance(shape, Mesh):
+                    texture_data_ids.append(-1)
+                    mesh_data_ids.append(-1)
+                    continue
+                texture_data_ids.append(texture_id(shape.texture, shape.texture_hash))
+                # A convex hull renders its collision mesh, whose vertices may be deduplicated, so
+                # the per-vertex UVs and normals of its source mesh do not match the hit faces.
+                if shape_type != GeoType.CONVEX_MESH and (shape.uvs is not None or shape.normals is not None):
+                    if shape not in mesh_hashes:
+                        mesh_hashes[shape] = len(self._mesh_data_source)
+
+                        data = MeshData()
+                        if shape.uvs is not None:
+                            # Apply the mesh's authored tiling, offset, and rotation, as the viewers do.
+                            transform = np.asarray(shape.texture_transform, dtype=np.float32)
+                            uvs = np.asarray(shape.uvs, dtype=np.float32) @ transform[:, :2].T + transform[:, 2]
+                            data.uvs = wp.array(uvs, dtype=wp.vec2f, device=self.device)
+                        if shape.normals is not None:
+                            data.normals = wp.array(shape.normals, dtype=wp.vec3f, device=self.device)
+                        self._mesh_data_source.append(data)
+
+                    mesh_data_ids.append(mesh_hashes[shape])
+                else:
+                    mesh_data_ids.append(-1)
             return texture_data_ids, mesh_data_ids
 
-        shape_types = model.shape_type.numpy().tolist() if model.shape_type is not None else []
+        shape_types = model.shape_type.numpy() if model.shape_type is not None else ()
         texture_data_ids, mesh_data_ids = ids(model.shape_source, shape_types)
         variant_texture_ids = []
         if self._variant_rows is not None:
             variant_types = model._variant_shape_geometry["shape_type"].numpy()
-            variant_texture_ids, variant_mesh_data_ids = ids(model._variant_shape_source, variant_types.tolist())
+            variant_texture_ids, variant_mesh_data_ids = ids(model._variant_shape_source, variant_types)
             self._variant_render_type = wp.array(_render_types(variant_types), dtype=wp.int32, device=self.device)
             self._variant_texture_ids = wp.array(variant_texture_ids, dtype=wp.int32, device=self.device)
             self._variant_mesh_data_ids = wp.array(variant_mesh_data_ids, dtype=wp.int32, device=self.device)
