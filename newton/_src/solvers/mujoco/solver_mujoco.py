@@ -8682,7 +8682,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if lower == upper:
                 # MuJoCo rejects equal ranges only during compilation. Its runtime
                 # limit constraints support them, as do Newton's model updates.
-                padding = 1.0e-6 * max(1.0, abs(lower))
+                # Scale with the saved value: MJCF stores six significant digits,
+                # and MuJoCo adds the reference offset to the range.
+                ref = float(joint_ref[dof]) if joint_ref is not None else 0.0
+                padding = 1.0e-5 * max(1.0, abs(lower + ref))
                 if target_filename:
                     axis = dof - int(joint_qd_start[j])
                     warnings.warn(

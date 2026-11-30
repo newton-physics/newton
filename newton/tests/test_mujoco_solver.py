@@ -1488,17 +1488,18 @@ class TestMuJoCoDegenerateJointLimits(unittest.TestCase):
         """Export a narrow range around equal limits with a reference offset."""
         import mujoco
 
-        model = self._make_model(limit_lower=0.25, limit_upper=0.25)
+        # MJCF stores six significant digits, so the saved range must stay open above magnitude 1.
+        model = self._make_model(limit_lower=1.0, limit_upper=1.0)
         model.mujoco.dof_ref.fill_(0.5)
         with tempfile.TemporaryDirectory() as tmp:
             filename = os.path.join(tmp, "model.xml")
             with self.assertWarnsRegex(NewtonWarning, r"d6.*equal.*limits"):
                 solver = SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
-            np.testing.assert_allclose(solver.mj_model.jnt_range, np.full((2, 2), 0.75), atol=1e-7)
+            np.testing.assert_allclose(solver.mj_model.jnt_range, np.full((2, 2), 1.5), atol=1e-7)
             saved = mujoco.MjModel.from_xml_path(filename)
-            self.assertTrue(np.all(saved.jnt_range[:, 0] < 0.75))
-            self.assertTrue(np.all(saved.jnt_range[:, 1] > 0.75))
-            np.testing.assert_allclose(saved.jnt_range, np.full((2, 2), 0.75), atol=1e-5)
+            self.assertTrue(np.all(saved.jnt_range[:, 0] < 1.5))
+            self.assertTrue(np.all(saved.jnt_range[:, 1] > 1.5))
+            np.testing.assert_allclose(saved.jnt_range, np.full((2, 2), 1.5), atol=1e-4)
 
     def test_zero_drive_force(self):
         """Suppress both actuators at zero effort and allow runtime effort updates."""
@@ -1587,7 +1588,7 @@ class TestMuJoCoDegenerateJointLimits(unittest.TestCase):
                     invalid[2 * world + axis] = value
                     array.assign(invalid)
                     with self.assertRaisesRegex(ValueError, rf"{model.joint_label[world]}.*axis {axis}.*{error}"):
-                        SolverMuJoCo(model, separate_worlds=True)
+                        SolverMuJoCo(model)
                     array.assign(original)
 
 
