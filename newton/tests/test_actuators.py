@@ -666,6 +666,8 @@ class TestDrivePID(unittest.TestCase):
 
         state_0 = ctrl.state(1, device)
         state_1 = ctrl.state(1, device)
+        self.assertFalse(ctrl._next_integral.requires_grad)
+        self.assertFalse(state_0.integral.requires_grad)
 
         integral = 0.0
         for step_i in range(3):
@@ -717,6 +719,7 @@ class TestDrivePID(unittest.TestCase):
             for t in targets
         ]
         act_states = [actuator.state() for _ in range(4)]
+        self.assertTrue(act_states[0].drive_state.integral.requires_grad)
         with wp.Tape() as tape:
             for k, control in enumerate(controls):
                 actuator.step(sim_state, control, act_states[k], act_states[k + 1], dt=0.1)

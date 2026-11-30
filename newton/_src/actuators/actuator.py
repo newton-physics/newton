@@ -488,7 +488,8 @@ class Actuator:
                 self.num_actuators, dtype=wp.float32, device=self.device, requires_grad=requires_grad
             )
 
-        if "requires_grad" in inspect.signature(drive.finalize).parameters:
+        finalize_params = inspect.signature(drive.finalize).parameters.values()
+        if any(p.name == "requires_grad" or p.kind is inspect.Parameter.VAR_KEYWORD for p in finalize_params):
             drive.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
         else:
             drive.finalize(self.device, self.num_actuators)
