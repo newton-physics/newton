@@ -100,7 +100,7 @@ def Xform "World"
             float newton:kp = 0.5
             float newton:kt = 0.6
             float newton:resistance = 2.0
-            float newton:vin = 6.0
+            float newton:supplyVoltage = 6.0
             float newton:maxCurrent = 1.0
             int newton:delaySteps = 2
         }
@@ -121,12 +121,12 @@ def Xform "World"
             float newton:kp = 0.5
             float newton:kt = 0.6
             float newton:resistance = 2.0
-            float newton:vin = 6.0
+            float newton:supplyVoltage = 6.0
             float newton:maxCurrent = 1.0
             int newton:delaySteps = 2
         }
 
-        # Toe servo: duty PD + current/duty limits with firmware estimates off the motor + DC motor + delay, fixed supply vin
+        # Toe servo: duty PD + current/duty limits with firmware estimates off the motor + DC motor + delay, fixed supply voltage
         def NewtonActuator "toe_actuator" (
             prepend apiSchemas = [
                 "NewtonPDControlAPI",
@@ -145,7 +145,7 @@ def Xform "World"
             float newton:resistanceEstimate = 3.0
             float newton:kt = 0.6
             float newton:resistance = 2.0
-            float newton:vin = 5.0
+            float newton:supplyVoltage = 5.0
             float newton:maxCurrent = 1.0
             int newton:delaySteps = 2
         }

@@ -2931,11 +2931,11 @@ class TestMotorDC(unittest.TestCase):
     def test_compute(self):
         """Construct the motor directly and call compute() from a voltage command.
 
-        Slots 0 to 2 are supplied with ``vin``, and slot 3 reads its supply
+        Slots 0 to 2 are supplied with ``supply_voltage``, and slot 3 reads its supply
         from the battery voltage and writes the current it draws. Slot 2
         regenerates: its back-EMF exceeds the command.
         """
-        kt, resistance, vin = 0.5, 2.0, 10.0
+        kt, resistance, fixed_voltage = 0.5, 2.0, 10.0
         commanded = [5.0, -3.0, 0.5, 2.0]
         supply_from_battery = [0.0, 0.0, 0.0, 1.0]
         qd = [0.5, -1.0, 4.0, 0.3]
@@ -2949,7 +2949,7 @@ class TestMotorDC(unittest.TestCase):
         motor = MotorDC(
             kt=_f([kt] * n),
             resistance=_f([resistance] * n),
-            vin=_f([vin] * n),
+            supply_voltage=_f([fixed_voltage] * n),
             supply_from_battery=_f(supply_from_battery),
         )
         self.assertTrue(motor.uses_battery)
@@ -2960,7 +2960,7 @@ class TestMotorDC(unittest.TestCase):
         motor.compute_supply_voltage(_f([8.0, 0.0, 0.0, 0.0]), actuator_indices, supply_voltage)
         motor.compute(_f(commanded), forces, _f(qd), indices, supply_voltage, actuator_indices, supply_current)
 
-        supply = np.where(supply_from_battery, 8.0, vin)
+        supply = np.where(supply_from_battery, 8.0, fixed_voltage)
         np.testing.assert_allclose(supply_voltage.numpy(), supply)
         current = (np.array(commanded) - kt * np.array(qd)) / resistance
         np.testing.assert_allclose(forces.numpy(), kt * current, rtol=1e-5)
@@ -2982,7 +2982,7 @@ class TestMotorDC(unittest.TestCase):
         its own batteries, and a masked reset restores the nominal voltage of
         world 0 only.
         """
-        kp, kt, resistance, vin, max_duty, target, dt = 0.5, 0.6, 2.0, 6.0, 0.9, 1.0, 0.01
+        kp, kt, resistance, fixed_voltage, max_duty, target, dt = 0.5, 0.6, 2.0, 6.0, 0.9, 1.0, 0.01
         nominal_voltage, min_voltage, battery_resistance = np.array([6.0, 4.0]), np.array([5.4, 3.0]), 1.0
         template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         links = [template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA) for _ in range(3)]
@@ -3004,7 +3004,10 @@ class TestMotorDC(unittest.TestCase):
             "kp": kp,
             "output_space": DriveOutputSpace.DUTY,
             "clamping": [(ClampingCurrentDuty, {"max_duty": max_duty})],
-            "motor": (MotorDC, {"kt": kt, "resistance": resistance, "vin": vin, "supply_from_battery": True}),
+            "motor": (
+                MotorDC,
+                {"kt": kt, "resistance": resistance, "supply_voltage": fixed_voltage, "supply_from_battery": True},
+            ),
         }
         knee_servo = template.add_actuator(
             DrivePD,
@@ -3363,7 +3366,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
                     motor = MotorDC(
                         kt=array([0.5] * 5),
                         resistance=array([2.0] * 5),
-                        vin=supply,
+                        supply_voltage=supply,
                         supply_from_battery=wp.ones(5, dtype=float),
                     )
                     clamp = ClampingCurrentDuty(
@@ -3507,7 +3510,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
             index=builder.joint_qd_start[joint],
             kp=1.0,
             clamping=clamping,
-            motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "vin": 12.0}),
+            motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "supply_voltage": 12.0}),
         )
         model = builder.finalize()
         (actuator,) = model.actuators
@@ -5444,7 +5447,7 @@ class TestActuatorBuilder(unittest.TestCase):
         link = builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
         joint = builder.add_joint_revolute(-1, link)
         index = builder.joint_qd_start[joint]
-        motor = (MotorDC, {"kt": 0.5, "resistance": 2.0, "vin": 12.0})
+        motor = (MotorDC, {"kt": 0.5, "resistance": 2.0, "supply_voltage": 12.0})
         invalid = [
             ({"motor": motor}, "DUTY drive"),
             ({"output_space": DriveOutputSpace.DUTY}, "requires a motor"),
@@ -5764,7 +5767,7 @@ class TestActuatorBuilder(unittest.TestCase):
             output_space=DriveOutputSpace.DUTY,
             index=template.joint_qd_start[joint],
             kp=1.0,
-            motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "vin": 12.0, "supply_from_battery": True}),
+            motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "supply_from_battery": True}),
         )
         builder = newton.ModelBuilder()
         builder.add_world(template)
@@ -5815,7 +5818,7 @@ class TestActuatorBuilder(unittest.TestCase):
             output_space=DriveOutputSpace.DUTY,
             index=template.joint_qd_start[joints[1]],
             kp=1.0,
-            motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "vin": 12.0, "supply_from_battery": True}),
+            motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "supply_from_battery": True}),
         )
         template.add_battery(BatteryConstantResistance, [servo], nominal_voltage=12.0, resistance=0.5, min_voltage=9.0)
         builder = newton.ModelBuilder()
@@ -5858,7 +5861,7 @@ class TestActuatorBuilder(unittest.TestCase):
         delay:
           knee_actuator: backlash hinge in series, draws from Battery
           ankle_actuator: draws from Battery
-          toe_actuator: fixed supply vin = 5 V, max duty 0.5
+          toe_actuator: fixed supply_voltage = 5 V, max duty 0.5
         The motor, processor and battery tokens may have no registered USD
         schema, so they must be found next to the registered schemas. The
         knee is its own actuator group because of its encoder and

@@ -3706,7 +3706,7 @@ class ModelBuilder:
                 take a joint index or a joint label; ``None`` selects the
                 actuated joint.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
-                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "vin": 12.0})``.
+                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
             **kwargs: Per-DOF drive parameters (e.g. ``kp``, ``kd``).
 
         Returns:

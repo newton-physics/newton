@@ -864,7 +864,7 @@ A voltage-controlled servo identified with BAM maps onto these components:
 * :class:`ClampingCurrentDuty` with the firmware ``max_current`` and
   ``max_duty`` of the servo;
 * :class:`MotorDC` with the fit's ``kt`` and ``R`` as ``kt`` and
-  ``resistance``, and the supply voltage of the servo as ``vin``;
+  ``resistance``, and the supply voltage of the servo as ``supply_voltage``;
 * the fit's armature as :attr:`~newton.Model.joint_armature`, and its command
   delay as :class:`InputProcessorDelay`.
 
@@ -938,7 +938,7 @@ Below, the hip and knee share one battery and the ankle draws from another:
            index=builder.joint_qd_start[joint],
            kp=0.5,
            clamping=[(ClampingCurrentDuty, {"max_current": 2.0})],
-           motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "vin": 12.0, "supply_from_battery": True}),
+           motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "supply_voltage": 12.0, "supply_from_battery": True}),
        )
        actuators.append(actuator)
    builder.add_battery(BatteryConstantResistance, actuators[:2], nominal_voltage=12.0, resistance=0.2, min_voltage=9.0)

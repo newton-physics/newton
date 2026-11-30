@@ -1338,7 +1338,10 @@ class TestModelBuilderReplicate(unittest.TestCase):
                     DrivePD,
                     output_space=DriveOutputSpace.DUTY,
                     index=dof,
-                    motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "vin": 12.0, "supply_from_battery": True}),
+                    motor=(
+                        MotorDC,
+                        {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "supply_from_battery": True},
+                    ),
                 )
                 builder.add_battery(
                     BatteryConstantResistance, [actuator], nominal_voltage=12.0, resistance=0.5, min_voltage=9.0
