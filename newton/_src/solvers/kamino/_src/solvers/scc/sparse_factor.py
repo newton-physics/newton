@@ -7,7 +7,7 @@ import warp as wp
 
 from ...core.math import FLOAT32_EPS
 from ...core.types import vec6f
-from .kernels import BILATERAL_DIAGONAL_FLOOR, _compact_schur_fits, redundant_row_shift
+from .kernels import _compact_schur_fits, bilateral_diagonal_shift
 
 wp.set_module_options({"enable_backward": False})
 
@@ -81,7 +81,7 @@ def _dense_values(
         pc = wp.sqrt(1.0 / (wp.abs(matrix[col * stride + col]) + FLOAT32_EPS))
         value = pr * matrix[row * stride + col] * pc
         if row == col:
-            value += BILATERAL_DIAGONAL_FLOOR + redundant_row_shift(world, row, kinematic_cts_offset, redundant_shifts)
+            value += bilateral_diagonal_shift(world, row, kinematic_cts_offset, redundant_shifts)
             scale[vio[world] + row] = pr
     elif i == j and r == c:
         value = wp.float32(1.0)
@@ -133,8 +133,7 @@ def _sparse_diagonal(
         diag = wp.abs(diagonal[pvio[world] + row])
         p = wp.sqrt(1.0 / (diag + FLOAT32_EPS))
         scale[bvio[world] + row] = p
-        value = p * diag * p + BILATERAL_DIAGONAL_FLOOR
-        value += redundant_row_shift(world, row, kinematic_cts_offset, redundant_shifts)
+        value = p * diag * p + bilateral_diagonal_shift(world, row, kinematic_cts_offset, redundant_shifts)
     values[pivot, r, r] = value
 
 

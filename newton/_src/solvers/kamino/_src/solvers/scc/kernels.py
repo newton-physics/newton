@@ -35,8 +35,9 @@ int32 = wp.int32
 vec3f = wp.vec3f
 
 _FUSED_INEQUALITY_BLOCK = -2
-# Diagonal floor added to the unit-scaled bilateral block. Smaller floors reduce
-# the equality residual, but closed-loop robots lose contact below this.
+# Diagonal floor added to the unit-scaled bilateral block, except on the kinematic
+# rows covered by the redundancy detection. Smaller floors reduce the equality
+# residual, but closed-loop robots lose contact below this without the detection.
 BILATERAL_DIAGONAL_FLOOR = 7.0e-7
 
 # Extra diagonal shift for bilateral blocks whose factorization fails. Float32
@@ -47,15 +48,19 @@ _FUSED_BILATERAL_BLOCK = -3
 
 
 @wp.func
-def redundant_row_shift(
+def bilateral_diagonal_shift(
     wid: int32, row: int32, kinematic_cts_offset: wp.array[int32], shifts: wp.array2d[float32]
 ) -> float32:
-    """Return the shift of a bilateral row of the unit-scaled block: one on the dropped redundant rows, else zero."""
+    """Return the diagonal shift of a bilateral row of the unit-scaled block.
+
+    The kinematic rows covered by ``shifts`` get one if dropped as redundant, else zero. Other rows get the floor.
+    """
     i = row - kinematic_cts_offset[wid]
     if i >= 0 and i < shifts.shape[1]:
         if shifts[wid, i] > float32(0.0):
             return float32(1.0)
-    return float32(0.0)
+        return float32(0.0)
+    return float32(BILATERAL_DIAGONAL_FLOOR)
 
 
 @wp.func
@@ -166,7 +171,7 @@ def _copy_bilateral_block(
 
     val = p_row * problem_D[ncts * row + col] * p_col
     if row == col:
-        val += float32(BILATERAL_DIAGONAL_FLOOR) + redundant_row_shift(wid, row, kinematic_cts_offset, redundant_shifts)
+        val += bilateral_diagonal_shift(wid, row, kinematic_cts_offset, redundant_shifts)
         bilateral_P[bvio + row] = p_row
     bilateral_D[bilateral_ld[wid] * row + col] = val
 

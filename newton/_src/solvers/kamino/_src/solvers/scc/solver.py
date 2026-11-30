@@ -338,21 +338,23 @@ class SCCSolver:
         self._redundant_joints_update = None
         check_uniform_redundancy_config(self._config, "SCC")
         first = self._config[0]
-        if not first.detect_redundant_kinematics or self._bilateral_solver is None or not has_kinematic_loops(model):
+        if not first.detect_redundant_kinematics or self._bilateral_solver is None:
             return
 
-        self._num_kinematic_cts = model.info.num_joint_kinematic_cts
-        self._redundant_joints_update = first.redundant_kinematics_update
+        # Cover all kinematic rows with shifts, which replace their diagonal floor
         state = self._data.state
         state.kinematic_cts_offset = model.info.joint_kinematic_cts_group_offset
+        if has_kinematic_loops(model):
+            self._num_kinematic_cts = model.info.num_joint_kinematic_cts
+            self._redundant_joints_update = first.redundant_kinematics_update
+            if self._redundant_joints_update != "once":
+                self._redundant_joints = self._make_redundancy_detection(sparse)
+                state.redundant_shifts = self._redundant_joints.shifts
+                return
 
-        # Keep only the shifts between the detections in the `"once"` mode
-        if self._redundant_joints_update == "once":
-            rows = max(self._size.max_of_num_kinematic_joint_cts, 1)
-            state.redundant_shifts = wp.zeros((self._size.num_worlds, rows), dtype=wp.float32, device=self._device)
-        else:
-            self._redundant_joints = self._make_redundancy_detection(sparse)
-            state.redundant_shifts = self._redundant_joints.shifts
+        # Keep only the shifts between the detections in the `"once"` mode, and zero shifts without loops
+        rows = max(self._size.max_of_num_kinematic_joint_cts, 1)
+        state.redundant_shifts = wp.zeros((self._size.num_worlds, rows), dtype=wp.float32, device=self._device)
 
     def _make_redundancy_detection(self, sparse: bool) -> RedundantRowShift:
         """Allocate the detection of redundant kinematic joint rows."""

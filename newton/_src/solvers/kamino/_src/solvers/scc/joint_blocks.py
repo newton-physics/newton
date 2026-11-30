@@ -21,7 +21,7 @@ from ...core.math import FLOAT32_EPS
 from ...core.types import vec6f
 from ...linalg.factorize.llt_blocked_rcm import _sync_threads
 from .coupling import PackedCoupling, _count_bits
-from .kernels import BILATERAL_DIAGONAL_FLOOR, _compact_schur_fits, redundant_row_shift
+from .kernels import _compact_schur_fits, bilateral_diagonal_shift
 from .sparse_kernels import _shuffle_lane_32, _sync_warp_32, _unilateral_nzb_offsets
 
 if TYPE_CHECKING:
@@ -474,8 +474,7 @@ def _assemble_diagonal(
     diag = wp.abs(problem_diag[problem_vio[world] + row])
     p = wp.sqrt(1.0 / (diag + FLOAT32_EPS))
     scale[bilateral_vio[world] + row] = p
-    value = p * diag * p + wp.float32(BILATERAL_DIAGONAL_FLOOR)
-    value += redundant_row_shift(world, row, kinematic_cts_offset, redundant_shifts)
+    value = p * diag * p + bilateral_diagonal_shift(world, row, kinematic_cts_offset, redundant_shifts)
     matrix[world * num_blocks * 36 + row_diagonal[row]] = value
 
 

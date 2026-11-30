@@ -206,7 +206,9 @@ state must then not be singular, e.g. with a straightened loop, and the
 internal stress can still grow near singular configurations, where
 ``redundant_kinematics_update="checked"`` keeps the dropped rows valid at an
 extra cost per step. Both solvers accept the three update modes ``"once"``,
-``"checked"`` and ``"always"``.
+``"checked"`` and ``"always"``. With the detection, the kinematic joint rows
+also skip the small diagonal floor that otherwise keeps the bilateral block of
+closed loops factorizable, which reduces the joint drift.
 
 The detection suits practical mechanisms, e.g. legged robots with closed-loop
 linkages. Mechanisms with many redundant rows that pass through singular

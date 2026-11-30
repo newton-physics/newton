@@ -1331,9 +1331,10 @@ class SCCSolverConfig:
     which make the bilateral block singular and give its direct solve large internal-stress impulses.
 
     The dropped rows carry no impulse, while the kept rows still enforce all joint constraints, so the motion
-    is unchanged. The detection only runs for models with closed kinematic loops. Mechanisms with many
-    redundant rows that pass through singular configurations, e.g. a Hoberman sphere at full extension, can
-    lose the closure of their loops. See :class:`RedundantRowShift` for details. Must be the same in all
+    is unchanged. The detection only runs for models with closed kinematic loops, but the kinematic rows of
+    all models then skip the small diagonal floor of the bilateral block, which reduces the joint drift.
+    Mechanisms with many redundant rows that pass through singular configurations, e.g. a Hoberman sphere at
+    full extension, can lose the closure of their loops. See :class:`RedundantRowShift` for details. Must be the same in all
     worlds. Defaults to `False`.
     """
 

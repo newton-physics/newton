@@ -33,12 +33,14 @@ from newton._src.solvers.kamino._src.solvers.common import WarmStartMode
 from newton._src.solvers.kamino._src.solvers.metrics import SolutionMetrics
 from newton._src.solvers.kamino._src.solvers.scc import SCCSolver, sparse_factor
 from newton._src.solvers.kamino._src.solvers.scc.kernels import (
+    BILATERAL_DIAGONAL_FLOOR,
     BILATERAL_FAILED_PIVOT_SHIFT,
     _find_bilateral_factor_row_start,
     _initialize_scc_status,
     _solve_bilateral_unilateral_response,
     _solve_bilateral_unilateral_response_cooperative,
     _solve_scc_inequalities_colored_pgs,
+    bilateral_diagonal_shift,
 )
 from newton._src.solvers.kamino._src.solvers.scc.projections import (
     contact_friction_normal_load as _contact_friction_normal_load,
@@ -5080,6 +5082,14 @@ class TestSCCSolver(NewtonTestCase):
                 )
 
 
+@wp.kernel
+def _eval_bilateral_diagonal_shift(
+    kinematic_cts_offset: wp.array[wp.int32], shifts: wp.array2d[wp.float32], out: wp.array2d[wp.float32]
+):
+    wid, row = wp.tid()
+    out[wid, row] = bilateral_diagonal_shift(wid, row, kinematic_cts_offset, shifts)
+
+
 class TestSCCRedundantKinematics(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
@@ -5119,6 +5129,7 @@ class TestSCCRedundantKinematics(NewtonTestCase):
                         test, sparse, bilateral_solver_type=solver_type, detect_redundant_kinematics=detect
                     )
                     test.build()
+                    v_free = np.abs(test.problem.data.v_f.numpy()).max()
                     bases = delassus_null_bases(test.problem)
                     add_null_components(test.problem, test.problem.data.v_f, bases, leak)
                     if detect:
@@ -5139,14 +5150,14 @@ class TestSCCRedundantKinematics(NewtonTestCase):
                     self.assertEqual(len(rows), basis.shape[1])
                     np.testing.assert_allclose(lambdas[True, 1e-3][rows], 0.0, atol=1e-3 * scale)
 
-                # Check that the leak changes the impulses much less with the shifts, which keep the velocities
+                # Check that the leak changes the impulses much less with the shifts
                 stress = {
                     detect: np.abs(lambdas[detect, 1e-3] - lambdas[detect, 0.0]).max() for detect in (False, True)
                 }
                 self.assertGreater(stress[False], 100.0 * stress[True])
-                np.testing.assert_allclose(
-                    v_plus[True, 0.0], v_plus[False, 0.0], rtol=0.0, atol=1e-3 * np.abs(v_plus[False, 0.0]).max()
-                )
+
+                # Check that the shifts keep the velocities, up to the diagonal floor that they replace
+                np.testing.assert_allclose(v_plus[True, 0.0], v_plus[False, 0.0], rtol=0.0, atol=1e-4 * v_free)
 
     def test_01_redundant_kinematics_update(self):
         """Check that the update modes keep the dropped rows of the detection, also across resets if detected once."""
@@ -5189,6 +5200,24 @@ class TestSCCRedundantKinematics(NewtonTestCase):
                         lambdas[update], lambdas["always"], rtol=0.0, atol=1e-4 * np.abs(lambdas["always"]).max()
                     )
 
+    def test_01a_kinematic_rows_skip_floor_with_detection(self):
+        """Check that only the kinematic rows covered by the shifts skip the bilateral floor."""
+        floor = np.float32(BILATERAL_DIAGONAL_FLOOR)
+        offset = wp.array([1, 2], dtype=wp.int32, device=self.device)
+        for shifts, expected in (
+            (np.zeros((2, 0)), [[floor] * 4, [floor] * 4]),
+            (np.array([[0.0, 1.0], [1.0, 0.0]]), [[floor, 0.0, 1.0, floor], [floor, floor, 1.0, 0.0]]),
+        ):
+            with self.subTest(covered_rows=shifts.shape[1]):
+                out = wp.zeros((2, 4), dtype=wp.float32, device=self.device)
+                wp.launch(
+                    _eval_bilateral_diagonal_shift,
+                    dim=out.shape,
+                    inputs=[offset, wp.array(shifts, dtype=wp.float32, device=self.device), out],
+                    device=self.device,
+                )
+                np.testing.assert_array_equal(out.numpy(), np.array(expected, dtype=np.float32))
+
     def test_02_public_solver_detects_once_at_creation(self):
         """Check that the public solver detects the redundant rows of models with loops at creation, not in steps,
         if enabled."""
@@ -5207,8 +5236,11 @@ class TestSCCRedundantKinematics(NewtonTestCase):
                     solver = SolverKamino(model, config=config)
                     solver_fd = solver._solver_kamino.solver_fd
                     self.assertEqual(solver_fd.detects_redundant_kinematics_once, detect and has_loops)
-                    num_shifted = int(np.count_nonzero(solver_fd.data.state.redundant_shifts.numpy()))
-                    self.assertEqual(num_shifted > 0, detect and has_loops)
+                    shifts = solver_fd.data.state.redundant_shifts
+                    self.assertEqual(int(np.count_nonzero(shifts.numpy())) > 0, detect and has_loops)
+
+                    # Check that the shifts cover the kinematic rows, which then skip the floor, if enabled
+                    self.assertEqual(shifts.shape[1] > 0, detect)
 
                     # Check that the steps do not detect the redundant rows
                     state_in, state_out = model.state(), model.state()

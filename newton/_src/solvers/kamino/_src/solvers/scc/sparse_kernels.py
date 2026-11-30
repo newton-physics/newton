@@ -17,10 +17,9 @@ from ...linalg.factorize.llt_blocked import make_llt_blocked_solve_func
 from .kernels import (
     _FUSED_BILATERAL_BLOCK,
     _FUSED_INEQUALITY_BLOCK,
-    BILATERAL_DIAGONAL_FLOOR,
     _compact_schur_fits,
     _sync_threads,
-    redundant_row_shift,
+    bilateral_diagonal_shift,
 )
 from .projections import (
     contact_friction_normal_load as _contact_friction_normal_load,
@@ -3564,11 +3563,11 @@ def _set_sparse_bilateral_diagonal(
     diag = wp.abs(problem_diag[pvio + row])
     p = wp.sqrt(1.0 / (diag + FLOAT32_EPS))
     bilateral_P[bvio + row] = p
-    shift = redundant_row_shift(wid, row, kinematic_cts_offset, redundant_shifts)
+    shift = bilateral_diagonal_shift(wid, row, kinematic_cts_offset, redundant_shifts)
     if use_permutation:
         row = inverse_permutation[bvio + row]
     diagonal_index = bilateral_ld[wid] * row + row
-    bilateral_D[diagonal_index] = p * diag * p + float32(BILATERAL_DIAGONAL_FLOOR) + shift
+    bilateral_D[diagonal_index] = p * diag * p + shift
 
 
 @wp.kernel
