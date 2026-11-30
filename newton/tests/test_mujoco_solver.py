@@ -1429,6 +1429,170 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
 
 
 @requires(*MUJOCO_MODULES)
+class TestMuJoCoDegenerateJointLimits(unittest.TestCase):
+    def _make_model(self, *, device="cpu", world_count=1, direct_actuator=False, site_actuator=False, **axis_kwargs):
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(template)
+        body = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        axis = newton.ModelBuilder.JointDofConfig(**axis_kwargs)
+        joint = template.add_joint_d6(-1, body, linear_axes=[axis], angular_axes=[axis], label="d6")
+        template.add_articulation([joint])
+        if direct_actuator:
+            template.add_custom_values(
+                **{
+                    "mujoco:actuator_trnid": wp.vec2i(0, -1),
+                    "mujoco:ctrl_source": int(SolverMuJoCo.CtrlSource.CTRL_DIRECT),
+                }
+            )
+        if site_actuator:
+            site = template.add_site(body, label="tip")
+            template.add_custom_values(
+                **{
+                    "mujoco:actuator_trnid": wp.vec2i(site, -1),
+                    "mujoco:actuator_trntype": int(SolverMuJoCo.TrnType.SITE),
+                    "mujoco:actuator_gear": wp.spatial_vector(1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                }
+            )
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.replicate(template, world_count)
+        return builder.finalize(device=device)
+
+    def _backends(self):
+        yield "cpu", True
+        yield "cuda:0" if wp.is_cuda_available() else "cpu", False
+
+    def test_equal_joint_limits(self):
+        """Restore equal slide and hinge limits and resist forces in both directions."""
+        for device, use_cpu in self._backends():
+            with self.subTest(device=device, use_cpu=use_cpu):
+                model = self._make_model(
+                    device=device, limit_lower=0.25, limit_upper=0.25, limit_ke=1.0e4, limit_kd=200.0
+                )
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu)
+                np.testing.assert_array_equal(model.joint_limit_lower.numpy(), [0.25, 0.25])
+                np.testing.assert_array_equal(model.joint_limit_upper.numpy(), [0.25, 0.25])
+                np.testing.assert_array_equal(solver.mjw_model.jnt_range.numpy()[0], np.full((2, 2), 0.25))
+                np.testing.assert_array_equal(solver.mj_model.jnt_range, np.full((2, 2), 0.25))
+                model.joint_q.fill_(0.25)
+                state, next_state = model.state(), model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                control = model.control()
+                for force in (1.0, -1.0):
+                    control.joint_f.fill_(force)
+                    for _ in range(20):
+                        solver.step(state, next_state, control, None, 0.002)
+                        state, next_state = next_state, state
+                    np.testing.assert_allclose(state.joint_q.numpy(), [0.25, 0.25], atol=1e-3)
+
+    def test_equal_joint_limits_mjcf_export(self):
+        """Export a narrow range around equal limits with a reference offset."""
+        import mujoco
+
+        # MJCF stores six significant digits, so the saved range must stay open above magnitude 1.
+        model = self._make_model(limit_lower=1.0, limit_upper=1.0)
+        model.mujoco.dof_ref.fill_(0.5)
+        with tempfile.TemporaryDirectory() as tmp:
+            filename = os.path.join(tmp, "model.xml")
+            with self.assertWarnsRegex(NewtonWarning, r"d6.*equal.*limits"):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+            np.testing.assert_allclose(solver.mj_model.jnt_range, np.full((2, 2), 1.5), atol=1e-7)
+            saved = mujoco.MjModel.from_xml_path(filename)
+            self.assertTrue(np.all(saved.jnt_range[:, 0] < 1.5))
+            self.assertTrue(np.all(saved.jnt_range[:, 1] > 1.5))
+            np.testing.assert_allclose(saved.jnt_range, np.full((2, 2), 1.5), atol=1e-4)
+
+    def test_zero_drive_force(self):
+        """Suppress both actuators at zero effort and allow runtime effort updates."""
+        for device, use_cpu in self._backends():
+            with self.subTest(device=device, use_cpu=use_cpu):
+                model = self._make_model(
+                    device=device,
+                    effort_limit=0.0,
+                    actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+                    target_ke=100.0,
+                    target_kd=10.0,
+                )
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu)
+                np.testing.assert_array_equal(solver.mj_model.jnt_actfrcrange, np.zeros((2, 2)))
+                state, next_state = model.state(), model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                control = model.control()
+                control.joint_target_q.fill_(1.0)
+                control.joint_target_qd.fill_(1.0)
+                for _ in range(10):
+                    solver.step(state, next_state, control, None, 0.002)
+                    state, next_state = next_state, state
+                np.testing.assert_array_equal(state.joint_q.numpy(), [0.0, 0.0])
+                np.testing.assert_array_equal(state.joint_qd.numpy(), [0.0, 0.0])
+
+                model.joint_effort_limit.fill_(2.0)
+                solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                solver.step(state, next_state, control, None, 0.002)
+                self.assertTrue(np.all(next_state.joint_qd.numpy() > 0.0))
+
+                model.joint_effort_limit.zero_()
+                solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                solver.step(next_state, state, control, None, 0.002)
+                np.testing.assert_allclose(state.joint_qd.numpy(), next_state.joint_qd.numpy(), atol=1e-7)
+
+    def test_zero_drive_force_mjcf_export(self):
+        """Allow passive zero-effort axes in MJCF, but reject zero-force actuators."""
+        import mujoco
+
+        model = self._make_model(effort_limit=0.0)
+        model.joint_target_mode.assign([newton.JointTargetMode.NONE, newton.JointTargetMode.EFFORT])
+        with tempfile.TemporaryDirectory() as tmp:
+            filename = os.path.join(tmp, "model.xml")
+            SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+            saved = mujoco.MjModel.from_xml_path(filename)
+            self.assertEqual(saved.nu, 0)
+            np.testing.assert_array_equal(saved.jnt_actfrclimited, [False, False])
+            os.unlink(filename)
+
+            model.joint_target_mode.fill_(int(newton.JointTargetMode.POSITION_VELOCITY))
+            with self.assertRaisesRegex(ValueError, r"d6.*joint_effort_limit=0.*save_to_mjcf"):
+                SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+            self.assertFalse(os.path.exists(filename))
+
+            for actuator in ("direct_actuator", "site_actuator"):
+                model = self._make_model(effort_limit=0.0, **{actuator: True})
+                model.joint_target_mode.fill_(int(newton.JointTargetMode.NONE))
+                with self.assertRaisesRegex(ValueError, r"d6.*joint_effort_limit=0.*save_to_mjcf"):
+                    SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+                self.assertFalse(os.path.exists(filename))
+
+            # The clamp also limits actuator-side gravity compensation once any actuator exists.
+            model = self._make_model(effort_limit=0.0, direct_actuator=True)
+            model.joint_target_mode.fill_(int(newton.JointTargetMode.NONE))
+            model.mujoco.actuator_trnid.assign([wp.vec2i(1, -1)])
+            model.joint_effort_limit.assign([0.0, 1.0])
+            model.mujoco.gravcomp.fill_(1.0)
+            model.mujoco.jnt_actgravcomp.assign([True, False])
+            with self.assertRaisesRegex(ValueError, r"d6.*axis 0.*joint_effort_limit=0.*save_to_mjcf"):
+                SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+            self.assertFalse(os.path.exists(filename))
+
+    def test_invalid_joint_limits_per_world(self):
+        """Identify invalid scalar limits in both template and non-template worlds."""
+        model = self._make_model(world_count=2, limit_lower=-1.0, limit_upper=1.0)
+        model.joint_label[:] = ["first", "second"]
+        for world in range(2):
+            for attribute, axis, value, error in (
+                ("joint_limit_lower", 0, 2.0, "limit_lower.*limit_upper"),
+                ("joint_effort_limit", 1, -1.0, "effort_limit.*-1"),
+            ):
+                with self.subTest(world=world, attribute=attribute):
+                    array = getattr(model, attribute)
+                    original = array.numpy().copy()
+                    invalid = original.copy()
+                    invalid[2 * world + axis] = value
+                    array.assign(invalid)
+                    with self.assertRaisesRegex(ValueError, rf"{model.joint_label[world]}.*axis {axis}.*{error}"):
+                        SolverMuJoCo(model)
+                    array.assign(original)
+
+
+@requires(*MUJOCO_MODULES)
 class TestMuJoCoSolverJointProperties(unittest.TestCase):
     def test_joint_properties_conversion_and_updates(self):
         """Convert joint attributes and update drive properties, limit gains, and ranges."""
@@ -7205,6 +7369,41 @@ class TestMuJoCoConversion(unittest.TestCase):
         self.assertEqual(solver.mj_model.geom_type[0], mujoco.mjtGeom.mjGEOM_MESH)
         self.assertEqual(solver.mjw_model.geom_type.numpy()[0], mujoco.mjtGeom.mjGEOM_MESH)
 
+    def test_inertia_rounded_past_triangle_inequality_compiles(self):
+        """Export principal moments that miss A + B >= C by float32 rounding, which Newton accepts."""
+        a, b = np.float32(12.814079), np.float32(32.290901)
+        eps = np.finfo(np.float32).eps
+        # A plate, C = A + B, where float32 rounds C one step up.
+        plate = np.diag([a, b, np.nextafter(a + b, np.float32(np.inf))])
+        # Off-diagonal terms that differ by one float32 step. Newton checks their average and keeps the tensor.
+        # MuJoCo reads only the upper term, so its moments miss A + B >= C.
+        skewed = np.array([[2.0, 1.0 + eps, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.float32)
+        # The plate in random axes, so it exports as fullinertia. A fixed seed keeps the test repeatable.
+        rotation = np.linalg.qr(np.random.default_rng(3).normal(size=(3, 3)))[0]
+        rotated = (rotation @ plate.astype(np.float64) @ rotation.T).astype(np.float32)
+        # A plate tilted about x with exact moments 150 + 196 = 346. numpy finds no excess, but mju_eig3 does.
+        tilted = np.array([[150.0, 0.0, 0.0], [0.0, 292.0, -72.0], [0.0, -72.0, 250.0]], dtype=np.float32)
+        for inertia in (plate, skewed, rotated, tilted):
+            with self.subTest(inertia=inertia.tolist()):
+                builder = newton.ModelBuilder()
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(inertia))
+                builder.add_articulation([builder.add_joint_free(body)])
+
+                solver = SolverMuJoCo(builder.finalize(device="cpu"))
+
+                np.testing.assert_allclose(
+                    np.sort(solver.mj_model.body_inertia[1]),
+                    np.linalg.eigvalsh(inertia.astype(np.float64), UPLO="U"),
+                    rtol=1.0e-6,
+                )
+
+        # A negative moment within the same distance of the boundary still fails to compile.
+        builder = newton.ModelBuilder()
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([1.0, 1.0, -1.0e-9])))
+        builder.add_articulation([builder.add_joint_free(body)])
+        with self.assertRaisesRegex(ValueError, "mjMINVAL"):
+            SolverMuJoCo(builder.finalize(device="cpu", skip_validation_inertia=True))
+
     def test_cone_runtime_resize_is_rejected(self):
         """Reject cone resizing because its MuJoCo mesh is compiled during construction."""
         for use_mujoco_cpu in (False, True):
@@ -10242,8 +10441,8 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                     SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
 
 
-class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
-    """Declared update flags of the model attributes SolverMuJoCo consumes."""
+class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
+    """Declared notify flags of the model attributes SolverMuJoCo consumes."""
 
     MJCF = """<mujoco>
       <worldbody>
@@ -10300,7 +10499,7 @@ class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
       </actuator>
     </mujoco>"""
 
-    # Attributes with update flags that SolverMuJoCo does not read.
+    # Attributes with notify flags that SolverMuJoCo does not read.
     NOT_CONSUMED = frozenset(
         {
             # Derived by MuJoCo from body_mass and body_inertia.
@@ -10384,16 +10583,16 @@ class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
         names = [
             name
             for name, spec in model.attribute_specs.items()
-            if spec.update_flags and not spec.deprecated and name not in self.NOT_CONSUMED | self.NOT_PERTURBED
+            if spec.notify_flags and not spec.deprecated and name not in self.NOT_CONSUMED | self.NOT_PERTURBED
         ]
         self.assertGreater(len(names), 60)
         for name in names:
             with self.subTest(attribute=name):
-                flags = model.get_attribute_update_flags(name)
+                flags = model.get_attribute_notify_flags(name)
                 if name in self.MODES:
                     mode_name, mode = self.MODES[name]
                     self._array(model, mode_name).fill_(mode)
-                    solver.notify_model_changed(model.get_attribute_update_flags(mode_name))
+                    solver.notify_model_changed(model.get_attribute_notify_flags(mode_name))
                 array = self._array(model, name)
                 self.assertGreater(array.size, 0, "extend the test model to cover this attribute")
                 # Refresh what earlier edits left stale, so only this edit can change the solver.

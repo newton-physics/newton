@@ -151,25 +151,25 @@ class TestBodyVariants(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one variant per body"):
             _select(model, [0])
 
-    def test_variant_attribute_update_flags(self):
-        """Variants' declarations of a shape attribute merge their update flags in any order."""
+    def test_variant_attribute_notify_flags(self):
+        """Variants' declarations of a shape attribute merge their notify flags in any order."""
         shape_properties = newton.ModelFlags.SHAPE_PROPERTIES
 
-        def flagged(update_flags):
+        def flagged(notify_flags):
             variant = _variant("cube")
             tag = variant.custom_attributes["test:tag"]
-            variant.custom_attributes["test:tag"] = replace(tag, update_flags=update_flags)
+            variant.custom_attributes["test:tag"] = replace(tag, notify_flags=notify_flags)
             return variant
 
         for order in ((None, shape_properties), (shape_properties, None)):
             with self.subTest(order=order):
                 builder = newton.ModelBuilder()
-                variants = [flagged(update_flags) for update_flags in order]
+                variants = [flagged(notify_flags) for notify_flags in order]
                 builder.add_body_variants(builder.add_body(), variants)
                 model = builder.finalize(device="cpu")
-                self.assertEqual(model.get_attribute_update_flags("test:tag"), shape_properties)
+                self.assertEqual(model.get_attribute_notify_flags("test:tag"), shape_properties)
                 # The variant without flags keeps its own declaration.
-                self.assertIsNone(variants[order.index(None)].custom_attributes["test:tag"].update_flags)
+                self.assertIsNone(variants[order.index(None)].custom_attributes["test:tag"].notify_flags)
 
         # An undeclared first variant does not hide a conflict between later ones.
         builder = newton.ModelBuilder()
@@ -185,7 +185,7 @@ class TestBodyVariants(unittest.TestCase):
             )
         )
         builder.add_body_variants(builder.add_body(), [flagged(shape_properties)])
-        self.assertEqual(builder.custom_attributes["test:tag"].update_flags, shape_properties)
+        self.assertEqual(builder.custom_attributes["test:tag"].notify_flags, shape_properties)
 
     def test_variant_ids_follow_bodies(self):
         """Variant ids are positions in each body's list, whatever else the scene declares."""

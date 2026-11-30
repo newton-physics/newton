@@ -422,6 +422,7 @@ class RenderContext:
         if self._checkerboard_texture_id is None:
             self._checkerboard_texture_id = len(self._texture_data_source)
         texture_ids[shape_indices] = self._checkerboard_texture_id
+        self._render_state.has_shape_textures = len(shape_indices) > 0
 
         checkerboard_data = TextureData()
         checkerboard_data.texture = wp.Texture2D(
@@ -912,6 +913,7 @@ class RenderContext:
 
         shape_types = model.shape_type.numpy() if model.shape_type is not None else ()
         texture_data_ids, mesh_data_ids = ids(model.shape_source, shape_types)
+        variant_texture_ids = []
         if self._variant_rows is not None:
             variant_types = model._variant_shape_geometry["shape_type"].numpy()
             variant_texture_ids, variant_mesh_data_ids = ids(model._variant_shape_source, variant_types)
@@ -927,6 +929,8 @@ class RenderContext:
             else -1
             for mesh in deformable_visual_meshes
         ]
+        # Without textures to sample, the render kernel compiles texture sampling out.
+        self._render_state.has_shape_textures = any(i >= 0 for i in (*texture_data_ids, *variant_texture_ids))
         self._render_state.has_triangle_mesh_textures = any(i >= 0 for i in skin_texture_ids)
 
         self._texture_data = wp.array(self._texture_data_source, dtype=TextureData, device=self.device)

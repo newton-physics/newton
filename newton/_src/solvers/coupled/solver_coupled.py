@@ -3856,7 +3856,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
     def _attribute_matches_model_flags(self, attribute: _AttributeProjection, flags: int) -> bool:
         """Return whether a projected model attribute is covered by change flags.
 
-        An attribute matches the flags it declares (see :meth:`Model.get_attribute_update_flags`).
+        An attribute matches the flags it declares (see :meth:`Model.get_attribute_notify_flags`).
         Entry views hold copies, so attributes that declare no flag, including those solvers read at
         every step, match the flags of their entity frequency.
         """
@@ -3867,8 +3867,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
             )
         spec = self.model._attribute_spec(attribute.name)
-        if spec is not None and spec.update_flags:
-            return bool(flags & int(spec.update_flags))
+        if spec is not None and spec.notify_flags:
+            return bool(flags & int(spec.notify_flags))
         model_frequency = self.model.AttributeFrequency
         frequency_flags = {
             model_frequency.BODY: ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES,
