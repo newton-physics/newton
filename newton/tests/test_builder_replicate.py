@@ -23,7 +23,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         source = self._make_source()
 
         def previous_actuator(values, context):
-            entries = context["destination_builder"].actuator_entries
+            entries = context["destination_builder"]._actuator_entries
             return [sum(len(entry.indices) for entry in entries.values()) - 1] * len(values)
 
         source.add_custom_attribute(
@@ -169,7 +169,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
             "_raw_array_access_active",
             "_array_backed_attributes",
             "_shape_collision_filter_pairs",
-            "actuator_entries",
+            "_actuator_entries",
             "custom_attributes",
         )
         for name in sorted(set(vars(expected)) | set(vars(actual))):
@@ -204,9 +204,9 @@ class TestModelBuilderReplicate(unittest.TestCase):
         for name, expected_attr in expected.custom_attributes.items():
             self.assertEqual(expected_attr.values, actual.custom_attributes[name].values)
 
-        self.assertEqual(set(expected.actuator_entries), set(actual.actuator_entries))
-        for key, expected_entry in expected.actuator_entries.items():
-            actual_entry = actual.actuator_entries[key]
+        self.assertEqual(set(expected._actuator_entries), set(actual._actuator_entries))
+        for key, expected_entry in expected._actuator_entries.items():
+            actual_entry = actual._actuator_entries[key]
             for field in ("indices", "pos_indices", "drive_args", "input_processor_args", "clamping_args"):
                 self.assertEqual(getattr(expected_entry, field), getattr(actual_entry, field))
 
