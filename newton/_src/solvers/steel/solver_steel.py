@@ -20,8 +20,19 @@ from ...core.types import MAXVAL, override
 from ...exceptions import NewtonDeprecationWarning, NewtonWarning
 from ...geometry.flags import MeshProperties, ShapeFlags
 from ...geometry.utils import _scan_scratch_size, scan_with_total
-from ...sim import BodyFlags, Contacts, Control, JointType, Model, ModelBuilder, ModelFlags, State, StateFlags
+from ...sim import (
+    BodyFlags,
+    Contacts,
+    Control,
+    JointType,
+    Model,
+    ModelBuilder,
+    ModelFlags,
+    State,
+    StateFlags,
+)
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from . import contact_compliance as _contact_compliance
@@ -89,6 +100,7 @@ from .kernels import (
     apply_world_contact_restitution,
     apply_world_impulses_to_velocity,
     assign_world_contact_slots,
+    build_distance_limit_rows,
     build_joint_limit_rows,
     build_mass_update_mask,
     build_mf_body_map,
@@ -191,7 +203,7 @@ from .kernels import (
     rotate_mf_body_Hinv_to_free_root_anchor,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
-    scale_array_inplace,
+    scale_shape_friction,
     scatter_augmented_drive_dof_K,
     scatter_qdd_from_groups,
     snapshot_contact_warmstart,
@@ -233,6 +245,8 @@ _DEFAULT_ANGULAR_DAMPING = 0.05
 _ATTRIBUTE_NAMESPACE = "steel"
 # Per-world preset of the first rejected row slot: no reservation was rejected.
 _ROW_SLOT_UNBOUNDED = 2**31 - 1
+# Sentinel of the first-invalid-shape flags, larger than any shape index.
+_NO_INVALID_SHAPE = 2**31 - 1
 _CONTACT_BUILD_THREAD_CAP = 65536
 _CONTACT_JACOBIAN_WORKER_CAP = 4096
 _CONTACT_JACOBIAN_MAX_DOF = 10
@@ -267,6 +281,12 @@ _LOCAL_RESIDUAL_MAX_ROWS = 40
 _LOCAL_RESIDUAL_MF_MAX_ROWS = 12
 # Largest contact regularization; larger values do not change the float32 weight usefully.
 _MAX_CONTACT_REGULARIZATION = 1.0e6
+# Bounds of the automatic articulation_constraint_max; at the cap the matrix-free sweep still keeps its row
+# metadata resident in shared memory (_MFGS_RESIDENT_METADATA_MAX_BYTES), which larger capacities give up.
+_AUTO_ARTICULATION_CONSTRAINT_MIN = 32
+_AUTO_ARTICULATION_CONSTRAINT_MAX = 256
+# A dense contact takes a normal row and two friction rows, and a torsion row when contact torsion is on.
+_DENSE_ROWS_PER_CONTACT = 3
 # One-warp worlds packed per block of the propagation row sweep, which uses no shared memory.
 _PROPAGATION_WORLDS_PER_BLOCK = 2
 _SOLVE_MODES = ("serial", "colored")
@@ -359,8 +379,8 @@ def _validate_solve_mode(solve_mode, articulated_contact_response) -> None:
 def _validate_supported_model(model: Model) -> None:
     """Reject model features this solver does not simulate instead of ignoring them.
 
-    Joint-owned and legacy mimic relationships and loop-closing joints are validated
-    when the solver builds their constraint rows.
+    Joint-owned mimic relationships and loop-closing joints are validated when the
+    solver builds their constraint rows.
     """
     if model.particle_count:
         raise NotImplementedError("SolverSteel does not simulate particles.")
@@ -390,11 +410,11 @@ def _model_has_bilateral_constraints(model: Model) -> bool:
     These become dense bilateral rows wherever the solver supports them. Disabled joints
     count too, because a released closure can be re-enabled without rebuilding the solver.
     """
-    if int(getattr(model, "constraint_mimic_count", 0)):
-        return True
     if not model.joint_count:
         return False
     if model.joint_mimic_joint is not None and np.any(model.joint_mimic_joint.numpy() >= 0):
+        return True
+    if _joint_equality_rows(model).size:
         return True
     if model.joint_articulation is None or not model.body_count:
         return False
@@ -407,19 +427,50 @@ def _model_has_bilateral_constraints(model: Model) -> bool:
     return bool(np.any(owned[joint_child[closure]]))
 
 
-def _unprojected_equality_constraints(model: Model) -> np.ndarray:
-    """Return the enabled MuJoCo equality rows that no Newton loop joint or mimic enforces.
+def _joint_equality_rows(model: Model) -> np.ndarray:
+    """Return the MuJoCo JOINT equality rows that SolverSteel enforces as mimic rows.
 
-    The MJCF and USD importers convert MuJoCo equalities to Newton loop joints or mimic
-    constraints by default and keep the original row in ``model.mujoco.equality_constraint_*``
-    with a ``target_kind`` / ``target`` link to the projected entity. Such a row is enforced
-    (or rejected) through that entity. A row without a valid link is MuJoCo-only physics.
+    These couple two whole REVOLUTE or PRISMATIC joints of one articulation; the rows'
+    enabled flags are not considered.
+    """
+    from ..mujoco.enums import EqType  # noqa: PLC0415
+
+    mujoco = getattr(model, "mujoco", None)
+    count = int(getattr(mujoco, "equality_constraint_count", 0) or 0) if mujoco is not None else 0
+    if not count or not model.joint_count or model.joint_articulation is None:
+        return np.zeros(0, dtype=np.int32)
+
+    def field(name: str) -> np.ndarray:
+        values = getattr(mujoco, f"equality_constraint_{name}", None)
+        return values.numpy() if values is not None else np.full(count, -1, dtype=np.int32)
+
+    joint1, joint2 = field("joint1"), field("joint2")
+    rows = (field("type") == int(EqType.JOINT)) & (joint1 >= 0) & (joint2 >= 0) & (joint1 != joint2)
+    scalar = np.isin(model.joint_type.numpy(), (int(JointType.REVOLUTE), int(JointType.PRISMATIC)))
+    articulation = model.joint_articulation.numpy()
+    follower, leader = np.where(rows, joint1, 0), np.where(rows, joint2, 0)
+    rows &= scalar[follower] & scalar[leader]
+    # A DoF selector may only name the scalar joint's own DoF.
+    joint_qd_start = model.joint_qd_start.numpy()
+    for selector, joint in ((field("joint1_dof"), follower), (field("joint2_dof"), leader)):
+        rows &= (selector < 0) | (selector == joint_qd_start[joint])
+    rows &= (articulation[follower] >= 0) & (articulation[follower] == articulation[leader])
+    return np.flatnonzero(rows).astype(np.int32)
+
+
+def _unprojected_equality_constraints(model: Model) -> np.ndarray:
+    """Return the enabled MuJoCo equality rows that SolverSteel does not enforce.
+
+    A JOINT row is enforced directly when :func:`_joint_equality_rows` accepts it. The MJCF and
+    USD importers convert CONNECT and WELD equalities to Newton loop joints by default and keep
+    the original row in ``model.mujoco.equality_constraint_*`` with a ``target_kind`` /
+    ``target`` link to the joint. Such a row is enforced (or rejected) through that joint. Any
+    other row is MuJoCo-only physics.
 
     A link is valid only when the target is structurally the row's projection, as the importers
     build it: a CONNECT row links a ball joint and a WELD row a fixed joint (a ball joint when its
     torquescale is 0) outside any articulation that joins the row's two bodies (or its body and the
-    world), and a JOINT row links a mimic constraint between the row's two joints. Anchors and
-    coefficients are not compared.
+    world). Anchors are not compared.
     """
     from ..mujoco.enums import EqType  # noqa: PLC0415
     from ..mujoco.equality import MjcEqualityTargetKind  # noqa: PLC0415
@@ -433,6 +484,7 @@ def _unprojected_equality_constraints(model: Model) -> np.ndarray:
     target_kind = getattr(mujoco, "equality_constraint_target_kind", None)
     target = getattr(mujoco, "equality_constraint_target", None)
     projected = np.zeros(count, dtype=bool)
+    projected[_joint_equality_rows(model)] = True
     if target_kind is not None and target is not None:
         target_kind = target_kind.numpy()
         target = target.numpy()
@@ -444,7 +496,6 @@ def _unprojected_equality_constraints(model: Model) -> np.ndarray:
         eq_type = field("type")
         body1, body2 = field("body1"), field("body2")
         torquescale = field("torquescale")
-        joint1, joint2 = field("joint1"), field("joint2")
         joint_count = int(model.joint_count)
         joint_type = model.joint_type.numpy() if joint_count else None
         joint_parent = model.joint_parent.numpy() if joint_count else None
@@ -452,9 +503,6 @@ def _unprojected_equality_constraints(model: Model) -> np.ndarray:
         joint_articulation = (
             model.joint_articulation.numpy() if joint_count and model.joint_articulation is not None else None
         )
-        mimic_count = int(getattr(model, "constraint_mimic_count", 0) or 0)
-        mimic_joint0 = model.constraint_mimic_joint0.numpy() if mimic_count else None
-        mimic_joint1 = model.constraint_mimic_joint1.numpy() if mimic_count else None
         loop_joint_types = {int(EqType.CONNECT): {int(JointType.BALL)}, int(EqType.WELD): {int(JointType.FIXED)}}
         for row in range(count):
             kind, index = int(target_kind[row]), int(target[row])
@@ -473,12 +521,6 @@ def _unprojected_equality_constraints(model: Model) -> np.ndarray:
                     and int(joint_child[index]) >= 0
                     and joint_bodies == rows_bodies
                 )
-            elif kind == int(MjcEqualityTargetKind.MIMIC) and 0 <= index < mimic_count:
-                projected[row] = (
-                    int(eq_type[row]) == int(EqType.JOINT)
-                    and int(mimic_joint0[index]) == int(joint1[row])
-                    and int(mimic_joint1[index]) == int(joint2[row])
-                )
     return np.flatnonzero(enabled & ~projected).astype(np.int32)
 
 
@@ -488,10 +530,10 @@ def _validate_equality_constraints(model: Model) -> None:
     if rows.size:
         raise NotImplementedError(
             f"SolverSteel does not enforce MuJoCo equality constraints: model.mujoco.equality_constraint "
-            f"rows {rows[:16].tolist()} are enabled and not converted to a Newton loop joint or mimic "
-            "constraint. Import with convert_mjc_equality_constraints=True (joint equalities that omit joint2 or "
-            "target a multi-DoF joint, such as joints sharing a body, stay MuJoCo rows even then), model the "
-            "constraint with Newton joints, or disable the rows (equality_constraint_enabled)."
+            f"rows {rows[:16].tolist()} are enabled, and they are neither converted to a Newton loop joint nor "
+            "joint equalities between two REVOLUTE or PRISMATIC joints of one articulation. Import with "
+            "convert_mjc_equality_constraints=True, model the constraint with Newton joints, or disable the "
+            "rows (equality_constraint_enabled)."
         )
 
 
@@ -507,25 +549,14 @@ def _clear_dense_row_state(
         dropped[family, world] = 0
 
 
-@wp.func
-def _world_rows_lost(
-    world: int,
-    dense_count: wp.array[int],
-    mf_count: wp.array[int],
-    propagation_count: wp.array[int],
-    dropped: wp.array2d[int],
-    dense_capacity: int,
-    mf_capacity: int,
-    propagation_capacity: int,
-):
-    return (
-        dense_count[world] > dense_capacity
-        or mf_count[world] > mf_capacity
-        or propagation_count[world] > propagation_capacity
-        or dropped[0, world] > 0
-        or dropped[1, world] > 0
-        or dropped[2, world] > 0
-    )
+# Columns of SolverSteel._overflow_causes, one per kind of loss.
+_OVERFLOW_CAUSE_DENSE = wp.constant(0)
+_OVERFLOW_CAUSE_FREE_BODY = wp.constant(1)
+_OVERFLOW_CAUSE_PROPAGATION = wp.constant(2)
+_OVERFLOW_CAUSE_CONTACTS = wp.constant(3)
+_OVERFLOW_CAUSE_CROSS_WORLD = wp.constant(4)
+_OVERFLOW_CAUSE_REDUCTION = wp.constant(5)
+_OVERFLOW_CAUSE_COUNT = 6
 
 
 @wp.kernel
@@ -543,8 +574,9 @@ def _finalize_constraint_status(
     contact_capacity: int,
     has_responding_global: int,
     overflow: wp.array[wp.bool],
+    overflow_causes: wp.array2d[int],
 ):
-    """Latch invalid-world status until reset; counts come from the per-family finalize kernels.
+    """Latch invalid-world status and its kinds of loss until reset; counts come from the per-family finalize kernels.
 
     ``overflow`` has one entry per world plus a final entry for global (world ``-1``)
     articulations. Global articulations are solved in world 0's row storage, so a row
@@ -553,25 +585,40 @@ def _finalize_constraint_status(
     """
     slot = wp.tid()
     global_slot = overflow.shape[0] - 1
-    lost = contact_count[0] > contact_capacity or reduction_overflow[0] != 0 or cross_world_contacts[slot] > 0
+    lost = False
+    if contact_count[0] > contact_capacity:
+        overflow_causes[slot, _OVERFLOW_CAUSE_CONTACTS] = 1
+        lost = True
+    if reduction_overflow[0] != 0:
+        overflow_causes[slot, _OVERFLOW_CAUSE_REDUCTION] = 1
+        lost = True
+    if cross_world_contacts[slot] > 0:
+        overflow_causes[slot, _OVERFLOW_CAUSE_CROSS_WORLD] = 1
+        lost = True
     world = slot
     if slot == global_slot:
         world = -1
         if has_responding_global != 0:
             world = 0
     if world >= 0:
-        lost = lost or _world_rows_lost(
-            world,
-            dense_count,
-            mf_count,
-            propagation_count,
-            dropped,
-            dense_capacity,
-            mf_capacity,
-            propagation_capacity,
-        )
+        if dense_count[world] > dense_capacity or dropped[0, world] > 0:
+            overflow_causes[slot, _OVERFLOW_CAUSE_DENSE] = 1
+            lost = True
+        if mf_count[world] > mf_capacity or dropped[1, world] > 0:
+            overflow_causes[slot, _OVERFLOW_CAUSE_FREE_BODY] = 1
+            lost = True
+        if propagation_count[world] > propagation_capacity or dropped[2, world] > 0:
+            overflow_causes[slot, _OVERFLOW_CAUSE_PROPAGATION] = 1
+            lost = True
     if lost:
         overflow[slot] = True
+
+
+@wp.kernel
+def _count_constraint_overflow(overflow: wp.array[wp.bool], count: wp.array[int]):
+    """Count the flagged status entries into ``count[0]``, which starts at zero."""
+    if overflow[wp.tid()]:
+        wp.atomic_add(count, 0, 1)
 
 
 @wp.kernel
@@ -583,12 +630,16 @@ def _reset_solver_status(
     overflow: wp.array[wp.bool],
     disabled_tree_joint: wp.array[wp.bool],
     joint_friction_invalid: wp.array[wp.bool],
+    overflow_causes: wp.array2d[int],
+    shape_mu_invalid_world: wp.array[wp.bool],
+    shape_friction_rejected: wp.array[wp.bool],
     fk_id_valid: wp.array[int],
 ):
     """Clear the status of selected worlds, request a mass refresh of their articulations and drop their carried kinematics.
 
-    ``overflow``, ``disabled_tree_joint``, ``joint_friction_invalid`` and ``world_mask`` share the
-    ``(world_count + 1,)`` layout. ``articulation_world`` holds the model's articulation worlds, so
+    ``overflow``, ``disabled_tree_joint``, ``joint_friction_invalid``, the rows of ``overflow_causes``,
+    ``shape_mu_invalid_world``, ``shape_friction_rejected`` and ``world_mask`` share the ``(world_count + 1,)`` layout.
+    ``articulation_world`` holds the model's articulation worlds, so
     global articulations (world ``-1``) are selected by the final mask entry.
     """
     tid = wp.tid()
@@ -597,10 +648,26 @@ def _reset_solver_status(
             overflow[tid] = False
             disabled_tree_joint[tid] = False
             joint_friction_invalid[tid] = False
+            for cause in range(overflow_causes.shape[1]):
+                overflow_causes[tid, cause] = 0
+            # Worlds still using a flagged shape stay reported.
+            shape_friction_rejected[tid] = shape_mu_invalid_world[tid]
     if tid < mass_update_requested.shape[0]:
         if not world_mask or reset_world_selected(articulation_world[tid], world_mask, world_count):
             mass_update_requested[tid] = 1
             fk_id_valid[tid] = 0
+
+
+@wp.kernel
+def _reset_shape_friction_rejected(
+    world_mask: wp.array[wp.bool],
+    shape_mu_invalid_world: wp.array[wp.bool],
+    shape_friction_rejected: wp.array[wp.bool],
+):
+    """Reset the shape-friction rejection record of selected worlds to the worlds of currently flagged shapes."""
+    tid = wp.tid()
+    if not world_mask or world_mask[tid]:
+        shape_friction_rejected[tid] = shape_mu_invalid_world[tid]
 
 
 @wp.kernel
@@ -1417,19 +1484,41 @@ class SolverSteel(SolverBase, CouplingInterface):
       :attr:`~newton.Model.joint_rest_q` on PRISMATIC, REVOLUTE and D6 DOFs, applied
       explicitly as ``stiffness * (rest_q - q)`` like :class:`~newton.solvers.SolverFeatherstone`,
       independently of drives and joint limits. Unlike the implicit drives, explicit springs
-      stay stable only for roughly ``dt * sqrt(stiffness / m_eff) < 2`` per DOF.
+      stay stable only for roughly ``dt * sqrt(stiffness / m_eff) < 2`` per DOF. Construction and
+      eager :meth:`notify_model_changed` calls warn about stiffness on other DOFs, which is ignored; a
+      notification during CUDA graph capture skips the check.
     - Joint limits: with ``enable_joint_limits=True``, every finite
       :attr:`~newton.Model.joint_limit_lower` / :attr:`~newton.Model.joint_limit_upper` of a
-      PRISMATIC, REVOLUTE or D6 DOF is a unilateral row. Joint limits are not enforced by
-      default. Joint velocity limits (:attr:`~newton.Model.joint_velocity_limit`) are
-      enforced as rows when ``enable_joint_velocity_limits`` is set.
+      PRISMATIC, REVOLUTE or D6 DOF is a unilateral row, and so is each positive
+      ``min_distance`` and non-negative ``max_distance`` of a DISTANCE joint that roots its
+      articulation (the limits of its first DOF) on the distance between the joint's two anchors.
+      Both bounds act along the predicted end-of-step separation, except that the lower bound acts
+      along the current separation when the step crosses the parent anchor, so it stops the anchor
+      on the near side; a zero ``max_distance`` bounds the anchor on all three axes and
+      overrides ``min_distance``. Each row bounds the anchor's velocity along one direction:
+      when the child anchor is offset from the child's center of mass, or the root carries
+      descendant bodies, its impulse can also change the anchor's transverse velocity, and with
+      an offset COM rotation adds integration error, so the anchor can pass a bound and drift
+      from a zero ``max_distance``. A step that would cross the parent anchor with both bounds active can
+      also pass ``max_distance``. The rows take their direction from the anchor velocity before
+      the solve, so a velocity change from contacts or other rows in the same step can carry the
+      anchor past ``max_distance``. A shorter timestep reduces these errors; more
+      iterations of the same rows do not remove them. A kinematic root gets no rows. Any other
+      DISTANCE joint raises :class:`NotImplementedError` when limits are enabled, whatever its
+      current bounds, since bounds are read every step. Joint limits are not enforced by default. Joint velocity limits
+      (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
+      ``enable_joint_velocity_limits`` is set.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
       :attr:`~newton.Model.joint_friction` of PRISMATIC, REVOLUTE, BALL and D6 DOFs bounds one
       row per DOF.
-    - Mimic joints (:meth:`~newton.ModelBuilder.set_joint_mimic`, and the deprecated
-      mimic constraints) within one articulation: one bilateral row per follower
-      coordinate enforces ``q_follower = coeffs[0] + coeffs[1] * q_leader``. The
-      coefficients are read every step.
+    - Mimic joints (:meth:`~newton.ModelBuilder.set_joint_mimic`) within one articulation:
+      one bilateral row per follower coordinate enforces
+      ``q_follower = coeffs[0] + coeffs[1] * q_leader``. The coefficients are read every step.
+    - MuJoCo joint equalities (``model.mujoco.equality_constraint_*`` rows of type ``JOINT``)
+      between two REVOLUTE or PRISMATIC joints of one articulation: one bilateral row
+      enforces ``q_joint1 = polycoef[0] + polycoef[1] * q_joint2``. The coefficients and the
+      row's enabled flag are read every step; higher-order ``polycoef`` terms are not
+      enforced.
     - Loop-closing BALL, REVOLUTE and FIXED joints (joints outside the articulation tree whose
       child belongs to an articulation): three bilateral rows pin the joint's parent and
       child anchors together, a REVOLUTE closure adds two rows that keep the child's
@@ -1486,15 +1575,19 @@ class SolverSteel(SolverBase, CouplingInterface):
       loop closures between two dynamic articulations raise
       :class:`NotImplementedError`. :attr:`~newton.Model.joint_enabled` is supported only
       for loop-closing joints: construction raises for a disabled tree joint, and a tree
-      joint disabled later is reported by :meth:`check_constraint_capacity`. Enabled MuJoCo equality constraints
-      (``model.mujoco.equality_constraint_*``) are enforced through the loop joint or mimic
-      constraint the importer converted them to; an enabled row without such a conversion
-      raises :class:`NotImplementedError`, also when it is enabled later and
+      joint disabled later is reported by :meth:`check_constraint_capacity`. Enabled MuJoCo
+      CONNECT and WELD equality constraints (``model.mujoco.equality_constraint_*``) are enforced
+      through the loop joint the importer converted them to; an enabled row without such a
+      conversion, or a joint equality other than the supported ones above, raises
+      :class:`NotImplementedError`, also when it is enabled later and
       :meth:`notify_model_changed` is called with
       :attr:`~newton.ModelFlags.CONSTRAINT_PROPERTIES`. A row counts as converted only
-      when its ``target_kind`` / ``target`` link names a loop joint or mimic constraint
-      between the row's own bodies or joints. Particles are not simulated.
+      when its ``target_kind`` / ``target`` link names a loop joint between the row's own
+      bodies. Particles are not simulated.
     - Gradients are not supported.
+    - Bias (Coriolis and centrifugal) forces are explicit, so articulated chains with high joint
+      speeds can gain energy; a smaller ``dt`` reduces it and more ``iterations`` do not. See
+      :ref:`Tuning Solver Reference`.
 
     On CUDA, branched articulations use sparse mass factors when
     every articulated (non-free-body) response group shares one joint topology with at most
@@ -1517,14 +1610,15 @@ class SolverSteel(SolverBase, CouplingInterface):
     skips the diagonal path.
 
     Constraint rows are stored per world with fixed capacities (``articulation_constraint_max``
-    for rows of articulated bodies, ``free_body_constraint_max`` for free-body contacts, and
-    ``propagation_constraint_max`` for propagation rows, by default the sum of the other two, see
-    ``articulated_contact_response``). Rows that do not fit are dropped and the world is
-    flagged in :attr:`constraint_overflow`, a device boolean array with one entry per world plus a final entry for global
-    (world ``-1``) articulations. It also records contact-buffer overflow and contacts
-    dropped by global contact reduction. The flags persist until :meth:`reset`. Read them
-    in a device kernel (for example an RL termination term) or call
-    :meth:`check_constraint_capacity` outside graph capture.
+    for rows of articulated bodies, sized from the model by default, ``free_body_constraint_max``
+    for free-body contacts, and ``propagation_constraint_max`` for propagation rows, by default the
+    sum of the other two, see ``articulated_contact_response``). Rows that do not fit are dropped
+    and the world is flagged in :attr:`constraint_overflow`, a device boolean array with one entry
+    per world plus a final entry for global (world ``-1``) articulations. It also records
+    contact-buffer overflow and contacts dropped by global contact reduction. The flags persist
+    until :meth:`reset`. Read the flags in a device kernel (for example an RL termination term)
+    or call :meth:`check_constraint_capacity` outside graph capture; with
+    ``raise_constraint_overflow`` a later eager :meth:`step` raises once a world is flagged.
 
     Global articulations are solved together with world 0. A kinematic global free body
     (for example a moving platform) contacts the bodies of every world.
@@ -1536,6 +1630,25 @@ class SolverSteel(SolverBase, CouplingInterface):
     :attr:`constraint_overflow`. The constructor warns once if the model's shape flags and
     collision groups allow such contacts. Use world geometry or a kinematic free body for
     scenery shared by all worlds, or add the body to every world.
+
+    Treat row and contact-buffer overflow as a sizing error and raise those capacities until no world is flagged.
+    The capacities are set at construction and :meth:`reset` clears the flags without restoring the simulation state,
+    so to recover, discard the output of the flagged steps, restore a state from before the overflow, rebuild with
+    larger capacities and capture new graphs. Row capacities are solver arguments, so a row overflow needs a new
+    solver. The contact capacity is the :class:`~newton.Contacts` buffer's ``rigid_contact_max``, and the solver sizes
+    its contact scratch from :attr:`model.rigid_contact_max <newton.Model.rigid_contact_max>` when it is constructed.
+    For a contact-buffer overflow, construct a new :class:`~newton.CollisionPipeline` with a larger
+    ``rigid_contact_max``, which it publishes to the model, allocate a new :class:`~newton.Contacts` from it, and then
+    construct a new solver. For contacts dropped by mesh contact reduction, construct the pipeline with larger
+    reduction capacities, such as ``max_triangle_pairs`` and ``contact_reduction_hashtable_size_factor``. With
+    ``body_pair_reduction``, raw contacts are staged in a buffer sized by the larger of ``rigid_contact_max`` and the
+    automatic contact estimate, so a staging overflow needs a ``rigid_contact_max`` above that estimate, rebuilt as for
+    a contact-buffer overflow. When the group table is too small, a frame keeps every primitive and convex contact,
+    which can overflow the contact buffer; raise ``BodyPairReductionConfig.hashtable_size_factor`` for that.
+    The unsolvable cross-world contacts above set the same flag, and no capacity clears them. Which
+    contacts keep their rows is described under ``deterministic``. As that set changes, a contact that penetrated
+    while it had no rows is pushed out by the position correction when it regains them, which can add energy and
+    make the state diverge.
 
     Solver observables:
         :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` is populated when
@@ -1564,7 +1677,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         The accounting has these limits:
 
         - With ``enable_bilateral_preelimination`` the loop-closure reactions are left out;
-          requesting the wrench warns once.
+          requesting the wrench warns once while a loop closure is enabled in
+          :attr:`~newton.Model.joint_enabled` as of construction or the last
+          ``JOINT_PROPERTIES`` notification outside graph capture. Editing ``joint_enabled``
+          in place without that notification, or notifying during capture, changes the
+          closure rows but not this warning.
         - A body whose inbound joint is FREE reports the residual of its discrete momentum
           balance, its FREE ``joint_f`` less ``armature * qdd``; with neither, its force part is
           zero up to solver tolerance. The stabilized gyroscopic update of single-body FREE
@@ -1656,6 +1773,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     free_body_constraint_max = _ConstructionOption()
     propagation_constraint_max = _ConstructionOption()
     warn_constraint_overflow = _StepOption(lambda name, value: bool(value))
+    raise_constraint_overflow = _StepOption(lambda name, value: bool(value))
     row_watermark = _ConstructionOption()
     drive_mode = _ConstructionOption()
     fuse_joint_velocity_limits = _ConstructionOption()
@@ -1720,7 +1838,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         - ``steel:min_torsional_patch_radius`` [m] is the effective spin radius of the
           shape's contacts (``physxCollision:minTorsionalPatchRadius``, default 0, no
-          torsion). PhysX also scales a radius with the penetration depth through
+          torsion). A positive radius needs a :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode`
+          with torsional friction, which the USD importer selects with it. PhysX also
+          scales a radius with the penetration depth through
           ``physxCollision:torsionalPatchRadius``; this solver does not. Set it before
           constructing the solver, which enables torsion only when a radius is positive.
 
@@ -1857,10 +1977,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         enable_joint_velocity_limits: bool = False,
         velocity_limit_activation_fraction: float = 0.0,
         enable_joint_friction: bool = False,
-        articulation_constraint_max: int = 32,
+        articulation_constraint_max: int | None = None,
         free_body_constraint_max: int = 512,
         propagation_constraint_max: int | None = None,
         warn_constraint_overflow: bool = True,
+        raise_constraint_overflow: bool = False,
         row_watermark: bool = False,
         drive_mode: Literal["augmented", "rows"] = "augmented",
         fuse_joint_velocity_limits: bool = True,
@@ -1930,10 +2051,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             iterations: Number of projected Gauss-Seidel iterations per step.
             baumgarte: Baumgarte position-correction factor of contact and joint-limit rows,
                 as a fraction of the position error removed per step.
-            cfm: Constraint force mixing added to every row's effective-mass diagonal,
-                which regularizes redundant rows. Drive rows of ``drive_mode="rows"`` use
-                their exact unit response instead, and the coupled contact solves of a
-                ``friction_mode`` other than ``"fixed_normal"`` leave it off their contact blocks.
+            cfm: Shift added to the step denominator ``J H^-1 J^T`` of the scalar PGS rows. Drive
+                rows of ``drive_mode="rows"`` use their exact unit response instead, the coupled contact
+                solves of a ``friction_mode`` other than ``"fixed_normal"`` leave it off their contact
+                blocks, and compliant normal rows replace it with their compliance term. It damps
+                unconverged sweeps, leaves the converged solution of unregularized rows unchanged and
+                scales the penetration of rows regularized by ``contact_regularization``; to soften
+                contacts use ``contact_regularization`` or ``contact_compliance``.
             relaxation: Successive over-relaxation factor of the PGS sweep.
             update_mass_matrix_interval: Rebuild and refactor the mass matrix every this many
                 calls to :meth:`step`; ``1`` rebuilds it every step. Larger values reuse a
@@ -1945,9 +2069,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 is checked on the device, so replaying a graph after a step or graph with a
                 different timestep refreshes the factor even between scheduled rebuilds.
             enable_joint_limits: Enforce :attr:`~newton.Model.joint_limit_lower` and
-                :attr:`~newton.Model.joint_limit_upper` of PRISMATIC, REVOLUTE and D6 DOFs as
-                unilateral rows. When ``False`` (the default), no joint-limit rows are created,
-                joint position limits are not enforced, and limits use no
+                :attr:`~newton.Model.joint_limit_upper` of PRISMATIC, REVOLUTE and D6 DOFs, and the
+                anchor-distance bounds of root DISTANCE joints, as unilateral rows. When ``False``
+                (the default), no joint-limit rows are created, joint position limits are not
+                enforced, and limits use no
                 ``articulation_constraint_max`` capacity. The default matches the Steel
                 reference implementation this solver is ported from.
             joint_limit_activation_gap: Distance from a finite position limit [m or rad] at
@@ -1957,8 +2082,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 however large: the builder's default limits (``+/-1e10``) are finite, so with
                 ``inf`` each such DOF uses two rows of ``articulation_constraint_max`` in every step.
                 Use a finite gap or unbounded (``+/-inf``) limits to avoid these rows; the
-                constructor warns when the finite limits alone exceed the capacity. The value
-                is validated even when joint limits are disabled.
+                constructor warns when the finite limits alone exceed the capacity. For a DISTANCE
+                joint, ``q`` is the anchor distance. The value is validated even when joint limits
+                are disabled.
             enable_joint_velocity_limits: Enforce :attr:`~newton.Model.joint_velocity_limit`
                 of PRISMATIC, REVOLUTE and D6 DOFs with one row pair per limited DOF, after
                 scaling articulation velocities that already exceed a limit. The free-body limits of
@@ -2012,7 +2138,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             articulation_constraint_max: Capacity of rows involving articulated bodies (mimic and
                 connect rows, contacts, enabled joint limits, joint velocity limits, joint friction
                 and, with ``drive_mode="rows"``, joint drives) per world. Rows beyond it are
-                dropped and reported, see :attr:`constraint_overflow`.
+                dropped and reported, see :attr:`constraint_overflow`. ``None`` (default) sizes it
+                at construction for the busiest world: the rows its joints can take (per DOF, two
+                limit rows, two velocity-limit rows, a friction row and a drive row, as enabled, plus
+                mimic and loop-closing rows) and three rows (four with contact torsion) per contact of
+                the collision pipeline's per-world estimate over the shape pairs that stay dense: with
+                the ``"immediate"`` response the pairs that touch an articulated body other than a free
+                body. With ``"propagation"`` only pairs of two links of one articulation stay dense,
+                and the estimate counts every pair of two such articulated bodies as an upper bound
+                (none when ``propagation_same_articulation_rows`` is set). A pair counts toward the
+                world that solves it, its articulation's world (world 0 for a global articulation),
+                whatever the worlds of its shapes. The result is
+                at least 32 and at most 256 unless the joint rows alone need more; the attribute reads
+                the resolved capacity. An explicit value is used as given.
             free_body_constraint_max: Capacity of free-body rows per world: free-body contact rows
                 and free-body velocity-limit rows. Under the ``"propagation"`` response free-body
                 contacts use the propagation rows, so
@@ -2030,6 +2168,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 compatible with CUDA graph capture. The host contact torsion preparation
                 emits its overflow warning as a :class:`~newton.NewtonWarning`
                 through :mod:`warnings` instead.
+            raise_constraint_overflow: Raise :class:`RuntimeError` from :meth:`step`, before it
+                launches any work, once an eager step has flagged a world in
+                :attr:`constraint_overflow`; the error names the capacity to raise. Off by default,
+                so the check adds no host copy or device wait to :meth:`step`; dropped rows are
+                then reported by :attr:`constraint_overflow` and :meth:`check_constraint_capacity`.
+                When on, an eager step with no unread sample counts the flagged entries after its
+                work and copies the count to pinned host memory without waiting. A later eager step
+                reads it once the device has finished that step; a nonzero count is confirmed on the
+                live status, which synchronizes the device. The raise therefore comes at the first
+                eager step after the device finishes a sampled step at or after the loss; how many
+                steps later depends on how far the host runs ahead of the device. After a raise, each
+                eager step re-checks the live status, synchronizing, and raises until a
+                :meth:`reset` clears the flagged worlds; a captured reset clears them when its graph
+                replays. Captured steps do not check: call
+                :meth:`check_constraint_capacity` after replays.
             row_watermark: Accumulate the high-water marks of the per-world row counts of
                 every row family and of the contact count on the device in every step,
                 including captured ones; read them with :meth:`constraint_row_watermarks`.
@@ -2173,7 +2326,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 the free-body contact rows, then the velocity limits. ``"contact_then_internal"``
                 runs every iteration of the contact rows first, then every iteration of the
                 internal rows (drive, mimic, connect, joint-limit and joint-friction rows) and
-                the velocity limits. ``"phased"`` approximates the order PhysX uses for grasping: each
+                the velocity limits. In the position solve, internal-row corrections never reach the
+                contacts, so a contact load carried by an internal row (e.g. a body on a link at its
+                joint limit) sinks, and a heavy one falls through at any iteration count; use
+                ``"interleaved"`` or ``"phased"`` there. ``velocity_iterations`` start from the
+                corrected velocities, so they change the output velocity but not the integrated
+                positions. ``"phased"`` approximates the order PhysX uses for grasping: each
                 iteration solves the internal rows, then the contact rows, then the velocity
                 limits, each in a launch of its own; the propagation responses use this order
                 with ``"interleaved"`` as well. Contact torsion and contact compliance require
@@ -2221,7 +2379,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 coefficient (:attr:`~newton.Model.shape_material_mu`) in the solver's copy of
                 the materials, refreshed at construction and by :meth:`notify_model_changed`
                 with ``SHAPE_PROPERTIES``. It scales the friction rows, patches and the torsion
-                budget; the model's coefficients are unchanged.
+                budget; the model's coefficients are unchanged. Each scaled coefficient must be
+                finite in float32: construction and an eager notification raise
+                :class:`ValueError` otherwise, and :meth:`check_constraint_capacity` reports
+                any notification that found one until a reset of its worlds. A shape pair uses
+                the mean of its two scaled coefficients.
             contact_friction_position_iterations: Number of position iterations that solve
                 tangential friction rows. ``-1`` (the default) solves them in every position iteration;
                 ``k >= 0`` solves them only in the last ``k`` position iterations (``0`` never),
@@ -2243,7 +2405,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 normal. It has no effect on friction patch rows, which act at their anchors.
             contact_torsion_device: Experimental contact torsion is enabled at construction
                 when any shape has a positive ``steel:min_torsional_patch_radius`` (see
-                :meth:`register_custom_attributes`). It adds one angular row per contact group
+                :meth:`register_custom_attributes`), which needs a
+                :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode` with torsional friction. It adds one
+                angular row per contact group
                 of an articulated body, about the group's normal, bounded by
                 ``r * (mu * N - sliding)``: sliding and spin share one Coulomb budget, ``N`` is
                 the final solved load of the group's normal rows, and ``r`` is the largest
@@ -2270,7 +2434,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ring that does not match its group) makes an eager step raise before it applies
                 torsion rows. In a captured step the error is deferred: the failing step
                 restores its output motion arrays
-                (``joint_q``, ``joint_qd``, ``body_q``, ``body_qd``, ``body_qdd``) to the input
+                (``joint_q``, ``joint_qd``, ``body_q``, ``body_qd``) to the input
                 values, while other outputs, observables and solver history still advance,
                 and :meth:`check_constraint_capacity` raises after the replays.
                 Check before using replay results, discard failed output, fix the cause and
@@ -2310,7 +2474,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 hydroelastic material arrays. The rows are prepared on the device, so
                 :meth:`step` can be captured in a CUDA graph. Invalid input (for example a
                 compliant contact lost to a row capacity, even with ``warn_constraint_overflow``
-                off, or a positive shape restitution) makes an eager step raise. In a captured step the error is
+                off, a positive shape restitution, or a friction weight whose product with the
+                pair friction is not finite in float32) makes an eager step raise. In a captured step the error is
                 deferred: :meth:`check_constraint_capacity` raises after the replays, until
                 :meth:`reset`, and their results are invalid; eager steps do not report it. Contacts the allocator excludes on
                 purpose are counted in ``compliance_skipped_contact_count`` and compliant contacts
@@ -2324,16 +2489,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 connect them into one island; its fixed root supports that island. A
                 supported island whose bodies stay below ``sleep_linear_threshold`` and
                 ``sleep_angular_threshold`` for ``sleep_quiet_time`` falls asleep, and its
-                published state (``joint_q``, ``joint_qd``, ``body_q``, ``body_qd`` and, when
-                requested, ``body_parent_f``) is frozen until a wake event: a nonzero or nonfinite
-                external force (:attr:`~newton.State.body_f`, :attr:`~newton.Control.joint_f`),
+                published state (``joint_q``, ``joint_qd``, ``body_q``, ``body_qd``) and, when
+                requested, its ``observables.body_parent_f`` rows are frozen until a wake event:
+                a nonzero or nonfinite external force (:attr:`~newton.State.body_f`, :attr:`~newton.Control.joint_f`),
                 a changed state or gravity, a contact with an awake or moving body, lost
                 support or row capacity, a :meth:`reset` of its world, or
                 :meth:`notify_model_changed` for properties of its joints, DOFs, bodies or
                 shapes (other notifications and changes to static or kinematic owners wake
                 every island). Driven articulations (nonzero drive gains) and articulations with
                 passive springs (nonzero :attr:`~newton.Model.joint_stiffness` on a PRISMATIC,
-                REVOLUTE or D6 tree joint) stay awake.
+                REVOLUTE or D6 tree joint) stay awake. For resting stacks that stay awake with the
+                default contact order, see :ref:`Tuning Solver Reference`.
                 Sleeping is configured at construction; rebuild captured graphs to change it. Construction raises :class:`ValueError` with ``contact_warmstart``
                 or ``velocity_iterations``, or for a model without articulations, and
                 :class:`NotImplementedError` with ``articulated_contact_response="propagation"`` and
@@ -2412,8 +2578,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``None`` (default) to inherit ``wp.config.deterministic``, which defaults to
                 ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` the solver reserves its constraint rows in a fixed
                 order instead of the order in which GPU threads reach the per-world row counters: joint
-                rows in articulation order, contact rows in contact-buffer order within each world. Given
-                identical inputs,
+                rows in articulation order, contact rows in contact-buffer order within each world. Mimic and
+                loop-closure rows take element order in either mode, since they couple the DOFs of one
+                articulation and a serial sweep visits rows in slot order. Given identical inputs,
                 including identically ordered contacts, repeated runs are then bitwise identical on the
                 same GPU model, driver and Warp build, eagerly and under CUDA graph replay; combine it with
                 ``CollisionPipeline(deterministic=True)`` for a reproducible contact order (see
@@ -2532,16 +2699,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Finite values above 1 would leave speeds in (limit, fraction * limit)
             # permanently unclamped: the row only allocates at |qd| >= fraction * limit.
             raise ValueError("velocity_limit_activation_fraction must be in [0, 1] or inf")
-        self._requested_dense_max_constraints = int(articulation_constraint_max)
-        if self._requested_dense_max_constraints < 1:
-            raise ValueError("articulation_constraint_max must be >= 1")
-        max_parent = ((2**31 - 1) >> _dense_meta_type_bits(self._enable_joint_friction)) - 1
-        if self._requested_dense_max_constraints - 1 > max_parent:
-            raise ValueError(f"articulation_constraint_max must be at most {max_parent + 1}")
+        self._dense_max_constraints_limit = (2**31 - 1) >> _dense_meta_type_bits(self._enable_joint_friction)
+        self._requested_dense_max_constraints = None
+        if articulation_constraint_max is not None:
+            self._requested_dense_max_constraints = int(articulation_constraint_max)
+            if self._requested_dense_max_constraints < 1:
+                raise ValueError("articulation_constraint_max must be >= 1")
+            if self._requested_dense_max_constraints > self._dense_max_constraints_limit:
+                raise ValueError(f"articulation_constraint_max must be at most {self._dense_max_constraints_limit}")
         self._free_body_constraint_max = int(free_body_constraint_max)
         if self._free_body_constraint_max < 1:
             raise ValueError("free_body_constraint_max must be >= 1")
         self.warn_constraint_overflow = warn_constraint_overflow
+        self.raise_constraint_overflow = raise_constraint_overflow
         self._row_watermark = bool(row_watermark)
         self._row_watermarks = (
             wp.zeros(ROW_WATERMARK_CONTACT_SLOT + 1, dtype=wp.int32, device=model.device)
@@ -2615,6 +2785,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacklevel=2,
             )
         configure_contact_torsion(self)
+        torsion_radius = self._contact_torsion_shape_radius
+        if model.shape_count and model.shape_material_friction_mode is not None:
+            modes = model.shape_material_friction_mode.numpy()
+            radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
+            limits = []
+            if np.any(modes & FRICTION_ROLLING_BIT):
+                limits.append("does not support rolling friction")
+            if np.any((modes & FRICTION_TORSIONAL_BIT != 0) & (radii <= 0.0)):
+                limits.append(
+                    "applies torsional friction only to contacts of shapes with a positive "
+                    "steel:min_torsional_patch_radius"
+                )
+            if limits:
+                warnings.warn(f"SolverSteel {' and '.join(limits)}.", NewtonWarning, stacklevel=2)
         self._nesterov_momentum = bool(nesterov_momentum)
         if self._nesterov_momentum and (
             articulated_contact_response != "immediate" or self._row_schedule != "interleaved"
@@ -2694,11 +2878,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 raise ValueError("propagation_constraint_max requires articulated_contact_response='propagation'")
             if self._propagation_constraint_max < 1:
                 raise ValueError("propagation_constraint_max must be >= 1")
-            self._propagation_max_constraints = self._propagation_constraint_max
-        elif articulated_contact_response != "immediate":
-            self._propagation_max_constraints = self._free_body_constraint_max + self._requested_dense_max_constraints
-        else:
-            self._propagation_max_constraints = self._requested_dense_max_constraints
         if articulated_contact_response != "immediate":
             colored = solve_mode == "colored"
             unsupported = [
@@ -2810,9 +2989,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._enable_joint_friction:
             self._validate_joint_friction()
         self._warn_unsolvable_global_contacts(model)
-        self._warn_persistent_row_capacity(model)
+        self._build_distance_limit_plan(model)
         self._build_mimic_plan(model)
         self._build_connect_plan(model)
+        if self._requested_dense_max_constraints is None:
+            self._requested_dense_max_constraints = self._auto_articulation_constraint_max(model)
+        self._warn_persistent_row_capacity(model)
+        if self._propagation_constraint_max is not None:
+            self._propagation_max_constraints = self._propagation_constraint_max
+        elif self._articulated_contact_response != "immediate":
+            self._propagation_max_constraints = self._free_body_constraint_max + self._requested_dense_max_constraints
+        else:
+            self._propagation_max_constraints = self._requested_dense_max_constraints
         if self._articulated_contact_response != "immediate" and self._connect_count:
             # The propagation tree passes walk whole articulation joint ranges.
             raise NotImplementedError(
@@ -2820,6 +3008,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"{self._articulated_contact_response!r}"
             )
         self._build_preelimination_plan(model)
+        self._refresh_preelim_closure_enabled()
         self._setup_passive_joint_forces(model)
         self._compute_world_response_dof_mapping(model)
         self._parallel_tree = bool(parallel_tree)
@@ -2969,8 +3158,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._row_dropped_propagation = self._row_dropped_all[2]
 
         self._shape_mu = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
+        # First shape whose scaled friction coefficient is not finite; written by each material refresh.
+        self._shape_mu_invalid = wp.full(1, _NO_INVALID_SHAPE, dtype=wp.int32, device=model.device)
+        # Worlds of the shapes the last refresh flagged, and of those flagged since each world's reset.
+        self._shape_mu_invalid_world = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
+        self._shape_friction_rejected = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         self._shape_restitution = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
         self._refresh_shape_materials()
+        self._validate_shape_friction()
 
         self._contact_torsion_device = bool(contact_torsion_device)
         self._device_torsion = None
@@ -3041,6 +3236,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._fk_id_next_state_token = 1
         # Worlds whose step read invalid joint friction; allocated after the step's buffers to keep their layout.
         self._joint_friction_invalid = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
+        # Kinds of loss latched with constraint_overflow, and the flagged count an eager step copies to the host.
+        self._overflow_causes = wp.zeros(
+            (int(model.world_count) + 1, _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=model.device
+        )
+        self._overflow_report = wp.zeros(1, dtype=wp.int32, device=model.device)
+        self._overflow_report_host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=model.device.is_cuda)
+        self._overflow_report_event = wp.Event(model.device) if model.device.is_cuda else None
+        # A recorded count not yet read, and a loss already raised that later steps re-check on the live status.
+        self._overflow_report_pending = False
+        self._overflow_raised = False
         # Allocated by the first snapshot_constraint_status(): device copies, host copies and the snapshot's event.
         self._status_snapshot = None
         self._status_snapshot_host = None
@@ -3052,19 +3257,34 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Copy the model's current friction and restitution coefficients into the solver's fixed buffers."""
         # Users may replace the model arrays; captured graphs keep these buffers' addresses.
         model = self.model
-        for buffer, values in (
-            (self._shape_mu, model.shape_material_mu),
-            (self._shape_restitution, model.shape_material_restitution),
-        ):
-            if values is not None and model.shape_count:
-                wp.copy(buffer, values, count=model.shape_count)
-        if self._contact_friction_scale != 1.0 and model.shape_count:
+        if model.shape_material_restitution is not None and model.shape_count:
+            wp.copy(self._shape_restitution, model.shape_material_restitution, count=model.shape_count)
+        self._shape_mu_invalid.fill_(_NO_INVALID_SHAPE)
+        self._shape_mu_invalid_world.zero_()
+        if model.shape_material_mu is not None and model.shape_count:
             wp.launch(
-                scale_array_inplace,
+                scale_shape_friction,
                 dim=model.shape_count,
-                inputs=[self._shape_mu, self._contact_friction_scale],
+                inputs=[
+                    model.shape_material_mu,
+                    self._contact_friction_scale,
+                    model.shape_world,
+                    int(model.world_count),
+                ],
+                outputs=[
+                    self._shape_mu,
+                    self._shape_mu_invalid,
+                    self._shape_mu_invalid_world,
+                    self._shape_friction_rejected,
+                ],
                 device=model.device,
             )
+
+    def _validate_shape_friction(self) -> None:
+        """Raise if the last material refresh found a scaled friction coefficient that is not finite."""
+        shape = int(self._shape_mu_invalid.numpy()[0])
+        if shape != _NO_INVALID_SHAPE:
+            raise ValueError(f"Steel: shape_material_mu * contact_friction_scale is not finite for shape {shape}")
 
     @property
     def _rebound_velocity_threshold(self) -> float:
@@ -3250,8 +3470,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         carried bias wrench one step later unless ``MODEL_PROPERTIES`` is notified. A kinematic free
         body that was removed from the response at construction cannot become dynamic
         again; reconstruct the solver in that case. Constraint changes re-check the MuJoCo
-        equality rows: enabling one that is not converted to a Newton loop joint or mimic
-        constraint raises :class:`NotImplementedError`. Capacity status in
+        equality rows: enabling one that the solver does not enforce raises
+        :class:`NotImplementedError`. Capacity status in
         :attr:`constraint_overflow` is not cleared, see :meth:`reset`.
 
         Body, inertial, joint DOF, DOF inertial and shape changes discard the warm-start
@@ -3259,9 +3479,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         also discard the anchors of the bodies whose collision geometry changed, in every world.
 
         Joint, joint DOF (including the DOF inertial, force and reference-pose flags), body
-        inertial and shape notifications run on the device without host synchronization, so
-        they can be captured in a CUDA graph and replayed after the model arrays are edited in
-        place. A captured
+        inertial and shape notifications run on the device without host synchronization, apart
+        from the eager checks below, so they can be captured in a CUDA graph and replayed after
+        the model arrays are edited in place. A captured
         notification reads the arrays it was captured with; after replacing a model array,
         notify eagerly or recapture. Body notifications read ``body_flags`` on the host.
         Sleeping, and the positive-restitution check of sparse mass factors (with restitution
@@ -3272,8 +3492,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
         raises :class:`ValueError` for invalid values, after applying every other update. With loop-closing
         REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
-        DOF inputs and axes on the host to warn about the ones a closure ignores. A captured notification
-        skips both checks.
+        DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
+        Steel spring, an eager joint DOF or DOF force notification also reads
+        :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
+        Steel ignores. With ``enable_bilateral_preelimination`` and loop closures, an eager joint notification
+        also reads :attr:`~newton.Model.joint_enabled` on the host to decide whether requesting
+        ``BODY_PARENT_F`` warns. A captured notification skips these host reads. An eager shape notification
+        reads the scaled friction coefficients on the host and raises :class:`ValueError` when one is not finite
+        in float32; a captured one leaves the error to :meth:`check_constraint_capacity`.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
@@ -3285,6 +3511,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         world_mask = self._normalize_reset_world_mask(world_mask)
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
             _validate_equality_constraints(self.model)
+            if self._mimic_reads_equality:
+                # The mimic rows read these every step; follow arrays replaced on the model.
+                self._equality_enabled = self.model.mujoco.equality_constraint_enabled
+                self._equality_polycoef = self.model.mujoco.equality_constraint_polycoef
         self._coupling_patch_history_snapshot_pending = False
         self._coupling_patch_history_restore_pending = False
         if self._sleeping is not None:
@@ -3358,9 +3588,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._clear_warmstart_history(world_mask)
         if self._enable_joint_friction and flags & dof_force and not wp.get_stream(self.model.device).is_capturing:
             self._validate_joint_friction()
+        if flags & ModelFlags.SHAPE_PROPERTIES and not self.model.device.is_capturing:
+            self._validate_shape_friction()
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
         if flags & joint_inputs and not (self.model.device.is_cuda and wp.get_stream(self.model.device).is_capturing):
+            if flags & ModelFlags.JOINT_PROPERTIES:
+                self._refresh_preelim_closure_enabled()
             self._warn_ignored_revolute_loop_inputs(stacklevel=3)
+            if flags & dof_force:
+                self._warn_ignored_spring_stiffness(stacklevel=3)
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -3541,12 +3777,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         is selected. Global articulations share world 0's rows, so selecting the global
         entry also discards world 0's warm-start impulses while a dynamic global
         articulation exists. Any reset, whatever its mask, also clears the solver-wide contact
-        torsion input error; it clears the disabled-tree-joint and invalid-joint-friction status of the
-        selected worlds. The reset is launched on the device without host synchronization and can be
-        captured in a CUDA graph. A full reset (``world_mask=None``) also restarts the host-side step
-        cadence (mass-matrix refresh interval, ``dt`` change detection, double-buffer schedule and
-        warm-start history) for subsequent eager :meth:`step` calls; CUDA graphs captured before the
-        reset keep the cadence captured into them.
+        torsion input error; it clears the disabled-tree-joint, invalid-joint-friction and
+        rejected-shape-friction status of the selected worlds, keeping the last while a shape of the
+        world still has a coefficient that is not finite. The reset is launched on the device
+        without host synchronization and can be captured in a CUDA graph. A full reset
+        (``world_mask=None``) also restarts the host-side step cadence (mass-matrix refresh interval,
+        ``dt`` change detection, double-buffer schedule and warm-start history) for subsequent eager
+        :meth:`step` calls; CUDA graphs captured before the reset keep the cadence captured into them.
 
         Args:
             state: Simulation state; left unchanged. With ``enable_sleeping``, a masked reset
@@ -3586,6 +3823,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             else:
                 self._sleeping.wake_worlds(world_mask, state)
         if self._world_count == 0:
+            wp.launch(
+                _reset_shape_friction_rejected,
+                dim=self._shape_friction_rejected.shape[0],
+                inputs=[world_mask, self._shape_mu_invalid_world],
+                outputs=[self._shape_friction_rejected],
+                device=self.model.device,
+            )
             self._retake_status_snapshot()
             return
 
@@ -3602,10 +3846,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self.constraint_overflow,
                 self._disabled_tree_joint,
                 self._joint_friction_invalid,
+                self._overflow_causes,
+                self._shape_mu_invalid_world,
+                self._shape_friction_rejected,
                 self._fk_id_valid,
             ],
             device=self.model.device,
         )
+        if world_mask is None and not self.model.device.is_capturing:
+            # A masked or captured reset keeps both: the live status decides whether a later step still raises.
+            self._overflow_report_pending = False
+            self._overflow_raised = False
         if self._friction_anchors_enabled:
             self._friction_patches.reset(world_mask, int(self.model.world_count))
         self._clear_warmstart_history(world_mask)
@@ -3986,6 +4237,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         mirroring the joint-limit row builder. Large finite bounds, such as the builder's
         default ``+/-1e10``, count like any other finite bound. With ``enable_joint_friction``
         each responding, non-kinematic DOF with positive friction is one row in every step.
+        Each bound of a root DISTANCE joint counts like a DOF limit, and a zero ``max_distance``
+        is six rows whatever the gap; a root that is kinematic at construction counts none.
         """
         limit_rows = np.zeros(max(self._world_count, 1), dtype=np.int64)
         friction_rows = np.zeros_like(limit_rows)
@@ -3995,6 +4248,17 @@ class SolverSteel(SolverBase, CouplingInterface):
             upper = model.joint_limit_upper.numpy()
             per_dof = np.where(limit_q_index >= 0, np.isfinite(lower).astype(np.int64) + np.isfinite(upper), 0)
             self._add_articulation_rows(limit_rows, per_dof, self._joint_limit_sizes)
+        if self._distance_limit_count:
+            joints = self._distance_limit_joint.numpy()
+            dofs = model.joint_qd_start.numpy()[joints]
+            lower = model.joint_limit_lower.numpy()[dofs]
+            upper = model.joint_limit_upper.numpy()[dofs]
+            bounds = ((lower > 0.0) & np.isfinite(lower)).astype(np.int64) + ((upper >= 0.0) & np.isfinite(upper))
+            # A zero maximum takes six rows in every step, whatever the activation gap.
+            per_joint = np.where(upper == 0.0, 6, bounds if np.isinf(self._joint_limit_activation_gap) else 0)
+            per_joint[self._kinematic_dof_mask_host[dofs] != 0] = 0
+            worlds = self._art_to_world.numpy()[model.joint_articulation.numpy()[joints]]
+            np.add.at(limit_rows, worlds, per_joint)
         if self._joint_friction_warp_kernels:
             friction = model.joint_friction.numpy()
             with np.errstate(invalid="ignore"):
@@ -4042,32 +4306,114 @@ class SolverSteel(SolverBase, CouplingInterface):
             stacklevel=3,
         )
 
+    def _auto_articulation_constraint_max(self, model) -> int:
+        """Size ``articulation_constraint_max`` for the busiest world's joint rows and estimated dense contacts."""
+        plan = self._model_plan
+        if plan is None or not model.articulation_count:
+            return _AUTO_ARTICULATION_CONSTRAINT_MIN
+        dense = (plan.is_free_rigid == 0) & (plan.response_dof_count > 0)
+        rows_per_dof = (
+            2 * int(self._enable_joint_limits)
+            + 2 * int(self._enable_joint_velocity_limits)
+            + int(self._enable_joint_friction)
+            + int(self._has_drive_rows)
+        )
+        world_count = max(self._world_count, 1)
+        joint_rows = np.bincount(
+            plan.articulation_world[dense],
+            weights=rows_per_dof * plan.response_dof_count[dense],
+            minlength=world_count,
+        ).astype(np.int64)
+        if self._mimic_count:
+            joint_rows += np.bincount(self._mimic_world.numpy(), minlength=world_count)
+        if self._connect_count:
+            joint_rows += np.bincount(
+                self._connect_world.numpy(), weights=self._connect_rows_np, minlength=world_count
+            ).astype(np.int64)
+        joint_rows_max = int(joint_rows.max())
+
+        contact_rows = 0
+        # The immediate response keeps every contact of an articulated body dense; the propagation response keeps only
+        # contacts between two of its links, unless propagation_same_articulation_rows moves them too.
+        immediate = self._articulated_contact_response == "immediate"
+        if (immediate or not self._propagation_same_articulation_rows) and model.shape_count and np.any(dense):
+            # Shared with the collision pipeline's capacity estimate and SolverMuJoCo's njmax.
+            from ...sim.collide import (  # noqa: PLC0415
+                _estimate_rigid_contact_max,
+                _estimate_rigid_contacts_per_pair_world,
+                _estimate_rigid_contacts_per_shape,
+            )
+
+            body_articulation = self._body_to_articulation.numpy()
+            shape_body = model.shape_body.numpy()
+            shape_articulation = np.where(shape_body >= 0, body_articulation[np.maximum(shape_body, 0)], -1)
+            dense_shape = (shape_articulation >= 0) & dense[np.maximum(shape_articulation, 0)]
+            contact_max = model.rigid_contact_max
+            if contact_max is None:
+                contact_max = _estimate_rigid_contact_max(model)
+            contacts = 0
+            if model.shape_contact_pair_count:
+                # A dense contact is solved in its articulation's world (world 0 for a global one), whatever the
+                # shapes' worlds; a pair of articulations of two worlds is dropped. An aligned shape is a local shape
+                # of an articulation solved in that world, so its pairs bin by shape world as the shared estimate does.
+                # Each other (moved) dense shape's pairs count toward its articulation's world.
+                solve_world = np.where(dense_shape, plan.articulation_world[np.maximum(shape_articulation, 0)], -1)
+                aligned = dense_shape & (model.shape_world.numpy() == solve_world)
+                moved = dense_shape & ~aligned
+                # Under propagation, pairs of two dense shapes bound the same-articulation pairs.
+                if immediate:
+                    world_contacts = _estimate_rigid_contacts_per_pair_world(
+                        model, ~moved
+                    ) - _estimate_rigid_contacts_per_pair_world(model, ~moved & ~aligned)
+                else:
+                    world_contacts = _estimate_rigid_contacts_per_pair_world(model, aligned)
+                world_contacts = np.append(world_contacts[1:], np.zeros(world_count, dtype=np.int64))[:world_count]
+                moved_shapes = np.flatnonzero(moved)
+                if moved_shapes.size:
+                    # Each moved shape's pairs, less half of those with another moved shape of its world, which both
+                    # of its pair's shapes count.
+                    touching = _estimate_rigid_contacts_per_shape(
+                        model, moved_shapes, None if immediate else dense_shape, keys=None if immediate else solve_world
+                    )
+                    within = _estimate_rigid_contacts_per_shape(model, moved_shapes, moved, keys=solve_world)
+                    world_contacts += (
+                        np.bincount(solve_world[moved_shapes], weights=touching - within / 2, minlength=world_count)[
+                            :world_count
+                        ]
+                        .round()
+                        .astype(np.int64)
+                    )
+                contacts = min(int(contact_max), int(np.max(world_contacts, initial=0)))
+            contact_rows = contacts * (_DENSE_ROWS_PER_CONTACT + int(self._contact_torsion_enabled))
+        rows = min(joint_rows_max + contact_rows, max(_AUTO_ARTICULATION_CONSTRAINT_MAX, joint_rows_max))
+        return min(max(rows, _AUTO_ARTICULATION_CONSTRAINT_MIN), self._dense_max_constraints_limit)
+
     def _build_mimic_plan(self, model) -> None:
         """Build the static lookup tables of the mimic rows.
 
-        Rows come from joint-owned mimics (:attr:`~newton.Model.joint_mimic_joint`, one row
-        per follower coordinate) and from the deprecated ``Model.constraint_mimic_*``
-        entries, which take precedence for their follower joint as in
-        :class:`~newton.solvers.SolverMuJoCo`. Both joints of a row must belong to the same
-        articulation and have distinct DOFs; legacy entries must couple REVOLUTE or
-        PRISMATIC joints. Unsupported relationships raise :class:`NotImplementedError`.
-        Coefficients and ``constraint_mimic_enabled`` are read every step. All buffers are
-        allocated here, so the per-step launches are compatible with CUDA graph capture.
+        Rows come from the MuJoCo joint equalities that :func:`_joint_equality_rows` accepts
+        and from joint-owned mimics (:attr:`~newton.Model.joint_mimic_joint`, one row per
+        follower coordinate). Both joints of a row must belong to the same articulation and
+        have distinct DOFs. Unsupported joint-owned mimics raise :class:`NotImplementedError`.
+        Coefficients and the equalities' enabled flags are read every step; an equality
+        contributes its constant and linear ``polycoef`` terms. All buffers are allocated
+        here, so the per-step launches are compatible with CUDA graph capture.
         """
         self._mimic_count = 0
+        self._mimic_reads_equality = False
         self._mimic_art_start_np = None
         self._mimic_sizes = frozenset()
         self._mimic_slot = None
         if not model.articulation_count or not model.joint_count:
             return
 
-        legacy_count = int(getattr(model, "constraint_mimic_count", 0) or 0)
         joint_mimic = (
             model.joint_mimic_joint.numpy().astype(np.int32, copy=False)
             if model.joint_mimic_joint is not None
             else np.full(model.joint_count, -1, dtype=np.int32)
         )
-        if legacy_count == 0 and not np.any(joint_mimic >= 0):
+        equality_rows = _joint_equality_rows(model)
+        if equality_rows.size == 0 and not np.any(joint_mimic >= 0):
             return
 
         joint_type = model.joint_type.numpy()
@@ -4078,8 +4424,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         articulation_world = self._model_plan.articulation_world
 
         # Per row: follower/leader DOF and coordinate, articulation, and the coefficient
-        # source (legacy constraint index, or the follower joint for joint-owned rows).
-        dof0, dof1, q0, q1, row_art, legacy, owner = [], [], [], [], [], [], []
+        # source (equality row, or the follower joint for joint-owned rows).
+        dof0, dof1, q0, q1, row_art, equality, owner = [], [], [], [], [], [], []
 
         def add_row(name: str, follower_dof: int, leader_dof: int, follower_q: int, leader_q: int, joints, source):
             a0, a1 = (int(joint_articulation[j]) for j in joints)
@@ -4097,38 +4443,36 @@ class SolverSteel(SolverBase, CouplingInterface):
             q0.append(follower_q)
             q1.append(leader_q)
             row_art.append(a0)
-            legacy.append(source[0])
+            equality.append(source[0])
             owner.append(source[1])
 
-        legacy_followers = set()
-        if legacy_count:
-            j0 = model.constraint_mimic_joint0.numpy().astype(np.int32, copy=False)
-            j1 = model.constraint_mimic_joint1.numpy().astype(np.int32, copy=False)
-            labels = list(model.constraint_mimic_label or [])
-            one_dof = (int(JointType.REVOLUTE), int(JointType.PRISMATIC))
-            legacy_followers = {int(j) for j in j0}
-            for k in range(legacy_count):
-                name = labels[k] if k < len(labels) and labels[k] else f"constraint_mimic_{k}"
-                follower, leader = int(j0[k]), int(j1[k])
-                if int(joint_type[follower]) not in one_dof or int(joint_type[leader]) not in one_dof:
-                    raise NotImplementedError(
-                        f"SolverSteel: mimic constraint '{name}' must couple REVOLUTE or PRISMATIC joints."
-                    )
+        if equality_rows.size:
+            mujoco = model.mujoco
+            eq_joint1 = mujoco.equality_constraint_joint1.numpy()
+            eq_joint2 = mujoco.equality_constraint_joint2.numpy()
+            higher_order = np.any(mujoco.equality_constraint_polycoef.numpy()[equality_rows, 2:] != 0.0, axis=1)
+            if np.any(higher_order):
+                warnings.warn(
+                    f"SolverSteel: joint equality rows {equality_rows[higher_order][:16].tolist()} use "
+                    "higher-order polycoef terms; only the constant and linear terms are enforced.",
+                    NewtonWarning,
+                    stacklevel=3,
+                )
+            for row in equality_rows.tolist():
+                follower, leader = int(eq_joint1[row]), int(eq_joint2[row])
                 add_row(
-                    name,
+                    f"equality_constraint_{row}",
                     int(joint_qd_start[follower]),
                     int(joint_qd_start[leader]),
                     int(joint_q_start[follower]),
                     int(joint_q_start[leader]),
                     (follower, leader),
-                    (k, -1),
+                    (row, -1),
                 )
 
         joint_qd_end = np.append(joint_qd_start[1:], model.joint_dof_count)
         joint_q_end = np.append(joint_q_start[1:], model.joint_coord_count)
         for follower in np.flatnonzero(joint_mimic >= 0).tolist():
-            if follower in legacy_followers:
-                continue
             leader = int(joint_mimic[follower])
             for joint in (follower, leader):
                 if joint_q_end[joint] - joint_q_start[joint] != joint_qd_end[joint] - joint_qd_start[joint]:
@@ -4167,16 +4511,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._mimic_dof1 = wp.array(dof1, dtype=wp.int32, device=device)
         self._mimic_q0 = wp.array(q0, dtype=wp.int32, device=device)
         self._mimic_q1 = wp.array(q1, dtype=wp.int32, device=device)
-        self._mimic_legacy = wp.array(legacy, dtype=wp.int32, device=device)
+        self._mimic_equality = wp.array(equality, dtype=wp.int32, device=device)
         self._mimic_owner = wp.array(owner, dtype=wp.int32, device=device)
-        if legacy_count:
-            self._mimic_enabled = model.constraint_mimic_enabled
-            self._mimic_coef0 = model.constraint_mimic_coef0
-            self._mimic_coef1 = model.constraint_mimic_coef1
+        self._mimic_reads_equality = bool(equality_rows.size)
+        if self._mimic_reads_equality:
+            self._equality_enabled = model.mujoco.equality_constraint_enabled
+            self._equality_polycoef = model.mujoco.equality_constraint_polycoef
         else:
-            self._mimic_enabled = wp.zeros(1, dtype=wp.bool, device=device)
-            self._mimic_coef0 = wp.zeros(1, dtype=wp.float32, device=device)
-            self._mimic_coef1 = wp.zeros(1, dtype=wp.float32, device=device)
+            self._equality_enabled = wp.zeros(1, dtype=wp.bool, device=device)
+            self._equality_polycoef = wp.zeros((1, 5), dtype=wp.float32, device=device)
         self._joint_mimic_coeffs = (
             model.joint_mimic_coeffs
             if model.joint_mimic_coeffs is not None
@@ -4184,6 +4527,38 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._mimic_slot = wp.full((n,), -1, dtype=wp.int32, device=device)
         self._mimic_count = n
+
+    def _build_distance_limit_plan(self, model) -> None:
+        """Index the responding root DISTANCE joints by articulation; their bounds are read every step.
+
+        Raises :class:`NotImplementedError` for a DISTANCE joint in a tree that does not root its articulation.
+        """
+        self._distance_limit_count = 0
+        self._distance_limit_sizes = frozenset()
+        if not self._enable_joint_limits or not model.articulation_count or not model.joint_count:
+            return
+        joint_articulation = model.joint_articulation.numpy()
+        joints = np.flatnonzero((model.joint_type.numpy() == int(JointType.DISTANCE)) & (joint_articulation >= 0))
+        # A descendant FREE or DISTANCE joint integrates its coordinates about the child COM but takes its
+        # dynamics about the articulation origin, so no anchor-distance row is consistent with both.
+        root = (joints == model.articulation_start.numpy()[joint_articulation[joints]]) & (
+            model.joint_parent.numpy()[joints] < 0
+        )
+        if not np.all(root):
+            raise NotImplementedError(
+                f"SolverSteel enforces DISTANCE joint limits only on articulation roots, not joint {joints[~root][0]}."
+            )
+        response = self._model_plan.response_dof_count
+        joints = joints[response[joint_articulation[joints]] > 0]
+        if not joints.size:
+            return
+        joints = joints[np.argsort(joint_articulation[joints], kind="stable")]
+        owners = joint_articulation[joints]
+        start = np.searchsorted(owners, np.arange(model.articulation_count + 1))
+        self._distance_limit_joint = wp.array(joints, dtype=wp.int32, device=model.device)
+        self._distance_limit_start = wp.array(start, dtype=wp.int32, device=model.device)
+        self._distance_limit_count = int(joints.size)
+        self._distance_limit_sizes = frozenset(int(response[art]) for art in np.unique(owners))
 
     def _build_connect_plan(self, model) -> None:
         """Build the static lookup tables of the connect (loop-closure) rows.
@@ -4422,6 +4797,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._preelim_count = n_pe
         self._preelim_active = True
 
+    def _refresh_preelim_closure_enabled(self) -> None:
+        """Record on the host whether :attr:`~newton.Model.joint_enabled` enables a pre-eliminated loop closure."""
+        enabled = self.model.joint_enabled
+        self._preelim_closure_enabled = bool(
+            self._preelim_active
+            and self._connect_count
+            and (enabled is None or np.any(enabled.numpy()[self._connect_joint_np]))
+        )
+
     def _stage4_build_bilateral_rows(self, state_in: State, state_aug: State) -> None:
         """Allocate and fill the mimic and connect rows; they precede the joint-limit rows."""
         model = self.model
@@ -4432,7 +4816,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 wp.launch(
                     allocate_mimic_slots,
                     dim=self._mimic_count,
-                    inputs=[self._mimic_legacy, self._mimic_enabled, self._mimic_world, max_constraints],
+                    inputs=[self._mimic_equality, self._equality_enabled, self._mimic_world, max_constraints],
                     outputs=[
                         self._mimic_slot,
                         self._slot_counter,
@@ -4444,7 +4828,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
 
-            self._reserve_rows(self._mimic_world_index, self._slot_counter, launch_mimic)
+            self._reserve_rows(self._mimic_world_index, self._slot_counter, launch_mimic, ordered=True)
             for size in self._size_groups:
                 if size not in self._mimic_sizes:
                     continue
@@ -4462,10 +4846,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._mimic_dof1,
                         self._mimic_q0,
                         self._mimic_q1,
-                        self._mimic_legacy,
+                        self._mimic_equality,
                         self._mimic_owner,
-                        self._mimic_coef0,
-                        self._mimic_coef1,
+                        self._equality_polycoef,
                         self._joint_mimic_coeffs,
                         state_in.joint_q,
                     ],
@@ -4503,7 +4886,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
 
-            self._reserve_rows(self._connect_world_index, self._slot_counter, launch_connect)
+            self._reserve_rows(self._connect_world_index, self._slot_counter, launch_connect, ordered=True)
             for size in self._connect_sizes:
                 wp.launch(
                     populate_connect_J_for_size,
@@ -4637,9 +5020,16 @@ class SolverSteel(SolverBase, CouplingInterface):
             joint_type = model.joint_type.numpy()
             qd_start = model.joint_qd_start.numpy()
             sprung = np.isin(joint_type, [int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6)])
-            sprung &= self._model_plan.loop_joint_articulation < 0
+            sprung &= model.joint_articulation.numpy() >= 0
             for joint in np.flatnonzero(sprung):
                 spring_dof_mask[qd_start[joint] : qd_start[joint + 1]] = 1
+            # Loop-closing REVOLUTE joints warn about their ignored inputs separately.
+            unsprung = ~sprung
+            unsprung[self._revolute_loop_joints] = False
+            self._spring_ignored_dof_mask = np.repeat(unsprung, np.diff(qd_start))
+        else:
+            self._spring_ignored_dof_mask = np.zeros(0, dtype=bool)
+        self._warn_ignored_spring_stiffness(stacklevel=4)
         self._passive_spring_dof_mask = wp.array(spring_dof_mask, dtype=wp.int32, device=model.device)
         self._passive_spring_stiffness = wp.zeros(n_dofs, dtype=wp.float32, device=model.device)
         self._passive_spring_rest_q = wp.zeros(
@@ -4647,6 +5037,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         self._refresh_passive_spring_stiffness()
         self._refresh_passive_spring_rest_q()
+
+    def _warn_ignored_spring_stiffness(self, stacklevel: int) -> None:
+        """Warn about nonzero spring stiffness on DOFs that carry no Steel spring."""
+        stiffness = self.model.joint_stiffness
+        if stiffness is None or not self._spring_ignored_dof_mask.any():
+            return
+        ignored = int(np.count_nonzero((stiffness.numpy() != 0.0) & self._spring_ignored_dof_mask))
+        if ignored:
+            warnings.warn(
+                f"SolverSteel ignores the passive spring stiffness on {ignored} DOF(s) of joints other than "
+                "tree PRISMATIC, REVOLUTE and D6 joints.",
+                NewtonWarning,
+                stacklevel=stacklevel,
+            )
 
     def _refresh_passive_spring_stiffness(self) -> None:
         """Copy the model's passive spring stiffness of sprung DOFs into the solver's fixed buffer."""
@@ -5141,6 +5545,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._contact_torsion_enabled
             and self._mimic_count == 0
             and self._connect_count == 0
+            and self._distance_limit_count == 0
             and not self._nesterov_momentum
             and self._has_owned_dof_topology(model)
         )
@@ -5515,8 +5920,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         their dense 6 x 6 factors. Otherwise the dense factors are kept.
 
         Models with mimic relationships or loop-closing joints, including disabled ones that
-        can be re-enabled at runtime, keep the dense factors: their bilateral rows are built
-        on the dense response storage, which the sparse factors replace by placeholders.
+        can be re-enabled at runtime, or with DISTANCE joint limits keep the dense factors: these
+        rows are built on the dense response storage, which the sparse factors replace by placeholders.
         """
         self._sparse_mass_matrix_size = None
         self._sparse_mass_matrix_plan = None
@@ -5526,7 +5931,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             or self._nesterov_momentum
         ):
             return
-        if _model_has_bilateral_constraints(model):
+        if _model_has_bilateral_constraints(model) or self._distance_limit_count:
             return
         # The sparse rows and sweep exist only in the interleaved CUDA solve, without drive rows.
         if not model.device.is_cuda or self._has_drive_rows or self._row_schedule != "interleaved":
@@ -6842,6 +7247,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         has_internal_rows = bool(
             self._has_drive_rows
             or (self._enable_joint_limits and self._joint_limit_sizes)
+            or self._distance_limit_count
             or self._joint_friction_warp_kernels
             or self._mimic_count
             or self._connect_count
@@ -7001,8 +7407,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 :meth:`notify_state_changed` first. Bodies outside every
                 articulation keep their ``body_q`` and ``body_qd``, which pass through to
                 ``state_out``; contacts treat their velocity as zero.
-            state_out: Output state receiving ``joint_q``, ``joint_qd``, ``body_q``,
-                ``body_qd`` and, when requested, ``body_parent_f``.
+            state_out: Output state receiving ``joint_q``, ``joint_qd``, ``body_q``, and
+                ``body_qd``. Parent wrenches go to ``observables.body_parent_f`` when
+                :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F` is requested.
             control: Control input; ``None`` uses the model's default control.
             contacts: Rigid contacts from :class:`~newton.CollisionPipeline`, or ``None``.
                 The buffer must not hold more contacts than ``model.rigid_contact_max``
@@ -7028,9 +7435,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "contact_warmstart=True matches contacts across steps and requires a Contacts buffer created "
                 'with contact matching; create the CollisionPipeline with contact_matching="latest".'
             )
-        body_parent_f = state_out.body_parent_f
-        if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F):
-            body_parent_f = observables.body_parent_f
+        body_parent_f = (
+            observables.body_parent_f
+            if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
+            else None
+        )
+        report = (
+            self._raise_constraint_overflow and self.model.articulation_count > 0 and not self.model.device.is_capturing
+        )
+        if report:
+            self._raise_reported_overflow()
         try:
             self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
         except BaseException:
@@ -7055,7 +7469,60 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if observables is not None and observables.is_requested(self.ObservableKind.BODY_AWAKE):
             self._copy_body_awake(observables)
+        if report:
+            self._record_overflow_report()
         return state_out
+
+    def _record_overflow_report(self) -> None:
+        """Count the flagged status entries after an eager step into host memory, unless an earlier count is unread."""
+        if self._overflow_report_pending or self._overflow_raised:
+            return
+        device = self.model.device
+        self._overflow_report.zero_()
+        wp.launch(
+            _count_constraint_overflow,
+            dim=self.constraint_overflow.shape[0],
+            inputs=[self.constraint_overflow],
+            outputs=[self._overflow_report],
+            device=device,
+        )
+        # An asynchronous copy into pinned memory, read once the event shows the step finished.
+        wp.copy(self._overflow_report_host, self._overflow_report)
+        if self._overflow_report_event is not None:
+            wp.get_stream(device).record_event(self._overflow_report_event)
+        self._overflow_report_pending = True
+
+    def _raise_reported_overflow(self) -> None:
+        """Raise if the recorded count, once its step has finished on the device, or an earlier raise reports a loss."""
+        if not self._overflow_raised:
+            event = self._overflow_report_event
+            if not self._overflow_report_pending or (event is not None and not event.is_complete):
+                return
+            self._overflow_report_pending = False
+            if not self._overflow_report_host.numpy()[0]:
+                return
+        # A reset replayed in a graph since can have cleared the flags; confirm on the live status.
+        flagged = int(np.count_nonzero(self.constraint_overflow.numpy()))
+        self._overflow_raised = flagged > 0
+        if not flagged:
+            return
+        causes = self._overflow_causes.numpy()[self.constraint_overflow.numpy()].any(axis=0)
+        remedies = [
+            remedy
+            for cause, remedy in (
+                (_OVERFLOW_CAUSE_DENSE, "raise articulation_constraint_max"),
+                (_OVERFLOW_CAUSE_FREE_BODY, "raise free_body_constraint_max"),
+                (_OVERFLOW_CAUSE_PROPAGATION, "raise propagation_constraint_max"),
+                (_OVERFLOW_CAUSE_CONTACTS, "raise the collision pipeline's rigid_contact_max"),
+                (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
+                (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
+            )
+            if causes[cause]
+        ] or ["raise articulation_constraint_max, free_body_constraint_max or propagation_constraint_max"]
+        raise RuntimeError(
+            f"SolverSteel dropped contacts or constraint rows since the last reset (flagged worlds: {flagged}); "
+            f"{', '.join(remedies)}, or pass raise_constraint_overflow=False to keep stepping."
+        )
 
     def _advance(
         self,
@@ -7097,9 +7564,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 wp.copy(state_out.joint_q, state_in.joint_q)
                 wp.copy(state_out.joint_qd, state_in.joint_qd)
             # Bodies outside every articulation carry no parent wrench.
-            for target in (body_parent_f, state_out.body_parent_f):
-                if target is not None:
-                    target.zero_()
+            if body_parent_f is not None:
+                body_parent_f.zero_()
             self._step += 1
             return state_out
         wp.launch(
@@ -7155,7 +7621,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
         parent_wrench_prescale = None
         if computed_parent_f is not None:
-            preelim_warning = self._preelim_active and self._connect_count and body_parent_f is not None
+            preelim_warning = self._preelim_closure_enabled and body_parent_f is not None
             if preelim_warning and not self._parent_wrench_preelim_warned:
                 self._parent_wrench_preelim_warned = True
                 warnings.warn(
@@ -7333,13 +7799,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._stage7_update_kinematics(state_out)
         if self._sleeping is not None:
             self._sleeping.finish(state_in, state_out, state_aug, dt)
-        if computed_parent_f is not None:
-            published = {}
-            for target in (body_parent_f, state_out.body_parent_f):
-                if target is not None and target.ptr != computed_parent_f.ptr:
-                    published[target.ptr] = target
-            for target in published.values():
-                target.assign(computed_parent_f)
+        if body_parent_f is not None and computed_parent_f is not None and body_parent_f.ptr != computed_parent_f.ptr:
+            body_parent_f.assign(computed_parent_f)
 
         if self._friction_anchors_enabled:
             if has_contacts:
@@ -8259,7 +8720,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         also raises if a step read invalid :attr:`~newton.Model.joint_friction` or
         ``steel:joint_friction_load_coefficient``; DOFs with invalid friction built no friction row
         and invalid load coefficients were ignored, so discard the output, repair the coefficients
-        and :meth:`reset`. With
+        and :meth:`reset`. Also raises while the friction coefficients of the last
+        ``SHAPE_PROPERTIES`` notification, times ``contact_friction_scale``, include one that is not
+        finite in float32, and for the worlds of such a shape until their :meth:`reset`, even after a
+        later notification with finite coefficients; a global shape flags every world. Such a notification
+        raises at once unless it was captured. The solver uses zero as the coefficient of each flagged shape
+        until a notification with finite coefficients, so discard the output of the flagged worlds since the
+        notification, repair the coefficients and :meth:`reset` those worlds. With
         ``contact_torsion_device``, also raises if contact torsion rejected its input since
         the last :meth:`reset`; a failing captured step restored its output motion arrays to the
         input, while a failing eager step raised from :meth:`step`. Torsion rows dropped for
@@ -8324,6 +8791,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._namespaced_attribute("joint_friction_load_coefficient") is not None:
                 names += " or steel:joint_friction_load_coefficient"
             raise RuntimeError(f"Steel: {names} was invalid at a step in worlds {worlds[:16].tolist()}.")
+        shape = int(arrays["shape_friction_invalid"].numpy()[0])
+        if shape != _NO_INVALID_SHAPE:
+            raise RuntimeError(f"Steel: shape_material_mu * contact_friction_scale is not finite for shape {shape}.")
+        rejected = np.flatnonzero(arrays["shape_friction_rejected"].numpy())
+        if rejected.size:
+            worlds = np.where(rejected == self.model.world_count, -1, rejected)
+            raise RuntimeError(f"Steel: scaled shape friction was not finite in worlds {worlds[:16].tolist()}.")
         flags = arrays["constraint_overflow"].numpy()
         worlds = np.flatnonzero(flags[:-1])
         global_flagged = bool(flags[-1])
@@ -8347,6 +8821,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         sources = {
             "disabled_tree_joint": self._disabled_tree_joint,
             "joint_friction_invalid": self._joint_friction_invalid,
+            "shape_friction_invalid": self._shape_mu_invalid,
+            "shape_friction_rejected": self._shape_friction_rejected,
             "constraint_overflow": self.constraint_overflow,
         }
         if self._device_torsion is not None:
@@ -9427,14 +9903,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
 
     def _init_ordered_rows(self, model: Model) -> None:
-        """Build the per-world element lists that order row reservations with ``deterministic=RUN_TO_RUN``."""
+        """Build the per-world element lists that order row reservations.
+
+        Mimic and loop-closure rows are always reserved in element order; the other families only with
+        ``deterministic=RUN_TO_RUN``.
+        """
         device = model.device
         self._row_cursor = wp.zeros(1, dtype=wp.int32, device=device)
         self._articulation_world_index = None
         self._mimic_world_index = None
         self._connect_world_index = None
         self._rigid_velocity_limit_world_index = None
-        if not self._ordered_rows or self._art_to_world is None:
+        if self._art_to_world is None:
             return
 
         def world_index(element_world):
@@ -9457,13 +9937,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 launches,
             )
 
-        art_world = self._art_to_world.numpy()
-        self._articulation_world_index = world_index(art_world)
-        cursor_size = max(len(art_world), self._mimic_count, self._connect_count, 1)
+        # A serial sweep visits a world's rows in slot order, and the mimic and closure rows of one
+        # articulation are coupled, so an atomic reservation would reorder their sweep every step.
+        cursor_size = max(self._mimic_count, self._connect_count, 1)
         if self._mimic_count:
             self._mimic_world_index = world_index(self._mimic_world.numpy())
         if self._connect_count:
             self._connect_world_index = world_index(self._connect_world.numpy())
+        if not self._ordered_rows:
+            self._row_cursor = wp.zeros(cursor_size, dtype=wp.int32, device=device)
+            return
+        art_world = self._art_to_world.numpy()
+        self._articulation_world_index = world_index(art_world)
+        cursor_size = max(len(art_world), cursor_size)
         if self._free_rigid_body_count:
             body_art = self._body_to_articulation.numpy()[self._free_rigid_body_indices.numpy()]
             self._rigid_velocity_limit_world_index = world_index(
@@ -9487,9 +9973,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._ordered_scan_total = wp.zeros(1, dtype=wp.int32, device=device)
         self._contact_slot_scan_length = wp.ones(1, dtype=wp.int32, device=device)
 
-    def _reserve_rows(self, world_index, world_slot_counter: wp.array, launch) -> None:
+    def _reserve_rows(self, world_index, world_slot_counter: wp.array, launch, ordered: bool = False) -> None:
         """Run one row family's reservation launches; ``launch(mode)`` issues them with a row-slot mode."""
-        if not self._ordered_rows:
+        if not (self._ordered_rows or ordered):
             launch(ROW_SLOTS_ATOMIC)
             return
         device = self.model.device
@@ -9860,8 +10346,50 @@ class SolverSteel(SolverBase, CouplingInterface):
                     block_dim=32 * _JOINT_LIMIT_WARPS_PER_BLOCK,
                     device=model.device,
                 )
+            for size in self._distance_limit_sizes:
+                wp.launch(
+                    build_distance_limit_rows,
+                    dim=self._n_arts_by_size[size],
+                    inputs=[
+                        self._articulation_dof_start,
+                        self._art_to_world,
+                        self._group_to_art[size],
+                        distance_active,
+                        self._distance_limit_start,
+                        self._distance_limit_joint,
+                        self._kinematic_joint_mask,
+                        model.joint_child,
+                        model.joint_X_c,
+                        model.joint_q_start,
+                        model.joint_qd_start,
+                        model.joint_limit_lower,
+                        model.joint_limit_upper,
+                        model.body_com,
+                        state_in.joint_q,
+                        self._joint_limit_activation_gap,
+                        self._v_hat,
+                        dt,
+                        max_constraints,
+                    ],
+                    outputs=[
+                        self._slot_counter,
+                        self._J_by_size[size],
+                        self._row_type,
+                        self._row_parent,
+                        self._row_mu,
+                        self._phi,
+                        self._target_velocity,
+                        mode,
+                        self._row_cursor,
+                    ],
+                    device=model.device,
+                )
 
-        if limit_sizes:
+        # Sleeping islands that skip constraints get no DISTANCE limit rows, as their limit coordinates are masked.
+        distance_active = self._constraint_art_active
+        if sleeping is not None and sleeping.skip_constraints:
+            distance_active = sleeping.art_awake
+        if limit_sizes or self._distance_limit_count:
             self._reserve_rows(self._articulation_world_index, self._slot_counter, launch_limits)
 
         joint_friction = self._joint_friction_total if self._joint_friction_load_active else model.joint_friction
@@ -10096,6 +10624,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._prescribed_articulation,
                     self._articulation_origin,
                     self._shape_mu,
+                    model.shape_material_friction_mode,
                     self._shape_restitution,
                     self._friction_patches.view,
                     *self._contact_anchor_args,
@@ -10250,6 +10779,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._prescribed_articulation,
                         int(self._has_contact_target_velocity),
                         self._shape_mu,
+                        model.shape_material_friction_mode,
                         self._contact_slots_needed,
                         self._shape_restitution,
                         self._friction_patches.view,
@@ -10413,6 +10943,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contacts.rigid_contact_max if contacts is not None else 0,
                 int(self._has_responding_global),
                 self.constraint_overflow,
+                self._overflow_causes,
             ],
             device=model.device,
         )
@@ -11402,6 +11933,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._prescribed_articulation,
                 self._articulation_origin,
                 self._shape_mu,
+                model.shape_material_friction_mode,
                 self._shape_restitution,
                 self._contact_slots_needed,
                 *self._contact_anchor_args,
