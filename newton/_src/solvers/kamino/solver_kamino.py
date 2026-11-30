@@ -1550,6 +1550,16 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         Register custom attributes for SolverKamino.
 
+        The following :class:`~newton.State` attributes are registered and allocated by
+        :meth:`~newton.Model.state`. They hold the solver's constraint forces [N or N·m],
+        which it uses to warm-start the next step:
+
+        - ``joint_lambdas``: kinematic joint constraint forces, one entry per joint constraint.
+        - ``joint_lambdas_dyn``: forces of the implicit joint dynamics (armature,
+          damping, and implicit PD drives), one entry per joint DoF.
+        - ``joint_lambdas_f``: joint Coulomb friction forces, one entry per joint DoF.
+        - ``joint_lambdas_tau``: effort-limited actuator forces, one entry per joint DoF.
+
         Args:
             builder: The model builder to register the custom attributes to.
             fk_actuation_flags: Optional dictionary of {joint_index: fk_actuation_flag} integer flags,
@@ -1586,10 +1596,8 @@ class SolverKamino(SolverBase, CouplingInterface):
                 default=0.0,
             )
         )
-        # Registering entries for joint dynamics, joint friction, and effort limit rows.
-        # Since the actual required size is not known in advance until the solver is constructed,
-        # the entries are registered conservatively for each joint DoF. Only the leading entries are
-        # used by the solver.
+        # Joint dynamic, friction, and effort-limit multipliers, one entry per joint DoF.
+        # Values for DoFs for which the specific effect is not active are supposed to be zeroed.
         for name in ("joint_lambdas_dyn", "joint_lambdas_f", "joint_lambdas_tau"):
             builder.add_custom_attribute(
                 ModelBuilder.CustomAttribute(
