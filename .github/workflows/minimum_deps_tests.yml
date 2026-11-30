@@ -125,6 +125,10 @@ jobs:
           echo "Resolved dependency versions:"
           uv tree --depth 1 --frozen
 
+      # Without a CUDA device the suite skips the GPU tests and still passes.
+      - name: Verify that Warp sees a CUDA device
+        run: uv run --no-sync python -c "import warp as wp; assert wp.is_cuda_available(), 'Warp cannot see a CUDA device'"
+
       # `--no-sync` is load-bearing: without it `uv run` re-resolves to `highest` and the floors above stop applying.
       - name: Run Tests
         env:
