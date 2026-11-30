@@ -6,6 +6,7 @@ from __future__ import annotations
 import keyword
 import math
 import os
+import tempfile
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ClassVar
@@ -13,7 +14,7 @@ from typing import Any, ClassVar
 import numpy as np
 import warp as wp
 
-from ...utils.onnx import require_onnx
+from ...utils.onnx import load_onnx_runtime, require_onnx
 from ..space import DriveOutputSpace
 from ..utils import load_metadata
 from ._linearization import (
@@ -138,21 +139,14 @@ def _zero_masked_hidden_kernel(hidden: wp.array3d[float], mask: wp.array[wp.bool
 
 
 @dataclass(frozen=True)
-class _GRULayerDescription:
+class _GRUNetworkDescription:
+    model: Any
+    input_name: str
     input_size: int
     hidden_size: int
-    weight_ih: np.ndarray
-    weight_hh: np.ndarray
-    bias_ih: np.ndarray | None
-    bias_hh: np.ndarray | None
-
-
-@dataclass(frozen=True)
-class _GRUNetworkDescription:
-    layers: tuple[_GRULayerDescription, ...]
-    head_weight: np.ndarray
-    head_bias: np.ndarray
-    apply_tanh: bool
+    initial_hidden_names: tuple[str, ...]
+    final_hidden_names: tuple[str, ...]
+    output_name: str
     output_scale: float
 
 
@@ -221,13 +215,6 @@ def _concrete_onnx_dimension(dimension: Any) -> int | None:
     return int(dimension.dim_value) if dimension.HasField("dim_value") else None
 
 
-def _reorder_onnx_gru_gates(values: np.ndarray, hidden_size: int) -> np.ndarray:
-    """Convert ONNX ``(z, r, h)`` gate order to Warp-NN ``(r, z, n)``."""
-    return np.concatenate(
-        (values[hidden_size : 2 * hidden_size], values[:hidden_size], values[2 * hidden_size :]), axis=0
-    )
-
-
 def _validate_onnx_data_path(
     onnx: Any,
     source_name: str,
@@ -278,7 +265,7 @@ def _validate_onnx_data_path(
 
 
 def _load_network_description(model_path: str) -> _GRUNetworkDescription:
-    """Read a supported GRU, scalar output head, and weights from ONNX."""
+    """Validate a supported GRU and scalar output head, and expose every GRU ``Y_h`` as a graph output."""
     if not os.path.isfile(model_path):
         raise ValueError(f"DriveNeuralGRU checkpoint does not exist or is not a local file: '{model_path}'")
     if os.path.splitext(model_path)[1].lower() != ".onnx":
@@ -317,9 +304,8 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
         "first GRU data path from the network input",
     )
 
-    layers: list[_GRULayerDescription] = []
     hidden_size: int | None = None
-    initial_hidden_names: set[str] = set()
+    initial_hidden_names: list[str] = []
     for node in gru_nodes:
         attributes = _node_attributes(onnx, node)
         direction = attributes.get("direction", b"forward")
@@ -375,7 +361,7 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
             raise ValueError(
                 f"DriveNeuralGRU checkpoint '{model_path}' requires a distinct external initial_h for every GRU"
             )
-        initial_hidden_names.add(initial_hidden_name)
+        initial_hidden_names.append(initial_hidden_name)
         initial_hidden = graph_inputs.get(initial_hidden_name)
         if initial_hidden is None or initial_hidden_name in initializers:
             raise ValueError(
@@ -398,28 +384,12 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
                 f"must have shape [1, batch, {layer_hidden_size}]"
             )
 
-        bias_ih = None
-        bias_hh = None
         if len(node.input) > 3 and node.input[3]:
             if node.input[3] not in initializers:
                 raise ValueError(f"DriveNeuralGRU checkpoint '{model_path}' must embed GRU biases")
             bias = np.asarray(initializers[node.input[3]], dtype=np.float32)
             if bias.shape != (1, 6 * layer_hidden_size):
                 raise ValueError(f"DriveNeuralGRU checkpoint '{model_path}' GRU biases have invalid shape")
-            bias = bias.reshape(6 * layer_hidden_size)
-            bias_ih = _reorder_onnx_gru_gates(bias[: 3 * layer_hidden_size], layer_hidden_size).reshape(-1, 1)
-            bias_hh = _reorder_onnx_gru_gates(bias[3 * layer_hidden_size :], layer_hidden_size).reshape(-1, 1)
-
-        layers.append(
-            _GRULayerDescription(
-                input_size=input_size,
-                hidden_size=layer_hidden_size,
-                weight_ih=_reorder_onnx_gru_gates(weight_ih_onnx[0], layer_hidden_size),
-                weight_hh=_reorder_onnx_gru_gates(weight_hh_onnx[0], layer_hidden_size),
-                bias_ih=bias_ih,
-                bias_hh=bias_hh,
-            )
-        )
 
     for layer_index, (previous, current) in enumerate(pairwise(gru_nodes), start=1):
         if not previous.output or not previous.output[0] or not current.input or not current.input[0]:
@@ -474,6 +444,7 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
     apply_tanh = False
     output_scale = 1.0
     has_output_scale = False
+    scale_node = None
     while value_name in consumers:
         next_nodes = consumers[value_name]
         if len(next_nodes) != 1:
@@ -505,6 +476,7 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
             if not math.isfinite(output_scale):
                 raise ValueError(f"DriveNeuralGRU checkpoint '{model_path}' output scale must be finite")
             has_output_scale = True
+            scale_node, scaled_name = node, value_name
             value_name = node.output[0]
         else:
             raise ValueError(
@@ -516,11 +488,29 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
     if value_name not in graph_outputs:
         raise ValueError(f"DriveNeuralGRU checkpoint '{model_path}' output head does not reach a graph output")
 
+    if scale_node is not None:
+        producer = producers[scaled_name]
+        producer.output[list(producer.output).index(scaled_name)] = value_name
+        model.graph.node.remove(scale_node)
+
+    for node in gru_nodes:
+        if len(node.output) < 2:
+            node.output.append("")
+        if not node.output[1]:
+            node.output[1] = f"{node.output[0]}_Y_h"
+        if node.output[1] not in graph_outputs:
+            model.graph.output.append(
+                onnx.helper.make_tensor_value_info(node.output[1], onnx.TensorProto.FLOAT, [1, None, hidden_size])
+            )
+
     return _GRUNetworkDescription(
-        layers=tuple(layers),
-        head_weight=head_weight,
-        head_bias=head_bias,
-        apply_tanh=apply_tanh,
+        model=model,
+        input_name=model.graph.input[0].name,
+        input_size=int(initializers[gru_nodes[0].input[1]].shape[2]),
+        hidden_size=hidden_size,
+        initial_hidden_names=tuple(initial_hidden_names),
+        final_hidden_names=tuple(node.output[1] for node in gru_nodes),
+        output_name=value_name,
         output_scale=output_scale,
     )
 
@@ -529,9 +519,9 @@ class DriveNeuralGRU(DriveBase):
     """Stateful gated recurrent unit (GRU) actuator drive using Warp-NN.
 
     The network and its weights are read from an ONNX checkpoint and evaluated
-    with Warp-NN. Hidden state is kept across timesteps through the
-    double-buffered :class:`Actuator.State` lifecycle. The implicit effort mode
-    is supported through a per-step linearization of the network.
+    with the Warp-NN ONNX runtime. Hidden state is kept across timesteps
+    through the double-buffered :class:`Actuator.State` lifecycle. The implicit
+    effort mode is supported through a per-step linearization of the network.
 
     **Checkpoint metadata.** A JSON block embedded in the ONNX file must
     provide:
@@ -583,10 +573,12 @@ class DriveNeuralGRU(DriveBase):
     ``Gemm`` output head, optionally followed by ``Tanh`` and a scalar ``Mul``.
     GRU nodes use ``layout=0`` and ``linear_before_reset=1``; stacked layers
     share one hidden size; all weights must be embedded in the file. Per
-    invocation the network takes an input of shape ``[1, N, F]`` and a hidden
-    state of shape ``[layer_count, N, hidden_size]``, and returns one scalar
-    per actuator. The supported graph processes each actuator independently,
-    so implicit mode can use each lane's own effort derivatives.
+    invocation the network takes an input of shape ``[1, N, F]`` and, for
+    every GRU node, its own ``initial_h`` graph input of shape
+    ``[1, N, hidden_size]``, and returns one scalar per actuator. A GRU's
+    ``Y_h`` need not be a graph output. The supported graph processes each
+    actuator independently, so implicit mode can use each lane's own effort
+    derivatives.
 
     .. warning::
 
@@ -663,10 +655,10 @@ class DriveNeuralGRU(DriveBase):
         input_normalization = normalization["inputs"]
         self._input_feature_keys = _parse_input_feature_keys(metadata, self.model_path)
         self.custom_inputs = _custom_inputs(self._input_feature_keys)
-        if self._description.layers[0].input_size != len(self._input_feature_keys):
+        if self._description.input_size != len(self._input_feature_keys):
             raise ValueError(
                 f"DriveNeuralGRU checkpoint '{self.model_path}' GRU input size "
-                f"{self._description.layers[0].input_size} does not match input_columns "
+                f"{self._description.input_size} does not match input_columns "
                 f"{len(self._input_feature_keys)}"
             )
         try:
@@ -707,15 +699,13 @@ class DriveNeuralGRU(DriveBase):
         self._input_stds_wp: wp.array[float] | None = None
         self._input_feature_codes_wp: wp.array[wp.int32] | None = None
         self._net_input: wp.array2d[float] | None = None
-        self._gru_layers: list[Any] = []
-        self._head: Any = None
-        self._activation: Any = None
-        self._next_hidden: list[wp.array2d[float]] | None = None
+        self._network: Any = None
+        self._next_hidden: list[wp.array3d[float]] | None = None
         self._grad_seed: wp.array2d[float] | None = None
         self._lin_params: wp.array2d[float] | None = None
 
     def finalize(self, device: wp.Device, num_actuators: int) -> None:
-        """Create the Warp-NN layers and inference buffers once.
+        """Load the Warp-NN ONNX runtime and inference buffers once.
 
         Args:
             device: Device on which inference runs.
@@ -728,13 +718,6 @@ class DriveNeuralGRU(DriveBase):
                 )
             return
 
-        try:
-            from warp_nn import nn  # noqa: PLC0415
-        except ImportError as exc:
-            raise ImportError(
-                "DriveNeuralGRU requires Warp-NN and ONNX. Install them with `pip install newton[onnx]`."
-            ) from exc
-
         self._num_actuators = num_actuators
         self._input_means_wp = wp.array(self._input_means, dtype=wp.float32, device=device)
         self._input_stds_wp = wp.array(self._input_stds, dtype=wp.float32, device=device)
@@ -744,53 +727,40 @@ class DriveNeuralGRU(DriveBase):
             device=device,
         )
         self._net_input = wp.zeros((num_actuators, len(self._input_feature_keys)), dtype=wp.float32, device=device)
-        self._gru_layers = []
-        with wp.ScopedDevice(device):
-            for description in self._description.layers:
-                layer = nn.GRUCell(
-                    description.input_size,
-                    description.hidden_size,
-                    bias=description.bias_ih is not None,
-                    requires_grad=False,
-                )
-                state_dict = {
-                    "weight_ih": description.weight_ih,
-                    "weight_hh": description.weight_hh,
-                }
-                if description.bias_ih is not None:
-                    state_dict["bias_ih"] = description.bias_ih
-                    state_dict["bias_hh"] = description.bias_hh
-                layer.load_state_dict(state_dict)
-                self._gru_layers.append(layer)
-
-            self._head = nn.Linear(self._description.layers[-1].hidden_size, 1, requires_grad=False)
-            self._head.load_state_dict(
-                {
-                    "weight": self._description.head_weight,
-                    "bias": self._description.head_bias.reshape(1, 1),
-                }
-            )
-            self._activation = nn.Tanh(requires_grad=False) if self._description.apply_tanh else None
-
+        self._network = self._load_network(device)
         self._warm_network(device)
         self._device = device
 
+    def _load_network(self, device: wp.Device, *, requires_grad: bool = False) -> Any:
+        description = self._description
+        with tempfile.TemporaryDirectory(prefix="newton-gru-") as directory:
+            path = os.path.join(directory, "model.onnx")
+            require_onnx().save(description.model, path)
+            try:
+                return load_onnx_runtime(
+                    path,
+                    device=device,
+                    input_batch_axes=dict.fromkeys((description.input_name, *description.initial_hidden_names), 1),
+                    requires_grad=requires_grad,
+                )
+            except ImportError as exc:
+                raise ImportError(
+                    "DriveNeuralGRU requires Warp-NN and ONNX. Install them with `pip install newton[onnx]`."
+                ) from exc
+
     def _warm_network(self, device: wp.Device, *, requires_grad: bool = False) -> None:
-        # Prime the Warp-NN output caches before capture. When implicit mode
-        # is enabled, attach adjoints only to the input and intermediate values.
-        with wp.ScopedDevice(device):
-            hidden = wp.zeros(
-                (self._num_actuators, self._description.layers[0].hidden_size), dtype=wp.float32, device=device
-            )
-            output = self._net_input
-            output.requires_grad = requires_grad
-            for layer in self._gru_layers:
-                output = layer(output, hidden)
-                output.requires_grad = requires_grad
-            output = self._head(output)
-            output.requires_grad = requires_grad
-            if self._activation is not None:
-                self._activation(output).requires_grad = requires_grad
+        # Prime the Warp-NN output caches before capture.
+        self._net_input.requires_grad = requires_grad
+        hidden = wp.zeros(
+            (len(self._description.initial_hidden_names), self._num_actuators, self._description.hidden_size),
+            dtype=wp.float32,
+            device=device,
+        )
+        self._network.prepare(self._network_inputs(hidden))
+        if requires_grad:
+            outputs = self._network(self._network_inputs(hidden))
+            for name in self._description.final_hidden_names:
+                outputs[name].requires_grad = False
 
     def is_stateful(self) -> bool:
         """Return ``True`` because the GRU maintains hidden state."""
@@ -815,6 +785,7 @@ class DriveNeuralGRU(DriveBase):
         if self._lin_params is None:
             device = self._device
             n = self._num_actuators
+            self._network = self._load_network(device, requires_grad=True)
             self._warm_network(device, requires_grad=True)
             self._grad_seed = wp.ones((n, 1), dtype=wp.float32, device=device)
             self._q0 = wp.zeros(n, dtype=wp.float32, device=device)
@@ -908,7 +879,8 @@ class DriveNeuralGRU(DriveBase):
             outputs=[self._tau0, self._dtau_dq, self._dtau_dqd],
             device=device,
         )
-        tape.zero()
+        for grad in {grad.ptr: grad for grad in tape.gradients.values()}.values():
+            grad.zero_()
         wp.launch(
             _assemble_linear_params_kernel,
             dim=n,
@@ -942,7 +914,7 @@ class DriveNeuralGRU(DriveBase):
             raise ValueError(f"GRU state device {device} must match drive device {self._device}")
         return DriveNeuralGRU.State(
             hidden=wp.zeros(
-                (len(self._description.layers), num_actuators, self._description.layers[0].hidden_size),
+                (len(self._description.initial_hidden_names), num_actuators, self._description.hidden_size),
                 dtype=wp.float32,
                 device=device,
             )
@@ -1070,23 +1042,25 @@ class DriveNeuralGRU(DriveBase):
             device=device,
         )
 
+    def _network_inputs(self, hidden: wp.array3d[float]) -> dict[str, wp.array]:
+        """Return the runtime inputs for the current network input and hidden state."""
+        description = self._description
+        inputs = {
+            description.input_name: self._net_input.reshape((1, self._num_actuators, len(self._input_feature_keys)))
+        }
+        for layer_index, name in enumerate(description.initial_hidden_names):
+            inputs[name] = hidden[layer_index : layer_index + 1]
+        return inputs
+
     def _forward(self, hidden: wp.array3d[float]) -> wp.array2d[float]:
-        """Run the GRU layers and head on the current network input.
+        """Run the network on the current network input.
 
         Records the per-layer hidden outputs for :meth:`update_state` and
-        returns the head output before effort denormalization.
+        returns the network output before effort denormalization.
         """
-        output = self._net_input
-        next_hidden = []
-        for layer_index, layer in enumerate(self._gru_layers):
-            output = layer(output, hidden[layer_index])
-            next_hidden.append(output)
-        self._next_hidden = next_hidden
-
-        output = self._head(output)
-        if self._activation is not None:
-            output = self._activation(output)
-        return output
+        outputs = self._network(self._network_inputs(hidden))
+        self._next_hidden = [outputs[name] for name in self._description.final_hidden_names]
+        return outputs[self._description.output_name]
 
     def update_state(
         self,
@@ -1104,5 +1078,5 @@ class DriveNeuralGRU(DriveBase):
         if next_state is None or next_state.hidden is None:
             raise ValueError("DriveNeuralGRU requires a next drive state")
         for layer_index, layer_hidden in enumerate(self._next_hidden):
-            wp.copy(next_state.hidden[layer_index], layer_hidden)
+            wp.copy(next_state.hidden[layer_index : layer_index + 1], layer_hidden)
         self._next_hidden = None

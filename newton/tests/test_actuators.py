@@ -1029,13 +1029,14 @@ class TestDriveNeuralGRU(unittest.TestCase):
         np.testing.assert_allclose(effort, self._expected(metadata, case)[0], rtol=1e-5, atol=1e-6)
 
     def test_gru_without_bias(self):
-        """Evaluate a bias-free GRU with inferred hidden size and internal Y_h."""
+        """Evaluate a bias-free GRU with inferred hidden size and no Y_h output."""
         metadata = self._metadata(self.FEATURES[:-1])
         source = self._save_gru("no_gru_bias.onnx", metadata, input_size=3, include_bias=False)
 
         def omit_optional_fields(model):
             gru = next(node for node in model.graph.node if node.op_type == "GRU")
             del gru.attribute[next(i for i, attr in enumerate(gru.attribute) if attr.name == "hidden_size")]
+            del gru.output[1:]
             del model.graph.output[1:]
 
         path = self._mutate_gru(source, "no_optional_fields.onnx", omit_optional_fields)

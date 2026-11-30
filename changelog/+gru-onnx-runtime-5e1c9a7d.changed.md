@@ -1,0 +1,1 @@
+Evaluate `DriveNeuralGRU` checkpoints with the Warp-NN ONNX runtime instead of rebuilding the network from the ONNX graph, and require `warp-nn[onnx]~=0.5.0` for the `onnx` extra. Supported checkpoints are unchanged; a `GRU` node's `Y_h` still need not be a graph output.
