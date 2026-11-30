@@ -747,8 +747,14 @@ Editing, history, and rebuilding
   passed to ``begin_frame``, so a paused loop that renders the same time again
   records nothing new. Recording is bounded to 128 MiB and 60,000 display
   frames; a frame above 64 MiB stops recording before its arrays are
-  transferred. With recording off, no snapshots are taken and the timeline
-  collapses to a compact transport bar with live frame and time readouts.
+  transferred. When recording is off and no snapshots are retained, no
+  snapshots are taken and the timeline collapses to a compact transport bar
+  with live frame and time readouts. Unchecking **Record history** after
+  capturing frames stops taking new snapshots while retaining the existing
+  timeline for replay (with live frame and time readouts whenever live mode is
+  active); use the clear button to discard retained snapshots and collapse the
+  timeline, or re-enable **Record history** to clear previous snapshots and
+  start a fresh recording.
 * While the timeline shows a recorded frame, the same logging calls display
   that frame's data instead of their arguments, matched by call order within
   the frame and by name for points and lines; the application's arrays are not
