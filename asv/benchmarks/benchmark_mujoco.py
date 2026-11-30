@@ -358,8 +358,9 @@ def _setup_allegro(articulation_builder):
 
     # set joint targets and joint drive gains
     for i in range(articulation_builder.joint_dof_count):
-        articulation_builder.joint_target_ke[i] = 150
-        articulation_builder.joint_target_kd[i] = 20
+        articulation_builder.joint_target_ke[i] = 3.0
+        articulation_builder.joint_target_kd[i] = 0.1
+        articulation_builder.joint_effort_limit[i] = 0.5
     if hasattr(articulation_builder, "joint_target_q"):
         articulation_builder.joint_target_q[:] = articulation_builder.joint_q
     else:
@@ -481,9 +482,7 @@ class Example:
         self.solver_observables = None
         sensing_bodies = ROBOT_CONFIGS.get(robot, {}).get("sensing_bodies", None)
         if sensing_bodies is not None:
-            self.sensor_contact = SensorContact(
-                self.model, request_contact_attributes=False, sensing_bodies=sensing_bodies, counterpart_bodies="*"
-            )
+            self.sensor_contact = SensorContact(self.model, sensing_bodies=sensing_bodies, counterpart_bodies="*")
             self.collision_pipeline = newton.CollisionPipeline(
                 self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
             )

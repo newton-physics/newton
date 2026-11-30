@@ -115,6 +115,10 @@ def add_flex(
     affects :class:`~newton.solvers.SolverMuJoCo`; elements without an authored
     flex are grouped into one flex per dimension.
 
+    Call it after adding the elements and before
+    :meth:`~newton.ModelBuilder.finalize`. It registers the MuJoCo custom
+    attributes on ``builder`` if they are missing.
+
     Args:
         builder: Model builder receiving the flex.
         tetrahedra: Newton tetrahedron indices; creates a 3D flex.
@@ -125,8 +129,12 @@ def add_flex(
             elements' Lamé parameters (springs have none, so 1D flexes stay stretch-only).
         poisson: Poisson ratio; requires ``young``.
         damping: Rayleigh damping coefficient [s].
-        edgestiffness: 1D edge stiffness [N/m]. ``None`` uses the spring stiffness.
-        edgedamping: 1D edge damping [N·s/m]. ``None`` uses the spring damping.
+        edgestiffness: 1D edge stiffness [N/m], which MuJoCo rejects with its
+            ``"discrete"`` integrator. ``None`` uses the spring stiffness, or with
+            ``"discrete"`` constrains the edge lengths of springs with stiffness.
+        edgedamping: 1D edge damping [N·s/m], which MuJoCo rejects with its
+            ``"discrete"`` integrator. ``None`` uses the spring damping, or none
+            with ``"discrete"``.
         edgeequality: Keep edge lengths at their rest values with a MuJoCo flex
             equality constraint, which the constraint solver enforces and stays
             stable for stiff cables and cloth where explicit edge stiffness would
