@@ -2016,7 +2016,7 @@ class TestViewerGLNumFramesValidation(unittest.TestCase):
 class TestViewerProperties(unittest.TestCase):
     def test_selected_articulation_joint_states(self) -> None:
         """Recover every selected articulation's coordinates from maximal or historical poses."""
-        from newton.solvers import SolverXPBD  # noqa: PLC0415
+        from newton.solvers import SolverFeatherstone, SolverVBD, SolverXPBD  # noqa: PLC0415
 
         builder = newton.ModelBuilder()
         for _ in range(2):
@@ -2056,22 +2056,114 @@ class TestViewerProperties(unittest.TestCase):
         shown = ws.joint_display_state()
         np.testing.assert_allclose(shown.joint_q.numpy(), expected_q, atol=1e-6)
 
-        # Historical rendering must use the displayed poses, without replacing
-        # either live State's reduced coordinates or body transforms.
+        # Historical maximal-coordinate replay must recover joint state from
+        # the displayed poses without replacing live or historical State arrays.
         historical = model.state()
         historical.joint_q.assign(-expected_q)
         historical.joint_qd.assign(-expected_qd)
         newton.eval_fk(model, historical.joint_q, historical.joint_qd, historical)
+        historical.joint_q.zero_()
+        historical.joint_qd.zero_()
         viewer._last_state = historical
-        viewer.set_solver(None)
         ws.history = SimpleNamespace(replaying=True)
         ws._live_cache.clear()
         shown = ws.joint_display_state()
         np.testing.assert_allclose(shown.joint_q.numpy(), -expected_q, atol=1e-6)
         np.testing.assert_allclose(shown.joint_qd.numpy(), -expected_qd, atol=1e-6)
+        np.testing.assert_array_equal(historical.joint_q.numpy(), 0.0)
+        np.testing.assert_array_equal(historical.joint_qd.numpy(), 0.0)
         np.testing.assert_array_equal(state.joint_q.numpy(), 0.0)
         np.testing.assert_array_equal(state.joint_qd.numpy(), 0.0)
+
+        # Historical reduced-coordinate replay (e.g. SolverFeatherstone) must
+        # preserve recorded revolute-joint winding instead of wrapping via eval_ik.
+        multi_turn_q = np.array([4.0 * np.pi + 0.25, -0.65], dtype=np.float32)
+        historical.joint_q.assign(multi_turn_q)
+        historical.joint_qd.assign(-expected_qd)
+        newton.eval_fk(model, historical.joint_q, historical.joint_qd, historical)
+        viewer.set_solver(SolverFeatherstone(model))
+        ws._live_cache.clear()
+        shown = ws.joint_display_state()
+        np.testing.assert_allclose(shown.joint_q.numpy(), multi_turn_q, atol=1e-6)
+        np.testing.assert_allclose(shown.joint_qd.numpy(), -expected_qd, atol=1e-6)
+        viewer.set_solver(None)
+        ws._live_cache.clear()
+        shown = ws.joint_display_state()
+        np.testing.assert_allclose(shown.joint_q.numpy(), multi_turn_q, atol=1e-6)
+        np.testing.assert_allclose(shown.joint_qd.numpy(), -expected_qd, atol=1e-6)
         ws.history = None
+
+        # Curve selections and mixed curve/joint selections under a maximal
+        # solver must reconstruct the curve's articulation coordinates as well.
+        rod_builder = newton.ModelBuilder()
+        rod_link = rod_builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        revolute_joint = rod_builder.add_joint_revolute(-1, rod_link, axis=newton.Axis.Z)
+        rod_builder.add_articulation([revolute_joint])
+        rod_builder.add_rod(
+            rod=newton.Rod([(0.0, 2.0, 1.0), (0.2, 2.0, 1.0), (0.4, 2.0, 1.0)], radius=0.02),
+            label="rod_ik",
+        )
+        rod_builder.color()
+        rod_model = rod_builder.finalize(device="cpu")
+        rod_state = rod_model.state()
+        rod_q = rod_state.joint_q.numpy().copy()
+        rod_qd = rod_state.joint_qd.numpy().copy()
+        rod_q[0] = 0.55
+        rod_qd[0] = -0.35
+        q_starts = rod_model.joint_q_start.numpy()
+        qd_starts = rod_model.joint_qd_start.numpy()
+        curve_j0 = int(rod_model.curve_joint_start.numpy()[0])
+        curve_j1 = int(rod_model.curve_joint_end.numpy()[0])
+        curve_q_slice = slice(int(q_starts[curve_j0]), int(q_starts[curve_j1]))
+        curve_qd_slice = slice(int(qd_starts[curve_j0]), int(qd_starts[curve_j1]))
+        rod_q[curve_q_slice.start : curve_q_slice.start + 3] += np.array([0.15, -0.25, 0.3], dtype=np.float32)
+        rod_qd[curve_qd_slice.start : curve_qd_slice.start + 3] = np.array([0.4, -0.2, 0.1], dtype=np.float32)
+        rod_state.joint_q.assign(rod_q)
+        rod_state.joint_qd.assign(rod_qd)
+        newton.eval_fk(rod_model, rod_state.joint_q, rod_state.joint_qd, rod_state)
+        expected_rod_q = wp.empty_like(rod_state.joint_q)
+        expected_rod_qd = wp.empty_like(rod_state.joint_qd)
+        newton.eval_ik(rod_model, rod_state, expected_rod_q, expected_rod_qd)
+        expected_rod_q_np = expected_rod_q.numpy()
+        expected_rod_qd_np = expected_rod_qd.numpy()
+        rod_state.joint_q.zero_()
+        rod_state.joint_qd.zero_()
+
+        rod_viewer = ViewerNull()
+        rod_viewer.activate("primary")
+        rod_viewer.set_model(rod_model)
+        rod_viewer._last_state = rod_state
+        rod_viewer.set_solver(SolverVBD(rod_model))
+        rod_ws = ViewerWorkspace.__new__(ViewerWorkspace)
+        rod_ws.model, rod_ws.viewer = rod_model, rod_viewer
+        rod_ws.tree = ModelTree(rod_model)
+        rod_ws._bindings = rod_ws._bindings_components = None
+        rod_ws.history = rod_ws._kinematic_state = rod_ws._kinematic_indices = None
+        rod_ws._kinematic_articulations = None
+        rod_ws._cache, rod_ws._live_cache = {}, {}
+
+        # Curve-only selection recovers curve joint coordinates instead of stale zeros.
+        rod_ws.selection = {("curve", 0)}
+        rod_ws.selected = ("curve", 0)
+        shown = rod_ws.joint_display_state()
+        np.testing.assert_allclose(shown.joint_q.numpy()[curve_q_slice], expected_rod_q_np[curve_q_slice], atol=1e-5)
+        np.testing.assert_allclose(
+            shown.joint_qd.numpy()[curve_qd_slice], expected_rod_qd_np[curve_qd_slice], atol=1e-5
+        )
+
+        # Mixed curve + joint selection recovers both the curve's and the revolute
+        # joint's rows from a fresh scratch buffer.
+        rod_ws._kinematic_state = rod_ws._kinematic_indices = rod_ws._kinematic_articulations = None
+        rod_ws.selection = {("curve", 0), ("joint", revolute_joint)}
+        rod_ws.selected = ("joint", revolute_joint)
+        rod_ws._live_cache.clear()
+        shown = rod_ws.joint_display_state()
+        np.testing.assert_allclose(shown.joint_q.numpy()[0], expected_rod_q_np[0], atol=1e-5)
+        np.testing.assert_allclose(shown.joint_qd.numpy()[0], expected_rod_qd_np[0], atol=1e-5)
+        np.testing.assert_allclose(shown.joint_q.numpy()[curve_q_slice], expected_rod_q_np[curve_q_slice], atol=1e-5)
+        np.testing.assert_allclose(
+            shown.joint_qd.numpy()[curve_qd_slice], expected_rod_qd_np[curve_qd_slice], atol=1e-5
+        )
 
         # Custom loops register persistent components independently and log
         # the current state after each buffer swap, without an Example object.

@@ -2525,9 +2525,7 @@ class ViewerWorkspace:
         state = self.live_state()
         if state is None:
             return None
-        historical = not self._at_live_frame()
-        maximal = self._uses_maximal_coordinates(self.bindings.solver)
-        if not maximal and not historical:
+        if not self._uses_maximal_coordinates(self.bindings.solver):
             return state
         articulations = set()
         for kind, index in self.selection or ((self.selected,) if self.selected else ()):
@@ -2537,6 +2535,17 @@ class ViewerWorkspace:
                 art = int(self.read(self.model, "joint_articulation", index)[0])
                 if art >= 0:
                     articulations.add(art)
+            elif kind == "curve":
+                if (
+                    0 <= index < self.model.curve_count
+                    and self.model.curve_joint_start is not None
+                    and self.model.curve_joint_end is not None
+                ):
+                    start = int(self.read(self.model, "curve_joint_start", index)[0])
+                    end = int(self.read(self.model, "curve_joint_end", index)[0])
+                    if end > start:
+                        owners = self.read(self.model, "joint_articulation", start, end - start)
+                        articulations.update(int(art) for art in owners if art >= 0)
         if not articulations:
             return state
         selected = tuple(sorted(articulations))
@@ -2549,6 +2558,8 @@ class ViewerWorkspace:
             self._kinematic_articulations = selected
             self._live_cache.pop("ik", None)
         if self._live_cache.get("ik") != id(state):
+            wp.copy(self._kinematic_state.joint_q, state.joint_q)
+            wp.copy(self._kinematic_state.joint_qd, state.joint_qd)
             eval_ik(
                 self.model,
                 state,
