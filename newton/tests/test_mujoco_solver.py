@@ -155,6 +155,29 @@ class TestMuJoCoSolver(unittest.TestCase):
             msg=f"ls_tolerance should be {custom_ls_tolerance}",
         )
 
+    def test_run_qacc_smooth(self):
+        """Verify that skipping ``qacc_smooth`` by default leaves it stale without changing the motion."""
+        builder = newton.ModelBuilder()
+        link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        joint = builder.add_joint_revolute(-1, link, axis=wp.vec3(0.0, 1.0, 0.0))
+        builder.add_articulation([joint])
+        model = builder.finalize()
+
+        joint_q, qacc_smooth_changed = [], []
+        for kwargs in ({}, {"run_qacc_smooth": True}):
+            solver = SolverMuJoCo(model, **kwargs)
+            initial = solver.mjw_data.qacc_smooth.numpy().copy()
+            state_0, state_1, control = model.state(), model.state(), model.control()
+            for _ in range(20):
+                solver.step(state_0, state_1, control, None, 0.005)
+                state_0, state_1 = state_1, state_0
+            joint_q.append(state_0.joint_q.numpy().copy())
+            qacc_smooth_changed.append(not np.array_equal(solver.mjw_data.qacc_smooth.numpy(), initial))
+
+        self.assertEqual(qacc_smooth_changed, [False, True])
+        self.assertGreater(abs(joint_q[1][0]), 0.05)
+        np.testing.assert_allclose(joint_q[0], joint_q[1], rtol=1e-5)
+
 
 class _MuJoCoSolverPropertiesFixture:
     """Multi-world scene shared by the MuJoCo solver property tests."""
@@ -7181,6 +7204,41 @@ class TestMuJoCoConversion(unittest.TestCase):
         self.assertEqual(solver.mj_model.nmesh, 1)
         self.assertEqual(solver.mj_model.geom_type[0], mujoco.mjtGeom.mjGEOM_MESH)
         self.assertEqual(solver.mjw_model.geom_type.numpy()[0], mujoco.mjtGeom.mjGEOM_MESH)
+
+    def test_inertia_rounded_past_triangle_inequality_compiles(self):
+        """Export principal moments that miss A + B >= C by float32 rounding, which Newton accepts."""
+        a, b = np.float32(12.814079), np.float32(32.290901)
+        eps = np.finfo(np.float32).eps
+        # A plate, C = A + B, where float32 rounds C one step up.
+        plate = np.diag([a, b, np.nextafter(a + b, np.float32(np.inf))])
+        # Off-diagonal terms that differ by one float32 step. Newton checks their average and keeps the tensor.
+        # MuJoCo reads only the upper term, so its moments miss A + B >= C.
+        skewed = np.array([[2.0, 1.0 + eps, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.float32)
+        # The plate in random axes, so it exports as fullinertia. A fixed seed keeps the test repeatable.
+        rotation = np.linalg.qr(np.random.default_rng(3).normal(size=(3, 3)))[0]
+        rotated = (rotation @ plate.astype(np.float64) @ rotation.T).astype(np.float32)
+        # A plate tilted about x with exact moments 150 + 196 = 346. numpy finds no excess, but mju_eig3 does.
+        tilted = np.array([[150.0, 0.0, 0.0], [0.0, 292.0, -72.0], [0.0, -72.0, 250.0]], dtype=np.float32)
+        for inertia in (plate, skewed, rotated, tilted):
+            with self.subTest(inertia=inertia.tolist()):
+                builder = newton.ModelBuilder()
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(inertia))
+                builder.add_articulation([builder.add_joint_free(body)])
+
+                solver = SolverMuJoCo(builder.finalize(device="cpu"))
+
+                np.testing.assert_allclose(
+                    np.sort(solver.mj_model.body_inertia[1]),
+                    np.linalg.eigvalsh(inertia.astype(np.float64), UPLO="U"),
+                    rtol=1.0e-6,
+                )
+
+        # A negative moment within the same distance of the boundary still fails to compile.
+        builder = newton.ModelBuilder()
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([1.0, 1.0, -1.0e-9])))
+        builder.add_articulation([builder.add_joint_free(body)])
+        with self.assertRaisesRegex(ValueError, "mjMINVAL"):
+            SolverMuJoCo(builder.finalize(device="cpu", skip_validation_inertia=True))
 
     def test_cone_runtime_resize_is_rejected(self):
         """Reject cone resizing because its MuJoCo mesh is compiled during construction."""
