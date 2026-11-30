@@ -1625,9 +1625,9 @@ class _ContactRankScratch:
 
     def resize(self, capacity: int) -> None:
         """Allocate the per-source-contact buffers. Reads nothing back from the device."""
-        self.capacity = capacity
         self.contact_group = wp.zeros(capacity, dtype=wp.int32, device=self.device)
         self.contact_rank = wp.zeros(capacity, dtype=wp.int32, device=self.device)
+        self.capacity = capacity
 
 
 def prepare_deterministic_contact_slots(model: Model, contacts_out: ContactsKamino, rigid_contact_max: int) -> None:
