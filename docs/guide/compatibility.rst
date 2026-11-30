@@ -67,8 +67,9 @@ CUDA Compatibility
    * - CUDA Version
      - Notes
    * - 12
-     - Not supported. Upgrade to an NVIDIA R580-series or newer driver, or run
-       on the CPU.
+     - Not supported. With the standard Warp wheels, CUDA acceleration requires
+       a Turing or newer GPU and an NVIDIA R580-series or newer driver; see
+       :ref:`system-requirements`.
    * - 13
      - Standard Warp wheels require an NVIDIA R580-series or newer driver
        for CUDA acceleration. Check the installed wheel's driver and GPU
