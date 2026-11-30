@@ -30,6 +30,7 @@ Runs:
 - `python -m newton.examples basic_plotting --world-count 4`
 """
 
+import logging
 import warnings
 
 import numpy as np
@@ -37,6 +38,8 @@ import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -192,16 +195,16 @@ class Example:
 
         fig.tight_layout()
         fig.savefig("solver_convergence.png", dpi=150)
-        newton.examples.logger.info("Diagnostics plot saved to solver_convergence.png")
+        logger.info("Diagnostics plot saved to solver_convergence.png")
 
     def _print_summary(self):
         """Log a text summary of diagnostics data."""
         n = len(self.log_iterations)
         if n == 0:
-            newton.examples.logger.info("Simulation diagnostics summary: no steps recorded.")
+            logger.info("Simulation diagnostics summary: no steps recorded.")
             return
         iters = np.array(self.log_iterations)
-        newton.examples.logger.info(
+        logger.info(
             "Simulation diagnostics summary (%d steps):\n"
             "  Iterations (max):   mean=%.1f, peak=%.0f\n"
             "  Kinetic E [J]:    final=%.4f\n"

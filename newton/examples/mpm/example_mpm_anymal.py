@@ -14,6 +14,7 @@ Runs:
 - `python -m newton.examples mpm_anymal --viewer gl`
 """
 
+import logging
 import sys
 
 import numpy as np
@@ -31,6 +32,8 @@ from newton.examples.robot.example_robot_anymal_c_walk import (
 )
 from newton.examples.robot.onnx_policy_utils import validate_policy_io_shapes
 from newton.solvers import SolverImplicitMPM
+
+logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -360,7 +363,7 @@ if __name__ == "__main__":
     viewer, args = newton.examples.init(parser)
 
     if wp.get_device().is_cpu:
-        newton.examples.logger.error("This example requires a GPU device.")
+        logger.error("This example requires a GPU device.")
         sys.exit(1)
 
     newton.examples.run(Example(viewer, args), args)

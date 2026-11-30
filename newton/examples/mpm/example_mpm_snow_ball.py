@@ -13,6 +13,7 @@ Runs:
 - `python -m newton.examples mpm_snow_ball`
 """
 
+import logging
 import warnings
 
 import numpy as np
@@ -21,6 +22,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.solvers import SolverImplicitMPM
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -235,7 +238,7 @@ class Example:
         # Particle volume = spacing^3
         particle_mass = (spacing**3) * density
 
-        newton.examples.logger.info("Generating %d particles...", len(all_pos))
+        logger.info("Generating %d particles...", len(all_pos))
         builder.add_particles(
             pos=all_pos.tolist(),
             vel=np.zeros_like(all_pos).tolist(),

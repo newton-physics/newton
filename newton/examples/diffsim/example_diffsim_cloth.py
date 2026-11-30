@@ -19,6 +19,8 @@ Runs:
 - `python -m newton.examples diffsim_cloth`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -26,6 +28,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -160,7 +164,7 @@ class Example:
         if self.verbose:
             x_np = x.flatten().numpy()
             x_grad_np = x.grad.flatten().numpy()
-            newton.examples.logger.info(
+            logger.info(
                 "Train iter: %s Loss: %s\n    x_min: %s x_max: %s g_min: %s g_max: %s",
                 self.train_iter,
                 str(self.loss),  # formatted now: a buffering handler would see a later iteration's loss

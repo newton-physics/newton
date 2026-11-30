@@ -24,10 +24,13 @@ Runs:
 - `python -m newton.examples replay_viewer`
 """
 
+import logging
 import os
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 
 class ReplayUI:
@@ -178,11 +181,11 @@ class ReplayUI:
         except FileNotFoundError:
             self.status_message = f"File not found: {file_path}"
             self.status_color = (1.0, 0.3, 0.3, 1.0)  # Red
-            newton.examples.logger.error("File not found: %s", file_path)
+            logger.error("File not found: %s", file_path)
         except Exception as e:
             self.status_message = f"Error loading recording: {str(e)[:50]}..."
             self.status_color = (1.0, 0.3, 0.3, 1.0)  # Red
-            newton.examples.logger.exception("Failed to load recording: %s", file_path)
+            logger.exception("Failed to load recording: %s", file_path)
 
     def _load_frame(self):
         """Load a specific frame for display."""

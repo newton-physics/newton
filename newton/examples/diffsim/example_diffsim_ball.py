@@ -21,6 +21,8 @@ Runs:
 - `python -m newton.examples diffsim_ball`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -28,6 +30,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import assert_np_equal
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -156,7 +160,7 @@ class Example:
 
         if self.verbose:
             # Format the arrays now: they are updated in place before a buffering handler formats the record.
-            newton.examples.logger.info(
+            logger.info(
                 "Train iter: %s Loss: %s\n    x: %s g: %s", self.train_iter, str(self.loss), str(x), str(x.grad)
             )
 
@@ -253,7 +257,7 @@ class Example:
 
         x_grad_analytic = param.grad.numpy()[0].copy()
 
-        newton.examples.logger.info("numeric grad: %s\nanalytic grad: %s", x_grad_numeric, x_grad_analytic)
+        logger.info("numeric grad: %s\nanalytic grad: %s", x_grad_numeric, x_grad_analytic)
 
         tape.zero()
 

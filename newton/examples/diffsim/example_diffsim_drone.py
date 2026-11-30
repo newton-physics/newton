@@ -18,6 +18,7 @@ Runs:
 - `python -m newton.examples diffsim_drone`
 """
 
+import logging
 import os
 
 import numpy as np
@@ -29,6 +30,8 @@ import newton.examples
 from newton.geometry import sdf_box, sdf_capsule, sdf_cone, sdf_cylinder, sdf_mesh, sdf_plane, sdf_sphere
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_DRONE_PATH = newton.examples.get_asset("crazyflie.usd")  # Path to input drone asset
 
@@ -665,7 +668,7 @@ class Example:
     def step(self):
         if self.frame % int(self.sim_steps / len(self.targets)) == 0:
             if self.verbose:
-                newton.examples.logger.info("Choosing new flight target: %s", self.target_idx + 1)
+                logger.info("Choosing new flight target: %s", self.target_idx + 1)
 
             self.target_idx += 1
             self.target_idx %= len(self.targets)
@@ -729,7 +732,7 @@ class Example:
             (self.drone.states[0], self.drone.states[1]) = (self.drone.states[1], self.drone.states[0])
 
         loss = np.min(self.rollout_costs.numpy())
-        newton.examples.logger.info("[%3d/%s] loss=%.8f", self.frame + 1, self.sim_steps, loss)
+        logger.info("[%3d/%s] loss=%.8f", self.frame + 1, self.sim_steps, loss)
         self.viewer.log_scalar("/loss", loss)
         self.cost_history.append(loss)
 

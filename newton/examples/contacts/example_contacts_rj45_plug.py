@@ -21,6 +21,7 @@ Runs:
 """
 
 import dataclasses
+import logging
 
 import numpy as np
 import warp as wp
@@ -31,6 +32,8 @@ import newton.examples
 import newton.usd
 from newton.math import quat_between_vectors_robust
 from newton.solvers import SolverVBD
+
+logger = logging.getLogger(__name__)
 
 CONTACT_KE = 1.0e5
 CONTACT_KD = 0.0
@@ -498,7 +501,7 @@ class Example:
         if len(overflow):
             for i in overflow:
                 label = self.model.body_label[i] if hasattr(self.model, "body_label") else i
-                newton.examples.logger.warning(
+                logger.warning(
                     "Contact overflow on body %s (idx=%d): %d contacts (buffer=%d)", label, i, counts[i], buf
                 )
 
