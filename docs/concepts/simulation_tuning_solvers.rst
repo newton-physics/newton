@@ -249,7 +249,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``enable_joint_velocity_limits``, ``velocity_limit_activation_fraction``,
        ``articulation_constraint_max``, ``free_body_constraint_max``,
        ``propagation_constraint_max``, ``warn_constraint_overflow``,
-       ``raise_constraint_overflow``, ``drive_mode``,
+       ``drive_mode``,
        ``fuse_joint_velocity_limits``, ``enable_bilateral_preelimination``,
        ``bilateral_preelimination_include_mimics``, ``friction_anchor_beta``,
        ``reuse_kinematics``,
@@ -353,9 +353,8 @@ repository examples spend tuning effort, not a shared solver API.
        are dropped and flagged in ``constraint_overflow`` (one entry per world
        and a final entry for global articulations); call
        ``check_constraint_capacity()`` at an observation boundary, and raise the
-       capacity and reset the world when it reports a world.
-       ``raise_constraint_overflow=True`` also makes a later eager ``step()``
-       raise, at the cost of a small host copy per step. To check a step
+       capacity and reset the world when it reports a world; the error names
+       the capacity to raise. To check a step
        without waiting for the steps queued after it, call
        ``snapshot_constraint_status()`` after that step and
        ``check_constraint_capacity(snapshot=True)`` later; check the last
