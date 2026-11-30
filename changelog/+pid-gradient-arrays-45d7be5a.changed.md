@@ -1,0 +1,1 @@
+Pass `requires_grad` to `DriveBase.finalize()` of drives whose override accepts it, and allocate the integral arrays of `DrivePID` with gradients only when the actuator has `requires_grad`, so PID actuators no longer pay for gradient tracking without it. Custom drives that allocate state can accept the new `requires_grad` argument.

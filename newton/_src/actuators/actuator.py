@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, make_dataclass
@@ -395,7 +396,9 @@ class Actuator:
                 effort. With a motor, this is achieved motor effort after duty
                 limiting and voltage conversion. None to skip writing it.
             requires_grad: Allocate intermediate arrays with gradient support
-                for differentiable simulation.
+                for differentiable simulation. Each :meth:`step` then allocates
+                fresh intermediate arrays, so CUDA graph capture needs Warp's
+                memory pool.
             input_processors: Input processors applied in list order to the
                 state and command inputs before the drive (e.g.
                 :class:`InputProcessorDelay`).
@@ -487,7 +490,10 @@ class Actuator:
                 self.num_actuators, dtype=wp.float32, device=self.device, requires_grad=requires_grad
             )
 
-        drive.finalize(self.device, self.num_actuators)
+        if "requires_grad" in inspect.signature(drive.finalize).parameters:
+            drive.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
+        else:
+            drive.finalize(self.device, self.num_actuators)
         for processor in self.input_processors:
             processor.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
         for clamp in self.clamping:
