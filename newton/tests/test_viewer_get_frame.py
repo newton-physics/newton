@@ -117,7 +117,8 @@ class TestRenderingPauseGL(unittest.TestCase):
         viewer.gui = None
 
         viewer.renderer.window.set_size(128, 96)
-        viewer.renderer._on_window_resize(128, 96)
+        viewer.renderer.resize(128, 96)
+        viewer.on_resize(128, 96)
         viewer.begin_frame(3.0)
         viewer.log_image("sensor", after, fullscreen=True)
         viewer.end_frame()
@@ -271,7 +272,8 @@ class TestViewerGLGetFrame(unittest.TestCase):
 
                 # A resize that changes the aspect ratio must reach the camera
                 # too, or the projection stretches the captured frame.
-                viewer.renderer._on_window_resize(96, 48)
+                viewer.renderer.resize(96, 48)
+                viewer.on_resize(96, 48)
                 viewer.begin_frame(1.0)
                 viewer.end_frame()
                 frame = viewer.get_frame()
