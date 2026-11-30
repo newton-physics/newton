@@ -1025,7 +1025,7 @@ class ViewerWorkspace:
         history = timeline.history if isinstance(timeline, TimelineView) else timeline
         key = (id(model), id(timeline), id(getattr(history, "frames", None)), paused)
         if paused and history is not None:
-            key += (history.first_frame, history.index, len(history.frames))
+            key += (history.first_frame, history.index, len(history.frames), history.replaying, history.live_synced)
         now = perf_counter()
         if key != self._status_key or now - self._status_time >= 0.2:
             items = timeline.status_items() if timeline is not None else []

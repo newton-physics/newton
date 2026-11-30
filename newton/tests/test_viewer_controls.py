@@ -1329,6 +1329,122 @@ class TestViewerUI(unittest.TestCase):
             self.assertEqual(replayed_cobs_1.solver_residual_history.shape, hist_2.shape)
             np.testing.assert_allclose(replayed_cobs_1.solver_residual_history.numpy(), hist_2)
 
+        # Partially updated contact-indexed observables referencing distinct Contacts
+        # buffers with unequal active counts must preserve per-kind layouts on replay.
+        class _MultiContactDiagSolver(_MockDiagSolver):
+            SUPPORTED_OBSERVABLES = _MockDiagSolver.SUPPORTED_OBSERVABLES | frozenset({"contact_pressure"})
+
+            @dataclass(eq=False)
+            class Observables(_MockDiagSolver.Observables):
+                contact_pressure: wp.array[wp.float32] | None = newton.solvers.SolverBase.Observables.field(
+                    dtype=wp.float32, frequency=Frequency.CONTACT_RIGID
+                )
+
+        mc_solver = _MultiContactDiagSolver(model)
+        mc_contacts_a = newton.Contacts(4, 2, device="cpu")
+        mc_contacts_b = newton.Contacts(4, 2, device="cpu")
+        mc_obs = mc_solver.observables(
+            {newton.solvers.SolverBase.ObservableKind.CONTACT_F, "contact_pressure"},
+            contacts=mc_contacts_a,
+        )
+        mc_viewer = ViewerNull(num_frames=10)
+        mc_viewer.set_model(model)
+        mc_history = FrameHistory(mc_viewer)
+
+        # Frame 0: contact_f has 2 active rigid contacts + 1 soft contact; contact_pressure has 1 rigid contact.
+        mc_contacts_a.rigid_contact_count.assign(np.array([2], dtype=np.int32))
+        mc_contacts_a.soft_contact_count.assign(np.array([1], dtype=np.int32))
+        mc_contacts_b.rigid_contact_count.assign(np.array([1], dtype=np.int32))
+        mc_contacts_b.soft_contact_count.assign(np.array([0], dtype=np.int32))
+        mc_solver.step(
+            state,
+            state,
+            None,
+            mc_contacts_a,
+            1.0 / 60.0,
+            observables=mc_obs.select({newton.solvers.SolverBase.ObservableKind.CONTACT_F}),
+        )
+        mc_solver.step(
+            state,
+            state,
+            None,
+            mc_contacts_b,
+            1.0 / 60.0,
+            observables=mc_obs.select({"contact_pressure"}),
+        )
+        cf_0 = np.zeros((6, 6), dtype=np.float32)
+        cf_0[0] = [1.0, 2.0, 3.0, 0.0, 0.0, 0.0]
+        cf_0[1] = [4.0, 5.0, 6.0, 0.0, 0.0, 0.0]
+        cf_0[4] = [7.0, 8.0, 9.0, 0.0, 0.0, 0.0]
+        mc_obs.contact_f.assign(cf_0)
+        cp_0 = np.array([10.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        mc_obs.contact_pressure.assign(cp_0)
+        mc_history.begin_frame(0.0)
+        mc_history.observables(mc_obs)
+        mc_history.end_frame()
+
+        # Frame 1: reversed counts — contact_f has 1 rigid contact, contact_pressure has 3 rigid contacts.
+        mc_contacts_a.rigid_contact_count.assign(np.array([1], dtype=np.int32))
+        mc_contacts_a.soft_contact_count.assign(np.array([0], dtype=np.int32))
+        mc_contacts_b.rigid_contact_count.assign(np.array([3], dtype=np.int32))
+        mc_contacts_b.soft_contact_count.assign(np.array([0], dtype=np.int32))
+        mc_solver.step(
+            state,
+            state,
+            None,
+            mc_contacts_a,
+            1.0 / 60.0,
+            observables=mc_obs.select({newton.solvers.SolverBase.ObservableKind.CONTACT_F}),
+        )
+        mc_solver.step(
+            state,
+            state,
+            None,
+            mc_contacts_b,
+            1.0 / 60.0,
+            observables=mc_obs.select({"contact_pressure"}),
+        )
+        cf_1 = np.zeros((6, 6), dtype=np.float32)
+        cf_1[0] = [11.0, 12.0, 13.0, 0.0, 0.0, 0.0]
+        mc_obs.contact_f.assign(cf_1)
+        cp_1 = np.array([21.0, 22.0, 23.0, 0.0], dtype=np.float32)
+        mc_obs.contact_pressure.assign(cp_1)
+        mc_history.begin_frame(1.0)
+        mc_history.observables(mc_obs)
+        mc_history.end_frame()
+
+        # Frame 2 keeps frames 0 and 1 historical so both go through replay.
+        mc_history.begin_frame(2.0)
+        mc_history.observables(mc_obs)
+        mc_history.end_frame()
+
+        # Replay frame 0 (2 rigid + 1 soft for contact_f, 1 rigid for contact_pressure)
+        # and frame 1 (1 rigid for contact_f, 3 rigid for contact_pressure).
+        mc_history.select(0)
+        mc_history.begin_frame(2.0)
+        mc_replayed_0 = mc_history.observables(mc_obs)
+        mc_history.end_frame()
+        cf_contacts_0 = mc_replayed_0.contacts_for_kind(newton.solvers.SolverBase.ObservableKind.CONTACT_F)
+        cp_contacts_0 = mc_replayed_0.contacts_for_kind("contact_pressure")
+        self.assertEqual(int(cf_contacts_0.rigid_contact_count.numpy()[0]), 2)
+        self.assertEqual(int(cf_contacts_0.soft_contact_count.numpy()[0]), 1)
+        self.assertEqual(int(cp_contacts_0.rigid_contact_count.numpy()[0]), 1)
+        np.testing.assert_allclose(mc_replayed_0.contact_f.numpy()[:2], cf_0[:2])
+        soft_off_0 = cf_contacts_0.rigid_contact_max
+        np.testing.assert_allclose(mc_replayed_0.contact_f.numpy()[soft_off_0 : soft_off_0 + 1], cf_0[4:5])
+        np.testing.assert_allclose(mc_replayed_0.contact_pressure.numpy()[:1], cp_0[:1])
+
+        mc_history.select(1)
+        mc_history.begin_frame(2.0)
+        mc_replayed_1 = mc_history.observables(mc_obs)
+        mc_history.end_frame()
+        cf_contacts_1 = mc_replayed_1.contacts_for_kind(newton.solvers.SolverBase.ObservableKind.CONTACT_F)
+        cp_contacts_1 = mc_replayed_1.contacts_for_kind("contact_pressure")
+        self.assertEqual(int(cf_contacts_1.rigid_contact_count.numpy()[0]), 1)
+        self.assertEqual(int(cp_contacts_1.rigid_contact_count.numpy()[0]), 3)
+        np.testing.assert_allclose(mc_replayed_1.contact_f.numpy()[:1], cf_1[:1])
+        np.testing.assert_allclose(mc_replayed_1.contact_pressure.numpy()[:3], cp_1[:3])
+
 
 def _make_gl_state(paused: bool = False, step_requested: bool = False) -> ViewerGL:
     # Lightweight stand-in with just the fields ViewerGL.should_step() needs.
@@ -2179,6 +2295,73 @@ class TestViewerProperties(unittest.TestCase):
                 self.assertEqual(len(history.frames), 3)
                 np.testing.assert_array_equal(state.probe.sample.numpy(), [12.0])
                 np.testing.assert_array_equal(control.probe.drive.numpy(), [17.0])
+
+                # Disabling recording and advancing live simulation keeps live data labeled
+                # with the live frame/time while allowing replay of every retained snapshot,
+                # including the final recorded frame.
+                timeline = TimelineView(history)
+                viewer.is_paused = lambda: True
+                history.set_recording(False)
+                state.probe.sample.fill_(21.0)
+                control.probe.drive.fill_(29.0)
+                history.begin_frame(3.0)
+                live_after_stop = history.state(state)
+                history.end_frame()
+                self.assertEqual(len(history.frames), 3)
+                self.assertFalse(history.replaying)
+                self.assertIs(live_after_stop, state)
+                self.assertEqual(timeline.displayed_frame_time(viewer), (history.live_frame, 3.0))
+                live_after_stop_ctrl = {
+                    field[1]: field for group in inspector._collect(Assignment.CONTROL).values() for field in group
+                }
+                self.assertIs(live_after_stop_ctrl["probe:drive"][-1], control.probe.drive)
+                np.testing.assert_array_equal(live_after_stop_ctrl["probe:drive"][-1].numpy(), [29.0])
+
+                # Final recorded snapshot (index 2, time 2.0) is now historical and replayable.
+                history.select(2)
+                self.assertTrue(history.replaying)
+                self.assertEqual(timeline.displayed_frame_time(viewer), (2, 2.0))
+                history.begin_frame(3.0)
+                replayed_last = history.state(state)
+                history.end_frame()
+                self.assertIsNot(replayed_last, state)
+                np.testing.assert_array_equal(replayed_last.probe.sample.numpy(), [12.0])
+                replayed_last_ctrl = {
+                    field[1]: field for group in inspector._collect(Assignment.CONTROL).values() for field in group
+                }
+                self.assertIsNot(replayed_last_ctrl["probe:drive"][-1], control.probe.drive)
+                np.testing.assert_array_equal(replayed_last_ctrl["probe:drive"][-1].numpy(), [17.0])
+
+                # Advancing past the final retained snapshot returns cleanly to live mode.
+                history.advance(1)
+                self.assertFalse(history.replaying)
+                self.assertEqual(timeline.displayed_frame_time(viewer), (history.live_frame, 3.0))
+
+                # Single retained frame also remains replayable after recording stops.
+                single_history = FrameHistory(viewer)
+                single_timeline = TimelineView(single_history)
+                state.probe.sample.fill_(4.0)
+                control.probe.drive.fill_(6.0)
+                _record_frame(single_history, 0.0, state)
+                single_history.set_recording(False)
+                state.probe.sample.fill_(8.0)
+                control.probe.drive.fill_(10.0)
+                single_history.begin_frame(1.0)
+                single_live = single_history.state(state)
+                single_history.end_frame()
+                self.assertFalse(single_history.replaying)
+                self.assertIs(single_live, state)
+                self.assertEqual(single_timeline.displayed_frame_time(viewer), (single_history.live_frame, 1.0))
+                single_history.select(0)
+                self.assertTrue(single_history.replaying)
+                self.assertEqual(single_timeline.displayed_frame_time(viewer), (0, 0.0))
+                single_history.begin_frame(1.0)
+                single_replayed = single_history.state(state)
+                single_history.end_frame()
+                self.assertIsNot(single_replayed, state)
+                np.testing.assert_array_equal(single_replayed.probe.sample.numpy(), [4.0])
+                single_history.advance(1)
+                self.assertFalse(single_history.replaying)
 
     def test_history_replays_each_logged_call(self) -> None:
         """Match replayed States, contact States and points to their own logging calls within a frame."""

@@ -103,6 +103,18 @@ class TimelineView:
         """Report whether the timeline needs the expanded scrubber track below the transport bar."""
         return self.recording or bool(self.history.frames) or bool(self.history.message)
 
+    @property
+    def _showing_recorded(self) -> bool:
+        """Report whether the current view corresponds to a retained snapshot rather than unrecorded live state."""
+        return bool(self.history.frames) and (self.history.replaying or self.history.live_synced)
+
+    def displayed_frame_time(self, viewer: ViewerBase, *, now: float | None = None) -> tuple[int, float] | None:
+        """Return the ``(frame, time)`` readout matching the currently displayed state."""
+        if self._showing_recorded:
+            absolute, frame = self._readout_frame(viewer, now=now)
+            return absolute, frame.time
+        return self._live_readout(viewer, now=now)
+
     def _live_readout(self, viewer: ViewerBase, *, now: float | None = None) -> tuple[int, float] | None:
         """Sample live frame and simulation time at 10 Hz without recording history."""
         if self.history.live_time is None or self.history.live_frame < 0:
@@ -226,17 +238,19 @@ class TimelineView:
         peak_speed = float(finite.max()) if finite.size else 0.0
         speed_scale = peak_speed if peak_speed > 1e-9 else 1.0
         peak_contacts, speed_scale = self._plot_scales(peak_contacts, speed_scale, viewer)
-        _, frame = self._readout_frame(viewer)
+        showing_recorded = self._showing_recorded
         legends = []
-        for label, attr, _, _, rgb in channels:
-            legends.append((f"{label}  {getattr(frame, attr, 0):,}", color((*rgb, 0.90))))
-        for label, attr, enabled, tint in (
-            ("Body", "body_speed", self.show_body_speed, body_color),
-            ("Particles", "particle_speed", self.show_particle_speed, particle_color),
-        ):
-            value = getattr(frame, attr, float("nan"))
-            if enabled and np.isfinite(value):
-                legends.append((f"{label}  {value:.3g} m/s", tint))
+        if showing_recorded:
+            _, frame = self._readout_frame(viewer)
+            for label, attr, _, _, rgb in channels:
+                legends.append((f"{label}  {getattr(frame, attr, 0):,}", color((*rgb, 0.90))))
+            for label, attr, enabled, tint in (
+                ("Body", "body_speed", self.show_body_speed, body_color),
+                ("Particles", "particle_speed", self.show_particle_speed, particle_color),
+            ):
+                value = getattr(frame, attr, float("nan"))
+                if enabled and np.isfinite(value):
+                    legends.append((f"{label}  {value:.3g} m/s", tint))
         legend_x = pos.x + 8 * scale
         for text, tint in () if compact else legends:
             if legend_x + ui.calc_text_size(text).x < pos.x + width - 8 * scale:
@@ -289,23 +303,24 @@ class TimelineView:
             corner,
             scale,
         )
-        x = x0 + plot_width * (self.history.index - low) / extent
-        accent = theme.TIMELINE_CURSOR[:3]
-        top, bottom = pos.y + scale, end.y - scale
-        for thickness, alpha in ((8, 0.10), (4, 0.24), (1.75, 1.0)):
-            draw.add_line(ui.ImVec2(x, top), ui.ImVec2(x, bottom), color((*accent, alpha)), thickness * scale)
-        tip = min(5 * scale, height * 0.28)
-        for base, direction in ((top, 1), (bottom, -1)):
-            draw.add_triangle_filled(
-                ui.ImVec2(x - 4 * scale, base),
-                ui.ImVec2(x + 4 * scale, base),
-                ui.ImVec2(x, base + direction * tip),
-                color((*accent, 1)),
-            )
+        if showing_recorded:
+            x = x0 + plot_width * (self.history.index - low) / extent
+            accent = theme.TIMELINE_CURSOR[:3]
+            top, bottom = pos.y + scale, end.y - scale
+            for thickness, alpha in ((8, 0.10), (4, 0.24), (1.75, 1.0)):
+                draw.add_line(ui.ImVec2(x, top), ui.ImVec2(x, bottom), color((*accent, alpha)), thickness * scale)
+            tip = min(5 * scale, height * 0.28)
+            for base, direction in ((top, 1), (bottom, -1)):
+                draw.add_triangle_filled(
+                    ui.ImVec2(x - 4 * scale, base),
+                    ui.ImVec2(x + 4 * scale, base),
+                    ui.ImVec2(x, base + direction * tip),
+                    color((*accent, 1)),
+                )
         if hovered:
             hover = self.history.frames[hover_index]
             x = x0 + plot_width * (hover_index - low) / extent
-            if hover_index != self.history.index:
+            if not showing_recorded or hover_index != self.history.index:
                 draw.add_line(ui.ImVec2(x, y0), ui.ImVec2(x, y1), muted)
             details = [f"Frame {self.history.first_frame + hover_index}  |  {hover.time:.6f} s"]
             for label, attr, _, _, _ in self.contact_channels():
@@ -387,13 +402,15 @@ class TimelineView:
             viewer._paused = not viewer.is_paused()
             viewer._step_requested = False
         ui.same_line(spacing=4 * scale)
+        showing_recorded = self._showing_recorded
+        can_step_back = bool(self.history.frames) and (not showing_recorded or self.history.index > 0)
         ui.set_cursor_pos_y(row_y)
         if widgets.icon_button(
             "##timeline_start",
             "first",
             "First recorded frame",
             size=22,
-            enabled=bool(self.history.frames) and self.history.index > 0,
+            enabled=can_step_back,
             show_lock=False,
         ):
             viewer._paused, viewer._step_requested = True, False
@@ -404,7 +421,7 @@ class TimelineView:
         ):
             ui.same_line(spacing=4 * scale)
             ui.set_cursor_pos_y(row_y)
-            enabled = delta > 0 or self.history.index > 0
+            enabled = delta > 0 or can_step_back
             if widgets.icon_button(
                 label,
                 icon,
@@ -414,21 +431,33 @@ class TimelineView:
                 show_lock=False,
             ):
                 viewer._paused = True
-                viewer._step_requested = delta > 0 and self.history.index >= len(self.history.frames) - 1
-                if not viewer._step_requested:
-                    self.history.select(self.history.index + delta)
+                if delta > 0:
+                    if self.history.replaying:
+                        viewer._step_requested = False
+                        if self.history.index + 1 >= len(self.history.frames):
+                            self.history.select_live()
+                        else:
+                            self.history.select(self.history.index + 1)
+                    else:
+                        viewer._step_requested = True
+                else:
+                    viewer._step_requested = False
+                    if not showing_recorded:
+                        self.history.select(len(self.history.frames) - 1)
+                    else:
+                        self.history.select(self.history.index - 1)
         ui.same_line(spacing=4 * scale)
         ui.set_cursor_pos_y(row_y)
         if widgets.icon_button(
             "##timeline_end",
             "last",
-            "Latest recorded frame · resume live simulation here",
+            "Live frame · resume live simulation here",
             size=22,
-            enabled=bool(self.history.frames) and self.history.index < len(self.history.frames) - 1,
+            enabled=bool(self.history.frames) and self.history.replaying,
             show_lock=False,
         ):
             viewer._paused, viewer._step_requested = True, False
-            self.history.select(len(self.history.frames) - 1)
+            self.history.select_live()
         ui.same_line(spacing=6 * scale)
         ui.set_cursor_pos_y(row_y)
         speeds = [0.25, 0.5, 1.0, 2.0, 4.0]
@@ -512,19 +541,29 @@ class TimelineView:
 
     def _draw_readouts(self, ui: ModuleType, viewer: ViewerBase, widgets: PhysicsWidgets) -> None:
         """Draw frame and time editors, pausing playback and selecting a retained frame when edited."""
-        if not self.history.frames:
+        if not self._showing_recorded:
             live = self._live_readout(viewer)
             if live is None:
                 ui.text_disabled("Frame  —")
                 ui.text_disabled("Time   —")
                 return
+            reason = (
+                "Showing live state; click the timeline or Previous to scrub recorded frames."
+                if self.history.frames
+                else "Enable Record history to scrub frames."
+            )
+            time_reason = (
+                "Showing live state; click the timeline or Previous to scrub recorded frames."
+                if self.history.frames
+                else "Enable Record history to scrub time."
+            )
             widgets.number(
                 "Frame",
                 live[0],
                 editable=False,
                 integer=True,
                 label_width=56 * widgets.scale,
-                reason="Enable Record history to scrub frames.",
+                reason=reason,
             )
             widgets.number(
                 "Time",
@@ -533,7 +572,7 @@ class TimelineView:
                 unit="s",
                 label_width=56 * widgets.scale,
                 format_spec=".6f" if viewer.is_paused() else ".3f",
-                reason="Enable Record history to scrub time.",
+                reason=time_reason,
             )
             return
         count = len(self.history.frames)
@@ -581,7 +620,8 @@ class TimelineView:
                     return f"{value / 10**power:.1f}{suffix}"
 
         items = [("Step", f"{self.history.dt * 1000:.2f} ms", neutral)]
-        if self.history.frames:
+        showing_recorded = self._showing_recorded
+        if showing_recorded:
             frame = self.history.frames[self.history.index]
             for label, attr, _, _, rgb in self.contact_channels():
                 items.append((label, count(getattr(frame, attr, 0)), rgb))
@@ -593,7 +633,7 @@ class TimelineView:
             else f"{self.history.bytes_used / 2**30:.1f} GiB"
         )
         items.extend((("States", count(len(self.history.frames)), neutral), ("History", memory, neutral)))
-        if self.history.frames:
+        if showing_recorded:
             for label, attr, entities, rgb in (
                 ("Body speed", "body_speed", self.history.model.body_count, theme.BODY_SPEED[:3]),
                 ("Particle speed", "particle_speed", self.history.model.particle_count, theme.PARTICLE_SPEED[:3]),

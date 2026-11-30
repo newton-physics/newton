@@ -146,8 +146,8 @@ class ObservableRecord:
     """Active observable rows of one :meth:`ViewerBase.log_observables` call."""
 
     observables: dict[str, np.ndarray] = field(default_factory=dict)
-    contact_counts: tuple[int, int, int, int] | None = None
-    """``(rigid_count, soft_count, rigid_contact_max, soft_contact_max)`` when contact-indexed fields are present."""
+    contact_counts: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
+    """Per-kind ``(rigid_count, soft_count, rigid_contact_max, soft_contact_max)`` for contact-indexed fields."""
     observable_solver: SolverBase | None = None
     observable_kinds: frozenset[str] = field(default_factory=frozenset)
 
@@ -260,6 +260,8 @@ class FrameHistory:
         self.frame_open = False
         """True between begin_frame() and end_frame(), when application logging calls are recorded."""
         self.display_control: Control | None = None
+        self._live = True
+        self._live_recorded = False
         self._pending: HistoryFrame | None = None
         self._replay: HistoryFrame | None = None
         self._replace_next = False
@@ -275,19 +277,43 @@ class FrameHistory:
 
     @property
     def replaying(self) -> bool:
-        """Report whether the selected retained frame precedes the newest live frame."""
-        return bool(self.frames) and self.index < len(self.frames) - 1
+        """Report whether history is replaying a retained snapshot instead of live state."""
+        return bool(self.frames) and not self._live
+
+    @property
+    def live_synced(self) -> bool:
+        """Report whether the newest retained snapshot matches the current live frame."""
+        return bool(self.frames) and self._live_recorded
 
     def select(self, index: int) -> None:
-        """Clamp the requested retained-frame index; keep zero when history is empty."""
-        self.index = max(0, min(int(index), len(self.frames) - 1))
+        """Select a retained frame for replay, or return to live mode at the synced live endpoint."""
+        if not self.frames:
+            self.index = 0
+            self._live = True
+            return
+        last = len(self.frames) - 1
+        clamped = max(0, min(int(index), last))
+        self.index = clamped
+        self._live = clamped == last and self._live_recorded
+
+    def select_live(self) -> None:
+        """Leave historical replay and show the live simulation state."""
+        self._live = True
+        self.index = max(0, len(self.frames) - 1)
 
     def advance(self, steps: float = 1) -> None:
         """Advance playback by speed-scaled steps, carrying fractional progress between calls."""
         self._playback_fraction += steps * self.playback_speed
         steps = int(self._playback_fraction)
         self._playback_fraction -= steps
-        self.select(self.index + steps)
+        if not self.frames:
+            self.select_live()
+            return
+        target = self.index + steps
+        if target >= len(self.frames):
+            self.select_live()
+        else:
+            self.select(target)
 
     def replace_next_frame(self) -> None:
         """Record the next frame even at an unchanged time, replacing the newest snapshot.
@@ -295,6 +321,8 @@ class FrameHistory:
         Used after edits while paused, so the timeline shows the edited live state.
         """
         self._replace_next = True
+        if not self.recording or self._recording_blocked:
+            self._live_recorded = False
 
     # -- frame boundaries ---------------------------------------------------------
 
@@ -315,6 +343,8 @@ class FrameHistory:
                     self.dt = max(1e-9, time - self.live_time)
                 self.live_frame += 1
                 self.live_time = time
+            if self.frames and time != self.frames[-1].time:
+                self._live_recorded = False
         if self._replay is not None or not self.recording or self._recording_blocked:
             return
         if not self.frames or time != self.frames[-1].time or self._replace_next:
@@ -352,6 +382,8 @@ class FrameHistory:
         if len(self.frames) > 1:
             self.dt = max(1e-9, self.frames[-1].time - self.frames[-2].time)
         self.index = len(self.frames) - 1
+        self._live = True
+        self._live_recorded = True
         self._loaded.clear()
 
     def _key(self, kind: str, name: Hashable | None = None) -> HistoryKey:
@@ -529,50 +561,57 @@ class FrameHistory:
         if solver is None or not record.observables or not kinds:
             return None
         contacts_key = ("logged_observable_contacts", *key[1:])
-        display_contacts: Contacts | None = None
-        if record.contact_counts is not None:
-            r_cnt, s_cnt, r_max, s_max = record.contact_counts
-            r_max = max(r_max, r_cnt)
-            s_max = max(s_max, s_cnt)
-            display_contacts = self._display.get(contacts_key)
-            if (
-                display_contacts is None
-                or display_contacts.rigid_contact_max < r_max
-                or display_contacts.soft_contact_max < s_max
+        kind_contacts_map: dict[str, Contacts] = self._display.get(contacts_key) or {}
+        alloc_contacts: Contacts | None = None
+        if record.contact_counts:
+            r_max = max(max(r_cap, r_cnt) for r_cnt, _, r_cap, _ in record.contact_counts.values())
+            s_max = max(max(s_cap, s_cnt) for _, s_cnt, _, s_cap in record.contact_counts.values())
+            if any(
+                c.rigid_contact_max < r_max
+                or c.soft_contact_max < s_max
+                or c.rigid_contact_count.device != solver.model.device
+                for c in kind_contacts_map.values()
             ):
-                display_contacts = self._display[contacts_key] = Contacts(r_max, s_max, device=solver.model.device)
+                kind_contacts_map = {}
                 self._display.pop(key, None)
                 self._loaded.pop(key, None)
+            if kind_contacts_map:
+                sample = next(iter(kind_contacts_map.values()))
+                alloc_r_max, alloc_s_max = sample.rigid_contact_max, sample.soft_contact_max
+            else:
+                alloc_r_max, alloc_s_max = r_max, s_max
+            for kind in record.contact_counts:
+                if kind not in kind_contacts_map:
+                    kind_contacts_map[kind] = Contacts(alloc_r_max, alloc_s_max, device=solver.model.device)
+            self._display[contacts_key] = kind_contacts_map
+            alloc_contacts = kind_contacts_map[next(iter(record.contact_counts))]
         display = self._display.get(key)
         if (
             display is None
             or display._solver is not solver
             or display.kinds != kinds
-            or (
-                display_contacts is not None
-                and any(display.contacts_for_kind(kind) not in (None, display_contacts) for kind in kinds)
-            )
+            or any(display.contacts_for_kind(kind) is not kind_contacts_map[kind] for kind in record.contact_counts)
         ):
-            display = self._display[key] = solver.observables(
-                kinds=kinds, contacts=display_contacts, requires_grad=False
-            )
+            display = self._display[key] = solver.observables(kinds=kinds, contacts=alloc_contacts, requires_grad=False)
+            for kind in record.contact_counts:
+                display._contact_layouts[kind] = kind_contacts_map[kind]
             self._loaded.pop(key, None)
         if self._sync_observable_shapes(display, record.observables):
             self._loaded.pop(key, None)
         if not self._loaded_now(key):
-            if display_contacts is not None and record.contact_counts is not None:
-                r_cnt, s_cnt, _, _ = record.contact_counts
-                display_contacts.rigid_contact_count.assign(np.array([r_cnt], dtype=np.int32))
-                display_contacts.soft_contact_count.assign(np.array([s_cnt], dtype=np.int32))
-            else:
-                r_cnt = s_cnt = 0
+            for kind, (r_cnt, s_cnt, _, _) in record.contact_counts.items():
+                kind_contacts = kind_contacts_map[kind]
+                kind_contacts.rigid_contact_count.assign(np.array([r_cnt], dtype=np.int32))
+                kind_contacts.soft_contact_count.assign(np.array([s_cnt], dtype=np.int32))
+            kind_by_name = {field_name: kind for kind, (field_name, _) in display._observable_fields().items()}
             for name, values in record.observables.items():
                 array = getattr(display, name)
-                ranges = (
-                    self._observable_ranges(display, name, array, display_contacts, r_cnt, s_cnt)
-                    if display_contacts is not None
-                    else ((0, len(array)),)
-                )
+                kind = kind_by_name.get(name)
+                if kind is not None and kind in record.contact_counts:
+                    r_cnt, s_cnt, _, _ = record.contact_counts[kind]
+                    ranges = self._observable_ranges(display, name, array, kind_contacts_map[kind], r_cnt, s_cnt)
+                else:
+                    ranges = ((0, len(array)),)
                 offset = 0
                 for start, n in ranges:
                     if n:
@@ -591,7 +630,7 @@ class FrameHistory:
         if not isinstance(observables, SolverBase.Observables) or observables.model is not model:
             return
         observable_arrays: dict[str, tuple[wp.array[Any], tuple[tuple[int, int], ...]]] = {}
-        contact_counts: tuple[int, int, int, int] | None = None
+        contact_counts: dict[str, tuple[int, int, int, int]] = {}
         for kind, (name, spec) in observables._observable_fields().items():
             if kind not in observables.kinds:
                 continue
@@ -610,7 +649,7 @@ class FrameHistory:
                 r_cnt = min(int(counters[0]), contacts.rigid_contact_max)
                 s_cnt = min(int(counters[1]), contacts.soft_contact_max)
                 ranges = self._observable_ranges(observables, name, array, contacts, r_cnt, s_cnt)
-                contact_counts = (r_cnt, s_cnt, contacts.rigid_contact_max, contacts.soft_contact_max)
+                contact_counts[kind] = (r_cnt, s_cnt, contacts.rigid_contact_max, contacts.soft_contact_max)
             else:
                 ranges = ((0, len(array)),)
             observable_arrays[name] = (array, ranges)
@@ -849,6 +888,8 @@ class FrameHistory:
         self._recording_blocked = False
         self.frames.clear()
         self.index = self.bytes_used = self.first_frame = 0
+        self._live = True
+        self._live_recorded = False
         self._loaded.clear()
 
     def set_recording(self, enabled: bool) -> None:
