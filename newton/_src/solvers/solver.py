@@ -1366,7 +1366,7 @@ class SolverBase:
         * ``ModelFlags.ACTUATOR_PROPERTIES``: Actuator gains, biases, limits,
           or force properties have changed.
 
-        :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>`
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>`
         returns the flags that cover an edited attribute, and
         :meth:`is_notify_model_changed_graphable` tells whether a notification
         can be captured in a CUDA graph.
