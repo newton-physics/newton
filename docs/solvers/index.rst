@@ -588,7 +588,7 @@ Solvers cache data derived from the :class:`~newton.Model`, such as per-world co
 materials or factored mass matrices. After editing model attributes in place, for example for
 domain randomization, call :meth:`~newton.solvers.SolverBase.notify_model_changed` with the
 :class:`~newton.ModelFlags` that cover them.
-:meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>` returns these
+:meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns these
 flags for built-in model attributes and for custom model attributes such as ``"mujoco:solref"``.
 ``NONE`` means that solvers read the attribute at every step, and ``None`` means that no flag
 covers the attribute, so solvers that cache it must be recreated. Some model attributes, such as
@@ -606,7 +606,7 @@ given flags:
 
 .. code-block:: python
 
-    flags = model.get_attribute_update_flags("shape_material_mu")
+    flags = model.get_attribute_notify_flags("shape_material_mu")
     if solver.is_notify_model_changed_graphable(flags):
         with wp.ScopedCapture() as capture:
             randomize_friction(model)  # writes model.shape_material_mu in place

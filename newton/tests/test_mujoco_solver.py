@@ -10441,8 +10441,8 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                     SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
 
 
-class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
-    """Declared update flags of the model attributes SolverMuJoCo consumes."""
+class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
+    """Declared notify flags of the model attributes SolverMuJoCo consumes."""
 
     MJCF = """<mujoco>
       <worldbody>
@@ -10499,7 +10499,7 @@ class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
       </actuator>
     </mujoco>"""
 
-    # Attributes with update flags that SolverMuJoCo does not read.
+    # Attributes with notify flags that SolverMuJoCo does not read.
     NOT_CONSUMED = frozenset(
         {
             # Derived by MuJoCo from body_mass and body_inertia.
@@ -10583,16 +10583,16 @@ class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
         names = [
             name
             for name, spec in model.attribute_specs.items()
-            if spec.update_flags and not spec.deprecated and name not in self.NOT_CONSUMED | self.NOT_PERTURBED
+            if spec.notify_flags and not spec.deprecated and name not in self.NOT_CONSUMED | self.NOT_PERTURBED
         ]
         self.assertGreater(len(names), 60)
         for name in names:
             with self.subTest(attribute=name):
-                flags = model.get_attribute_update_flags(name)
+                flags = model.get_attribute_notify_flags(name)
                 if name in self.MODES:
                     mode_name, mode = self.MODES[name]
                     self._array(model, mode_name).fill_(mode)
-                    solver.notify_model_changed(model.get_attribute_update_flags(mode_name))
+                    solver.notify_model_changed(model.get_attribute_notify_flags(mode_name))
                 array = self._array(model, name)
                 self.assertGreater(array.size, 0, "extend the test model to cover this attribute")
                 # Refresh what earlier edits left stale, so only this edit can change the solver.
