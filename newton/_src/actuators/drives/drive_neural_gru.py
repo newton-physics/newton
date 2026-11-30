@@ -83,12 +83,13 @@ def _compute_inputs_kernel(
 @wp.kernel
 def _write_effort_kernel(
     network_output: wp.array2d[float],
+    network_scale: float,
     effort_mean: float,
     effort_std: float,
     forces: wp.array[float],
 ):
     i = wp.tid()
-    forces[i] = network_output[i, 0] * effort_std + effort_mean
+    forces[i] = network_output[i, 0] * network_scale * effort_std + effort_mean
 
 
 @wp.kernel(enable_backward=False)
@@ -97,6 +98,7 @@ def _effort_and_slopes_kernel(
     input_grad: wp.array2d[float],
     feature_codes: wp.array[wp.int32],
     stds: wp.array[float],
+    network_scale: float,
     effort_mean: float,
     effort_std: float,
     tau: wp.array[float],
@@ -110,7 +112,8 @@ def _effort_and_slopes_kernel(
     the remaining features do not depend on the joint state.
     """
     i = wp.tid()
-    tau[i] = network_output[i, 0] * effort_std + effort_mean
+    scale = network_scale * effort_std
+    tau[i] = network_output[i, 0] * scale + effort_mean
     dq = float(0.0)
     dqd = float(0.0)
     for column in range(input_grad.shape[1]):
@@ -124,8 +127,8 @@ def _effort_and_slopes_kernel(
             dqd += grad
         elif feature == _FEATURE_VELOCITY_ERROR:
             dqd -= grad
-    dtau_dq[i] = dq * effort_std
-    dtau_dqd[i] = dqd * effort_std
+    dtau_dq[i] = dq * scale
+    dtau_dqd[i] = dqd * scale
 
 
 @wp.kernel
@@ -144,6 +147,7 @@ class _GRUNetworkDescription:
     initial_hidden_names: tuple[str, ...]
     final_hidden_names: tuple[str, ...]
     output_name: str
+    output_scale: float
 
 
 def _parse_input_feature_keys(metadata: dict[str, Any], model_path: str) -> tuple[str, ...]:
@@ -440,6 +444,7 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
     apply_tanh = False
     output_scale = 1.0
     has_output_scale = False
+    scale_node = None
     while value_name in consumers:
         next_nodes = consumers[value_name]
         if len(next_nodes) != 1:
@@ -471,6 +476,7 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
             if not math.isfinite(output_scale):
                 raise ValueError(f"DriveNeuralGRU checkpoint '{model_path}' output scale must be finite")
             has_output_scale = True
+            scale_node, scaled_name = node, value_name
             value_name = node.output[0]
         else:
             raise ValueError(
@@ -481,6 +487,11 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
     graph_outputs = {output.name for output in model.graph.output}
     if value_name not in graph_outputs:
         raise ValueError(f"DriveNeuralGRU checkpoint '{model_path}' output head does not reach a graph output")
+
+    if scale_node is not None:
+        producer = producers[scaled_name]
+        producer.output[list(producer.output).index(scaled_name)] = value_name
+        model.graph.node.remove(scale_node)
 
     for node in gru_nodes:
         if len(node.output) < 2:
@@ -500,6 +511,7 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
         initial_hidden_names=tuple(initial_hidden_names),
         final_hidden_names=tuple(node.output[1] for node in gru_nodes),
         output_name=value_name,
+        output_scale=output_scale,
     )
 
 
@@ -745,6 +757,10 @@ class DriveNeuralGRU(DriveBase):
             device=device,
         )
         self._network.prepare(self._network_inputs(hidden))
+        if requires_grad:
+            outputs = self._network(self._network_inputs(hidden))
+            for name in self._description.final_hidden_names:
+                outputs[name].requires_grad = False
 
     def is_stateful(self) -> bool:
         """Return ``True`` because the GRU maintains hidden state."""
@@ -856,13 +872,15 @@ class DriveNeuralGRU(DriveBase):
                 self._net_input.grad,
                 self._input_feature_codes_wp,
                 self._input_stds_wp,
+                self._description.output_scale,
                 self._effort_mean,
                 self._effort_std,
             ],
             outputs=[self._tau0, self._dtau_dq, self._dtau_dqd],
             device=device,
         )
-        tape.zero()
+        for grad in {grad.ptr: grad for grad in tape.gradients.values()}.values():
+            grad.zero_()
         wp.launch(
             _assemble_linear_params_kernel,
             dim=n,
@@ -942,6 +960,7 @@ class DriveNeuralGRU(DriveBase):
             dim=self._num_actuators,
             inputs=[
                 net_output,
+                self._description.output_scale,
                 self._effort_mean,
                 self._effort_std,
             ],
