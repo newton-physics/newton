@@ -6215,7 +6215,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._invalidate_contact_fast_path()
             need_const_fixed = True
             need_const_0 = True
-        elif flags & ModelFlags.BODY_GRAVITY_PROPERTIES:
+        elif flags & ModelFlags.MODEL_PROPERTIES:
+            # Model.body_gravity_scale reaches MuJoCo through gravcomp.
             self._update_body_gravcomp()
             if self.use_mujoco_cpu:
                 self.mj_model.body_gravcomp[:] = self.mjw_model.body_gravcomp.numpy()[0]

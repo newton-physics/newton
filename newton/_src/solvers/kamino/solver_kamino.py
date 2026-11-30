@@ -1446,7 +1446,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             ModelFlags.MODEL_PROPERTIES
             | ModelFlags.BODY_PROPERTIES
             | ModelFlags.BODY_INERTIAL_PROPERTIES
-            | ModelFlags.BODY_GRAVITY_PROPERTIES
             | ModelFlags.SHAPE_PROPERTIES
             | ModelFlags.JOINT_PROPERTIES
             | ModelFlags.JOINT_DOF_PROPERTIES

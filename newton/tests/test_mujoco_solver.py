@@ -16705,7 +16705,7 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
                         patch.object(solver, "_update_model_inertial_properties") as inertial,
                         patch.object(solver, "_set_const_0", wraps=solver._set_const_0) as set_const,
                     ):
-                        solver.notify_model_changed(ModelFlags.BODY_GRAVITY_PROPERTIES)
+                        solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
                     inertial.assert_not_called()
                     # Native MuJoCo skips gravcomp while ngravcomp is 0; only then are constants recomputed to recount it.
                     self.assertEqual(set_const.called, recount)
@@ -16732,7 +16732,7 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
         model = builder.finalize(device="cpu")
         solver = SolverMuJoCo(model, use_mujoco_cpu=True)
         model.body_gravity_scale.assign([2.0, 1.0])
-        solver.notify_model_changed(ModelFlags.BODY_GRAVITY_PROPERTIES)
+        solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
         state_0, state_1 = model.state(), model.state()
         solver.step(state_0, state_1, model.control(), None, self.DT)
         np.testing.assert_allclose(state_1.body_qd.numpy()[:, 2], [-20.0 * self.DT, -5.0 * self.DT], atol=1.0e-5)
@@ -16747,7 +16747,7 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
         model = builder.finalize(device="cpu")
         solver = SolverMuJoCo(model, use_mujoco_cpu=True)
         model.body_gravity_scale.assign([2.0, 1.0])
-        for flags in (ModelFlags.BODY_GRAVITY_PROPERTIES, ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES):
+        for flags in (ModelFlags.MODEL_PROPERTIES, ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES):
             with self.assertRaisesRegex(NotImplementedError, "unless a body has a positive one"):
                 solver.notify_model_changed(flags)
 
@@ -16777,7 +16777,7 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
                     solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
                     model.body_gravity_scale.fill_(0.0)
                     with self.assertRaisesRegex(NotImplementedError, "spring and damper disabled"):
-                        solver.notify_model_changed(ModelFlags.BODY_GRAVITY_PROPERTIES)
+                        solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
 
     def test_clamped_actuator_gravcomp(self):
         """Count the compensation of removed weight against the actuator force limit; the coupling hook ignores it."""

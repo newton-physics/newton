@@ -3500,10 +3500,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         also reads :attr:`~newton.Model.joint_enabled` on the host to decide whether requesting
         ``BODY_PARENT_F`` warns. A captured notification skips these host reads. An eager shape notification
         reads the scaled friction coefficients on the host and raises :class:`ValueError` when one is not finite
-        in float32; a captured one leaves the error to :meth:`check_constraint_capacity`. An eager body gravity
-        notification also checks :attr:`~newton.Model.body_gravity_scale` on the host and raises
-        :class:`ValueError` for non-finite values; a captured one skips the check. Body gravity changes wake
-        the sleeping islands they belong to.
+        in float32; a captured one leaves the error to :meth:`check_constraint_capacity`. An eager
+        ``MODEL_PROPERTIES`` notification also checks :attr:`~newton.Model.body_gravity_scale` on the host and
+        raises :class:`ValueError` for non-finite values; a captured one skips the check. Like other
+        ``MODEL_PROPERTIES`` notifications, it wakes every sleeping island.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
@@ -3530,7 +3530,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             | dof_inertial
             | ModelFlags.BODY_PROPERTIES
             | ModelFlags.BODY_INERTIAL_PROPERTIES
-            | ModelFlags.BODY_GRAVITY_PROPERTIES
             | ModelFlags.MODEL_PROPERTIES
         ):
             # The carried kinematics and inverse-dynamics terms read these properties.
@@ -3614,7 +3613,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ModelFlags.JOINT_PROPERTIES
                 | ModelFlags.JOINT_DOF_PROPERTIES
                 | ModelFlags.BODY_INERTIAL_PROPERTIES
-                | ModelFlags.BODY_GRAVITY_PROPERTIES
                 | ModelFlags.SHAPE_PROPERTIES
             )
         mujoco = getattr(self.model, "mujoco", None)

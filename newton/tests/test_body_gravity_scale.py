@@ -65,13 +65,11 @@ class TestBodyGravityScale(unittest.TestCase):
         np.testing.assert_array_equal(model.body_gravity_scale.numpy(), [-1.0, *([2.0] * 8)])
 
     def test_update_flags(self):
-        """Report BODY_GRAVITY_PROPERTIES as the flag for scale edits."""
+        """Report MODEL_PROPERTIES, the gravity flag, as the flag for scale edits."""
         builder = newton.ModelBuilder()
         builder.add_body(mass=1.0, inertia=INERTIA)
         model = builder.finalize(device="cpu")
-        self.assertEqual(
-            model.get_attribute_update_flags("body_gravity_scale"), newton.ModelFlags.BODY_GRAVITY_PROPERTIES
-        )
+        self.assertEqual(model.get_attribute_update_flags("body_gravity_scale"), newton.ModelFlags.MODEL_PROPERTIES)
 
     def test_collapse_keeps_joints_between_different_scales(self):
         """Merge fixed joints between equal scales and keep them between different ones."""
@@ -217,7 +215,7 @@ def test_graph_replay_after_notify(test, device, solver_fn, mujoco):
 
     def replay(scale):
         model.body_gravity_scale.fill_(scale)
-        solver.notify_model_changed(newton.ModelFlags.BODY_GRAVITY_PROPERTIES)
+        solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
         before = states[0].body_qd.numpy()[0, 2]
         wp.capture_launch(capture.graph)
         return states[0].body_qd.numpy()[0, 2] - before
@@ -237,11 +235,11 @@ def test_notify_rejects_nonfinite_scale(test, device, solver_fn, mujoco):
     solver = solver_fn(model)
     model.body_gravity_scale.fill_(float("nan"))
     with test.assertRaisesRegex(ValueError, "body_gravity_scale of body 0 must be finite"):
-        solver.notify_model_changed(newton.ModelFlags.BODY_GRAVITY_PROPERTIES)
+        solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
 
 
 def test_scale_checked_only_on_gravity_notify(test, device, solver_fn, mujoco):
-    """Check scales on body gravity notifications only, in solvers that apply them."""
+    """Check scales on MODEL_PROPERTIES notifications only, in solvers that apply them."""
     builder = newton.ModelBuilder()
     if mujoco:
         SolverMuJoCo.register_custom_attributes(builder)
@@ -253,7 +251,7 @@ def test_scale_checked_only_on_gravity_notify(test, device, solver_fn, mujoco):
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES | newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
     with mock.patch.object(wp.array, "numpy", autospec=True, side_effect=wp.array.numpy) as gravity_notify_reads:
         with test.assertRaisesRegex(ValueError, "body_gravity_scale of body 0 must be finite"):
-            solver.notify_model_changed(newton.ModelFlags.BODY_GRAVITY_PROPERTIES)
+            solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
 
     summary = solver._body_gravity_scale_summary
     test.assertIsNotNone(summary)
@@ -281,7 +279,7 @@ def test_unsupported_solver_raises(test, device, solver_fn):
 
     model.body_gravity_scale.assign([0.5, 0.0, 0.0])
     with test.assertRaisesRegex(NotImplementedError, "body_gravity_scale"):
-        solver.notify_model_changed(newton.ModelFlags.BODY_GRAVITY_PROPERTIES)
+        solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
     with test.assertRaisesRegex(NotImplementedError, "body_gravity_scale"):
         solver_fn(model)
 
@@ -302,7 +300,7 @@ def test_unsupported_solver_notify_host_reads(test, device, solver_fn):
 
     # A massless scaled body can only become dynamic through an inertial change.
     model.body_gravity_scale.assign([1.0, 1.0, 0.0])
-    solver.notify_model_changed(newton.ModelFlags.BODY_GRAVITY_PROPERTIES)
+    solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
     with no_host_read:
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
     model.body_inv_mass.assign([1.0, 1.0, 1.0])
@@ -312,7 +310,7 @@ def test_unsupported_solver_notify_host_reads(test, device, solver_fn):
 
     # A kinematic scaled body with mass can become dynamic through its flags.
     model.body_gravity_scale.assign([1.0, 0.0, 0.0])
-    solver.notify_model_changed(newton.ModelFlags.BODY_GRAVITY_PROPERTIES)
+    solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
     model.body_flags.fill_(int(newton.BodyFlags.DYNAMIC))
     with test.assertRaisesRegex(NotImplementedError, "body_gravity_scale"):
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
@@ -339,7 +337,7 @@ def test_vbd_external_rigid_solver_accepts_scale(test, device):
         SolverVBD(model)
 
     solver = SolverVBD(model, integrate_with_external_rigid_solver=True)
-    flags = newton.ModelFlags.BODY_PROPERTIES | newton.ModelFlags.BODY_GRAVITY_PROPERTIES
+    flags = newton.ModelFlags.BODY_PROPERTIES | newton.ModelFlags.MODEL_PROPERTIES
     model.body_gravity_scale.fill_(0.5)
     solver.notify_model_changed(flags)
     model.body_gravity_scale.fill_(float("nan"))
@@ -377,7 +375,7 @@ def test_coupled_proxy(test, device, destination_fn):
 
     # The destination view keeps proxy scales at 1 after a scale change.
     model.body_gravity_scale.assign(SCALES[::-1])
-    coupled.notify_model_changed(newton.ModelFlags.BODY_GRAVITY_PROPERTIES)
+    coupled.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
     before = states[0].body_qd.numpy()[:, :3].copy()
     _advance(coupled, model, states, model.control(), 10)
     np.testing.assert_allclose(

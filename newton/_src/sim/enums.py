@@ -38,7 +38,7 @@ class ModelFlags(IntEnum):
     """Indicates shape property updates: shape_transform, shape_scale, shape_margin, shape_gap, shape_collision_radius, shape_is_solid, and the shape_material_* coefficients such as shape_material_mu, shape_material_mu_static, shape_material_restitution, shape_material_ke, shape_material_kd, shape_material_mu_torsional, and shape_material_mu_rolling."""
 
     MODEL_PROPERTIES = 1 << 5
-    """Indicates model property updates: gravity, particle_mass, particle_radius, particle_flags, and other global parameters."""
+    """Indicates model property updates: gravity, body_gravity_scale, particle_mass, particle_radius, particle_flags, and other global parameters."""
 
     CONSTRAINT_PROPERTIES = 1 << 6
     """Indicates constraint property updates: equality constraints (mujoco.equality_constraint_anchor, mujoco.equality_constraint_relpose, mujoco.equality_constraint_polycoef, mujoco.equality_constraint_torquescale, mujoco.equality_constraint_enabled, mujoco.eq_solref, mujoco.eq_solimp), mimic relationships (joint_mimic_coeffs), and particle-body attachments (attachment_particle_body_stiffness, attachment_particle_body_damping, attachment_particle_body_enabled)."""
@@ -66,9 +66,6 @@ class ModelFlags(IntEnum):
         Body variants, including this flag, may change without a deprecation period.
     """
 
-    BODY_GRAVITY_PROPERTIES = 1 << 13
-    """Indicates body gravity property updates: body_gravity_scale."""
-
     ALL = (
         JOINT_PROPERTIES
         | JOINT_DOF_PROPERTIES
@@ -83,7 +80,6 @@ class ModelFlags(IntEnum):
         | JOINT_DOF_INERTIAL_PROPERTIES
         | JOINT_REFERENCE_POSE_PROPERTIES
         | SHAPE_TYPE_AND_SOURCE
-        | BODY_GRAVITY_PROPERTIES
     )
     """Indicates all property updates."""
 

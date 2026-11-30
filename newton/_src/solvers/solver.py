@@ -1105,7 +1105,7 @@ class SolverBase:
     def _notify_body_gravity_scale(self, flags: ModelFlags | int, *, applies_scale: bool, reason: str = "") -> None:
         """Check :attr:`~newton.Model.body_gravity_scale` after a notification that can change it or the bodies it
         applies to; see :meth:`_validate_body_gravity_scale`."""
-        if flags & ModelFlags.BODY_GRAVITY_PROPERTIES:
+        if flags & ModelFlags.MODEL_PROPERTIES:
             check = True
         elif applies_scale:
             check = False
@@ -1423,8 +1423,6 @@ class SolverBase:
           have changed.
         * ``ModelFlags.BODY_INERTIAL_PROPERTIES``: Rigid-body mass or inertia
           tensors have changed.
-        * ``ModelFlags.BODY_GRAVITY_PROPERTIES``: Rigid-body gravity scales
-          have changed.
         * ``ModelFlags.SHAPE_PROPERTIES``: Shape transforms, scales, or
           materials have changed.
         * ``ModelFlags.SHAPE_TYPE_AND_SOURCE``: Shapes changed type or source,
@@ -1434,7 +1432,7 @@ class SolverBase:
           :class:`~newton.solvers.SolverVBD`'s body radii for rigid-soft
           contact truncation.
         * ``ModelFlags.MODEL_PROPERTIES``: Model global properties (e.g.,
-          gravity) have changed.
+          gravity) or rigid-body gravity scales have changed.
         * ``ModelFlags.CONSTRAINT_PROPERTIES``: Constraint definitions,
           coefficients, or enable flags have changed.
         * ``ModelFlags.TENDON_PROPERTIES``: Tendon stiffness or related tendon
