@@ -179,23 +179,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_allclose(state_0.particle_q.numpy()[:, 2], 0.02, atol=5.0e-3)
 
     def test_particle_forces_accelerate_flex_particles(self):
-        """``State.particle_f`` accelerates the particle it is applied to."""
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        _add_rope(builder, 0.0)
-        model = builder.finalize()
-        solver = SolverMuJoCo(model)
-
-        state_0, state_1 = model.state(), model.state()
-        state_0.particle_f.assign(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32))
-        dt = 1.0e-3
-        solver.step(state_0, state_1, model.control(), None, dt)
-        # The spring is at rest, so only the applied force accelerates the last particle.
-        np.testing.assert_allclose(
-            state_1.particle_qd.numpy(), [[0.0, 0.0, 0.0]] * 2 + [[0.0, 0.0, dt / 0.01]], atol=1.0e-6
-        )
-
-    def test_global_flex_follows_global_gravity(self):
-        """A flex of global particles without bodies follows the gravity of global world ``-1``."""
+        """``State.particle_f`` and the gravity of global world ``-1`` accelerate global flex particles."""
         for use_mujoco_cpu in (False, True):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
                 builder = newton.ModelBuilder()
@@ -205,11 +189,18 @@ class TestMuJoCoFlex(unittest.TestCase):
                 solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
 
                 state_0, state_1 = model.state(), model.state()
+                state_0.particle_f.assign(
+                    np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+                )
                 dt = 1.0e-3
                 solver.step(state_0, state_1, model.control(), None, dt)
-                # The springs are at rest and the first particle is pinned.
+                # The springs are at rest and the first particle is pinned, so the applied force accelerates
+                # only the last particle.
+                gravity_qd = -2.0 * dt
                 np.testing.assert_allclose(
-                    state_1.particle_qd.numpy(), [[0.0, 0.0, 0.0]] + [[0.0, 0.0, -2.0 * dt]] * 2, atol=1.0e-6
+                    state_1.particle_qd.numpy(),
+                    [[0.0, 0.0, 0.0], [0.0, 0.0, gravity_qd], [0.0, 0.0, gravity_qd + dt / 0.01]],
+                    atol=1.0e-6,
                 )
 
     def test_global_flex_gravity_mismatch_fails(self):
