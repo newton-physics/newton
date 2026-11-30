@@ -37,6 +37,39 @@ def warn_deprecation(message: str) -> None:
     warnings.warn(message, NewtonDeprecationWarning, stacklevel=external_stacklevel())
 
 
+class DeprecatedAlias:
+    """Data descriptor that forwards a deprecated name to another attribute and warns on every access.
+
+    Works on the class and on instances: ``Owner.old`` and ``obj.old`` read
+    ``Owner.<target>`` and ``obj.<target>``; ``obj.old = value`` writes
+    ``obj.<target>``.
+    """
+
+    def __init__(self, target: str, message: str) -> None:
+        """Initialize the descriptor.
+
+        Args:
+            target: Name of the attribute the alias forwards to.
+            message: Deprecation message emitted on every access.
+        """
+        self._target = target
+        self._message = message
+        self.__doc__ = f"Deprecated. {message}"
+
+    def __get__(self, instance: object, owner: type | None = None) -> Any:
+        if instance is None:
+            if not hasattr(owner, self._target):
+                return self
+            warn_deprecation(self._message)
+            return getattr(owner, self._target)
+        warn_deprecation(self._message)
+        return getattr(instance, self._target)
+
+    def __set__(self, instance: object, value: Any) -> None:
+        warn_deprecation(self._message)
+        setattr(instance, self._target, value)
+
+
 class UnavailableAttribute:
     """Data descriptor that turns an unavailable attribute into a hard error.
 

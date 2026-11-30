@@ -5574,7 +5574,7 @@ class TestActuatorBuilder(unittest.TestCase):
             result = parse_usd(builder, stage)
             actuator_dofs = {
                 actuator: dof
-                for entry in builder.actuator_entries.values()
+                for entry in builder._actuator_entries.values()
                 for actuator, dof in zip(entry.actuator_indices, entry.indices, strict=True)
             }
             dof_start = [builder.joint_qd_start[joint] for joint in builder.articulation_start]
@@ -6996,7 +6996,7 @@ class TestNeuralActuatorUsdParsing(unittest.TestCase):
             result = builder.add_usd(stage_path, allow_unsafe_torch_checkpoints=True)
         self.assertEqual(cm.filename, __file__)
         self.assertEqual(result["actuator_count"], 1)
-        self.assertEqual(next(iter(builder.actuator_entries.values())).drive_shared_kwargs["model_path"], model_path)
+        self.assertEqual(next(iter(builder._actuator_entries.values())).drive_shared_kwargs["model_path"], model_path)
 
         prim = stage.GetPrimAtPath("/World/Robot/NeuralActuator")
         prim.GetAttribute("newton:modelPath").Set(Sdf.AssetPath(""))
