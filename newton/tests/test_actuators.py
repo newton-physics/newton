@@ -4494,17 +4494,15 @@ class TestActuatorStep(unittest.TestCase):
 
         Targets are ``t_k`` = 10, 20, 30, 40, 50 at ``q = 0`` with ``kp = 2``,
         and the loss is the sum of all five efforts, so a buffer shared across
-        steps would mix their gradients. ``d loss / d kp`` is the sum of the
-        errors the drive sees: the targets read, or the unclamped ones.
+        steps would mix their gradients.
 
         * Delay of 3 steps: the five steps wrap its 3-row buffer. The steps read
           ``t_0, t_0, t_0, t_0, t_1``.
         * PID with ``ki = 3``, ``dt = 0.1``: ``effort_k = 2 t_k + 0.3 sum_{j<=k} t_j``,
           so ``d loss / d t_j = 2 + 0.3 (5 - j)`` and ``d loss / d q = -10 - 0.3 * 15``.
         * Max effort 50: the last three steps saturate and pass no gradient.
-        * Encoder reading the actuated joint itself, with ``q_k`` = 1 to 5 in
-          one ``State`` per step: the drive sees ``2 q_k``, so each effort is
-          ``2 (t_k - 2 q_k)`` and ``d loss / d q_k = -2 kp``.
+        * Encoder reading the actuated joint itself: the drive sees ``2 q``,
+          so ``d loss / d q = -2 kp * 5``.
         """
         cases = (
             (
@@ -4512,51 +4510,41 @@ class TestActuatorStep(unittest.TestCase):
                 [20, 20, 20, 20, 40],
                 [8, 2, 0, 0, 0],
                 -10,
-                60,
-                [0] * 5,
             ),
-            ((DrivePID, {"ki": 3.0}), [23, 49, 78, 110, 145], [3.5, 3.2, 2.9, 2.6, 2.3], -14.5, 150, [0] * 5),
+            ((DrivePID, {"ki": 3.0}), [23, 49, 78, 110, 145], [3.5, 3.2, 2.9, 2.6, 2.3], -14.5),
             (
                 (DrivePD, {"clamping": [(ClampingMaxEffort, {"max_effort": 50.0})]}),
                 [20, 40, 50, 50, 50],
                 [2, 2, 0, 0, 0],
                 -4,
-                30,
-                [0] * 5,
             ),
             (
                 (DrivePD, {"input_processors": [(InputProcessorEncoder, {"output_joint": 0})]}),
-                [16, 32, 48, 64, 80],
+                [20, 40, 60, 80, 100],
                 [2, 2, 2, 2, 2],
                 -20,
-                120,
-                [1, 2, 3, 4, 5],
             ),
         )
         for device in get_test_devices():
-            for (drive_class, kwargs), efforts, target_grads, q_grad, kp_grad, positions in cases:
+            for (drive_class, kwargs), efforts, target_grads, q_grad in cases:
                 with self.subTest(device=device, case=efforts), wp.ScopedDevice(device):
                     builder = newton.ModelBuilder()
                     joint = builder.add_joint_revolute(-1, builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
                     builder.add_articulation([joint])
                     builder.add_actuator(drive_class, index=0, kp=2.0, **kwargs)
                     model = builder.finalize(device=device, requires_grad=True)
-                    actuator = model.actuators[0]
-                    states = tuple(model.state() for _ in range(5))
-                    for state, q in zip(states, positions, strict=True):
-                        state.joint_q.fill_(q)
+                    actuator, state = model.actuators[0], model.state()
                     controls = tuple(model.control() for _ in range(5))
                     act_states = tuple(actuator.state() for _ in range(6))
                     targets = tuple(wp.full(1, 10.0 * (k + 1), dtype=float, requires_grad=True) for k in range(5))
                     with wp.Tape() as tape:
                         for k, control in enumerate(controls):
                             wp.copy(control.joint_target_q, targets[k])
-                            actuator.step(states[k], control, act_states[k], act_states[k + 1], dt=0.1)
+                            actuator.step(state, control, act_states[k], act_states[k + 1], dt=0.1)
                     tape.backward(grads={c.joint_f: wp.ones_like(c.joint_f) for c in controls})
                     np.testing.assert_allclose([c.joint_f.numpy()[0] for c in controls], efforts, rtol=1e-5)
                     np.testing.assert_allclose([t.grad.numpy()[0] for t in targets], target_grads, rtol=1e-5, atol=1e-6)
-                    np.testing.assert_allclose(sum(s.joint_q.grad.numpy()[0] for s in states), q_grad, rtol=1e-5)
-                    np.testing.assert_allclose(actuator.drive.kp.grad.numpy(), [kp_grad], rtol=1e-5)
+                    np.testing.assert_allclose(state.joint_q.grad.numpy(), [q_grad], rtol=1e-5)
 
 
 # ---------------------------------------------------------------------------

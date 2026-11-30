@@ -141,8 +141,12 @@ class BatteryConstantResistance(BatteryBase):
         """Internal resistance [Ω], shape (B,)."""
         self.min_voltage = min_voltage
         """Lowest voltage under load [V], shape (B,)."""
-        self._requires_grad = nominal_voltage.requires_grad or resistance.requires_grad or min_voltage.requires_grad
-        self._current = wp.zeros(self.num_batteries, dtype=float, device=self.device)
+        self._current = wp.zeros(
+            self.num_batteries,
+            dtype=float,
+            device=self.device,
+            requires_grad=nominal_voltage.requires_grad or resistance.requires_grad or min_voltage.requires_grad,
+        )
         for name in ("nominal_voltage", "resistance", "min_voltage"):
             shape = getattr(self, name).shape
             if shape != (self.num_batteries,):
@@ -153,14 +157,13 @@ class BatteryConstantResistance(BatteryBase):
 
         Raises:
             AttributeError: *sim_control* has no ``actuator_supply_current``,
-                or *next_control* (*sim_control* when ``None``) has no
-                ``actuator_supply_voltage``.
+                or the written control no ``actuator_supply_voltage``.
             ValueError: One of these arrays is ``None``.
 
         See :meth:`BatteryBase.step` for the arguments.
         """
         actuator_current = _require_array(sim_control, "actuator_supply_current")
-        if self._requires_grad or actuator_current.requires_grad:
+        if self._current.requires_grad or actuator_current.requires_grad:
             current = wp.zeros_like(self._current, requires_grad=True)
         else:
             current = self._current

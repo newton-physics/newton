@@ -40,7 +40,7 @@ def _delay_buffer_state_kernel(
     next_num_pushes: wp.array[int],
     next_write_idx: wp.array[int],
 ):
-    """Copy the previous buffer entry (all if copy_all), write the new entry, advance the write pointer."""
+    """Update delay circular buffer: copy the previous entry (all entries if copy_all), write new entry, advance write pointer."""
     i = wp.tid()
     pos_idx = pos_indices[i]
     vel_idx = vel_indices[i]

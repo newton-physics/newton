@@ -291,8 +291,7 @@ objects with :meth:`Actuator.state` and swap them after each step:
        model.actuators[0].step(state, control, state_0, state_1, dt=0.01)
        state_0, state_1 = state_1, state_0
 
-For gradients over several steps, give each step its own ``State``, ``Control``
-and actuator state, instead of swapping two actuator states; see
+For gradients over several steps, use one state per step instead; see
 :ref:`Differentiability and Graph Capture <actuator-taped-rollouts>`.
 
 The swap rebinds Python names, while a CUDA graph records fixed buffer
@@ -773,10 +772,9 @@ Implicit mode is not differentiable.  :meth:`Actuator.is_graphable` returns
 To differentiate several steps on one :class:`warp.Tape`, finalize the model
 with ``requires_grad=True`` and, as the differentiable-simulation examples do
 for ``State``, give each step its own ``Control`` and actuator state instead of
-swapping two.  Actuators and batteries read targets and the supply voltage from
-``Control`` and write ``joint_f`` and the next supply voltage to it, so reusing
-one would overwrite values that earlier steps need in the backward pass.
-Neural-network drives support one step per tape.
+swapping two.  Actuators write ``joint_f`` into ``Control`` on every step, so
+reusing one would overwrite values that earlier steps need in the backward
+pass.  Neural-network drives support one step per tape.
 
 .. code-block:: python
 
@@ -791,9 +789,8 @@ Neural-network drives support one step per tape.
                battery.step(controls[k], controls[k + 1])
            solver.step(states[k], states[k + 1], controls[k], None, dt)
 
-With ``requires_grad=True``, each actuator and battery step allocates fresh
-intermediate buffers, so capturing such steps in a CUDA graph needs Warp's
-memory pool; :meth:`Actuator.is_graphable` returns
+Each step then allocates fresh intermediate buffers, so capturing such steps in
+a CUDA graph needs Warp's memory pool; :meth:`Actuator.is_graphable` returns
 ``False`` otherwise.
 
 :meth:`Actuator.is_graphable` describes the components, not the captured region.

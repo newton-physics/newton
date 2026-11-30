@@ -396,9 +396,7 @@ class Actuator:
                 effort. With a motor, this is achieved motor effort after duty
                 limiting and voltage conversion. None to skip writing it.
             requires_grad: Allocate intermediate arrays with gradient support
-                for differentiable simulation. Each :meth:`step` then allocates
-                fresh intermediate arrays, so CUDA graph capture needs Warp's
-                memory pool.
+                for differentiable simulation.
             input_processors: Input processors applied in list order to the
                 state and command inputs before the drive (e.g.
                 :class:`InputProcessorDelay`).

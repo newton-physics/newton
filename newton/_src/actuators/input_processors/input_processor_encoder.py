@@ -98,7 +98,6 @@ class InputProcessorEncoder(InputProcessorBase):
         self._num_actuators: int = 0
         self._device: wp.Device | None = None
         self._out_pos: wp.array[float] | None = None
-        self._requires_grad = False
         self._sequential_indices: wp.array[wp.uint32] | None = None
 
     def finalize(self, device: wp.Device, num_actuators: int, requires_grad: bool = False) -> None:
@@ -109,12 +108,11 @@ class InputProcessorEncoder(InputProcessorBase):
             )
         self._device = device
         self._num_actuators = num_actuators
-        self._requires_grad = requires_grad
         self._out_pos = wp.zeros(num_actuators, dtype=wp.float32, device=device, requires_grad=requires_grad)
         self._sequential_indices = wp.array(np.arange(num_actuators, dtype=np.uint32), device=device)
 
     def process(self, inputs: InputProcessorBase.Inputs, state: None, dt: float | None) -> InputProcessorBase.Inputs:
-        out_pos = wp.empty_like(self._out_pos) if self._requires_grad else self._out_pos
+        out_pos = wp.empty_like(self._out_pos) if self._out_pos.requires_grad else self._out_pos
         wp.launch(
             kernel=_encoder_read_kernel,
             dim=self._num_actuators,
