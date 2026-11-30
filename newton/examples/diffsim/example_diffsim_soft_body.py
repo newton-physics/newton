@@ -20,8 +20,6 @@ Runs:
 - `python -m newton.examples diffsim_soft_body`
 """
 
-import logging
-
 import numpy as np
 import warp as wp
 import warp.optim
@@ -30,8 +28,6 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
-
-logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -166,7 +162,7 @@ class Example:
         particle_mass = total_mass / num_particles
         particle_density = particle_mass / (cell_size**3)
         if self.verbose:
-            logger.info("Particle density: %s", particle_density)
+            newton.examples.logger.info("Particle density: %s", particle_density)
 
         # compute Lame parameters
         young_mod = 1.5 * 1e4
@@ -313,7 +309,7 @@ class Example:
         x = self.material_params.numpy().reshape(-1, 2)
         x_grad = self.material_params.grad.numpy().reshape(-1, 2)
 
-        logger.info(
+        newton.examples.logger.info(
             "Train iter: %s Loss: %s\n"
             "Pos error: %s\n"
             "Max Mu: %s, Min Mu: %s, Max Lambda: %s, Min Lambda: %s\n"

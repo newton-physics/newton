@@ -20,7 +20,6 @@ Runs:
 - `python -m newton.examples nut_bolt_sdf --solver kamino`
 """
 
-import logging
 import tempfile
 from pathlib import Path
 
@@ -30,8 +29,6 @@ import warp as wp
 
 import newton
 import newton.examples
-
-logger = logging.getLogger(__name__)
 
 # Assembly type for the nut and bolt
 ASSEMBLY_STR = "m20_loose"
@@ -218,9 +215,9 @@ class Example:
         self.capture()
 
     def _build_nut_bolt_scene(self) -> newton.ModelBuilder:
-        logger.info("Downloading nut/bolt assets...")
+        newton.examples.logger.info("Downloading nut/bolt assets...")
         asset_path = newton.examples.download_external_git_folder(ISAACGYM_ENVS_REPO_URL, ISAACGYM_NUT_BOLT_FOLDER)
-        logger.info("Assets downloaded to: %s", asset_path)
+        newton.examples.logger.info("Assets downloaded to: %s", asset_path)
 
         world_builder = newton.ModelBuilder()
         world_builder.default_shape_cfg.gap = 0.001 * self.scene_scale

@@ -32,7 +32,6 @@ Runs:
 """
 
 import argparse
-import logging
 import math
 
 import numpy as np
@@ -43,8 +42,6 @@ import newton.examples
 from newton.examples.kamino.utils.hoberman import generate_sphere
 from newton.examples.kamino.utils.ldl import add_ldl_arguments, configure_ldl
 from newton.solvers import SolverKamino
-
-logger = logging.getLogger(__name__)
 
 # Saturated colors distinguish the interlocking flower rings.
 FLOWER_COLORS = (
@@ -474,7 +471,7 @@ def play_song(data: bytes):
         player.play()
         return player
     except Exception as error:
-        logger.warning("Audio playback unavailable (%s); dancing without sound.", error)
+        newton.examples.logger.warning("Audio playback unavailable (%s); dancing without sound.", error)
         return None
 
 

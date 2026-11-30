@@ -29,7 +29,6 @@ Runs:
 from __future__ import annotations
 
 import argparse
-import logging
 
 import numpy as np
 import warp as wp
@@ -37,8 +36,6 @@ import warp as wp
 import newton
 import newton.examples
 from newton.solvers import SolverImplicitMPM
-
-logger = logging.getLogger(__name__)
 
 # Pad half extents [m]: 18 mm wide (x), 10 mm thick (y, the squeeze axis), 18 mm tall (z).
 PAD_HALF_EXTENTS = (0.009, 0.005, 0.009)
@@ -279,7 +276,7 @@ class Example:
         }
         self.records.append(row)
         if self.verbose:
-            logger.info(
+            newton.examples.logger.info(
                 "t=%5.2f s  %-12s  object z=%6.1f mm  vs pads %+6.1f mm  squeeze %7.3f N  "
                 "sigma_yy %+8.1f Pa  Fe_yy-1 %+.3f",
                 row["time"],
@@ -342,7 +339,7 @@ class Example:
             lines.append(
                 f"Result: the object dropped out of the grip at t={dropped['time']:.2f} s ({dropped['phase']})."
             )
-        logger.info("%s", "\n".join(lines))
+        newton.examples.logger.info("%s", "\n".join(lines))
 
     @staticmethod
     def create_particles(args):

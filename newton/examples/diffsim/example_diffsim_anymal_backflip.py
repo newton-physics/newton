@@ -79,7 +79,6 @@ Runs:
 - `python -m newton.examples diffsim_anymal_backflip --rec backflip.bin`
 """
 
-import logging
 import os
 import time
 
@@ -90,8 +89,6 @@ import newton
 import newton.examples
 import newton.utils
 from newton import GeoType, ShapeFlags
-
-logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------------------
 # simulation parameters and objective weights (single-source constants - the
@@ -879,7 +876,7 @@ class Example:
         s0 = self._settle_segment(s0, s1, 100, mode=1, amp=-0.12)
         self.snap = self._snapshot(s0)
         self.z_stand = float(self.snap[2][0][2])
-        logger.info("settle done: z_stand=%.4f", self.z_stand)
+        newton.examples.logger.info("settle done: z_stand=%.4f", self.z_stand)
 
     # ---------------- execution helpers ----------------
 
@@ -1152,7 +1149,7 @@ class Example:
             _, g = ro.loss_and_grad(amps, snap)
             ng = float(np.linalg.norm(g))
             if not np.isfinite(ng) or ng < 1e-14:
-                logger.info("  %s it%d: |g|=%.3g - stop", tag, it, ng)
+                newton.examples.logger.info("  %s it%d: |g|=%.3g - stop", tag, it, ng)
                 break
             d = -g / ng
             moved = False
@@ -1164,12 +1161,12 @@ class Example:
                     amps, L = trial, L_trial
                     accepts += 1
                     moved = True
-                    logger.info("  %s it%d: L=%.4g  (step %g)", tag, it, L, r)
+                    newton.examples.logger.info("  %s it%d: L=%.4g  (step %g)", tag, it, L, r)
                     break
             if not moved:
-                logger.info("  %s it%d: L=%.4g  no step length improved - stop", tag, it, L)
+                newton.examples.logger.info("  %s it%d: L=%.4g  no step length improved - stop", tag, it, L)
                 break
-        logger.info("  %s: L %.4g -> %.4g (%d steps accepted)", tag, L_init, L, accepts)
+        newton.examples.logger.info("  %s: L %.4g -> %.4g (%d steps accepted)", tag, L_init, L, accepts)
         return amps
 
     # ---------------- replays + metrics ----------------
@@ -1344,7 +1341,9 @@ class Example:
         best = None
         for attempt, scale in enumerate(CR_WARM_SCALES):
             if attempt:
-                logger.info("== retrying the chain, crouch warm start x%g (attempt %d) ==", scale, attempt + 1)
+                newton.examples.logger.info(
+                    "== retrying the chain, crouch warm start x%g (attempt %d) ==", scale, attempt + 1
+                )
             res = yield from self._attempt(CR_WARM * scale)
             if best is None or res["score"] > best["score"]:
                 best = res
@@ -1353,7 +1352,7 @@ class Example:
         self.playback = best["playback"]
         self.result = best["result"]
         self.chain_done = True
-        logger.info(
+        newton.examples.logger.info(
             "== chain done: crouch %s, flip %s, landing %s ==",
             "PASS" if best["crouch_ok"] else "FAIL",
             "PASS" if best["flip_ok"] else "FAIL",
@@ -1374,7 +1373,7 @@ class Example:
         td_snap, rep_b = yield from self._phase_b(crouch_snap)
         res["playback"] = self.playback
         if td_snap is None:
-            logger.info("  phase B never achieved a clean touchdown - skipping phase C")
+            newton.examples.logger.info("  phase B never achieved a clean touchdown - skipping phase C")
             res["score"] = (1, -np.inf)
             return res
         flip_err = abs(rep_b["td_pitch_deg"] - FLIP_SIGN * 360.0)
@@ -1400,7 +1399,7 @@ class Example:
     def _phase_a(self, warm):
         """Phase A: optimize the crouch from the settled stance, starting at
         the ``warm`` amplitudes; returns (gates passed, crouch-end snapshot)."""
-        logger.info("== phase A: crouch ==")
+        newton.examples.logger.info("== phase A: crouch ==")
         ro = Rollout(self, "crouch", CR_N_EXT, CR_NP)
         amps = yield from self._descent("crouch", ro, self.snap, warm, CR_AMP_LO, CR_AMP_HI, CR_ITERS, CR_RADII)
         end_snap, rep = yield from self._crouch_replay(ro, amps)
@@ -1412,7 +1411,7 @@ class Example:
             and rep["knee_min"] >= KNEE_MARGIN_G - 0.005
             and rep["push_margin"] >= -0.002
         )
-        logger.info(
+        newton.examples.logger.info(
             "  => crouch: z_end=%.4f (target %.3f)  tilt=%.1fdeg  rows_min=%s  %s",
             rep["z_end"],
             Z_TARGET,
@@ -1425,7 +1424,7 @@ class Example:
     def _phase_b(self, crouch_snap):
         """Phase B: optimize the jump from the crouch end; records the flight
         playback and returns (touchdown snapshot or None, replay report)."""
-        logger.info("== phase B: jump ==")
+        newton.examples.logger.info("== phase B: jump ==")
         ro = Rollout(self, "jump", N_B, NSEG_B * 2)
         lo = np.full(NSEG_B * 2, B_AMP_LO)
         hi = np.full(NSEG_B * 2, B_AMP_HI)
@@ -1433,9 +1432,11 @@ class Example:
         self.playback = []  # the flight frames; phase C appends the landing
         td_snap, rep = yield from self._jump_replay(ro, amps, crouch_snap, record=True)
         if td_snap is None:
-            logger.info("  => jump: apex=%.3f  pitch_end=%.1fdeg  td=NO", rep["apex"], rep["pitch_end_deg"])
+            newton.examples.logger.info(
+                "  => jump: apex=%.3f  pitch_end=%.1fdeg  td=NO", rep["apex"], rep["pitch_end_deg"]
+            )
         else:
-            logger.info(
+            newton.examples.logger.info(
                 "  => jump: apex=%.3f  pitch_end=%.1fdeg  td=YES  td tilt=%.1fdeg vz=%+.2f",
                 rep["apex"],
                 rep["pitch_end_deg"],
@@ -1456,7 +1457,7 @@ class Example:
         over the full window. Which window length works best depends on the
         touchdown, so the attempts in ``LAND_SHORT_WINDOWS`` (0 = no short
         stage) are tried in order until one settles; the best one is kept."""
-        logger.info("== phase C: landing ==")
+        newton.examples.logger.info("== phase C: landing ==")
         ro = Rollout(self, "land", N_C, LAND_NPAR)
         best = None
         for n_short in LAND_SHORT_WINDOWS:
@@ -1481,9 +1482,9 @@ class Example:
                 best = (score, amps)
             if rep["settled"]:
                 break
-            logger.info("  landing did not settle - retrying with the next curriculum window")
+            newton.examples.logger.info("  landing did not settle - retrying with the next curriculum window")
         rep = yield from self._land_replay(ro, best[1], td_snap, record=True, frame_offset=td_step)
-        logger.info(
+        newton.examples.logger.info(
             "  => landing: z=%.3f tilt=%.1fdeg bounce=%.4f pawlift=%.3f %s",
             rep["final_z"],
             rep["final_tilt_deg"],
@@ -1524,7 +1525,7 @@ class Example:
         if self.recorder is None or self.rec_done:
             return
         if not self.playback:
-            logger.info("recording: no optimized playback was produced; nothing saved")
+            newton.examples.logger.info("recording: no optimized playback was produced; nothing saved")
         for k, (_phase, snap) in enumerate(self.playback):
             st = self._fresh(snap)
             self.recorder.begin_frame(k * SIM_DT * FRAME_EVERY)
@@ -1678,12 +1679,14 @@ class Example:
             assert rel <= 0.15 or err <= 5e-5, (
                 f"grad check {'q' if arr_idx == 0 else 'qd'}[{c}]: tape={gv:.5e} fd={fd:.5e} rel={rel:.2e} abs={err:.2e}"
             )
-            logger.info("grad check %s[%s]: tape=%.5e fd=%.5e rel=%.2e", "q" if arr_idx == 0 else "qd", c, gv, fd, rel)
+            newton.examples.logger.info(
+                "grad check %s[%s]: tape=%.5e fd=%.5e rel=%.2e", "q" if arr_idx == 0 else "qd", c, gv, fd, rel
+            )
 
-        logger.info("gradient check passed")
+        newton.examples.logger.info("gradient check passed")
 
         if self.result.get("land_settled"):
-            logger.info("chain result: SETTLED landing, bounce=%.4f", self.result["land_bounce"])
+            newton.examples.logger.info("chain result: SETTLED landing, bounce=%.4f", self.result["land_bounce"])
 
 
 @wp.kernel

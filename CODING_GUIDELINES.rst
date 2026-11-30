@@ -332,9 +332,10 @@ for output a user would otherwise miss and use ``DEBUG`` for everything else.
 Once the application installs any handler, such as with
 :func:`logging.basicConfig`, Newton records go only to that handler.
 
-An example run as a script logs through the ``__main__`` logger, which is
-outside the ``newton`` logger tree. ``newton.examples.init()`` prints its
-records the same way, so an example needs no logging setup of its own.
+Examples log through the shared ``newton.examples.logger`` instead of a module
+logger. A module logger of an example run as a script is the ``__main__``
+logger, which is outside the ``newton`` logger tree, so its ``INFO`` records
+would be dropped by default.
 
 When writing a message:
 

@@ -19,15 +19,11 @@ Runs:
 - `python -m newton.examples recording`
 """
 
-import logging
-
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
-
-logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -135,10 +131,8 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     args = parser.parse_args()
-    # This path skips newton.examples.init(), which prints the script's INFO records.
-    newton.utils.setup_console_logging(rich=False)
-    logger.info("Recording simulation to: %s", args.recording_file)
-    logger.info("ViewerFile will automatically save when the simulation ends.")
+    newton.examples.logger.info("Recording simulation to: %s", args.recording_file)
+    newton.examples.logger.info("ViewerFile will automatically save when the simulation ends.")
 
     # Create ViewerFile with auto_save=False to only save at the end
     viewer = newton.viewer.ViewerFile(args.recording_file, auto_save=False)
@@ -155,8 +149,8 @@ if __name__ == "__main__":
         frame_count += 1
 
         if frame_count % 100 == 0:
-            logger.info("Frame %d/%d", frame_count, args.num_frames)
+            newton.examples.logger.info("Frame %d/%d", frame_count, args.num_frames)
 
     # Close viewer (automatically saves recording)
     viewer.close()
-    logger.info("Recording completed: %s", args.recording_file)
+    newton.examples.logger.info("Recording completed: %s", args.recording_file)
