@@ -1860,7 +1860,7 @@ def convert_contacts_newton_to_kamino(
     if ranks is None or ranks.num_worlds != num_worlds or ranks.shape_count != model.shape_count:
         prepare_deterministic_contact_slots(model, contacts_out, max_converted_contacts)
         ranks = contacts_out._rank_scratch
-    elif ranks.capacity != max_converted_contacts:
+    elif ranks.capacity < max_converted_contacts:
         ranks.resize(max_converted_contacts)
     ranks.range_bounds.fill_(_INT32_MAX)
     launch_conversion(
