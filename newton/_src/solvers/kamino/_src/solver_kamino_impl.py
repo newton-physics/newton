@@ -847,6 +847,19 @@ class SolverKaminoImpl(SolverBase):
             self._solver_fk.notify_model_changed(flags)
         self._solver_fd.notify_model_changed(flags)
 
+        # Detect the redundant kinematic joint constraints again if the default pose or the joint frames changed
+        # NOTE: This overwrites the internal state data, which the next step reads again from its input state
+        geometry_flags = (
+            ModelFlags.BODY_PROPERTIES
+            | ModelFlags.BODY_INERTIAL_PROPERTIES
+            | ModelFlags.JOINT_PROPERTIES
+            | ModelFlags.JOINT_DOF_PROPERTIES
+        )
+        if flags & geometry_flags and self._detects_redundant_kinematics_once():
+            with wp.ScopedDevice(self._model.device):
+                self._reset_to_default_state()
+                self._detect_redundant_kinematics()
+
     def validate_model_changed(self, flags: ModelFlags | int) -> None:
         """Validate solver-specific structural invariants before model updates."""
         if self._solver_fk is not None:
@@ -968,6 +981,31 @@ class SolverKaminoImpl(SolverBase):
         # Reset internal time-keeping data
         self._data.time.reset()
 
+        # Reset the bodies, joints and constraints to their model default states
+        self._reset_to_default_state()
+
+        # Initialize the system Jacobians so that they may be available after reset
+        # NOTE: This is not strictly necessary, but serves advanced users who may
+        # want to query Jacobians in controllers immediately after a reset operation.
+        self._jacobians.build(
+            model=self._model,
+            data=self._data,
+            limits=None,
+            contacts=None,
+            reset_to_zero=True,
+        )
+
+        # Detect the redundant kinematic joint constraints at the default state, if only detected once
+        if self._detects_redundant_kinematics_once():
+            self._detect_redundant_kinematics()
+
+        # Reset the forward dynamics solver
+        self._solver_fd.reset()
+
+    def _reset_to_default_state(self):
+        """
+        Resets the bodies, joints and constraint info of the internal data to the model default states.
+        """
         # Reset all bodies to their model default states
         self._data.bodies.clear_all_wrenches()
         wp.copy(self._data.bodies.q_i, self._model.bodies.q_i_0)
@@ -986,31 +1024,25 @@ class SolverKaminoImpl(SolverBase):
         self._data.info.num_contacts.zero_()
         update_constraints_info(model=self._model, data=self._data)
 
-        # Initialize the system Jacobians so that they may be available after reset
-        # NOTE: This is not strictly necessary, but serves advanced users who may
-        # want to query Jacobians in controllers immediately after a reset operation.
-        self._jacobians.build(
-            model=self._model,
-            data=self._data,
-            limits=None,
-            contacts=None,
-            reset_to_zero=True,
-        )
-
-        # Detect the redundant kinematic joint constraints at the default state, if only detected once
+    def _detects_redundant_kinematics_once(self) -> bool:
+        """
+        Returns whether the forward dynamics solver detects the redundant kinematic joint constraints once.
+        """
         solver_fd = self._solver_fd
-        if isinstance(solver_fd, (PADMMSolver, SCCSolver)) and solver_fd.detects_redundant_kinematics_once:
-            self._update_joints_data()
-            self._update_jacobians(contacts=None)
-            self._update_dynamics(contacts=None)
-            num_dropped = solver_fd.detect_redundant_kinematics(self._problem_fd)
-            logger.debug(
-                f"Dropped {num_dropped.min()} to {num_dropped.max()} redundant kinematic joint constraints "
-                "per world at the default state of the model."
-            )
+        return isinstance(solver_fd, (PADMMSolver, SCCSolver)) and solver_fd.detects_redundant_kinematics_once
 
-        # Reset the forward dynamics solver
-        self._solver_fd.reset()
+    def _detect_redundant_kinematics(self):
+        """
+        Detects the redundant kinematic joint constraints, with the internal data at the model default state.
+        """
+        self._update_joints_data()
+        self._update_jacobians(contacts=None)
+        self._update_dynamics(contacts=None)
+        num_dropped = self._solver_fd.detect_redundant_kinematics(self._problem_fd)
+        logger.debug(
+            f"Dropped {num_dropped.min()} to {num_dropped.max()} redundant kinematic joint constraints "
+            "per world at the default state of the model."
+        )
 
     def _reset_solver_data(self, world_mask: wp.array[wp.bool] | None = None):
         """

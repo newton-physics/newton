@@ -195,17 +195,24 @@ world with thousands of kinematic joint rows. Such models can set
 ``detect_redundant_kinematics = False``, together with
 ``unpenalized_bilateral_rows = False`` if their joints are redundant.
 
-SCC also drops the redundant kinematic joint rows of models with closed loops
-from its bilateral block, with ``detect_redundant_kinematics`` of
-``config.scc``. Otherwise, their internal stress can grow without bound in the
-direct bilateral solve. SCC detects them by default with
+SCC can also drop the redundant kinematic joint rows of models with closed
+loops from its bilateral block, by setting ``detect_redundant_kinematics =
+True`` in ``config.scc``. Otherwise, their internal stress can grow without
+bound in the direct bilateral solve. SCC then detects them with the default
 ``redundant_kinematics_update="once"``, at the default state of the model
-when the solver is created, which costs nothing per step. The default state
-must then not be singular, e.g. with a straightened loop, and the internal
-stress can still grow near singular configurations, where
+when the solver is created, and again when the joints or the default pose
+change in the model, so that steps don't repeat the detection. The default
+state must then not be singular, e.g. with a straightened loop, and the
+internal stress can still grow near singular configurations, where
 ``redundant_kinematics_update="checked"`` keeps the dropped rows valid at an
 extra cost per step. Both solvers accept the three update modes ``"once"``,
 ``"checked"`` and ``"always"``.
+
+The detection suits practical mechanisms, e.g. legged robots with closed-loop
+linkages. Mechanisms with many redundant rows that pass through singular
+configurations, such as the Hoberman sphere at full extension, can lose the
+closure of their loops with SCC in every update mode, and most with
+``"once"``.
 
 SCC unilateral subsolvers
 ^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -30,6 +30,7 @@ from newton._src.solvers.kamino._src.linalg import (
 )
 from newton._src.solvers.kamino._src.linalg.utils.matrix import SquareSymmetricMatrixProperties
 from newton._src.solvers.kamino._src.linalg.utils.range import in_range_via_gaussian_elimination
+from newton._src.solvers.kamino._src.solvers.common import check_uniform_redundancy_config
 from newton._src.solvers.kamino._src.solvers.padmm import PADMMSolver, PADMMWarmStartMode
 from newton._src.solvers.kamino._src.solvers.padmm.math import (
     project_to_coulomb_cone,
@@ -1504,8 +1505,13 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                     # Detect the redundant rows before or at the first solve, and reuse them at the second one
                     if update == "once":
                         test.build()
+                        D = test.problem.data.D.numpy().copy() if not sparse else None
                         num_dropped = solver.detect_redundant_kinematics(test.problem)
                         np.testing.assert_array_equal(num_dropped, detection.shifted.numpy().sum(axis=1))
+
+                        # Check that the detection leaves a dense Delassus matrix unshifted for the next solve
+                        if not sparse:
+                            np.testing.assert_array_equal(test.problem.data.D.numpy(), D)
                     for _ in range(2):
                         test.build()
                         solver.coldstart()
@@ -1539,6 +1545,18 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                     np.testing.assert_allclose(
                         lambdas[update], lambdas["always"], rtol=0.0, atol=1e-4 * np.abs(lambdas["always"]).max()
                     )
+
+    def test_05a_redundant_kinematics_config_is_uniform(self):
+        """Check that the redundant kinematics settings must be the same in all worlds."""
+        uniform = [PADMMSolver.Config(), PADMMSolver.Config()]
+        check_uniform_redundancy_config(uniform, "PADMM")
+        for name, value in (
+            ("detect_redundant_kinematics", False),
+            ("redundant_kinematics_pivot_threshold", 1e-4),
+            ("redundant_kinematics_update", "once"),
+        ):
+            with self.subTest(option=name), self.assertRaises(ValueError):
+                check_uniform_redundancy_config([PADMMSolver.Config(), PADMMSolver.Config(**{name: value})], "PADMM")
 
     def test_06_redundant_kinematics_detection_requires_loops(self):
         """Check that the redundant kinematics detection is only allocated for models with closed loops."""

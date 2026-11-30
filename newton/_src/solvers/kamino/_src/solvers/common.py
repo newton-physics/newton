@@ -56,6 +56,14 @@ def has_kinematic_loops(model: ModelKamino) -> bool:
     return False
 
 
+def check_uniform_redundancy_config(configs: list[Any], solver_name: str) -> None:
+    """Raises if the worlds differ in their redundant kinematics settings, which apply to all worlds."""
+    options = ("detect_redundant_kinematics", "redundant_kinematics_pivot_threshold", "redundant_kinematics_update")
+    first = configs[0]
+    if any(getattr(c, name) != getattr(first, name) for c in configs[1:] for name in options):
+        raise ValueError(f"All worlds must use the same {solver_name} redundant kinematics configuration.")
+
+
 class WarmStartMode(IntEnum):
     """Warm-start source used by a Kamino dual solver."""
 

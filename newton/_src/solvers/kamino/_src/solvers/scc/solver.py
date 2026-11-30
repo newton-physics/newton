@@ -29,6 +29,7 @@ from ...linalg.core import validate_dense_matrix_shape
 from ..common import (
     WarmStartMode,
     apply_dual_preconditioner_to_solution,
+    check_uniform_redundancy_config,
     has_kinematic_loops,
     warmstart_contact_constraints,
     warmstart_joint_constraints,
@@ -147,7 +148,7 @@ class SCCSolver:
         self._bounded_topology_inputs: list[wp.array[wp.int32]] = []
         self._body_inv_mass: wp.array[wp.float32] | None = None
         self._redundant_joints: RedundantRowShift | None = None
-        self._redundant_joints_update: str = "once"
+        self._redundant_joints_update: str | None = None
         self._num_kinematic_cts: wp.array[wp.int32] | None = None
 
         if model is not None:
@@ -195,12 +196,14 @@ class SCCSolver:
         """
         Whether the redundant kinematic joint constraints are detected once, with :meth:`detect_redundant_kinematics`.
         """
-        return self._redundant_joints is not None and self._redundant_joints_update == "once"
+        return self._redundant_joints_update == "once"
 
     def detect_redundant_kinematics(self, problem: DualProblem) -> np.ndarray:
         """
         Detect the redundant kinematic joint constraints of a problem built at the default state of the model,
         which are kept in the `"once"` update mode.
+
+        The scratch memory of the detection is only allocated during this call.
 
         Args:
             problem: Problem built at the default state.
@@ -210,8 +213,10 @@ class SCCSolver:
         """
         if not self.detects_redundant_kinematics_once:
             raise RuntimeError("The redundant kinematic joint constraints are not detected once.")
-        self._detect_redundant_rows(problem)
-        return self._redundant_joints.shifted.numpy().sum(axis=1)
+        detection = self._make_redundancy_detection(problem.sparse)
+        self._detect_redundant_rows(problem, detection)
+        wp.copy(self._data.state.redundant_shifts, detection.shifts)
+        return detection.shifted.numpy().sum(axis=1)
 
     def finalize(
         self,
@@ -326,30 +331,38 @@ class SCCSolver:
     def _allocate_redundancy_detection(self, model: ModelKamino, sparse: bool) -> None:
         """Allocate the detection of redundant kinematic joint rows if enabled and the model has loops."""
         self._redundant_joints = None
+        self._redundant_joints_update = None
+        check_uniform_redundancy_config(self._config, "SCC")
         first = self._config[0]
-        options = ("detect_redundant_kinematics", "redundant_kinematics_pivot_threshold", "redundant_kinematics_update")
-        if any(getattr(c, name) != getattr(first, name) for c in self._config[1:] for name in options):
-            raise ValueError("All worlds must use the same SCC redundant kinematics configuration.")
         if not first.detect_redundant_kinematics or self._bilateral_solver is None or not has_kinematic_loops(model):
             return
 
         self._num_kinematic_cts = model.info.num_joint_kinematic_cts
         self._redundant_joints_update = first.redundant_kinematics_update
-        self._redundant_joints = RedundantRowShift(
+        state = self._data.state
+        state.kinematic_cts_offset = model.info.joint_kinematic_cts_group_offset
+
+        # Keep only the shifts between the detections in the `"once"` mode
+        if self._redundant_joints_update == "once":
+            rows = max(self._size.max_of_num_kinematic_joint_cts, 1)
+            state.redundant_shifts = wp.zeros((self._size.num_worlds, rows), dtype=wp.float32, device=self._device)
+        else:
+            self._redundant_joints = self._make_redundancy_detection(sparse)
+            state.redundant_shifts = self._redundant_joints.shifts
+
+    def _make_redundancy_detection(self, sparse: bool) -> RedundantRowShift:
+        """Allocate the detection of redundant kinematic joint rows."""
+        return RedundantRowShift(
             num_worlds=self._size.num_worlds,
             max_rows=self._size.max_of_num_kinematic_joint_cts,
-            threshold=first.redundant_kinematics_pivot_threshold,
+            threshold=self._config[0].redundant_kinematics_pivot_threshold,
             check=self._redundant_joints_update == "checked",
             sparse=sparse,
             device=self._device,
         )
-        state = self._data.state
-        state.kinematic_cts_offset = model.info.joint_kinematic_cts_group_offset
-        state.redundant_shifts = self._redundant_joints.shifts
 
-    def _detect_redundant_rows(self, problem: DualProblem) -> None:
+    def _detect_redundant_rows(self, problem: DualProblem, detection: RedundantRowShift) -> None:
         """Detect the redundant kinematic joint rows, whose shifts the bilateral factorizations add."""
-        detection = self._redundant_joints
         offset = self._data.state.kinematic_cts_offset
         if problem.sparse:
             delassus = problem.delassus
@@ -513,7 +526,7 @@ class SCCSolver:
           collection is enabled.
         """
         # Detect the redundant joint rows again at the next solve, unless they are detected once
-        if self._redundant_joints is not None and self._redundant_joints_update != "once":
+        if self._redundant_joints is not None:
             self._redundant_joints.reset(world_mask)
 
         if world_mask is None:
@@ -722,8 +735,8 @@ class SCCSolver:
             inputs=[self._data.status],
             device=self.device,
         )
-        if self._redundant_joints is not None and self._redundant_joints_update != "once":
-            self._detect_redundant_rows(problem)
+        if self._redundant_joints is not None:
+            self._detect_redundant_rows(problem, self._redundant_joints)
 
         if problem.sparse:
             if self._sparse_path is None:

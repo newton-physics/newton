@@ -749,7 +749,7 @@ class PADMMSolverConfig:
     closed kinematic loops, and is turned off with iterative linear solvers. See :class:`RedundantRowShift` for
     details.
 
-    The setting of the first world applies to all worlds. Defaults to `True`.
+    Must be the same in all worlds. Defaults to `True`.
     """
 
     redundant_kinematics_pivot_threshold: float = field(default=1e-5, kw_only=True)
@@ -757,7 +757,7 @@ class PADMMSolverConfig:
     The relative pivot below which `detect_redundant_kinematics` drops a kinematic joint constraint.
 
     The relative pivot does not depend on the units or the scaling of the rows, and the default should not
-    need to be changed. The setting of the first world applies to all worlds. Must be in the range (0, 1).
+    need to be changed. Must be the same in all worlds, and in the range (0, 1).
     Defaults to `1e-5`.
     """
 
@@ -766,13 +766,14 @@ class PADMMSolverConfig:
     When `detect_redundant_kinematics` updates the dropped kinematic joint constraints.
 
     - `"once"`: Detect them at the default state of the model when creating the solver, and keep them, also
-      across resets. The default state must not be singular, and the dropped rows are wrong at singular
-      configurations, e.g. a straightened loop, where the solver may not converge.
+      across resets, or until the joints or the default pose change in the model. The default state must not
+      be singular, and the dropped rows are wrong at singular configurations, e.g. a straightened loop, where
+      the solver may not converge.
     - `"checked"`: Check the dropped rows at every step, and repeat the detection in the worlds that fail,
       which avoids most of its cost. See :class:`RedundantRowShift` for details.
     - `"always"`: Repeat the detection at every step, mostly useful for debugging.
 
-    The setting of the first world applies to all worlds. Defaults to `"checked"`.
+    Must be the same in all worlds. Defaults to `"checked"`.
     """
 
     unpenalized_bilateral_rows: bool = field(default=True, kw_only=True)
@@ -1186,14 +1187,16 @@ class SCCSolverConfig:
     Defaults to an empty dictionary.
     """
 
-    detect_redundant_kinematics: bool = field(default=True, kw_only=True)
+    detect_redundant_kinematics: bool = field(default=False, kw_only=True)
     """
     Whether to drop the numerically redundant kinematic joint constraints, e.g. of closed kinematic loops,
     which make the bilateral block singular and give its direct solve large internal-stress impulses.
 
     The dropped rows carry no impulse, while the kept rows still enforce all joint constraints, so the motion
-    is unchanged. The detection only runs for models with closed kinematic loops. See
-    :class:`RedundantRowShift` for details. Must be the same in all worlds. Defaults to `True`.
+    is unchanged. The detection only runs for models with closed kinematic loops. Mechanisms with many
+    redundant rows that pass through singular configurations, e.g. a Hoberman sphere at full extension, can
+    lose the closure of their loops. See :class:`RedundantRowShift` for details. Must be the same in all
+    worlds. Defaults to `False`.
     """
 
     redundant_kinematics_pivot_threshold: float = field(default=1e-5, kw_only=True)
@@ -1209,9 +1212,10 @@ class SCCSolverConfig:
     When `detect_redundant_kinematics` updates the dropped kinematic joint constraints.
 
     - `"once"`: Detect them at the default state of the model when creating the solver, and keep them, also
-      across resets. This costs nothing per step, but the default state must not be singular, and the dropped
-      rows are wrong at singular configurations, e.g. a straightened loop, where the rows that become
-      redundant carry large internal stresses as without the detection.
+      across resets, or until the joints or the default pose change in the model. This skips the detection
+      during steps, but the default state must not be singular, and the dropped rows are wrong at singular
+      configurations, e.g. a straightened loop, where the rows that become redundant carry large internal
+      stresses as without the detection.
     - `"checked"`: Check the dropped rows at every step, and repeat the detection in the worlds that fail.
     - `"always"`: Repeat the detection at every step, mostly useful for debugging.
 

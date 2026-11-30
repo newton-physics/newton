@@ -26,7 +26,7 @@ from ...geometry.contacts import ContactsKamino
 from ...kinematics.limits import LimitsKamino
 from ...linalg import IterativeSolver, RedundantRowShift
 from ...utils.tile import get_block_dim, get_tile_size
-from ..common import has_kinematic_loops
+from ..common import check_uniform_redundancy_config, has_kinematic_loops
 from .kernels import (
     _apply_dual_preconditioner_to_solution,
     _apply_dual_preconditioner_to_state,
@@ -238,7 +238,7 @@ class PADMMSolver:
         """
         if not self.detects_redundant_kinematics_once:
             raise RuntimeError("The redundant kinematic joint constraints are not detected once.")
-        self._update_redundant_rows(problem, detect=True)
+        self._update_redundant_rows(problem, detect=True, shift_matrix=False)
         return self._redundant_joints.shifted.numpy().sum(axis=1)
 
     def finalize(
@@ -355,6 +355,7 @@ class PADMMSolver:
 
         # Allocate the detection of redundant kinematic joint constraints if enabled and the model has loops
         self._redundant_joints = None
+        check_uniform_redundancy_config(self._config, "PADMM")
         if self._config[0].detect_redundant_kinematics and has_kinematic_loops(model):
             self._kinematic_cts_offset = model.info.joint_kinematic_cts_group_offset
             self._num_kinematic_cts = model.info.num_joint_kinematic_cts
@@ -743,10 +744,11 @@ class PADMMSolver:
             # Compute Cholesky/LDLT factorization of the Delassus matrix
             problem._delassus.compute(reset_to_zero=True)
 
-    def _update_redundant_rows(self, problem: DualProblem, detect: bool):
+    def _update_redundant_rows(self, problem: DualProblem, detect: bool, shift_matrix: bool = True):
         """
         Shift the redundant kinematic joint rows of the bare Delassus matrix, after detecting them again if
-        ``detect``, where they fail the check in the `"checked"` update mode.
+        ``detect``, where they fail the check in the `"checked"` update mode. Only update the shifts, without
+        shifting a dense Delassus matrix, if not ``shift_matrix``.
         """
         detection = self._redundant_joints
         data = problem.data
@@ -762,7 +764,7 @@ class PADMMSolver:
                 data.P,
             )
         else:
-            detection.load(data.dim, self._kinematic_cts_offset, self._num_kinematic_cts, data.D)
+            detection.load(data.dim, self._kinematic_cts_offset, self._num_kinematic_cts, data.D, shift_matrix)
         if detect:
             detection.detect(reuse=self._redundant_joints_update == "checked")
         else:
