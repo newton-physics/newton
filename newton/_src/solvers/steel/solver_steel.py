@@ -2021,8 +2021,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contacts use ``contact_regularization`` or ``contact_compliance``.
             relaxation: Successive over-relaxation factor of the PGS sweep.
             update_mass_matrix_interval: Rebuild and refactor the mass matrix every this many
-                calls to :meth:`step`; ``1`` rebuilds it every step. Larger values reuse a
-                stale factorization between rebuilds. A change of ``dt`` beyond a relative
+                calls to :meth:`step`; must be in ``[1, 2**31 - 1]``. ``1`` rebuilds it every step.
+                Larger values reuse a stale factorization between rebuilds. A change of ``dt`` beyond a relative
                 tolerance of ``1e-6``, :meth:`reset` and :meth:`notify_model_changed` request a
                 refresh of the affected articulations. The refresh cadence advances on the device,
                 including during CUDA graph replay, independently of the number of steps
@@ -2611,8 +2611,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         _validate_supported_model(model)
 
         self._update_mass_matrix_interval = int(update_mass_matrix_interval)
-        if self._update_mass_matrix_interval < 1:
-            raise ValueError("update_mass_matrix_interval must be >= 1")
+        if not 1 <= self._update_mass_matrix_interval <= 2**31 - 1:
+            raise ValueError("update_mass_matrix_interval must be in [1, 2**31 - 1]")
         self._iterations = int(iterations)
         if self._iterations < 0:
             raise ValueError("iterations must be non-negative")
@@ -7636,7 +7636,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _select_double_buffer(self) -> None:
         """Make the current buffer set active; the step that cleared it joined the clearing before returning."""
         self._double_buffer_selected = True
-        # Set by the mass-matrix stage; a step that raises before it wrote no mass matrices.
+        # Set by the mass-matrix stage when it selects unmasked assembly.
         self._mass_update_global_flag = 0
         index = self._buffer_index
         self._H_by_size = self._H_bufs[index]
@@ -7651,7 +7651,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Join on exit: a capture paused between steps (e.g. by a conditional node) rejects unjoined streams.
         with wp.ScopedStream(self._memset_stream, sync_enter=True, sync_exit=True):
             for size in self._size_groups:
-                # A step without a global mass refresh wrote no mass matrices.
+                # Masked assembly overwrites its entries; entries outside each tree remain zero.
                 if self._mass_update_global_flag:
                     self._H_bufs[index][size].zero_()
                 self._J_bufs[index][size].zero_()
@@ -8946,8 +8946,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
         if not global_flag:
-            # Articulations refreshed between global rebuilds (reset or notifications)
-            # need fresh body inertias.
+            # Scheduled and requested refreshes both need fresh body inertias.
             wp.launch(
                 refresh_masked_body_inertia,
                 dim=model.joint_count,

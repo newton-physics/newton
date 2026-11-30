@@ -434,6 +434,20 @@ def _run_trajectory(model, solver, num_steps):
 def test_mass_refresh_cadence_follows_interval(test, device, solve_mode="serial"):
     """Keep eager and captured refresh masks on cadence, including a selected-world reset."""
     model = _build_model(device, ground=False)
+    for interval in (-1, 0, 2**31, 2**32 + 1):
+        with test.subTest(interval=interval), test.assertRaisesRegex(ValueError, "update_mass_matrix_interval"):
+            SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=interval)
+
+    boundary_solver = SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=2**31 - 1)
+    boundary_state = _make_initial_state(model)
+    boundary_out = model.state()
+    boundary_control = model.control()
+    boundary_solver.step(boundary_state, boundary_out, boundary_control, None, DT)
+    boundary_solver._mass_update_phase.fill_(2**31 - 2)
+    for expected in ([0, 0], [1, 1]):
+        boundary_solver.step(boundary_state, boundary_out, boundary_control, None, DT)
+        test.assertEqual(boundary_solver._mass_update_mask.numpy().tolist(), expected)
+
     solver = SolverSteel(model, solve_mode=solve_mode, update_mass_matrix_interval=4)
     state_0 = _make_initial_state(model)
     state_1 = model.state()
