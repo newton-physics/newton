@@ -167,7 +167,7 @@ class Example:
             logger.info(
                 "Train iter: %s Loss: %s\n    x_min: %s x_max: %s g_min: %s g_max: %s",
                 self.train_iter,
-                self.loss,
+                str(self.loss),  # formatted now: a buffering handler would see a later iteration's loss
                 x_np.min(),
                 x_np.max(),
                 x_grad_np.min(),

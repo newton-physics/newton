@@ -185,7 +185,7 @@ class ReplayUI:
         except Exception as e:
             self.status_message = f"Error loading recording: {str(e)[:50]}..."
             self.status_color = (1.0, 0.3, 0.3, 1.0)  # Red
-            logger.exception("Error loading recording: %s", file_path)
+            logger.exception("Failed to load recording: %s", file_path)
 
     def _load_frame(self):
         """Load a specific frame for display."""

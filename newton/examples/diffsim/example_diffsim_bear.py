@@ -290,7 +290,8 @@ class Example:
 
         loss = self.loss.numpy()
         if self.verbose:
-            logger.info("Iteration %s: %s", self.train_iter, loss)
+            # Format the loss now: on the CPU it aliases the array that later iterations overwrite.
+            logger.info("Iteration %s: %s", self.train_iter, str(loss))
         self.loss_history.append(loss[0])
         self.viewer.log_scalar("/loss", loss[0])
 

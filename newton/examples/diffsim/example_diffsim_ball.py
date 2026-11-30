@@ -159,7 +159,10 @@ class Example:
         x = self.states[0].particle_qd
 
         if self.verbose:
-            logger.info("Train iter: %s Loss: %s\n    x: %s g: %s", self.train_iter, self.loss, x, x.grad)
+            # Format the arrays now: they are updated in place before a buffering handler formats the record.
+            logger.info(
+                "Train iter: %s Loss: %s\n    x: %s g: %s", self.train_iter, str(self.loss), str(x), str(x.grad)
+            )
 
         # gradient descent step
         wp.launch(step_kernel, dim=len(x), inputs=[x, x.grad, self.train_rate])
