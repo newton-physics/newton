@@ -266,6 +266,8 @@ class TestKaminoSparseAssemblyQuality(NewtonTestCase):
         )
         values = wp.zeros(len(coordinates), dtype=vec6f, device=device)
         diagonal = wp.zeros(n, dtype=wp.float32, device=device)
+        kinematic_offset = wp.zeros(1, dtype=wp.int32, device=device)
+        shifts = wp.zeros((1, 1), dtype=wp.float32, device=device)
         scale = wp.zeros_like(diagonal)
         observed = wp.zeros_like(control_matrix)
         rhs_np = np.random.default_rng(654).normal(size=n).astype(np.float32)
@@ -284,6 +286,8 @@ class TestKaminoSparseAssemblyQuality(NewtonTestCase):
                     info.maxdim,
                     info.vio,
                     diagonal,
+                    kinematic_offset,
+                    shifts,
                     matrix,
                     scale,
                     inverse if inverse is not None else info.vio,

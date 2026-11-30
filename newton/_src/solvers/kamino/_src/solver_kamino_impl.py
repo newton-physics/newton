@@ -997,6 +997,18 @@ class SolverKaminoImpl(SolverBase):
             reset_to_zero=True,
         )
 
+        # Detect the redundant kinematic joint constraints at the default state, if only detected once
+        solver_fd = self._solver_fd
+        if isinstance(solver_fd, (PADMMSolver, SCCSolver)) and solver_fd.detects_redundant_kinematics_once:
+            self._update_joints_data()
+            self._update_jacobians(contacts=None)
+            self._update_dynamics(contacts=None)
+            num_dropped = solver_fd.detect_redundant_kinematics(self._problem_fd)
+            logger.debug(
+                f"Dropped {num_dropped.min()} to {num_dropped.max()} redundant kinematic joint constraints "
+                "per world at the default state of the model."
+            )
+
         # Reset the forward dynamics solver
         self._solver_fd.reset()
 

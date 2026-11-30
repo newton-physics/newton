@@ -47,6 +47,18 @@ _FUSED_BILATERAL_BLOCK = -3
 
 
 @wp.func
+def redundant_row_shift(
+    wid: int32, row: int32, kinematic_cts_offset: wp.array[int32], shifts: wp.array2d[float32]
+) -> float32:
+    """Return the shift of a bilateral row of the unit-scaled block: one on the dropped redundant rows, else zero."""
+    i = row - kinematic_cts_offset[wid]
+    if i >= 0 and i < shifts.shape[1]:
+        if shifts[wid, i] > float32(0.0):
+            return float32(1.0)
+    return float32(0.0)
+
+
+@wp.func
 def _compute_row_velocity(
     ncts: int32,
     vio: int32,
@@ -123,6 +135,8 @@ def _copy_bilateral_block(
     problem_D_storage: wp.array2d[float32],
     bilateral_ld: wp.array[int32],
     bilateral_vio: wp.array[int32],
+    kinematic_cts_offset: wp.array[int32],
+    redundant_shifts: wp.array2d[float32],
     # Outputs:
     bilateral_D_storage: wp.array2d[float32],
     bilateral_P: wp.array[float32],
@@ -152,7 +166,7 @@ def _copy_bilateral_block(
 
     val = p_row * problem_D[ncts * row + col] * p_col
     if row == col:
-        val += float32(BILATERAL_DIAGONAL_FLOOR)
+        val += float32(BILATERAL_DIAGONAL_FLOOR) + redundant_row_shift(wid, row, kinematic_cts_offset, redundant_shifts)
         bilateral_P[bvio + row] = p_row
     bilateral_D[bilateral_ld[wid] * row + col] = val
 

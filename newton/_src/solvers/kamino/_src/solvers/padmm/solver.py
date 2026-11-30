@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 
+import numpy as np
 import warp as wp
 
 from ......sim import ModelFlags
@@ -25,6 +26,7 @@ from ...geometry.contacts import ContactsKamino
 from ...kinematics.limits import LimitsKamino
 from ...linalg import IterativeSolver, RedundantRowShift
 from ...utils.tile import get_block_dim, get_tile_size
+from ..common import has_kinematic_loops
 from .kernels import (
     _apply_dual_preconditioner_to_solution,
     _apply_dual_preconditioner_to_state,
@@ -73,51 +75,6 @@ __all__ = ["PADMMSolver"]
 ###
 
 wp.set_module_options({"enable_backward": False})
-
-
-###
-# Functions
-###
-
-
-def _has_kinematic_loops(model: ModelKamino) -> bool:
-    """
-    Returns whether the joints with kinematic constraints form a closed loop in any world of the model.
-
-    Without loops, each kinematic joint constrains a distinct body relative to the rest of its tree,
-    so the kinematic constraints are never redundant. Immovable bodies count as the world body.
-    """
-    if model.size.sum_of_num_joints == 0:
-        return False
-
-    # Union-find over the bodies, with one node per world for the world body and the immovable bodies
-    num_bodies = model.size.sum_of_num_bodies
-    root = list(range(num_bodies + model.size.num_worlds))
-    for bid, (wid, immovable) in enumerate(
-        zip(model.bodies.wid.numpy(), model.bodies.is_immovable.numpy(), strict=True)
-    ):
-        if immovable:
-            root[bid] = num_bodies + int(wid)
-
-    def find(node: int) -> int:
-        while root[node] != node:
-            root[node] = root[root[node]]
-            node = root[node]
-        return node
-
-    # Detect a loop when a joint connects two bodies that are already connected
-    joints = model.joints
-    for wid, bid_B, bid_F, num_cts in zip(
-        joints.wid.numpy(), joints.bid_B.numpy(), joints.bid_F.numpy(), joints.num_kinematic_cts.numpy(), strict=True
-    ):
-        if num_cts == 0:
-            continue
-        base = find(int(bid_B) if bid_B >= 0 else num_bodies + int(wid))
-        follower = find(int(bid_F) if bid_F >= 0 else num_bodies + int(wid))
-        if base == follower:
-            return True
-        root[follower] = base
-    return False
 
 
 ###
@@ -203,7 +160,7 @@ class PADMMSolver:
 
         # Declare the detection of redundant kinematic joint constraints
         self._redundant_joints: RedundantRowShift | None = None
-        self._reuse_redundant_joints: bool = False
+        self._redundant_joints_update: str = "checked"
         self._kinematic_cts_offset: wp.array[wp.int32] | None = None
         self._num_kinematic_cts: wp.array[wp.int32] | None = None
 
@@ -257,9 +214,32 @@ class PADMMSolver:
         """
         return self._device
 
+    @property
+    def detects_redundant_kinematics_once(self) -> bool:
+        """
+        Whether the redundant kinematic joint constraints are detected once, with :meth:`detect_redundant_kinematics`.
+        """
+        return self._redundant_joints is not None and self._redundant_joints_update == "once"
+
     ###
     # Public API
     ###
+
+    def detect_redundant_kinematics(self, problem: DualProblem) -> np.ndarray:
+        """
+        Detects the redundant kinematic joint constraints of a problem built at the default state of the model,
+        which are kept in the `"once"` update mode.
+
+        Args:
+            problem: The dual problem provided to :meth:`finalize`, built at the default state.
+
+        Returns:
+            The number of dropped constraints of each world.
+        """
+        if not self.detects_redundant_kinematics_once:
+            raise RuntimeError("The redundant kinematic joint constraints are not detected once.")
+        self._update_redundant_rows(problem, detect=True)
+        return self._redundant_joints.shifted.numpy().sum(axis=1)
 
     def finalize(
         self,
@@ -375,16 +355,16 @@ class PADMMSolver:
 
         # Allocate the detection of redundant kinematic joint constraints if enabled and the model has loops
         self._redundant_joints = None
-        if self._config[0].detect_redundant_kinematics and _has_kinematic_loops(model):
+        if self._config[0].detect_redundant_kinematics and has_kinematic_loops(model):
             self._kinematic_cts_offset = model.info.joint_kinematic_cts_group_offset
             self._num_kinematic_cts = model.info.num_joint_kinematic_cts
-            self._reuse_redundant_joints = self._config[0].reuse_redundant_kinematics_set
+            self._redundant_joints_update = self._config[0].redundant_kinematics_update
 
             self._redundant_joints = RedundantRowShift(
                 num_worlds=self._size.num_worlds,
                 max_rows=self._size.max_of_num_kinematic_joint_cts,
                 threshold=self._config[0].redundant_kinematics_pivot_threshold,
-                check=self._reuse_redundant_joints,
+                check=self._redundant_joints_update == "checked",
                 sparse=problem.sparse,
                 device=self._device,
             )
@@ -405,8 +385,8 @@ class PADMMSolver:
         This does not modify the scratch solver state (`self._data.state`), since that is
         unconditionally reinitialized by `coldstart()`/`warmstart()`.
         """
-        # Detect the redundant joint rows again at the next solve
-        if self._redundant_joints is not None:
+        # Detect the redundant joint rows again at the next solve, unless they are only detected once
+        if self._redundant_joints is not None and self._redundant_joints_update != "once":
             self._redundant_joints.reset(world_mask)
 
         # If no world mask is provided, reset the solution cache of all worlds
@@ -731,34 +711,17 @@ class PADMMSolver:
         Args:
             problem: The dual forward dynamics problem to be solved.
         """
-        detection = self._redundant_joints
-        if problem.sparse:
-            # Detect the redundant kinematic joint constraints from the assembled kinematic block
-            if detection is not None:
-                delassus = problem.delassus
-                detection.assemble(
-                    self._kinematic_cts_offset,
-                    self._num_kinematic_cts,
-                    delassus.constraint_jacobian,
-                    delassus._model.info.bodies_offset,
-                    delassus._model.bodies.inv_m_i,
-                    delassus._data.bodies.inv_I_i,
-                    problem.data.P,
-                )
-                detection.detect(self._reuse_redundant_joints)
+        # Drop the redundant kinematic joint constraints from the bare Delassus matrix
+        if self._redundant_joints is not None:
+            self._update_redundant_rows(problem, detect=self._redundant_joints_update != "once")
 
+        if problem.sparse:
             self._update_sparse_regularization(problem)
             # Let a raw-Jacobian linear solver (e.g. the fused single-kernel CR) rebuild its
             # per-step index structures here, before the (possibly graph-captured) iteration loop,
             # so that one-off work stays out of the replayed graph. No-op for other solvers.
             problem._delassus._solver.prepare_solve()
         else:
-            # Drop the redundant kinematic joint constraints from the bare Delassus matrix
-            data = problem.data
-            if detection is not None:
-                detection.load(data.dim, self._kinematic_cts_offset, self._num_kinematic_cts, data.D)
-                detection.detect(self._reuse_redundant_joints)
-
             # Update the proximal regularization term in the Delassus matrix
             wp.launch(
                 kernel=_update_delassus_proximal_regularization,
@@ -779,6 +742,31 @@ class PADMMSolver:
 
             # Compute Cholesky/LDLT factorization of the Delassus matrix
             problem._delassus.compute(reset_to_zero=True)
+
+    def _update_redundant_rows(self, problem: DualProblem, detect: bool):
+        """
+        Shift the redundant kinematic joint rows of the bare Delassus matrix, after detecting them again if
+        ``detect``, where they fail the check in the `"checked"` update mode.
+        """
+        detection = self._redundant_joints
+        data = problem.data
+        if problem.sparse:
+            delassus = problem.delassus
+            detection.assemble(
+                self._kinematic_cts_offset,
+                self._num_kinematic_cts,
+                delassus.constraint_jacobian,
+                delassus._model.info.bodies_offset,
+                delassus._model.bodies.inv_m_i,
+                delassus._data.bodies.inv_I_i,
+                data.P,
+            )
+        else:
+            detection.load(data.dim, self._kinematic_cts_offset, self._num_kinematic_cts, data.D)
+        if detect:
+            detection.detect(reuse=self._redundant_joints_update == "checked")
+        else:
+            detection.update_shifts()
 
     def _step(self, problem: DualProblem):
         """

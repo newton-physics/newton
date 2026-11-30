@@ -761,15 +761,18 @@ class PADMMSolverConfig:
     Defaults to `1e-5`.
     """
 
-    reuse_redundant_kinematics_set: bool = field(default=True, kw_only=True)
+    redundant_kinematics_update: Literal["once", "checked", "always"] = field(default="checked", kw_only=True)
     """
-    Whether to keep the kinematic joint constraints dropped at the previous step while they remain valid.
+    When `detect_redundant_kinematics` updates the dropped kinematic joint constraints.
 
-    The dropped rows are checked at every step, and only the worlds that fail the check repeat the detection,
-    which avoids most of its cost. Disabling the reuse is mostly useful for debugging. See
-    :class:`RedundantRowShift` for details.
+    - `"once"`: Detect them at the default state of the model when creating the solver, and keep them, also
+      across resets. The default state must not be singular, and the dropped rows are wrong at singular
+      configurations, e.g. a straightened loop, where the solver may not converge.
+    - `"checked"`: Check the dropped rows at every step, and repeat the detection in the worlds that fail,
+      which avoids most of its cost. See :class:`RedundantRowShift` for details.
+    - `"always"`: Repeat the detection at every step, mostly useful for debugging.
 
-    The setting of the first world applies to all worlds. Defaults to `True`.
+    The setting of the first world applies to all worlds. Defaults to `"checked"`.
     """
 
     unpenalized_bilateral_rows: bool = field(default=True, kw_only=True)
@@ -951,6 +954,11 @@ class PADMMSolverConfig:
             raise ValueError(
                 f"Invalid redundant kinematics pivot threshold: {self.redundant_kinematics_pivot_threshold}. "
                 "Must be in the range (0, 1)."
+            )
+        if self.redundant_kinematics_update not in ("once", "checked", "always"):
+            raise ValueError(
+                f"Invalid redundant kinematics update: {self.redundant_kinematics_update}. "
+                "Must be one of ['once', 'checked', 'always']."
             )
         if self.dual_residual_mode not in ("standard", "delassus"):
             raise ValueError(
@@ -1178,6 +1186,38 @@ class SCCSolverConfig:
     Defaults to an empty dictionary.
     """
 
+    detect_redundant_kinematics: bool = field(default=True, kw_only=True)
+    """
+    Whether to drop the numerically redundant kinematic joint constraints, e.g. of closed kinematic loops,
+    which make the bilateral block singular and give its direct solve large internal-stress impulses.
+
+    The dropped rows carry no impulse, while the kept rows still enforce all joint constraints, so the motion
+    is unchanged. The detection only runs for models with closed kinematic loops. See
+    :class:`RedundantRowShift` for details. Must be the same in all worlds. Defaults to `True`.
+    """
+
+    redundant_kinematics_pivot_threshold: float = field(default=1e-5, kw_only=True)
+    """
+    The relative pivot below which `detect_redundant_kinematics` drops a kinematic joint constraint.
+
+    The relative pivot does not depend on the units or the scaling of the rows, and the default should not
+    need to be changed. Must be the same in all worlds, and in the range (0, 1). Defaults to `1e-5`.
+    """
+
+    redundant_kinematics_update: Literal["once", "checked", "always"] = field(default="once", kw_only=True)
+    """
+    When `detect_redundant_kinematics` updates the dropped kinematic joint constraints.
+
+    - `"once"`: Detect them at the default state of the model when creating the solver, and keep them, also
+      across resets. This costs nothing per step, but the default state must not be singular, and the dropped
+      rows are wrong at singular configurations, e.g. a straightened loop, where the rows that become
+      redundant carry large internal stresses as without the detection.
+    - `"checked"`: Check the dropped rows at every step, and repeat the detection in the worlds that fail.
+    - `"always"`: Repeat the detection at every step, mostly useful for debugging.
+
+    Must be the same in all worlds. Defaults to `"once"`.
+    """
+
     warmstart_mode: Literal["none", "internal", "containers"] = "containers"
     """
     Warmstart mode to be used for the SCC solver.
@@ -1262,6 +1302,16 @@ class SCCSolverConfig:
         if self.bilateral_solver_type not in {"LLTB", "LLTBRCM", "LDL"}:
             raise ValueError(
                 f"Invalid bilateral solver type: {self.bilateral_solver_type}. Must be one of ['LLTB', 'LLTBRCM', 'LDL']."
+            )
+        if not 0.0 < self.redundant_kinematics_pivot_threshold < 1.0:
+            raise ValueError(
+                f"Invalid redundant kinematics pivot threshold: {self.redundant_kinematics_pivot_threshold}. "
+                "Must be in the range (0, 1)."
+            )
+        if self.redundant_kinematics_update not in ("once", "checked", "always"):
+            raise ValueError(
+                f"Invalid redundant kinematics update: {self.redundant_kinematics_update}. "
+                "Must be one of ['once', 'checked', 'always']."
             )
         WarmStartMode.from_string(self.warmstart_mode)
         WarmstarterContacts.Method.from_string(self.contact_warmstart_method)

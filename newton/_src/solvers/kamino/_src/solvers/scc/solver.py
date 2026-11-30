@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from ......sim import ModelFlags
@@ -22,11 +23,13 @@ from ...linalg import (
     LDLBlockSparseSolver,
     LLTBlockedRCMSolver,
     LLTBlockedSolver,
+    RedundantRowShift,
 )
 from ...linalg.core import validate_dense_matrix_shape
 from ..common import (
     WarmStartMode,
     apply_dual_preconditioner_to_solution,
+    has_kinematic_loops,
     warmstart_contact_constraints,
     warmstart_joint_constraints,
     warmstart_limit_constraints,
@@ -143,6 +146,9 @@ class SCCSolver:
         self._num_joints: int = 0
         self._bounded_topology_inputs: list[wp.array[wp.int32]] = []
         self._body_inv_mass: wp.array[wp.float32] | None = None
+        self._redundant_joints: RedundantRowShift | None = None
+        self._redundant_joints_update: str = "once"
+        self._num_kinematic_cts: wp.array[wp.int32] | None = None
 
         if model is not None:
             self.finalize(
@@ -183,6 +189,29 @@ class SCCSolver:
     def all_worlds_mask(self) -> wp.array[wp.bool]:
         """Boolean mask selecting every world for sparse operator products."""
         return self._all_worlds_mask
+
+    @property
+    def detects_redundant_kinematics_once(self) -> bool:
+        """
+        Whether the redundant kinematic joint constraints are detected once, with :meth:`detect_redundant_kinematics`.
+        """
+        return self._redundant_joints is not None and self._redundant_joints_update == "once"
+
+    def detect_redundant_kinematics(self, problem: DualProblem) -> np.ndarray:
+        """
+        Detect the redundant kinematic joint constraints of a problem built at the default state of the model,
+        which are kept in the `"once"` update mode.
+
+        Args:
+            problem: Problem built at the default state.
+
+        Returns:
+            The number of dropped constraints of each world.
+        """
+        if not self.detects_redundant_kinematics_once:
+            raise RuntimeError("The redundant kinematic joint constraints are not detected once.")
+        self._detect_redundant_rows(problem)
+        return self._redundant_joints.shifted.numpy().sum(axis=1)
 
     def finalize(
         self,
@@ -291,6 +320,51 @@ class SCCSolver:
             self._data.config = wp.array(configs, dtype=SCCConfigStruct)
         if self._config[0].unilateral_solver == "apgd":
             self._apgd = UnilateralAPGD(self)
+        sparse = problem.sparse if problem is not None else jacobians is not None
+        self._allocate_redundancy_detection(model, sparse)
+
+    def _allocate_redundancy_detection(self, model: ModelKamino, sparse: bool) -> None:
+        """Allocate the detection of redundant kinematic joint rows if enabled and the model has loops."""
+        self._redundant_joints = None
+        first = self._config[0]
+        options = ("detect_redundant_kinematics", "redundant_kinematics_pivot_threshold", "redundant_kinematics_update")
+        if any(getattr(c, name) != getattr(first, name) for c in self._config[1:] for name in options):
+            raise ValueError("All worlds must use the same SCC redundant kinematics configuration.")
+        if not first.detect_redundant_kinematics or self._bilateral_solver is None or not has_kinematic_loops(model):
+            return
+
+        self._num_kinematic_cts = model.info.num_joint_kinematic_cts
+        self._redundant_joints_update = first.redundant_kinematics_update
+        self._redundant_joints = RedundantRowShift(
+            num_worlds=self._size.num_worlds,
+            max_rows=self._size.max_of_num_kinematic_joint_cts,
+            threshold=first.redundant_kinematics_pivot_threshold,
+            check=self._redundant_joints_update == "checked",
+            sparse=sparse,
+            device=self._device,
+        )
+        state = self._data.state
+        state.kinematic_cts_offset = model.info.joint_kinematic_cts_group_offset
+        state.redundant_shifts = self._redundant_joints.shifts
+
+    def _detect_redundant_rows(self, problem: DualProblem) -> None:
+        """Detect the redundant kinematic joint rows, whose shifts the bilateral factorizations add."""
+        detection = self._redundant_joints
+        offset = self._data.state.kinematic_cts_offset
+        if problem.sparse:
+            delassus = problem.delassus
+            detection.assemble(
+                offset,
+                self._num_kinematic_cts,
+                delassus.constraint_jacobian,
+                delassus._model.info.bodies_offset,
+                delassus._model.bodies.inv_m_i,
+                delassus._data.bodies.inv_I_i,
+                problem.data.P,
+            )
+        else:
+            detection.load(problem.data.dim, offset, self._num_kinematic_cts, problem.data.D, shift_matrix=False)
+        detection.detect(reuse=self._redundant_joints_update == "checked")
 
     def _make_bilateral_solve_schedule(self, configs: list[SCCSolver.Config]) -> tuple[bool, ...]:
         """Return host-side repeated bilateral solve points for direct-block SCC."""
@@ -438,6 +512,10 @@ class SCCSolver:
         * `info.status` is overwritten wholesale at the end of every `solve()` call if info
           collection is enabled.
         """
+        # Detect the redundant joint rows again at the next solve, unless they are detected once
+        if self._redundant_joints is not None and self._redundant_joints_update != "once":
+            self._redundant_joints.reset(world_mask)
+
         if world_mask is None:
             self._data.solution.zero()
         else:
@@ -644,6 +722,8 @@ class SCCSolver:
             inputs=[self._data.status],
             device=self.device,
         )
+        if self._redundant_joints is not None and self._redundant_joints_update != "once":
+            self._detect_redundant_rows(problem)
 
         if problem.sparse:
             if self._sparse_path is None:
@@ -957,7 +1037,7 @@ class SCCSolver:
         operator = self._data.bilateral_operator
         operator.info.dim = self._data.bilateral_dim
         if isinstance(self._bilateral_solver, LDLBlockSparseSolver):
-            sparse_factor.factor_dense(self._bilateral_solver, problem, self._data.state.bilateral_preconditioner)
+            sparse_factor.factor_dense(self._bilateral_solver, problem, self._data.state)
             return
         wp.launch(
             kernel=_copy_bilateral_block,
@@ -971,6 +1051,8 @@ class SCCSolver:
                 problem.data.D,
                 operator.info.maxdim,
                 operator.info.vio,
+                self._data.state.kinematic_cts_offset,
+                self._data.state.redundant_shifts,
                 operator.mat,
                 self._data.state.bilateral_preconditioner,
             ],

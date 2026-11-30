@@ -6,11 +6,54 @@
 from __future__ import annotations
 
 from enum import IntEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import warp as wp
 
 from ..core.size import SizeKamino
+
+if TYPE_CHECKING:
+    from ..core.model import ModelKamino
+
+
+def has_kinematic_loops(model: ModelKamino) -> bool:
+    """
+    Returns whether the joints with kinematic constraints form a closed loop in any world of the model.
+
+    Without loops, each kinematic joint constrains a distinct body relative to the rest of its tree,
+    so the kinematic constraints are never redundant. Immovable bodies count as the world body.
+    """
+    if model.size.sum_of_num_joints == 0:
+        return False
+
+    # Union-find over the bodies, with one node per world for the world body and the immovable bodies
+    num_bodies = model.size.sum_of_num_bodies
+    root = list(range(num_bodies + model.size.num_worlds))
+    for bid, (wid, immovable) in enumerate(
+        zip(model.bodies.wid.numpy(), model.bodies.is_immovable.numpy(), strict=True)
+    ):
+        if immovable:
+            root[bid] = num_bodies + int(wid)
+
+    def find(node: int) -> int:
+        while root[node] != node:
+            root[node] = root[root[node]]
+            node = root[node]
+        return node
+
+    # Detect a loop when a joint connects two bodies that are already connected
+    joints = model.joints
+    for wid, bid_B, bid_F, num_cts in zip(
+        joints.wid.numpy(), joints.bid_B.numpy(), joints.bid_F.numpy(), joints.num_kinematic_cts.numpy(), strict=True
+    ):
+        if num_cts == 0:
+            continue
+        base = find(int(bid_B) if bid_B >= 0 else num_bodies + int(wid))
+        follower = find(int(bid_F) if bid_F >= 0 else num_bodies + int(wid))
+        if base == follower:
+            return True
+        root[follower] = base
+    return False
 
 
 class WarmStartMode(IntEnum):

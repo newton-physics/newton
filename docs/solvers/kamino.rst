@@ -164,16 +164,17 @@ PADMM, or an explicitly selected LLT backend. Selecting an ordering never
 silently overrides an explicit ``--bilateral-solver-type LLTBRCM`` or
 ``--linear-solver-type LLTB``.
 
-PADMM closed kinematic loops
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Closed kinematic loops
+^^^^^^^^^^^^^^^^^^^^^^
 
 Closed kinematic loops make some joint constraints redundant. By default,
 PADMM handles them with three settings of ``config.padmm``:
 
 * ``detect_redundant_kinematics`` drops the redundant kinematic joint rows of
   models with closed loops, by a pivoted Cholesky elimination of the joint
-  block, and ``reuse_redundant_kinematics_set`` repeats the elimination only
-  in the worlds where the dropped rows fail a check.
+  block. With the default ``redundant_kinematics_update="checked"``, the
+  elimination is only repeated in the worlds where the dropped rows fail a
+  check.
 * ``unpenalized_bilateral_rows`` removes the ALM penalty from the bilateral
   joint rows.
 * ``dual_residual_mode="delassus"`` measures the dual residual as the change of
@@ -193,6 +194,18 @@ elimination runs on one thread block per world, which is slow for a single
 world with thousands of kinematic joint rows. Such models can set
 ``detect_redundant_kinematics = False``, together with
 ``unpenalized_bilateral_rows = False`` if their joints are redundant.
+
+SCC also drops the redundant kinematic joint rows of models with closed loops
+from its bilateral block, with ``detect_redundant_kinematics`` of
+``config.scc``. Otherwise, their internal stress can grow without bound in the
+direct bilateral solve. SCC detects them by default with
+``redundant_kinematics_update="once"``, at the default state of the model
+when the solver is created, which costs nothing per step. The default state
+must then not be singular, e.g. with a straightened loop, and the internal
+stress can still grow near singular configurations, where
+``redundant_kinematics_update="checked"`` keeps the dropped rows valid at an
+extra cost per step. Both solvers accept the three update modes ``"once"``,
+``"checked"`` and ``"always"``.
 
 SCC unilateral subsolvers
 ^^^^^^^^^^^^^^^^^^^^^^^^^

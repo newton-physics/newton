@@ -20,6 +20,7 @@ from .kernels import (
     BILATERAL_DIAGONAL_FLOOR,
     _compact_schur_fits,
     _sync_threads,
+    redundant_row_shift,
 )
 from .projections import (
     contact_friction_normal_load as _contact_friction_normal_load,
@@ -3527,6 +3528,8 @@ def _set_sparse_bilateral_diagonal(
     bilateral_ld: wp.array[int32],
     bilateral_vio: wp.array[int32],
     problem_diag: wp.array[float32],
+    kinematic_cts_offset: wp.array[int32],
+    redundant_shifts: wp.array2d[float32],
     # Outputs:
     bilateral_D_storage: wp.array2d[float32],
     bilateral_P: wp.array[float32],
@@ -3550,10 +3553,11 @@ def _set_sparse_bilateral_diagonal(
     diag = wp.abs(problem_diag[pvio + row])
     p = wp.sqrt(1.0 / (diag + FLOAT32_EPS))
     bilateral_P[bvio + row] = p
+    shift = redundant_row_shift(wid, row, kinematic_cts_offset, redundant_shifts)
     if use_permutation:
         row = inverse_permutation[bvio + row]
     diagonal_index = bilateral_ld[wid] * row + row
-    bilateral_D[diagonal_index] = p * diag * p + float32(BILATERAL_DIAGONAL_FLOOR)
+    bilateral_D[diagonal_index] = p * diag * p + float32(BILATERAL_DIAGONAL_FLOOR) + shift
 
 
 @wp.kernel

@@ -1476,8 +1476,8 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                     lambdas[True], lambdas[False], rtol=0.0, atol=1e-3 * np.abs(lambdas[False]).max()
                 )
 
-    def test_05_reuse_redundant_kinematics_set(self):
-        """Check that reusing the dropped rows that pass the check gives the solution of the detection at every step."""
+    def test_05_redundant_kinematics_update(self):
+        """Check that reusing the dropped rows gives the solution of the detection at every step."""
         for sparse, linear_solver in (
             (False, LLTBlockedSolver),
             (False, LLTBlockedRCMSolver),
@@ -1491,46 +1491,54 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                 continue
             with self.subTest(sparse=sparse, linear_solver=linear_solver.__name__):
                 status, v_plus, lambdas, shifted = {}, {}, {}, {}
-                for reuse in (False, True):
+                for update in ("always", "checked", "once"):
                     test = make_redundant_fourbar(self.default_device, sparse, linear_solver=linear_solver)
                     config = PADMMSolver.Config(
-                        reuse_redundant_kinematics_set=reuse,
+                        redundant_kinematics_update=update,
                         max_iterations=500,
                         dual_tolerance=fourbar_dual_tolerance(sparse),
                     )
                     solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
+                    detection = solver._redundant_joints
 
-                    # The first solve detects the redundant rows, and the second one reuses them if enabled
+                    # Detect the redundant rows before or at the first solve, and reuse them at the second one
+                    if update == "once":
+                        test.build()
+                        num_dropped = solver.detect_redundant_kinematics(test.problem)
+                        np.testing.assert_array_equal(num_dropped, detection.shifted.numpy().sum(axis=1))
                     for _ in range(2):
                         test.build()
                         solver.coldstart()
                         solver.solve(problem=test.problem)
-                    status[reuse] = solver.data.status.numpy()[0].copy()
-                    v_plus[reuse] = solver.data.solution.v_plus.numpy().copy()
-                    lambdas[reuse] = solver.data.solution.lambdas.numpy().copy()
-                    shifted[reuse] = solver._redundant_joints.shifted.numpy().copy()
-                    if reuse:
-                        self.assertEqual(int(solver._redundant_joints.pivot_rows.numpy().sum()), 0)
+                    status[update] = solver.data.status.numpy()[0].copy()
+                    v_plus[update] = solver.data.solution.v_plus.numpy().copy()
+                    lambdas[update] = solver.data.solution.lambdas.numpy().copy()
+                    shifted[update] = detection.shifted.numpy().copy()
+                    if update == "checked":
+                        self.assertEqual(int(detection.pivot_rows.numpy().sum()), 0)
 
-                        # Check that a reset detects the redundant rows again
+                    # Check that a reset detects the redundant rows again, unless they are detected once
+                    if update != "always":
+                        detection.pivot_rows.zero_()
                         solver.reset()
                         test.build()
                         solver.coldstart()
                         solver.solve(problem=test.problem)
-                        self.assertGreater(int(solver._redundant_joints.pivot_rows.numpy().sum()), 0)
-                        np.testing.assert_array_equal(solver._redundant_joints.shifted.numpy(), shifted[True])
+                        detected = int(detection.pivot_rows.numpy().sum()) > 0
+                        self.assertEqual(detected, update == "checked")
+                        np.testing.assert_array_equal(detection.shifted.numpy(), shifted[update])
 
-                # Check that both detect the same rows and converge to the same solution
-                self.assertTrue(bool(status[False]["converged"]))
-                self.assertTrue(bool(status[True]["converged"]))
-                self.assertGreater(int(shifted[True].sum()), 0)
-                np.testing.assert_array_equal(shifted[True], shifted[False])
-                np.testing.assert_allclose(
-                    v_plus[True], v_plus[False], rtol=0.0, atol=1e-4 * np.abs(v_plus[False]).max()
-                )
-                np.testing.assert_allclose(
-                    lambdas[True], lambdas[False], rtol=0.0, atol=1e-4 * np.abs(lambdas[False]).max()
-                )
+                # Check that all detect the same rows and converge to the same solution
+                self.assertGreater(int(shifted["always"].sum()), 0)
+                for update in ("always", "checked", "once"):
+                    self.assertTrue(bool(status[update]["converged"]))
+                    np.testing.assert_array_equal(shifted[update], shifted["always"])
+                    np.testing.assert_allclose(
+                        v_plus[update], v_plus["always"], rtol=0.0, atol=1e-4 * np.abs(v_plus["always"]).max()
+                    )
+                    np.testing.assert_allclose(
+                        lambdas[update], lambdas["always"], rtol=0.0, atol=1e-4 * np.abs(lambdas["always"]).max()
+                    )
 
     def test_06_redundant_kinematics_detection_requires_loops(self):
         """Check that the redundant kinematics detection is only allocated for models with closed loops."""

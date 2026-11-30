@@ -1038,6 +1038,8 @@ def _assemble_sparse_bilateral_block(
             operator.info.maxdim,
             operator.info.vio,
             state.scratch,
+            state.kinematic_cts_offset,
+            state.redundant_shifts,
             matrix,
             state.bilateral_preconditioner,
             inverse if inverse is not None else operator.info.vio,
