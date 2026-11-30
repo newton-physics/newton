@@ -59,6 +59,13 @@ DEFAULT_LIMIT_V3F = wp.vec3f(FLOAT32_MAX)
 DEFAULT_LIMIT_V4F = wp.vec4f(FLOAT32_MAX)
 DEFAULT_LIMIT_V7F = vec7f(FLOAT32_MAX)
 
+JOINT_MIN_EFFECTIVE_INERTIA = wp.constant(wp.float32(1.0e-18))
+"""Lower bound on the effective inertia of joint dynamic and effort rows.
+
+It only keeps the reciprocal finite [kg·m² or kg]. It is far below any physical
+armature, damping or drive gain, so it does not change the dynamics of a row.
+"""
+
 
 ###
 # Functions - Coordinate Correction
@@ -1208,8 +1215,9 @@ def compute_and_write_joint_implicit_dynamics(
                 # With zero PD gains, tau_j_tot coincides with the command torque.
                 tau_j_tot = clamp_joint_effort_wp(tau_j_tot, model_joint_tau_j_max[dofs_offset_j])
 
-        # Enforce minimum mass to avoid division by zero
-        m_j = wp.max(1e-6, m_j)
+        # Only guard the division. The row exists because one of the terms of m_j is
+        # positive, so a larger floor would act as extra armature on light links.
+        m_j = wp.max(JOINT_MIN_EFFECTIVE_INERTIA, m_j)
         inv_m_j = 1.0 / m_j
         h_j = a_j * dq_j + dt * tau_j_tot
         dq_b_j = inv_m_j * h_j
@@ -1292,8 +1300,9 @@ def compute_and_write_joint_effort_dynamics(
         elif act_type == JointActuationType.POSITION_VELOCITY_FORCE:
             tau_j_tot += pd_tau_j_ff + k_p_j * q_j_err + k_d_j * pd_dq_j_ref
 
-        # Enforce minimum effective actuator inertia to cap compliance and avoid division by zero.
-        m_a = wp.max(1e-6, m_a)
+        # Only guard the division. The row exists because the drive gains are positive,
+        # so a larger floor would make a weak drive act like a much stiffer one.
+        m_a = wp.max(JOINT_MIN_EFFECTIVE_INERTIA, m_a)
         inv_m_a = 1.0 / m_a
         dq_b_a = inv_m_a * dt * tau_j_tot
         bound_a = dt * tau_j_max
