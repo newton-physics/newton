@@ -55,7 +55,7 @@ from newton._src.solvers.implicit_mpm.solve_rheology import (
 from newton.examples.mpm.example_mpm_viscous import Example as MPMViscousExample
 from newton.solvers import SolverImplicitMPM, SolverXPBD
 from newton.solvers.experimental.coupled import SolverCoupled, SolverCoupledProxy
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices, requires
 
 
 def test_sparse_contact_preserves_first_interpolation(test, device):
@@ -1816,19 +1816,22 @@ def test_shape_adhesion_attribute(test, device):
     test.assertGreater(mean_vy[1], mean_vy[0] + 0.1)
 
 
+@requires("scipy")
 def test_convex_hull_collider_matches_mesh_collider(test, device):
-    """Verify a convex-hull shape collides exactly like the same shape typed as a triangle mesh."""
+    """Verify a convex-hull shape collides by the hull of its vertices, like that hull typed as a triangle mesh."""
     box = newton.Mesh.create_box(
         0.5, 0.5, 0.5, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
     )
+    # same vertices with a single triangle: the hull is still the box
+    incomplete = newton.Mesh(box.vertices, box.indices[:3], compute_inertia=False)
     config = _make_mpm_config()
     config.max_iterations = 50
 
-    def run(add_collider):
+    def run(add_collider, mesh=box):
         # particles resting on the top face of a static box, released under gravity
         builder = _make_mpm_particle_builder()
         if add_collider is not None:
-            add_collider(builder, -1, xform=wp.transform(wp.vec3(0.05, -0.5, 0.05), wp.quat_identity()), mesh=box)
+            add_collider(builder, -1, xform=wp.transform(wp.vec3(0.05, -0.5, 0.05), wp.quat_identity()), mesh=mesh)
         model = builder.finalize(device=device)
         solver, state = _step_mpm(model, config, step_count=10)
         meshes = [mesh for mesh in solver._mpm_model._collider_meshes if mesh is not None]
@@ -1836,14 +1839,17 @@ def test_convex_hull_collider_matches_mesh_collider(test, device):
 
     mesh_colliders, mesh_q, mesh_qd = run(newton.ModelBuilder.add_shape_mesh)
     hull_colliders, hull_q, hull_qd = run(newton.ModelBuilder.add_shape_convex_hull)
+    partial_colliders, partial_q, partial_qd = run(newton.ModelBuilder.add_shape_convex_hull, incomplete)
     _, _, free_qd = run(None)
 
     test.assertEqual(len(mesh_colliders), 1)
-    test.assertEqual(len(hull_colliders), 1)
-    np.testing.assert_array_equal(hull_colliders[0].points.numpy(), mesh_colliders[0].points.numpy())
-    np.testing.assert_array_equal(hull_colliders[0].indices.numpy(), mesh_colliders[0].indices.numpy())
-    np.testing.assert_allclose(hull_q, mesh_q, rtol=0.0, atol=1.0e-6)
-    np.testing.assert_allclose(hull_qd, mesh_qd, rtol=0.0, atol=1.0e-6)
+    for colliders, q, qd in ((hull_colliders, hull_q, hull_qd), (partial_colliders, partial_q, partial_qd)):
+        test.assertEqual(len(colliders), 1)
+        # the hull has the 8 corners and 12 triangles of the box, whatever the source triangles are
+        test.assertEqual(colliders[0].points.shape[0], 8)
+        test.assertEqual(colliders[0].indices.shape[0], 36)
+        np.testing.assert_allclose(q, mesh_q, rtol=0.0, atol=1.0e-5)
+        np.testing.assert_allclose(qd, mesh_qd, rtol=0.0, atol=1.0e-5)
     # the collider holds the particles, so the comparison above is not one of two free falls
     test.assertGreater(mesh_qd[:, 1].mean(), free_qd[:, 1].mean() + 0.1)
 

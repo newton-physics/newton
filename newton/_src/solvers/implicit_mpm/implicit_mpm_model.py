@@ -93,6 +93,8 @@ def _get_shape_mesh(
 
     if geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH):
         src_mesh = model.shape_source[shape_id]
+        if geo_type == newton.GeoType.CONVEX_MESH:
+            src_mesh = src_mesh.compute_convex_hull()
         vertices = src_mesh.vertices * np.array(geo_scale)
         indices = src_mesh.indices
         return newton.Mesh(vertices, indices, compute_inertia=False)
