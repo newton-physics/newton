@@ -223,6 +223,10 @@ jobs:
           echo "warp-cache-key-prefix=warp-kernels-gpu-$sm-" >> "$GITHUB_OUTPUT"
           echo "driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1)" >> "$GITHUB_OUTPUT"
 
+      # Without a CUDA device the suite skips the GPU tests and still passes.
+      - name: Verify that Warp sees a CUDA device
+        run: $UV_RUN python -c "import warp as wp; assert wp.is_cuda_available(), 'Warp cannot see a CUDA device'"
+
       # Warp kernel binaries are architecture-specific, so each GPU type keeps its own cache.
       # Post-submit (push) runs start cold to catch stale-cache issues without
       # slowing the merge queue. The nightly sets install other versions than the
