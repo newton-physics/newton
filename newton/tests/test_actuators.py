@@ -5690,6 +5690,7 @@ class TestActuatorBuilder(unittest.TestCase):
         Verifies:
         - pos_indices != indices when joint_q layout differs from joint_qd
         - Correct per-DOF parameter replication across environments
+        - The shared delay buffer is as deep as the largest max_delay
         - State shapes scale with num_envs
         """
         num_envs = 3
@@ -5712,7 +5713,7 @@ class TestActuatorBuilder(unittest.TestCase):
             kp=100.0,
             kd=10.0,
             pos_index=template.joint_q_start[j1],
-            input_processors=[(InputProcessorDelay, {"delay_steps": 2})],
+            input_processors=[(InputProcessorDelay, {"delay_steps": 2, "max_delay": 10})],
         )
         template.add_actuator(
             DrivePD,
@@ -5743,10 +5744,10 @@ class TestActuatorBuilder(unittest.TestCase):
         np.testing.assert_array_almost_equal(act.drive.kd.numpy(), [10.0, 20.0] * num_envs)
 
         np.testing.assert_array_equal(_delay_of(act).delay_steps.numpy(), [2, 3] * num_envs)
-        self.assertEqual(_delay_of(act).buf_depth, 3)
+        self.assertEqual(_delay_of(act).buf_depth, 10)
 
         act_state = act.state()
-        self.assertEqual(_delay_state_of(act_state).buffer_pos.shape, (3, n))
+        self.assertEqual(_delay_state_of(act_state).buffer_pos.shape, (10, n))
         np.testing.assert_array_equal(_delay_state_of(act_state).num_pushes.numpy(), [0] * n)
 
     def test_battery_validation(self):
