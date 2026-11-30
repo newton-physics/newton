@@ -364,12 +364,21 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
                 # Anchors along X duplicate the X rows of the two ball joints
                 np.testing.assert_array_equal(shifted_rows() % 3, [0])
 
+                # Check that the detection again makes joint-property notifications not graphable
+                self.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
+
+                # Step with joint efforts, which the solver aliases and the detection must keep
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                control.joint_f.fill_(1.0)
+                solver.step(state_in, state_out, control, contacts=None, dt=1e-3)
+
                 # Anchors along Y duplicate their Y rows instead, while both X rows prevent rotations about Z
                 anchor = wp.transformf(wp.vec3f(0.0, 0.5, 0.0), wp.quat_identity(dtype=wp.float32))
                 model.joint_X_p.assign([model.joint_X_p.numpy()[0], anchor])
                 model.joint_X_c.assign([model.joint_X_c.numpy()[0], anchor])
                 solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
                 np.testing.assert_array_equal(shifted_rows() % 3, [1])
+                np.testing.assert_array_equal(control.joint_f.numpy(), 1.0)
 
     def test_shape_transform_propagates(self):
         """Shape-property notifications refresh CoM-relative geometry offsets."""

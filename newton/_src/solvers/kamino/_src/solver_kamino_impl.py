@@ -107,6 +107,14 @@ class SolverKaminoImpl(SolverBase):
     StepCallbackType = Callable[["SolverKaminoImpl", StateKamino, StateKamino, ControlKamino, ContactsKamino], None]
     """Defines the type signature for step callback functions."""
 
+    REDETECTION_FLAGS = (
+        ModelFlags.BODY_PROPERTIES
+        | ModelFlags.BODY_INERTIAL_PROPERTIES
+        | ModelFlags.JOINT_PROPERTIES
+        | ModelFlags.JOINT_DOF_PROPERTIES
+    )
+    """Model changes after which the redundant kinematic joint constraints detected once are detected again."""
+
     def __init__(
         self,
         model: ModelKamino,
@@ -851,13 +859,7 @@ class SolverKaminoImpl(SolverBase):
 
         # Detect the redundant kinematic joint constraints again if the default pose or the joint frames changed
         # NOTE: This overwrites the internal state data, which the next step reads again from its input state
-        geometry_flags = (
-            ModelFlags.BODY_PROPERTIES
-            | ModelFlags.BODY_INERTIAL_PROPERTIES
-            | ModelFlags.JOINT_PROPERTIES
-            | ModelFlags.JOINT_DOF_PROPERTIES
-        )
-        if flags & geometry_flags and self._detects_redundant_kinematics_once():
+        if flags & self.REDETECTION_FLAGS and self._detects_redundant_kinematics_once():
             with wp.ScopedDevice(self._model.device):
                 self._reset_to_default_state()
                 self._detect_redundant_kinematics()
@@ -985,6 +987,7 @@ class SolverKaminoImpl(SolverBase):
 
         # Reset the bodies, joints and constraints to their model default states
         self._reset_to_default_state()
+        self._data.joints.clear_actuation_forces()
 
         # Initialize the system Jacobians so that they may be available after reset
         # NOTE: This is not strictly necessary, but serves advanced users who may
@@ -1007,6 +1010,8 @@ class SolverKaminoImpl(SolverBase):
     def _reset_to_default_state(self):
         """
         Resets the bodies, joints and constraint info of the internal data to the model default states.
+
+        The joint actuation forces are kept, since they alias the control inputs of the last step.
         """
         # Reset all bodies to their model default states
         self._data.bodies.clear_all_wrenches()
@@ -1016,7 +1021,9 @@ class SolverKaminoImpl(SolverBase):
 
         # Reset all joints to their model default states
         self._data.joints.reset_state(q_j_0=self._model.joints.q_j_0)
-        self._data.joints.clear_all()
+        self._data.joints.clear_residuals()
+        self._data.joints.clear_constraint_reactions()
+        self._data.joints.clear_wrenches()
 
         # Reset the joint-limits interface
         self._limits.reset()
