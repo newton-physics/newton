@@ -7380,19 +7380,28 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 f"separate_worlds=False is only supported for single-world models; got world_count={model.world_count}."
             )
 
-        flex_particle_world = particle_world[self._flex_particles] if len(particle_world) else particle_world
-        self._option_world = self._resolve_option_world(model, separate_worlds, flex_particle_world)
-
-        if not separate_worlds and self._option_world == 0:
-            # The single MuJoCo world uses world 0's gravity, which kinematic bodies and static flex particles ignore.
-            kinematic = (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) != 0
-            global_dynamic = np.any((model.body_world.numpy() == -1) & ~kinematic)
-            if len(particle_world):
-                active = model.particle_flags.numpy() & int(ParticleFlags.ACTIVE) != 0
-                simulated = self._flex_particles & active & (model.particle_mass.numpy() > 0.0)
-                global_dynamic |= np.any(particle_world[simulated] == -1)
+        # Separate MuJoCo worlds map to Newton worlds by index. A single MuJoCo world simulates world 0 and
+        # global world -1, and uses world 0's options when that world owns entities.
+        self._option_world = 0
+        if not separate_worlds:
+            flex_particles = np.flatnonzero(self._flex_particles)
+            entity_world = np.concatenate((model.body_world.numpy(), particle_world[flex_particles]))
+            # Kinematic bodies and massless or inactive flex particles become static MuJoCo bodies.
+            entity_dynamic = np.concatenate(
+                (
+                    (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) == 0,
+                    (model.particle_mass.numpy()[flex_particles] > 0.0)
+                    & (model.particle_flags.numpy()[flex_particles] & int(ParticleFlags.ACTIVE) != 0),
+                )
+            )
+            self._option_world = 0 if np.any(entity_world == 0) else -1
             gravity = model.gravity.numpy()
-            if global_dynamic and not np.array_equal(gravity[0], gravity[-1]):
+            # A MuJoCo world has one gravity, so dynamic global entities must have world 0's.
+            if (
+                self._option_world == 0
+                and np.any(entity_world[entity_dynamic] == -1)
+                and not np.array_equal(gravity[0], gravity[-1])
+            ):
                 raise ValueError(
                     "SolverMuJoCo simulates the bodies and flex particles of global world -1 and world 0 in one "
                     f"MuJoCo world, which has one gravity, but got {gravity[-1]} for global world -1 and "
@@ -11991,21 +12000,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[self._actuator_dampratio],
                 device=self.model.device,
             )
-
-    @staticmethod
-    def _resolve_option_world(model: Model, separate_worlds: bool, flex_particle_world: np.ndarray) -> int:
-        """Return the Newton world whose ``WORLD``-frequency options configure MuJoCo world 0.
-
-        Separate MuJoCo worlds map to Newton worlds by index. A single MuJoCo world
-        simulates world ``0`` and global entities, so it uses world ``0`` when that
-        world owns bodies or flex particles and global world ``-1`` otherwise, such as
-        in models built without :meth:`~newton.ModelBuilder.begin_world`.
-        """
-        if separate_worlds:
-            return 0
-        if model.body_count and np.any(model.body_world.numpy() == 0):
-            return 0
-        return 0 if np.any(flex_particle_world == 0) else -1
 
     def _option_worlds(self, model: Model, separate_worlds: bool) -> np.ndarray:
         """Return the ``WORLD``-frequency entries MuJoCo reads, one per MuJoCo world."""
