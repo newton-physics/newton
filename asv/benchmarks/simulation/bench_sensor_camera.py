@@ -558,7 +558,12 @@ class SceneRig:
         light_direction = wp.vec3f(*preset.light_direction) if preset.light_direction is not None else None
         self.sensor = SensorCamera(self.model, backend=backend)
         self.sensor.create_default_light(enable_shadows=True, direction=light_direction)
-        self.sensor.assign_checkerboard_material(shape_indices=np.arange(self.model.shape_count, dtype=np.int32))
+        # Scenes whose assets author textures (the ANYmal USD) render them. The checkerboard
+        # replaces every shape's texture, so it only goes on scenes without any.
+        if not any(
+            isinstance(source, newton.Mesh) and source.texture is not None for source in self.model.shape_source
+        ):
+            self.sensor.assign_checkerboard_material(shape_indices=np.arange(self.model.shape_count, dtype=np.int32))
         self.sensor.default_render_config.render_order = render_order
         self.sensor.default_render_config.tile_width = RENDER_TILE_WIDTH
         self.sensor.default_render_config.tile_height = RENDER_TILE_HEIGHT
