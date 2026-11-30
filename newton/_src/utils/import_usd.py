@@ -38,8 +38,6 @@ from ..solvers.mujoco.enums import EqType, _ActuatorBiasType, _ActuatorDynamicsT
 from ..solvers.mujoco.equality import _add_equality_constraint, _register_equality_constraint_attributes
 from ..solvers.mujoco.utils import (
     mjc_add_equality_loop_joint,
-    mjc_add_equality_mimic,
-    mjc_polycoef_has_higher_order,
 )
 from ..usd import require_newton_usd_schemas
 from ..usd import utils as usd
@@ -108,6 +106,225 @@ class _CableAttachmentCandidate:
     target_path: str
 
 
+def _usd_render_product_resolutions(stage) -> dict[str, tuple[tuple[int, int], str, float] | None]:
+    """Map camera prim paths to the image format of the ``UsdRender.Product`` prims that render them.
+
+    Each entry holds the resolution, the ``aspectRatioConformPolicy`` and the ``pixelAspectRatio``.
+    A camera rendered by several products with different image formats maps to ``None``, since no
+    single format describes it.
+    A product inherits unauthored values from the ``UsdRender.Settings`` that lists it in
+    ``products``; values authored on the product take precedence. A resolution is never taken from
+    the schema fallback, while the policy and pixel aspect ratio fall back to the USD defaults.
+    ``UsdRender`` prims are usually grouped under ``/Render``, but any location in the stage is valid,
+    so the whole stage is scanned.
+    """
+    from pxr import Usd, UsdRender
+
+    formats: dict[str, set[tuple[tuple[int, int], str, float]]] = {}
+    render_prims = [
+        prim
+        for prim in Usd.PrimRange(stage.GetPseudoRoot())
+        if prim.IsA(UsdRender.Settings) or prim.IsA(UsdRender.Product)
+    ]
+    if not render_prims:
+        return {}
+
+    def authored(attr):
+        return attr.Get() if attr and attr.HasAuthoredValue() else None
+
+    def authored_resolution(settings_base):
+        return authored(settings_base.GetResolutionAttr())
+
+    def image_format(*settings_bases):
+        """Return the conform policy and pixel aspect ratio, from the first base that authors each."""
+        policy = next(
+            (v for b in settings_bases if (v := authored(b.GetAspectRatioConformPolicyAttr())) is not None),
+            UsdRender.Tokens.expandAperture,
+        )
+        pixel_aspect = next(
+            (v for b in settings_bases if (v := authored(b.GetPixelAspectRatioAttr())) is not None),
+            1.0,
+        )
+        return str(policy), float(pixel_aspect)
+
+    def authored_cameras(settings_base):
+        rel = settings_base.GetCameraRel()
+        return rel.GetForwardedTargets() if rel and rel.HasAuthoredTargets() else []
+
+    def add(cameras, resolution, policy, pixel_aspect):
+        if resolution is None or resolution[0] <= 0 or resolution[1] <= 0:
+            return
+        for target in cameras:
+            formats.setdefault(str(target), set()).add(((int(resolution[0]), int(resolution[1])), policy, pixel_aspect))
+
+    listed_products = set()
+    for prim in render_prims:
+        if not prim.IsA(UsdRender.Settings):
+            continue
+        settings = UsdRender.Settings(prim)
+        for product_path in settings.GetProductsRel().GetForwardedTargets():
+            product_prim = stage.GetPrimAtPath(product_path)
+            if not (product_prim and product_prim.IsA(UsdRender.Product)):
+                continue
+            listed_products.add(product_prim.GetPath())
+            product = UsdRender.Product(product_prim)
+            add(
+                authored_cameras(product) or authored_cameras(settings),
+                authored_resolution(product) or authored_resolution(settings),
+                *image_format(product, settings),
+            )
+
+    for prim in render_prims:
+        if prim.IsA(UsdRender.Product) and prim.GetPath() not in listed_products:
+            product = UsdRender.Product(prim)
+            add(authored_cameras(product), authored_resolution(product), *image_format(product))
+    return {path: next(iter(found)) if len(found) == 1 else None for path, found in formats.items()}
+
+
+def _conform_usd_aperture(
+    horizontal: float, vertical: float, resolution: tuple[int, int], policy: str, pixel_aspect: float
+) -> tuple[float, float]:
+    """Conform a USD camera aperture to an image format, following ``UsdRenderSettingsBase``.
+
+    The result maps exactly onto ``resolution`` with pixels of aspect ratio ``pixel_aspect``, except
+    for ``adjustPixelAspectRatio``, which keeps the authored aperture and lets the pixels stretch.
+    """
+    if horizontal <= 0.0 or vertical <= 0.0 or pixel_aspect <= 0.0 or policy == "adjustPixelAspectRatio":
+        return horizontal, vertical
+    target = resolution[0] * pixel_aspect / resolution[1]
+    aspect = horizontal / vertical
+    if policy == "adjustApertureWidth" or (policy == "expandAperture" and aspect < target):
+        return vertical * target, vertical
+    if policy == "cropAperture" and aspect > target:
+        return vertical * target, vertical
+    if policy in ("adjustApertureHeight", "expandAperture", "cropAperture"):
+        return horizontal, horizontal / target
+    return horizontal, vertical
+
+
+def _import_usd_cameras(
+    builder: ModelBuilder,
+    stage,
+    root_prim,
+    *,
+    ignore_paths: list[str],
+    path_body_map: dict[str, int],
+    path_body_relative_transform: dict[str, wp.transform],
+    path_camera_map: dict[str, int],
+    get_world_mat,
+    xform_cache,
+    linear_unit: float,
+    verbose: bool,
+) -> None:
+    """Add every perspective ``UsdGeom.Camera`` below ``root_prim`` as a model camera.
+
+    A camera is attached to its nearest imported rigid-body ancestor, with its pose taken relative to
+    that body's world frame (composed with the merge transform if the body was collapsed into its
+    parent). Cameras without a rigid-body ancestor are fixed in the world and use the static-shape
+    transform pipeline (``get_world_mat``), which applies the import ``xform`` and up-axis rotation.
+    Cameras below a rigid body that was not imported are skipped.
+
+    USD authors focal length and apertures in tenths of a scene unit and the clipping range in scene
+    units; both are converted to meters with ``linear_unit``. A camera rendered by a ``UsdRender.Product``
+    has its aperture conformed to that image format and takes the product's pixel aspect ratio; the
+    product's resolution itself is not stored.
+    """
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    resolutions = _usd_render_product_resolutions(stage)
+    custom_attrs = builder.get_custom_attributes_by_frequency([AttributeFrequency.CAMERA])
+    lens_unit = 0.1 * linear_unit
+
+    for prim in Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies()):
+        if not prim.IsA(UsdGeom.Camera):
+            continue
+        path = str(prim.GetPath())
+        if any(re.match(pattern, path) for pattern in ignore_paths):
+            continue
+
+        # Find the nearest rigid-body ancestor (the camera prim itself included).
+        body_path = None
+        current = prim
+        while current and current.IsValid() and not current.IsPseudoRoot():
+            current_path = str(current.GetPath())
+            if current_path in path_body_map:
+                body_path = current_path
+                break
+            if current.HasAPI(UsdPhysics.RigidBodyAPI):
+                break
+            current = current.GetParent()
+        if body_path is None and current and current.IsValid() and not current.IsPseudoRoot():
+            if verbose:
+                logger.info("Skipping camera %s below rigid body %s that was not imported.", path, current.GetPath())
+            continue
+
+        camera = UsdGeom.Camera(prim)
+        if camera.GetProjectionAttr().Get() == UsdGeom.Tokens.orthographic:
+            logger.warning("Orthographic camera %s is not supported; skipping.", path)
+            continue
+
+        body = path_body_map[body_path] if body_path is not None else -1
+        if body >= 0:
+            body_prim = stage.GetPrimAtPath(body_path)
+            body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
+            body_world_inv = wp.transform_inverse(body_world)
+            body_inv_mat = wp.transform_compose(body_world_inv.p, body_world_inv.q, wp.vec3(1.0))
+            rel_mat = body_inv_mat @ usd.get_transform_matrix(prim, local=False, xform_cache=xform_cache)
+            pos, rot, _scale = wp.transform_decompose(rel_mat)
+            camera_xform = wp.transform(pos, rot)
+            merge_xform = path_body_relative_transform.get(body_path)
+            if merge_xform is not None:
+                camera_xform = merge_xform * camera_xform
+        else:
+            pos, rot, _scale = wp.transform_decompose(get_world_mat(prim))
+            camera_xform = wp.transform(pos, rot)
+
+        clipping_attr = camera.GetClippingRangeAttr()
+        near, far = clipping_attr.Get()
+        if not clipping_attr.HasAuthoredValue():
+            # USD's schema fallback is (1, 1e6) scene units; it is kept so the camera renders as in other USD tools.
+            logger.debug("Camera %s has no authored clippingRange; using the USD fallback %s.", path, (near, far))
+        horizontal = float(camera.GetHorizontalApertureAttr().Get())
+        vertical = float(camera.GetVerticalApertureAttr().Get())
+        pixel_aspect = 1.0
+        image_format = resolutions.get(path)
+        if image_format is not None:
+            resolution, policy, product_pixel_aspect = image_format
+            horizontal, vertical = _conform_usd_aperture(horizontal, vertical, resolution, policy, product_pixel_aspect)
+            if horizontal > 0.0 and vertical > 0.0:
+                # The conformed aperture spans the product's resolution exactly, which fixes the pixel shape
+                # (also for adjustPixelAspectRatio, which stretches the pixels instead of the aperture).
+                pixel_aspect = (horizontal * resolution[1]) / (vertical * resolution[0])
+        elif path in resolutions:
+            logger.warning(
+                "Camera %s is rendered by several RenderProducts with different image formats; "
+                "keeping its authored aperture with square pixels.",
+                path,
+            )
+        try:
+            camera_id = builder.add_camera(
+                body,
+                xform=camera_xform,
+                focal_length=float(camera.GetFocalLengthAttr().Get()) * lens_unit,
+                horizontal_aperture=horizontal * lens_unit,
+                vertical_aperture=vertical * lens_unit,
+                horizontal_aperture_offset=float(camera.GetHorizontalApertureOffsetAttr().Get()) * lens_unit,
+                vertical_aperture_offset=float(camera.GetVerticalApertureOffsetAttr().Get()) * lens_unit,
+                clipping_range=(float(near) * linear_unit, float(far) * linear_unit),
+                pixel_aspect_ratio=pixel_aspect,
+                label=path,
+                custom_attributes=usd.get_custom_attribute_values(prim, custom_attrs, context={"builder": builder})
+                if custom_attrs
+                else None,
+            )
+        except ValueError as e:
+            logger.warning("Camera %s has invalid intrinsics and is skipped: %s", path, e)
+            continue
+        path_camera_map[path] = camera_id
+        if verbose:
+            logger.info("Added camera %s (body %s) with id %s.", path, body, camera_id)
+
+
 def parse_usd(
     builder: ModelBuilder,
     source: str | UsdStage,
@@ -129,6 +346,7 @@ def parse_usd(
     bodies_follow_joint_ordering: bool = True,
     skip_mesh_approximation: bool = False,
     load_sites: bool = True,
+    load_cameras: bool = True,
     load_visual_shapes: bool = True,
     load_static_visual_shapes: bool = True,
     hide_collision_shapes: bool = False,
@@ -247,6 +465,14 @@ def parse_usd(
         bodies_follow_joint_ordering: If True, the bodies are added to the builder in the same order as the joints (parent then child body). Otherwise, bodies are added in the order they appear in the USD. Default is True.
         skip_mesh_approximation: If True, mesh approximation is skipped. Otherwise, meshes are approximated according to the ``physics:approximation`` attribute defined on the UsdPhysicsMeshCollisionAPI (if it is defined), using the settings from :attr:`~newton.ModelBuilder.default_mesh_approximation_cfg`. Default is False.
         load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
+        load_cameras: If True, perspective ``UsdGeom.Camera`` prims are added as model cameras
+            (see :meth:`~newton.ModelBuilder.add_camera`), attached to their nearest imported rigid-body
+            ancestor or fixed in the world. A camera rendered by one ``UsdRender.Product`` has its aperture
+            conformed to the product's image format and takes its pixel aspect ratio (the resolution
+            itself stays with the sensor); a camera rendered by several products with different image
+            formats keeps its authored aperture with square pixels. An unauthored ``clippingRange`` uses the USD fallback of ``(1, 1000000)`` scene
+            units, a 1 m near plane in meter-scale stages. Orthographic cameras are skipped and logged.
+            Default is True.
         load_visual_shapes: If True, non-physics visual geometry is loaded. If False, visual-only shapes are ignored (sites are still controlled by ``load_sites``). Default is True.
             Also imports experimental deformable visual meshes; see :ref:`usd-deformable-visual-import`.
         load_static_visual_shapes: If True, supported visual-only geometry outside
@@ -260,12 +486,12 @@ def parse_usd(
             ``hide_collision_shapes=True`` still suppresses the VISIBLE flag for
             colliders on bodies with visual-only geometry. Default is False.
         parse_mujoco_options: Whether MuJoCo solver options from the PhysicsScene should be parsed. If False, solver options are not loaded and custom attributes retain their default values; the scene's ``mjc:flag:filterparent``, which sets ``collision_filter_parent`` on imported joints that do not author ``physics:collisionEnabled``, is then ignored as well. Default is True.
-        convert_mjc_equality_constraints: Whether MuJoCo equality schemas should be converted to Newton loop
-            joints or mimic constraints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld
-            becomes a FIXED loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds
-            and MuJoCo welds" in the articulation docs). If False, equality constraints are preserved in the
+        convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
+            Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
+            loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
+            welds" in the articulation docs). If False, they are preserved only in the
             ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-            ``model.mujoco.equality_constraint_*``.
+            ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
         mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
         schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
             Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -391,6 +617,8 @@ def parse_usd(
               - Mapping from prim path (str) of the UsdGeom to the respective shape index in :class:`~newton.ModelBuilder`
             * - ``"path_shape_scale"``
               - Mapping from prim path (str) of the UsdGeom to its respective 3D world scale
+            * - ``"path_camera_map"``
+              - Mapping from prim path (str) of an imported ``UsdGeom.Camera`` to the respective camera index in :class:`~newton.ModelBuilder`
             * - ``"path_particle_map"``
               - Mapping from an imported particle-simulation ``UsdGeom.Points`` prim path to its half-open ``(particle_start, particle_end)`` builder range
             * - ``"path_cable_map"``
@@ -580,12 +808,14 @@ def parse_usd(
 
         filtered_paths = {path for path in non_regex_ignore_paths if cuts_articulation(path)}
         if filtered_paths:
-            # PhysicsScenes are not filtered by ignore_paths, so keep the ones found outside these paths.
-            scenes = ret_dict.get(UsdPhysics.ObjectType.Scene, ((), ()))
             native_exclude_paths = [path for path in native_exclude_paths if path not in filtered_paths]
             ret_dict = usd.load_physics_from_range(stage, [root_path], native_exclude_paths)
-            ret_dict[UsdPhysics.ObjectType.Scene] = scenes
-    physics_scenes = usd._get_physics_scenes_from_results(stage, ret_dict)
+    # The parser only skips scenes below ignore paths without ".*".
+    physics_scenes = [
+        scene
+        for scene in usd._get_physics_scenes_from_results(stage, ret_dict)
+        if not any(re.match(pattern, str(scene.GetPath())) for pattern in ignore_paths)
+    ]
     physics_scene_prim = physics_scenes[0].GetPrim() if physics_scenes else None
 
     legacy_rigid_object_types = (
@@ -986,7 +1216,12 @@ def parse_usd(
         visual_shape_cfg_for_prim.is_visible = is_site or visuals.is_viewport_drawn(prim)
         material_props = visuals.get_material_props_cached(prim)
         shape_color = material_props.get("color")
-        shape_visual_kwargs = {}
+        shape_visual_kwargs: dict[str, Any] = {}
+        shape_custom_attrs = usd.get_custom_attribute_values(
+            prim, builder_custom_attr_shape, context={"builder": builder}
+        )
+        if shape_custom_attrs:
+            shape_visual_kwargs["custom_attributes"] = shape_custom_attrs
         if material_props.get("opacity") is not None:
             shape_visual_kwargs["opacity"] = material_props["opacity"]
         # A textured mesh resolves no scalar color on purpose, so the texture is not tinted;
@@ -1107,6 +1342,7 @@ def parse_usd(
                             cfg=visual_shape_cfg_for_prim,
                             color=None,
                             label=subset_path,
+                            custom_attributes=shape_custom_attrs or None,
                         )
                         path_shape_map[subset_path] = subset_shape_id
                         path_shape_scale[subset_path] = scale
@@ -2693,35 +2929,16 @@ def parse_usd(
                 # runtime enabled flag here rather than dropping the constraint.
                 eq_enabled = enabled and bool(usd.get_attribute(joint_prim, "newton:mimicEnabled", default=True))
 
-                if convert_mjc_equality_constraints:
-                    if mjc_polycoef_has_higher_order(polycoef):
-                        warnings.warn(
-                            f"Joint equality '{joint_path}' uses higher-order polycoef terms. "
-                            "They are preserved for SolverMuJoCo, but generic Newton mimic constraints use "
-                            "only coef0/coef1.",
-                            NewtonWarning,
-                            stacklevel=2,
-                        )
-                    mjc_add_equality_mimic(
-                        builder,
-                        joint1_idx,
-                        joint2_idx,
-                        polycoef,
-                        joint_path,
-                        eq_enabled,
-                        eq_custom_attrs,
-                    )
-                else:
-                    _add_equality_constraint(
-                        builder,
-                        constraint_type=EqType.JOINT,
-                        joint1=joint1_idx,
-                        joint2=joint2_idx,
-                        polycoef=polycoef,
-                        label=joint_path,
-                        enabled=eq_enabled,
-                        custom_attributes=eq_custom_attrs,
-                    )
+                _add_equality_constraint(
+                    builder,
+                    constraint_type=EqType.JOINT,
+                    joint1=joint1_idx,
+                    joint2=joint2_idx,
+                    polycoef=polycoef,
+                    label=joint_path,
+                    enabled=eq_enabled,
+                    custom_attributes=eq_custom_attrs,
+                )
 
     _parse_mjc_equality_constraints()
 
@@ -2777,6 +2994,23 @@ def parse_usd(
                 path_joint_map[path] = new_label_to_idx[old_label]
 
     initialize_free_joint_velocities()
+
+    # Cameras are imported after collapse_fixed_joints so their parent body indices are final.
+    path_camera_map: dict[str, int] = {}
+    if load_cameras and root_prim and root_prim.IsValid():
+        _import_usd_cameras(
+            builder,
+            stage,
+            root_prim,
+            ignore_paths=ignore_paths,
+            path_body_map=path_body_map,
+            path_body_relative_transform=path_body_relative_transform,
+            path_camera_map=path_camera_map,
+            get_world_mat=lambda prim: _get_prim_world_mat(prim, None, incoming_world_xform),
+            xform_cache=xform_cache,
+            linear_unit=linear_unit,
+            verbose=verbose,
+        )
 
     # Mimic constraints from PhysxMimicJointAPI (run after collapse so joint indices are final).
     # PhysxMimicJointAPI is an instance-applied schema (e.g. PhysxMimicJointAPI:rotZ)
@@ -2910,11 +3144,8 @@ def parse_usd(
 
     # Parse Newton actuator prims from the USD stage.
     from ..actuators.input_processors.base import InputProcessorBase  # noqa: PLC0415
-    from ..actuators.motor_dc import MotorDC  # noqa: PLC0415
-    from ..actuators.usd_parser import BatteryParsed, _parse_actuator_prim, parse_battery_prim  # noqa: PLC0415
+    from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
 
-    batteries: dict[str, BatteryParsed] = {}
-    battery_actuators: dict[str, list[int]] = {}
     actuator_count = 0
     add_actuator_params = set(inspect.signature(builder.add_actuator).parameters) - {"kwargs"}
     path_to_dof = {
@@ -2927,13 +3158,11 @@ def parse_usd(
         for path, idx in path_joint_map.items()
         if idx < len(builder.joint_q_start)
     }
-    for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path)):
+    # Include instance proxies so actuators under instanceable prims are imported
+    # together with the joints they drive, which the joint traversal above also reaches.
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()):
         prim_path = str(prim.GetPath())
         if any(re.match(pattern, prim_path) for pattern in ignore_paths):
-            continue
-        battery = parse_battery_prim(prim)
-        if battery is not None:
-            batteries[prim_path] = battery
             continue
         parsed = _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints)
         if parsed is None:
@@ -2961,7 +3190,6 @@ def parse_usd(
 
         input_processor_specs = []
         clamping_specs = []
-        motor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
             if issubclass(comp_class, InputProcessorBase):
                 proc_kwargs = dict(comp_kwargs)
@@ -2975,49 +3203,21 @@ def parse_usd(
                             )
                         proc_kwargs[name] = path_joint_map[path]
                 input_processor_specs.append((comp_class, proc_kwargs))
-            elif issubclass(comp_class, MotorDC):
-                motor_spec = (comp_class, dict(comp_kwargs))
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
         drive_kwargs = {name: value for name, value in parsed.drive_kwargs.items() if name not in add_actuator_params}
-        battery_path = parsed.battery_path
-        if battery_path is not None:
-            if motor_spec is None:
-                raise ValueError(
-                    f"Actuator prim {prim.GetPath()} draws from battery '{battery_path}' but has no motor; "
-                    "apply a motor schema such as NewtonDCMotorAPI"
-                )
-            motor_spec[1]["supply_from_battery"] = True
-        if motor_spec is not None:
-            motor_class, motor_kwargs = motor_spec
-            resolved_motor = motor_class.resolve_arguments(motor_kwargs)
-            motor_spec = (motor_class, {k: v for k, v in motor_kwargs.items() if k in resolved_motor})
-        actuator = builder.add_actuator(
+        builder.add_actuator(
             parsed.drive_class,
             index=dof_index,
             clamping=clamping_specs if clamping_specs else None,
             pos_index=pos_index,
             input_processors=input_processor_specs,
-            motor=motor_spec,
             **drive_kwargs,
         )
-        if battery_path is not None:
-            battery_actuators.setdefault(battery_path, []).append(actuator)
         actuator_count += 1
     if verbose and actuator_count > 0:
         logger.info("Added %s actuator(s) from USD", actuator_count)
-    for battery_path in battery_actuators.keys() - batteries.keys():
-        # A battery may sit outside root_path, e.g. shared by several robots.
-        battery = None
-        if not any(re.match(pattern, battery_path) for pattern in ignore_paths):
-            battery = parse_battery_prim(stage.GetPrimAtPath(battery_path))
-        if battery is None:
-            raise ValueError(f"Actuators reference '{battery_path}' in 'newton:supply', which is not a battery prim")
-        batteries[battery_path] = battery
-    for path, battery in batteries.items():
-        if path in battery_actuators:
-            builder.add_battery(battery.battery_class, battery_actuators[path], **battery.battery_kwargs)
 
     result = {
         "fps": stage.GetFramesPerSecond(),
@@ -3027,6 +3227,7 @@ def parse_usd(
         "path_joint_map": path_joint_map,
         "path_shape_map": path_shape_map,
         "path_shape_scale": path_shape_scale,
+        "path_camera_map": path_camera_map,
         "path_particle_map": path_particle_map,
         "mass_unit": mass_unit,
         "linear_unit": linear_unit,

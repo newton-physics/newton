@@ -971,12 +971,26 @@ self-collision, edge equality constraints (``edgeequality``), and per-flex
 contact parameters. Settings left as ``None`` are
 derived as in the table above.
 
+Set up an authored flex in this order:
+
+1. Create the Newton elements on the builder.
+2. Call ``add_flex`` with their indices. It registers the MuJoCo custom
+   attributes on the builder automatically, so
+   :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes` does not
+   need to be called first.
+3. Finalize the model.
+4. Construct :class:`~newton.solvers.SolverMuJoCo`.
+
 .. code-block:: python
 
-   from newton.solvers import mujoco
+   import newton
+   from newton.solvers import SolverMuJoCo, mujoco
+
+   builder = newton.ModelBuilder()
 
    start = builder.tri_count
    builder.add_cloth_grid(...)
+
    mujoco.add_flex(
        builder,
        triangles=range(start, builder.tri_count),
@@ -984,6 +998,9 @@ derived as in the table above.
        thickness=1.0e-3,
        selfcollide="auto",
    )
+
+   model = builder.finalize()
+   solver = SolverMuJoCo(model)
 
 When flexes are created, an ``"implicit"`` or ``"implicitfast"``
 integrator taken from the model's custom attributes or Newton's default is
@@ -1104,10 +1121,17 @@ full list of allowed pairs using at most 32 such rules. It is guaranteed to
 find an exact result for up to 33 selected shapes and often handles much larger
 models whose collision groups have a regular structure.
 
-If the rules do not fit in 32 bits, the solver uses the established legacy
-graph-color approximation, which may allow extra contacts. Finding an exact
-result requires checking every shape pair, so models above 256 selected shapes
-or 1,024 explicit excluded pairs skip directly to that fallback.
+Finding that result requires checking every shape pair, so models above 256
+selected shapes or 1,024 explicit excluded pairs skip this search. When the
+search is skipped or its rules do not fit in 32 bits, the solver encodes the
+collision groups alone and relies on body-wide excludes for the excluded pairs.
+The groups take one bit per positive group with more than one shape, or
+``ceil(log2(n))`` bits for ``n`` negative groups if that is more, because the
+negative groups reuse the bits of the positive groups. One more bit is shared
+by all single-shape positive groups if there is a negative group. If they need
+more than 32 bits, leave no bit for flexes, or an excluded pair between two
+bodies is not covered by an exclude, the solver uses the established legacy
+graph-color approximation, which may allow extra contacts.
 
 .. _mujoco-margin-gap-mapping:
 
@@ -1455,7 +1479,10 @@ is the body of
 :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`
 itself.
 See :doc:`/concepts/custom_attributes` for how Newton's
-custom-attribute system works in general.
+custom-attribute system works in general. Source body and shape provenance
+is also recorded in ``model.mujoco.body_label`` and ``model.mujoco.shape_label``
+(unsanitized MJCF ``name`` attributes for bodies, geoms, and sites, or ``""``
+when unnamed; USD prim paths for USD imports).
 
 **Direct mapping to Newton built-ins.** Some MuJoCo-specific
 attributes are mapped onto Newton's built-in properties during import

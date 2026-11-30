@@ -289,7 +289,7 @@ class SolverKaminoImpl(SolverBase):
                 solver=None if uses_lox or uses_dense_scc else linear_solver_type,
                 solver_kwargs=None if uses_lox or uses_dense_scc else linear_solver_kwargs,
                 sparse=self._config.sparse_dynamics,
-                decouple_joint_dynamics=self._config.dynamics_solver == "padmm",
+                decouple_joint_dynamics=self._config.dynamics_solver in ("padmm", "scc"),
             )
 
         # Allocate the impulses that act on the bodies, and the impulses of the original rows,
@@ -755,7 +755,9 @@ class SolverKaminoImpl(SolverBase):
             )
 
         # Fill/reset remaining state components based on body poses and velocities
-        reset_joints_state_from_bodies_state(self._model, state, world_mask)
+        reset_joints_state_from_bodies_state(
+            self._model, state, world_mask, rotation_correction=self._rotation_correction
+        )
         reset_body_wrenches(self._model, state, world_mask)
 
         # Reset solver internals
