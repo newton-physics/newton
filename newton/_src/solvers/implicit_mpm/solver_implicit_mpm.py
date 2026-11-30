@@ -5637,7 +5637,7 @@ def _select_mpm_backward_collider_motion_kernel(
         out_body_q_prev[body] = body_q[body]
     else:
         out_body_qd[body] = wp.spatial_vector()
-        if body_q_prev:
+        if body_q_prev and body < body_q_prev.shape[0]:
             out_body_q_prev[body] = body_q_prev[body]
         else:
             out_body_q_prev[body] = body_q[body]
