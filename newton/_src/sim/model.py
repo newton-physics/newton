@@ -370,8 +370,6 @@ class Model:
         """Attribute frequency follows the number of tetrahedra (see :attr:`~newton.Model.tet_count`)."""
         SPRING = 13
         """Attribute frequency follows the number of springs (see :attr:`~newton.Model.spring_count`)."""
-        CONSTRAINT_MIMIC = 14
-        """Attribute frequency follows the number of mimic constraints (see :attr:`~newton.Model.constraint_mimic_count`)."""
         WORLD = 15
         """Attribute frequency follows the number of worlds plus the global world.
 
@@ -413,6 +411,8 @@ class Model:
         """Experimental frequency for recorded deformable volumes (see :attr:`~newton.Model.volume_count`)."""
         ACTUATOR = 26
         """Attribute frequency follows the number of actuators (see :attr:`~newton.Model.actuator_count`)."""
+        CAMERA = 27
+        """Attribute frequency follows the number of model cameras (see :attr:`~newton.Model.camera_count`)."""
 
     @dataclass(frozen=True)
     class AttributeSpec:
@@ -488,6 +488,16 @@ class Model:
         "gravity": AttributeSpec(
             AttributeFrequency.WORLD, compaction_policy="passthrough", update_flags=ModelFlags.MODEL_PROPERTIES
         ),
+        "camera_label": AttributeSpec(AttributeFrequency.CAMERA),
+        "camera_world": AttributeSpec(AttributeFrequency.CAMERA, references=AttributeFrequency.WORLD),
+        "camera_body": AttributeSpec(AttributeFrequency.CAMERA, references=AttributeFrequency.BODY),
+        "camera_transform": AttributeSpec(AttributeFrequency.CAMERA),
+        "camera_lens_type": AttributeSpec(AttributeFrequency.CAMERA),
+        "camera_focal_length": AttributeSpec(AttributeFrequency.CAMERA),
+        "camera_aperture": AttributeSpec(AttributeFrequency.CAMERA),
+        "camera_aperture_offset": AttributeSpec(AttributeFrequency.CAMERA),
+        "camera_clipping_range": AttributeSpec(AttributeFrequency.CAMERA),
+        "camera_pixel_aspect_ratio": AttributeSpec(AttributeFrequency.CAMERA),
         "tendon_label": AttributeSpec(AttributeFrequency.TENDON),
         "tendon_world": AttributeSpec(AttributeFrequency.TENDON, references=AttributeFrequency.WORLD),
         "tendon_start": AttributeSpec(
@@ -811,7 +821,7 @@ class Model:
         "joint_velocity_limit": AttributeSpec(
             AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
-        # articulations and deprecated mimic constraints
+        # articulations
         "articulation_start": AttributeSpec(
             AttributeFrequency.ARTICULATION,
             references=AttributeFrequency.JOINT,
@@ -880,28 +890,6 @@ class Model:
         "volume_tet_end": AttributeSpec(
             AttributeFrequency.VOLUME, references=AttributeFrequency.TETRAHEDRON, compaction_policy="end"
         ),
-        "constraint_mimic_joint0": AttributeSpec(
-            AttributeFrequency.CONSTRAINT_MIMIC,
-            references=AttributeFrequency.JOINT,
-        ),
-        "constraint_mimic_joint1": AttributeSpec(
-            AttributeFrequency.CONSTRAINT_MIMIC,
-            references=AttributeFrequency.JOINT,
-        ),
-        "constraint_mimic_coef0": AttributeSpec(
-            AttributeFrequency.CONSTRAINT_MIMIC, update_flags=ModelFlags.CONSTRAINT_PROPERTIES
-        ),
-        "constraint_mimic_coef1": AttributeSpec(
-            AttributeFrequency.CONSTRAINT_MIMIC, update_flags=ModelFlags.CONSTRAINT_PROPERTIES
-        ),
-        "constraint_mimic_enabled": AttributeSpec(
-            AttributeFrequency.CONSTRAINT_MIMIC, update_flags=ModelFlags.CONSTRAINT_PROPERTIES
-        ),
-        "constraint_mimic_label": AttributeSpec(AttributeFrequency.CONSTRAINT_MIMIC),
-        "constraint_mimic_world": AttributeSpec(
-            AttributeFrequency.CONSTRAINT_MIMIC,
-            references=AttributeFrequency.WORLD,
-        ),
     }
 
     _ATTRIBUTE_FREQUENCY_COUNT_ATTRS: ClassVar[dict[AttributeFrequency, str]] = {
@@ -918,9 +906,9 @@ class Model:
         AttributeFrequency.TETRAHEDRON: "tet_count",
         AttributeFrequency.SPRING: "spring_count",
         AttributeFrequency.TENDON: "tendon_count",
+        AttributeFrequency.CAMERA: "camera_count",
         AttributeFrequency.TENDON_GUIDE: "tendon_guide_count",
         AttributeFrequency.TENDON_SEGMENT: "tendon_segment_count",
-        AttributeFrequency.CONSTRAINT_MIMIC: "constraint_mimic_count",
         AttributeFrequency.WORLD: "world_count",
         AttributeFrequency.ATTACHMENT_PARTICLE_BODY: "attachment_particle_body_count",
         AttributeFrequency.ACTUATOR: "actuator_count",
@@ -1319,6 +1307,39 @@ class Model:
         """Particle spring activation [dimensionless], shape [spring_count], float."""
         self.spring_constraint_lambdas: wp.array[wp.float32] | None = None
         """Lagrange multipliers for spring constraints (internal use)."""
+
+        # cameras
+        self.camera_count: int = 0
+        """Number of model cameras."""
+        self.camera_label: list[str] = []
+        """Camera labels, shape (camera_count,)."""
+        self.camera_world: wp.array[wp.int32] | None = None
+        """Owning world of each camera, shape [camera_count], int. ``-1`` is the global world;
+        a global camera is rendered once in every world, just as global shapes appear in every world."""
+        self.camera_body: wp.array[wp.int32] | None = None
+        """Parent body of each camera, shape [camera_count], int. ``-1`` means the camera is fixed."""
+        self.camera_transform: wp.array[wp.transformf] | None = None
+        """Camera frame relative to its parent body, or its world pose for fixed cameras [m, unitless quaternion],
+        shape [camera_count], transform. The camera looks along its local -Z axis with +Y up."""
+        self.camera_lens_type: wp.array[wp.int32] | None = None
+        """Lens type of each camera (:class:`~newton.CameraLensType`), shape [camera_count], int."""
+        self.camera_focal_length: wp.array[wp.float32] | None = None
+        """Focal length of each pinhole camera [m], shape [camera_count], float."""
+        self.camera_aperture: wp.array[wp.vec2f] | None = None
+        """Horizontal and vertical aperture (sensor size) of each pinhole camera [m], shape [camera_count], vec2.
+        A zero component is derived from the rendered image aspect ratio. When both are set and the image
+        aspect ratio differs, the aperture is expanded to it, like USD's default ``expandAperture`` policy.
+        Both use the pixel shape in :attr:`camera_pixel_aspect_ratio`."""
+        self.camera_aperture_offset: wp.array[wp.vec2f] | None = None
+        """Horizontal and vertical principal-point offset of each pinhole camera [m], shape [camera_count], vec2."""
+        self.camera_clipping_range: wp.array[wp.vec2f] | None = None
+        """Near and far clip distance of each camera [m], shape [camera_count], vec2. For ``PINHOLE`` cameras
+        they are depths along the camera's -Z axis (planar clipping, as in USD and MJCF) for rays projected from
+        the camera's intrinsics, and distances along each ray for rays a sensor gives the camera explicitly."""
+        self.camera_pixel_aspect_ratio: wp.array[wp.float32] | None = None
+        """Pixel width over pixel height of each pinhole camera [unitless], shape [camera_count], float.
+        ``1`` means square pixels. The image resolution is not part of the camera; the sensor that renders it
+        chooses it."""
 
         # tendons (cable-driven mechanisms)
         self.tendon_count: int = 0
@@ -1846,49 +1867,6 @@ class Model:
         world ``0`` also in models built without explicit worlds.
         """
 
-        self.constraint_mimic_joint0: wp.array[wp.int32] | None = None
-        """Follower indices for sparse mimic constraints, shape [constraint_mimic_count], int.
-
-        .. deprecated:: 1.7
-            Use :attr:`joint_mimic_joint` and :meth:`ModelBuilder.set_joint_mimic` instead.
-        """
-        self.constraint_mimic_joint1: wp.array[wp.int32] | None = None
-        """Reference indices for sparse mimic constraints, shape [constraint_mimic_count], int.
-
-        .. deprecated:: 1.7
-            Use :attr:`joint_mimic_joint` and :meth:`ModelBuilder.set_joint_mimic` instead.
-        """
-        self.constraint_mimic_coef0: wp.array[wp.float32] | None = None
-        """Offset coefficients for sparse mimic constraints, shape [constraint_mimic_count], float.
-
-        .. deprecated:: 1.7
-            Use :attr:`joint_mimic_coeffs` and :meth:`ModelBuilder.set_joint_mimic` instead.
-        """
-        self.constraint_mimic_coef1: wp.array[wp.float32] | None = None
-        """Multiplier coefficients for sparse mimic constraints, shape [constraint_mimic_count], float.
-
-        .. deprecated:: 1.7
-            Use :attr:`joint_mimic_coeffs` and :meth:`ModelBuilder.set_joint_mimic` instead.
-        """
-        self.constraint_mimic_enabled: wp.array[wp.bool] | None = None
-        """Active flags for sparse mimic constraints, shape [constraint_mimic_count], bool.
-
-        .. deprecated:: 1.7
-            Use :meth:`ModelBuilder.set_joint_mimic` to configure joint-owned mimic metadata instead.
-        """
-        self.constraint_mimic_label: list[str] = []
-        """Sparse mimic constraint labels, shape [constraint_mimic_count], str.
-
-        .. deprecated:: 1.7
-            Use :meth:`ModelBuilder.set_joint_mimic` to configure joint-owned mimic metadata instead.
-        """
-        self.constraint_mimic_world: wp.array[wp.int32] | None = None
-        """World indices for sparse mimic constraints, shape [constraint_mimic_count], int.
-
-        .. deprecated:: 1.7
-            Use :meth:`ModelBuilder.set_joint_mimic` to configure joint-owned mimic metadata instead.
-        """
-
         self.particle_count: int = 0
         """Total number of particles in the system."""
         self.body_count: int = 0
@@ -1927,12 +1905,6 @@ class Model:
         """Total number of position degrees of freedom of all joints."""
         self.joint_constraint_count: int = 0
         """Total number of joint constraints of all joints."""
-        self.constraint_mimic_count: int = 0
-        """Total number of sparse mimic constraints in the system.
-
-        .. deprecated:: 1.7
-            Use :attr:`joint_mimic_joint` to identify joints with joint-owned mimic metadata instead.
-        """
 
         # indices of particles sharing the same color
         self.particle_color_groups: list[wp.array[wp.int32]] = []
@@ -2143,7 +2115,6 @@ class Model:
         "joint_coord": AttributeFrequency.JOINT_COORD,
         "joint_constraint": AttributeFrequency.JOINT_CONSTRAINT,
         "articulation": AttributeFrequency.ARTICULATION,
-        "constraint_mimic": AttributeFrequency.CONSTRAINT_MIMIC,
         "particle": AttributeFrequency.PARTICLE,
         "edge": AttributeFrequency.EDGE,
         "triangle": AttributeFrequency.TRIANGLE,

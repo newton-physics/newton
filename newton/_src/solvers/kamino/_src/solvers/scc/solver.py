@@ -26,6 +26,7 @@ from ...linalg import (
     RedundantRowShift,
 )
 from ...linalg.core import validate_dense_matrix_shape
+from ...utils.graph import connected_component_labels
 from ..common import (
     WarmStartMode,
     apply_dual_preconditioner_to_solution,
@@ -147,6 +148,7 @@ class SCCSolver:
         self._num_joints: int = 0
         self._bounded_topology_inputs: list[wp.array[wp.int32]] = []
         self._body_inv_mass: wp.array[wp.float32] | None = None
+        self._body_color_nodes: wp.array[wp.int32] | None = None
         self._redundant_joints: RedundantRowShift | None = None
         self._redundant_joints_update: str | None = None
         self._num_kinematic_cts: wp.array[wp.int32] | None = None
@@ -271,6 +273,7 @@ class SCCSolver:
         self._use_schur_complement = schur_modes[0]
         if any(mode != self._use_schur_complement for mode in schur_modes[1:]):
             raise ValueError("All worlds must use the same SCC Schur-complement configuration.")
+        self._body_color_nodes = self._make_body_color_nodes(model)
         self._warmstart = warmstart
         self._collect_info = collect_info
         self._max_alternating_iterations = max(c.max_alternating_iterations for c in self._config)
@@ -303,6 +306,7 @@ class SCCSolver:
             limits=limits,
             contacts=contacts,
             jacobians=jacobians,
+            body_color_nodes=self._body_color_nodes,
             bilateral_solver=self._bilateral_solver,
             use_schur_complement=self._use_schur_complement,
             max_alternating_iterations=self._max_alternating_iterations,
@@ -378,6 +382,29 @@ class SCCSolver:
         else:
             detection.load(problem.data.dim, offset, self._num_kinematic_cts, problem.data.D, shift_matrix=False)
         detection.detect(reuse=self._redundant_joints_update == "checked")
+
+    def _make_body_color_nodes(self, model: ModelKamino) -> wp.array[wp.int32]:
+        """Map each body to the graph node that inequality coloring separates.
+
+        A colored sweep applies one velocity update per color, so same-color
+        inequalities must not couple. Body coloring ensures that for the
+        Delassus matrix. The bilateral Schur complement also couples every pair
+        of bodies joined through eliminated joint rows, so the Schur path maps
+        each such component to one node, its lowest body index. Immovable
+        bodies couple nothing and do not join components.
+        """
+        num_bodies = max(1, self._size.sum_of_num_bodies)
+        if self._use_schur_complement and self._num_joints > 0:
+            bilateral_cts = model.joints.num_kinematic_cts.numpy() + model.joints.num_dynamic_cts.numpy()
+            bid_B = model.joints.bid_B.numpy()
+            bid_F = model.joints.bid_F.numpy()
+            immovable = model.bodies.is_immovable.numpy() != 0
+            joined = (bilateral_cts > 0) & (bid_B >= 0) & (bid_F >= 0)
+            joined[joined] &= ~immovable[bid_B[joined]] & ~immovable[bid_F[joined]]
+            nodes = connected_component_labels(num_bodies, bid_B[joined], bid_F[joined])
+        else:
+            nodes = np.arange(num_bodies, dtype=np.int32)
+        return wp.array(nodes, dtype=wp.int32, device=self._device)
 
     def _make_bilateral_solve_schedule(self, configs: list[SCCSolver.Config]) -> tuple[bool, ...]:
         """Return host-side repeated bilateral solve points for direct-block SCC."""
@@ -620,7 +647,10 @@ class SCCSolver:
         enable_adaptive: bool,
         D: wp.array2d[float32] | None = None,
     ) -> None:
-        """Launch dense colored PGS on ``D`` (default: the problem's Delassus matrix)."""
+        """Launch dense colored PGS on ``D`` (default: the problem's Delassus matrix).
+
+        The friction load always reads the unprojected Delassus diagonal.
+        """
         state = self._data.state
         threads_per_world = 64 if self.device.is_cuda else 1
         wp.launch(
@@ -642,6 +672,7 @@ class SCCSolver:
                 problem.data.bound_lower,
                 problem.data.bound_upper,
                 problem.data.D if D is None else D,
+                problem.data.D,
                 problem.data.P,
                 problem.data.v_b_friction,
                 block_iteration,
@@ -955,6 +986,7 @@ class SCCSolver:
                 problem.data.nc,
                 problem.data.iio,
                 state.inequality_bodies,
+                self._body_color_nodes,
                 state.inequality_body_color_masks,
                 state.inequality_colors,
                 state.inequality_num_colors,
