@@ -720,13 +720,13 @@ class ModelKamino:
                     shape=self.size.sum_of_num_kinematic_joint_cts, dtype=wp.float32, requires_grad=requires_grad
                 ),
                 lambda_dyn_j=wp.zeros(
-                    shape=self.size.sum_of_num_dynamic_joint_cts, dtype=wp.float32, requires_grad=requires_grad
+                    shape=self.size.sum_of_num_joint_dofs, dtype=wp.float32, requires_grad=requires_grad
                 ),
                 lambda_f_j=wp.zeros(
-                    shape=self.size.sum_of_num_friction_joint_cts, dtype=wp.float32, requires_grad=requires_grad
+                    shape=self.size.sum_of_num_joint_dofs, dtype=wp.float32, requires_grad=requires_grad
                 ),
                 lambda_tau_j=wp.zeros(
-                    shape=self.size.sum_of_num_effort_joint_cts, dtype=wp.float32, requires_grad=requires_grad
+                    shape=self.size.sum_of_num_joint_dofs, dtype=wp.float32, requires_grad=requires_grad
                 ),
             )
 
