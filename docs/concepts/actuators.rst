@@ -968,8 +968,7 @@ USD
 the `newton-usd-schemas <https://github.com/newton-physics/newton-usd-schemas>`__
 package. These become external actuators in ``model.actuators`` after
 finalization and require explicit stepping before the physics solver, as
-shown in `Usage`_. Imported batteries must also be stepped after
-the actuators. Standard USD joint drives instead run inside ``solver.step()``;
+shown in `Usage`_. Standard USD joint drives instead run inside ``solver.step()``;
 see :ref:`the stepping guidance above <actuator-stepping>`.
 
 Each applied API schema becomes one component:
@@ -980,29 +979,20 @@ Each applied API schema becomes one component:
    * - USD
      - Newton
    * - ``NewtonPDControlAPI``, ``NewtonPIDControlAPI``, ``NewtonNeuralControlAPI``
-     - :class:`DrivePD`, :class:`DrivePID`, a neural drive; ``newton:outputSpace``
-       sets ``output_space``
+     - :class:`DrivePD`, :class:`DrivePID`, a neural drive
    * - ``NewtonMaxEffortClampingAPI``, ``NewtonDCMotorClampingAPI``,
        ``NewtonPositionBasedClampingAPI``
      - :class:`ClampingMaxEffort`, :class:`ClampingDCMotor`,
        :class:`ClampingPositionBased`
-   * - ``NewtonCurrentDutyClampingAPI``
-     - :class:`ClampingCurrentDuty`
-   * - ``NewtonDCMotorAPI``
-     - :class:`MotorDC`
-   * - ``NewtonActuatorDelayAPI``, ``NewtonActuatorEncoderAPI`` with ``newton:outputJoint``
-     - :class:`InputProcessorDelay`, :class:`InputProcessorEncoder`
-   * - A ``NewtonConstantResistanceBattery`` prim, targeted by the actuator's
-       ``newton:supply`` relationship
-     - :class:`BatteryConstantResistance`, added with
-       :meth:`~newton.ModelBuilder.add_battery`
+   * - ``NewtonActuatorDelayAPI``
+     - :class:`InputProcessorDelay`
 
-A clamping schema's ``newton:inputSpace`` must be the space its class bounds
-(``"effort"``, or ``"duty"`` for ``NewtonCurrentDutyClampingAPI``), and the
-import raises ``ValueError`` otherwise.
+Motors, batteries, duty drives and clamps, and encoders have no USD schema
+yet; add them with :meth:`~newton.ModelBuilder.add_actuator` and
+:meth:`~newton.ModelBuilder.add_battery`.
 
-:func:`parse_actuator_prim` and :func:`parse_battery_prim` return the parsed
-classes and arguments without building a model.  Register further schemas
+:func:`parse_actuator_prim` returns the parsed classes and arguments without
+building a model.  Register further schemas
 with :func:`register_actuator_component`.
 
 Customization

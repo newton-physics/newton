@@ -49,7 +49,6 @@ from newton.actuators import (
     JointSpaceResponse,
     MotorDC,
     parse_actuator_prim,
-    parse_battery_prim,
 )
 from newton.selection import ArticulationView
 from newton.tests.unittest_utils import MUJOCO_MODULES, get_test_devices, has_module, requires
@@ -5558,7 +5557,7 @@ class TestActuatorBuilder(unittest.TestCase):
 
     @requires("pxr.Usd", "newton_usd_schemas")
     def test_from_usd_instanceable(self):
-        """Actuators and batteries under instanceable prims import like the uninstanced asset."""
+        """Actuators under instanceable prims import like the uninstanced asset."""
         from pxr import UsdPhysics
 
         test_dir = os.path.join(os.path.dirname(__file__), "assets")
@@ -5589,19 +5588,12 @@ class TestActuatorBuilder(unittest.TestCase):
                     self.assertIn(dof, range(dof_start[i], dof_start[i + 1]), label)
                 robot_dofs.append([dof - dof_start[i] for dof in dofs])
             self.assertEqual(robot_dofs[0], robot_dofs[1])
-            model = builder.finalize()
-            batteries = [
-                (battery.num_batteries, battery.actuator_start.numpy().tolist(), battery.actuators.numpy().tolist())
-                for battery in model.batteries
-            ]
-            return result["actuator_count"], builder.joint_count, robot_dofs, batteries
+            builder.finalize()
+            return result["actuator_count"], builder.joint_count, robot_dofs
 
-        for asset, actuator_count, battery_count in (("actuator_test.usda", 4, 0), ("actuator_bam_test.usda", 6, 2)):
-            with self.subTest(asset=asset):
-                expected = load(asset, instanceable=False)
-                self.assertEqual(expected[0], actuator_count)
-                self.assertEqual(sum(num_batteries for num_batteries, _, _ in expected[3]), battery_count)
-                self.assertEqual(load(asset, instanceable=True), expected)
+        expected = load("actuator_test.usda", instanceable=False)
+        self.assertEqual(expected[0], 4)
+        self.assertEqual(load("actuator_test.usda", instanceable=True), expected)
 
     @requires("pxr.Usd")
     def test_from_usd_schema_plugin_not_loaded(self):
@@ -5853,83 +5845,6 @@ class TestActuatorBuilder(unittest.TestCase):
                 source.get_attribute_frequency(name)
 
     @requires("pxr.Usd")
-    def test_motor_from_usd(self):
-        """Servos with a DC motor, a delay, backlash and a battery, loaded from USD and replicated.
-
-        The asset has three servos with PD control for a duty cycle
-        of ``0.5 * error``, current and duty limits, a DC motor and a 2-step
-        delay:
-          knee_actuator: backlash hinge in series, draws from Battery
-          ankle_actuator: draws from Battery
-          toe_actuator: fixed supply_voltage = 5 V, max duty 0.5
-        The motor, processor and battery tokens may have no registered USD
-        schema, so they must be found next to the registered schemas. The
-        knee is its own actuator group because of its encoder and
-        reads ``q_knee + q_backlash``. Battery has no ``newton:minVoltage``,
-        and SpareBattery has no actuators, so it is not imported.
-        """
-        usd_path = os.path.join(os.path.dirname(__file__), "assets", "actuator_bam_test.usda")
-        stage = Usd.Stage.Open(usd_path)
-        battery = parse_battery_prim(stage.GetPrimAtPath("/World/Robot/Battery"))
-        self.assertIs(battery.battery_class, BatteryConstantResistance)
-        self.assertEqual(battery.battery_kwargs, {"nominal_voltage": 6.0, "resistance": 0.5})
-        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        parse_usd(template, stage)
-        builder = newton.ModelBuilder()
-        builder.replicate(template, 2)
-        model = builder.finalize()
-
-        ankle_and_toe = next(
-            a for a in model.actuators if not any(isinstance(p, InputProcessorEncoder) for p in a.input_processors)
-        )
-        limiter = next(c for c in ankle_and_toe.clamping if isinstance(c, ClampingCurrentDuty))
-        np.testing.assert_allclose(limiter.kt_estimate.numpy(), [0.0, 0.8, 0.0, 0.8])
-        np.testing.assert_allclose(limiter.resistance_estimate.numpy(), [0.0, 3.0, 0.0, 3.0])
-        np.testing.assert_allclose(limiter.max_duty.numpy(), [1.0, 0.5, 1.0, 0.5])
-        np.testing.assert_allclose(ankle_and_toe.motor.kt.numpy(), [0.6] * 4)
-        np.testing.assert_allclose(ankle_and_toe.motor.resistance.numpy(), [2.0] * 4)
-        self.assertEqual(len(model.actuators), 2)
-        (batteries,) = model.batteries
-        np.testing.assert_array_equal(batteries.actuator_start.numpy(), [0, 2, 4])
-        np.testing.assert_array_equal(batteries.actuators.numpy(), [0, 1, 3, 4])
-        np.testing.assert_array_equal(batteries.world.numpy(), [0, 1])
-
-        knee, backlash, ankle, toe = (
-            template.joint_q_start[template.joint_label.index(f"/World/Robot/{name}")]
-            for name in ("knee", "knee_backlash", "ankle", "toe")
-        )
-        coords = template.joint_coord_count
-        q = np.zeros(model.joint_coord_count, dtype=np.float32)
-        q[[knee, backlash, ankle, toe]] = [0.3, 0.015, -0.1, 0.2]
-        q[[knee + coords, backlash + coords, ankle + coords, toe + coords]] = [-0.2, -0.017, 0.4, -0.3]
-        measured = np.array([[q[knee + c] + q[backlash + c], q[ankle + c], q[toe + c]] for c in (0, coords)]).ravel()
-        supply = np.tile([6.0, 6.0, 5.0], 2)
-        dof = _actuator_dofs(model)
-        state = model.state()
-        control = model.control()
-        state.joint_q.assign(q)
-
-        targets = [0.1, -0.3, 0.6, -0.5, 0.9, -0.1, 0.4, -0.6]
-        states = [(actuator, actuator.state(), actuator.state()) for actuator in model.actuators]
-        for step, target in enumerate(targets):
-            control.joint_target_q.fill_(target)
-            control.joint_f.zero_()
-            for actuator, current, nxt in states:
-                actuator.step(state, control, current, nxt, dt=0.01)
-            states = [(actuator, nxt, current) for actuator, current, nxt in states]
-
-            current_window = np.tile([2.0, 2.0, 3.0], 2) / supply
-            duty = np.clip(0.5 * (targets[max(step - 2, 0)] - measured), -current_window, current_window)
-            max_duty = np.tile([1.0, 1.0, 0.5], 2)
-            duty = np.clip(duty, -max_duty, max_duty)
-            expected = 0.6 * supply * duty / 2.0
-            np.testing.assert_allclose(control.joint_f.numpy()[dof], expected, rtol=1e-5, err_msg=f"step {step}")
-
-            batteries.step(control)
-            drawn = (duty * supply * duty / 2.0).reshape(2, 3)[:, :2].sum(axis=1)
-            supply = np.ravel([[6.0 - 0.5 * max(i, 0.0)] * 2 + [5.0] for i in drawn])
-
-    @requires("pxr.Usd")
     def test_usd_unknown_actuator_schema_warns(self):
         """An unknown Newton actuator API token warns; registered tokens and their bases do not."""
         stage = Usd.Stage.CreateInMemory()
@@ -5956,38 +5871,6 @@ def Xform "World"
         messages = [str(w.message) for w in caught if "actuator schema" in str(w.message)]
         self.assertEqual(len(messages), 1)
         self.assertIn("NewtonFooAPI", messages[0])
-
-    @requires("pxr.Usd")
-    def test_usd_clamping_input_space(self):
-        """Accept a newton:inputSpace equal to the space the clamp bounds and reject any other."""
-        for input_space, valid in (("effort", True), ("duty", False)):
-            with self.subTest(input_space=input_space):
-                stage = Usd.Stage.CreateInMemory()
-                stage.GetRootLayer().ImportFromString(
-                    f"""#usda 1.0
-def Xform "World"
-{{
-    def PhysicsRevoluteJoint "Joint"
-    {{
-    }}
-    def NewtonActuator "Actuator" (
-        prepend apiSchemas = ["NewtonPDControlAPI", "NewtonMaxEffortClampingAPI"]
-    )
-    {{
-        rel newton:targets = </World/Joint>
-        uniform token newton:inputSpace = "{input_space}"
-        float newton:maxEffort = 5.0
-    }}
-}}
-"""
-                )
-                prim = stage.GetPrimAtPath("/World/Actuator")
-                if valid:
-                    parsed = parse_actuator_prim(prim)
-                    self.assertEqual(parsed.component_specs, [(ClampingMaxEffort, {"max_effort": 5.0})])
-                else:
-                    with self.assertRaisesRegex(ValueError, "newton:inputSpace 'duty'"):
-                        parse_actuator_prim(prim)
 
 
 # ---------------------------------------------------------------------------
