@@ -28,9 +28,9 @@ class _ClassDocumenter(ClassDocumenter):
         ]
 
     def _is_deprecated_alias(self, name: str) -> bool:
-        """Return whether *name* is a deprecated alias in the documented class, which the API pages omit."""
+        """Return whether *name* is a public alias of a private class, which the API pages omit."""
         raw = getattr(self.object, "__dict__", {}).get(name)
-        return type(raw).__name__ == "DeprecatedAlias" or getattr(raw, "_newton_deprecated_alias", False) is True
+        return isinstance(raw, type) and raw.__name__.startswith("_") and not name.startswith("_")
 
 
 def _should_skip_member(

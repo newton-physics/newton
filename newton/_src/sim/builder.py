@@ -89,7 +89,7 @@ from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
-from ..utils.deprecation import DeprecatedAlias, deprecated_subclass
+from ..utils.deprecation import warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -1058,6 +1058,7 @@ class ModelBuilder:
             motor_class: type | None = None,
             motor_shared_kwargs: dict | None = None,
             motor_args: list[dict[str, Any]] | None = None,
+            _internal: bool = False,
         ):
             """Initialize an actuator entry.
 
@@ -1070,7 +1071,11 @@ class ModelBuilder:
                     arrays, as returned by :meth:`ModelBuilder.add_actuator`.
                     Entries built by hand without it get no per-actuator
                     arrays.
+                _internal: Whether the builder creates the entry; any
+                    other caller gets a deprecation warning.
             """
+            if not _internal:
+                warn_deprecation(_ACTUATOR_ENTRY_DEPRECATION_MSG)
             self.drive_class = drive_class
             self.clamping_classes = clamping_classes
             self.clamping_shared_kwargs = clamping_shared_kwargs
@@ -1088,7 +1093,7 @@ class ModelBuilder:
             self.motor_args = motor_args if motor_args is not None else []
             if delay_args is _ACTUATOR_ENTRY_DELAY_ARGS_UNSET:
                 return
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             if not delay_args:
                 return
             from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
@@ -1109,7 +1114,7 @@ class ModelBuilder:
             .. deprecated:: 1.9
                 Use :attr:`input_processor_args` instead.
             """
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             slot = self._delay_slot()
             if slot is None:
                 return []
@@ -1119,7 +1124,7 @@ class ModelBuilder:
         def delay_args(self, value: list[dict[str, Any]]) -> None:
             from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
 
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             value = [dict(delay) for delay in value]
             if not self.input_processor_args:
                 self.input_processor_args = [[] for _ in value]
@@ -1147,8 +1152,23 @@ class ModelBuilder:
                     return i
             return None
 
-    ActuatorEntry = deprecated_subclass(_ActuatorEntry, "ActuatorEntry", _ACTUATOR_ENTRY_DEPRECATION_MSG)
-    actuator_entries = DeprecatedAlias("_actuator_entries", _ACTUATOR_ENTRIES_DEPRECATION_MSG)
+    ActuatorEntry = _ActuatorEntry
+
+    @property
+    def actuator_entries(self) -> dict[tuple, Any]:
+        """Deprecated actuator entries of the builder.
+
+        .. deprecated:: 1.9
+            Add actuators with :meth:`add_actuator` and read them from
+            :attr:`Model.actuators <newton.Model.actuators>` instead.
+        """
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        return self._actuator_entries
+
+    @actuator_entries.setter
+    def actuator_entries(self, value: dict[tuple, Any]) -> None:
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        self._actuator_entries = value
 
     @dataclass
     class BvhConfig:
@@ -3875,6 +3895,7 @@ class ModelBuilder:
                 input_processor_args=[],
                 motor_class=motor_class,
                 motor_shared_kwargs=motor_shared,
+                _internal=True,
             ),
         )
 
@@ -6863,6 +6884,7 @@ class ModelBuilder:
                     input_processor_args=[],
                     motor_class=sub_entry.motor_class,
                     motor_shared_kwargs=sub_entry.motor_shared_kwargs,
+                    _internal=True,
                 ),
             )
             entry.indices.extend(idx + joint_dof_offset for idx in sub_entry.indices)
