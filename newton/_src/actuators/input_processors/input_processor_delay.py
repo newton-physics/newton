@@ -194,14 +194,24 @@ class InputProcessorDelay(InputProcessorBase):
             args: User-provided arguments.
 
         Returns:
-            Complete arguments with defaults filled in.
+            Complete arguments with defaults filled in. ``max_delay``
+            defaults to ``max(delay_steps, 1)``.
+
+        Raises:
+            ValueError: ``delay_steps`` is missing or negative, or
+                ``max_delay`` is smaller than ``max(delay_steps, 1)``.
         """
         if "delay_steps" not in args:
             raise ValueError("InputProcessorDelay requires 'delay_steps' argument")
         delay_steps = args["delay_steps"]
         if delay_steps < 0:
             raise ValueError(f"delay_steps must be >= 0, got {delay_steps}")
-        return {"delay_steps": delay_steps}
+        max_delay = args.get("max_delay")
+        if max_delay is None:
+            max_delay = max(delay_steps, 1)
+        elif max_delay < max(delay_steps, 1):
+            raise ValueError(f"max_delay must be >= max(delay_steps, 1) = {max(delay_steps, 1)}, got {max_delay}")
+        return {"delay_steps": delay_steps, "max_delay": max_delay}
 
     def __init__(self, delay_steps: wp.array[int], max_delay: int | None = None):
         """Initialize delay.

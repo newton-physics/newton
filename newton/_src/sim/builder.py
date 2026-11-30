@@ -17633,6 +17633,7 @@ class ModelBuilder:
             # Create actuators from accumulated entries
             from ..actuators.actuator import Actuator  # noqa: PLC0415
             from ..actuators.clamping.clamping_current_duty import ClampingCurrentDuty  # noqa: PLC0415
+            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
 
             m.actuators = []
             with_battery = self._actuators_with_battery()
@@ -17659,10 +17660,15 @@ class ModelBuilder:
                             index_arrays[key] = self._build_index_array(
                                 [args.pop(key) for args in proc_args_per_actuator], device
                             )
+                    proc_kwargs = dict(shared_kw)
+                    if issubclass(proc_class, InputProcessorDelay):
+                        proc_kwargs["max_delay"] = max(
+                            max(args.pop("max_delay", 1), args["delay_steps"]) for args in proc_args_per_actuator
+                        )
                     proc_arrays = self._stack_args_to_arrays(
                         proc_args_per_actuator, device=device, requires_grad=requires_grad, default_dtype=wp.int32
                     )
-                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **shared_kw))
+                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **proc_kwargs))
 
                 motor_obj = None
                 if entry.motor_class is not None:
