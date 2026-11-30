@@ -324,7 +324,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
    * - DISTANCE
      - 🟨 :sup:`1`
-     - 🟨 :sup:`1`
+     - 🟨 :sup:`2`
      - 🟨 :sup:`1`
      - |yes|
      - |no|
@@ -345,11 +345,15 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |no|
      - |no|
      - |yes|
-     - |yes| :sup:`2`
+     - |yes| :sup:`4`
 
 | :sup:`1` DISTANCE joints are treated as FREE (no distance constraint enforcement).
-| :sup:`2` See :ref:`kamino-rod-joints` for the supported rod joint properties.
+| :sup:`2` With ``enable_joint_limits=True``, distance limits are enforced on a DISTANCE joint that roots its
+  articulation, except while its child body is kinematic, and a DISTANCE joint below another body raises
+  ``NotImplementedError``. Otherwise DISTANCE joints in an articulation tree are treated as FREE. A loop-closing
+  DISTANCE joint raises ``NotImplementedError`` either way.
 | :sup:`3` See :ref:`kamino-d6-joints` for the supported D6 axis and forward-kinematics configurations.
+| :sup:`4` See :ref:`kamino-rod-joints` for the supported rod joint properties.
 
 **Joint properties**
 
@@ -553,7 +557,7 @@ attachment reaches its spring over several iterations. The penalty affects conve
 A finite ``stiffness`` [N/m] converges to a spring with ``damping`` [N·s/m], so a
 loaded attachment keeps a physical offset. Set ``stiffness=math.inf`` to request
 a hard point constraint; damping is ignored for hard attachments. Multipliers are
-retained across steps, scaled by ``rigid_avbd_gamma``. A finite iteration budget
+retained across steps, scaled by 0.999 per step by default. A finite iteration budget
 can leave constraint error, especially for heavy free bodies at large time steps;
 more iterations or smaller steps reduce it. Incompatible hard attachments cannot
 all be satisfied. Separated initial anchors can cause large correction impulses.
