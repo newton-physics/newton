@@ -222,7 +222,8 @@ _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
-    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; use input_processor_args instead."
+    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; "
+    "use ModelBuilder.add_actuator(input_processors=[(InputProcessorDelay, {'delay_steps': ...})]) instead."
 )
 _ACTUATOR_ENTRY_DEPRECATION_MSG = (
     "ModelBuilder.ActuatorEntry is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
