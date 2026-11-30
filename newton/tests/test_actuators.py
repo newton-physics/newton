@@ -5873,6 +5873,44 @@ def Xform "World"
         self.assertEqual(len(messages), 1)
         self.assertIn("NewtonFooAPI", messages[0])
 
+    @requires("pxr.Usd")
+    def test_usd_registered_input_processor_joint_relationship(self):
+        """A registered input processor reads its joint parameter from the USD relationship of the same name."""
+        from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY  # noqa: PLC0415
+
+        newton.actuators.register_actuator_component(
+            "TestEncoderAPI", InputProcessorEncoder, newton.actuators.ComponentKind.INPUT_PROCESSOR
+        )
+        self.addCleanup(_SCHEMA_REGISTRY.pop, "TestEncoderAPI")
+        asset = os.path.join(os.path.dirname(__file__), "assets", "actuator_test.usda")
+
+        def load(output_joint: str | None) -> tuple[newton.ModelBuilder, dict]:
+            stage = Usd.Stage.Open(asset)
+            stage.SetEditTarget(stage.GetSessionLayer())
+            prim = stage.GetPrimAtPath("/World/Robot/Joint1Actuator")
+            prim.AddAppliedSchema("TestEncoderAPI")
+            if output_joint is not None:
+                prim.CreateRelationship("newton:outputJoint").SetTargets([output_joint])
+            builder = newton.ModelBuilder()
+            return builder, parse_usd(builder, stage)
+
+        builder, result = load("/World/Robot/Joint2")
+        model = builder.finalize()
+        encoders = [
+            proc
+            for actuator in model.actuators
+            for proc in actuator.input_processors
+            if isinstance(proc, InputProcessorEncoder)
+        ]
+        self.assertEqual(len(encoders), 1)
+        joint2 = result["path_joint_map"]["/World/Robot/Joint2"]
+        np.testing.assert_array_equal(encoders[0].output_joint_indices.numpy(), [builder.joint_qd_start[joint2]])
+
+        with self.assertRaisesRegex(ValueError, "not a known joint"):
+            load("/World/Robot/Base")
+        with self.assertRaisesRegex(ValueError, "output_joint"):
+            load(None)
+
 
 # ---------------------------------------------------------------------------
 # 8. Parameter binding and access via ArticulationView

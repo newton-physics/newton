@@ -135,7 +135,11 @@ class MotorDC:
         self.resistance = resistance
         """Motor resistance [Ω], shape (N,)."""
         self.supply_voltage = supply_voltage
-        """Supply voltage [V] without a battery, shape (N,)."""
+        """Fixed supply voltage [V] of the slots without a battery, shape (N,).
+
+        Slots with :attr:`supply_from_battery` set ignore it and read the
+        battery voltage instead.
+        """
         self.supply_from_battery = (
             supply_from_battery if supply_from_battery is not None else wp.zeros(n, dtype=float, device=kt.device)
         )

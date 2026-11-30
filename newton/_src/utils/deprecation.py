@@ -70,6 +70,40 @@ class DeprecatedAlias:
         setattr(instance, self._target, value)
 
 
+def deprecated_subclass(cls: type, name: str, message: str) -> type:
+    """Return a subclass of *cls* named *name* that warns when it is instantiated.
+
+    Use it for a deprecated public name of a class that became private.
+    Unlike :class:`DeprecatedAlias`, reading the name does not warn, so
+    introspection such as :func:`inspect.getmembers` stays quiet.
+
+    Args:
+        cls: Class the deprecated name stands for.
+        name: Deprecated class name.
+        message: Deprecation message emitted on every instantiation.
+
+    Returns:
+        The subclass.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        warn_deprecation(message)
+        cls.__init__(self, *args, **kwargs)
+
+    owner = cls.__qualname__.rpartition(".")[0]
+    return type(
+        name,
+        (cls,),
+        {
+            "__init__": __init__,
+            "__doc__": f"Deprecated. {message}",
+            "__module__": cls.__module__,
+            "__qualname__": f"{owner}.{name}" if owner else name,
+            "_newton_deprecated_alias": True,
+        },
+    )
+
+
 class UnavailableAttribute:
     """Data descriptor that turns an unavailable attribute into a hard error.
 

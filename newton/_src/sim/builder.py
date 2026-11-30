@@ -89,7 +89,7 @@ from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
-from ..utils.deprecation import DeprecatedAlias
+from ..utils.deprecation import DeprecatedAlias, deprecated_subclass
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -1147,7 +1147,7 @@ class ModelBuilder:
                     return i
             return None
 
-    ActuatorEntry = DeprecatedAlias("_ActuatorEntry", _ACTUATOR_ENTRY_DEPRECATION_MSG)
+    ActuatorEntry = deprecated_subclass(_ActuatorEntry, "ActuatorEntry", _ACTUATOR_ENTRY_DEPRECATION_MSG)
     actuator_entries = DeprecatedAlias("_actuator_entries", _ACTUATOR_ENTRIES_DEPRECATION_MSG)
 
     @dataclass

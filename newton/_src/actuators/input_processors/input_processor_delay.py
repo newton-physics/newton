@@ -199,7 +199,8 @@ class InputProcessorDelay(InputProcessorBase):
 
         Raises:
             ValueError: ``delay_steps`` is missing or negative, or
-                ``max_delay`` is smaller than ``max(delay_steps, 1)``.
+                ``max_delay`` is not an integer or is smaller than
+                ``max(delay_steps, 1)``.
         """
         if "delay_steps" not in args:
             raise ValueError("InputProcessorDelay requires 'delay_steps' argument")
@@ -209,9 +210,11 @@ class InputProcessorDelay(InputProcessorBase):
         max_delay = args.get("max_delay")
         if max_delay is None:
             max_delay = max(delay_steps, 1)
+        elif isinstance(max_delay, bool) or not isinstance(max_delay, (int, np.integer)):
+            raise ValueError(f"max_delay must be an integer, got {max_delay!r}")
         elif max_delay < max(delay_steps, 1):
             raise ValueError(f"max_delay must be >= max(delay_steps, 1) = {max(delay_steps, 1)}, got {max_delay}")
-        return {"delay_steps": delay_steps, "max_delay": max_delay}
+        return {"delay_steps": delay_steps, "max_delay": int(max_delay)}
 
     def __init__(self, delay_steps: wp.array[int], max_delay: int | None = None):
         """Initialize delay.
