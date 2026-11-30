@@ -1692,6 +1692,7 @@ class DualProblem:
 
         # Build the dense Delassus operator if applicable
         # NOTE: We build this first since it will update the arrays of active constraints
+        # and bound the compliance of the joint dynamic and effort rows read by later steps
         if not self._sparse:
             self._delassus.build(
                 model=model,
@@ -1699,6 +1700,8 @@ class DualProblem:
                 jacobians=jacobians,
                 reset_to_zero=reset_to_zero,
             )
+        else:
+            self._delassus.bound_joint_compliance()
 
         # Optionally also build the non-linear generalized force vector
         if self._compute_h:
@@ -1827,7 +1830,7 @@ class DualProblem:
         """
         decoupling = self._joint_decoupling
         if self._sparse:
-            self._delassus.update_joint_decoupling()
+            self._delassus.update_joint_decoupling(reuse_diagonal=True)
         else:
             problem = self._data
             decoupling.compute_body_share_dense(data.joints.inv_m_j, problem.dim, problem.vio, problem.D)

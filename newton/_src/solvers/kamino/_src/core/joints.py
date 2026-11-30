@@ -67,6 +67,24 @@ Values at or above this threshold are treated as unbounded for implicit-PD
 effort-row allocation (equivalent to ``inf`` for :func:`_has_effort_cts`).
 """
 
+JOINT_MIN_INERTIA = wp.constant(wp.float32(1.0e-18))
+"""
+Lower bound on the effective inertia of joint dynamic and effort rows [kg or kg·m²].
+
+It only keeps the compliance ``1 / m`` and its square finite in float32. The dual problem
+bounds the compliance further with :data:`JOINT_MIN_RELATIVE_INERTIA`.
+"""
+
+JOINT_MIN_RELATIVE_INERTIA = wp.constant(wp.float32(1.0e-4))
+"""
+Lower bound on the effective inertia ``m`` of joint dynamic and effort rows in the dual
+problem, relative to the inertia ``1 / d`` that the bodies present along the row, where ``d``
+is the diagonal entry of ``J M^-1 J^T``.
+
+Bounding the compliance ``1 / m`` by ``d / JOINT_MIN_RELATIVE_INERTIA`` keeps the body term
+``d`` resolved in float32 Delassus entries ``d + 1 / m``.
+"""
+
 
 ###
 # Enumerations
@@ -1892,21 +1910,28 @@ class JointsData:
     Joint dynamics sharing an axis with an effort-limit implicit-PD constraint are passive and
     use ``m_j := m_j_0``.
 
-    A non-zero minimum mass is enforced to avoid a
-    division-by-zero failure.
+    ``m_j`` is bounded below by :data:`JOINT_MIN_INERTIA` only to keep its reciprocal finite.
+
+    Shape of ``(sum_of_num_dynamic_joint_cts,)``.
+    """
+
+    h_j: wp.array[wp.float32] | None = None
+    """
+    Momentum of each joint dynamic constraint (as flat array), see :attr:`dq_b_j`.
 
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
 
     inv_m_j: wp.array[wp.float32] | None = None
     """
-    Internal effective inverse inertia of each joint (as flat
-    array), used for implicit integration of joint dynamics.
+    Compliance of each joint dynamic constraint (as flat array).
 
-    ``inv_m_j := 1 / m_j``, computed element-wise.
+    ``inv_m_j := 1 / m_j``, computed element-wise and bounded by ``d / JOINT_MIN_RELATIVE_INERTIA``,
+    where ``d`` is the diagonal entry of ``J M^-1 J^T`` of the constraint
+    (see :data:`JOINT_MIN_RELATIVE_INERTIA`).
 
-    Note that all ``inv_m_j>0`` due to a minimum non-zero mass
-    being enforced.
+    Written with :attr:`dq_b_j` when the dual problem is built, since ``d`` depends on the
+    constraint Jacobian, whereas :attr:`m_j` and :attr:`h_j` are written with the joint states.
 
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
@@ -1941,6 +1966,9 @@ class JointsData:
     h_j := a_j * dq_j^{-} + dt * tau_j_tot
     dq_b_j := inv_m_j * h_j
     ```
+    When the dual problem bounds ``inv_m_j``, it adds the momentum of the extra inertia to
+    ``h_j``, so that the bound adds inertia to the constraint but no damping.
+
     For DoFs with armature, viscous damping or unbounded implicit PD, this path
     assembles ``tau_j_tot`` as follows according to the actuation type:
 
@@ -1962,15 +1990,32 @@ class JointsData:
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
 
+    m_a: wp.array[wp.float32] | None = None
+    """
+    Effective actuator inertia of each effort-limit implicit-PD row [N·s, N·m·s].
+
+    ``m_a := dt * k_d_j`` for ``VELOCITY`` actuation and ``m_a := dt * k_d_j + dt^2 * k_p_j``
+    otherwise, bounded below by :data:`JOINT_MIN_INERTIA` only to keep its reciprocal finite.
+
+    Shape of ``(sum_of_num_effort_cts,)``.
+    """
+
+    h_a: wp.array[wp.float32] | None = None
+    """
+    Actuator impulse of each effort-limit implicit-PD row [N·s, N·m·s].
+
+    ``h_a := dt * tau_j_tot``, where ``tau_j_tot`` includes ``tau_j``, the feed-forward
+    command when selected, and the position and velocity reference terms for the DoF
+    actuation type.
+
+    Shape of ``(sum_of_num_effort_cts,)``.
+    """
+
     inv_m_a: wp.array[wp.float32] | None = None
     """
-    Inverse effective actuator inertia of each effort-limit implicit-PD row
-    [1/(N·s), 1/(N·m·s)].
+    Compliance of each effort-limit implicit-PD row [1/(N·s), 1/(N·m·s)].
 
-    ``inv_m_a := 1 / m_a`` with ``m_a = dt * k_d_j`` for
-    ``VELOCITY`` actuation and ``m_a = dt * k_d_j + dt^2 * k_p_j``
-    otherwise. A non-zero minimum ``m_a`` is enforced to avoid
-    division by zero.
+    ``inv_m_a := 1 / m_a``, bounded and written with :attr:`dq_b_a` like :attr:`inv_m_j`.
 
     Shape of ``(sum_of_num_effort_cts,)``.
     """
@@ -1979,9 +2024,7 @@ class JointsData:
     """
     Velocity bias of each effort-limit implicit-PD row [m/s, rad/s].
 
-    ``dq_b_a := inv_m_a * dt * tau_j_tot``, where ``tau_j_tot`` includes
-    ``tau_j``, the feed-forward command when selected, and the position and
-    velocity reference terms for the DoF actuation type.
+    ``dq_b_a := inv_m_a * h_a``.
 
     Shape of ``(sum_of_num_effort_cts,)``.
     """

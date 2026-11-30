@@ -160,6 +160,7 @@ class TestDynamicJointDecoupling(NewtonTestCase):
         table[1] = (1, 1, -1, 3, 4, -1)
         self.decoupling.dofs = wp.array(table, dtype=DecoupledJointDof, device=device)
         self.decoupling.body_share = wp.zeros(2, dtype=wp.float32, device=device)
+        self.decoupling.coupling_coef = wp.zeros(2, dtype=wp.float32, device=device)
 
         blocks = [np.array([[2.0, 0.2, 0.2], [0.2, 3.0, 0.4], [0.2, 0.4, 4.0]]), np.array([[3.0, 0.3], [0.3, 2.0]])]
         sizes, vector_offsets = [3, 2], [0, 3]
@@ -175,6 +176,7 @@ class TestDynamicJointDecoupling(NewtonTestCase):
         self.decoupling.compute_body_share_dense(inv_m_j, dims, vio, D)
         shares = np.array([0.5 / 0.7, 0.75 / 1.05])
         np.testing.assert_allclose(self.decoupling.body_share.numpy(), shares, rtol=1e-6)
+        np.testing.assert_allclose(self.decoupling.coupling_coef.numpy(), [-0.2 / 0.7, -0.3 / 1.05], rtol=1e-6)
         self.decoupling.scale_rows_dense(dims, vio, max(sizes), D)
         self.decoupling.add_joint_terms_dense(inv_m_j, inv_m_a, dims, vio, D)
 
@@ -195,6 +197,7 @@ class TestDynamicJointDecoupling(NewtonTestCase):
         """A zero body share, from a zero joint compliance, gives finite zero couplings."""
         device = self.model.device
         self.decoupling.body_share.zero_()
+        self.decoupling.coupling_coef.fill_(-1.0)
         inv_m_j = wp.zeros(self.model.size.sum_of_num_dynamic_joint_cts, dtype=wp.float32, device=device)
         coupled_row = wp.full((self.num_rows, 2), -1, dtype=wp.int32, device=device)
         coupled_coef = wp.full((self.num_rows, 2), 1.0, dtype=wp.float32, device=device)
@@ -204,6 +207,7 @@ class TestDynamicJointDecoupling(NewtonTestCase):
             inputs=[
                 self.decoupling.dofs,
                 self.decoupling.body_share,
+                self.decoupling.coupling_coef,
                 inv_m_j,
                 wp.zeros(1, dtype=wp.int32, device=device),
                 None,
