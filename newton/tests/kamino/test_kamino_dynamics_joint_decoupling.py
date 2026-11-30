@@ -130,6 +130,18 @@ class TestDynamicJointDecoupling(NewtonTestCase):
         self.decoupling.rebase_solution(lambdas_wp, v_plus_wp)
         return lambdas_wp.numpy(), v_plus_wp.numpy()
 
+    def _dense_coupling_coef(self, d: float, r: float) -> tuple[np.ndarray, np.ndarray]:
+        """Compute the body shares and coupling coefficients from a dense Delassus matrix with
+        the body-space term ``d`` and the joint compliance ``r`` for every DoF."""
+        device = self.model.device
+        n = self.model.size.max_of_max_total_cts
+        D = wp.full((1, n * n), d, dtype=wp.float32, device=device)
+        dim = wp.array([n], dtype=wp.int32, device=device)
+        vio = wp.zeros(1, dtype=wp.int32, device=device)
+        inv_m_j = wp.full(self.model.size.sum_of_num_dynamic_joint_cts, r, dtype=wp.float32, device=device)
+        self.decoupling.compute_body_share_dense(inv_m_j, dim, vio, D)
+        return self.decoupling.body_share.numpy(), self.decoupling.coupling_coef.numpy()
+
     def test_rebase_solution_preserves_original_variables(self):
         """Rebasing a solution to a new coupling coefficient leaves the original impulses and velocities unchanged."""
         c_old = self._shares(0.1, 0.9) - 1.0
@@ -165,9 +177,11 @@ class TestDynamicJointDecoupling(NewtonTestCase):
     def test_rebase_solution_with_body_share_close_to_one(self):
         """Rebasing keeps a change of the coupling coefficient that the body share cannot resolve in float32."""
         d, r_old, r_new = 1.0, 1.0e4, 9.999e3
-        c_old = np.full(self.decoupling.num_dofs, -d / (d + r_old), dtype=np.float32)
-        c_new = np.full(self.decoupling.num_dofs, -d / (d + r_new), dtype=np.float32)
-        self.assertEqual(np.float32(r_old / (d + r_old)), np.float32(r_new / (d + r_new)))
+        s_old, c_old = self._dense_coupling_coef(d, r_old)
+        s_new, c_new = self._dense_coupling_coef(d, r_new)
+        np.testing.assert_array_equal(s_old, s_new)
+        np.testing.assert_allclose(c_old, -d / (d + r_old), rtol=1e-6)
+        np.testing.assert_allclose(c_new, -d / (d + r_new), rtol=1e-6)
         q, f, e = self.table["dynamic_row"], self.table["friction_row"], self.table["effort_row"]
         lambdas = np.zeros(self.num_rows, dtype=np.float32)
         lambdas[q], lambdas[f], lambdas[e] = 1.0, 1.0e4, 0.0
@@ -269,7 +283,7 @@ class TestDynamicJointDecoupling(NewtonTestCase):
         problem, model = _make_dual_problem(_build_decoupled_model())
         decoupling = problem.joint_decoupling
         coupling_coef = decoupling.coupling_coef.numpy()
-        self.assertTrue(np.all(coupling_coef > -1.0))
+        self.assertTrue(np.all((coupling_coef > -1.0) & (coupling_coef < 0.0)))
         solver = PADMMSolver(model=model, problem=problem, warmstart=PADMMWarmStartMode.INTERNAL)
         solver.reset()
         solver.coldstart()

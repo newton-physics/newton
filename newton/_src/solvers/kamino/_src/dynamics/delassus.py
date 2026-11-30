@@ -1854,6 +1854,10 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         # Create a Delassus operator from the model data and Jacobians
         delassus = BlockSparseMatrixFreeDelassusOperator(model, data, jacobians)
 
+        # Bound the joint compliance from the current Jacobians and body inertias,
+        # again after each update of the joint kinematics, Jacobians or body inertias
+        delassus.bound_joint_compliance()
+
         # Add diagonal regularization to the Delassus operator
         eta = ...
         delassus.set_regularization(eta=eta)
@@ -2072,6 +2076,9 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         )
 
         # Initialize memory for combined regularization and the body-space diagonal, if necessary
+        self._jacobian_diag = None
+        self._jacobian_velocity = None
+        self._jacobian_diag_is_current = False
         if self._model.size.max_of_num_dynamic_joint_cts > 0 or self._model.size.max_of_num_effort_joint_cts > 0:
             self._combined_regularization = wp.empty(
                 (self._model.size.sum_of_max_total_cts,), dtype=wp.float32, device=self._device
@@ -2216,7 +2223,10 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         decoupling = self._joint_decoupling
         if decoupling is None:
             return
-        if not reuse_diagonal:
+        self.set_needs_update()
+        if reuse_diagonal:
+            self._jacobian_diag_is_current = True
+        else:
             self._update_jacobian_diagonal()
         wp.launch(
             _compute_body_share_sparse,
@@ -2225,7 +2235,6 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             outputs=[decoupling.body_share, decoupling.coupling_coef],
             device=self._device,
         )
-        self.set_needs_update()
 
     def _update_jacobian_diagonal(self):
         """Computes the body-space diagonal of the current Jacobian into ``_jacobian_diag``."""
@@ -2304,6 +2313,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         """
         self._needs_update = True
         self._raw_jacobian_needs_update = True
+        self._jacobian_diag_is_current = False
 
     def set_regularization_needs_update(self):
         """Flag that the diagonal regularization (eta) changed, but not the Jacobian structure.
@@ -2577,7 +2587,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         if self._jacobians is None:
             raise RuntimeError("Jacobian must be assigned before computing diagonal.")
 
-        # Reuse the body-space diagonal of `update_joint_decoupling` once, since the Jacobian
+        # Reuse the body-space diagonal of `bound_joint_compliance` once, since the Jacobian
         # may change before any later call
         if self._jacobian_diag_is_current:
             wp.copy(diag, self._jacobian_diag)

@@ -103,7 +103,7 @@ class TestSolverKaminoJointComplianceBound(NewtonTestCase):
     def assert_constant_twists(self, twists: np.ndarray, atol: float = 1.0e-4):
         """Check that the body twists of every step match the initial ones."""
         np.testing.assert_allclose(twists[1:], np.broadcast_to(twists[0], twists[1:].shape), rtol=0, atol=atol)
-        self.assertGreater(np.abs(twists[0]).max(), 0.2)
+        self.assertTrue(np.all(np.abs(twists[0]).max(axis=-1) > 0.2))
 
     def test_tiny_armature_does_not_damp(self):
         """A joint inertia far below the body inertia keeps a free body at constant velocity."""
