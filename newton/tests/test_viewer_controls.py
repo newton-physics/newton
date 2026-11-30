@@ -2125,12 +2125,30 @@ class TestViewerProperties(unittest.TestCase):
                 self.assertEqual(len(history.frames), 1)
                 np.testing.assert_array_equal(history.frames[0].states[key]["probe:sample"], [7.0])
                 state.probe.sample.fill_(9.0)
+                control.probe.drive.fill_(13.0)
                 _record_frame(history, 1.0, state)
-                self.assertEqual(len(history.frames), 2)
+                state.probe.sample.fill_(12.0)
+                control.probe.drive.fill_(17.0)
+                _record_frame(history, 2.0, state)
+                self.assertEqual(len(history.frames), 3)
 
                 history.select(0)
                 self.assertTrue(history.replaying)
-                history.begin_frame(1.0)
+                self.assertIsNone(history.display_control)
+                ws = ViewerWorkspace(SimpleNamespace(ui=None, _viewer=viewer, console_capture=None))
+                ws.model = model
+                ws.history = history
+                ws.selected = ("scene", 0)
+                inspector = PropertyInspector(ws)
+                inspector._contexts()
+                control_fields = {
+                    field[1]: field for group in inspector._collect(Assignment.CONTROL).values() for field in group
+                }
+                self.assertIn("probe:drive", control_fields)
+                self.assertIsNot(control_fields["probe:drive"][-1], control.probe.drive)
+                np.testing.assert_array_equal(control_fields["probe:drive"][-1].numpy(), [11.0])
+
+                history.begin_frame(2.0)
                 shown = history.state(state)
                 history.end_frame()
                 self.assertIsNot(shown, state)
@@ -2139,10 +2157,28 @@ class TestViewerProperties(unittest.TestCase):
                 self.assertEqual(shown.probe.pairs.shape, (3, 2))
                 np.testing.assert_array_equal(shown.probe.pairs.numpy(), np.arange(6).reshape(3, 2))
                 np.testing.assert_array_equal(history.restore_control().probe.drive.numpy(), [11.0])
+
+                # Scrubbing to another recorded frame updates the displayed Control snapshot.
+                history.select(1)
+                self.assertTrue(history.replaying)
+                control_fields_1 = {
+                    field[1]: field for group in inspector._collect(Assignment.CONTROL).values() for field in group
+                }
+                self.assertIsNot(control_fields_1["probe:drive"][-1], control.probe.drive)
+                np.testing.assert_array_equal(control_fields_1["probe:drive"][-1].numpy(), [13.0])
+
+                # Returning to the live frame inspects the live Control again.
+                history.select(2)
+                self.assertFalse(history.replaying)
+                live_control_fields = {
+                    field[1]: field for group in inspector._collect(Assignment.CONTROL).values() for field in group
+                }
+                self.assertIs(live_control_fields["probe:drive"][-1], control.probe.drive)
+                np.testing.assert_array_equal(live_control_fields["probe:drive"][-1].numpy(), [17.0])
                 # Replay never records or alters the live objects.
-                self.assertEqual(len(history.frames), 2)
-                np.testing.assert_array_equal(state.probe.sample.numpy(), [9.0])
-                np.testing.assert_array_equal(control.probe.drive.numpy(), [11.0])
+                self.assertEqual(len(history.frames), 3)
+                np.testing.assert_array_equal(state.probe.sample.numpy(), [12.0])
+                np.testing.assert_array_equal(control.probe.drive.numpy(), [17.0])
 
     def test_history_replays_each_logged_call(self) -> None:
         """Match replayed States, contact States and points to their own logging calls within a frame."""

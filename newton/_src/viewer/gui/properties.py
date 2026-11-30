@@ -289,7 +289,7 @@ class PropertyInspector:
             if domain.model is not ws.model:
                 return None
             if ws.history is not None and ws.history.replaying:
-                return ws.history.display_control
+                return ws.history.restore_control()
             return ws.bindings.control
         if domain.model is ws.model:
             return getattr(ws.viewer, "_last_state", None) or ws.live_state()
