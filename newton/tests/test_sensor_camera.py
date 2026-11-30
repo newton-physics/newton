@@ -1585,7 +1585,11 @@ class TestSensorCamera(unittest.TestCase):
         self.assertFalse(np.array_equal(cubic, triplanar))
 
     def test_in_memory_rgb_and_grayscale_textures(self) -> None:
-        """Verify meshes with in-memory RGB ``(H, W, 3)`` or grayscale ``(H, W)`` textures render opaque."""
+        """Verify meshes with in-memory RGB ``(H, W, 3)`` or grayscale ``(H, W)`` textures render opaque.
+
+        The textured mesh is a body variant selected after the camera is created, so the
+        camera must sample textures that no shape held at construction.
+        """
         width, height = 8, 8
         for name, texture, expected in (
             ("rgb", np.tile(np.array([200, 40, 10], dtype=np.uint8), (4, 4, 1)), (200, 40, 10)),
@@ -1599,14 +1603,21 @@ class TestSensorCamera(unittest.TestCase):
                     compute_inertia=False,
                     texture=texture,
                 )
+                untextured = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                untextured.add_shape_box(untextured.add_body(), hx=0.1, hy=0.1, hz=0.1)
+                textured = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                textured.add_shape_mesh(textured.add_body(), mesh=mesh, color=(1.0, 1.0, 1.0))
                 builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-                builder.add_shape_mesh(-1, mesh=mesh, color=(1.0, 1.0, 1.0))
+                builder.add_body_variants(builder.add_body(), [untextured, textured], initial=0)
                 model = builder.finalize(device="cpu")
                 camera = SensorCamera(model, default_render_config=SensorCamera.RenderConfig(enable_textures=True))
+                model.select_body_variants(wp.array([1], dtype=wp.int32, device="cpu"))
+                state = model.state()
+                model.bvh_refit_shapes(state)
                 above = np.array([[0.0, 0.0, 1.8, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32)
                 albedo = camera.allocate_image_albedo(1, width, height)
                 camera.update(
-                    model.state(),
+                    state,
                     wp.array(above, dtype=wp.transformf, device="cpu"),
                     self._rays(width, height, math.radians(60.0)),
                     albedo_image=albedo,
