@@ -858,7 +858,8 @@ class SolverKaminoImpl(SolverBase):
         self._solver_fd.notify_model_changed(flags)
 
         # Detect the redundant kinematic joint constraints again if the default pose or the joint frames changed
-        # NOTE: This overwrites the internal state data, which the next step reads again from its input state
+        # NOTE: This overwrites the internal state data, which the next step reads again from its input state,
+        # so notifications must not be issued during a step, e.g. from the step callbacks
         if flags & self.REDETECTION_FLAGS and self._detects_redundant_kinematics_once():
             with wp.ScopedDevice(self._model.device):
                 self._reset_to_default_state()

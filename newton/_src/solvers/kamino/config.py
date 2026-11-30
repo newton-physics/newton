@@ -882,10 +882,11 @@ class PADMMSolverConfig:
     Whether to drop the numerically redundant kinematic joint constraints, e.g. of closed kinematic loops,
     which make the Delassus matrix singular and can prevent convergence.
 
-    The dropped rows carry no impulse, while the kept rows still enforce all joint constraints, so the motion
-    is unchanged, and the `"delassus"` dual residual excludes them. The detection only runs for models with
-    closed kinematic loops, and is turned off with iterative linear solvers. See :class:`RedundantRowShift` for
-    details.
+    The kept rows still enforce all joint constraints, so the motion is unchanged, and the `"delassus"` dual
+    residual excludes the dropped rows. The dropped rows carry no impulse, up to the disagreement of their
+    velocity targets with those of the kept rows, e.g. from the position errors of nearly redundant rows. The
+    detection only runs for models with closed kinematic loops, and is turned off with iterative linear
+    solvers. See :class:`RedundantRowShift` for details.
 
     Must be the same in all worlds. Defaults to `True`.
     """
@@ -894,9 +895,9 @@ class PADMMSolverConfig:
     """
     The relative pivot below which `detect_redundant_kinematics` drops a kinematic joint constraint.
 
-    The relative pivot does not depend on the units or the scaling of the rows, and the default should not
-    need to be changed. Must be the same in all worlds, and in the range (0, 1).
-    Defaults to `1e-5`.
+    The relative pivot does not depend on the units or the scaling of the rows whose Delassus diagonal exceeds
+    float32 epsilon, about 1.2e-7, and the default should not need to be changed. Must be the same in all
+    worlds, and in the range (0, 1). Defaults to `1e-5`.
     """
 
     redundant_kinematics_update: Literal["once", "checked", "always"] = field(default="checked", kw_only=True)
@@ -1330,20 +1331,22 @@ class SCCSolverConfig:
     Whether to drop the numerically redundant kinematic joint constraints, e.g. of closed kinematic loops,
     which make the bilateral block singular and give its direct solve large internal-stress impulses.
 
-    The dropped rows carry no impulse, while the kept rows still enforce all joint constraints, so the motion
-    is unchanged. The detection only runs for models with closed kinematic loops, but the kinematic rows of
-    all models then skip the small diagonal floor of the bilateral block, which reduces the joint drift.
-    Mechanisms with many redundant rows that pass through singular configurations, e.g. a Hoberman sphere at
-    full extension, can lose the closure of their loops. See :class:`RedundantRowShift` for details. Must be the same in all
-    worlds. Defaults to `False`.
+    The kept rows still enforce all joint constraints, so the motion is unchanged. The dropped rows carry no
+    impulse, up to the disagreement of their velocity targets with those of the kept rows, e.g. from the
+    position errors of nearly redundant rows. The detection only runs for models with closed kinematic loops,
+    but the kinematic rows of all models then skip the small diagonal floor of the bilateral block, which
+    reduces the joint drift. Very complex mechanisms that pass through singular configurations can lose the
+    closure of their loops. See :class:`RedundantRowShift` for details. Must be the same in all worlds.
+    Defaults to `False`.
     """
 
     redundant_kinematics_pivot_threshold: float = field(default=1e-5, kw_only=True)
     """
     The relative pivot below which `detect_redundant_kinematics` drops a kinematic joint constraint.
 
-    The relative pivot does not depend on the units or the scaling of the rows, and the default should not
-    need to be changed. Must be the same in all worlds, and in the range (0, 1). Defaults to `1e-5`.
+    The relative pivot does not depend on the units or the scaling of the rows whose Delassus diagonal exceeds
+    float32 epsilon, about 1.2e-7, and the default should not need to be changed. Must be the same in all
+    worlds, and in the range (0, 1). Defaults to `1e-5`.
     """
 
     redundant_kinematics_update: Literal["once", "checked", "always"] = field(default="once", kw_only=True)

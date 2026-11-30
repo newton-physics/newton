@@ -167,14 +167,30 @@ silently overrides an explicit ``--bilateral-solver-type LLTBRCM`` or
 Closed kinematic loops
 ^^^^^^^^^^^^^^^^^^^^^^
 
-Closed kinematic loops make some joint constraints redundant. By default,
-PADMM handles them with three settings of ``config.padmm``:
+Closed kinematic loops make some joint constraints redundant, which makes the
+Delassus matrix singular. The internal stress of the loops can then grow
+without bound, and PADMM can fail to converge. To avoid this, PADMM and SCC
+can drop the redundant kinematic joint rows of models with closed loops, by a
+pivoted Cholesky elimination of the joint block, with
+``detect_redundant_kinematics`` in ``config.padmm`` or ``config.scc``. The
+internal stress of a loop is then carried by the kept rows rather than split
+with minimum norm, so reported joint reactions can change when the dropped
+rows change at a singular configuration; the motion does not.
 
-* ``detect_redundant_kinematics`` drops the redundant kinematic joint rows of
-  models with closed loops, by a pivoted Cholesky elimination of the joint
-  block. With the default ``redundant_kinematics_update="checked"``, the
-  elimination is only repeated in the worlds where the dropped rows fail a
-  check.
+``redundant_kinematics_update`` selects when the detection runs:
+
+* ``"once"`` detects the dropped rows at the default state of the model when
+  the solver is created, and again when the joints or the default pose change
+  in the model. Steps don't repeat the detection, but the default state must
+  not be singular, e.g. with a straightened loop, and the dropped rows can be
+  wrong near singular configurations.
+* ``"checked"`` checks the dropped rows at every step, and repeats the
+  detection in the worlds where the check fails, at an extra cost per step.
+* ``"always"`` repeats the detection at every step, mostly for debugging.
+
+PADMM enables the detection by default with ``"checked"``, together with two
+other settings of ``config.padmm``:
+
 * ``unpenalized_bilateral_rows`` removes the ALM penalty from the bilateral
   joint rows.
 * ``dual_residual_mode="delassus"`` measures the dual residual as the change of
@@ -187,34 +203,17 @@ three settings are turned off
 and PADMM keeps its standard handling of redundant constraints. These solvers
 never factorize the singular Delassus matrix, and are more accurate without them.
 
-The internal stress of a loop is then carried by the kept rows rather than
-split with minimum norm, so reported joint reactions can change when the
-dropped rows change at a singular configuration; the motion does not. The
-elimination runs on one thread block per world, which is slow for a single
-world with thousands of kinematic joint rows. Such models can set
+SCC disables the detection by default, and uses ``"once"`` when it is enabled.
+The kinematic joint rows then also skip the small diagonal floor of the
+bilateral block, which reduces the joint drift.
+
+The detection has been tested on several practical robotic systems, e.g.
+legged robots with closed-loop linkages, but has known limitations for very
+complex mechanisms that pass through singular configurations. It runs on one
+thread block per world, which is slow for a single world with thousands of
+kinematic joint rows. Such models can set
 ``detect_redundant_kinematics = False``, together with
-``unpenalized_bilateral_rows = False`` if their joints are redundant.
-
-SCC can also drop the redundant kinematic joint rows of models with closed
-loops from its bilateral block, by setting ``detect_redundant_kinematics =
-True`` in ``config.scc``. Otherwise, their internal stress can grow without
-bound in the direct bilateral solve. SCC then detects them with the default
-``redundant_kinematics_update="once"``, at the default state of the model
-when the solver is created, and again when the joints or the default pose
-change in the model, so that steps don't repeat the detection. The default
-state must then not be singular, e.g. with a straightened loop, and the
-internal stress can still grow near singular configurations, where
-``redundant_kinematics_update="checked"`` keeps the dropped rows valid at an
-extra cost per step. Both solvers accept the three update modes ``"once"``,
-``"checked"`` and ``"always"``. With the detection, the kinematic joint rows
-also skip the small diagonal floor that otherwise keeps the bilateral block of
-closed loops factorizable, which reduces the joint drift.
-
-The detection suits practical mechanisms, e.g. legged robots with closed-loop
-linkages. Mechanisms with many redundant rows that pass through singular
-configurations, such as the Hoberman sphere at full extension, can lose the
-closure of their loops with SCC in every update mode, and most with
-``"once"``.
+``unpenalized_bilateral_rows = False`` with PADMM if their joints are redundant.
 
 SCC unilateral subsolvers
 ^^^^^^^^^^^^^^^^^^^^^^^^^
