@@ -966,8 +966,7 @@ def init(parser=None):
     Unless the calling script has configured logging, also prints the ``INFO``
     records it logs through its ``__main__`` logger, like
     :func:`newton.utils.setup_console_logging` but without changing the console
-    format. Configure logging before this call: afterwards the ``__main__``
-    logger stays at ``INFO``.
+    format.
 
     Args:
         parser: An argparse.ArgumentParser instance (should include arguments from
