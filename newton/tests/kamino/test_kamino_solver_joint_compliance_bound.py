@@ -18,7 +18,7 @@ import newton
 from newton._src.solvers.kamino._src.core.joints import JOINT_MIN_RELATIVE_INERTIA
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton.tests.kamino import setup_test_output, setup_tests, test_context
-from newton.tests.kamino.utils.solver_configs import KAMINO_CONFIGS
+from newton.tests.kamino.utils.solver_configs import KAMINO_CONFIGS, solve_variants
 from newton.tests.unittest_utils import NewtonTestCase
 
 DT = 0.01
@@ -151,15 +151,18 @@ class TestSolverKaminoJointComplianceBound(NewtonTestCase):
                 np.testing.assert_allclose(velocities, expected, rtol=2.0 * KAPPA, atol=0.0)
 
     def test_tiny_effort_drive_does_not_damp(self):
-        """An effort-limited velocity drive with a tiny gain keeps a light joint at its velocity."""
+        """An effort-limited velocity drive with a tiny gain keeps a light joint at its velocity,
+        with and without a tiny armature that decouples the effort row from the joint dynamics row."""
         drive = {"target_kd": 1.0e-14, "effort_limit": 1.0, "actuator_mode": newton.JointTargetMode.VELOCITY}
-        model = _build_model([("revolute", 1.0e-3, 1.0e-8, drive)])
+        model = _build_model(
+            [("revolute", 1.0e-3, 1.0e-8, drive), ("revolute", 1.0e-3, 1.0e-8, {**drive, "armature": 1.0e-14})]
+        )
         for config_name, config_factory in KAMINO_CONFIGS:
             with self.subTest(config=config_name):
                 solver = SolverKamino(model, config_factory())
-                self.assertEqual(solver._model_kamino.size.sum_of_num_effort_joint_cts, 1)
-                velocities = _rollout(model, solver, np.ones(1))
-                np.testing.assert_allclose(velocities[:, 0], 1.0, rtol=1.0e-4, atol=0.0)
+                self.assertEqual(solver._model_kamino.size.sum_of_num_effort_joint_cts, 2)
+                velocities = _rollout(model, solver, np.ones(2))
+                np.testing.assert_allclose(velocities, 1.0, rtol=1.0e-4, atol=0.0)
 
     def test_lox_with_solution_metrics(self):
         """LOX keeps the unbounded joint inertia, and its dual metrics account for the bounded compliance."""
@@ -180,14 +183,16 @@ class TestSolverKaminoJointComplianceBound(NewtonTestCase):
         np.testing.assert_array_less(metrics.r_vi_natmap.numpy(), 1.0e-5)
 
     def test_hold_and_breakaway_with_tiny_armature(self):
-        """Joint friction holds and breaks away on a heavy body with a tiny armature."""
+        """Joint friction holds and breaks away on a heavy body with a tiny armature, with the friction
+        row decoupled from the joint dynamics row in each way the solvers iterate."""
         friction, inertia = 2.0, 100.0
         joint = ("revolute", 1.0, inertia, {"armature": 1.0e-9, "friction": friction})
         model = _build_model([joint, joint])
         torques = np.array([0.5 * friction, 2.0 * friction])
-        for config_name, config_factory in KAMINO_CONFIGS:
-            with self.subTest(config=config_name):
-                config = config_factory()
+        for config_name, (variant, config) in (
+            (name, variant) for name, factory in KAMINO_CONFIGS for variant in solve_variants(factory)
+        ):
+            with self.subTest(config=config_name, **variant):
                 if config.padmm is not None:
                     config.padmm.dual_tolerance = 1.0e-7
                 velocities = _rollout(model, SolverKamino(model, config), np.zeros(2), joint_f=torques)
