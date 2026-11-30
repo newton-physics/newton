@@ -8,6 +8,13 @@ from typing import Any, ClassVar
 import warp as wp
 
 
+def _row0(rows: wp.array2d[wp.uint32]) -> wp.array[wp.uint32]:
+    """Return ``rows[0]``, also for ``(joints, 0)`` rows, which Warp cannot index."""
+    if rows.shape[1] == 0:
+        return wp.empty(0, dtype=rows.dtype, device=rows.device)
+    return rows[0]
+
+
 class TransmissionBase:
     """Maps between the joints an actuator drives and its one actuator coordinate.
 
@@ -142,9 +149,10 @@ class TransmissionBase:
     ) -> tuple[wp.array[float], wp.array[wp.uint32]]:
         """Return the actuator velocity of each actuator for the simulated joint state.
 
-        Called only for actuators with a sensor, in the same step as
-        :meth:`compute_state`, which then receives the measured joint state.
-        The returned array must not be overwritten by :meth:`compute_state`.
+        Called only for actuators with a sensor, after :meth:`compute_state`
+        in the same step, which then receives the measured joint state. The
+        transmission must not write into the arrays :meth:`compute_state`
+        returned, which the drive reads afterwards.
 
         Args:
             positions: Joint positions [m or rad].

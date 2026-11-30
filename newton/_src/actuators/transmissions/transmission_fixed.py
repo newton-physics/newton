@@ -89,7 +89,9 @@ class TransmissionFixed(TransmissionBase):
     actuator absorbs. With efficiency 1, the default, the transmission
     conserves power.
 
-    Covers gearboxes, belt and cable reductions, differentials and MuJoCo's ``gear`` and fixed tendons.
+    Covers gearboxes, belt and cable reductions, differentials, and MuJoCo's ``gear`` and fixed
+    tendons on hinge and slide joints. Each driven DOF must have one coordinate, so ball and
+    free joints are not supported.
 
     With :meth:`~newton.ModelBuilder.add_actuator`, pass ``gear`` and
     ``efficiency``, each one value per joint or one for all of them

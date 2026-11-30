@@ -3078,6 +3078,18 @@ class TestAddActuatorChecks(unittest.TestCase):
             builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(SensorEncoder, {"output_joint": slider}))
         with self.assertRaisesRegex(ValueError, "add a transmission"):
             builder.add_actuator(DrivePD, index=[1, builder.joint_qd_start[slider]], kp=1.0)
+        with self.assertRaisesRegex(ValueError, "position index 0 belongs to world 0"):
+            builder.add_actuator(DrivePD, index=1, pos_index=0, kp=1.0)
+        with self.assertRaisesRegex(ValueError, "TransmissionFixed got unknown parameter"):
+            builder.add_actuator(DrivePD, index=1, kp=1.0, transmission=(TransmissionFixed, {"ratio": 2.0}))
+        with self.assertRaisesRegex(ValueError, "SensorEncoder got unknown parameter"):
+            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(SensorEncoder, {"output_joint": 1, "offset": 0.1}))
+
+        out_of_range = newton.ModelBuilder()
+        out_of_range.add_joint_revolute(parent=-1, child=out_of_range.add_link(), axis=newton.Axis.Z)
+        out_of_range.add_actuator(DrivePD, index=5, kp=1.0)
+        with self.assertRaisesRegex(ValueError, "index 5 is out of range"):
+            out_of_range.finalize()
 
 
 class TestSensors(unittest.TestCase):
@@ -3185,6 +3197,31 @@ class TestSensors(unittest.TestCase):
         np.testing.assert_allclose(tau[0], 2.8, rtol=1e-5)
         np.testing.assert_allclose(control.joint_f.numpy(), expected.ravel(), rtol=1e-5, atol=1e-6)
 
+        # A ClampingDCMotor reads the simulated velocity, not the measured one: with gear 2, the motor joint
+        # at 1 rad/s and the backlash joint at 3 rad/s, the clamp sees 2 rad/s, not 8, and allows
+        # 10 · (1 - 2 / 10) = 8 N·m, i.e. 16 N·m at the motor joint (4 N·m with the measured velocity).
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        motor, output = (builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA) for _ in range(2))
+        j_motor = builder.add_joint_revolute(parent=-1, child=motor, axis=newton.Axis.Z)
+        j_backlash = builder.add_joint_revolute(
+            parent=motor, child=output, axis=newton.Axis.Z, limit_lower=-0.05, limit_upper=0.05, label="backlash"
+        )
+        builder.add_articulation([j_motor, j_backlash])
+        builder.add_actuator(
+            DrivePD,
+            index=builder.joint_qd_start[j_motor],
+            kp=100.0,
+            clamping=[(ClampingDCMotor, {"saturation_effort": 10.0, "velocity_limit": 10.0, "max_motor_effort": 10.0})],
+            sensor=(SensorEncoder, {"output_joint": "backlash"}),
+            transmission=(TransmissionFixed, {"gear": 2.0}),
+        )
+        model = builder.finalize()
+        state, control = model.state(), model.control()
+        state.joint_qd.assign(np.array([1.0, 3.0], dtype=np.float32))
+        control.actuator_target_pos.fill_(10.0)
+        model.actuators[0].step(state, control, dt=0.01)
+        np.testing.assert_allclose(control.joint_f.numpy(), [16.0, 0.0], rtol=1e-5, atol=1e-6)
+
 
 class TestTransmission(unittest.TestCase):
     """Transmissions mapping actuator effort onto several DOFs."""
@@ -3285,6 +3322,9 @@ class TestTransmission(unittest.TestCase):
 
         self.assertEqual(len(model.actuators), 2)
         np.testing.assert_allclose(control.joint_f.numpy(), [1.0, 0.5, -1.0] * 2, rtol=1e-6)
+
+        control.clear()
+        np.testing.assert_array_equal(control.actuator_target_pos.numpy(), np.zeros(model.actuator_count))
 
 
 # ---------------------------------------------------------------------------
@@ -6140,6 +6180,30 @@ class TestActuatorSelectionAPI(unittest.TestCase):
 
     def test_actuator_selection_two_per_view_with_mask(self):
         self.run_test_actuator_selection(use_mask=True, use_multiple_artics_per_view=True)
+
+    def test_actuator_parameter_of_multi_joint_actuator(self):
+        """Map a multi-joint actuator's parameters to its first joint's DOF, and reject per-joint parameters."""
+        template = newton.ModelBuilder()
+        joints = [
+            template.add_joint_revolute(parent=-1, child=template.add_link(), axis=newton.Axis.Z) for _ in range(2)
+        ]
+        template.add_articulation(joints, label="robot")
+        template.add_actuator(
+            DrivePD,
+            index=[template.joint_qd_start[j] for j in joints],
+            kp=5.0,
+            transmission=(TransmissionFixed, {"gear": [1.0, 2.0]}),
+        )
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize()
+        view = ArticulationView(model, "robot")
+        actuator = model.actuators[0]
+
+        kp = view.get_actuator_parameter(actuator, actuator.drive, "kp")
+        np.testing.assert_allclose(kp.numpy().reshape(view.world_count, -1), [[5.0, 0.0]] * view.world_count)
+        with self.assertRaisesRegex(ValueError, "one entry per actuator"):
+            view.get_actuator_parameter(actuator, actuator.transmission, "gear")
 
     def test_set_actuator_parameter_rejects_invalid_masks_before_launch(self):
         actuator, view = self.build_actuator_view()

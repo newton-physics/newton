@@ -24,7 +24,7 @@ from .interfaces.interface_delay import InterfaceDelay
 from .motor_dc import MotorDC
 from .sensors.base import SensorBase
 from .space import _validate_spaces
-from .transmissions.base import TransmissionBase
+from .transmissions.base import TransmissionBase, _row0
 from .transmissions.transmission_direct import TransmissionDirect
 
 if TYPE_CHECKING:
@@ -47,7 +47,7 @@ _ACTUATOR_CONTROL_ATTRS = {
 
 def _as_view(rows: Any) -> Any:
     """Return ``(joints, N)`` index rows as the public shape: ``(N,)`` for a single joint."""
-    return rows[0] if rows.shape[0] == 1 else rows
+    return _row0(rows) if rows.shape[0] == 1 else rows
 
 
 def _check_reassigned_shape(name: str, rows: Any, previous: Any) -> None:
@@ -465,10 +465,10 @@ class Actuator:
                 f"{type(self.transmission).__name__} reads per-actuator targets, which requires actuator_indices"
             )
         if target_pos_indices is None:
-            target_pos_indices = actuator_indices if self._actuator_space_targets else self._pos_indices[0]
+            target_pos_indices = actuator_indices if self._actuator_space_targets else _row0(self._pos_indices)
         self.target_pos_indices = target_pos_indices
         """Indices into the target position array, shape ``(N,)``."""
-        self._target_vel_indices = actuator_indices if self._actuator_space_targets else self._indices[0]
+        self._target_vel_indices = actuator_indices if self._actuator_space_targets else _row0(self._indices)
         self.effort_indices = effort_indices if effort_indices is not None else self._indices
         self.actuator_indices = actuator_indices
         """Index of each actuator into per-actuator arrays, or ``None``."""
@@ -591,7 +591,7 @@ class Actuator:
         self._indices = rows
         self._indices_view = _as_view(rows)
         if previous is not None and not self._actuator_space_targets:
-            self._target_vel_indices = rows[0]
+            self._target_vel_indices = _row0(rows)
 
     @property
     def pos_indices(self) -> wp.array[wp.uint32] | wp.array2d[wp.uint32]:
@@ -795,7 +795,7 @@ class Actuator:
             options,
             self.num_actuators,
             self.device,
-            self._indices[0],
+            _row0(self._indices),
         )
 
     def set_effort_mode_explicit(self) -> None:
@@ -891,8 +891,8 @@ class Actuator:
         0. **Sensor and transmission state** — the optional sensor
            measures the joint positions and velocities, and the
            transmission maps them onto the actuator position and velocity,
-           which the drive reads. The clamps and motor read the actuator
-           velocity of the simulated joints.
+           which the drive reads. In explicit mode, the clamps and motor
+           read the actuator velocity of the simulated joints.
         1. **Interface** — transforms the targets and feedforward, e.g.
            reads delayed targets from ``current_state``.
         2. **Supply voltage** — the motor selects fixed or battery voltage

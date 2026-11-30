@@ -7,7 +7,7 @@ from typing import Any
 
 import warp as wp
 
-from .base import TransmissionBase
+from .base import TransmissionBase, _row0
 
 
 @wp.kernel
@@ -44,7 +44,7 @@ class TransmissionDirect(TransmissionBase):
         if cached is None or cached[0] is not rows:
             if len(cache) >= 8:
                 cache.clear()
-            cached = cache[id(rows)] = (rows, rows[0])
+            cached = cache[id(rows)] = (rows, _row0(rows))
         return cached[1]
 
     def finalize(self, device: wp.Device, num_actuators: int, num_joints: int, requires_grad: bool = False) -> None:

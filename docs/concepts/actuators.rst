@@ -69,8 +69,9 @@ effort at its end; the others are applied in this order:
    │   ├── ClampingCurrentDuty     (current estimate and duty limits; DUTY only)
    │   ├── ClampingDCMotor         (velocity-dependent saturation; EFFORT only)
    │   └── ClampingPositionBased   (position-dependent lookup table; EFFORT only)
-   └── Motor       (optional: converts motor voltage into actuator effort)
-       └── MotorDC                 (DC motor, optionally on a battery)
+   ├── Motor       (optional: converts motor voltage into actuator effort)
+   │   └── MotorDC                 (DC motor, optionally on a battery)
+   └── Transmission  (maps the actuator effort back onto the joints; the same object as above)
 
 **Sensor**
    Measures the joint positions and velocities before the transmission maps
@@ -145,7 +146,14 @@ the sensor, e.g. the motor velocity for back-EMF.  With a transmission
 other than :class:`TransmissionDirect`, the targets and feedforward are per
 actuator: :class:`~newton.ModelBuilder` registers
 ``control.actuator_target_pos``, ``actuator_target_vel`` and
-``actuator_feedforward``, one entry per actuator of the model.  With the
+``actuator_feedforward``, one entry per actuator of the model.  Entry ``i``
+belongs to the actuator with index ``i``, the value
+:meth:`~newton.ModelBuilder.add_actuator` returned, so actuators are numbered
+in the order they are added.  :meth:`~newton.ModelBuilder.replicate` adds the
+copies world by world: with ``K`` actuators per copy, actuator ``k`` of world
+``w`` has index ``w · K + k``, and
+``control.actuator_target_pos.reshape((world_count, K))`` holds one row per
+world.  With the
 default :class:`TransmissionDirect`, the actuator reads ``joint_target_q``,
 ``joint_target_qd`` and ``joint_act`` at its joint.  Drives with custom inputs
 require :class:`TransmissionDirect` and no sensor.

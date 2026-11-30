@@ -248,19 +248,6 @@ def _offset_entry_indices(values: list[Any], offset: int) -> list[int | tuple[in
     return [_entry_index(tuple(i + offset for i in _joint_tuple(value))) for value in values]
 
 
-def _effort_entry_indices(entry: Any) -> list[Any]:
-    """Return the effort indices of an ActuatorEntry.
-
-    An empty list means each actuator acts on the DOFs in ``indices``; actuators
-    appended to ``indices`` alone also act on their own DOFs.
-    """
-    if not entry.effort_indices:
-        return entry.indices
-    if len(entry.effort_indices) >= len(entry.indices):
-        return entry.effort_indices
-    return entry.effort_indices + entry.indices[len(entry.effort_indices) :]
-
-
 def _check_actuator_index_range(
     name: str, values: list[Any], count: int, kind: str, actuator_indices: list[int]
 ) -> None:
@@ -1033,7 +1020,7 @@ class ModelBuilder:
     class ActuatorEntry:
         """Stores accumulated specs for one group of compatible composed actuators.
 
-        Each element in ``indices``, ``pos_indices`` and ``effort_indices`` is
+        Each element in ``indices`` and ``pos_indices`` is
         the DOF index of the actuator's joint, or a tuple holding one DOF index
         per driven joint when the actuator drives several.  The entry key is
         ``(drive_class, interface_key, clamping_key, drive_shared_key, motor_key,
@@ -1064,9 +1051,6 @@ class ModelBuilder:
         transmission_class: type | None = None  # Transmission class (e.g. TransmissionFixed), or None
         transmission_shared_kwargs: dict = field(default_factory=dict)  # Shared transmission kwargs
         transmission_args: list[dict[str, list]] = field(default_factory=list)  # Per-actuator per-joint params
-        effort_indices: list[int | tuple[int, ...]] = field(
-            default_factory=list
-        )  # Per-actuator effort DOFs; empty: indices
 
         def __init__(
             self,
@@ -1093,7 +1077,6 @@ class ModelBuilder:
             transmission_class: type | None = None,
             transmission_shared_kwargs: dict | None = None,
             transmission_args: list[dict[str, list]] | None = None,
-            effort_indices: list[int | tuple[int, ...]] | None = None,
         ):
             """Initialize an actuator entry.
 
@@ -1107,14 +1090,12 @@ class ModelBuilder:
                     Entries built by hand without it get no per-actuator
                     arrays.
                 indices: One DOF index, or a tuple of one per driven joint,
-                    per actuator; *pos_indices* and *effort_indices* likewise.
+                    per actuator; *pos_indices* likewise.
                 sensor_args: Per-actuator sensor params; a joint parameter
                     ``<name>`` of the sensor is stored as ``<name>_indices``
                     and ``<name>_pos_indices``.
                 transmission_args: Per-actuator dicts of per-joint
                     transmission params, one list of values per param.
-                effort_indices: Empty (the default) means each actuator
-                    acts on the DOFs in *indices*.
             """
             self.drive_class = drive_class
             self.clamping_classes = clamping_classes
@@ -1136,9 +1117,6 @@ class ModelBuilder:
                 transmission_shared_kwargs if transmission_shared_kwargs is not None else {}
             )
             self.transmission_args = transmission_args if transmission_args is not None else []
-            self.effort_indices = (
-                [_entry_index(_joint_tuple(i)) for i in effort_indices] if effort_indices is not None else []
-            )
             self.sensor_class = sensor_class
             self.sensor_shared_kwargs = sensor_shared_kwargs if sensor_shared_kwargs is not None else {}
             self.sensor_args = sensor_args if sensor_args is not None else []
@@ -3703,7 +3681,6 @@ class ModelBuilder:
         delay_steps: int | None = None,
         pos_index: int | Sequence[int] | None = None,
         *,
-        effort_index: int | Sequence[int] | None = None,
         interface: tuple[type[InterfaceBase], dict[str, Any]] | None = None,
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
         sensor: tuple[type[SensorBase], dict[str, Any]] | None = None,
@@ -3725,8 +3702,7 @@ class ModelBuilder:
             drive_class: Drive class (e.g. :class:`~newton.actuators.DrivePD`).
             index: DOF index of the driven joint into ``joint_qd``-shaped
                 arrays (velocities; also velocity targets and feedforward with
-                the default transmission, and forces unless *effort_index* is
-                given), or a sequence with one DOF per driven joint. With more
+                the default transmission, and forces), or a sequence with one DOF per driven joint. With more
                 than one, a *transmission* other than
                 :class:`~newton.actuators.TransmissionDirect` must map them
                 onto one actuator coordinate.
@@ -3742,9 +3718,6 @@ class ModelBuilder:
                 *index* for floating-base or ball-joint articulations
                 where ``joint_q`` and ``joint_qd`` have different layouts. Takes
                 one index per driven joint, like *index*.
-            effort_index: DOF index into ``joint_qd``-shaped effort arrays
-                (the applied and raw effort outputs), one per driven joint.
-                Defaults to *index*.
             interface: Optional ``(InterfaceClass, kwargs)`` tuple that
                 transforms the targets and feedforward before the drive.
                 E.g. ``(InterfaceDelay, {"delay_steps": 3})``.
@@ -3758,7 +3731,7 @@ class ModelBuilder:
                 index or a joint label.
             transmission: Optional ``(TransmissionClass, kwargs)`` tuple that
                 maps the joints of *index* onto one actuator coordinate, and
-                the actuator effort onto the DOFs of *effort_index*. Its
+                the actuator effort back onto them. Its
                 parameters, except its ``SHARED_PARAMS``, take one value per
                 driven joint or one for all of them. E.g.
                 ``(TransmissionFixed, {"gear": [0.5, 0.5]})`` for a gripper.
@@ -3776,13 +3749,12 @@ class ModelBuilder:
             :meth:`add_battery`.
 
         Raises:
-            ValueError: *index* is empty; a DOF of *index* or *effort_index*,
-                or a coordinate of *pos_index*, belongs to another world than
+            ValueError: *index* is empty; a DOF of *index*, or a coordinate of *pos_index*, belongs to another world than
                 the current one; the sensor or transmission gets an unknown
                 parameter; *index* names
                 several joints without a transmission other than
-                :class:`~newton.actuators.TransmissionDirect`; *pos_index*,
-                *effort_index* or a transmission parameter does not have one
+                :class:`~newton.actuators.TransmissionDirect`; *pos_index*
+                or a transmission parameter does not have one
                 value per driven joint; a joint parameter of the sensor
                 does not name a single-DOF joint of the current
                 world or a global joint, of the type of the first joint of
@@ -3797,7 +3769,6 @@ class ModelBuilder:
         input_dofs = _joint_tuple(index)
         if not input_dofs:
             raise ValueError("add_actuator: index needs at least one DOF")
-        output_dofs = input_dofs if effort_index is None else _joint_tuple(effort_index)
         if pos_index is None:
             input_pos = input_dofs
         else:
@@ -3806,11 +3777,7 @@ class ModelBuilder:
                 raise ValueError(
                     f"add_actuator: pos_index has {len(input_pos)} indices for {len(input_dofs)} joint(s) of index"
                 )
-        if len(output_dofs) != len(input_dofs):
-            raise ValueError(
-                f"add_actuator: effort_index has {len(output_dofs)} indices for {len(input_dofs)} joint(s) of index"
-            )
-        for dof in (*input_dofs, *output_dofs):
+        for dof in input_dofs:
             if 0 <= dof < self.joint_dof_count:
                 dof_world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
                 if dof_world not in (-1, self.current_world):
@@ -4029,10 +3996,6 @@ class ModelBuilder:
 
         actuator = self.actuator_count
         self.actuator_count += 1
-        if entry.effort_indices or output_dofs != input_dofs:
-            if len(entry.effort_indices) != len(entry.indices):
-                entry.effort_indices = list(_effort_entry_indices(entry))
-            entry.effort_indices.append(_entry_index(output_dofs))
         entry.indices.append(_entry_index(input_dofs))
         entry.pos_indices.append(_entry_index(input_pos))
         entry.drive_args.append(drive_array_params)
@@ -6908,17 +6871,11 @@ class ModelBuilder:
                     sensor_shared_kwargs=sub_entry.sensor_shared_kwargs,
                 ),
             )
-            sub_effort_indices = _effort_entry_indices(sub_entry)
             for name, values, count, kind in (
                 ("index", sub_entry.indices, builder.joint_dof_count, "DOFs"),
-                ("effort_index", sub_effort_indices, builder.joint_dof_count, "DOFs"),
                 ("pos_index", sub_entry.pos_indices, builder.joint_coord_count, "joint coordinates"),
             ):
                 _check_actuator_index_range(name, values, count, kind, sub_entry.actuator_indices)
-            if entry.effort_indices or sub_entry.effort_indices:
-                if len(entry.effort_indices) != len(entry.indices):
-                    entry.effort_indices = list(_effort_entry_indices(entry))
-                entry.effort_indices.extend(_offset_entry_indices(sub_effort_indices, joint_dof_offset))
             entry.indices.extend(_offset_entry_indices(sub_entry.indices, joint_dof_offset))
             entry.actuator_indices.extend(idx + actuator_offset for idx in sub_entry.actuator_indices)
             entry.pos_indices.extend(_offset_entry_indices(sub_entry.pos_indices, joint_coord_offset))
@@ -17693,10 +17650,8 @@ class ModelBuilder:
             with_battery = self._actuators_with_battery()
             for entry in self.actuator_entries.values():
                 num_entry_actuators = len(entry.indices)
-                effort_entry_indices = _effort_entry_indices(entry)
                 for name, values in (
                     ("pos_indices", entry.pos_indices),
-                    ("effort_indices", effort_entry_indices),
                     ("interface_args", entry.interface_args),
                     ("motor_args", entry.motor_args),
                     ("sensor_args", entry.sensor_args),
@@ -17709,7 +17664,6 @@ class ModelBuilder:
                         )
                 for name, values, count, kind in (
                     ("index", entry.indices, self.joint_dof_count, "DOFs"),
-                    ("effort_index", effort_entry_indices, self.joint_dof_count, "DOFs"),
                     ("pos_index", entry.pos_indices, self.joint_coord_count, "joint coordinates"),
                 ):
                     _check_actuator_index_range(name, values, count, kind, entry.actuator_indices)
@@ -17718,9 +17672,6 @@ class ModelBuilder:
                 pos_indices_arg = None
                 if entry.pos_indices != entry.indices:
                     pos_indices_arg = self._build_joint_index_array(entry.pos_indices, device)
-                effort_indices_arg = None
-                if effort_entry_indices != entry.indices:
-                    effort_indices_arg = self._build_joint_index_array(effort_entry_indices, device)
 
                 # Build drive from stacked per-DOF arrays + shared kwargs
                 drive_arrays = self._stack_args_to_arrays(entry.drive_args, device=device, requires_grad=requires_grad)
@@ -17807,7 +17758,6 @@ class ModelBuilder:
                     drive=drive,
                     clamping=clamping_objs if clamping_objs else None,
                     pos_indices=pos_indices_arg,
-                    effort_indices=effort_indices_arg,
                     requires_grad=requires_grad,
                     interface=interface_obj,
                     motor=motor_obj,
