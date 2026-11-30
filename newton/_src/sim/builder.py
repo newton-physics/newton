@@ -89,6 +89,7 @@ from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
+from ..utils.deprecation import warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -221,7 +222,16 @@ _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
-    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; use input_processor_args instead."
+    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; "
+    "use ModelBuilder.add_actuator(input_processors=[(InputProcessorDelay, {'delay_steps': ...})]) instead."
+)
+_ACTUATOR_ENTRY_DEPRECATION_MSG = (
+    "ModelBuilder.ActuatorEntry is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
+)
+_ACTUATOR_ENTRIES_DEPRECATION_MSG = (
+    "ModelBuilder.actuator_entries is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
 )
 _ADD_MUSCLE_DEPRECATION_MSG = (
     "ModelBuilder.add_muscle() is deprecated in Newton 1.9 and will be removed in a future release. "
@@ -994,7 +1004,7 @@ class ModelBuilder:
         )
 
     @dataclass
-    class BatteryEntry:
+    class _BatteryEntry:
         """Stores accumulated specs for the batteries of one battery class."""
 
         battery_class: type  # BatteryBase subclass (e.g. BatteryConstantResistance)
@@ -1003,7 +1013,7 @@ class ModelBuilder:
         world: list[int] = field(default_factory=list)  # Per-battery world
 
     @dataclass(init=False)
-    class ActuatorEntry:
+    class _ActuatorEntry:
         """Stores accumulated specs for one group of compatible composed actuators.
 
         Each element in ``indices`` is a single DOF index.  The entry key is
@@ -1048,6 +1058,7 @@ class ModelBuilder:
             motor_class: type | None = None,
             motor_shared_kwargs: dict | None = None,
             motor_args: list[dict[str, Any]] | None = None,
+            _internal: bool = False,
         ):
             """Initialize an actuator entry.
 
@@ -1060,7 +1071,11 @@ class ModelBuilder:
                     arrays, as returned by :meth:`ModelBuilder.add_actuator`.
                     Entries built by hand without it get no per-actuator
                     arrays.
+                _internal: Whether the builder creates the entry; any
+                    other caller gets a deprecation warning.
             """
+            if not _internal:
+                warn_deprecation(_ACTUATOR_ENTRY_DEPRECATION_MSG)
             self.drive_class = drive_class
             self.clamping_classes = clamping_classes
             self.clamping_shared_kwargs = clamping_shared_kwargs
@@ -1078,7 +1093,7 @@ class ModelBuilder:
             self.motor_args = motor_args if motor_args is not None else []
             if delay_args is _ACTUATOR_ENTRY_DELAY_ARGS_UNSET:
                 return
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             if not delay_args:
                 return
             from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
@@ -1099,7 +1114,7 @@ class ModelBuilder:
             .. deprecated:: 1.9
                 Use :attr:`input_processor_args` instead.
             """
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             slot = self._delay_slot()
             if slot is None:
                 return []
@@ -1109,7 +1124,7 @@ class ModelBuilder:
         def delay_args(self, value: list[dict[str, Any]]) -> None:
             from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
 
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             value = [dict(delay) for delay in value]
             if not self.input_processor_args:
                 self.input_processor_args = [[] for _ in value]
@@ -1136,6 +1151,24 @@ class ModelBuilder:
                 if issubclass(proc_class, InputProcessorDelay):
                     return i
             return None
+
+    ActuatorEntry = _ActuatorEntry
+
+    @property
+    def actuator_entries(self) -> dict[tuple, Any]:
+        """Deprecated actuator entries of the builder.
+
+        .. deprecated:: 1.9
+            Add actuators with :meth:`add_actuator` and read them from
+            :attr:`Model.actuators <newton.Model.actuators>` instead.
+        """
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        return self._actuator_entries
+
+    @actuator_entries.setter
+    def actuator_entries(self, value: dict[tuple, Any]) -> None:
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        self._actuator_entries = value
 
     @dataclass
     class BvhConfig:
@@ -2841,11 +2874,9 @@ class ModelBuilder:
         self._placement_filled_attribute_keys: set[str] = set()
         """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
-        # Actuator entries (accumulated during add_actuator calls)
-        # Key is (drive_class, delay is not None, clamping_key, drive_shared_key) to group compatible actuators
-        self.actuator_entries: dict[tuple, ModelBuilder.ActuatorEntry] = {}
+        self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
         """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
-        self.battery_entries: dict[type, ModelBuilder.BatteryEntry] = {}
+        self._battery_entries: dict[type, ModelBuilder._BatteryEntry] = {}
         """Battery entry groups accumulated from :meth:`add_battery`, keyed by battery class."""
 
         # Equality constraints are canonical MuJoCo custom attributes and must be available
@@ -3708,7 +3739,7 @@ class ModelBuilder:
                 take a joint index or a joint label; ``None`` selects the
                 actuated joint.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
-                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "vin": 12.0})``.
+                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
             **kwargs: Per-DOF drive parameters (e.g. ``kp``, ``kd``).
 
         Returns:
@@ -3850,9 +3881,9 @@ class ModelBuilder:
         motor_key = (motor_class, tuple(sorted((k, _make_hashable(v)) for k, v in motor_shared.items())))
         entry_key = (drive_class, input_processor_key, clamping_key, drive_shared_key, motor_key)
 
-        entry = self.actuator_entries.setdefault(
+        entry = self._actuator_entries.setdefault(
             entry_key,
-            ModelBuilder.ActuatorEntry(
+            ModelBuilder._ActuatorEntry(
                 drive_class=drive_class,
                 clamping_classes=clamping_classes,
                 clamping_shared_kwargs=clamping_shared_kwargs,
@@ -3866,6 +3897,7 @@ class ModelBuilder:
                 input_processor_args=[],
                 motor_class=motor_class,
                 motor_shared_kwargs=motor_shared,
+                _internal=True,
             ),
         )
 
@@ -3912,7 +3944,7 @@ class ModelBuilder:
         with_battery = self._actuators_with_battery()
         rows = {
             row: (dof, entry.motor_args[i] if entry.motor_args else {})
-            for entry in self.actuator_entries.values()
+            for entry in self._actuator_entries.values()
             for i, (row, dof) in enumerate(zip(entry.actuator_indices, entry.indices, strict=False))
         }
         for actuator in actuators:
@@ -3930,7 +3962,7 @@ class ModelBuilder:
                 )
             if actuator in with_battery:
                 raise ValueError(f"add_battery: actuator {actuator} already draws from a battery")
-        entry = self.battery_entries.setdefault(battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class))
+        entry = self._battery_entries.setdefault(battery_class, ModelBuilder._BatteryEntry(battery_class=battery_class))
         entry.args.append(args)
         entry.actuators.append(actuators)
         entry.world.append(self.current_world)
@@ -3939,7 +3971,7 @@ class ModelBuilder:
         """Return the actuators that draw from a battery added with :meth:`add_battery`."""
         return {
             actuator
-            for entry in self.battery_entries.values()
+            for entry in self._battery_entries.values()
             for actuators in entry.actuators
             for actuator in actuators
         }
@@ -4796,8 +4828,8 @@ class ModelBuilder:
         self.joint_constraint_count += copy_count * counts["joint_constraint"]
 
         custom_attributes = self._prepare_builder_custom_attributes(builder)
-        has_actuators = bool(builder.actuator_entries)
-        has_batteries = bool(builder.battery_entries)
+        has_actuators = bool(builder._actuator_entries)
+        has_batteries = bool(builder._battery_entries)
         # Transformers can observe actuators and batteries merged by earlier copies.
         needs_ordered_merge = (has_actuators or has_batteries) and any(
             attr.values and attr.reference_value_transformer is not None for attr in custom_attributes.values()
@@ -6822,9 +6854,9 @@ class ModelBuilder:
             self._add_custom_attribute_model_finalizer(key, finalizer)
 
     def _merge_builder_batteries(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
-        for battery_class, sub_entry in builder.battery_entries.items():
-            entry = self.battery_entries.setdefault(
-                battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class)
+        for battery_class, sub_entry in builder._battery_entries.items():
+            entry = self._battery_entries.setdefault(
+                battery_class, ModelBuilder._BatteryEntry(battery_class=battery_class)
             )
             entry.args.extend(sub_entry.args)
             entry.actuators.extend([idx + actuator_offset for idx in actuators] for actuators in sub_entry.actuators)
@@ -6837,10 +6869,10 @@ class ModelBuilder:
         joint_coord_offset: int,
         actuator_offset: int,
     ) -> None:
-        for entry_key, sub_entry in builder.actuator_entries.items():
-            entry = self.actuator_entries.setdefault(
+        for entry_key, sub_entry in builder._actuator_entries.items():
+            entry = self._actuator_entries.setdefault(
                 entry_key,
-                ModelBuilder.ActuatorEntry(
+                ModelBuilder._ActuatorEntry(
                     drive_class=sub_entry.drive_class,
                     clamping_classes=sub_entry.clamping_classes,
                     clamping_shared_kwargs=sub_entry.clamping_shared_kwargs,
@@ -6854,6 +6886,7 @@ class ModelBuilder:
                     input_processor_args=[],
                     motor_class=sub_entry.motor_class,
                     motor_shared_kwargs=sub_entry.motor_shared_kwargs,
+                    _internal=True,
                 ),
             )
             entry.indices.extend(idx + joint_dof_offset for idx in sub_entry.indices)
@@ -8037,7 +8070,9 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance joints are currently only supported in :class:`newton.solvers.SolverXPBD`.
+        .. note:: Distance limits are currently enforced only by :class:`newton.solvers.SolverXPBD` and,
+            on a joint that roots its articulation with ``enable_joint_limits=True``,
+            :class:`newton.solvers.SolverSteel`.
 
         """
 
@@ -17671,10 +17706,11 @@ class ModelBuilder:
             # Create actuators from accumulated entries
             from ..actuators.actuator import Actuator  # noqa: PLC0415
             from ..actuators.clamping.clamping_current_duty import ClampingCurrentDuty  # noqa: PLC0415
+            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
 
             m.actuators = []
             with_battery = self._actuators_with_battery()
-            for entry in self.actuator_entries.values():
+            for entry in self._actuator_entries.values():
                 indices = self._build_index_array(entry.indices, device)
 
                 pos_indices_arg = None
@@ -17697,10 +17733,15 @@ class ModelBuilder:
                             index_arrays[key] = self._build_index_array(
                                 [args.pop(key) for args in proc_args_per_actuator], device
                             )
+                    proc_kwargs = dict(shared_kw)
+                    if issubclass(proc_class, InputProcessorDelay):
+                        proc_kwargs["max_delay"] = max(
+                            max(args.pop("max_delay", 1), args["delay_steps"]) for args in proc_args_per_actuator
+                        )
                     proc_arrays = self._stack_args_to_arrays(
                         proc_args_per_actuator, device=device, requires_grad=requires_grad, default_dtype=wp.int32
                     )
-                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **shared_kw))
+                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **proc_kwargs))
 
                 motor_obj = None
                 if entry.motor_class is not None:
@@ -17752,7 +17793,7 @@ class ModelBuilder:
                 m.actuators.append(actuator)
 
             m.batteries = []
-            for entry in self.battery_entries.values():
+            for entry in self._battery_entries.values():
                 actuator_counts = [len(actuators) for actuators in entry.actuators]
                 m.batteries.append(
                     entry.battery_class(

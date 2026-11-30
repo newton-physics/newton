@@ -1216,7 +1216,12 @@ def parse_usd(
         visual_shape_cfg_for_prim.is_visible = is_site or visuals.is_viewport_drawn(prim)
         material_props = visuals.get_material_props_cached(prim)
         shape_color = material_props.get("color")
-        shape_visual_kwargs = {}
+        shape_visual_kwargs: dict[str, Any] = {}
+        shape_custom_attrs = usd.get_custom_attribute_values(
+            prim, builder_custom_attr_shape, context={"builder": builder}
+        )
+        if shape_custom_attrs:
+            shape_visual_kwargs["custom_attributes"] = shape_custom_attrs
         if material_props.get("opacity") is not None:
             shape_visual_kwargs["opacity"] = material_props["opacity"]
         # A textured mesh resolves no scalar color on purpose, so the texture is not tinted;
@@ -1337,6 +1342,7 @@ def parse_usd(
                             cfg=visual_shape_cfg_for_prim,
                             color=None,
                             label=subset_path,
+                            custom_attributes=shape_custom_attrs or None,
                         )
                         path_shape_map[subset_path] = subset_shape_id
                         path_shape_scale[subset_path] = scale
@@ -3140,11 +3146,8 @@ def parse_usd(
 
     # Parse Newton actuator prims from the USD stage.
     from ..actuators.input_processors.base import InputProcessorBase  # noqa: PLC0415
-    from ..actuators.motor_dc import MotorDC  # noqa: PLC0415
-    from ..actuators.usd_parser import BatteryParsed, _parse_actuator_prim, parse_battery_prim  # noqa: PLC0415
+    from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
 
-    batteries: dict[str, BatteryParsed] = {}
-    battery_actuators: dict[str, list[int]] = {}
     actuator_count = 0
     add_actuator_params = set(inspect.signature(builder.add_actuator).parameters) - {"kwargs"}
     path_to_dof = {
@@ -3157,15 +3160,11 @@ def parse_usd(
         for path, idx in path_joint_map.items()
         if idx < len(builder.joint_q_start)
     }
-    # Include instance proxies so actuators and batteries under instanceable prims are imported
+    # Include instance proxies so actuators under instanceable prims are imported
     # together with the joints they drive, which the joint traversal above also reaches.
     for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()):
         prim_path = str(prim.GetPath())
         if any(re.match(pattern, prim_path) for pattern in ignore_paths):
-            continue
-        battery = parse_battery_prim(prim)
-        if battery is not None:
-            batteries[prim_path] = battery
             continue
         parsed = _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints)
         if parsed is None:
@@ -3193,7 +3192,6 @@ def parse_usd(
 
         input_processor_specs = []
         clamping_specs = []
-        motor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
             if issubclass(comp_class, InputProcessorBase):
                 proc_kwargs = dict(comp_kwargs)
@@ -3207,49 +3205,21 @@ def parse_usd(
                             )
                         proc_kwargs[name] = path_joint_map[path]
                 input_processor_specs.append((comp_class, proc_kwargs))
-            elif issubclass(comp_class, MotorDC):
-                motor_spec = (comp_class, dict(comp_kwargs))
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
         drive_kwargs = {name: value for name, value in parsed.drive_kwargs.items() if name not in add_actuator_params}
-        battery_path = parsed.battery_path
-        if battery_path is not None:
-            if motor_spec is None:
-                raise ValueError(
-                    f"Actuator prim {prim.GetPath()} draws from battery '{battery_path}' but has no motor; "
-                    "apply a motor schema such as NewtonDCMotorAPI"
-                )
-            motor_spec[1]["supply_from_battery"] = True
-        if motor_spec is not None:
-            motor_class, motor_kwargs = motor_spec
-            resolved_motor = motor_class.resolve_arguments(motor_kwargs)
-            motor_spec = (motor_class, {k: v for k, v in motor_kwargs.items() if k in resolved_motor})
-        actuator = builder.add_actuator(
+        builder.add_actuator(
             parsed.drive_class,
             index=dof_index,
             clamping=clamping_specs if clamping_specs else None,
             pos_index=pos_index,
             input_processors=input_processor_specs,
-            motor=motor_spec,
             **drive_kwargs,
         )
-        if battery_path is not None:
-            battery_actuators.setdefault(battery_path, []).append(actuator)
         actuator_count += 1
     if verbose and actuator_count > 0:
         logger.info("Added %s actuator(s) from USD", actuator_count)
-    for battery_path in battery_actuators.keys() - batteries.keys():
-        # A battery may sit outside root_path, e.g. shared by several robots.
-        battery = None
-        if not any(re.match(pattern, battery_path) for pattern in ignore_paths):
-            battery = parse_battery_prim(stage.GetPrimAtPath(battery_path))
-        if battery is None:
-            raise ValueError(f"Actuators reference '{battery_path}' in 'newton:supply', which is not a battery prim")
-        batteries[battery_path] = battery
-    for path, battery in batteries.items():
-        if path in battery_actuators:
-            builder.add_battery(battery.battery_class, battery_actuators[path], **battery.battery_kwargs)
 
     result = {
         "fps": stage.GetFramesPerSecond(),

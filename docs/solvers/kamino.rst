@@ -605,3 +605,22 @@ or entirely actuated. Different non-passive target modes are allowed within a
 joint, but mixing passive and actuated DoFs within one joint is not yet
 supported. The ``fk_actuation_flag`` model attribute provides an explicit
 joint-level override for this FK partition.
+
+Joint constraint forces
+-----------------------
+
+:meth:`~newton.solvers.SolverKamino.register_custom_attributes` registers
+state attributes that receive the joint constraint forces [N or N·m] of
+each step. Kamino reads them back as the warm start of the next step:
+
+- ``joint_lambdas``: kinematic joint constraints, one entry per joint
+  constraint.
+- ``joint_lambdas_dyn``: implicit joint dynamics (armature, damping, and
+  implicit PD), one entry per joint DoF.
+- ``joint_lambdas_f``: Coulomb joint friction, one entry per joint DoF.
+- ``joint_lambdas_tau``: effort-limited implicit PD, one entry per joint DoF.
+
+A DoF without a constraint of the given kind reads zero. Register the
+attributes before finalizing the model so :meth:`~newton.Model.state`
+allocates them; otherwise the first step or reset allocates them, which is not
+safe during CUDA graph capture.
