@@ -65,7 +65,7 @@ LATCH_SPRING_KE = 0.15  # angular return-spring stiffness [N*m/rad]
 LATCH_SPRING_KD = 0.03  # angular return-spring damping [N*m*s/rad]
 LATCH_LIMIT_KD = 1.0e-4  # angular limit damping [N*m*s/rad]
 
-LATCH_PRESS_TRAVEL = 0.003  # downward mouse drag that fully depresses the picked latch [m]
+LATCH_PRESS_TRAVEL = 0.0015  # cursor depth below the picked latch point that fully depresses it [m]
 
 # Mouse picking gains, lower than the viewer defaults so a pull on the latch does not strain its hinge.
 MOUSE_STIFFNESS = 150.0  # spring toward the cursor [1/s^2]
@@ -407,7 +407,6 @@ class Example:
         self.control = self.model.control()
         latch_target_index = int(self.model.joint_target_q_start.numpy()[rev_joint])
         self._latch_target = self.control.joint_target_q[latch_target_index : latch_target_index + 1]
-        self._latch_pick_height = None
         self.collision_pipeline = newton.CollisionPipeline(self.model)
         self.contacts = self.collision_pipeline.contacts()
 
@@ -500,16 +499,12 @@ class Example:
         self._pick_target.assign([gp])
 
         # The picking force pulls the light latch mostly along the hinge and barely turns it,
-        # so a downward drag of the picked latch moves its hinge target instead.
+        # so the picked latch is pressed through its hinge target, by how far the cursor is
+        # below the picked point.
         press = 0.0
         if picked_body == self._latch_body:
-            height = picking.pick_target[2]
-            if self._latch_pick_height is None:
-                self._latch_pick_height = height
-            drag = self._latch_pick_height - height
+            drag = picking.pick_point[2] - picking.pick_target[2]
             press = LATCH_LIMIT_LOWER * min(max(drag / LATCH_PRESS_TRAVEL, 0.0), 1.0)
-        else:
-            self._latch_pick_height = None
         self._latch_target.fill_(press)
 
         if self.graph:
