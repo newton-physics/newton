@@ -290,7 +290,7 @@ class _InitializeModelSensorCamera:
 
 
 class KpiInitializeModelSensorCamera(_InitializeModelSensorCamera):
-    params = (["franka_cabinet", "quadruped"], [4096])
+    params = (["franka_kitchen", "quadruped"], [4096])
     timeout = 3600
 
 
@@ -398,7 +398,7 @@ class FastInitializeViewerGL:
 
 
 class FastInitializeModelSensorCamera(_InitializeModelSensorCamera):
-    params = (["franka_cabinet", "quadruped"], [256])
+    params = (["franka_kitchen", "quadruped"], [256])
 
 
 class FastInitializeModelStackedBoxes:

@@ -3,24 +3,25 @@
 
 """Rendering benchmarks for the site-backed camera sensor.
 
-``FastSensorCamera`` and ``FastSensorCameraPixel`` measure Isaac Lab's Franka
-cabinet scene with tiled and pixel-priority rendering in CI. The other scene
+``FastSensorCamera`` and ``FastSensorCameraPixel`` measure a Franka opening a
+kitchen drawer with tiled and pixel-priority rendering in CI. The other scene
 benchmarks cover varying visual complexity and are intended for hill-climbing
 renderer performance:
 
-- ``franka_cabinet``: Isaac Lab's Franka cabinet scene; the Panda pulls the top drawer open and pushes it shut.
+- ``franka_kitchen``: part of the newton-assets kitchen's counter run; a Franka pulls a drawer open and pushes it shut.
 - ``quadruped``: an ANYmal D quadruped trotting in place while turning.
 - ``shapes_256``: 256 primitive shapes raining onto the ground and tumbling as they fall.
 - ``cloth``: a 32x32-vertex cloth (1,922 triangles) dropping onto a sphere and draping over it.
 - ``particles``: a block of granular material collapsing onto a box and the ground.
-- ``gaussians``: the Panda picking up a rubber duck made of 20,000 Gaussian splats from a table and putting it down.
+- ``gaussians``: the Franka picking up a rubber duck made of 20,000 Gaussian splats from a table and putting it down.
 
 Like MuJoCo Warp's render benchmarks, which replay recorded task trajectories, every scene moves:
 one world's motion is recorded at setup, by keyframes or by simulating the cloth and the
 granular material, and each frame replays it into every world at a different phase. Only the
 shape and particle BVH refit and the render, including the deformable sync it performs, are
-timed. Replaying the motion and the simulation that recorded it are not, so physics changes
-do not move the rendering numbers.
+timed. Replaying the motion and the simulation that recorded it are not, so solver speed
+does not move the rendering numbers; a change in how the cloth or granular material moves
+still changes what is rendered.
 
 Each scene is described once as a :class:`ScenePreset` in :data:`SCENES` and is
 shared between the ASV benchmark classes and the preview generator, so
@@ -39,6 +40,7 @@ from asv_runner.benchmarks.mark import skip_benchmark_if
 wp.config.enable_backward = False
 wp.config.log_level = wp.LOG_WARNING
 
+import copy
 import math
 import os
 import random
@@ -51,13 +53,9 @@ from typing import Any, Literal
 import numpy as np
 
 import newton
-import newton.examples
 import newton.utils
 from newton import ShapeFlags
 from newton.sensors import SensorCamera
-
-# newton-assets revision holding Isaac Lab's Sektion cabinet and Panda USDs (newton-physics/newton-assets#59).
-ISAACLAB_ASSETS_REF = "e14bec37474c0898b64383df12d635589383040c"
 
 SKY_COLOR = 0xFFFFA144
 """Packed RGBA background: the sky blue of Newton's viewer."""
@@ -72,9 +70,9 @@ RENDER_ORDER = SensorCamera.RenderOrder.TILED
 RENDER_TILE_WIDTH = 8
 RENDER_TILE_HEIGHT = 8
 
-# Arm "ready" pose of Isaac Lab's Franka tasks [rad], from FrankaCabinetEnvCfg.
-_PANDA_READY = [1.157, -1.066, -0.155, -2.239, -1.841, 1.003, 0.469]
-_PANDA_FINGERS_OPEN = 0.04
+# Arm "ready" pose of Isaac Lab's Franka cabinet task [rad], from FrankaCabinetEnvCfg.
+_FRANKA_READY = [1.157, -1.066, -0.155, -2.239, -1.841, 1.003, 0.469]
+_FRANKA_FINGERS_OPEN = 0.04
 """Finger joint position [m] with the gripper open."""
 
 # Nominal standing configuration, from Isaac Lab's ANYmal locomotion configs.
@@ -106,7 +104,7 @@ _MANY_SHAPES_COLORS = (
 def _set_joint_positions(builder: newton.ModelBuilder, joint_positions: dict[str, float]) -> None:
     """Set initial positions of single-DOF joints by joint name.
 
-    Importers produce hierarchical labels like ``"/panda/panda_joint1"``, so names
+    Importers produce hierarchical labels like ``"fr3/fr3_joint1"``, so names
     are matched against the last path component of each joint label.
     """
     remaining = dict(joint_positions)
@@ -143,41 +141,57 @@ def _build_quadruped() -> newton.ModelBuilder:
     return builder
 
 
-def _add_panda(builder: newton.ModelBuilder, xform: wp.transform) -> None:
-    """Add Isaac Lab's Panda at ``xform`` in its ready pose."""
-    builder.add_usd(
-        str(newton.utils.download_asset("franka_emika_panda", ref=ISAACLAB_ASSETS_REF) / "usd/panda_instanceable.usd"),
+def _add_franka(builder: newton.ModelBuilder, xform: wp.transform) -> None:
+    """Add the newton-assets Franka with its hand at ``xform`` in its ready pose."""
+    builder.add_urdf(
+        newton.utils.download_asset("franka_emika_panda") / "urdf/fr3_franka_hand.urdf",
         xform=xform,
         floating=False,
-        hide_collision_shapes=True,
+        joint_damping_mode="passive",
     )
     _set_joint_positions(
         builder,
         {
-            **{f"panda_joint{i + 1}": value for i, value in enumerate(_PANDA_READY)},
-            "panda_finger_joint1": _PANDA_FINGERS_OPEN,
-            "panda_finger_joint2": _PANDA_FINGERS_OPEN,
+            **{f"fr3_joint{i + 1}": value for i, value in enumerate(_FRANKA_READY)},
+            "fr3_finger_joint1": _FRANKA_FINGERS_OPEN,
+            "fr3_finger_joint2": _FRANKA_FINGERS_OPEN,
         },
     )
 
 
-def _build_franka_cabinet() -> newton.ModelBuilder:
-    """Isaac Lab's Franka cabinet (open-drawer) scene.
+# The kitchen parts the drawer task keeps, so the scene stays small and loads fast: the back wall
+# and the counter run beside the robot, with its drawers, upper cabinet and window. The island,
+# the side walls, the floor (the ground plane replaces it) and the stovetop end are left out.
+_KITCHEN_PARTS = (
+    "wall_room_main",
+    "counter_corner_main_group",
+    "counter_1_main_group",
+    "stack_1_main_group",
+    "stack_2_main_group",
+    "cab_corner_main_group",
+    "cab_corner_2_main_group",
+    "cab_1_main_group",
+    "window_group_main_group",
+    "paper_towel_main_group",
+)
 
-    Layout follows FrankaCabinetEnvCfg, with its Sektion cabinet and Panda USDs: the cabinet
-    sits at the origin raised 0.4 m, with the arm 1 m away rotated to face the drawers.
-    """
+
+def _build_franka_kitchen() -> newton.ModelBuilder:
+    """A Franka facing a drawer in part of the newton-assets kitchen's counter run."""
     builder = newton.ModelBuilder()
-    builder.add_usd(
-        str(
-            newton.utils.download_asset("sektion_cabinet", ref=ISAACLAB_ASSETS_REF)
-            / "usd/sektion_cabinet_instanceable.usd"
-        ),
-        xform=wp.transform(wp.vec3(0.0, 0.0, 0.4), wp.quat_identity()),
+    builder.add_mjcf(
+        str(newton.utils.download_asset("kitchen") / "mjcf/kitchen.xml"),
+        ignore_names=(f"^(?!({'|'.join(_KITCHEN_PARTS)}))",),
         floating=False,
-        hide_collision_shapes=True,
+        parse_sites=False,
+        # Render the visual geometry once instead of with a hidden collision copy of each part.
+        parse_visuals_as_colliders=True,
     )
-    _add_panda(builder, wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi)))
+    _add_franka(
+        builder, wp.transform(wp.vec3(0.95, -1.3, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5 * math.pi))
+    )
+    # Most kitchen parts hang off fixed joints; merging them leaves only the moving bodies.
+    builder.collapse_fixed_joints()
     return builder
 
 
@@ -337,7 +351,7 @@ def _duck_splats() -> newton.Gaussian:
 
 
 def _build_gaussians() -> newton.ModelBuilder:
-    """Isaac Lab's Panda at a table, beside a rubber duck made of Gaussian splats."""
+    """The Franka at a table, beside a rubber duck made of Gaussian splats."""
     builder = newton.ModelBuilder()
     builder.add_shape_box(
         -1,
@@ -347,7 +361,7 @@ def _build_gaussians() -> newton.ModelBuilder:
         hz=0.5 * _TABLE_HEIGHT,
         color=(0.62, 0.45, 0.3),
     )
-    _add_panda(builder, wp.transform(wp.vec3(0.0, 0.0, _TABLE_HEIGHT), wp.quat_identity()))
+    _add_franka(builder, wp.transform(wp.vec3(0.0, 0.0, _TABLE_HEIGHT), wp.quat_identity()))
     duck = builder.add_body(xform=wp.transform(wp.vec3(*_DUCK_PICK, _DUCK_HEIGHT), wp.quat_identity()), label="duck")
     builder.add_shape_gaussian(duck, gaussian=_duck_splats())
     return builder
@@ -396,41 +410,42 @@ def _fall(t: np.ndarray, start: np.ndarray, duration: float) -> np.ndarray:
 
 
 # Arm joint values [rad] from inverse kinematics on the hand's TCP: hovering in front of the
-# top drawer handle, then holding the handle with the drawer opened by 0, 0.1, 0.2 and 0.3 m.
-_PANDA_PREGRASP = [1.695, -1.393, -0.777, -2.158, -2.156, 2.093, 0.19]
-_PANDA_PULL = [
-    [1.945, -1.318, -0.959, -1.807, -2.268, 2.223, 0.135],
-    [1.729, -1.375, -0.811, -2.106, -2.178, 2.116, 0.187],
-    [1.561, -1.46, -0.634, -2.339, -2.037, 2.019, 0.198],
-    [1.443, -1.565, -0.421, -2.508, -1.842, 1.921, 0.179],
+# upper left drawer's handle, then holding the handle with the drawer opened by 0, 0.1, 0.2 and 0.3 m.
+_FRANKA_PREGRASP = [1.762, -1.287, -0.741, -1.984, -2.073, 2.091, 0.118]
+_FRANKA_PULL = [
+    [2.027, -1.214, -0.94, -1.621, -2.167, 2.23, 0.042],
+    [1.797, -1.27, -0.777, -1.931, -2.091, 2.117, 0.112],
+    [1.63, -1.351, -0.593, -2.164, -1.972, 2.006, 0.135],
+    [1.516, -1.441, -0.388, -2.328, -1.81, 1.892, 0.13],
 ]
 
 
-def _set_panda(q: np.ndarray, coords: dict[str, int], arm: list[float] | np.ndarray, fingers: float) -> None:
-    q[[coords[f"panda_joint{i}"] for i in range(1, 8)]] = arm
-    q[[coords["panda_finger_joint1"], coords["panda_finger_joint2"]]] = fingers
+def _set_franka(q: np.ndarray, coords: dict[str, int], arm: list[float] | np.ndarray, fingers: float) -> None:
+    q[[coords[f"fr3_joint{i}"] for i in range(1, 8)]] = arm
+    q[[coords["fr3_finger_joint1"], coords["fr3_finger_joint2"]]] = fingers
 
 
-def _franka_cabinet_motion(model: newton.Model, t: float) -> np.ndarray:
-    """Reach the top drawer, grasp it, pull it open, push it shut, release and return."""
-    opened, closed = _PANDA_FINGERS_OPEN, 0.012
+def _franka_kitchen_motion(model: newton.Model, t: float) -> np.ndarray:
+    """Reach the drawer, grasp its handle, pull it open, push it shut, release and return."""
+    opened, closed = _FRANKA_FINGERS_OPEN, 0.012
     # Columns: drawer opening [m], seven arm joints [rad], finger opening [m].
     frames = [
-        (0.00, 0.0, _PANDA_READY, opened),
-        (0.14, 0.0, _PANDA_PREGRASP, opened),
-        (0.22, 0.0, _PANDA_PULL[0], opened),
-        (0.28, 0.0, _PANDA_PULL[0], closed),
-        *((0.28 + 0.08 * k, 0.1 * k, _PANDA_PULL[k], closed) for k in (1, 2, 3)),
-        *((0.60 + 0.08 * k, 0.1 * (3 - k), _PANDA_PULL[3 - k], closed) for k in (1, 2, 3)),
-        (0.90, 0.0, _PANDA_PULL[0], opened),
-        (0.95, 0.0, _PANDA_PREGRASP, opened),
-        (1.00, 0.0, _PANDA_READY, opened),
+        (0.00, 0.0, _FRANKA_READY, opened),
+        (0.14, 0.0, _FRANKA_PREGRASP, opened),
+        (0.22, 0.0, _FRANKA_PULL[0], opened),
+        (0.28, 0.0, _FRANKA_PULL[0], closed),
+        *((0.28 + 0.08 * k, 0.1 * k, _FRANKA_PULL[k], closed) for k in (1, 2, 3)),
+        *((0.60 + 0.08 * k, 0.1 * (3 - k), _FRANKA_PULL[3 - k], closed) for k in (1, 2, 3)),
+        (0.90, 0.0, _FRANKA_PULL[0], opened),
+        (0.95, 0.0, _FRANKA_PREGRASP, opened),
+        (1.00, 0.0, _FRANKA_READY, opened),
     ]
     drawer, *arm, fingers = _keyframes(t, [f[0] for f in frames], [[f[1], *f[2], f[3]] for f in frames])
     coords = _joint_coordinates(model)
     q = model.joint_q.numpy()
-    q[coords["drawer_top_joint"]] = drawer
-    _set_panda(q, coords, arm, fingers)
+    # The drawer slides open along -y.
+    q[coords["stack_1_main_group_2_slidejoint"]] = -drawer
+    _set_franka(q, coords, arm, fingers)
     return q
 
 
@@ -472,29 +487,29 @@ _DUCK_HEIGHT = _TABLE_HEIGHT + _DUCK_SCALE * 0.04
 
 # Arm joint values [rad] of Isaac Lab's lift task home pose, and from inverse kinematics on the
 # hand's TCP pointing down: 0.18 m above the duck at its pick and place poses, and grasping it there.
-_PANDA_HOME = [0.0, -0.569, 0.0, -2.81, 0.0, 3.037, 0.741]
-_PANDA_ABOVE_PICK = [-0.371, 0.116, -0.044, -2.192, 0.007, 2.308, 0.366]
-_PANDA_AT_PICK = [-0.357, 0.489, -0.052, -2.216, 0.057, 2.704, 0.33]
-_PANDA_ABOVE_PLACE = [0.371, 0.116, 0.044, -2.192, -0.007, 2.308, -0.366]
-_PANDA_AT_PLACE = [0.357, 0.489, 0.052, -2.216, -0.057, 2.704, -0.33]
+_FRANKA_HOME = [0.0, -0.569, 0.0, -2.81, 0.0, 3.037, 0.741]
+_FRANKA_ABOVE_PICK = [-0.371, 0.116, -0.044, -2.192, 0.007, 2.308, 0.366]
+_FRANKA_AT_PICK = [-0.357, 0.489, -0.052, -2.216, 0.057, 2.704, 0.33]
+_FRANKA_ABOVE_PLACE = [0.371, 0.116, 0.044, -2.192, -0.007, 2.308, -0.366]
+_FRANKA_AT_PLACE = [0.357, 0.489, 0.052, -2.216, -0.057, 2.704, -0.33]
 
 
 def _hand_pose(model: newton.Model, q: np.ndarray) -> np.ndarray:
     state = model.state()
     newton.eval_fk(model, wp.array(q, dtype=wp.float32, device=model.device), model.joint_qd, state)
-    hand = next(i for i, label in enumerate(model.body_label) if label.endswith("panda_hand"))
+    hand = next(i for i, label in enumerate(model.body_label) if label.endswith("fr3_hand"))
     return state.body_q.numpy()[hand]
 
 
 def _gaussians_motion(model: newton.Model, t: float) -> np.ndarray:
     """Pick the splat duck up, put it down turned at the other end of the table, then bring it back."""
-    opened, closed = _PANDA_FINGERS_OPEN, 0.033
+    opened, closed = _FRANKA_FINGERS_OPEN, 0.033
     # Each half loop carries the duck from ``src`` to ``dst``. Columns: phase in the half loop,
     # arm joints [rad], finger opening [m].
     half = 0 if t < 0.5 else 1
-    src, dst = ((_PANDA_ABOVE_PICK, _PANDA_AT_PICK), (_PANDA_ABOVE_PLACE, _PANDA_AT_PLACE))[:: 1 - 2 * half]
+    src, dst = ((_FRANKA_ABOVE_PICK, _FRANKA_AT_PICK), (_FRANKA_ABOVE_PLACE, _FRANKA_AT_PLACE))[:: 1 - 2 * half]
     frames = [
-        (0.00, _PANDA_HOME, opened),
+        (0.00, _FRANKA_HOME, opened),
         (0.12, src[0], opened),
         (0.24, src[1], opened),
         (0.32, src[1], closed),
@@ -503,13 +518,13 @@ def _gaussians_motion(model: newton.Model, t: float) -> np.ndarray:
         (0.74, dst[1], closed),
         (0.82, dst[1], opened),
         (0.94, dst[0], opened),
-        (1.00, _PANDA_HOME, opened),
+        (1.00, _FRANKA_HOME, opened),
     ]
     phase = 2.0 * t - half
     *arm, fingers = _keyframes(phase, [f[0] for f in frames], [[*f[1], f[2]] for f in frames])
     coords = _joint_coordinates(model)
     q = model.joint_q.numpy()
-    _set_panda(q, coords, arm, fingers)
+    _set_franka(q, coords, arm, fingers)
 
     # The duck rides in the closed hand and stays where the hand puts it, so it rests where
     # the first half loop put it down at the start of the second one.
@@ -521,7 +536,7 @@ def _gaussians_motion(model: newton.Model, t: float) -> np.ndarray:
 
     duck = wp.transform(wp.vec3(*_DUCK_PICK, _DUCK_HEIGHT), wp.quat_identity())
     if half:
-        duck = carried(duck, _PANDA_AT_PICK, _PANDA_AT_PLACE)
+        duck = carried(duck, _FRANKA_AT_PICK, _FRANKA_AT_PLACE)
     if phase >= 0.32:
         duck = carried(duck, src[1], dst[1] if phase >= 0.74 else arm)
     q[coords["duck_free_joint"] : coords["duck_free_joint"] + 7] = list(duck)
@@ -530,7 +545,7 @@ def _gaussians_motion(model: newton.Model, t: float) -> np.ndarray:
 
 def _with_arm(q: np.ndarray, coords: dict[str, int], arm: list[float] | np.ndarray) -> np.ndarray:
     q = q.copy()
-    q[[coords[f"panda_joint{i}"] for i in range(1, 8)]] = arm
+    q[[coords[f"fr3_joint{i}"] for i in range(1, 8)]] = arm
     return q
 
 
@@ -626,14 +641,12 @@ SCENES: dict[str, ScenePreset] = {
     "quadruped": ScenePreset(
         _build_quadruped, keyframed(_quadruped_motion), camera_eye=(2.2, 2.2, 1.1), camera_target=(0.0, 0.0, 0.45)
     ),
-    # Light comes from the camera-facing upper-front octant so it lands on the
-    # cabinet drawers (which face +x) and top, both visible to the camera.
-    "franka_cabinet": ScenePreset(
-        _build_franka_cabinet,
-        keyframed(_franka_cabinet_motion),
-        camera_eye=(2.4, 1.8, 1.3),
-        camera_target=(0.4, 0.0, 0.5),
-        light_direction=(-1.0, -0.4, -0.45),
+    "franka_kitchen": ScenePreset(
+        _build_franka_kitchen,
+        keyframed(_franka_kitchen_motion),
+        camera_eye=(0.1, -3.6, 1.9),
+        camera_target=(1.2, -0.7, 0.65),
+        light_direction=(-0.4, 1.0, -0.8),
     ),
     "shapes_256": ScenePreset(
         _build_shapes_256, keyframed(_shapes_256_motion), camera_eye=(9.0, 9.0, 6.0), camera_target=(0.0, 0.0, 0.0)
@@ -680,10 +693,15 @@ def replay_motion(frames: wp.array2d[Any], frame: wp.int32, out: wp.array[Any]):
     out[i] = frames[(frame + world * WORLD_PHASE_STRIDE) % frames.shape[0], index]
 
 
-def record_motion(preset: ScenePreset, device: wp.DeviceLike) -> tuple[wp.array | None, wp.array | None]:
-    """Record one world's body and particle poses over a loop; ``None`` where it has none."""
+def record_motion(
+    preset: ScenePreset, device: wp.DeviceLike, world: newton.ModelBuilder | None = None
+) -> tuple[wp.array | None, wp.array | None]:
+    """Record one world's body and particle poses over a loop; ``None`` where it has none.
+
+    Records from ``world``, which it may modify, or from a fresh :attr:`ScenePreset.build`.
+    """
     with wp.ScopedDevice(device):
-        frames = preset.record(preset.build())
+        frames = preset.record(world if world is not None else preset.build())
     return tuple(
         wp.array(f, dtype=dtype, device=device) if f is not None else None
         for f, dtype in zip(frames, (wp.transformf, wp.vec3f), strict=True)
@@ -704,6 +722,8 @@ class SceneRig:
         backend: Literal["warp", "optix"] = "warp",
     ):
         world = preset.build()
+        # Record from a copy, since recording may simulate with collisions.
+        self.body_frames, self.particle_frames = record_motion(preset, wp.get_device(), copy.deepcopy(world))
         _disable_collision_handling(world)
 
         camera = _look_at_transform(preset.camera_eye, preset.camera_target)
@@ -713,7 +733,6 @@ class SceneRig:
         scene.replicate(world, world_count)
         ground = scene.add_ground_plane(color=(0.6, 0.6, 0.6))
 
-        self.body_frames, self.particle_frames = record_motion(preset, wp.get_device())
         self.model = scene.finalize()
         self.state = self.model.state()
         self.backend = backend
@@ -855,7 +874,7 @@ class SensorCameraQuadruped(SceneBenchmark):
 
 
 class FastSensorCamera(SceneBenchmark):
-    scene = "franka_cabinet"
+    scene = "franka_kitchen"
     pr_gate_output_modes = ((True, True), (False, True))
     params = ([64], [4096], [50])
 
@@ -867,7 +886,7 @@ class FastSensorCamera(SceneBenchmark):
 
 
 class FastSensorCameraPixel(SceneBenchmark):
-    scene = "franka_cabinet"
+    scene = "franka_kitchen"
     render_order = SensorCamera.RenderOrder.PIXEL_PRIORITY
     pr_gate_output_modes = ((True, True),)
     params = ([64], [4096], [50])
