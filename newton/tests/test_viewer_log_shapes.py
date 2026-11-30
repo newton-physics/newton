@@ -272,18 +272,17 @@ class TestLogContacts(unittest.TestCase):
         )
         assert_np_equal(viewer._contact_disk_colors.numpy()[::2], viewer._contact_disk_colors.numpy()[1::2])
         # Modes use relative velocity at the witnesses, not body speed alone.
-        contacts.force = wp.array(
-            [wp.spatial_vector(0, 0, 1, 0, 0, 0), wp.spatial_vector()], dtype=wp.spatial_vector, device="cpu"
-        )
+        paired_solver = newton.solvers.SolverXPBD(model)
+        paired_obs = paired_solver.observables(contacts=contacts, kinds={paired_solver.ObservableKind.CONTACT_F})
+        paired_obs.contact_f.assign([wp.spatial_vector(0, 0, 1, 0, 0, 0), wp.spatial_vector()])
         state.body_qd.assign([wp.spatial_vector(1, 0, 0, 0, 0, 0), wp.spatial_vector()])
-        viewer.log_contacts(contacts, state)
+        viewer.log_contacts(contacts, state, observables=paired_obs)
         sliding_colors = viewer._contact_disk_colors.numpy().copy()
         state.body_qd.zero_()
-        viewer.log_contacts(contacts, state)
+        viewer.log_contacts(contacts, state, observables=paired_obs)
         self.assertFalse(np.allclose(sliding_colors[0], viewer._contact_disk_colors.numpy()[0]))
         assert_np_equal(sliding_colors[2], viewer._contact_disk_colors.numpy()[2])
         assert_np_equal(viewer._contact_disk_colors.numpy()[::2], viewer._contact_disk_colors.numpy()[1::2])
-        contacts.force = None
         # VBD corrects input poses in place. Replay must retain the separate
         # collision input poses, rather than relocating witnesses to state_out.
         history = FrameHistory(viewer)
