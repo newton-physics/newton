@@ -2650,9 +2650,10 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         return forces.numpy()[0]
 
     def test_pt2_checkpoint(self):
-        """Load LSTM from a pt2 archive; layer config comes from metadata."""
+        """Preserve exported LSTM inference and packed CUDA weights across finalization."""
         metadata = {"effort_scale": 5.0, "num_layers": 2, "hidden_size": 8}
-        path = self._save_pt2(self._make_lstm(hidden=8, layers=2), metadata=metadata)
+        net = self._make_lstm(hidden=8, layers=2)
+        path = self._save_pt2(net, metadata=metadata)
         with self.assertWarnsRegex(NewtonDeprecationWarning, "Torch neural-drive checkpoints") as cm:
             ctrl = DriveNeuralLSTM(model_path=path)
         self.assertEqual(cm.filename, __file__)
@@ -2660,6 +2661,36 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         self.assertEqual(ctrl._num_layers, 2)
         self.assertEqual(ctrl._hidden_size, 8)
         self._run_lstm_compute(ctrl)
+
+        for as_buffers in (False, True):
+            # Legacy exports can store recurrent weights as buffers instead of parameters.
+            if as_buffers:
+                for name, parameter in list(ctrl.network.named_parameters()):
+                    parent, _, attribute = name.rpartition(".")
+                    owner = ctrl.network.get_submodule(parent)
+                    delattr(owner, attribute)
+                    owner.register_buffer(attribute, parameter.detach())
+            for device in (self.device, wp.get_device("cpu"), self.device):
+                with self.subTest(buffers=as_buffers, device=str(device)):
+                    ctrl.finalize(device, 2)
+                    torch_device = ctrl._torch_device
+                    net.to(torch_device)
+                    x = self.torch.randn(2, 1, 2, device=torch_device)
+                    initial = self.torch.zeros(2, 2, 8, device=torch_device)
+                    state = expected_state = (initial, initial)
+                    with self.torch.inference_mode():
+                        for _ in range(3):
+                            actual, state = ctrl.network(x, state)
+                            expected, expected_state = net(x, expected_state)
+                            self.torch.testing.assert_close((actual, state), (expected, expected_state))
+                    if device.is_cuda and self.torch.backends.cudnn.is_acceptable(x):
+                        weights = list(ctrl.network.lstm.parameters()) + list(ctrl.network.lstm.buffers())
+                        self.assertEqual(len(weights), 8)
+                        self.assertEqual(
+                            len({weight.untyped_storage().data_ptr() for weight in weights}),
+                            1,
+                            "CUDA LSTM weights must remain in one packed allocation after inference",
+                        )
 
     def test_pt2_without_config_metadata_raises(self):
         """A pt2 checkpoint lacking num_layers/hidden_size fails with clear guidance."""
