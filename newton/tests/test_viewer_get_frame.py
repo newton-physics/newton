@@ -508,6 +508,16 @@ class TestViewerGLGetFrame(unittest.TestCase):
             render()
             np.testing.assert_allclose(ground._clip_xform[3, :3], (0.0, 0.0, 0.5))
 
+            # A camera far above the ground still gets the ground below it.
+            viewer.camera.far = 1.0e5
+            viewer.set_camera(wp.vec3(0.0, 0.0, 6000.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((3000.0, 0.0, 0.0))
+            render()
+            self.assertTrue(ground._camera_clip.active)
+            self.assertGreater(ground._camera_clip.num_indices, 0)
+            # The ground sits at z = 0.5, so the box reaches four times 5999.5 m.
+            self.assertAlmostEqual(ground._camera_clip._half_size, 4.0 * 5999.5)
+
             # Meshes that never need clipping keep only their triangle size on the host.
             viewer.log_geo("/test/box", newton.GeoType.BOX, (0.5, 0.5, 0.5), 0.0, True)
             render()
@@ -971,6 +981,28 @@ class TestCameraClip(unittest.TestCase):
         self.assertEqual(vertices.shape, (0, 8))
         self.assertEqual(len(indices), 0)
         self.assertEqual(len(lines), 0)
+
+    def test_clip_copies_triangles_inside_the_box(self):
+        """Copy triangles inside the box unchanged with all their edges, next to clipped ones."""
+        small = np.array(
+            [
+                (1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.2, 0.3),
+                (2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.4, 0.3),
+                (1.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.2, 0.5),
+            ]
+        )
+        vertices = np.concatenate((self.vertices * (2.0e8, 2.0e8, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0), small))
+        triangles = np.concatenate((self.triangles, [(4, 5, 6)]))
+        clipped, indices, lines = opengl._clip_triangles_to_box(
+            vertices, triangles, np.eye(4), np.array((-10.0, -10.0, -10.0)), np.array((10.0, 10.0, 10.0))
+        )
+
+        np.testing.assert_allclose(clipped[:3], small)
+        np.testing.assert_array_equal(indices[:3], (0, 1, 2))
+        np.testing.assert_array_equal(lines[:6], (0, 1, 1, 2, 2, 0))
+        # The huge triangles still clip to the box, and only their shared diagonal is a source edge.
+        self.assertEqual(len(indices), 3 + 4 * 3)
+        self.assertEqual(len(lines), 6 + 2 * 2)
 
     def test_clip_keeps_only_source_edges(self):
         """Report the source diagonal inside the box but none of the edges that clipping adds."""

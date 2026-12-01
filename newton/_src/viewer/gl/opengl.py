@@ -186,8 +186,10 @@ def fill_line_vertex_data(
 # replaced by their intersection with a box around the camera. Fog hides
 # everything beyond 200 m, so the cut edge is never visible.
 CAMERA_CLIP_TRIANGLE_SIZE = 1.0e4
+# Smallest half size of the clip box. The box grows to four times the camera's
+# distance from the ground, so a high camera still sees ground below the horizon.
 CAMERA_CLIP_HALF_SIZE = 4.0e3
-CAMERA_CLIP_RECENTER_DISTANCE = 1.0e3
+_CAMERA_CLIP_MAX_HALF_SIZE = 1.0e8
 
 
 def _bind_vertex_buffers(vao, vbo, ebo, stride):
@@ -245,12 +247,18 @@ def _clip_triangles_to_box(vertices, triangles, xform, lower, upper):
     """
     world = vertices[:, :3] @ xform[:3, :3] + xform[3, :3]
     corners = world[triangles]
-    overlapping = np.all(corners.max(axis=1) >= lower, axis=1) & np.all(corners.min(axis=1) <= upper, axis=1)
-    out_vertices = []
-    out_triangles = []
-    out_lines = []
-    count = 0
-    for triangle in triangles[overlapping]:
+    corner_min = corners.min(axis=1)
+    corner_max = corners.max(axis=1)
+    overlapping = np.all(corner_max >= lower, axis=1) & np.all(corner_min <= upper, axis=1)
+    inside = np.all(corner_min >= lower, axis=1) & np.all(corner_max <= upper, axis=1)
+
+    # Copy triangles that lie fully inside the box with all their edges.
+    kept = triangles[inside]
+    out_vertices = [vertices[kept.reshape(-1)]]
+    out_triangles = [np.arange(3 * len(kept))]
+    out_lines = [(3 * np.arange(len(kept))[:, None] + np.array((0, 1, 1, 2, 2, 0))).reshape(-1)]
+    count = 3 * len(kept)
+    for triangle in triangles[overlapping & ~inside]:
         # Clip in world space and carry the local attributes along.
         polygon = np.concatenate((world[triangle], vertices[triangle]), axis=1)
         source_edges = np.ones(3, dtype=bool)
@@ -260,16 +268,26 @@ def _clip_triangles_to_box(vertices, triangles, xform, lower, upper):
         if len(polygon) < 3:
             continue
         out_vertices.append(polygon[:, 3:])
-        out_triangles.extend((count, count + k, count + k + 1) for k in range(1, len(polygon) - 1))
-        out_lines.extend((count + k, count + (k + 1) % len(polygon)) for k in range(len(polygon)) if source_edges[k])
+        out_triangles.append([(count, count + k, count + k + 1) for k in range(1, len(polygon) - 1)])
+        out_lines.append([(count + k, count + (k + 1) % len(polygon)) for k in range(len(polygon)) if source_edges[k]])
         count += len(polygon)
-    if not out_vertices:
-        return np.zeros((0, 8), dtype=np.float32), np.zeros(0, dtype=np.uint32), np.zeros(0, dtype=np.uint32)
     return (
         np.ascontiguousarray(np.concatenate(out_vertices), dtype=np.float32),
-        np.asarray(out_triangles, dtype=np.uint32).reshape(-1),
-        np.asarray(out_lines, dtype=np.uint32).reshape(-1),
+        np.concatenate([np.asarray(t, dtype=np.uint32).reshape(-1) for t in out_triangles]),
+        np.concatenate([np.asarray(t, dtype=np.uint32).reshape(-1) for t in out_lines]),
     )
+
+
+def _distance_to_triangle_planes(vertices, triangles, xform, point):
+    """Return the distance from ``point`` to the nearest plane through a triangle in world space."""
+    corners = (vertices[:, :3] @ xform[:3, :3] + xform[3, :3])[triangles]
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    valid = lengths > 0.0
+    if not valid.any():
+        return 0.0
+    offsets = np.einsum("ij,ij->i", normals[valid], point - corners[valid, 0])
+    return float(np.min(np.abs(offsets) / lengths[valid]))
 
 
 class _CameraClip:
@@ -282,6 +300,7 @@ class _CameraClip:
         self.vbo = None
         self.ebo = None
         self._center = None
+        self._half_size = CAMERA_CLIP_HALF_SIZE
         self._key = None
 
     def destroy(self):
@@ -315,19 +334,25 @@ class _CameraClip:
 
         camera_pos = np.asarray(camera_pos, dtype=np.float64)
         key = (mesh.version, xform.tobytes())
-        if (
-            self.active
-            and key == self._key
-            and np.max(np.abs(camera_pos - self._center)) <= CAMERA_CLIP_RECENTER_DISTANCE
-        ):
+        # While the camera stays within a quarter of the half size of the box
+        # center, the box still covers the ground it sees.
+        if self.active and key == self._key and np.max(np.abs(camera_pos - self._center)) <= 0.25 * self._half_size:
             return
 
         self._key = key
         self._center = camera_pos
         vertices, indices, _ = triangles
-        clipped_vertices, clipped_triangles, clipped_lines = _clip_triangles_to_box(
-            vertices, indices, xform, camera_pos - CAMERA_CLIP_HALF_SIZE, camera_pos + CAMERA_CLIP_HALF_SIZE
-        )
+        half_size = max(CAMERA_CLIP_HALF_SIZE, 4.0 * _distance_to_triangle_planes(vertices, indices, xform, camera_pos))
+        while True:
+            clipped_vertices, clipped_triangles, clipped_lines = _clip_triangles_to_box(
+                vertices, indices, xform, camera_pos - half_size, camera_pos + half_size
+            )
+            # A plane through a distant triangle can pass near the camera; grow
+            # the box until it reaches the mesh.
+            if len(clipped_triangles) > 0 or half_size >= _CAMERA_CLIP_MAX_HALF_SIZE:
+                break
+            half_size *= 4.0
+        self._half_size = half_size
         # Store the line indices after the triangles so the edge overlay and
         # wireframe mode can draw only the source mesh's edges.
         clipped_indices = np.concatenate((clipped_triangles, clipped_lines))
