@@ -79,6 +79,34 @@ def add_bend_constraints_kernel(
 
 
 @wp.kernel
+def add_tet_constraints_kernel(
+    num_tet: int,
+    tet_indices: wp.array2d[int],
+    tet_stiffness: wp.array3d[float],
+    # outputs
+    neighbors: wp.array2d[int],
+    neighbor_counts: wp.array[int],
+    nz_values: wp.array2d[float],
+    diags: wp.array[float],
+    overflow: wp.array[int],
+):
+    """Accumulate each tetrahedron's local stiffness into the sparse matrix."""
+    for tet in range(num_tet):
+        for i in range(4):
+            row = tet_indices[tet, i]
+            diags[row] += tet_stiffness[tet, i, i]
+            for j in range(i + 1, 4):
+                col = tet_indices[tet, j]
+                weight = tet_stiffness[tet, i, j]
+                slot_ij = add_connection(row, col, neighbor_counts, neighbors, overflow)
+                slot_ji = add_connection(col, row, neighbor_counts, neighbors, overflow)
+                if slot_ij >= 0:
+                    nz_values[row, slot_ij] += weight
+                if slot_ji >= 0:
+                    nz_values[col, slot_ji] += weight
+
+
+@wp.kernel
 def add_stretch_constraints_kernel(
     num_tri: int,
     tri_indices: wp.array2d[int],
@@ -176,9 +204,9 @@ class PDMatrixBuilder:
         self.neighbors = wp.zeros(shape=(num_verts, max_neighbor), dtype=wp.int32, device="cpu")
         self._overflow = wp.zeros(1, dtype=wp.int32, device="cpu")
 
-    def _check_overflow(self):
+    def _check_overflow(self, overflow=None):
         """Reject incomplete matrices instead of silently dropping connections."""
-        vertex = int(self._overflow.numpy()[0]) - 1
+        vertex = int((self._overflow if overflow is None else overflow).numpy()[0]) - 1
         if vertex >= 0:
             raise ValueError(f"PD matrix capacity {self.max_neighbors} exceeded at vertex {vertex}.")
 
@@ -273,9 +301,10 @@ class PDMatrixBuilder:
         indices = np.asarray(tet_indices, dtype=np.int32).reshape(-1, 4)
         poses = np.asarray(tet_poses, dtype=np.float32).reshape(-1, 3, 3)
         materials = np.asarray(tet_materials, dtype=np.float32).reshape(-1, 3)
-        if not (len(indices) == len(poses) == len(materials)):
+        num_tet = len(indices)
+        if not (num_tet == len(poses) == len(materials)):
             raise ValueError("Tetrahedral indices, poses, and materials must have the same length.")
-        if len(indices) == 0:
+        if num_tet == 0:
             return
 
         determinants = np.linalg.det(poses)
@@ -286,46 +315,29 @@ class PDMatrixBuilder:
         if np.any(indices < 0) or np.any(indices >= self.num_verts):
             raise ValueError("Tetrahedral PD indices must reference existing particles.")
 
-        counts = self.counts.numpy()
-        neighbors = self.neighbors.numpy()
-        values = self.values.numpy()
-        diags = self.diags.numpy()
         gradients = np.concatenate((-poses.sum(axis=1, keepdims=True), poses), axis=1)
         volume = 1.0 / (6.0 * determinants)
         weight = 2.0 * materials[:, 0] + 3.0 * materials[:, 1]
         stiffness = (volume * weight)[:, None, None] * (gradients @ gradients.transpose(0, 2, 1))
 
-        # Merge surface and tet entries together so shared edges occupy one
-        # slot. Stable sorting preserves the order of tet contributions.
-        local_i, local_j = np.nonzero(~np.eye(4, dtype=bool))
-        old_rows, old_slots = np.nonzero(np.arange(self.max_neighbors)[None, :] < counts[:, None])
-        rows = np.concatenate((old_rows, indices[:, local_i].ravel())).astype(np.int64)
-        cols = np.concatenate((neighbors[old_rows, old_slots], indices[:, local_j].ravel())).astype(np.int64)
-        entries = np.concatenate((values[old_rows, old_slots], stiffness[:, local_i, local_j].ravel()))
-        keys = rows * self.num_verts + cols
-        order = np.argsort(keys, kind="stable")
-        keys = keys[order]
-        starts = np.r_[0, np.flatnonzero(keys[1:] != keys[:-1]) + 1]
-        unique_keys = keys[starts]
-        rows = unique_keys // self.num_verts
-        cols = unique_keys % self.num_verts
-        entries = np.add.reduceat(entries[order], starts)
-        counts = np.bincount(rows, minlength=self.num_verts).astype(np.int32)
-        overflow = np.flatnonzero(counts > self.max_neighbors)
-        if len(overflow):
-            raise ValueError(f"PD matrix capacity {self.max_neighbors} exceeded at vertex {overflow[0]}.")
-        np.add.at(diags, indices.ravel(), np.diagonal(stiffness, axis1=1, axis2=2).ravel())
-        row_starts = np.cumsum(counts, dtype=np.int64) - counts
-        slots = np.arange(len(rows)) - row_starts[rows]
-        neighbors.fill(0)
-        values.fill(0.0)
-        neighbors[rows, slots] = cols
-        values[rows, slots] = entries
-
-        self.counts.assign(counts)
-        self.neighbors.assign(neighbors)
-        self.values.assign(values)
-        self.diags.assign(diags)
+        # Keep previously assembled constraints intact if the tet neighbors exceed capacity.
+        arrays = (self.neighbors, self.counts, self.values, self.diags)
+        updated = [wp.clone(array) for array in arrays]
+        overflow = wp.clone(self._overflow)
+        wp.launch(
+            add_tet_constraints_kernel,
+            dim=1,
+            inputs=[
+                num_tet,
+                wp.array2d(indices, dtype=int, device="cpu"),
+                wp.array3d(stiffness, dtype=float, device="cpu"),
+            ],
+            outputs=[*updated, overflow],
+            device="cpu",
+        )
+        self._check_overflow(overflow)
+        for destination, source in zip(arrays, updated, strict=True):
+            wp.copy(destination, source)
 
     def finalize(self, device):
         """Assembles final sparse matrix in ELL format.
