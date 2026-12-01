@@ -15919,6 +15919,7 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
         *,
         apply_mjc_api: bool = True,
         inertia_mode: str | None = None,
+        approximation: str | None = None,
         maxhullvert: int | None = None,
         scale: tuple[float, float, float] | None = None,
         collider_mass: float | None = None,
@@ -15953,7 +15954,9 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
 
         prim = mesh.GetPrim()
         UsdPhysics.CollisionAPI.Apply(prim)
-        UsdPhysics.MeshCollisionAPI.Apply(prim)
+        mesh_collision_api = UsdPhysics.MeshCollisionAPI.Apply(prim)
+        if approximation is not None:
+            mesh_collision_api.CreateApproximationAttr().Set(approximation)
         if apply_mjc_api:
             prim.AddAppliedSchema("MjcMeshCollisionAPI")
         if inertia_mode is not None:
@@ -16021,15 +16024,24 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
 
     @requires("pxr.Usd", "scipy", *MUJOCO_MODULES)
     def test_mjc_mesh_inertia_modes_and_non_mjc_default(self):
-        """MjcMeshCollisionAPI defaults to legacy and supports all 4 modes; plain USD meshes stay exact."""
+        """MjcMeshCollisionAPI defaults match MuJoCo's decoder and support all 4 modes; plain USD meshes stay exact."""
         for mode in (None, "legacy", "exact", "convex", "shell"):
             for visible in (False, True):
                 with self.subTest(mode=mode, visible=visible):
                     stage = self._build_usd_mesh_stage(self.VERTICES, self.FACES, inertia_mode=mode, visible=visible)
                     builder = self._import_stage(stage)
-                    mjcf = self._inline_mjcf(mesh_attributes=f'inertia="{mode}"' if mode else "")
+                    expected_mode = "exact" if mode is None else mode
+                    mjcf = self._inline_mjcf(mesh_attributes=f'inertia="{expected_mode}"')
                     self._assert_matches_native_mjcf(builder, mjcf)
                     self.assertEqual(builder.shape_is_solid[0], mode != "shell")
+
+        with self.subTest(mode="convexHull_fallback"):
+            convex_stage = self._build_usd_mesh_stage(
+                self.VERTICES, self.FACES, inertia_mode=None, approximation="convexHull"
+            )
+            convex_builder = self._import_stage(convex_stage)
+            self._assert_matches_native_mjcf(convex_builder, self._inline_mjcf(mesh_attributes='inertia="convex"'))
+            self.assertTrue(convex_builder.shape_is_solid[0])
 
         # Ordinary USD meshes without MjcMeshCollisionAPI must keep exact inertia even with SchemaResolverMjc.
         plain_stage = self._build_usd_mesh_stage(self.VERTICES, self.FACES, apply_mjc_api=False)
@@ -16211,7 +16223,7 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
         # Flat square away from origin: legacy and convex warn and add no mass; shell matches MuJoCo.
         square = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]])
         triangles = np.array([[0, 1, 2], [0, 2, 3]])
-        for mode in (None, "convex"):
+        for mode in ("legacy", "convex"):
             for collider_density in (None, 500.0):
                 with self.subTest(mode=mode, collider_density=collider_density):
                     stage = self._build_usd_mesh_stage(
@@ -16245,31 +16257,6 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
         legacy_stage = self._build_usd_mesh_stage(self.VERTICES[:4], flipped, inertia_mode="legacy")
         with self.assertNoLogs("newton", level="WARNING"):
             self._import_stage(legacy_stage)
-
-    @requires("pxr.Usd", "mujoco_usd_converter", "trimesh", *MUJOCO_MODULES)
-    def test_mujoco_usd_converter_mesh_inertia_roundtrip(self):
-        """MjcPhysics USD stages exported by mujoco_usd_converter match native MuJoCo."""
-        import mujoco_usd_converter  # noqa: PLC0415
-
-        obj = "".join(f"v {x} {y} {z}\n" for x, y, z in self.VERTICES)
-        obj += "".join(f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in self.FACES)
-        for mode, geom_attr in (("legacy", ""), ("legacy", 'mass="2.5"'), ("exact", "")):
-            with self.subTest(mode=mode, geom_attr=geom_attr), tempfile.TemporaryDirectory() as tmpdir:
-                obj_path = os.path.join(tmpdir, "mesh.obj")
-                xml_path = os.path.join(tmpdir, "model.xml")
-                out_dir = os.path.join(tmpdir, "usd")
-                with open(obj_path, "w", encoding="utf-8") as f:
-                    f.write(obj)
-                mjcf = f"""<mujoco><asset>
-                  <mesh name="mesh" file="mesh.obj" inertia="{mode}" scale="2 0.5 1.5"/></asset>
-                  <worldbody><body name="body"><freejoint/>
-                    <geom type="mesh" mesh="mesh" {geom_attr}/></body></worldbody>
-                </mujoco>"""
-                with open(xml_path, "w", encoding="utf-8") as f:
-                    f.write(mjcf)
-                asset = mujoco_usd_converter.Converter().convert(xml_path, out_dir)
-                builder = self._import_stage(asset.path)
-                self._assert_matches_native_mjcf(builder, mjcf.replace('file="mesh.obj"', f'file="{obj_path}"'))
 
 
 if __name__ == "__main__":

@@ -1517,8 +1517,10 @@ joint-limit gains.
 MuJoCo joint ``damping`` maps to :attr:`~newton.Model.joint_damping`;
 ``stiffness`` maps to :attr:`~newton.Model.joint_stiffness`, scalar
 ``springref - ref`` maps to :attr:`~newton.Model.joint_rest_q`, and mesh
-``mjc:inertia`` (default ``"legacy"`` on ``MjcMeshCollisionAPI`` prims) maps
-to MuJoCo's mesh inertia modes.
+``mjc:inertia`` on ``MjcMeshCollisionAPI`` prims maps to MuJoCo's mesh
+inertia modes (falling back to shell from ``newton:massModel`` or
+``mjc:shellinertia``, ``"convex"`` for ``physics:approximation = "convexHull"``,
+and ``"exact"`` otherwise).
 When importing MuJoCo-authored USD, opt into that mapping explicitly::
 
     from newton.usd import SchemaResolverMjc, SchemaResolverNewton
