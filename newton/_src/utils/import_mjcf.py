@@ -257,7 +257,7 @@ def _mesh_mass_properties(
     if mass < _MJ_MINVAL:
         return None
     sums = relative.sum(axis=1)
-    second = np.einsum("fi,fj->fij", sums, sums) + np.einsum("fvi,fvj->fij", relative, relative)
+    second = np.einsum("fi,fj->fij", sums, sums) + relative.transpose(0, 2, 1) @ relative
     second = (weights[:, None, None] * second).sum(axis=0) / (12.0 if mode == "shell" else 20.0)
     return mass, com, np.trace(second) * np.eye(3) - second
 
@@ -276,14 +276,28 @@ def _has_inconsistent_orientation(vertices: np.ndarray, faces: np.ndarray) -> bo
     Returns:
         Whether MuJoCo would reject the mesh's faces for ``inertia="exact"``.
     """
-    vertices = np.asarray(vertices, dtype=np.float64)
+    vertices = np.ascontiguousarray(vertices, dtype=np.float64).reshape(-1, 3) + 0.0
     faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    if len(faces) == 0:
+        return False
     triangles = vertices[faces]
     areas = 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1)
-    _, unique = np.unique(vertices, axis=0, return_inverse=True)
-    faces = unique.reshape(-1)[faces[areas > np.sqrt(_MJ_MINVAL)]]
-    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    return len(np.unique(edges, axis=0)) < len(edges)
+    faces = faces[areas > np.sqrt(_MJ_MINVAL)]
+    if len(faces) == 0:
+        return False
+    vertex_keys = vertices.view(np.dtype((np.void, 3 * vertices.itemsize))).ravel()
+    _, unique = np.unique(vertex_keys, return_inverse=True)
+    faces = unique.astype(np.int64, copy=False)[faces]
+    stride = np.int64(len(vertices) + 1)
+    edges = np.concatenate(
+        (
+            faces[:, 0] * stride + faces[:, 1],
+            faces[:, 1] * stride + faces[:, 2],
+            faces[:, 2] * stride + faces[:, 0],
+        )
+    )
+    edges.sort()
+    return bool(np.any(edges[1:] == edges[:-1]))
 
 
 def _parse_mesh_ref_pose(mesh_attrib: dict[str, str], label: str) -> tuple[np.ndarray, np.ndarray]:
