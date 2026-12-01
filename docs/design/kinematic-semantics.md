@@ -156,7 +156,7 @@ dynamic particles:
 class ParticleFlags(IntEnum):
     IGNORED = 0
     DYNAMIC = 1 << 0
-    ACTIVE = DYNAMIC       # deprecated compatibility alias
+    ACTIVE = DYNAMIC  # deprecated compatibility alias
     PROXY = 1 << 1
     KINEMATIC = 1 << 2
 ```
