@@ -783,6 +783,57 @@ class TestViewerGLGetFrame(unittest.TestCase):
         self.assertIs(viewer._last_state, state)
         self.assertEqual(len(history.frames), 4)
 
+    def test_workspace_scene_capture_fills_frame(self) -> None:
+        """Capture the scene at full window size while the workspace docks it in a viewport."""
+        try:
+            import imgui_bundle  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"Viewer UI dependencies not available: {exc}")
+        _viewer_gl_unavailable_error_types(self)
+        initialize_renderer = RendererGL.__init__
+
+        def initialize_offscreen(renderer: RendererGL, **kwargs: object) -> None:
+            kwargs["headless"] = True
+            initialize_renderer(renderer, **kwargs)
+
+        try:
+            with wp.ScopedDevice("cpu"), mock.patch.object(RendererGL, "__init__", initialize_offscreen):
+                viewer = ViewerGL(width=800, height=600)
+        except Exception as exc:
+            if _is_viewer_gl_unavailable_error(self, exc):
+                self.skipTest(f"ViewerGL display/backend not available: {exc}")
+            raise
+        self.addCleanup(viewer.close)
+        viewer.gui.ui.io.set_ini_filename("")
+        viewer.gui.ui.refresh_dpi(1.0)
+        model = _make_box_model("cpu")
+        viewer.set_model(model)
+        state = model.state()
+        viewer.set_camera(wp.vec3(4.0, -4.0, 3.0), pitch=-25.0, yaw=135.0)
+
+        def frame() -> None:
+            viewer.begin_frame(0.0)
+            viewer.log_state(state)
+            viewer.end_frame()
+
+        for _ in range(3):
+            frame()
+        x, y, width, height = viewer.renderer._workspace_rect
+        self.assertLess(width * height, 0.8 * 800 * 600)
+        docked = viewer.get_frame().numpy().copy()
+        # The window as displayed, captured after the scene-only capture,
+        # still shows the scene inside the docked viewport.
+        displayed = viewer.get_frame(render_ui=True).numpy().copy()
+        self.assertGreater(np.mean(np.any(displayed != docked, axis=-1)), 0.2)
+        self.assertEqual((viewer.camera.width, viewer.camera.height), (width, height))
+
+        # Without the workspace the scene fills the window; both captures match.
+        viewer.show_ui = False
+        frame()
+        full = viewer.get_frame().numpy().copy()
+        differs = np.any(np.abs(full.astype(np.int16) - docked) > 3, axis=-1)
+        self.assertLess(np.mean(differs), 0.01)
+
     def test_gui_mode_and_legacy_callbacks(self) -> None:
         """Render the default workspace and opt-in legacy panels with real ImGui callbacks."""
         try:

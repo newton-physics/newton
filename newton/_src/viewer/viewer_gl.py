@@ -344,6 +344,8 @@ class ViewerGL(ViewerBase):
         self._image_logger: ImageLogger | None = None
         self._displayed_frame = FrameCache()
         self._ui_capture_frame = FrameCache()
+        self._scene_rendered = False
+        """Whether the last displayed frame is a live scene render, not a frozen frame or fullscreen image."""
         self._has_rendered_frame = False
         self._history: FrameHistory | None = None
         """Display history recorded from logging calls; owned by the inspection workspace."""
@@ -2412,6 +2414,7 @@ class ViewerGL(ViewerBase):
         else:
             self.renderer.render(self.camera, self.objects, self.lines, self.wireframe_shapes, self.arrows)
             self._has_rendered_frame = True
+        self._scene_rendered = viewport_visible and not self.is_rendering_paused() and fullscreen_name is None
 
         if viewport_visible and not self.is_rendering_paused():
             if self._has_rendered_frame:
@@ -2438,6 +2441,18 @@ class ViewerGL(ViewerBase):
                 self.gui.on_rendering_paused()
 
     @override
+    def _render_scene_at_window_size(self) -> None:
+        """Render the scene into the whole frame target with the window's aspect ratio."""
+        renderer, camera = self.renderer, self.camera
+        rect, size = renderer._workspace_rect, (camera.width, camera.height)
+        renderer._workspace_rect = None
+        camera.width, camera.height = renderer._screen_width, renderer._screen_height
+        try:
+            renderer.render(camera, self.objects, self.lines, self.wireframe_shapes, self.arrows)
+        finally:
+            renderer._workspace_rect = rect
+            camera.width, camera.height = size
+
     def get_frame(
         self,
         *,
@@ -2455,10 +2470,11 @@ class ViewerGL(ViewerBase):
             output:
                 Optional pre-allocated Warp array with shape `(height, width, 3)`
                 and dtype `wp.uint8`. If `None`, a new array will be created.
-            render_ui: Whether to render the UI. With the default inspection
-                workspace in a visible window, the scene covers only the docked
-                viewport within the returned frame; set ``show_ui = False`` or
-                use ``legacy_gui=True`` to capture the scene at full size.
+            render_ui: Whether to render the UI. If False, the scene fills the
+                whole frame even when the inspection workspace shows it in a
+                docked viewport; ViewerGL then renders the scene once more at
+                window size for the capture. If True, the frame shows the
+                window as displayed, with the scene inside the docked viewport.
 
         Returns:
             wp.array: RGB image data on the viewer device with shape
@@ -2474,6 +2490,11 @@ class ViewerGL(ViewerBase):
 
         gl = RendererGL.gl
         w, h = self.renderer._screen_width, self.renderer._screen_height
+        # The workspace rasterizes the scene only inside its docked viewport.
+        # Scene-only captures keep the window's framing, as with the legacy GUI.
+        full_window = not render_ui and self.renderer._workspace_rect is not None and self._scene_rendered
+        if full_window:
+            self._render_scene_at_window_size()
 
         # Lazy initialization of PBO (Pixel Buffer Object).
         if self._pbo is None:
@@ -2525,6 +2546,9 @@ class ViewerGL(ViewerBase):
 
         gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, 0)
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0)
+        if full_window:
+            # The docked viewport and UI captures sample this texture.
+            self.renderer.render(self.camera, self.objects, self.lines, self.wireframe_shapes, self.arrows)
 
         if self.device.is_cuda:
             assert self._wp_pbo is not None
