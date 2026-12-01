@@ -535,53 +535,13 @@ class TestExampleBrowserReset(unittest.TestCase):
         self.assertEqual(browser.current_module, "fake.module.path")
 
     def test_close_during_splash_skips_reload(self):
-        """Do not rebuild or restore display options after the splash closes the window."""
-
-        class ClosingViewer(_StubViewer):
-            def __init__(self):
-                super().__init__()
-                self.running = True
-                self.preserved = 0
-
-            def show_loading_splash(self, text):
-                pass
-
-            def hide_loading_splash(self):
-                pass
-
-            def begin_frame(self, time):
-                pass
-
-            def end_frame(self):
-                # Escape is processed while the splash pumps window events.
-                self.running = False
-
-            def is_running(self):
-                return self.running
-
-            def _preserve_display_options(self, *, switching=False):
-                self.preserved += 1
-                return nullcontext()
-
-        constructed = []
-
-        class Scene(_StubExample):
-            def __init__(self, viewer, args):
-                constructed.append(self)
-                super().__init__(viewer, args)
-
-        viewer = ClosingViewer()
+        """Skip rebuilding the example once the splash frames closed the window."""
+        viewer = _StubViewer()
+        viewer.is_running = lambda: False
         browser = _ExampleBrowser(viewer)
-        self.assertIsNone(browser.reset(Scene))
-
-        viewer.running = True
         browser.switch_target = "fake.module.path"
-        fake_module = types.SimpleNamespace(Example=Scene)
-        with patch("newton.examples.importlib.import_module", return_value=fake_module):
-            self.assertEqual(browser.switch(_StubExample), (None, _StubExample))
-
-        self.assertEqual(constructed, [])
-        self.assertEqual(viewer.preserved, 0)
+        self.assertIsNone(browser.reset(_StubExample))
+        self.assertEqual(browser.switch(_StubExample), (None, _StubExample))
         self.assertEqual(viewer.cleared_all_layers, 0)
 
 

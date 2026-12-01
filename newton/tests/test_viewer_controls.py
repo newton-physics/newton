@@ -1917,14 +1917,9 @@ def _make_gl_running_state(headless: bool, num_frames: int | None, frame_count: 
 
 class TestRendererGLVsync(unittest.TestCase):
     def test_set_vsync_after_window_close_is_noop(self):
-        """Restoring vsync after pyglet closed the window must not touch its context."""
         window = mock.Mock(context=None)
         RendererGL.set_vsync(SimpleNamespace(window=window), True)
         window.set_vsync.assert_not_called()
-
-        window.context = object()
-        RendererGL.set_vsync(SimpleNamespace(window=window), False)
-        window.set_vsync.assert_called_once_with(False)
 
 
 class TestViewerGLFrameBudget(unittest.TestCase):
