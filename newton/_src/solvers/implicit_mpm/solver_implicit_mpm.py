@@ -140,10 +140,6 @@ from .implicit_mpm_solver_kernels import (
     voxel_coordinates,
 )
 
-# Features that need Warp 1.19 check this gate; remove it with their fallbacks once
-# Newton requires Warp 1.19.
-_WARP_AT_LEAST_1_19 = tuple(int(v) for v in wp.__version__.split(".")[:2]) >= (1, 19)
-
 
 def _as_2d_array(array, shape, dtype):
     return wp.array(
@@ -250,22 +246,6 @@ def _make_grid_basis_space(grid: fem.Geometry, basis_str: str, family: fem.Polyn
     return fem.make_polynomial_basis_space(
         grid, degree=degree, element_basis=element_basis, family=family, discontinuous=discontinuous
     )
-
-
-class _DomainNamedPicQuadrature(fem.PicQuadrature):
-    """PIC quadrature whose cache name includes its domain.
-
-    Warp 1.18 names PIC quadratures by index scope only, so point bases built on
-    different geometries share generated kernels. Warp 1.19 includes the domain
-    name itself (GH-1984).
-    """
-
-    @property
-    def name(self):
-        return f"{super().name}_{self.domain.name}"
-
-
-_PicQuadrature = fem.PicQuadrature if _WARP_AT_LEAST_1_19 else _DomainNamedPicQuadrature
 
 
 def _deprecate_config_positional_arguments(cls):
@@ -1565,7 +1545,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="young_modulus",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1576,7 +1556,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="poisson_ratio",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1587,7 +1567,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="damping",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1598,7 +1578,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="hardening",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1609,7 +1589,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="friction",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1620,7 +1600,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="yield_pressure",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1631,7 +1611,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="tensile_yield_ratio",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1642,7 +1622,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="yield_stress",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1653,7 +1633,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="hardening_rate",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1664,7 +1644,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="softening_rate",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1675,7 +1655,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="dilatancy",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1686,7 +1666,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="viscosity",
-                update_flags=newton.ModelFlags.MODEL_PROPERTIES,
+                notify_flags=newton.ModelFlags.MODEL_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -3325,7 +3305,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     self._mpm_model.voxel_size,
                     self._particle_environment,
                 )
-                pic = _PicQuadrature(
+                pic = fem.PicQuadrature(
                     domain=domain,
                     positions=particle_locations,
                     measures=self._mpm_model.particle_volume,
@@ -3335,7 +3315,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 self._scratchpad.particle_cells = particle_locations[0]
                 center_pic = None
                 if self.collider_basis[:3] == "pic" or "particle" in self._density_measurements():
-                    center_pic = _PicQuadrature(
+                    center_pic = fem.PicQuadrature(
                         domain=domain,
                         positions=self._particle_cell_locations(domain, positions, self._particle_environment),
                         measures=self._mpm_model.particle_volume,
@@ -3349,7 +3329,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             else:
                 particle_locations = self._particle_cell_locations(domain, positions, self._particle_environment)
                 self._scratchpad.particle_cells = particle_locations[0].reshape((-1, 1))
-                pic = _PicQuadrature(
+                pic = fem.PicQuadrature(
                     domain=domain,
                     positions=particle_locations,
                     measures=self._mpm_model.particle_volume,
@@ -3892,7 +3872,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     reduction="first",
                     fields={"trial": scratch.fraction_trial, "normal": scratch.collider_normal_field},
                     temporary_store=self.temporary_store,
-                    # Preserve first-sample arithmetic; older Warp falls back to triplets.
+                    # Preserve first-sample arithmetic.
                     bsr_options={"construction": "auto"} if self._use_local_contact_construction(scratch) else None,
                 )
 
@@ -3986,11 +3966,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Prefer row compression for validated CUDA contact-map layouts."""
         # Compact maps with many inactive partition rows can still favor triplets,
         # even when Warp packs active-row candidate capacity.
-        # Row compression resizes padded BSR rows after the matrix shrinks, which
-        # Warp 1.19 supports (NVIDIA/warp#2036, see #4506).
         return (
-            _WARP_AT_LEAST_1_19
-            and self.model.device.is_cuda
+            self.model.device.is_cuda
             and self.velocity_basis == "Q1"
             and self.collider_basis in ("S2", "S3")
             and scratch.collider_node_count <= scratch.collider_fraction_test.space_restriction.node_count()
