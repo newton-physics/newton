@@ -211,7 +211,7 @@ class TestSteelBodyPairReductionConformance(unittest.TestCase):
         """Conform on the default unsorted collision pipeline.
 
         Sequential PGS observes row order, so the sorted conformance cases do
-        not establish support for ``CollisionPipeline(deterministic=False)``.
+        not establish support for ``CollisionPipeline(deterministic=wp.DeterministicMode.NOT_GUARANTEED)``.
         This exercises the serial solve with point friction and strict contact compaction.
         """
         self._compare(

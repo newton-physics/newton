@@ -124,7 +124,9 @@ def _simulate(
     solver = SolverSteel(model, **options)
     if on_solver is not None:
         on_solver(solver)
-    pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching=contact_matching)
+    pipeline = newton.CollisionPipeline(
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching=contact_matching
+    )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     qd = state_0.joint_qd.numpy()
@@ -227,7 +229,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model = builder.finalize()
         model.steel.rigid_body_angular_damping.fill_(0.0)
         solver = SolverSteel(model, iterations=32, deterministic=_RUN_TO_RUN)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
         omega = np.array([6.0, 4.0, 0.0], dtype=np.float32)
@@ -490,7 +492,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
             else:
                 solver = SolverSteel(model, **options)
             self.assertEqual(solver._free_rigid_angular_rows, mixed)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             state_0, state_1, control = model.state(), model.state(), model.control()
             for _ in range(3):
@@ -641,7 +643,9 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model.shape_material_mu_rolling.fill_(0.002)
         model.shape_material_mu_torsional.fill_(0.0)
         solver = SolverSteel(model, iterations=32, deterministic=_RUN_TO_RUN, contact_warmstart=True)
-        pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching="sticky")
+        pipeline = newton.CollisionPipeline(
+            model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching="sticky"
+        )
         contacts = pipeline.contacts()
         states = [model.state(), model.state()]
         qd = states[0].joint_qd.numpy()
@@ -981,7 +985,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
                     solver = SolverSteel(model)
                 self.assertEqual(solver._free_rigid_angular_rows, free_sphere)
-                pipeline = newton.CollisionPipeline(model, deterministic=True)
+                pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
                 contacts = pipeline.contacts()
                 state_0, state_1 = model.state(), model.state()
                 pipeline.collide(state_0, contacts)
