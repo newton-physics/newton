@@ -383,6 +383,14 @@ collision pipeline (see `Collision pipeline`_ below).
 Joint-limit stiffness and damping
 ---------------------------------
 
+Revolute, prismatic, and D6 axes use MuJoCo's soft joint-limit constraints.
+Equal finite lower and upper limits constrain the coordinate to the specified
+value with the stiffness and damping described below. Newton temporarily
+widens the range for compilation and restores the exact authored limits for
+simulation. At construction, reversed limits in any world raise a
+``ValueError`` identifying the Newton joint, axis, and limit values. Loop
+joints are excluded because MuJoCo does not use their limits.
+
 :attr:`~newton.Model.joint_limit_ke` and
 :attr:`~newton.Model.joint_limit_kd` are force-space gains (for example,
 ``N·m/rad`` and ``N·m·s/rad`` for revolute joints). MuJoCo converts
@@ -455,12 +463,12 @@ values. The MuJoCo CPU backend keeps the host arrays synchronized.
 
 .. note::
 
-   ``SolverMuJoCo(..., save_to_mjcf=path)`` is not a fully semantic
-   round-trip for ``SOLREF_MODE_FORCE_SPACE`` joints. MJCF only stores
-   ``solreflimit``; it has no field for "use Newton force-space
-   scaling with these gains". The exporter therefore only writes
-   ``solreflimit`` for ``SOLREF_MODE_RAW`` joints (where the authored
-   value carries the full intent). ``joint_limit_ke`` /
+   ``SolverMuJoCo(..., save_to_mjcf=path)`` warns and retains a narrow range for
+   equal joint limits. For ``SOLREF_MODE_FORCE_SPACE`` joints, it is not a
+   fully semantic round-trip: MJCF only stores ``solreflimit``; it has no
+   field for "use Newton force-space scaling with these gains". The exporter
+   therefore only writes ``solreflimit`` for ``SOLREF_MODE_RAW`` joints
+   (where the authored value carries the full intent). ``joint_limit_ke`` /
    ``joint_limit_kd`` from the original ``SOLREF_MODE_FORCE_SPACE`` /
    ``SOLREF_MODE_MJCF_DEFAULT`` joints will not be preserved; reapply
    them on the rebuilt model if you need those force-space gains.
@@ -527,14 +535,26 @@ response. See the implementation in
 :github:`newton/_src/solvers/mujoco/kernels.py` and its force-space contact tests
 in :github:`newton/tests/test_mujoco_solver.py`.
 
-With MuJoCo's default ``refsafe`` guard enabled, MuJoCo-Warp evaluates positive
-``solref`` using ``max(timeconst, 2 * dt)`` for the active constraint without
+With MuJoCo's default ``refsafe`` guard enabled and Euler, RK4, implicit, or
+implicitfast integration, MuJoCo-Warp evaluates positive ``solref`` using
+``max(timeconst, 2 * dt)`` for the active constraint without
 rewriting the stored value. Direct-format negative ``solref`` bypasses this
 clamp. Once a requested positive ``timeconst`` falls below that floor, raising
 the gains at a fixed damping ratio no longer hardens the effective response;
 reduce the step passed to :meth:`~newton.solvers.SolverMuJoCo.step` instead. See
 MuJoCo's `refsafe option
 <https://mujoco.readthedocs.io/en/stable/XMLreference.html#option-flag-refsafe>`__.
+
+For overdamped Newton contacts with per-contact stiffness and damping, the
+adapter caps damping when the requested time constant falls below this floor.
+It adjusts the damping ratio to preserve stiffness. Underdamped contacts keep
+their existing conversion. If the critical-damping time constant is below the
+floor, MuJoCo can still soften the contact. Use a smaller timestep to retain
+the requested gains.
+With ``refsafe`` disabled or ``discrete`` integration, the adapter keeps the
+supplied positive damping.
+If you change the timestep, call :meth:`~newton.CollisionPipeline.collide` again
+to refresh the contact parameters.
 
 These ``SOLREF_MODE_*`` names describe internal mode values; they are not
 public Newton symbols. MJCF/USD import selects the appropriate authored/default
@@ -603,8 +623,19 @@ Newton's per-DOF :attr:`~newton.Model.joint_target_mode` creates MuJoCo general 
        :attr:`~newton.JointTargetMode.EFFORT`
      - No MuJoCo actuator created.
 
-:attr:`~newton.Model.joint_effort_limit` is forwarded as ``actfrcrange`` on the joint
-(prismatic, revolute, and D6) or as ``forcerange`` on the actuator (ball).
+:attr:`~newton.Model.joint_effort_limit` clamps the total actuator force via
+``actfrcrange`` on prismatic, revolute, and D6 joints. A zero limit suppresses
+actuator force; at construction, negative limits on non-loop joints in any
+world raise a ``ValueError`` naming the joint and value. Actuators are retained
+so that changing the effort limit and calling
+:meth:`~newton.solvers.SolverMuJoCo.notify_model_changed`
+with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES` can enable them again.
+MJCF cannot represent a zero joint actuator-force range, so ``save_to_mjcf``
+raises an actionable error when such a joint has an actuator; omit that option
+to simulate it. Joints without actuators can be exported with the unused clamp
+disabled. :attr:`~newton.Control.joint_f` bypasses the actuator force clamp.
+
+For ball joints, effort limits are forwarded as ``forcerange`` on each actuator.
 
 For MJCF position-only drives with ``dampratio`` and the default joint-target
 control mapping, solver construction resolves damping using each world's
@@ -937,7 +968,12 @@ warning. Flex rest shapes come from ``Model.particle_q``, and flex radius and
 friction come from ``particle_radius`` and ``particle_mu``. Flexes collide with
 each other and with shapes that have :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES`,
 including shapes that do not collide with other shapes. A flex collides with
-itself only when ``selfcollide`` is set through ``add_flex``. Flex
+itself only when ``selfcollide`` is set through ``add_flex``. Flexes have
+sliding friction (MuJoCo ``condim`` 3) and priority 0. A flex contact uses the
+``condim`` of the side with the higher priority and, at equal priority, the
+higher ``condim`` of its flex and shape, so a
+:attr:`~newton.ShapeFrictionMode.NONE` shape makes flex contacts frictionless
+only if it has a positive ``mujoco:geom_priority``. Flex
 contacts require ``use_mujoco_contacts=True``; the solver rejects models with
 flexes otherwise. In exported contacts, the flex side has shape
 ``-1``; :class:`~newton.sensors.SensorContact` and the viewer skip these
@@ -954,12 +990,26 @@ self-collision, edge equality constraints (``edgeequality``), and per-flex
 contact parameters. Settings left as ``None`` are
 derived as in the table above.
 
+Set up an authored flex in this order:
+
+1. Create the Newton elements on the builder.
+2. Call ``add_flex`` with their indices. It registers the MuJoCo custom
+   attributes on the builder automatically, so
+   :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes` does not
+   need to be called first.
+3. Finalize the model.
+4. Construct :class:`~newton.solvers.SolverMuJoCo`.
+
 .. code-block:: python
 
-   from newton.solvers import mujoco
+   import newton
+   from newton.solvers import SolverMuJoCo, mujoco
+
+   builder = newton.ModelBuilder()
 
    start = builder.tri_count
    builder.add_cloth_grid(...)
+
    mujoco.add_flex(
        builder,
        triangles=range(start, builder.tri_count),
@@ -967,6 +1017,9 @@ derived as in the table above.
        thickness=1.0e-3,
        selfcollide="auto",
    )
+
+   model = builder.finalize()
+   solver = SolverMuJoCo(model)
 
 When flexes are created, an ``"implicit"`` or ``"implicitfast"``
 integrator taken from the model's custom attributes or Newton's default is
@@ -1087,10 +1140,17 @@ full list of allowed pairs using at most 32 such rules. It is guaranteed to
 find an exact result for up to 33 selected shapes and often handles much larger
 models whose collision groups have a regular structure.
 
-If the rules do not fit in 32 bits, the solver uses the established legacy
-graph-color approximation, which may allow extra contacts. Finding an exact
-result requires checking every shape pair, so models above 256 selected shapes
-or 1,024 explicit excluded pairs skip directly to that fallback.
+Finding that result requires checking every shape pair, so models above 256
+selected shapes or 1,024 explicit excluded pairs skip this search. When the
+search is skipped or its rules do not fit in 32 bits, the solver encodes the
+collision groups alone and relies on body-wide excludes for the excluded pairs.
+The groups take one bit per positive group with more than one shape, or
+``ceil(log2(n))`` bits for ``n`` negative groups if that is more, because the
+negative groups reuse the bits of the positive groups. One more bit is shared
+by all single-shape positive groups if there is a negative group. If they need
+more than 32 bits, leave no bit for flexes, or an excluded pair between two
+bodies is not covered by an exclude, the solver uses the established legacy
+graph-color approximation, which may allow extra contacts.
 
 .. _mujoco-margin-gap-mapping:
 
@@ -1253,11 +1313,12 @@ MuJoCo solver parameters follow a three-level resolution priority:
 Per-world options use the ``WORLD`` layout, shape ``(world_count + 1,)``,
 whose final entry belongs to global world ``-1`` (see :ref:`Per-world attributes`).
 Separate MuJoCo worlds read the entry of their Newton world. A single MuJoCo world
-reads world ``0`` when that world owns bodies and the global entry otherwise, as in
-models built without :meth:`~newton.ModelBuilder.begin_world`, where importers store
-options in the global entry. :attr:`~newton.Model.gravity` follows the same rule;
-a MuJoCo world has one gravity, so dynamic global bodies that share it with world ``0``
-bodies must have the same gravity, or construction raises :class:`ValueError`.
+reads world ``0`` when that world owns bodies or flex particles and the global entry
+otherwise, as in models built without :meth:`~newton.ModelBuilder.begin_world`, where
+importers store options in the global entry. :attr:`~newton.Model.gravity` follows the same rule;
+a MuJoCo world has one gravity, so dynamic global bodies and flex particles that share it
+with world ``0`` bodies or flex particles must have the same gravity, or construction raises
+:class:`ValueError`.
 Later changes to either gravity entry or to a body's kinematic flag are not checked;
 such a MuJoCo world follows world ``0``.
 
@@ -1322,6 +1383,8 @@ all solvers and content already added to the shared builder. Inside
 ``begin_world()`` / ``end_world()``, only that world's gravity is changed;
 outside a world, the global/default gravity is changed. A later import
 with ``gravity="enable"`` does not restore the previous gravity vector.
+
+.. _mujoco-sleeping:
 
 Sleeping
 --------
@@ -1436,7 +1499,10 @@ is the body of
 :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`
 itself.
 See :doc:`/concepts/custom_attributes` for how Newton's
-custom-attribute system works in general.
+custom-attribute system works in general. Source body and shape provenance
+is also recorded in ``model.mujoco.body_label`` and ``model.mujoco.shape_label``
+(unsanitized MJCF ``name`` attributes for bodies, geoms, and sites, or ``""``
+when unnamed; USD prim paths for USD imports).
 
 **Direct mapping to Newton built-ins.** Some MuJoCo-specific
 attributes are mapped onto Newton's built-in properties during import
@@ -1462,6 +1528,35 @@ When importing MuJoCo-authored USD, opt into that mapping explicitly::
 
 Registering MuJoCo custom attributes alone enables the ``model.mujoco``
 namespace but does not map ``mjc:damping`` to the built-in property.
+
+.. _mujoco-friction-modes:
+
+Friction modes and ``condim``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Geom ``condim`` maps to :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode`:
+``condim`` 1, 3, 4, and 6 import as :class:`~newton.ShapeFrictionMode`
+``NONE``, ``SLIDING``, ``SLIDING_TORSIONAL``, and ``SLIDING_TORSIONAL_ROLLING``,
+and the solver converts the modes back. USD ``mjc:condim`` maps through
+:class:`~newton.usd.SchemaResolverMjc`, or through the registered MuJoCo
+custom attributes. The ``mujoco:condim`` custom attribute is deprecated:
+per-shape values set in code override the friction mode at
+:meth:`~newton.ModelBuilder.finalize` with a deprecation warning, a changed
+default applies to shapes left at ``SLIDING``, and
+``model.mujoco.condim`` is a copy of the friction modes; values written to it
+are applied when it is next read or a solver is constructed.
+
+``SLIDING_ROLLING`` has no ``condim``. Its geom gets ``condim`` 6 and MuJoCo's
+minimum torsional coefficient of 1e-5 in place of ``mu_torsional``.
+MuJoCo resolves a contact between geoms of equal priority from the higher
+``condim`` and the larger coefficient of each friction component. With
+``use_mujoco_contacts=True``, a ``SLIDING_ROLLING`` shape therefore still gets
+torsional friction from the ``mu_torsional`` of the shape it touches, also when
+that shape's mode does not enable torsional friction. To avoid this, set
+``mu_torsional`` of the other shapes to zero, give the shape a higher
+``mujoco:geom_priority`` so that its own parameters apply, or use
+``use_mujoco_contacts=False``, where a contact has torsional friction only if
+one of its shapes enables it.
 
 
 Unsupported MuJoCo features
@@ -1717,7 +1812,10 @@ tendon limits using the current ``model.mujoco`` limit modes, gains, raw
 ``solref`` values, and ranges. Those pending edits are therefore published even
 without :attr:`~newton.ModelFlags.TENDON_PROPERTIES`. This includes joint
 inertial/reference updates and the broad joint-DOF, body, body-inertial, and
-actuator notifications. Publish tendon edits explicitly with
+actuator notifications. :attr:`~newton.ModelFlags.SHAPE_PROPERTIES` recomputes
+constants, at the same cost, only for models with a spatial tendon or a
+site-based actuator transmission, whose reference constants depend on site and
+wrapping-geometry poses. Publish tendon edits explicitly with
 :attr:`~newton.ModelFlags.TENDON_PROPERTIES` before these updates rather than
 relying on them to preserve pending tendon-limit changes. Force-only joint
 notifications do not recompute constants and leave tendon limits unchanged.

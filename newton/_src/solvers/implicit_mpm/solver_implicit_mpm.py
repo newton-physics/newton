@@ -9,8 +9,11 @@ import dataclasses
 import math
 import operator
 import re
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
+from functools import wraps
 from itertools import pairwise
 from typing import Any, Literal
 
@@ -22,6 +25,7 @@ import warp.sparse as wps
 import newton
 
 from ...core.types import override
+from ...exceptions import NewtonDeprecationWarning
 from ...geometry.particle_surface import ParticleSurface
 from ...sim import ModelFlags, StateFlags
 from ..coupled.interface import CouplingInterface
@@ -254,20 +258,23 @@ def _make_grid_basis_space(grid: fem.Geometry, basis_str: str, family: fem.Polyn
     )
 
 
-class _DomainNamedPicQuadrature(fem.PicQuadrature):
-    """PIC quadrature whose cache name includes its domain.
+def _deprecate_config_positional_arguments(cls):
+    """Preserve legacy dataclass initialization while warning on positional options."""
+    init = cls.__init__
 
-    Warp 1.18 names PIC quadratures by index scope only, so point bases built on
-    different geometries share generated kernels. Warp 1.19 includes the domain
-    name itself (GH-1984).
-    """
+    @wraps(init)
+    def wrapper(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        if args:
+            warnings.warn(
+                "Passing positional arguments to SolverImplicitMPM.Config() is deprecated. "
+                "Pass these arguments as keyword arguments instead.",
+                NewtonDeprecationWarning,
+                stacklevel=2,
+            )
 
-    @property
-    def name(self):
-        return f"{super().name}_{self.domain.name}"
-
-
-_PicQuadrature = fem.PicQuadrature if _WARP_AT_LEAST_1_19 else _DomainNamedPicQuadrature
+    cls.__init__ = wrapper
+    return cls
 
 
 def _recovery_time(time: float | None, name: str) -> float | None:
@@ -987,9 +994,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             or particles that are not stored contiguously by world.
     """
 
+    @_deprecate_config_positional_arguments
     @dataclass
     class Config:
         """Configuration for :class:`SolverImplicitMPM`.
+
+        .. deprecated:: 1.9
+
+            Passing configuration options positionally is deprecated. Use keyword
+            arguments, for example ``Config(max_iterations=100)``.
 
         Per-particle properties can be configured using custom attributes on the Model.
         See :meth:`SolverImplicitMPM.register_custom_attributes` for details.
@@ -1140,7 +1153,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Cell-local contact solver ordering may change.
         """
-        collider_recovery_time: float | None = None
+        collider_recovery_time: float | None = dataclass_field(default=None, kw_only=True)
         """Time constant of collider penetration recovery [s].
 
         Each step adds an outward normal target velocity of
@@ -1157,7 +1170,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Collider recovery may change without prior notice.
         """
-        volume_recovery_time: float | None = None
+        volume_recovery_time: float | None = dataclass_field(default=None, kw_only=True)
         """Time constant of particle overpacking recovery [s].
 
         Each step adds the nonpositive offset
@@ -1175,7 +1188,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Density-based divergence feedback may change without prior notice.
         """
-        volume_recovery_target: float = 1.0
+        volume_recovery_target: float = dataclass_field(default=1.0, kw_only=True)
         """Packing fraction restored by :attr:`volume_recovery_time`.
 
         Particle volumes are ``(2 * radius)**3``, so particles spaced closer
@@ -1188,7 +1201,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Density-based divergence feedback may change without prior notice.
         """
-        volume_recovery_measurement: Literal["grid", "particle"] = "grid"
+        volume_recovery_measurement: Literal["grid", "particle"] = dataclass_field(default="grid", kw_only=True)
         """Measurement of the packing fractions for :attr:`volume_recovery_time`.
 
         Each particle contributes its deformed volume, the reference volume
@@ -1206,7 +1219,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Density measurements may change without prior notice.
         """
-        critical_fraction_measurement: Literal["grid", "particle"] = "particle"
+        critical_fraction_measurement: Literal["grid", "particle"] = dataclass_field(default="particle", kw_only=True)
         """Measurement of the packing fractions for :attr:`critical_fraction`.
 
         Accepts the measurements of :attr:`volume_recovery_measurement`. The
@@ -1217,7 +1230,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Density measurements may change without prior notice.
         """
-        collider_winding_number: bool = False
+        collider_winding_number: bool = dataclass_field(default=False, kw_only=True)
         """Sign collider distances with generalized winding numbers.
 
         Default collider meshes are then built with winding-number support, and planes become slabs below their
@@ -1236,7 +1249,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         cell. Particle collider bases (``"pic"`` and ``"picN"``) also take their gap from this
         reconstruction; grid collider bases keep the exact distance at their nodes.
         """
-        collider_contact_shielding: bool = True
+        collider_contact_shielding: bool = dataclass_field(default=True, kw_only=True)
         """Deactivate particle collider contacts that another particle shields from the collider.
 
         Applies to particle collider bases (``"pic"`` and ``"picN"``). A contact is shielded when
@@ -1582,7 +1595,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="young_modulus",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1593,7 +1606,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="poisson_ratio",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1604,7 +1617,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="damping",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1615,7 +1628,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="hardening",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1626,7 +1639,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="friction",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1637,7 +1650,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="yield_pressure",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1648,7 +1661,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="tensile_yield_ratio",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1659,7 +1672,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="yield_stress",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1670,7 +1683,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="hardening_rate",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1681,7 +1694,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="softening_rate",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1692,7 +1705,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="dilatancy",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1703,7 +1716,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="viscosity",
-                update_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1992,7 +2005,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             collider_meshes: Warp triangular meshes used as colliders.
             collider_body_ids: For dynamic colliders, per-mesh body ids.
             collider_margins: Per-mesh signed distance offsets (m).
-            collider_friction: Per-mesh Coulomb friction coefficients.
+            collider_friction: Per-mesh Coulomb friction coefficients. They replace the shapes' values,
+                also for shapes whose friction mode is :attr:`~newton.ShapeFrictionMode.NONE`.
             collider_adhesion: Per-mesh adhesion (Pa).
             collider_projection_threshold: Per-mesh projection threshold (m).
             collider_particle_ids: For deformable mesh colliders, model particle ids corresponding to each mesh vertex.
@@ -3387,7 +3401,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     self._mpm_model.voxel_size,
                     self._particle_environment,
                 )
-                pic = _PicQuadrature(
+                pic = fem.PicQuadrature(
                     domain=domain,
                     positions=particle_locations,
                     measures=self._mpm_model.particle_volume,
@@ -3397,7 +3411,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 self._scratchpad.particle_cells = particle_locations[0]
                 center_pic = None
                 if self.collider_basis[:3] == "pic" or "particle" in self._density_measurements():
-                    center_pic = _PicQuadrature(
+                    center_pic = fem.PicQuadrature(
                         domain=domain,
                         positions=self._particle_cell_locations(domain, positions, self._particle_environment),
                         measures=self._mpm_model.particle_volume,
@@ -3411,7 +3425,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             else:
                 particle_locations = self._particle_cell_locations(domain, positions, self._particle_environment)
                 self._scratchpad.particle_cells = particle_locations[0].reshape((-1, 1))
-                pic = _PicQuadrature(
+                pic = fem.PicQuadrature(
                     domain=domain,
                     positions=particle_locations,
                     measures=self._mpm_model.particle_volume,
@@ -3956,7 +3970,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     reduction="first",
                     fields={"trial": scratch.fraction_trial, "normal": scratch.collider_normal_field},
                     temporary_store=self.temporary_store,
-                    # Preserve first-sample arithmetic; older Warp falls back to triplets.
+                    # Preserve first-sample arithmetic.
                     bsr_options={"construction": "auto"} if self._use_local_contact_construction(scratch) else None,
                 )
 
@@ -4050,11 +4064,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Prefer row compression for validated CUDA contact-map layouts."""
         # Compact maps with many inactive partition rows can still favor triplets,
         # even when Warp packs active-row candidate capacity.
-        # Row compression resizes padded BSR rows after the matrix shrinks, which
-        # Warp 1.19 supports (NVIDIA/warp#2036, see #4506).
         return (
-            _WARP_AT_LEAST_1_19
-            and self.model.device.is_cuda
+            self.model.device.is_cuda
             and self.velocity_basis == "Q1"
             and self.collider_basis in ("S2", "S3")
             and scratch.collider_node_count <= scratch.collider_fraction_test.space_restriction.node_count()

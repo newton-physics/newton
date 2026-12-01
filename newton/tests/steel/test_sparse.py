@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton import NewtonWarning
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.friction import friction_pair_candidate
 from newton._src.solvers.steel.friction_patches import FrictionPatches
@@ -2094,8 +2095,17 @@ def _build_chain(device, *, links=6):
     return builder.finalize(device=device)
 
 
-def _build_model(*, free_count=0, free_first=False, robot_count=1, prescribed=False, heterogeneous=False, boxes=False):
-    """Replicate a contacting tripod, optionally surrounded by separate free bodies.
+def _build_model(
+    *,
+    free_count=0,
+    free_first=False,
+    robot_count=1,
+    prescribed=False,
+    heterogeneous=False,
+    boxes=False,
+    friction_mode=None,
+):
+    """Replicate a contacting tripod, optionally surrounded by separate free bodies, all with a friction mode.
 
     With ``boxes`` the feet and the free bodies are boxes, whose resting contacts form patch regions of
     several contacts each (spheres touch the ground at one point).
@@ -2173,7 +2183,10 @@ def _build_model(*, free_count=0, free_first=False, robot_count=1, prescribed=Fa
         builder.replicate(env, 2)
     if not prescribed:
         builder.add_ground_plane()
-    return builder.finalize(device="cuda:0")
+    model = builder.finalize(device="cuda:0")
+    if friction_mode is not None:
+        model.shape_material_friction_mode.fill_(int(friction_mode))
+    return model
 
 
 def _make_solver(model, sparse, **overrides):
@@ -2644,6 +2657,26 @@ class TestSteelSparseSolver(unittest.TestCase):
         # Persistent friction patches, the default friction, take the sparse factors too.
         self.assertEqual(SolverSteel(_build_model())._sparse_mass_matrix_size, 9)
 
+    def test_free_body_angular_rows_keep_dense_factors(self):
+        """Keep dense factors, and solve the angular rows, when a free body has the rolling friction mode."""
+        model = _build_model(free_count=1, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)
+        # The tripod's rolling shapes have no torsion radius, which leaves their contacts with sliding friction.
+        with self.assertWarnsRegex(NewtonWarning, "articulated contacts"):
+            solver = SolverSteel(model, friction_anchor_beta=0.0)
+        self.assertTrue(solver._free_rigid_angular_rows)
+        self.assertIsNone(solver._sparse_mass_matrix_size)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        for _ in range(4):
+            state_0.clear_forces()
+            pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+            state_0, state_1 = state_1, state_0
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        self.assertIn(6, solver._contact_slots_needed.numpy()[:count].tolist())
+        self.assertTrue(np.all(np.isfinite(state_0.body_q.numpy())))
+
     def test_unsupported_configurations_keep_existing_path(self):
         """Keep dense factors for full-support chains, velocity-limit rows, no iterations and large row capacities."""
         chain = _build_chain("cuda:0")
@@ -2671,11 +2704,11 @@ class TestSteelSparseSolver(unittest.TestCase):
         self.assertGreater(solver._J_by_size[9].size, 1)
 
 
-def _build_y_tree(device, *, mimic=False, legacy_mimic=False, closure=False, closure_enabled=True):
+def _build_y_tree(device, *, mimic=False, equality=False, closure=False, closure_enabled=True):
     """Build a fixed-base Y tree (a root link with two child links), optionally coupled.
 
     The tree's mass factor has structural zeros, so it selects sparse factors on its own.
-    The couplings are a joint-owned or legacy mimic between the two children, or a BALL
+    The couplings are a joint-owned mimic or a joint equality between the two children, or a BALL
     loop-closing joint between their tips.
     """
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2697,8 +2730,8 @@ def _build_y_tree(device, *, mimic=False, legacy_mimic=False, closure=False, clo
     builder.add_articulation(joints)
     if mimic:
         builder.set_joint_mimic(joints[2], joints[1], coeffs=(0.0, 1.0))
-    if legacy_mimic:
-        builder.add_constraint_mimic(joints[2], joints[1], coef1=1.0)
+    if equality:
+        newton.solvers.mujoco.add_equality_joint(builder, joints[2], joints[1])
     if closure:
         builder.add_joint_ball(
             children[0],
@@ -2715,19 +2748,14 @@ class TestSteelSparseSelectionGuard(unittest.TestCase):
 
     def test_bilateral_constraints_are_detected_on_the_model(self):
         """Detect mimic relationships and loop-closing joints, including disabled closures."""
-        import warnings  # noqa: PLC0415
-
         from newton._src.solvers.steel.solver_steel import (  # noqa: PLC0415
             _model_has_bilateral_constraints,
         )
 
         self.assertFalse(_model_has_bilateral_constraints(_build_y_tree("cpu")))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            legacy = _build_y_tree("cpu", legacy_mimic=True)
         for label, model in (
             ("joint mimic", _build_y_tree("cpu", mimic=True)),
-            ("legacy mimic", legacy),
+            ("joint equality", _build_y_tree("cpu", equality=True)),
             ("closure", _build_y_tree("cpu", closure=True)),
             ("disabled closure", _build_y_tree("cpu", closure=True, closure_enabled=False)),
         ):

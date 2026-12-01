@@ -396,7 +396,7 @@ places all its entities in one world, so the source's explicit values must agree
 different values raise :class:`ValueError`. The destination entry takes the agreed
 value, or else the attribute default. Consumers without global entities may ignore the final
 entry; a single :class:`~newton.solvers.SolverMuJoCo` world reads world ``0``
-options when that world owns bodies and global options otherwise.
+options when that world owns bodies or flex particles and global options otherwise.
 
 .. _Per-world gravity:
 
@@ -497,8 +497,9 @@ model memory grows with the catalog size plus the rows of all worlds, not with t
 
 A row takes everything authored on the variant shape it holds: geometry, the collision data derived
 from it, flags, color, opacity, materials, and model-assigned shape custom attributes. Apply domain
-randomization after selecting. A row keeps its label, world, collision group, and filter pairs, so
-the i-th colliders of all variants must share a collision group. Empty rows have
+randomization after selecting. A row keeps its label, world, collision group, friction mode, and
+filter pairs, so the i-th colliders of all variants must share a collision group and a
+:attr:`~newton.ModelBuilder.ShapeConfig.friction_mode`. Empty rows have
 their collision and visibility flags cleared. Shapes added to the body directly stay in place for
 every variant.
 
