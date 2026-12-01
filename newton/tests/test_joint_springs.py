@@ -186,13 +186,12 @@ class TestJointSprings(unittest.TestCase):
                     np.testing.assert_allclose(model.joint_limit_lower.numpy()[-1], -np.pi / 6 - offset, atol=1e-6)
                     np.testing.assert_allclose(model.joint_limit_upper.numpy()[-1], np.pi / 6 - offset, atol=1e-6)
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd")
     def test_usd_subtree_import_uses_stage_scene_angle_units(self):
         """Resolve MuJoCo angle units from the stage scene when the imported subtree has none.
 
-        Clone sources are imported with ``root_path`` below the stage's PhysicsScene, and a
-        referenced asset's own scene lies outside its default prim; the scene-level compiler
-        unit still applies to the subtree's ``mjc:springref`` and ``mjc:ref``.
+        Clone sources are imported with ``root_path`` below the stage's PhysicsScene.
+        Units come from scenes on the composed stage, not from uncomposed referenced prims.
         """
         from pxr import Usd
 
