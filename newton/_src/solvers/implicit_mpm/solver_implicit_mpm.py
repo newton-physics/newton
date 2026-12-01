@@ -142,14 +142,6 @@ from .implicit_mpm_solver_kernels import (
     voxel_coordinates,
 )
 
-# Features that need Warp 1.19 check this gate; remove it with their fallbacks once
-# Newton requires Warp 1.19.
-_WARP_AT_LEAST_1_19 = tuple(int(v) for v in wp.__version__.split(".")[:2]) >= (1, 19)
-
-# Warp 1.17 cannot record the elasticity assembly in a conditional graph node; remove this
-# gate once Newton requires Warp 1.18.
-_WARP_AT_LEAST_1_18 = tuple(int(v) for v in wp.__version__.split(".")[:2]) >= (1, 18)
-
 
 def _as_2d_array(array, shape, dtype):
     return wp.array(
@@ -2536,7 +2528,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         ``ModelFlags.MODEL_PROPERTIES`` triggers the same refresh, for
         compatibility with code that notified material changes this way. The
         particle and ``mpm:*`` attributes declare ``PARTICLE_PROPERTIES``
-        (see :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>`),
+        (see :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>`),
         so wrappers that refresh attributes by flag, such as
         :class:`~newton.solvers.experimental.coupled.SolverCoupled`, refresh them for that flag only.
 
@@ -4122,11 +4114,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             self._assemble_elasticity_system(state_in.mpm.particle_elastic_strain, dt, pic, scratch, inv_cell_volume)
 
         with self._timer("Elasticity"):
-            if self.model.device.is_capturing and not _WARP_AT_LEAST_1_18:
-                # The graph assembles the system for every step, rigid or compliant.
-                assemble()
-                self._has_compliance = True
-            elif self.model.device.is_capturing:
+            if self.model.device.is_capturing:
                 # The rheology solve reuses the device flag to select its kernel variant.
                 wp.capture_if(
                     mpm_model.has_compliant_particles,
