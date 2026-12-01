@@ -139,7 +139,7 @@ factor. Both are defined in :ref:`simulation-benchmark-metrics`.
 A run that blows up or drops contacts can look faster because it is doing
 less work. Before you trust a performance improvement, check that:
 
-- The final state contains no NaNs.
+- The final state contains no non-finite values (NaN or infinity).
 - No contact or constraint buffer overflowed. See
   :ref:`performance-buffer-capacity`.
 - The accuracy metric stays within tolerance of the baseline. See
@@ -596,8 +596,10 @@ added world and throughput plateaus.
 At several world counts, measure throughput and latency as described in
 `Time the workload`_, along with peak device memory. When Warp allocates from
 the CUDA memory pool, which it does by default on supported devices,
-:func:`warp.get_mempool_used_mem_high` reports the peak. See Warp's guide to
-`measuring memory usage
+:func:`warp.get_mempool_used_mem_high` reports the peak. This peak is
+process-global and cannot be reset between runs, so measure each world count
+in its own process. It also does not count allocations made outside the pool.
+See Warp's guide to `measuring memory usage
 <https://nvidia.github.io/warp/stable/user_guide/execution_and_performance/memory_management.html#querying-memory-usage>`__.
 Choose the world count that meets the application's throughput, latency, and
 memory needs.
