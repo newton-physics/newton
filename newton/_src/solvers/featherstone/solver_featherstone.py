@@ -704,26 +704,30 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         device=model.device,
                     )
 
+            particle_state = state_in
             if particle_f is not None:
+                # Particle forces see the velocity that integration imposes on kinematic particles this step.
+                particle_state = self._particle_force_state(state_in, control, dt)
+
                 # damped springs
-                eval_spring_forces(model, state_in, particle_f)
+                eval_spring_forces(model, particle_state, particle_f)
 
                 # triangle elastic and lift/drag forces
-                eval_triangle_forces(model, state_in, control, particle_f)
+                eval_triangle_forces(model, particle_state, control, particle_f)
 
                 # triangle bending
-                eval_bending_forces(model, state_in, particle_f)
+                eval_bending_forces(model, particle_state, particle_f)
 
                 # tetrahedral FEM
-                eval_tetrahedra_forces(model, state_in, control, particle_f)
+                eval_tetrahedra_forces(model, particle_state, control, particle_f)
 
                 # particle-particle interactions
-                eval_particle_contact_forces(model, state_in, particle_f)
+                eval_particle_contact_forces(model, particle_state, particle_f)
 
                 # particle shape contact for non-articulated models; articulated models run this after ID
                 # so contacts see the freshly reconstructed public COM twist.
                 if not model.joint_count:
-                    eval_particle_body_contact_forces(model, state_in, contacts, particle_f, body_f)
+                    eval_particle_body_contact_forces(model, particle_state, contacts, particle_f, body_f)
 
             # muscles
             if False:
@@ -808,7 +812,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 if particle_f is not None:
                     eval_particle_body_contact_forces(
                         model,
-                        state_in,
+                        particle_state,
                         contacts,
                         particle_f,
                         body_f,
