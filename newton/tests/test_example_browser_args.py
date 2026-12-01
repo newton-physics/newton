@@ -32,12 +32,23 @@ class _StubViewer:
     def __init__(self):
         self.cleared = 0
         self.cleared_all_layers = 0
+        self.running = True
+        self.close_on_frame = False
 
     def clear_all_layers(self):
         self.cleared_all_layers += 1
 
     def is_running(self):
-        return True
+        return self.running
+
+    def show_loading_splash(self, text):
+        pass
+
+    def begin_frame(self, time):
+        pass
+
+    def end_frame(self):
+        self.running = not self.close_on_frame
 
     def clear_model(self):
         self.cleared += 1
@@ -537,10 +548,11 @@ class TestExampleBrowserReset(unittest.TestCase):
     def test_close_during_splash_skips_reload(self):
         """Skip rebuilding the example once the splash frames closed the window."""
         viewer = _StubViewer()
-        viewer.is_running = lambda: False
+        viewer.close_on_frame = True
         browser = _ExampleBrowser(viewer)
-        browser.switch_target = "fake.module.path"
         self.assertIsNone(browser.reset(_StubExample))
+        viewer.running = True
+        browser.switch_target = "fake.module.path"
         self.assertEqual(browser.switch(_StubExample), (None, _StubExample))
         self.assertEqual(viewer.cleared_all_layers, 0)
 

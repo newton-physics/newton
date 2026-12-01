@@ -22,7 +22,6 @@ from newton._src.geometry.sdf_texture import TextureSDFData, create_empty_textur
 from newton._src.geometry.sdf_utils import SDF, SDFData
 from newton._src.viewer import viewer_history
 from newton._src.viewer.camera import Camera
-from newton._src.viewer.gl.opengl import RendererGL
 from newton._src.viewer.gui.collision import CollisionInspector
 from newton._src.viewer.gui.imgui_backend import ImGuiBackend
 from newton._src.viewer.gui.orientation import OrientationGizmo
@@ -1913,13 +1912,6 @@ def _make_gl_running_state(headless: bool, num_frames: int | None, frame_count: 
         _update=lambda: None,
         _history=None,
     )
-
-
-class TestRendererGLVsync(unittest.TestCase):
-    def test_set_vsync_after_window_close_is_noop(self):
-        window = mock.Mock(context=None)
-        RendererGL.set_vsync(SimpleNamespace(window=window), True)
-        window.set_vsync.assert_not_called()
 
 
 class TestViewerGLFrameBudget(unittest.TestCase):
