@@ -1424,6 +1424,22 @@ def test_sweep_shared_memory_fits_static_limit(test, device):
             test.assertTrue(np.isfinite(body_q).all())
     with test.assertRaisesRegex(ValueError, "articulation_constraint_max=16384"):
         SolverSteel(model, articulation_constraint_max=16384)
+    # Warp 1.19 adds 128 B of tile storage to each sweep block; later releases allocate only the sweep's arrays.
+    tile_storage = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
+    largest = (_STATIC_SHARED_MEMORY_BYTES - tile_storage) // 4 - dims[1]
+    _, body_q, _ = _rollout(model, steps=2, articulation_constraint_max=largest)
+    test.assertTrue(np.isfinite(body_q).all())
+    with test.assertRaisesRegex(ValueError, f"articulation_constraint_max={largest + 1} "):
+        SolverSteel(model, articulation_constraint_max=largest + 1)
+    # A 6-DOF world with 12,251 dense and 8 free-body rows needs 49,060 B, which fits without the tile storage.
+    box = _box_on_ground(device)
+    if tile_storage:
+        with test.assertRaisesRegex(ValueError, "articulation_constraint_max=12251 "):
+            SolverSteel(box, articulation_constraint_max=12251, free_body_constraint_max=8)
+    else:
+        solver, body_q, _ = _rollout(box, steps=2, articulation_constraint_max=12251, free_body_constraint_max=8)
+        test.assertFalse(solver._mfgs_stream_mf_lambda)
+        test.assertTrue(np.isfinite(body_q).all())
     with test.assertRaisesRegex(ValueError, "articulation_constraint_max=16384"):
         SolverSteel(model, iterations=0, velocity_iterations=1, articulation_constraint_max=16384)
     # A solve without sweeps never compiles the sweep, so its shared memory does not limit the shape.
