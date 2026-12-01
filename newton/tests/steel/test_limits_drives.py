@@ -3042,6 +3042,9 @@ def test_zero_max_distance_holds_the_anchors_together(test, device):
         with test.subTest(mode=mode):
             distances = _tether_distances(model, body, 120, enable_joint_limits=True, **_TETHER_MODES[mode])
             test.assertLess(distances.max(), 1.0e-5)
+    # A zero maximum overrides a positive minimum, so coincident anchors stay together.
+    model, body = _build_tether(device, start=tuple(_TETHER_ANCHOR), lower=0.005, upper=0.0, gravity=False)
+    test.assertLess(_tether_distances(model, body, 10, enable_joint_limits=True).max(), 1.0e-6)
 
 
 def test_positive_max_distance_caps_any_push_from_coincident_anchors(test, device):

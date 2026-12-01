@@ -8550,9 +8550,11 @@ def project_distance_limits(
     p = wp.vec3(joint_q[q], joint_q[q + 1], joint_q[q + 2])
     distance = wp.length(p)
     target = distance
-    if upper >= 0.0 and wp.isfinite(upper) and distance > upper:
+    has_upper = upper >= 0.0 and wp.isfinite(upper)
+    if has_upper and distance > upper:
         target = upper
-    elif lower > 0.0 and wp.isfinite(lower) and distance < lower:
+    elif lower > 0.0 and wp.isfinite(lower) and distance < lower and not (has_upper and upper == 0.0):
+        # A zero maximum distance overrides the minimum, as for the rows.
         target = lower
     if target == distance:
         return
