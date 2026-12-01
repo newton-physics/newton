@@ -7337,6 +7337,9 @@ class ModelBuilder:
         if angular_axes is None:
             angular_axes = []
 
+        if joint_type == JointType.D6 and (len(linear_axes) > 3 or len(angular_axes) > 3):
+            raise ValueError("JointType.D6 supports at most 3 linear and 3 angular axes.")
+
         if joint_type in (JointType.BALL, JointType.FREE, JointType.DISTANCE, JointType.ROD):
             if any(dim.rest_q not in (None, 0.0) for dim in angular_axes):
                 raise ValueError(

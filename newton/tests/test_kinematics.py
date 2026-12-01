@@ -1286,7 +1286,15 @@ devices = get_test_devices()
 
 
 class TestSimKinematics(unittest.TestCase):
-    pass
+    def test_d6_axis_count_limit(self):
+        """Reject more than three linear or angular D6 axes."""
+        cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
+        for kind in ("linear_axes", "angular_axes"):
+            with self.subTest(kind=kind):
+                builder = newton.ModelBuilder()
+                child = builder.add_link()
+                with self.assertRaisesRegex(ValueError, "at most 3 linear and 3 angular axes"):
+                    builder.add_joint_d6(-1, child, **{kind: [cfg(axis=newton.Axis.X) for _ in range(4)]})
 
 
 add_function_test(TestSimKinematics, "test_fk_ik", test_fk_ik, devices=devices)
