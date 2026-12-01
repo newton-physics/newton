@@ -3236,7 +3236,7 @@ def test_distance_bounds_hold_a_tree_without_energy_gain(test, device):
         state_0, state_1 = state_1, state_0
         peak = max(peak, float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
         peak_energy = max(peak_energy, kinetic_energy(state_0))
-    # The rows alone reach 2.36 mm past the cap.
+    # The rows alone reach 1.77 mm past the cap.
     test.assertLess(peak, cap + 1.0e-6)
     test.assertLess(peak_energy, initial_energy * (1.0 + 1.0e-4))
 
