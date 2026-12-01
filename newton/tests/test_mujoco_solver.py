@@ -4486,13 +4486,14 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
     def test_connect_standalone_root_reference_anchors(self):
+        """Compute CONNECT references from standalone root joint frames."""
         for movable in (False, True):
             with self.subTest(movable=movable):
                 builder = newton.ModelBuilder()
                 SolverMuJoCo.register_custom_attributes(builder)
                 root_pose = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_rpy(0.0, 0.0, 0.5 if movable else 0.0))
                 root = builder.add_link(xform=root_pose, mass=1.0, inertia=wp.mat33(np.eye(3)))
-                joint_pose = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_identity())
+                joint_pose = wp.transform(wp.vec3(1.0 if movable else 0.0, 0.0, 0.0), wp.quat_identity())
                 if movable:
                     joint = builder.add_joint_revolute(-1, root, axis=(0, 0, 1), parent_xform=joint_pose)
                     builder.joint_q[builder.joint_q_start[joint]] = 0.5
@@ -4516,7 +4517,10 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
                     if notify:
                         solver._notify_ref_body_q.zero_()
                         solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
-                    np.testing.assert_allclose(solver.mjw_model.eq_data.numpy()[0, eq, 3:6], [-0.5, 0, 0], atol=1e-6)
+                    expected_x = -0.5 if movable else -1.5
+                    np.testing.assert_allclose(
+                        solver.mjw_model.eq_data.numpy()[0, eq, 3:6], [expected_x, 0, 0], atol=1e-6
+                    )
 
     def test_connect_anchor_precision_far_from_origin(self):
         builder = newton.ModelBuilder()

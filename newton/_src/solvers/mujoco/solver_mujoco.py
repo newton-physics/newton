@@ -7924,16 +7924,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         joints_dynamic_roots = joints_roots[joint_type[joints_roots] != JointType.FIXED].astype(np.int32)
         # Every other unassigned joint closes a loop.
         joints_loop = selected_joints[~is_tree & unassigned].astype(np.int32)
-        all_equality_joints = np.zeros(model.joint_count, dtype=bool)
-        if eq_constraint_target_kind is not None and eq_constraint_target is not None:
-            all_equality_joints = equality_loop_joint_mask(
-                eq_constraint_target_kind, eq_constraint_target, model.joint_count
+        # Reuse the template classification for every replicated world, while
+        # retaining global roots once.
+        if separate_worlds:
+            global_roots = joints_roots[joint_world[joints_roots] < 0]
+            template_joints = np.flatnonzero(joint_world == first_world)
+            root_slots = np.flatnonzero(np.isin(template_joints, joints_roots))
+            roots = np.concatenate(
+                [global_roots]
+                + [np.flatnonzero(joint_world == world)[root_slots] for world in range(model.world_count)]
             )
-        all_tree = tree_joint_mask(
-            joint_parent, joint_child, joint_articulation, model.body_count, all_equality_joints
-        )
-        roots = np.flatnonzero(all_tree & (joint_articulation == -1) & (joint_type != JointType.FIXED))
-        self._standalone_dynamic_roots = wp.array(roots, dtype=wp.int32, device=model.device)
+        else:
+            roots = joints_roots
+        self._standalone_roots = wp.array(roots, dtype=wp.int32, device=model.device)
 
         # MuJoCo reads a zero force range as unset and rejects a limited one, so an actuated ball
         # joint cannot express a zero effort limit. Only position and velocity targets create MuJoCo
@@ -11320,7 +11323,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_ref_qd,
                 self._notify_ref_body_q,
                 self._notify_ref_body_qd,
-                self._standalone_dynamic_roots,
+                self._standalone_roots,
             )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,
