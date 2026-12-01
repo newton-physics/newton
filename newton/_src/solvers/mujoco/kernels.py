@@ -178,10 +178,18 @@ def contact_params(
     margin = geom_margin[worldid, g1] + geom_margin[worldid, g2]
     gap = geom_gap[worldid, g1] + geom_gap[worldid, g2]
 
-    if geom_solref[worldid, g1].x > 0.0 and geom_solref[worldid, g2].x > 0.0:
-        solref = mix * geom_solref[worldid, g1] + (1.0 - mix) * geom_solref[worldid, g2]
+    solref1 = geom_solref[worldid, g1]
+    solref2 = geom_solref[worldid, g2]
+    if p1 > p2:
+        solref = solref1
+    elif p2 > p1:
+        solref = solref2
+    elif solref1.x > 0.0 and solref2.x > 0.0:
+        # Average standard (time constant, damping ratio) references.
+        solref = mix * solref1 + (1.0 - mix) * solref2
     else:
-        solref = wp.min(geom_solref[worldid, g1], geom_solref[worldid, g2])
+        # Take the stiffer reference if either uses the direct (-stiffness, -damping) format.
+        solref = wp.min(solref1, solref2)
 
     solreffriction = wp.vec2(0.0, 0.0)
 

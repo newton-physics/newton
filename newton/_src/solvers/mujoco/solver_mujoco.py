@@ -526,10 +526,23 @@ _UPDATE_DATA_INTERVAL_DEPRECATION_MSG = (
     "Remove its use to adopt that behavior now."
 )
 
+
+def _max_contact_row_dofs(mj_model) -> int:
+    """Return an upper bound on the DOFs a contact between any two bodies involves."""
+    if mj_model.nv == 0:
+        return 0
+    chain_dofs = np.zeros(mj_model.nbody, dtype=np.int64)
+    # MuJoCo orders parents before children.
+    for body in range(1, mj_model.nbody):
+        chain_dofs[body] = chain_dofs[mj_model.body_parentid[body]] + mj_model.body_dofnum[body]
+    longest = np.sort(chain_dofs)[-2:].sum()
+    return int(min(longest, mj_model.nv))
+
+
 _GEOM_SOLMIX_DEPRECATION_MSG = (
     "The mujoco:geom_solmix custom attribute is deprecated in Newton 1.9 and will be removed; "
-    "MuJoCo 4.1 removed per-geom solmix, so SolverMuJoCo ignores it and averages the solref and "
-    "solimp of equal-priority contacts. Use mujoco:geom_priority to let one geom's parameters win."
+    "MuJoCo 4.1 removed per-geom solmix, so SolverMuJoCo ignores it and weights both geoms of an "
+    "equal-priority contact equally. Use mujoco:geom_priority to let one geom's parameters win."
 )
 _SEPARATE_WORLDS_DEPRECATION_MSG = (
     "SolverMuJoCo separate_worlds is deprecated in Newton 1.9 and will be removed; "
@@ -9772,6 +9785,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.opt.deterministic = (
                     flags.NONE if self._deterministic == wp.DeterministicMode.NOT_GUARANTEED else flags.ALL
                 )
+                if not self._use_mujoco_contacts:
+                    # MuJoCo Warp bounds constraint rows by the geom pairs its own
+                    # filter allows and sizes deterministic buffers from that bound.
+                    # Newton contacts can join any two bodies.
+                    self.mjw_model.max_efc_J_rownnz = max(
+                        int(self.mjw_model.max_efc_J_rownnz), _max_contact_row_dofs(self.mj_model)
+                    )
             finally:
                 # MuJoCo Warp consumes only the compiled runtime policy. Keep
                 # the authoring policy on the CPU model for inspection and MJCF export.

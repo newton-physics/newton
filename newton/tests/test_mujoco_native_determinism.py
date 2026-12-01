@@ -154,7 +154,8 @@ def _check_native_rollout(device_name, use_mujoco_contacts):
                 nconmax=400 if use_mujoco_contacts else None,
                 njmax=800,
             )
-            observables = solver.observables({solver.ObservableKind.OVERFLOW})
+            # step() resets the overflow result, so give each step of a pair its own.
+            observables = [solver.observables({solver.ObservableKind.OVERFLOW}) for _ in range(2)]
             state0, state1 = model.state(), model.state()
             control = model.control()
             newton.eval_fk(model, state0.joint_q, state0.joint_qd, state0)
@@ -166,11 +167,17 @@ def _check_native_rollout(device_name, use_mujoco_contacts):
                 """Keep graph bindings fixed while advancing both state buffers."""
                 if pipeline is not None:
                     pipeline.collide(state0, contacts)
-                solver.step(state0, state1, control, contacts, 0.005, observables=observables)
+                solver.step(state0, state1, control, contacts, 0.005, observables=observables[0])
                 # Reuse this contact generation to exercise the cached conversion path.
-                solver.step(state1, state0, control, contacts, 0.005, observables=observables)
+                solver.step(state1, state0, control, contacts, 0.005, observables=observables[1])
+
+            def assert_no_overflow():
+                test.assertFalse(solver.mjw_data.overflow.numpy().any())
+                for step_observables in observables:
+                    test.assertFalse(step_observables.overflow.numpy().any())
 
             step_pair()
+            assert_no_overflow()
             graph = None
             if captured:
                 with wp.ScopedCapture() as capture:
@@ -182,8 +189,7 @@ def _check_native_rollout(device_name, use_mujoco_contacts):
                     step_pair()
                 else:
                     wp.capture_launch(graph)
-                test.assertFalse(solver.mjw_data.overflow.numpy().any())
-                test.assertFalse(observables.overflow.numpy().any())
+                assert_no_overflow()
                 values = {name: getattr(solver.mjw_data, name).numpy().copy() for name in ("qpos", "qvel", "qacc")}
                 for name, value in values.items():
                     test.assertTrue(np.isfinite(value).all(), name)
@@ -198,6 +204,38 @@ def _check_native_rollout(device_name, use_mujoco_contacts):
         for first, second in zip(baseline, run(captured), strict=True):
             for name in first:
                 np.testing.assert_array_equal(first[name], second[name], err_msg=name)
+
+
+def test_newton_contact_row_bound(test, device):
+    """Size constraint rows for Newton contacts that MuJoCo's filter excludes."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for x, group in ((0.0, 1), (0.5, 2)):
+        # Chains in different groups never touch in MuJoCo; Newton can still join them.
+        cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+        parent = builder.add_link(xform=wp.transform((x, 0.0, 0.3), wp.quat_identity()))
+        builder.add_shape_box(parent, hx=0.05, hy=0.05, hz=0.08, cfg=cfg)
+        joints = [builder.add_joint_free(child=parent)]
+        for _ in range(3):
+            child = builder.add_link()
+            builder.add_shape_box(child, hx=0.05, hy=0.05, hz=0.08, cfg=cfg)
+            joints.append(
+                builder.add_joint_revolute(
+                    parent=parent,
+                    child=child,
+                    axis=newton.Axis.Y,
+                    parent_xform=wp.transform((0.0, 0.0, 0.2), wp.quat_identity()),
+                )
+            )
+            parent = child
+        builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+
+    # MuJoCo contacts touch one chain at most: its 6 free and 3 hinge DOFs.
+    test.assertEqual(SolverMuJoCo(model, jacobian="sparse").mjw_model.max_efc_J_rownnz, 9)
+    # A Newton contact between the chain tips touches all 18 DOFs.
+    solver = SolverMuJoCo(model, use_mujoco_contacts=False, jacobian="sparse")
+    test.assertEqual(solver.mjw_model.max_efc_J_rownnz, 18)
 
 
 def test_native_rollout(test, device, use_mujoco_contacts=True):
@@ -239,6 +277,15 @@ add_function_test(
     TestMuJoCoNativeDeterminism,
     "test_native_configuration",
     test_native_configuration,
+    devices=get_test_devices(),
+    requires=("mujoco", "mujoco_warp"),
+)
+
+
+add_function_test(
+    TestMuJoCoNativeDeterminism,
+    "test_newton_contact_row_bound",
+    test_newton_contact_row_bound,
     devices=get_test_devices(),
     requires=("mujoco", "mujoco_warp"),
 )

@@ -15597,6 +15597,28 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self.assertGreater(float(actual_solref[0]), lo)
         self.assertLess(float(actual_solref[0]), hi)
 
+    def test_priority_selects_direct_contact_solref(self):
+        """The higher-priority shape's direct-format solref wins, as in MuJoCo Warp.
+
+        Only equal priorities fall back to the component-wise minimum of two
+        direct-format references.
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize()
+        model.mujoco.solref_mode.fill_(SOLREF_MODE_RAW)
+        plane_solref, box_solref = (-1000.0, -10.0), (-5000.0, -50.0)
+        model.mujoco.solref.assign(np.array([plane_solref, box_solref], dtype=np.float32))
+        model.mujoco.geom_priority.assign(np.array([1, 0], dtype=np.int32))
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20)
+        self._run_to_first_contact(model, solver)
+
+        nacon = int(solver.mjw_data.nacon.numpy()[0])
+        np.testing.assert_allclose(solver.mjw_data.contact.solref.numpy()[:nacon], [plane_solref] * nacon)
+
     def test_mjcf_default_mode_preserved(self):
         """Unauthored MJCF geoms stay in ``SOLREF_MODE_MJCF_DEFAULT``.
 

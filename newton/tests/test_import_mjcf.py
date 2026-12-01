@@ -10923,7 +10923,9 @@ class TestMjcfDefaultCustomAttributes(unittest.TestCase):
         np.testing.assert_allclose(m.actuator_gainprm.numpy()[3, 0], 300.0, atol=1.0)
         np.testing.assert_allclose(m.actuator_biasprm.numpy()[3, :3], [0.0, -300.0, -30.0], atol=1.0)
 
-        solver = SolverMuJoCo(self.model)
+        # The shape defaults above exercise the deprecated solmix attribute.
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "geom_solmix"):
+            solver = SolverMuJoCo(self.model)
         self.assertEqual(solver.mj_model.actuator_actnum[0], 1)
 
     def test_position_actuator_defaults(self):
