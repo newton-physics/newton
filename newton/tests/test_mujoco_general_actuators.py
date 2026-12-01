@@ -2306,9 +2306,7 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
         passive_bp.add_articulation([passive_j])
         passive_builder = ModelBuilder()
         passive_builder.replicate(passive_bp, 2)
-        passive_solver = SolverMuJoCo(
-            passive_builder.finalize(device="cpu"), separate_worlds=True, disable_contacts=True
-        )
+        passive_solver = SolverMuJoCo(passive_builder.finalize(device="cpu"), disable_contacts=True)
         self.assertEqual(passive_solver.mjc_actuator_to_newton_actuator.shape, (2, 0))
 
     @requires(*MUJOCO_MODULES)
@@ -2347,11 +2345,11 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
 
         rep_builder = ModelBuilder()
         rep_builder.replicate(bp, 3)
-        rep_solver = SolverMuJoCo(rep_builder.finalize(device="cpu"), separate_worlds=True, disable_contacts=True)
+        rep_solver = SolverMuJoCo(rep_builder.finalize(device="cpu"), disable_contacts=True)
         act_map = rep_solver.mjc_actuator_to_newton_actuator.numpy()
         np.testing.assert_array_equal(act_map, [[0, -1, 1], [2, -1, 3], [4, -1, 5]])
 
-        single_solver = SolverMuJoCo(bp.finalize(device="cpu"), separate_worlds=False, disable_contacts=True)
+        single_solver = SolverMuJoCo(bp.finalize(device="cpu"), disable_contacts=True)
         np.testing.assert_array_equal(single_solver.mjc_actuator_to_newton_actuator.numpy(), [[0, -1, 1]])
 
     @requires(*MUJOCO_MODULES)
@@ -2387,7 +2385,7 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
                 attr.values[1], attr.values[2] = attr.values[2], attr.values[1]
 
         il_model = interleaved.finalize()
-        il_solver = SolverMuJoCo(il_model, separate_worlds=True, disable_contacts=True)
+        il_solver = SolverMuJoCo(il_model, disable_contacts=True)
         np.testing.assert_array_equal(il_solver.mjc_actuator_to_newton_actuator.numpy(), [[0, 2], [1, 3]])
 
         state_in = il_model.state()
@@ -2405,6 +2403,43 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
         il_model.mujoco.actuator_gear.assign(gear_np)
         il_solver.notify_model_changed(ModelFlags.ACTUATOR_PROPERTIES)
         np.testing.assert_allclose(il_solver.mjw_model.actuator_gear.numpy()[:, :, 0], [[3.0, 5.0], [4.0, 6.0]])
+
+    @requires(*MUJOCO_MODULES)
+    def test_mjc_actuator_to_newton_actuator_global_actuator(self):
+        """Route direct controls and gear updates for a global actuator shared across worlds."""
+        builder = ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(builder)
+        for _ in range(2):
+            builder.begin_world()
+            link = builder.add_link(mass=1.0)
+            builder.add_shape_sphere(link, radius=0.1)
+            joint = builder.add_joint_revolute(parent=-1, child=link, axis=wp.vec3(0.0, 1.0, 0.0))
+            builder.add_articulation([joint])
+            mujoco_helpers.add_actuator_motor(builder, mujoco_helpers.ActuatorTarget.joint(joint), gear=(1.0,))
+            builder.end_world()
+        site = builder.add_site(-1)
+        mujoco_helpers.add_actuator_motor(
+            builder, mujoco_helpers.ActuatorTarget.site(site), gear=(1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        )
+
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, disable_contacts=True)
+        np.testing.assert_array_equal(solver.mjc_actuator_to_newton_actuator.numpy(), [[0, 2], [1, 2]])
+
+        state_in = model.state()
+        state_out = model.state()
+        ctrl = model.control()
+        ctrl.mujoco.ctrl.assign([0.2, -0.4, 0.7])
+        solver.step(state_in, state_out, ctrl, None, dt=0.002)
+        np.testing.assert_allclose(solver.mjw_data.ctrl.numpy(), [[0.2, 0.7], [-0.4, 0.7]], atol=1e-6)
+
+        gear_np = model.mujoco.actuator_gear.numpy().copy()
+        gear_np[0, 0] = 2.0
+        gear_np[1, 0] = 3.0
+        gear_np[2, 0] = 4.0
+        model.mujoco.actuator_gear.assign(gear_np)
+        solver.notify_model_changed(ModelFlags.ACTUATOR_PROPERTIES)
+        np.testing.assert_allclose(solver.mjw_model.actuator_gear.numpy()[:, :, 0], [[2.0, 4.0], [3.0, 4.0]])
 
 
 if __name__ == "__main__":
