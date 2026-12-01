@@ -192,14 +192,6 @@ class PowerSupplyBattery(PowerSupplyBase):
                 * ``series_cells``, default 1: the voltages and resistances
                   above are those of one cell, and are multiplied by
                   ``series_cells``. Time constants are not scaled.
-
-        Returns:
-            The arguments of ``__init__`` before ``load_start``, then
-            ``bus_time_constant``, with the pair and table arguments as tuples.
-
-        Raises:
-            ValueError: An argument is unknown, missing or out of range, or
-                two spellings of one argument are given.
         """
         name = cls.__name__
         cls._validate_names(
@@ -287,18 +279,8 @@ class PowerSupplyBattery(PowerSupplyBase):
     ) -> dict[str, wp.array]:
         """Stack the resolved arguments of several packs into the arrays of ``__init__``.
 
-        A scalar gives shape ``(B,)``. The table arguments give ``(B, M)``,
-        with ``M`` the longest table, a shorter table repeating its last point.
-        The pair arguments give ``(B, N)``, with ``N`` the most pairs and at
-        least 1, padded with pairs of zero resistance, which are absent.
-
-        Args:
-            resolved: Arguments of each pack, as returned by :meth:`resolve_arguments`.
-            device: Device of the arrays.
-            requires_grad: Whether the arrays require gradients.
-
-        Returns:
-            One array per argument.
+        A shorter table repeats its last point up to the longest table, and a
+        pack with fewer pairs is padded with pairs of zero resistance.
         """
         table_width = max(len(r["ocv_voltage"]) for r in resolved)
         pair_count = max(1, *(len(r["polarization_resistance"]) for r in resolved))
@@ -333,7 +315,7 @@ class PowerSupplyBattery(PowerSupplyBase):
         world: wp.array[wp.int32] | None = None,
         world_count: int = 0,
     ):
-        """Initialize the battery packs.
+        """Initialize the battery packs; the other arguments are those of :class:`PowerSupplyBase`.
 
         Args:
             capacity: Capacity :math:`Q` [A·s]. Shape ``(B,)``.
@@ -348,14 +330,6 @@ class PowerSupplyBattery(PowerSupplyBase):
             polarization_resistance: Resistance :math:`R_k` of each pair [Ω],
                 0 for no pair. Shape ``(B, N)``.
             polarization_time_constant: Time constant :math:`\\tau_k` of each pair [s]. Shape ``(B, N)``.
-            load_start: See :meth:`PowerSupplyBase.__init__`.
-            loads: See :meth:`PowerSupplyBase.__init__`.
-            bus_time_constant: See :meth:`PowerSupplyBase.__init__`.
-            world: See :meth:`PowerSupplyBase.__init__`.
-            world_count: See :meth:`PowerSupplyBase.__init__`.
-
-        Raises:
-            ValueError: An array does not have its shape.
         """
         super().__init__(load_start, loads, bus_time_constant=bus_time_constant, world=world, world_count=world_count)
         self.capacity = capacity

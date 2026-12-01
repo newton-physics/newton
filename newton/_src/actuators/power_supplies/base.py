@@ -117,27 +117,16 @@ def _reset_load_voltage(
 class PowerSupplyBase:
     """Base class for the power supplies of actuators.
 
-    One object holds ``B`` supplies of the same type. Each supply powers a set
-    of loads, the motors of actuators (see :class:`~newton.actuators.MotorDC`),
-    sums the current they draw and publishes one bus voltage to all of them.
-    A supply never limits a load; it only sets the voltage, which is 0 V once
-    the supply has cut off. The loads index per-actuator arrays such as
-    ``control.actuator_supply_current`` and ``control.actuator_supply_voltage``.
-
-    The loads and the supplies form an explicit loop: a load computes its
-    current from the voltage of the previous step, and :meth:`step` turns these
-    currents into the voltage of the next step. The settled voltage of a supply
-    reaches its loads through a first-order lag of time constant
-    :attr:`bus_time_constant`, integrated exactly over the step.
+    One object holds ``B`` supplies of the same type. Each supply sums the
+    current of its loads, the motors of actuators (see
+    :class:`~newton.actuators.MotorDC`), and publishes one bus voltage to all
+    of them: 0 V once it has cut off, and otherwise its settled voltage behind
+    a first-order lag of time constant :attr:`bus_time_constant`. A load reads
+    the voltage of the previous step, so the loop is explicit.
 
     Subclasses implement :meth:`resolve_arguments`, :meth:`_initial_state` and
     :meth:`_advance`, :meth:`_new_state` when their :class:`State` holds more
-    arrays, and :meth:`stack` when an argument is not a scalar. The base class sums the currents, applies the bus lag and the
-    cutoff, publishes the voltage, and implements :meth:`state` and :meth:`reset`.
-
-    **Validation contract:** :meth:`resolve_arguments` validates the values of
-    one supply before they are batched into Warp arrays. ``__init__`` receives
-    the arrays and validates shapes only.
+    arrays, and :meth:`stack` when an argument is not a scalar.
     """
 
     CUTOFF_NONE = 0
@@ -161,16 +150,9 @@ class PowerSupplyBase:
             """``CUTOFF_NONE``, or the reason the supply disconnected, shape (B,)."""
 
         def assign(self, other: PowerSupplyBase.State) -> None:
-            """Copy the state held by *other* into this one.
+            """Copy *other*, a state of the same type, into this one.
 
-            Use it in place of the final swap of an odd-length CUDA graph
-            region, as with :meth:`Actuator.State.assign <newton.actuators.Actuator.State.assign>`.
-
-            Args:
-                other: State of the same type to copy from.
-
-            Raises:
-                TypeError: *other* is not of the same type.
+            See :meth:`Actuator.State.assign <newton.actuators.Actuator.State.assign>`.
             """
             if type(other) is not type(self):
                 raise TypeError(f"Cannot assign {type(other).__name__} to {type(self).__name__}")
@@ -186,8 +168,7 @@ class PowerSupplyBase:
             args: User-provided arguments.
 
         Returns:
-            One value per parameter array of ``__init__``, a ``float`` or a
-            tuple of ``float``.
+            One value per parameter array of ``__init__``.
 
         Raises:
             ValueError: An argument is unknown, missing or out of range.
@@ -200,16 +181,13 @@ class PowerSupplyBase:
     ) -> dict[str, wp.array]:
         """Stack the resolved arguments of several supplies into the arrays of ``__init__``.
 
-        Each argument gives one array of shape ``(B,)``. Override it for
-        arguments that are not scalars.
-
         Args:
             resolved: Arguments of each supply, as returned by :meth:`resolve_arguments`.
             device: Device of the arrays.
             requires_grad: Whether the arrays require gradients.
 
         Returns:
-            One array per argument.
+            One array of shape ``(B,)`` per argument.
         """
         return {
             key: wp.array([r[key] for r in resolved], dtype=float, device=device, requires_grad=requires_grad)
@@ -259,11 +237,7 @@ class PowerSupplyBase:
                 Shape ``(B,)``. ``None`` is 0 for every supply.
             world: World of each supply, ``-1`` for none. Shape ``(B,)``.
                 ``None`` places every supply outside any world.
-            world_count: Number of worlds, which sets the shape of the mask in
-                :meth:`reset`.
-
-        Raises:
-            ValueError: *bus_time_constant* or *world* does not have one entry per supply.
+            world_count: Number of worlds.
         """
         self.num_power_supplies = load_start.shape[0] - 1
         """Number of power supplies B."""
@@ -296,13 +270,7 @@ class PowerSupplyBase:
                 raise ValueError(f"{name} shape {shape} must be {expected}")
 
     def state(self) -> PowerSupplyBase.State:
-        """Create a state at the initial condition of every supply.
-
-        Call it before capturing a graph that calls :meth:`reset`.
-
-        Returns:
-            A new state.
-        """
+        """Return a new state at the initial condition of every supply."""
         state = self._new_state()
         self._fill_initial_state(state)
         if self._reference is None:
@@ -322,18 +290,13 @@ class PowerSupplyBase:
         Call once per step, after the actuators have stepped.
 
         Args:
-            load_current: Current each load draws [A], e.g.
-                ``control.actuator_supply_current``; negative while a motor
-                regenerates.
-            load_voltage: Supply voltage of each load [V], written for the
-                loads of every supply, e.g. ``actuator_supply_voltage`` of the
-                ``Control`` the next actuator step reads.
+            load_current: Current each load draws [A], negative while it
+                regenerates, e.g. ``control.actuator_supply_current``.
+            load_voltage: Supply voltage of each load [V], written, e.g.
+                ``control.actuator_supply_voltage``.
             current_state: State at the start of the step.
             next_state: State to write; must not be *current_state*.
             dt: Timestep [s].
-
-        Raises:
-            ValueError: *dt* or a state is ``None``, or both states are the same object.
         """
         name = type(self).__name__
         if dt is None:
@@ -379,9 +342,6 @@ class PowerSupplyBase:
     ) -> None:
         """Restore the initial condition of the selected supplies and publish their voltage.
 
-        The initial condition is computed from the current parameter values.
-        Call after resetting worlds.
-
         Args:
             load_voltage: Supply voltage of each load [V], written for the
                 loads of the selected supplies.
@@ -423,11 +383,7 @@ class PowerSupplyBase:
         return type(self).State(self.num_power_supplies, self.device, self.requires_grad)
 
     def _initial_state(self, state: PowerSupplyBase.State) -> None:
-        """Write the initial condition of every supply into *state*.
-
-        Writes the subclass's arrays and ``state.voltage``, the open-circuit
-        voltage at that condition. ``current`` and ``cutoff`` are already zero.
-        """
+        """Write the subclass's arrays and ``state.voltage``, the open-circuit voltage, at the initial condition."""
         raise NotImplementedError(f"{type(self).__name__} must implement _initial_state")
 
     def _advance(
@@ -438,14 +394,9 @@ class PowerSupplyBase:
         terminal_voltage: wp.array[float],
         dt: float,
     ) -> None:
-        """Advance the supplies by *dt* under *total_current* and write their settled voltage.
+        """Advance the supplies by *dt* under *total_current* [A].
 
-        Args:
-            total_current: Total current of each supply [A], shape ``(B,)``.
-            current_state: State at the start of the step.
-            next_state: State to write: the subclass's arrays, and ``cutoff``
-                when a supply disconnects; a cutoff is never cleared.
-            terminal_voltage: Settled voltage of each supply [V], shape ``(B,)``, written.
-            dt: Timestep [s].
+        Writes the subclass's arrays of *next_state*, its ``cutoff`` when a
+        supply disconnects, and the settled voltage [V] to *terminal_voltage*.
         """
         raise NotImplementedError(f"{type(self).__name__} must implement _advance")

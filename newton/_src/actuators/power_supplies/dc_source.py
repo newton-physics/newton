@@ -25,20 +25,15 @@ class PowerSupplyDCSource(PowerSupplyBase):
     """Linear DC source: an ideal voltage source behind a series resistance.
 
     The source of nominal voltage :math:`E` settles at :math:`E - R I` under
-    the signed sum :math:`I` of the currents of its loads, e.g. a bench supply
-    or a tether; :math:`R = 0` is an ideal source, and the constant-resistance
-    supply of `BAM <https://github.com/Rhoban/bam>`_. A net regenerative current
-    raises the voltage above :math:`E`, as the source absorbs it. The source
-    never disconnects.
+    the signed sum :math:`I` of the currents of its loads, as in
+    `BAM <https://github.com/Rhoban/bam>`_. A net regenerative current raises
+    the voltage above :math:`E`, and the source never disconnects. A capacitor
+    :math:`C` across the output is the bus lag of :class:`PowerSupplyBase`
+    with time constant :math:`R C`.
 
-    A capacitor :math:`C` across the output, e.g. the bus capacitance of the
-    motor drivers, is the bus lag of :class:`PowerSupplyBase` with time
-    constant :math:`R C`. With :math:`\\alpha = e^{-\\Delta t / (R C)}` and
-    the conductance :math:`G = \\sum d_{\\max}^2 / R_{\\text{motor}}` of
-    :class:`~newton.actuators.MotorDC` loads behind a DUTY-configured
-    :class:`~newton.actuators.DrivePD` without an active current limit, the
-    loop settles while :math:`(1 - \\alpha)(1 + R G) < 2`, and without the
-    capacitor while :math:`R G < 1`.
+    With :class:`~newton.actuators.MotorDC` loads of conductance
+    :math:`G = \\sum d_{\\max}^2 / R_{\\text{motor}}` and no active current
+    limit, the loop settles while :math:`R G < 1` without the capacitor.
     """
 
     @classmethod
@@ -46,18 +41,9 @@ class PowerSupplyDCSource(PowerSupplyBase):
         """Validate the arguments of one source and fill in defaults.
 
         Args:
-            args: User-provided arguments. ``nominal_voltage`` [V] is required;
-                ``resistance`` [Ω] defaults to 0, and ``bus_time_constant`` [s]
-                to 0. ``capacitance`` [F] gives ``bus_time_constant =
-                resistance * capacitance`` instead.
-
-        Returns:
-            ``nominal_voltage``, ``resistance`` and ``bus_time_constant``.
-
-        Raises:
-            ValueError: An argument is unknown, ``nominal_voltage`` is missing,
-                a value is negative, or both ``bus_time_constant`` and
-                ``capacitance`` are given.
+            args: ``nominal_voltage`` [V], required; ``resistance`` [Ω],
+                default 0; and ``bus_time_constant`` [s], default 0, or
+                ``capacitance`` [F] for ``resistance * capacitance``.
         """
         cls._validate_names(
             args,
@@ -82,19 +68,11 @@ class PowerSupplyDCSource(PowerSupplyBase):
         world: wp.array[wp.int32] | None = None,
         world_count: int = 0,
     ):
-        """Initialize the DC sources.
+        """Initialize the DC sources; the other arguments are those of :class:`PowerSupplyBase`.
 
         Args:
             nominal_voltage: Open-circuit voltage :math:`E` [V]. Shape ``(B,)``.
             resistance: Series resistance :math:`R` [Ω]. Shape ``(B,)``.
-            load_start: See :meth:`PowerSupplyBase.__init__`.
-            loads: See :meth:`PowerSupplyBase.__init__`.
-            bus_time_constant: See :meth:`PowerSupplyBase.__init__`.
-            world: See :meth:`PowerSupplyBase.__init__`.
-            world_count: See :meth:`PowerSupplyBase.__init__`.
-
-        Raises:
-            ValueError: An array does not have one entry per supply.
         """
         super().__init__(load_start, loads, bus_time_constant=bus_time_constant, world=world, world_count=world_count)
         self.nominal_voltage = nominal_voltage
