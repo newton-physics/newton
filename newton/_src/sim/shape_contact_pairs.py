@@ -546,6 +546,35 @@ def _shape_contact_pair_override(model: Model | ModelView) -> tuple[bool, wp.arr
     return False, None
 
 
+def _shape_contact_pair_broad_phase_topology(model: Model | ModelView) -> _ShapeContactPairs:
+    """Return the pair topology the NXN and SAP broad phases enumerate from.
+
+    Those broad phases never read ``model.shape_contact_pairs``. They test all shapes
+    of one world, and global shapes, subject to collision flags, collision groups,
+    filter pairs and same-body exclusion. Assigning ``model.shape_contact_pairs`` drops
+    the finalized topology, so an equivalent one is rebuilt from the model arrays.
+
+    Args:
+        model: The simulation model.
+
+    Returns:
+        The finalized topology, or one rebuilt from the model arrays when a pair
+        array was assigned.
+    """
+    supplied, _ = _shape_contact_pair_override(model)
+    if not supplied:
+        return _shape_contact_pair_topology(model)
+    filters = np.asarray(model.shape_collision_filter_pairs_array(), dtype=np.int64).reshape((-1, 2))
+    return _ShapeContactPairs(
+        model.shape_body.numpy(),
+        model.shape_world.numpy(),
+        model.shape_collision_group.numpy(),
+        model.shape_flags.numpy(),
+        (filters[:, 0] << 32) | filters[:, 1],
+        model.world_count,
+    )
+
+
 def _shape_contact_pairs_for_mask(
     model: Model | ModelView, shape_mask: np.ndarray, *, shape_pairs: wp.array[wp.vec2i] | None = None
 ) -> np.ndarray:
