@@ -3850,6 +3850,43 @@ def refresh_body_structural_k(
             wp.atomic_max(body_structural_k, child_id, k_linear)
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def refresh_joint_dof_mimic_ke(
+    joint_mimic_joint: wp.array[int],
+    joint_mimic_coeffs: wp.array[wp.vec2],
+    joint_enabled: wp.array[bool],
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    rigid_joint_linear_ke: float,
+    rigid_joint_angular_ke: float,
+    joint_dof_mimic_ke: wp.array[float],
+):
+    """Accumulate per-DOF stiffness added by enabled mimic couplings (dim = joint_count)."""
+    follower = wp.tid()
+    ref = joint_mimic_joint[follower]
+    if ref < 0:
+        return
+    if not (joint_enabled[follower] and joint_enabled[ref]):
+        return
+    jt_f = joint_type[follower]
+    jt_r = joint_type[ref]
+    if (jt_f != JointType.PRISMATIC and jt_f != JointType.REVOLUTE and jt_f != JointType.D6) or (
+        jt_r != JointType.PRISMATIC and jt_r != JointType.REVOLUTE and jt_r != JointType.D6
+    ):
+        return
+    linear_count = joint_dof_dim[follower, 0]
+    angular_count = joint_dof_dim[follower, 1]
+    c1 = joint_mimic_coeffs[follower][1]
+    c1_sq = c1 * c1
+    f_start = joint_qd_start[follower]
+    r_start = joint_qd_start[ref]
+    for axis in range(linear_count + angular_count):
+        ke = rigid_joint_linear_ke if axis < linear_count else rigid_joint_angular_ke
+        wp.atomic_add(joint_dof_mimic_ke, f_start + axis, ke)
+        wp.atomic_add(joint_dof_mimic_ke, r_start + axis, c1_sq * ke)
+
+
 @wp.kernel
 def refresh_body_joint_hessian(
     adjacency: RigidForceElementAdjacencyInfo,

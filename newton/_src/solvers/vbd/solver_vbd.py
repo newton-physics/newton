@@ -36,7 +36,7 @@ from ...sim import (
     TendonGuideFlags,
 )
 from ...sim.collide import _count_soft_particle_rigid_contact_pairs
-from ...sim.joint_mimic import _SUPPORTED_JOINT_TYPES, has_supported_joint_mimics
+from ...sim.joint_mimic import has_supported_joint_mimics
 from ...utils import is_graph_capture_allocation_enabled
 from ...utils.mesh import build_vertex_adjacency_with_warp
 from ..coupled.interface import CouplingInterface
@@ -102,6 +102,7 @@ from .rigid_vbd_kernels import (
     init_rod_rest_bend_twist,
     refresh_body_joint_hessian,
     refresh_body_structural_k,
+    refresh_joint_dof_mimic_ke,
     refresh_joint_material_params,
     reset_particle_body_attachment_state,
     reset_rigid_state,
@@ -625,8 +626,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 registered, otherwise uses ``False``.
             rigid_contact_damping_bidirectional: Whether body-body contact damping, whose coefficient is the
                 mean of the two shapes' ``kd``, also acts while the bodies separate. The default ``False``
-                keeps the closing-only damping of rigid contacts (while the row carries load). ``True`` also
-                damps the rebound, so rigid contacts return less of the approach speed.
+                damps closing motion only, on the compression gained after touch, and solves that damper
+                with the contact spring in the normal row. ``True`` instead applies the velocity damper in
+                both directions while the row carries load, beside the spring; it also damps the rebound,
+                so rigid contacts return less of the approach speed.
             rigid_body_contact_buffer_size: Max body-body contacts per rigid body for per-body contact lists.
             rigid_body_particle_contact_buffer_size: Capacity of the per-body soft-contact adjacency
                 list, including currently ineligible mesh candidates. If a body's list overflows, force
@@ -1116,6 +1119,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             model.joint_dof_count if self._has_joint_mimics else 0, dtype=float, device=self.device
         )
         if self._has_joint_mimics:
+            # One thread per follower adds at most 2 x 6 records (its own and its reference's axes).
+            self._set_module_options(
+                options | {"deterministic_max_records": 12}, module=refresh_joint_dof_mimic_ke.module
+            )
             self._refresh_joint_dof_mimic_ke()
 
         # Initialize rigid penetration-free (DAT) truncation state
@@ -1645,29 +1652,25 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         With the other joint held, a coupling ``q_f = c0 + c1 * q_r`` of joint stiffness ``K`` holds the
         follower's coordinate with ``K`` and the reference's with ``c1^2 * K``.
         """
-        model = self.model
-        reference = model.joint_mimic_joint.numpy()
-        coeffs = model.joint_mimic_coeffs.numpy()
-        enabled = model.joint_enabled.numpy()
-        joint_type = model.joint_type.numpy()
-        qd_start = model.joint_qd_start.numpy()
-        dof_dim = model.joint_dof_dim.numpy()
-        mimic_ke = np.zeros(model.joint_dof_count, dtype=np.float32)
-        for follower in np.flatnonzero(reference >= 0):
-            ref = reference[follower]
-            if not (enabled[follower] and enabled[ref]):
-                continue
-            if (
-                int(joint_type[follower]) not in _SUPPORTED_JOINT_TYPES
-                or int(joint_type[ref]) not in _SUPPORTED_JOINT_TYPES
-            ):
-                continue
-            linear_count, angular_count = dof_dim[follower]
-            ke = np.array([self.rigid_joint_linear_ke] * linear_count + [self.rigid_joint_angular_ke] * angular_count)
-            count = linear_count + angular_count
-            mimic_ke[qd_start[follower] : qd_start[follower] + count] += ke
-            mimic_ke[qd_start[ref] : qd_start[ref] + count] += coeffs[follower][1] ** 2 * ke
-        self._joint_dof_mimic_ke.assign(mimic_ke)
+        self._joint_dof_mimic_ke.zero_()
+        if self.model.joint_count == 0 or self.model.joint_dof_count == 0:
+            return
+        wp.launch(
+            kernel=refresh_joint_dof_mimic_ke,
+            dim=self.model.joint_count,
+            inputs=[
+                self.model.joint_mimic_joint,
+                self.model.joint_mimic_coeffs,
+                self.model.joint_enabled,
+                self.model.joint_type,
+                self.model.joint_qd_start,
+                self.model.joint_dof_dim,
+                self.rigid_joint_linear_ke,
+                self.rigid_joint_angular_ke,
+            ],
+            outputs=[self._joint_dof_mimic_ke],
+            device=self.device,
+        )
 
     @override
     def _non_graphable_model_flags(self) -> int:

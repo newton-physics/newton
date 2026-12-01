@@ -787,7 +787,9 @@ For a verified thin-wall mesh recovery contact, VBD temporarily treats positive
 normal stiffness as infinite. The hard constraint carries the load while
 limiting outward correction per step. Its normal force comes from the hard
 constraint solve, so the finite-stiffness relation :math:`f_n = k\,C` does
-not apply during recovery. The pair-averaged material stiffness applies again
+not apply during recovery. A recovery row takes no closing damper; ``kd`` acts
+on it only with ``rigid_contact_damping_bidirectional=True``. The pair-averaged
+material stiffness applies again
 when collision detection returns the ordinary SDF manifold.
 
 Friction is a Coulomb bound, not a smooth law: the tangential
@@ -819,13 +821,14 @@ while the row carries load, placing :math:`k + k_d / h` inside the ALM
 elimination while the stored normal multiplier and Coulomb friction limits use
 only the elastic reaction. (With ``rigid_contact_damping_bidirectional=True``,
 damping is instead :math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}`
-in both directions of the normal relative velocity, assembled separately from
-the spring.)
+in both directions of the normal relative velocity while the row carries load,
+assembled separately from the spring.)
 The multipliers start from zero in
 every step unless ``rigid_contact_history=True`` warm-starts them from the
 matched contacts of the previous step; on a row that solves a closing damper,
-any retained normal multiplier above the step-start spring force is divided by
-:math:`1 + k_d/(h\,k)` before the step so the row's rebuild does not amplify it.
+the part of a retained normal multiplier above the step-start spring force is
+divided by :math:`1 + k_d/(h\,k)` before the step so the row's rebuild does not
+amplify it.
 
 **Particle-body attachments** are compliant augmented-Lagrangian rows of the
 same form as the joint rows (:ref:`vbd-rigid-joints`). With :math:`C =

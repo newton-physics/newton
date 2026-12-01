@@ -4342,11 +4342,12 @@ def _contact_damping_matches_closed_form(test, device):
 
 
 def _contact_damping_keeps_sphere_stack_at_rest(test, device):
-    """Verify that a stiffly damped 3-sphere stack (``kd / (dt ke) = 6``) stays at rest across colors and history.
+    """Verify mixed-color settling and bound the warm-started stack's upward hop.
 
     ``mixed_color`` splits ``[0, 1]`` and ``[2]`` across color groups, catching a damper coupled only
     on same-color contacts (1.2 m/s blowup). ``warm_started`` enables sticky contact history, catching
     an unrescaled retained multiplier (31 mm upward hop when amplified by ``1 + kd / (dt ke)``).
+    The warm-started assertion bounds the hop only; it does not establish settling.
     """
     radius, dt = 0.1, 1.0 / 60.0
     for mode, steps in (("mixed_color", 60), ("warm_started", 120)):
@@ -4386,6 +4387,72 @@ def _contact_damping_keeps_sphere_stack_at_rest(test, device):
             else:
                 test.assertLess(peak_speed, 0.2)
                 test.assertLess(float(np.abs(state_0.body_qd.numpy()[:, 2]).max()), 1.0e-3)
+
+
+def _mimic_joint_properties_notify_is_graph_capturable(test, device):
+    """Verify D6 mimic fan-in updates its material blocks in captured and deterministic execution."""
+    builder = newton.ModelBuilder()
+    # 96 six-DOF followers exceed the 1024-record floor of a two-site dynamic
+    # atomic loop (96 * 6 * 2 = 1152 updates). Reuse this model across modes.
+    follower_count = 96
+    joints = []
+    axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    for index in range(follower_count + 1):
+        body = builder.add_link(
+            xform=wp.transform((0.2 * index, 0.0, 0.0), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3)),
+            lock_inertia=True,
+        )
+        if index < 2:
+            builder.add_shape_sphere(body, radius=0.05, cfg=builder.ShapeConfig(density=0.0))
+        joints.append(
+            builder.add_joint_d6(
+                -1,
+                body,
+                linear_axes=[builder.JointDofConfig(axis=axis) for axis in axes],
+                angular_axes=[builder.JointDofConfig(axis=axis) for axis in axes],
+            )
+        )
+    builder.add_articulation(joints)
+    for follower in joints[1:]:
+        builder.set_joint_mimic(follower, joints[0], coeffs=(0.0, 2.0))
+    builder.color()
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state = model.state()
+    expected = np.broadcast_to(np.eye(3), (follower_count + 1, 3, 3)).copy()
+    expected[0] *= 4.0 * follower_count
+    modes = [wp.DeterministicMode.NOT_GUARANTEED]
+    if wp.get_device(device).is_cuda:
+        modes += [wp.DeterministicMode.RUN_TO_RUN, wp.DeterministicMode.GPU_TO_GPU]
+    for mode in modes:
+        with test.subTest(deterministic=mode):
+            model.joint_enabled.fill_(True)
+            solver = newton.solvers.SolverVBD(
+                model, rigid_joint_linear_ke=1.0e4, rigid_joint_angular_ke=2.0e4, deterministic=mode
+            )
+            solver._step_body_body_contact_frame(contacts, state.body_q, 1.0 / 60.0, 0.0)
+            np.testing.assert_allclose(solver.body_joint_h_ll.numpy(), 1.0e4 * expected)
+            np.testing.assert_allclose(solver.body_joint_h_aa.numpy(), 2.0e4 * expected)
+            test.assertEqual(solver._non_graphable_model_flags() & int(newton.ModelFlags.JOINT_PROPERTIES), 0)
+            model.joint_enabled.assign(np.array([True] + [False] * follower_count, dtype=bool))
+            if wp.get_device(device).is_cuda:
+                with wp.ScopedDevice(device), wp.ScopedCapture() as cap:
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                    solver._step_body_body_contact_frame(contacts, state.body_q, 1.0 / 60.0, 0.0)
+                wp.capture_launch(cap.graph)
+            else:
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                solver._step_body_body_contact_frame(contacts, state.body_q, 1.0 / 60.0, 0.0)
+            np.testing.assert_allclose(solver.body_joint_h_ll.numpy(), np.zeros_like(expected))
+            np.testing.assert_allclose(solver.body_joint_h_aa.numpy(), np.zeros_like(expected))
+            if wp.get_device(device).is_cuda:
+                model.joint_enabled.fill_(True)
+                wp.capture_launch(cap.graph)
+                np.testing.assert_allclose(solver.body_joint_h_ll.numpy(), 1.0e4 * expected)
+                np.testing.assert_allclose(solver.body_joint_h_aa.numpy(), 2.0e4 * expected)
 
 
 def _contact_damping_leaves_ground_friction(test, device):
@@ -8440,6 +8507,12 @@ add_function_test(
     TestSolverVBD,
     "test_contact_damping_keeps_sphere_stack_at_rest",
     _contact_damping_keeps_sphere_stack_at_rest,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_mimic_joint_properties_notify_is_graph_capturable",
+    _mimic_joint_properties_notify_is_graph_capturable,
     devices=devices,
 )
 add_function_test(
