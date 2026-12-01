@@ -3688,7 +3688,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             route = self._free_rigid_route_body.numpy()
             articulated = (shape_body >= 0) & (route[np.maximum(shape_body, 0)] == 0)
             missing &= articulated
-            rolling &= articulated
+            # A contact takes rolling from either shape, so a rolling ground or free shape reaches articulated contacts.
+            rolling &= np.any(articulated)
         limits = []
         if np.any(rolling):
             where = "on articulated contacts" if free_rigid_angular_rows_supported(self) else "in this configuration"
