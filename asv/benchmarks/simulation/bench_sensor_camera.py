@@ -8,7 +8,7 @@ kitchen drawer with tiled and pixel-priority rendering in CI. The other scene
 benchmarks cover varying visual complexity and are intended for hill-climbing
 renderer performance:
 
-- ``franka_kitchen``: part of the newton-assets kitchen's counter run; a Franka pulls a drawer open and pushes it shut.
+- ``franka_cabinet``: part of the newton-assets kitchen's counter run; a Franka pulls a drawer open and pushes it shut.
 - ``quadruped``: an ANYmal D quadruped trotting in place while turning.
 - ``shapes_256``: 256 primitive shapes raining onto the ground and tumbling as they fall.
 - ``cloth``: a 32x32-vertex cloth (1,922 triangles) dropping onto a sphere and draping over it.
@@ -57,8 +57,17 @@ import newton.utils
 from newton import ShapeFlags
 from newton.sensors import SensorCamera
 
-SKY_COLOR = 0xFFFFA144
-"""Packed RGBA background: the sky blue of Newton's viewer."""
+SKY_COLOR = 0x00FFA144
+"""Packed RGBA background: the sky blue of Newton's viewer, transparent so previews can paint a gradient behind it."""
+
+SKY_ZENITH = (68.0, 161.0, 255.0)
+"""sRGB sky color overhead in previews, the sky blue of Newton's viewer."""
+
+SKY_HORIZON = (196.0, 220.0, 242.0)
+"""sRGB sky and haze color at the horizon in previews."""
+
+HAZE_DISTANCE = 25.0
+"""Distance over which the ground fades into the horizon haze in previews [m]."""
 
 # Renderer configuration applied to every scene benchmark. These are benchmark
 # settings, not library defaults: SAH builds a higher-quality shape BVH
@@ -176,7 +185,7 @@ _KITCHEN_PARTS = (
 )
 
 
-def _build_franka_kitchen() -> newton.ModelBuilder:
+def _build_franka_cabinet() -> newton.ModelBuilder:
     """A Franka facing a drawer in part of the newton-assets kitchen's counter run."""
     builder = newton.ModelBuilder()
     builder.add_mjcf(
@@ -425,7 +434,7 @@ def _set_franka(q: np.ndarray, coords: dict[str, int], arm: list[float] | np.nda
     q[[coords["fr3_finger_joint1"], coords["fr3_finger_joint2"]]] = fingers
 
 
-def _franka_kitchen_motion(model: newton.Model, t: float) -> np.ndarray:
+def _franka_cabinet_motion(model: newton.Model, t: float) -> np.ndarray:
     """Reach the drawer, grasp its handle, pull it open, push it shut, release and return."""
     opened, closed = _FRANKA_FINGERS_OPEN, 0.012
     # Columns: drawer opening [m], seven arm joints [rad], finger opening [m].
@@ -641,9 +650,9 @@ SCENES: dict[str, ScenePreset] = {
     "quadruped": ScenePreset(
         _build_quadruped, keyframed(_quadruped_motion), camera_eye=(2.2, 2.2, 1.1), camera_target=(0.0, 0.0, 0.45)
     ),
-    "franka_kitchen": ScenePreset(
-        _build_franka_kitchen,
-        keyframed(_franka_kitchen_motion),
+    "franka_cabinet": ScenePreset(
+        _build_franka_cabinet,
+        keyframed(_franka_cabinet_motion),
         camera_eye=(0.1, -3.6, 1.9),
         camera_target=(1.2, -0.7, 0.65),
         light_direction=(-0.4, 1.0, -0.8),
@@ -874,7 +883,7 @@ class SensorCameraQuadruped(SceneBenchmark):
 
 
 class FastSensorCamera(SceneBenchmark):
-    scene = "franka_kitchen"
+    scene = "franka_cabinet"
     pr_gate_output_modes = ((True, True), (False, True))
     params = ([64], [4096], [50])
 
@@ -886,7 +895,7 @@ class FastSensorCamera(SceneBenchmark):
 
 
 class FastSensorCameraPixel(SceneBenchmark):
-    scene = "franka_kitchen"
+    scene = "franka_cabinet"
     render_order = SensorCamera.RenderOrder.PIXEL_PRIORITY
     pr_gate_output_modes = ((True, True),)
     params = ([64], [4096], [50])
@@ -927,6 +936,18 @@ class SensorCameraGaussians(SceneBenchmark):
 PREVIEW_WORLD_COUNTS = (1, 16)
 
 
+def _preview_sky(rig: SceneRig, views_per_row: int) -> np.ndarray:
+    """Sky colors behind a preview grid, blending from the horizon to the zenith with ray elevation."""
+    directions = rig.rays.numpy()[:, :, 0, 1]
+    rotation = np.array(wp.quat_to_matrix(wp.quatf(*rig.camera_transforms.numpy()[0, 3:7])), dtype=np.float32).reshape(
+        3, 3
+    )
+    elevation = directions @ rotation[2] / np.linalg.norm(directions, axis=-1)
+    blend = np.clip(elevation / 0.5, 0.0, 1.0)[..., None] ** 0.7
+    zenith, horizon = np.array(SKY_ZENITH, dtype=np.float32), np.array(SKY_HORIZON, dtype=np.float32)
+    return np.tile(horizon + (zenith - horizon) * blend, (views_per_row, views_per_row, 1))
+
+
 def write_preview_images(
     scene_names: list[str], output_dir: Path, image_size: int = 512, backend: Literal["warp", "optix"] = "warp"
 ) -> list[Path]:
@@ -945,13 +966,23 @@ def write_preview_images(
         for world_count in PREVIEW_WORLD_COUNTS:
             views_per_row = math.isqrt(world_count)
             rig = SceneRig(SCENES[name], world_count, image_size // views_per_row, RENDER_ORDER, backend=backend)
+            sky = _preview_sky(rig, views_per_row)
+            horizon = np.array(SKY_HORIZON, dtype=np.float32)
             images = []
             for frame in range(0, MOTION_FRAME_COUNT, 2):
                 rig.step(frame)
-                rig.render(color=True, depth=False)
+                rig.render(color=True, depth=True)
                 rgba = SensorCamera.Utils.flatten_color_image_to_rgba(rig.color_image, views_per_row=views_per_row)
-                # Drop alpha: background pixels have alpha 0 and would turn transparent.
-                images.append(Image.fromarray(rgba.numpy()[..., :3]))
+                rgba = rgba.numpy().astype(np.float32)
+                # Paint the sky behind each view (background pixels have alpha 0) and fade distant
+                # surfaces into the horizon haze, as Newton's viewer does with its sky and fog.
+                alpha = rgba[..., 3:] / 255.0
+                depth = rig.depth_image.numpy()
+                depth = depth.reshape(views_per_row, views_per_row, *depth.shape[1:]).swapaxes(1, 2)
+                haze = 1.0 - np.exp(-((depth.reshape(alpha.shape) / HAZE_DISTANCE) ** 2))
+                surface = rgba[..., :3] + (horizon - rgba[..., :3]) * haze
+                rgb = surface * alpha + sky * (1.0 - alpha)
+                images.append(Image.fromarray(rgb.round().astype(np.uint8)))
             path = output_dir / f"{name}_{world_count}_world{'s' if world_count > 1 else ''}.gif"
             images[0].save(path, save_all=True, append_images=images[1:], duration=66, loop=0)
             written.append(path)
@@ -1031,5 +1062,12 @@ if __name__ == "__main__":
     else:
         for key in args.bench or benchmark_list.keys():
             benchmark_list[key].backend = args.backend
-            result = run_benchmark(benchmark_list[key])
+            try:
+                result = run_benchmark(benchmark_list[key])
+            except RuntimeError as error:
+                # OptiX rejects content it cannot trace yet (particles, deformables, Gaussians).
+                if args.backend != "optix":
+                    raise
+                print(f"Skipping {key} on OptiX: {error}")
+                continue
             print_fps_results(result)
