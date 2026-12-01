@@ -715,12 +715,22 @@ callback or separate registration is needed. The application owns all objects
 and stepping. Clearing or replacing a Model discards its inspected components
 and logged buffers.
 
-These calls are the inspector's only inputs: the viewer never reads attributes
-of an application or example object. ``newton.examples.run`` follows the same
-contract, passing an example's ``control``, ``solver``, and collision pipeline
-to the setters after constructing it and then running the loop above. Without
-``set_collision_pipeline``, collision pipelines held directly by the solver
-passed to ``set_solver`` are inspected.
+The inspector reads only objects passed to these calls and to ``set_model``;
+it never looks up attributes of an application or example object.
+``newton.examples.run`` follows the same contract, passing an example's
+``control``, ``solver``, and collision pipeline to the setters after
+constructing it and then running the loop above. To find related resources,
+the inspector does look inside the objects it was given, including their
+private attributes:
+
+* Without ``set_collision_pipeline``, it inspects collision pipelines held
+  directly as attributes of the solver passed to ``set_solver``.
+* To list acceleration structures, it inspects the immediate attributes of the
+  Model and the solver for collision pipelines, soft self-contact detectors,
+  and sensor ray-cast contexts, and reads their BVHs.
+
+These lookups are an implementation detail and may change; pass a pipeline
+to ``set_collision_pipeline`` to choose what is inspected.
 
 Editing, history, and rebuilding
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
