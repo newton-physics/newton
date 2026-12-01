@@ -192,9 +192,18 @@ class ViewerBase(ABC):
         self._camera_speed = 4.0
         self._rendering_paused = False
         self.show_contact_pairs = False
-        """Draw contact mode disks at both witness points of each rigid contact; ViewerGL defaults to ``True``."""
+        """Draw contact mode disks at both witness points of each rigid contact.
+
+        Defaults to ``False``; :class:`~newton.viewer.ViewerGL` defaults to ``True``,
+        including in headless mode.
+
+        .. experimental::
+        """
         self.show_contact_lines = True
-        """Connect paired witness points with a line while :attr:`show_contact_pairs` is enabled."""
+        """Connect paired witness points with a line while :attr:`show_contact_pairs` is enabled.
+
+        .. experimental::
+        """
         # Built-in display controls record explicit edits for example switching.
         # Constructor defaults must not become preferences for later examples.
         # Contact force scale is stored as a gain relative to model calibration.

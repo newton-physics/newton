@@ -357,12 +357,27 @@ class ViewerGL(ViewerBase):
         self._frame_next_model = False
 
         super().__init__()
+        # ViewerGL shows both witnesses of a contact by default, also headless.
         self.show_contact_pairs = True
         self.show_contact_labels = True
-        """Number contacts while paused with a Contacts inspector tab open."""
+        """Number contacts while paused with a Contacts inspector tab open.
+
+        .. experimental::
+        """
         self.contact_selection_only: bool = True
-        """Restrict contact glyphs to selected shapes/bodies in the inspection workspace."""
+        """Restrict contact glyphs to selected shapes/bodies in the inspection workspace.
+
+        .. experimental::
+        """
         self.camera_slowdown = 2.0
+        """Strength of the camera slowdown near selected surfaces in the inspection workspace.
+
+        ``0`` disables the slowdown, ``1`` slows movement linearly with
+        proximity, and larger values slow it more strongly. The camera can
+        always cross surfaces.
+
+        .. experimental::
+        """
 
         self.renderer = RendererGL(vsync=vsync, screen_width=width, screen_height=height, headless=headless)
         try:
