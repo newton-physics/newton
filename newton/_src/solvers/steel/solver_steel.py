@@ -1590,13 +1590,14 @@ class SolverSteel(SolverBase, CouplingInterface):
       :attr:`constraint_overflow` reports dropped rows. The rows need a CUDA device,
       ``solve_mode="serial"`` with ``articulated_contact_response="immediate"``,
       ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"`` and no contact compliance; otherwise
-      free-body contacts keep sliding friction. Construction warns about rolling friction on shapes that
-      get no rolling pair: all of them under unsupported options, else those on articulated bodies. The
-      solver decides at construction whether to build the rows, so a solver built without them must be
-      rebuilt to gain them. On a solver with the rows, construction and an eager ``SHAPE_PROPERTIES``
-      notification raise :class:`ValueError` for a mode outside :class:`~newton.ShapeFrictionMode`, or for
-      a coefficient that a mode enables if it is negative or non-finite, or not finite in float32 once
-      scaled.
+      free-body contacts keep sliding friction. Construction warns about rolling friction that gets no
+      rolling pair: under unsupported options whenever a shape enables it, else whenever a rolling shape
+      and a shape on an articulated body are both present, since a contact takes rolling friction from
+      either shape. The solver decides at construction whether to build the rows, so a solver built
+      without them must be rebuilt to gain them. On a solver with the rows, construction and an eager
+      ``SHAPE_PROPERTIES`` notification raise :class:`ValueError` for a mode outside
+      :class:`~newton.ShapeFrictionMode`, or for a coefficient that a mode enables if it is negative or
+      non-finite, or not finite in float32 once scaled.
     - Kinematic bodies (:attr:`~newton.BodyFlags.KINEMATIC`) and heterogeneous worlds. A body
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
@@ -3707,7 +3708,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "steel:min_torsional_patch_radius"
             )
         if limits:
-            message = f"SolverSteel {' and '.join(limits)}; the other contacts of those shapes use sliding friction."
+            message = f"SolverSteel {' and '.join(limits)}; those contacts use sliding friction."
             warnings.warn(message, NewtonWarning, stacklevel=3)
 
     def _validate_joint_friction(self) -> None:
