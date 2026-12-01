@@ -16,6 +16,8 @@ import warp as wp
 import newton
 from newton._src.solvers.steel.friction_patches import FrictionPatches
 from newton._src.solvers.steel.kernels import (
+    PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
     PGS_CONSTRAINT_TYPE_FRICTION,
     allocate_world_contact_slots,
     finalize_mf_constraint_counts,
@@ -1493,6 +1495,47 @@ def test_free_body_rows_past_16_bit_parent_index(test, device):
         SolverSteel(_box_on_ground(device, worlds=43), free_body_constraint_max=1 << 23)
 
 
+def test_free_body_angular_rows_past_16_bit_parent_index(test, device):
+    """Bound the spin rows of free-body friction patches whose normal row index is 65536 or more by the pooled load."""
+    # 1,024 spinning bodies of 16 boxes each, one 64-contact patch per body: about 73,000 rows.
+    torsional, spin, dt, steps = 2.0e-3, 6.0, 1.0 / 240.0, 8
+    builder = newton.ModelBuilder()
+    builder.rigid_gap = 0.002
+    builder.default_shape_cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
+    builder.default_shape_cfg.mu = 0.0
+    builder.default_shape_cfg.mu_torsional = torsional
+    builder.default_shape_cfg.mu_rolling = 1.0e-3
+    builder.add_ground_plane()
+    for ix in range(32):
+        for iy in range(32):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.16 * ix, 0.16 * iy, 0.01), wp.quat_identity()))
+            for k in range(16):
+                offset = wp.vec3(0.025 * (k % 4 - 1.5), 0.025 * (k // 4 - 1.5), 0.0)
+                builder.add_shape_box(body, xform=wp.transform(offset, wp.quat_identity()), hx=0.01, hy=0.01, hz=0.01)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, free_body_constraint_max=1 << 17, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap")
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[5::6] = spin
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(steps):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, dt)
+        state_0, state_1 = state_1, state_0
+    test.assertFalse(solver.constraint_overflow.numpy().any())
+    live_rows = int(solver._mf_constraint_count.numpy()[0])
+    row_type = solver._mf_row_type.numpy()[0, :live_rows]
+    row_parent = solver._mf_row_parent.numpy()[0, :live_rows]
+    for angular_type in (PGS_CONSTRAINT_TYPE_CONTACT_ROLLING, PGS_CONSTRAINT_TYPE_CONTACT_SPIN):
+        test.assertTrue((row_parent[row_type == angular_type] >= 65536).any())
+    # The spin row takes the whole patch's load; one anchor's load would barely slow the spin.
+    loss = torsional * 9.81 * model.body_mass.numpy() / model.body_inertia.numpy()[:, 2, 2] * steps * dt
+    np.testing.assert_allclose(state_0.body_qd.numpy()[:, 5], spin - loss, atol=0.25 * loss.min())
+
+
 def test_cpu_free_body_capacity_past_the_cuda_index_limit(test, device):
     """Construct and step on CPU with a free-body capacity above the CUDA sweep's 8,388,608-row limit."""
     builder = newton.ModelBuilder()
@@ -1528,6 +1571,12 @@ add_function_test(
     TestSteelSweepSharedMemory,
     "test_free_body_rows_past_16_bit_parent_index",
     test_free_body_rows_past_16_bit_parent_index,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_free_body_angular_rows_past_16_bit_parent_index",
+    test_free_body_angular_rows_past_16_bit_parent_index,
     devices=get_cuda_test_devices(),
 )
 add_function_test(
