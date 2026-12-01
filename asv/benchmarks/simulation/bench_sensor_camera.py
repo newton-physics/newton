@@ -9,7 +9,7 @@ benchmarks cover varying visual complexity and are intended for hill-climbing
 renderer performance:
 
 - ``franka_cabinet``: part of the newton-assets kitchen's counter run; a Franka pulls a drawer open and pushes it shut.
-- ``quadruped``: an ANYmal D quadruped trotting in place.
+- ``quadruped``: an ANYmal C quadruped turning in place under Newton's trained locomotion policy.
 - ``shapes_256``: 256 primitive shapes raining onto the ground and tumbling as they land.
 - ``cloth``: a 32x32-vertex cloth (1,922 triangles) dropping onto a sphere and draping over it.
 - ``particles``: a block of granular material collapsing onto a box and the ground.
@@ -18,8 +18,8 @@ renderer performance:
 Like MuJoCo Warp's render benchmarks, every scene moves, and only the shape and particle BVH
 refit and the color and depth render, including the deformable sync it performs, are timed.
 Between timed frames, the robot and rigid scenes step their physics live, as MuJoCo Warp
-does: the robots follow their task's joint targets with small per-world control noise, so
-worlds drift apart, and the shapes fall under XPBD. Simulating the cloth and the granular
+does: the Franka follows its task's joint targets and the ANYmal its locomotion policy, both
+with small per-world control noise so worlds drift apart, and the shapes fall under XPBD. Simulating the cloth and the granular
 material at every benchmark world count would take minutes, so one world's motion is
 simulated at setup and replayed into every world at a different phase. Physics never runs
 inside the timed region, so solver speed does not move the rendering numbers, though a
@@ -85,22 +85,6 @@ _FRANKA_READY = [1.157, -1.066, -0.155, -2.239, -1.841, 1.003, 0.469]
 _FRANKA_FINGERS_OPEN = 0.04
 """Finger joint position [m] with the gripper open."""
 
-# Nominal standing configuration, from Isaac Lab's ANYmal locomotion configs.
-_ANYMAL_STANDING_POSE = {
-    "LF_HAA": 0.0,
-    "LF_HFE": 0.4,
-    "LF_KFE": -0.8,
-    "RF_HAA": 0.0,
-    "RF_HFE": 0.4,
-    "RF_KFE": -0.8,
-    "LH_HAA": 0.0,
-    "LH_HFE": -0.4,
-    "LH_KFE": 0.8,
-    "RH_HAA": 0.0,
-    "RH_HFE": -0.4,
-    "RH_KFE": 0.8,
-}
-
 _MANY_SHAPES_COUNT = 256
 _MANY_SHAPES_COLORS = (
     (0.27, 0.47, 0.67),
@@ -149,19 +133,38 @@ def _disable_collision_handling(builder: newton.ModelBuilder) -> None:
     builder.shape_collision_filter_pairs = []
 
 
+def _anymal_policy_config() -> tuple[Path, dict]:
+    """The newton-assets ANYmal C folder and its RL policy's configuration."""
+    import yaml  # noqa: PLC0415  # part of the examples extra, like the policy runtime
+
+    asset_path = newton.utils.download_asset("anybotics_anymal_c")
+    with open(asset_path / "rl_policies" / "anymal.yaml", encoding="utf-8") as f:
+        return asset_path, yaml.safe_load(f)
+
+
 def _build_quadruped() -> newton.ModelBuilder:
-    """An ANYmal D quadruped standing on the ground."""
+    """An ANYmal C quadruped standing on the ground, set up like ``example_robot_policy``."""
+    asset_path, config = _anymal_policy_config()
     builder = newton.ModelBuilder()
-    asset_path = newton.utils.download_asset("anybotics_anymal_d")
+    builder.default_joint_cfg = newton.ModelBuilder.JointDofConfig(armature=0.1, limit_ke=1.0e2, limit_kd=1.0e0)
+    builder.default_shape_cfg.mu = 0.75
+    builder.rigid_gap = 0.0
     builder.add_usd(
-        str(asset_path / "usd" / "anymal_d.usda"),
+        str(asset_path / "usd" / "anymal_c.usda"),
+        collapse_fixed_joints=False,
         enable_self_collisions=False,
+        joint_ordering="dfs",
         hide_collision_shapes=True,
     )
-    builder.joint_q[:3] = [0.0, 0.0, 0.62]
-    _set_joint_positions(builder, _ANYMAL_STANDING_POSE)
-    # Leg gains from the ANYmal D example.
-    _drive_joints(builder, 150.0, 5.0, lambda label: True)
+    builder.approximate_meshes("convex_hull")
+    builder.joint_q[:7] = [0.0, 0.0, 0.62, 0.0, 0.0, 0.0, 1.0]
+    builder.joint_q[7:] = config["mjw_joint_pos"]
+    for i, (ke, kd, armature) in enumerate(
+        zip(config["mjw_joint_stiffness"], config["mjw_joint_damping"], config["mjw_joint_armature"], strict=True)
+    ):
+        builder.joint_target_ke[6 + i], builder.joint_target_kd[6 + i] = ke, kd
+        builder.joint_armature[6 + i] = armature
+        builder.joint_target_mode[6 + i] = int(JointTargetMode.POSITION)
     return builder
 
 
@@ -470,20 +473,6 @@ def _franka_cabinet_motion(builder: newton.ModelBuilder, t: float) -> np.ndarray
     return q
 
 
-def _quadruped_motion(builder: newton.ModelBuilder, t: float) -> np.ndarray:
-    """Trot in place, diagonal leg pairs swinging in turn."""
-    coords = _joint_coordinates(builder)
-    q = np.array(builder.joint_q)
-    phase = 2.0 * math.pi * 6.0 * t
-    for leg, pair in (("LF", 0), ("RH", 0), ("RF", 1), ("LH", 1)):
-        swing = max(0.0, math.sin(phase + math.pi * pair))
-        side = 1.0 if leg[1] == "F" else -1.0
-        # Flex the hip and knee to lift the foot; hind legs bend the opposite way.
-        q[coords[f"{leg}_HFE"]] = _ANYMAL_STANDING_POSE[f"{leg}_HFE"] + side * 0.35 * swing
-        q[coords[f"{leg}_KFE"]] = _ANYMAL_STANDING_POSE[f"{leg}_KFE"] - side * 0.7 * swing
-    return q
-
-
 def _simulate_cloth(world: newton.ModelBuilder) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Drop the cloth onto the sphere with the VBD solver, as in the cloth examples, and let it drape."""
     world.add_ground_plane()
@@ -545,6 +534,9 @@ CONTROL_NOISE_STD = 0.01
 CONTROL_NOISE_RATE = 0.1
 """Time constant [s] of the joint target noise (MuJoCo Warp's default)."""
 
+QUADRUPED_COMMAND = (0.0, 0.0, 1.5)
+"""The ANYmal's velocity command, forward [m/s], lateral [m/s] and turning [rad/s]: turn in place."""
+
 
 @wp.kernel(enable_backward=False)
 def replay_motion(frames: wp.array2d[Any], frame: wp.int32, out: wp.array[Any]):
@@ -552,6 +544,13 @@ def replay_motion(frames: wp.array2d[Any], frame: wp.int32, out: wp.array[Any]):
     i = wp.tid()
     world, index = i // frames.shape[1], i % frames.shape[1]
     out[i] = frames[(frame + world * WORLD_PHASE_STRIDE) % frames.shape[0], index]
+
+
+@wp.func
+def ou_noise(previous: float, rate: float, scale: float, seed: wp.int32) -> float:
+    """One Ornstein-Uhlenbeck step, as MuJoCo Warp's benchmarks add to their controls."""
+    rng = wp.rand_init(1234, seed)
+    return rate * previous + scale * (2.0 * wp.randf(rng) - 1.0)
 
 
 @wp.kernel(enable_backward=False)
@@ -563,18 +562,68 @@ def noisy_joint_targets(
     frame: wp.int32,
     rate: wp.float32,
     scale: wp.float32,
+    noise: wp.array2d[wp.float32],
     targets: wp.array[wp.float32],
 ):
-    """Pull each world's driven joint targets toward the task's targets at ``frame``, with noise.
+    """Set each world's driven joint targets to the task's targets at ``frame`` plus noise.
 
-    Ornstein-Uhlenbeck noise, as MuJoCo Warp's benchmarks add to their controls.
+    The noise is an Ornstein-Uhlenbeck process, like the one MuJoCo Warp's benchmarks add to
+    their controls, kept separate so it does not low-pass filter the task's targets.
     """
     world, k = wp.tid()
-    i = world * coords_per_world + coords[k]
-    rng = wp.rand_init(1234, (frame * (targets.shape[0] // coords_per_world) + world) * coords.shape[0] + k)
-    center = centers[frame % centers.shape[0], k]
-    noise = scale * half_range[k] * (2.0 * wp.randf(rng) - 1.0)
-    targets[i] = rate * targets[i] + (1.0 - rate) * center + noise
+    seed = (frame * noise.shape[0] + world) * noise.shape[1] + k
+    noise[world, k] = ou_noise(noise[world, k], rate, scale * half_range[k], seed)
+    targets[world * coords_per_world + coords[k]] = centers[frame % centers.shape[0], k] + noise[world, k]
+
+
+@wp.kernel(enable_backward=False)
+def quadruped_observations(
+    joint_q: wp.array[wp.float32],
+    joint_qd: wp.array[wp.float32],
+    default_q: wp.array[wp.float32],
+    command: wp.vec3,
+    previous_action: wp.array2d[wp.float32],
+    obs: wp.array2d[wp.float32],
+):
+    """Each world's ANYmal policy observation, as in ``example_robot_policy``."""
+    world = wp.tid()
+    dofs = default_q.shape[0]
+    q0, qd0 = world * (7 + dofs), world * (6 + dofs)
+    rotation = wp.quat(joint_q[q0 + 3], joint_q[q0 + 4], joint_q[q0 + 5], joint_q[q0 + 6])
+    velocity = wp.quat_rotate_inv(rotation, wp.vec3(joint_qd[qd0], joint_qd[qd0 + 1], joint_qd[qd0 + 2]))
+    angular = wp.quat_rotate_inv(rotation, wp.vec3(joint_qd[qd0 + 3], joint_qd[qd0 + 4], joint_qd[qd0 + 5]))
+    gravity = wp.quat_rotate_inv(rotation, wp.vec3(0.0, 0.0, -1.0))
+    for k in range(3):
+        obs[world, k] = velocity[k]
+        obs[world, 3 + k] = angular[k]
+        obs[world, 6 + k] = gravity[k]
+        obs[world, 9 + k] = command[k]
+    for k in range(dofs):
+        obs[world, 12 + k] = joint_q[q0 + 7 + k] - default_q[k]
+        obs[world, 12 + dofs + k] = joint_qd[qd0 + 6 + k]
+        obs[world, 12 + 2 * dofs + k] = previous_action[world, k]
+
+
+@wp.kernel(enable_backward=False)
+def quadruped_targets(
+    action: wp.array2d[wp.float32],
+    default_q: wp.array[wp.float32],
+    action_scale: wp.float32,
+    frame: wp.int32,
+    rate: wp.float32,
+    scale: wp.float32,
+    half_range: wp.array[wp.float32],
+    noise: wp.array2d[wp.float32],
+    previous_action: wp.array2d[wp.float32],
+    targets: wp.array[wp.float32],
+):
+    """Turn each world's policy action into joint position targets, plus control noise."""
+    world, k = wp.tid()
+    dofs = default_q.shape[0]
+    previous_action[world, k] = action[world, k]
+    seed = (frame * noise.shape[0] + world) * dofs + k
+    noise[world, k] = ou_noise(noise[world, k], rate, scale * half_range[k], seed)
+    targets[world * (7 + dofs) + 7 + k] = default_q[k] + action_scale * action[world, k] + noise[world, k]
 
 
 class SceneMotion(ABC):
@@ -666,6 +715,7 @@ class Simulate(SceneMotion):
             self.centers = wp.array(self.centers, dtype=wp.float32, device=device)
             self.coords = wp.array([c for c, _ in self.driven], dtype=wp.int32, device=device)
             self.half_range = wp.array([h for _, h in self.driven], dtype=wp.float32, device=device)
+            self.noise = wp.zeros((rig.world_count, len(self.driven)), dtype=wp.float32, device=device)
             self.rate = math.exp(-1.0 / (MOTION_FPS * CONTROL_NOISE_RATE))
             self.scale = CONTROL_NOISE_STD * math.sqrt(1.0 - self.rate**2)
 
@@ -682,6 +732,7 @@ class Simulate(SceneMotion):
                     frame,
                     self.rate,
                     self.scale,
+                    self.noise,
                 ],
                 outputs=[self.control.joint_target_q],
                 device=rig.model.device,
@@ -692,6 +743,80 @@ class Simulate(SceneMotion):
                 self.pipeline.collide(rig.state, self.contacts)
             rig.state.clear_forces()
             self.solver.step(rig.state, self.state_1, self.control, self.contacts, dt)
+            rig.state, self.state_1 = self.state_1, rig.state
+
+
+class QuadrupedPolicy(SceneMotion):
+    """Walk the ANYmal with Newton's MuJoCo Warp-trained locomotion policy, as ``example_robot_policy`` does.
+
+    The policy acts every frame on a fixed velocity command, with control noise on its joint targets.
+
+    Args:
+        command: Forward [m/s], lateral [m/s] and turning [rad/s] velocity command.
+    """
+
+    def __init__(self, command: tuple[float, float, float]):
+        self.command = wp.vec3(*command)
+
+    def prepare(self, world: newton.ModelBuilder) -> None:
+        asset_path, self.config = _anymal_policy_config()
+        self.policy_path = asset_path / "rl_policies" / "mjw_anymal.onnx"
+        dofs = self.config["num_dofs"]
+        lower, upper = np.array(world.joint_limit_lower[6:]), np.array(world.joint_limit_upper[6:])
+        self.half_range = np.where((upper > lower) & (upper - lower < 1.0e3), 0.5 * (upper - lower), 1.0)[:dofs]
+
+    def start(self, rig: "SceneRig") -> None:
+        from warp_nn.runtime import OnnxRuntime  # noqa: PLC0415  # part of the examples extra
+
+        model, device = rig.model, rig.model.device
+        dofs = self.config["num_dofs"]
+        self.solver = newton.solvers.SolverMuJoCo(model, solver="newton", nconmax=30, njmax=100)
+        self.state_1, self.control = model.state(), model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, rig.state)
+        wp.copy(self.control.joint_target_q, model.joint_q)
+        self.policy = OnnxRuntime(str(self.policy_path), device=device)
+        self.input_name, self.output_name = self.policy.inputs[0].name, self.policy.outputs[0].name
+        self.obs = wp.zeros((rig.world_count, 12 + 3 * dofs), dtype=wp.float32, device=device)
+        self.policy.prepare({self.input_name: self.obs})
+        self.default_q = wp.array(self.config["mjw_joint_pos"], dtype=wp.float32, device=device)
+        self.previous_action = wp.zeros((rig.world_count, dofs), dtype=wp.float32, device=device)
+        self.noise = wp.zeros((rig.world_count, dofs), dtype=wp.float32, device=device)
+        self.half_range = wp.array(self.half_range, dtype=wp.float32, device=device)
+        self.rate = math.exp(-1.0 / (MOTION_FPS * CONTROL_NOISE_RATE))
+        self.scale = CONTROL_NOISE_STD * math.sqrt(1.0 - self.rate**2)
+
+    def advance(self, rig: "SceneRig", frame: int) -> None:
+        device = rig.model.device
+        wp.launch(
+            quadruped_observations,
+            dim=rig.world_count,
+            inputs=[rig.state.joint_q, rig.state.joint_qd, self.default_q, self.command, self.previous_action],
+            outputs=[self.obs],
+            device=device,
+        )
+        action = self.policy({self.input_name: self.obs})[self.output_name]
+        wp.launch(
+            quadruped_targets,
+            dim=self.previous_action.shape,
+            inputs=[
+                action,
+                self.default_q,
+                float(self.config["action_scale"]),
+                frame,
+                self.rate,
+                self.scale,
+                self.half_range,
+                self.noise,
+                self.previous_action,
+            ],
+            outputs=[self.control.joint_target_q],
+            device=device,
+        )
+        # The policy was trained acting every 4 physics steps.
+        dt = 1.0 / (MOTION_FPS * 4)
+        for _ in range(4):
+            rig.state.clear_forces()
+            self.solver.step(rig.state, self.state_1, self.control, None, dt)
             rig.state, self.state_1 = self.state_1, rig.state
 
 
@@ -746,9 +871,7 @@ class ScenePreset:
 SCENES: dict[str, ScenePreset] = {
     "quadruped": ScenePreset(
         _build_quadruped,
-        lambda: Simulate(
-            lambda model: newton.solvers.SolverMuJoCo(model, nconmax=45, njmax=100), targets=_quadruped_motion
-        ),
+        lambda: QuadrupedPolicy(command=QUADRUPED_COMMAND),
         camera_eye=(2.2, 2.2, 1.1),
         camera_target=(0.0, 0.0, 0.45),
     ),
