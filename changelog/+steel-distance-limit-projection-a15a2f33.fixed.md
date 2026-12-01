@@ -1,0 +1,1 @@
+Hold the `min_distance` and `max_distance` of root DISTANCE joints in `SolverSteel` at the end of every step: an anchor that the limit rows leave past a bound (with an offset center of mass, descendant bodies, both bounds on a step through the parent anchor, or a same-step contact) is translated back onto it with its articulation.
