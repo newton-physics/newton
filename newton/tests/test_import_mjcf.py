@@ -13812,9 +13812,9 @@ class TestImportMjcfBodyShapeLabels(unittest.TestCase):
 
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        root_xform = UsdGeom.Xform.Define(stage, "/World/robot")
-        UsdPhysics.ArticulationRootAPI.Apply(root_xform.GetPrim())
+        UsdGeom.Xform.Define(stage, "/World/robot")
         link = UsdGeom.Xform.Define(stage, "/World/robot/link_a")
+        UsdPhysics.ArticulationRootAPI.Apply(link.GetPrim())
         UsdPhysics.RigidBodyAPI.Apply(link.GetPrim())
         UsdPhysics.MassAPI.Apply(link.GetPrim()).CreateMassAttr(1.0)
         sph = UsdGeom.Sphere.Define(stage, "/World/robot/link_a/col_sphere")
