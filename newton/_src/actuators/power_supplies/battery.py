@@ -187,11 +187,13 @@ class PowerSupplyBattery(PowerSupplyBase):
                   default infinity;
                 * ``max_charge_current`` [A], default infinity;
                 * ``initial_state_of_charge``, in [0, 1], default 1;
-                * ``bus_time_constant`` [s], default 0, or ``capacitance`` [F]
-                  for ``resistance * capacitance``;
-                * ``series_cells``, default 1: the voltages and resistances
-                  above are those of one cell, and are multiplied by
-                  ``series_cells``. Time constants are not scaled.
+                * ``bus_time_constant`` [s], default 0, or ``capacitance`` [F],
+                  a capacitor across the pack, for the pack's series
+                  resistance times ``capacitance``;
+                * ``series_cells``, default 1: the voltages, resistances and
+                  ``polarization_capacitance`` above are those of one cell;
+                  voltages and resistances are multiplied by ``series_cells``.
+                  Time constants are not scaled.
         """
         name = cls.__name__
         cls._validate_names(
@@ -270,7 +272,7 @@ class PowerSupplyBattery(PowerSupplyBase):
             "ocv_voltage": tuple(v * series for v in values),
             "polarization_resistance": tuple(r * series for r in pair_resistance),
             "polarization_time_constant": pair_time_constant,
-            "bus_time_constant": cls._resolve_bus_time_constant(args, resistance),
+            "bus_time_constant": cls._resolve_bus_time_constant(args, resistance * series),
         }
 
     @classmethod
@@ -370,11 +372,11 @@ class PowerSupplyBattery(PowerSupplyBase):
             getattr(self, name).requires_grad for name in (*scalars, *_TABLE_KEYS, *_PAIR_KEYS)
         )
 
-    def _new_state(self) -> PowerSupplyBattery.State:
+    def _new_state(self, requires_grad: bool) -> PowerSupplyBattery.State:
         return PowerSupplyBattery.State(
             self.num_power_supplies,
             self.device,
-            self.requires_grad,
+            requires_grad,
             pair_count=self.polarization_resistance.shape[1],
         )
 

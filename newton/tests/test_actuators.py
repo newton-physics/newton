@@ -2932,6 +2932,21 @@ class TestMotorDC(unittest.TestCase):
         np.testing.assert_allclose([v.numpy()[0] for v in voltages], [8.0, 6.0])
         np.testing.assert_allclose(supply.resistance.grad.numpy(), [-6.0], rtol=1e-6)
 
+    def test_dc_source_load_current_gradient_with_fixed_parameters(self):
+        """A differentiable load current needs states with gradients: ``V = E - R I`` has derivative ``-R``."""
+        device = wp.get_device()
+        supply = _supplies(PowerSupplyDCSource, {"nominal_voltage": 10.0, "resistance": 1.0})
+        current = wp.full(1, 2.0, dtype=float, device=device, requires_grad=True)
+        voltage = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+        control = {"actuator_supply_current": current, "actuator_supply_voltage": voltage}
+        with self.assertRaisesRegex(ValueError, "states without gradients"):
+            supply.step(control, supply.state(), supply.state(), dt=0.01)
+        with wp.Tape() as tape:
+            supply.step(control, supply.state(requires_grad=True), supply.state(requires_grad=True), dt=0.01)
+        tape.backward(grads={voltage: wp.ones(1, dtype=float, device=device)})
+        np.testing.assert_allclose(voltage.numpy(), [8.0])
+        np.testing.assert_allclose(current.grad.numpy(), [-1.0])
+
     def test_compute(self):
         """Construct the motor directly and call compute() from a voltage command.
 
@@ -3266,6 +3281,9 @@ class TestPowerSupply(unittest.TestCase):
         np.testing.assert_allclose(battery.ocv_voltage.numpy()[1], [20.0] + [25.0] * 4)
         np.testing.assert_allclose(battery.polarization_resistance.numpy(), [[0.06, 0.03], [0.0, 0.0]] * 2, rtol=1e-6)
         np.testing.assert_allclose(battery.polarization_time_constant.numpy()[0], [10.0, 100.0], rtol=1e-6)
+        cells = {"ocv_voltage": (3.0, 4.2), "capacity": 1.0, "series_cells": 6, "resistance": 0.1}
+        pack = PowerSupplyBattery.resolve_arguments({**cells, "capacitance": 1.0})
+        self.assertAlmostEqual(pack["bus_time_constant"], 0.6)  # the capacitor is across the pack
         state, control = model.state(), model.control()
         full = np.tile([6.0 * _cell_ocv(0.9), 25.0], 2)
         np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), full, rtol=1e-6)

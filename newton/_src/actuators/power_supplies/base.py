@@ -270,12 +270,18 @@ class PowerSupplyBase:
             if shape != expected:
                 raise ValueError(f"{name} shape {shape} must be {expected}")
 
-    def state(self) -> PowerSupplyBase.State:
-        """Return a new state at the initial condition of every supply."""
-        state = self._new_state()
+    def state(self, requires_grad: bool | None = None) -> PowerSupplyBase.State:
+        """Return a new state at the initial condition of every supply.
+
+        Args:
+            requires_grad: Whether the state arrays require gradients. ``None``
+                uses :attr:`requires_grad`. Pass ``True`` to differentiate
+                through the load currents when no parameter requires gradients.
+        """
+        state = self._new_state(self.requires_grad if requires_grad is None else requires_grad)
         self._fill_initial_state(state)
         if self._reference is None:
-            self._reference = self._new_state()
+            self._reference = self._new_state(self.requires_grad)
         return state
 
     def step(
@@ -311,6 +317,13 @@ class PowerSupplyBase:
             raise ValueError(f"{name}.step() requires two distinct states")
         load_current = _require_array(sim_control, "actuator_supply_current")
         load_voltage = _require_array(sim_control if next_control is None else next_control, "actuator_supply_voltage")
+        if load_current.requires_grad and not (
+            current_state.current.requires_grad and next_state.current.requires_grad
+        ):
+            raise ValueError(
+                f"{name}.step() got a differentiable actuator_supply_current and states without gradients; "
+                "create them with state(requires_grad=True)"
+            )
         terminal_voltage = self._terminal_voltage
         if self.requires_grad or load_current.requires_grad:
             # A fresh array per step keeps the values recorded on a tape.
@@ -359,7 +372,7 @@ class PowerSupplyBase:
         """
         world_mask = normalize_reset_world_mask(world_mask, world_count=self.world_count, device=self.device)
         if self._reference is None:
-            self._reference = self._new_state()
+            self._reference = self._new_state(self.requires_grad)
         self._fill_initial_state(self._reference)
         selection = [self.world, self.world_count, world_mask]
         for name, target in vars(state).items():
@@ -384,9 +397,9 @@ class PowerSupplyBase:
         state.cutoff.zero_()
         self._initial_state(state)
 
-    def _new_state(self) -> PowerSupplyBase.State:
+    def _new_state(self, requires_grad: bool) -> PowerSupplyBase.State:
         """Allocate a state; override when :class:`State` takes further arguments."""
-        return type(self).State(self.num_power_supplies, self.device, self.requires_grad)
+        return type(self).State(self.num_power_supplies, self.device, requires_grad)
 
     def _initial_state(self, state: PowerSupplyBase.State) -> None:
         """Write the subclass's arrays and ``state.voltage``, the open-circuit voltage, at the initial condition."""
