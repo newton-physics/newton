@@ -2395,7 +2395,7 @@ def parse_mjcf(
             if any(re.match(pattern, camera_name) for pattern in ignore_names):
                 continue
 
-            if camera_attrib.get("orthographic", "false").lower() == "true":
+            if camera_attrib.get("projection", "perspective") == "orthographic":
                 logger.warning("MJCF camera '%s' is orthographic, which is not supported; skipping.", camera_name)
                 continue
             if camera_attrib.get("mode", "fixed") != "fixed":
@@ -2418,30 +2418,29 @@ def parse_mjcf(
             sensorsize = np.array(camera_attrib.get("sensorsize", "0 0").split(), dtype=float)
             if len(sensorsize) >= 2 and sensorsize[0] > 0.0 and sensorsize[1] > 0.0:
                 pitch = sensorsize[:2] / np.array(resolution, dtype=float) if resolution is not None else None
-                focal = None
-                if "focal" in camera_attrib:
-                    focal = np.array(camera_attrib["focal"].split(), dtype=float)[:2]
-                elif "focalpixel" in camera_attrib:
+                # MuJoCo takes each pixel-valued component that is nonzero over its length-valued twin.
+                focal = np.array(camera_attrib.get("focal", "0 0").split(), dtype=float)[:2]
+                focal_pixel = np.array(camera_attrib.get("focalpixel", "0 0").split(), dtype=float)[:2]
+                if np.any(focal_pixel != 0.0):
                     if pitch is None:
                         logger.warning(
-                            "MJCF camera '%s' sets focalpixel without a resolution; using fovy.", camera_name
+                            "MJCF camera '%s' sets focalpixel without a resolution; ignoring it.", camera_name
                         )
                     else:
-                        focal = np.array(camera_attrib["focalpixel"].split(), dtype=float)[:2] * pitch
-                if focal is None or len(focal) < 2 or focal[0] <= 0.0 or focal[1] <= 0.0:
+                        focal = np.where(focal_pixel != 0.0, focal_pixel * pitch, focal)
+                if len(focal) < 2 or focal[0] <= 0.0 or focal[1] <= 0.0:
                     fovy = float(camera_attrib.get("fovy", 45.0))
                     fy = 0.5 * sensorsize[1] / np.tan(0.5 * np.radians(fovy))
                     focal = np.array([fy, fy])
-                principal = np.zeros(2)
-                if "principal" in camera_attrib:
-                    principal = np.array(camera_attrib["principal"].split(), dtype=float)[:2]
-                elif "principalpixel" in camera_attrib:
+                principal = np.array(camera_attrib.get("principal", "0 0").split(), dtype=float)[:2]
+                principal_pixel = np.array(camera_attrib.get("principalpixel", "0 0").split(), dtype=float)[:2]
+                if np.any(principal_pixel != 0.0):
                     if pitch is None:
                         logger.warning(
                             "MJCF camera '%s' sets principalpixel without a resolution; ignoring it.", camera_name
                         )
                     else:
-                        principal = np.array(camera_attrib["principalpixel"].split(), dtype=float)[:2] * pitch
+                        principal = np.where(principal_pixel != 0.0, principal_pixel * pitch, principal)
                 # add_camera takes one focal length; fold an anisotropic fx into the horizontal
                 # aperture and offset so their ratios to the focal length are preserved.
                 x_to_y = focal[1] / focal[0]

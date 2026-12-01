@@ -159,6 +159,56 @@ class TestImportMjcfBasic(unittest.TestCase):
         disabled.add_mjcf(mjcf, parse_cameras=False)
         self.assertEqual(disabled.camera_count, 0)
 
+    @requires(*MUJOCO_MODULES)
+    def test_camera_pixel_intrinsics_take_precedence(self):
+        """Use pixel-valued intrinsics over length-valued ones, inline or from a default class, as MuJoCo does."""
+        mjcf = """
+<mujoco>
+    <default>
+        <camera sensorsize="0.04 0.03" resolution="640 480"/>
+        <default class="length"><camera focal="0.02 0.02" principal="0.001 0.002"/></default>
+    </default>
+    <worldbody>
+        <camera name="both" sensorsize="0.04 0.03" resolution="640 480" focal="0.02 0.02"
+                focalpixel="100 300" principal="0.001 0.002" principalpixel="10 20"/>
+        <camera name="inherited" class="length" focalpixel="100 300" principalpixel="10 20"/>
+        <camera name="mixed" focal="0.02 0.02" focalpixel="100 0" principal="0.001 0.002"/>
+    </worldbody>
+</mujoco>
+"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        for index, label in enumerate(builder.camera_label):
+            camera_id = native.camera(label.rsplit("/", 1)[-1]).id
+            with self.subTest(camera=label):
+                aperture = np.asarray(builder.camera_aperture[index])
+                sensor_to_aperture = native.cam_sensorsize[camera_id] / aperture
+                np.testing.assert_allclose(
+                    builder.camera_focal_length[index] * sensor_to_aperture,
+                    native.cam_intrinsic[camera_id, :2],
+                    rtol=1e-6,
+                )
+                np.testing.assert_allclose(
+                    np.asarray(builder.camera_aperture_offset[index]) * sensor_to_aperture,
+                    native.cam_intrinsic[camera_id, 2:],
+                    atol=1e-9,
+                )
+
+    @requires(*MUJOCO_MODULES)
+    def test_orthographic_camera_is_skipped(self):
+        """Skip MJCF cameras with an orthographic projection and warn about them."""
+        mjcf = '<mujoco><worldbody><camera name="ortho" projection="orthographic"/></worldbody></mujoco>'
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        self.assertEqual(native.cam_projection[0], mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
+        builder = newton.ModelBuilder()
+        with self.assertLogs("newton", level="WARNING") as logs:
+            builder.add_mjcf(mjcf)
+        self.assertEqual(builder.camera_count, 0)
+        self.assertTrue(any("'ortho' is orthographic" in line for line in logs.output))
+
     def test_camera_tracking_modes_import_as_fixed_mounts(self):
         """Import tracking cameras as fixed mounts on their body and report them in one debug record."""
         mjcf = """
