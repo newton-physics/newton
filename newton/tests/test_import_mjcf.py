@@ -68,6 +68,20 @@ def _option_disableflags(mj_model):
     return int(mj_model.opt.disableflags) & ~int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
 
 
+def _native_view_frustum(mj_model, mj_data, camera_id):
+    """Return the center and extent of a MuJoCo camera's view frustum, each divided by its near distance."""
+    mujoco, _ = SolverMuJoCo.import_mujoco()
+    camera = mujoco.MjvCamera()
+    camera.type = mujoco.mjtCamera.mjCAMERA_FIXED
+    camera.fixedcamid = camera_id
+    scene = mujoco.MjvScene(mj_model, maxgeom=1)
+    mujoco.mjv_updateScene(mj_model, mj_data, mujoco.MjvOption(), None, camera, mujoco.mjtCatBit.mjCAT_ALL, scene)
+    gl = scene.camera[0]
+    center = np.array([gl.frustum_center, 0.5 * (gl.frustum_top + gl.frustum_bottom)]) / gl.frustum_near
+    extent = np.array([2.0 * gl.frustum_width, gl.frustum_top - gl.frustum_bottom]) / gl.frustum_near
+    return center, extent
+
+
 class TestImportMjcfBasic(unittest.TestCase):
     @requires(*MUJOCO_MODULES)
     def test_cameras_match_native_mujoco(self):
@@ -125,11 +139,11 @@ class TestImportMjcfBasic(unittest.TestCase):
                         native.cam_intrinsic[camera_id, :2] / native.cam_sensorsize[camera_id],
                         rtol=1e-6,
                     )
-                    np.testing.assert_allclose(
-                        offset / aperture,
-                        native.cam_intrinsic[camera_id, 2:] / native.cam_sensorsize[camera_id],
-                        atol=1e-7,
-                    )
+                    # The view frustum fixes the sign of the principal offset, which cam_intrinsic does not.
+                    mujoco.mj_forward(native, data)
+                    center, extent = _native_view_frustum(native, data, camera_id)
+                    np.testing.assert_allclose(offset / focal, center, atol=1e-6)
+                    np.testing.assert_allclose(aperture / focal, extent, rtol=1e-6)
 
         model = builder.finalize(device="cpu")
         state = model.state()
@@ -184,23 +198,45 @@ class TestImportMjcfBasic(unittest.TestCase):
 """
         mujoco, _ = SolverMuJoCo.import_mujoco()
         native = mujoco.MjModel.from_xml_string(mjcf)
+        data = mujoco.MjData(native)
+        mujoco.mj_forward(native, data)
         builder = newton.ModelBuilder()
         builder.add_mjcf(mjcf)
         for index, label in enumerate(builder.camera_label):
             camera_id = native.camera(label.rsplit("/", 1)[-1]).id
             with self.subTest(camera=label):
+                focal = builder.camera_focal_length[index]
                 aperture = np.asarray(builder.camera_aperture[index])
                 sensor_to_aperture = native.cam_sensorsize[camera_id] / aperture
                 np.testing.assert_allclose(
-                    builder.camera_focal_length[index] * sensor_to_aperture,
+                    focal * sensor_to_aperture,
                     native.cam_intrinsic[camera_id, :2],
                     rtol=1e-6,
                 )
-                np.testing.assert_allclose(
-                    np.asarray(builder.camera_aperture_offset[index]) * sensor_to_aperture,
-                    native.cam_intrinsic[camera_id, 2:],
-                    atol=1e-9,
-                )
+                center, extent = _native_view_frustum(native, data, camera_id)
+                np.testing.assert_allclose(np.asarray(builder.camera_aperture_offset[index]) / focal, center, atol=1e-6)
+                np.testing.assert_allclose(aperture / focal, extent, rtol=1e-6)
+
+    @requires(*MUJOCO_MODULES)
+    def test_camera_pixel_intrinsics_without_resolution(self):
+        """Apply pixel-valued intrinsics without a resolution, which MuJoCo then takes as 1 1."""
+        mjcf = """
+<mujoco>
+    <worldbody>
+        <camera name="pixel" sensorsize="0.04 0.03" focalpixel="0.05 0.04" principalpixel="0.002 0.003"/>
+    </worldbody>
+</mujoco>
+"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        data = mujoco.MjData(native)
+        mujoco.mj_forward(native, data)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        focal = builder.camera_focal_length[0]
+        center, extent = _native_view_frustum(native, data, 0)
+        np.testing.assert_allclose(np.asarray(builder.camera_aperture_offset[0]) / focal, center, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(builder.camera_aperture[0]) / focal, extent, rtol=1e-6)
 
     @requires(*MUJOCO_MODULES)
     def test_orthographic_camera_is_skipped(self):

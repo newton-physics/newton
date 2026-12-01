@@ -2419,7 +2419,8 @@ def parse_mjcf(
             intrinsics: dict[str, Any] = {}
             sensorsize = np.array(camera_attrib.get("sensorsize", "0 0").split(), dtype=float)
             if len(sensorsize) >= 2 and sensorsize[0] > 0.0 and sensorsize[1] > 0.0:
-                pitch = sensorsize[:2] / np.array(resolution, dtype=float) if resolution is not None else None
+                # MuJoCo's resolution defaults to 1 1, so pixel-valued intrinsics apply without one.
+                pitch = sensorsize[:2] / np.array(resolution or (1, 1), dtype=float)
                 # An attribute that is empty and has no inherited value reads as zero.
                 pairs = {}
                 for attr in ("focal", "focalpixel", "principal", "principalpixel"):
@@ -2427,25 +2428,13 @@ def parse_mjcf(
                     pairs[attr] = np.pad(values, (0, 2 - len(values)))
                 # MuJoCo takes each pixel-valued component that is nonzero over its length-valued twin.
                 focal, focal_pixel = pairs["focal"], pairs["focalpixel"]
-                if np.any(focal_pixel != 0.0):
-                    if pitch is None:
-                        logger.warning(
-                            "MJCF camera '%s' sets focalpixel without a resolution; ignoring it.", camera_name
-                        )
-                    else:
-                        focal = np.where(focal_pixel != 0.0, focal_pixel * pitch, focal)
+                focal = np.where(focal_pixel != 0.0, focal_pixel * pitch, focal)
                 if focal[0] <= 0.0 or focal[1] <= 0.0:
                     fovy = float(camera_attrib.get("fovy", 45.0))
                     fy = 0.5 * sensorsize[1] / np.tan(0.5 * np.radians(fovy))
                     focal = np.array([fy, fy])
                 principal, principal_pixel = pairs["principal"], pairs["principalpixel"]
-                if np.any(principal_pixel != 0.0):
-                    if pitch is None:
-                        logger.warning(
-                            "MJCF camera '%s' sets principalpixel without a resolution; ignoring it.", camera_name
-                        )
-                    else:
-                        principal = np.where(principal_pixel != 0.0, principal_pixel * pitch, principal)
+                principal = np.where(principal_pixel != 0.0, principal_pixel * pitch, principal)
                 # add_camera takes one focal length; fold an anisotropic fx into the horizontal
                 # aperture and offset so their ratios to the focal length are preserved.
                 x_to_y = focal[1] / focal[0]
@@ -2454,7 +2443,8 @@ def parse_mjcf(
                     "horizontal_aperture": float(sensorsize[0] * x_to_y) * scale,
                     "vertical_aperture": float(sensorsize[1]) * scale,
                     "horizontal_aperture_offset": float(principal[0] * x_to_y) * scale,
-                    "vertical_aperture_offset": float(principal[1]) * scale,
+                    # MuJoCo's principal point moves down the image as y grows; Newton's offset moves up.
+                    "vertical_aperture_offset": -float(principal[1]) * scale,
                 }
                 if resolution is not None:
                     # The aperture spans the authored resolution exactly, which fixes the pixel shape.
