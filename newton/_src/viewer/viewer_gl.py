@@ -314,9 +314,9 @@ class ViewerGL(ViewerBase):
                 Defaults to :attr:`CudaInterop.DYNAMIC_MESH`.
             legacy_gui: Use the minimal sidebar, statistics overlay, and
                 floating image/plot windows instead of the docked inspection
-                workspace. Defaults to False. Has no effect in headless mode.
-
-                .. experimental::
+                workspace, including the sidebar placement of
+                :meth:`register_ui_callback` positions. Defaults to False. Has
+                no effect in headless mode.
             capture_logs: Mirror ``newton`` log records and Newton warnings into
                 the workspace console until :meth:`close`. Attaches a handler
                 to the ``newton`` logger and routes :class:`~newton.NewtonWarning`
