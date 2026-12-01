@@ -4305,6 +4305,11 @@ class ModelBuilder:
             approximating afterwards produces the same shared result but processes
             every replicated shape.
 
+        .. tip::
+            Add global entities (world ``-1``), such as a ground plane, before calling this method, and set
+            per-entity attributes on ``builder`` rather than on this builder. Adding entities or accessing per-entity
+            attributes afterward converts each attribute it touches to a Python list, which slows down model building.
+
         Args:
             builder: The builder to replicate. All entities from this builder will be copied.
             copy_count: The number of copies to add.
