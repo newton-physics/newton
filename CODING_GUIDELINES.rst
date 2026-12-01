@@ -116,6 +116,16 @@ versions. Existing solver-native schemas such as ``mjc:*`` are also supported
 when parsed through OpenUSD without an Omniverse dependency. The normal path
 should require no Omniverse or additional vendor schema packages.
 
+Read visual material data from ``UsdShade`` with the USD Preview Surface
+shading model, or from ``UsdGeom`` display primvars. Do not add support for
+proprietary shading systems such as MDL or OmniPBR, whether in importers,
+exporters, viewers, or public data-model parameters. When an asset authors no
+supported shading, leave the remaining properties at Newton's defaults.
+
+Existing parsing of unsupported schema sources, such as OmniPBR parameter
+names, is frozen: do not extend it, and do not remove it as part of an
+unrelated change.
+
 Each feature must state its disposition: supported; deferred with explicit
 review acceptance, reason, issue, owner, and target milestone; or not applicable
 with an explanation that the feature is runtime-only or non-authorable.

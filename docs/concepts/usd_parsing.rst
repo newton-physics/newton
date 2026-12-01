@@ -43,6 +43,13 @@ Revolute ``mjc:ref`` and ``mjc:springref`` instead follow the PhysicsScene's
 ``mjc:compiler:angle`` setting (degrees by default). The importer converts these
 values to radians or radians/s.
 
+**USD visual materials:** Newton imports material appearance from
+`USD Preview Surface <https://openusd.org/release/spec_usdpreviewsurface.html>`__
+shaders and from ``primvars:displayColor`` / ``primvars:displayOpacity``.
+Proprietary shading systems such as MDL and OmniPBR are not supported, so their
+properties may not survive import; Newton uses its defaults instead. Author
+materials with USD Preview Surface to import them reliably.
+
 **USD joint direction:** Newton imports ``physics:body0`` as the parent body and
 ``physics:body1`` as the child body. UsdPhysics measures the joint position from
 the ``physics:body0`` joint frame to the ``physics:body1`` joint frame. If
