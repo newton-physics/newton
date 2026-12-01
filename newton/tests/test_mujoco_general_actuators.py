@@ -2191,11 +2191,21 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
         second_reference = second["path_shape_map"]["/World/base/reference_site"]
         self.assertNotEqual(first_reference, second_reference)
         np.testing.assert_array_equal(model.mujoco.actuator_trnid.numpy()[:, 1], [first_reference, second_reference])
+        first_target = first["path_shape_map"]["/World/base/target_site"]
+        second_target = second["path_shape_map"]["/World/base/target_site"]
+        np.testing.assert_array_equal(model.mujoco.actuator_trnid.numpy()[:, 0], [first_target, second_target])
+        for include_sites in (True, False):
+            with self.subTest(repeated_import=True, include_sites=include_sites):
+                solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                ids = solver.mj_model.actuator_trnid
+                self.assertEqual(len(ids), 2)
+                self.assertNotEqual(ids[0, 0], ids[1, 0])
+                self.assertNotEqual(ids[0, 1], ids[1, 1])
 
         # Sites intentionally skipped by the import leave the reference unset instead of failing.
         builder = ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
-        with self.assertLogs("newton", level="WARNING") as logs:
+        with self.assertLogs("newton._src.solvers.mujoco.solver_mujoco", level="WARNING") as logs:
             builder.add_usd(stage, load_sites=False)
         self.assertIn("ignoring mjc:refSite", "\n".join(logs.output))
         self.assertEqual(builder.finalize().mujoco.actuator_trnid.numpy()[0, 1], -1)
