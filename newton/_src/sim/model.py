@@ -1964,6 +1964,8 @@ class Model:
 
         Assign a replacement array to change pairs, or ``None`` to remove the
         model's pair array and set its count to zero. In-place edits are unsupported.
+        Only the explicit broad phase reads this array; the ``"sap"`` and ``"nxn"``
+        broad phases generate pairs from collision groups and filter pairs instead.
         """
         pairs = self._shape_contact_pairs
         if pairs is None and self._shape_contact_pair_data is not None:
