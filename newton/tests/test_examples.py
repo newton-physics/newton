@@ -816,17 +816,21 @@ def _test_cable_viscoelastic_capture_matches_eager(test, device):
                             eager.state_0.body_q.numpy(),
                             eager.state_0.body_qd.numpy(),
                             eager.state_0.vbd.visco_history.numpy(),
+                            eager.state_0.vbd.visco_twist_reference.numpy(),
                         )
                     )
                 test.assertGreater(np.max(np.abs(expected[-1][2])), 1.0e-6)
 
                 captured = CableViscoelasticExample(ViewerNull(num_frames=4), args)
-                for frame, (q, qd, history) in enumerate(expected):
+                for frame, (q, qd, history, twist_reference) in enumerate(expected):
                     captured.step()
                     with test.subTest(frame=frame):
                         np.testing.assert_array_equal(captured.state_0.body_q.numpy(), q)
                         np.testing.assert_array_equal(captured.state_0.body_qd.numpy(), qd)
                         np.testing.assert_array_equal(captured.state_0.vbd.visco_history.numpy(), history)
+                        np.testing.assert_array_equal(
+                            captured.state_0.vbd.visco_twist_reference.numpy(), twist_reference
+                        )
 
 
 add_function_test(

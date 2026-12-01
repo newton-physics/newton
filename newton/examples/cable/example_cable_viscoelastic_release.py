@@ -1,16 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Demonstrate viscoelastic cable bending and twisting in SolverVBD.
+"""Demonstrate viscoelastic cable bending in SolverVBD.
 
-A fast and a slow Maxwell branch relax the cable's bend and twist rows. The left
-endpoint is clamped while a temporary world joint holds the raised tip, then releases
-it without resetting the material history. Parameters are illustrative, not a fit to a
-measured cable. Increase iterations to assess convergence for a new material.
+A fast and a slow Maxwell branch relax the cable's bend and twist rows; the planar
+release exercises bending. The left endpoint is clamped while a temporary world joint
+holds the raised tip, then releases it without resetting the material history.
+Parameters are illustrative, not a fit to a measured cable. Increase iterations to
+assess convergence for a new material.
 
 Success criteria:
 - The temporary tip hold releases and the free tip drops while the clamp stays fixed.
-- The cable remains finite and every enabled branch acquires bending history.
+- The cable remains finite and every enabled branch lags behind the cable's bending.
 
 Runs:
 - `python -m newton.examples cable_viscoelastic_release`
@@ -38,10 +39,9 @@ def update_release_state(
     sim_time: wp.array[float],
 ):
     """Disable the temporary tip joint at the release time and advance time."""
-    if wp.tid() == 0:
-        if sim_time[0] >= release_time:
-            joint_enabled[joint_index] = False
-        sim_time[0] = sim_time[0] + dt
+    if sim_time[0] >= release_time:
+        joint_enabled[joint_index] = False
+    sim_time[0] = sim_time[0] + dt
 
 
 class Example:
@@ -227,7 +227,7 @@ class Example:
         self.viewer.end_frame()
 
     def test_final(self):
-        """Verify release, cable mass, and nonzero bending history in every enabled branch."""
+        """Verify release, cable mass, and that every enabled branch lags behind the cable's bending."""
         if self.state_0.body_q is None or self.state_0.body_qd is None:
             raise RuntimeError("Body state is not available.")
 
@@ -248,11 +248,14 @@ class Example:
         if not np.isclose(cable_mass, self.expected_cable_mass, rtol=0.02):
             raise ValueError(f"Cable mass {cable_mass:.6f} kg does not match the configured linear density.")
 
-        # History row b holds branch b's (bend_x, bend_y, twist, axial) viscous deformation.
-        history = self.state_0.vbd.visco_history.numpy()[self.rod_joints]
+        # Inactive channels track the pose too, so nonzero history alone does not prove relaxation.
+        pose = self.model.state()
+        pose.body_q.assign(self.state_0.body_q)
+        self.solver.relax_rod_history(pose)
+        lag = (pose.vbd.visco_history.numpy() - self.state_0.vbd.visco_history.numpy())[self.rod_joints]
         for branch in self.active_branches:
-            if np.max(np.linalg.norm(history[:, branch, :2], axis=1)) <= 1.0e-6:
-                raise ValueError(f"Viscoelastic cable branch {branch} accumulated no viscous bending strain.")
+            if np.max(np.linalg.norm(lag[:, branch, :2], axis=1)) <= 1.0e-4:
+                raise ValueError(f"Viscoelastic cable branch {branch} does not lag behind the cable's bending.")
 
     @staticmethod
     def create_parser():

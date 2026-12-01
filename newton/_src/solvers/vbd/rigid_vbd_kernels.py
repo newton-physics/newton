@@ -20,7 +20,7 @@ Organization, in file order:
 - Pre-iteration kernels: Forward integration, contact history restore, rho seeding,
   Dahl parameter computation
 - Iteration kernels: Contact accumulation, rigid body solve, dual updates
-- Post-iteration kernels: Velocity updates, Dahl and SLS state updates
+- Post-iteration kernels: Velocity updates, Dahl and rod relaxation state updates
 """
 
 import functools
@@ -2934,7 +2934,7 @@ def evaluate_joint_force_hessian(
     joint_penalty_kd: wp.array[float],
     joint_sigma_start: wp.array[wp.vec3],
     joint_C_fric: wp.array[wp.vec3],
-    visco_gain: wp.vec3,
+    visco_step: wp.vec4,
     visco_offset: wp.vec4,
     # Drive parameters (DOF-indexed via joint_qd_start)
     joint_target_ke: wp.array[float],
@@ -2961,8 +2961,9 @@ def evaluate_joint_force_hessian(
 ):
     """Compute VBD joint force and Hessian contributions for one body.
 
-    ``visco_gain`` (bend, twist, stretch) and ``visco_offset`` (bend_x, bend_y, twist, axial extension) are the
-    rod's relaxation branches for this step, summed by ``prepare_rod_visco_step``; zero gains disable them.
+    ``visco_step`` holds the bend, twist and stretch step stiffnesses and the input twist angle.
+    ``visco_offset`` (bend_x, bend_y, twist, axial) is the branch force offset frozen by
+    ``prepare_rod_visco_step``; a zero stiffness disables a row's branches.
 
     Supported joint types: ROD, BALL, FIXED, REVOLUTE, PRISMATIC, D6.
     Rod joints use split stretch/shear and bend/twist helpers; other joints use
@@ -3057,8 +3058,8 @@ def evaluate_joint_force_hessian(
 
         bend_stiff = material_bend > 0.0
         twist_stiff = material_twist > 0.0
-        bend_active = bend_stiff or kd_bend > 0.0
-        twist_active = twist_stiff or kd_twist > 0.0
+        bend_active = bend_stiff or kd_bend > 0.0 or visco_step[0] > 0.0
+        twist_active = twist_stiff or kd_twist > 0.0 or visco_step[1] > 0.0
         if bend_active or twist_active:
             lambda_ang = joint_lambda_ang[joint_index]
             C0_ang = joint_C0_ang[joint_index]
@@ -3086,16 +3087,11 @@ def evaluate_joint_force_hessian(
             if twist_stiff:
                 sigma = sigma + wp.vec3(0.0, 0.0, dahl_sigma[2])
                 H_fric_diag = H_fric_diag + wp.vec3(0.0, 0.0, dahl_fric[2])
-            # Relaxation branches on the bend and twist rows, outside the ALM dual.
-            if visco_gain[0] > 0.0 and bend_stiff:
-                k_bend = visco_gain[0] * material_bend
-                K_elastic_diag = K_elastic_diag + wp.vec3(k_bend, k_bend, 0.0)
-                sigma = sigma - material_bend * wp.vec3(visco_offset[0], visco_offset[1], 0.0)
-            if visco_gain[1] > 0.0 and twist_stiff:
-                K_elastic_diag = K_elastic_diag + wp.vec3(0.0, 0.0, visco_gain[1] * material_twist)
-                sigma = sigma - wp.vec3(0.0, 0.0, material_twist * visco_offset[2])
-
-            rod_torque, rod_H_aa, _rod_kappa, _rod_J = evaluate_rod_bend_twist_force_hessian_z(
+            # Relaxation branches act outside the ALM dual: bend here, twist after the evaluator.
+            if visco_step[0] > 0.0:
+                K_elastic_diag = K_elastic_diag + wp.vec3(visco_step[0], visco_step[0], 0.0)
+                sigma = sigma - wp.vec3(visco_offset[0], visco_offset[1], 0.0)
+            rod_torque, rod_H_aa, rod_kappa, rod_J = evaluate_rod_bend_twist_force_hessian_z(
                 q_wp,
                 q_wc,
                 joint_rod_rest_kb_local[joint_index],
@@ -3112,12 +3108,20 @@ def evaluate_joint_force_hessian(
                 damping_active,
                 dt,
             )
+            if visco_step[1] > 0.0:
+                # The transient twist follows the input angle's chart; the equilibrium row stays principal.
+                anchor = visco_step[3]
+                twist = anchor + rod_bend_twist_delta(rod_kappa, wp.vec3(0.0, 0.0, anchor))[2]
+                moment = visco_step[1] * twist - visco_offset[2]
+                J_twist = wp.vec3(rod_J[2, 0], rod_J[2, 1], rod_J[2, 2])
+                rod_torque = rod_torque - moment * J_twist
+                rod_H_aa = rod_H_aa + visco_step[1] * wp.outer(J_twist, J_twist)
             total_torque = total_torque + rod_torque
             total_H_aa = total_H_aa + rod_H_aa
 
         stretch_stiff = material_stretch > 0.0
         shear_stiff = material_shear > 0.0
-        stretch_active = stretch_stiff or kd_stretch > 0.0
+        stretch_active = stretch_stiff or kd_stretch > 0.0 or visco_step[2] > 0.0
         shear_active = shear_stiff or kd_shear > 0.0
         if stretch_active or shear_active:
             lambda_lin = joint_lambda_lin[joint_index]
@@ -3138,9 +3142,9 @@ def evaluate_joint_force_hessian(
             lambda_local = stretch_dual_eff + shear_dual_eff
             C0_force_local = shear_primal_k * stab_alpha * wp.vec3(C0_lin[0], C0_lin[1], 0.0)
             C0_force_local = C0_force_local + stretch_primal_k * stab_alpha * wp.vec3(0.0, 0.0, C0_lin[2])
-            if visco_gain[2] > 0.0 and stretch_stiff:
-                k_diag = k_diag + wp.vec3(0.0, 0.0, visco_gain[2] * material_stretch)
-                lambda_local = lambda_local - wp.vec3(0.0, 0.0, material_stretch * visco_offset[3])
+            if visco_step[2] > 0.0:
+                k_diag = k_diag + wp.vec3(0.0, 0.0, visco_step[2])
+                lambda_local = lambda_local - wp.vec3(0.0, 0.0, visco_offset[3])
 
             f_l, t_l, Hll_l, Hal_l, Haa_l = evaluate_rod_stretch_shear_force_hessian(
                 X_wp,
@@ -6200,9 +6204,9 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool, has_
     """Specialize tendon and joint assembly and joint-aware contact compliance to the model.
 
     Args:
-        has_rod_visco: Compile rod relaxation.
         has_tendons: Compile tendon assembly.
         has_joint_constraints: Compile joint assembly and the joint-aware contact compliance refresh.
+        has_rod_visco: Compile rod relaxation.
     """
 
     # Separate module so SolverVBD can enable fast math; keep small-angle sin/cos out of reachable code
@@ -6245,7 +6249,7 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool, has_
         joint_sigma_start: wp.array[wp.vec3],
         joint_C_fric: wp.array[wp.vec3],
         # Rod relaxation terms frozen for this timestep (read only with has_rod_visco)
-        joint_visco_gain: wp.array[wp.vec3],
+        joint_visco_step: wp.array[wp.vec4],
         joint_visco_offset: wp.array[wp.vec4],
         # Drive parameters (DOF-indexed via joint_qd_start)
         joint_target_ke: wp.array[float],
@@ -6471,10 +6475,10 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool, has_
         # Accumulate joint forces (constraints)
         for joint_counter in range(num_adj_joints):
             joint_idx = get_body_adjacent_joint_id(adjacency, body_index, joint_counter)
-            visco_gain = wp.vec3(0.0)
+            visco_step = wp.vec4(0.0)
             visco_offset = wp.vec4(0.0)
             if wp.static(has_rod_visco):
-                visco_gain = joint_visco_gain[joint_idx]
+                visco_step = joint_visco_step[joint_idx]
                 visco_offset = joint_visco_offset[joint_idx]
             joint_force, joint_torque, joint_H_ll, joint_H_al, joint_H_aa = evaluate_joint_force_hessian(
                 body_index,
@@ -6502,7 +6506,7 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool, has_
                 joint_penalty_kd,
                 joint_sigma_start,
                 joint_C_fric,
-                visco_gain,
+                visco_step,
                 visco_offset,
                 joint_target_ke,
                 joint_target_kd,
@@ -7463,76 +7467,46 @@ def update_rod_dahl_state(
 
 
 # Rod relaxation: up to four Maxwell branches (a Prony series) per rod joint, in parallel with each
-# row's equilibrium stiffness k. Branch b has relaxation time tau_b and, per row, stiffness
-# ratio_b * k and viscosity ratio_b * k * tau_b. With the input viscous deformation z_b frozen
-# during the solve, backward Euler adds k * sls_gain(ratio_b, tau_b, dt) * (e - z_b) to the row;
-# update_rod_visco_history commits every z_b once per step.
+# row's equilibrium stiffness. Branch b has relaxation time tau_b and, per row, stiffness K_b and
+# viscosity K_b * tau_b. With the input viscous deformation z_b frozen during the solve, backward
+# Euler adds visco_step_stiffness(K_b, tau_b, dt) * (e - z_b) to the row; update_rod_visco_history
+# commits every z_b once per step.
 #
-# Per joint, the solver packs the parameters as a mat44 whose rows are (tau, bend ratio, twist
-# ratio, stretch ratio) and whose column b is branch b. The State history is a mat44 whose row b
-# is branch b's viscous deformation (bend_x, bend_y, twist, axial extension).
+# Per joint, both the packed parameters and State history are a mat44 with one row per branch:
+# (tau, bend stiffness, twist stiffness, stretch stiffness) and viscous deformation
+# (bend_x, bend_y, twist, axial extension), respectively.
 
 
 @wp.func
-def sls_step_fraction(tau: float, dt: float) -> float:
+def visco_step_fraction(tau: float, dt: float) -> float:
     """Return the backward-Euler relaxation fraction for ``tau >= 0`` and ``dt > 0`` [s]."""
     return dt / (tau + dt)
 
 
 @wp.func
-def sls_gain(ratio: float, tau: float, dt: float) -> float:
-    """Return transient step stiffness per unit equilibrium stiffness; ``ratio >= 0``.
+def visco_step_stiffness(stiffness: float, tau: float, dt: float) -> float:
+    """Return the step stiffness ``stiffness * tau / (tau + dt)`` of a Maxwell branch.
 
-    With input history ``z`` frozen, the branch force is ``gain * k * (e - z)``
-    and its tangent with respect to ``e`` is ``gain * k``. A zero ratio or time
-    disables this force contribution. Parameters must be finite and validated by
-    the authoring layer; this function does not clamp invalid material inputs.
+    With input history ``z`` frozen, a branch of stiffness ``stiffness >= 0`` contributes force
+    ``gain * (e - z)`` and tangent ``gain`` with respect to ``e`` (pass ``ratio`` for unit equilibrium
+    stiffness). A zero stiffness or time disables this contribution. Parameters must be finite and
+    validated by the authoring layer; this function does not clamp invalid material inputs.
     """
-    return ratio * (tau / (tau + dt))
+    return stiffness * (tau / (tau + dt))
 
 
 @wp.func
-def sls_update_history(deformation: float, history: float, step_fraction: float) -> float:
+def visco_update_history(deformation: float, history: float, step_fraction: float) -> float:
     """Commit viscous deformation from the accepted pose and a fixed relaxation fraction.
 
     ``deformation`` and ``history`` have the same units (a bending coordinate or an
-    extension). Use :func:`sls_step_fraction` for an active branch; a fraction of one
+    extension). Use :func:`visco_step_fraction` for an active branch; a fraction of one
     tracks the accepted deformation for an inactive channel.
     """
     if step_fraction == 1.0:
         return deformation
     # Compute the small increment directly; 1 - decay can round to zero for long relaxation times.
     return history + step_fraction * (deformation - history)
-
-
-@wp.kernel
-def prepare_rod_visco_step(
-    dt: float,
-    joint_visco: wp.array[wp.mat44],
-    history: wp.array[wp.mat44],
-    # Outputs
-    gain: wp.array[wp.vec3],
-    offset: wp.array[wp.vec4],
-):
-    """Freeze every joint's summed relaxation branches from the input history for one timestep.
-
-    ``gain`` (bend, twist, stretch) sums the branch gains and ``offset`` (bend_x, bend_y, twist, axial)
-    the gain-weighted histories: a row of stiffness ``k`` receives the stiffness ``gain * k`` and the
-    offset ``k * offset``.
-    """
-    j = wp.tid()
-    visco = joint_visco[j]
-    joint_gain = wp.vec3(0.0)
-    joint_offset = wp.vec4(0.0)
-    for b in range(4):
-        tau = visco[0, b]
-        if tau > 0.0:
-            g = wp.vec3(sls_gain(visco[1, b], tau, dt), sls_gain(visco[2, b], tau, dt), sls_gain(visco[3, b], tau, dt))
-            z = history[j][b]
-            joint_gain = joint_gain + g
-            joint_offset = joint_offset + wp.vec4(g[0] * z[0], g[0] * z[1], g[1] * z[2], g[2] * z[3])
-    gain[j] = joint_gain
-    offset[j] = joint_offset
 
 
 @wp.func
@@ -7562,20 +7536,96 @@ def _rod_visco_deformation(
 
 
 @wp.func
-def _rod_visco_branch_update(visco: wp.mat44, b: int, z: wp.vec4, deformation: wp.vec4, enabled: bool, dt: float):
-    """Return branch ``b``'s committed history; channels the branch does not drive track the pose."""
+def _rod_visco_twist_shift(angle: float, reference: float) -> float:
+    """Return the common change of twist chart, preserving each branch's accumulated strain."""
+    delta = rod_bend_twist_delta(wp.vec3(0.0, 0.0, angle), wp.vec3(0.0, 0.0, reference))[2]
+    return angle - reference - delta
+
+
+@wp.kernel
+def prepare_rod_visco_step(
+    dt: float,
+    joint_type: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_rod_rest_kb_local: wp.array[wp.vec3],
+    joint_rod_rest_twist: wp.array[float],
+    body_q: wp.array[wp.transform],
+    joint_visco: wp.array[wp.mat44],
+    history: wp.array[wp.mat44],
+    twist_reference: wp.array[float],
+    # Outputs
+    step: wp.array[wp.vec4],
+    offset: wp.array[wp.vec4],
+):
+    """Freeze branch sums and the input twist angle before forward prediction.
+
+    All branch twist histories use one chart shift; independently wrapping each history would
+    discard elastic twist accumulated over several turns. Neither input State array is modified.
+    """
+    j = wp.tid()
+    visco = joint_visco[j]
+    anchor = float(0.0)
+    twist_shift = float(0.0)
+    child = joint_child[j]
+    if (
+        joint_type[j] == JointType.ROD
+        and child >= 0
+        and (visco[0, 2] > 0.0 or visco[1, 2] > 0.0 or visco[2, 2] > 0.0 or visco[3, 2] > 0.0)
+    ):
+        anchor = _rod_visco_deformation(
+            joint_parent[j],
+            child,
+            joint_X_p[j],
+            joint_X_c[j],
+            joint_rod_rest_kb_local[j],
+            joint_rod_rest_twist[j],
+            body_q,
+        )[2]
+        twist_shift = _rod_visco_twist_shift(anchor, twist_reference[j])
+    joint_stiffness = wp.vec3(0.0)
+    joint_offset = wp.vec4(0.0)
+    for b in range(4):
+        branch = visco[b]
+        tau = branch[0]
+        if tau > 0.0:
+            g = wp.vec3(
+                visco_step_stiffness(branch[1], tau, dt),
+                visco_step_stiffness(branch[2], tau, dt),
+                visco_step_stiffness(branch[3], tau, dt),
+            )
+            z = history[j][b]
+            joint_stiffness = joint_stiffness + g
+            joint_offset = joint_offset + wp.vec4(g[0] * z[0], g[0] * z[1], g[1] * (z[2] + twist_shift), g[2] * z[3])
+    step[j] = wp.vec4(joint_stiffness[0], joint_stiffness[1], joint_stiffness[2], anchor)
+    offset[j] = joint_offset
+
+
+@wp.func
+def _rod_visco_branch_update(
+    branch: wp.vec4,
+    z: wp.vec4,
+    deformation: wp.vec4,
+    enabled: bool,
+    dt: float,
+    input_twist_shift: float,
+    output_twist_shift: float,
+):
+    """Return a branch's committed history; channels the branch does not drive track the pose."""
     fraction = wp.vec3(1.0)  # bend, twist, stretch
-    tau = visco[0, b]
+    tau = branch[0]
     if enabled and tau > 0.0:
-        step = sls_step_fraction(tau, dt)
+        step = visco_step_fraction(tau, dt)
         for c in range(3):
-            if visco[c + 1, b] > 0.0:
+            if branch[c + 1] > 0.0:
                 fraction[c] = step
     return wp.vec4(
-        sls_update_history(deformation[0], z[0], fraction[0]),
-        sls_update_history(deformation[1], z[1], fraction[0]),
-        sls_update_history(deformation[2], z[2], fraction[1]),
-        sls_update_history(deformation[3], z[3], fraction[2]),
+        visco_update_history(deformation[0], z[0], fraction[0]),
+        visco_update_history(deformation[1], z[1], fraction[0]),
+        visco_update_history(deformation[2], z[2] + input_twist_shift, fraction[1]) + output_twist_shift,
+        visco_update_history(deformation[3], z[3], fraction[2]),
     )
 
 
@@ -7593,8 +7643,11 @@ def update_rod_visco_history(
     body_q: wp.array[wp.transform],
     joint_visco: wp.array[wp.mat44],
     history_in: wp.array[wp.mat44],
+    twist_reference_in: wp.array[float],
+    step: wp.array[wp.vec4],
     # Outputs
     history_out: wp.array[wp.mat44],
+    twist_reference_out: wp.array[float],
 ):
     """Advance every branch's rod relaxation history by one backward-Euler step.
 
@@ -7606,6 +7659,7 @@ def update_rod_visco_history(
     child = joint_child[j]
     if joint_type[j] != JointType.ROD or child < 0:
         history_out[j] = history
+        twist_reference_out[j] = twist_reference_in[j]
         return
 
     deformation = _rod_visco_deformation(
@@ -7618,14 +7672,20 @@ def update_rod_visco_history(
         body_q,
     )
 
+    anchor = step[j][3]
+    principal_twist = deformation[2]
+    input_shift = _rod_visco_twist_shift(anchor, twist_reference_in[j])
+    deformation[2] = anchor + rod_bend_twist_delta(wp.vec3(0.0, 0.0, principal_twist), wp.vec3(0.0, 0.0, anchor))[2]
+    output_shift = principal_twist - deformation[2]
     visco = joint_visco[j]
     enabled = joint_enabled[j]
     history_out[j] = wp.matrix_from_rows(
-        _rod_visco_branch_update(visco, 0, history[0], deformation, enabled, dt),
-        _rod_visco_branch_update(visco, 1, history[1], deformation, enabled, dt),
-        _rod_visco_branch_update(visco, 2, history[2], deformation, enabled, dt),
-        _rod_visco_branch_update(visco, 3, history[3], deformation, enabled, dt),
+        _rod_visco_branch_update(visco[0], history[0], deformation, enabled, dt, input_shift, output_shift),
+        _rod_visco_branch_update(visco[1], history[1], deformation, enabled, dt, input_shift, output_shift),
+        _rod_visco_branch_update(visco[2], history[2], deformation, enabled, dt, input_shift, output_shift),
+        _rod_visco_branch_update(visco[3], history[3], deformation, enabled, dt, input_shift, output_shift),
     )
+    twist_reference_out[j] = principal_twist
 
 
 @wp.kernel
@@ -7635,13 +7695,16 @@ def reset_rod_visco_history(
     world_count: int,
     joint_world: wp.array[wp.int32],
     initial: wp.array[wp.mat44],
+    initial_twist_reference: wp.array[float],
     # Outputs
     history: wp.array[wp.mat44],
+    twist_reference: wp.array[float],
 ):
     """Restore the rod relaxation history of reset-selected worlds."""
     j = wp.tid()
     if _reset_world_selected(joint_world[j], world_mask, reset_all, world_count):
         history[j] = initial[j]
+        twist_reference[j] = initial_twist_reference[j]
 
 
 @wp.kernel
@@ -7660,6 +7723,7 @@ def relax_rod_visco_history(
     body_q: wp.array[wp.transform],
     # Outputs
     history: wp.array[wp.mat44],
+    twist_reference: wp.array[float],
 ):
     """Set every branch's rod relaxation history in selected worlds to the deformation of ``body_q``."""
     j = wp.tid()
@@ -7677,6 +7741,7 @@ def relax_rod_visco_history(
             body_q,
         )
         history[j] = wp.matrix_from_rows(deformation, deformation, deformation, deformation)
+        twist_reference[j] = deformation[2]
 
 
 # =====================================================================================

@@ -566,6 +566,8 @@ coupler also warns when both endpoints belong to one entry whose solver does not
 support attachments. Hard attachments require both endpoints in one VBD entry;
 the coupler raises an error for other ownership arrangements.
 
+.. _VBD cable relaxation:
+
 VBD Cable Relaxation
 --------------------
 
@@ -576,35 +578,54 @@ VBD Cable Relaxation
 :class:`~newton.solvers.SolverVBD` can add up to four Maxwell branches (a Prony series) to the
 bend, twist, and axial stretch rows of rod joints, so a held cable relaxes its force and a loaded
 cable creeps beyond its instantaneous response. For a row of authored stiffness :math:`k`, branch
-:math:`b` has stiffness :math:`r_b k` and relaxation time :math:`\tau_b`, and the response to a
+:math:`b` has stiffness :math:`k_b` and relaxation time :math:`\tau_b`, and the response to a
 held strain decays as
 
 .. math::
 
-   k(t) = k \left(1 + \sum_b r_b\, e^{-t/\tau_b}\right),
+   k(t) = k + \sum_b k_b\, e^{-t/\tau_b},
 
-so the authored stiffness is the equilibrium (long-time) stiffness and
-:math:`k (1 + \sum_b r_b)` is the instantaneous stiffness. One branch is a standard linear solid
-(SLS): :math:`\tau` is the relaxation time under held deformation, and under a held force a pure
-SLS material (no other damping) creeps with time constant :math:`(1 + r)\tau`. Calibration must
-state which stiffness a measurement represents. The dimensionless ratios follow the authored
-stiffness when the segment length changes: for a rigidity fitted as the Prony series
-:math:`C(t) = C_\infty + \sum_b C_b\, e^{-t/\tau_b}`, author the stiffness from :math:`C_\infty` and
-the ratios :math:`r_b = C_b / C_\infty`. A spectrum shared by bending and twisting has equal bend
-and twist ratios.
+so the authored stiffness :math:`k` is the equilibrium (long-time) stiffness and
+:math:`k + \sum_b k_b` is the instantaneous stiffness. With :math:`k > 0` and one branch of ratio
+:math:`r = k_1 / k`, this is a standard linear solid (SLS): :math:`\tau` is the relaxation time
+under held deformation, and under a held force a pure SLS material (no other damping) creeps with
+time constant :math:`(1 + r)\tau`. Calibration must state which stiffness a measurement
+represents.
 
 Each attribute is a ``wp.vec4`` per joint whose component :math:`b` belongs to branch :math:`b`:
-``visco_tau`` [s] is the branch's relaxation time, shared by its rows, and ``visco_bend_ratio``,
-``visco_twist_ratio``, and ``visco_stretch_ratio`` are its ratios. A branch drives a row where its
-time and that row's ratio are positive. Register the VBD custom attributes before building, then
-author at least one active branch before constructing the solver. For one material across all
-rods, fill the Model arrays:
+``visco_tau`` [s] is the branch's relaxation time, shared by its rows, and each row's branch
+stiffness :math:`k_b` is specified either by a dimensionless ratio or directly in stiffness units
+(mutually exclusive on the same rod joint, row, and branch):
+
+- ``visco_bend_ratio``, ``visco_twist_ratio``, and ``visco_stretch_ratio`` set :math:`k_b = r_b k`
+  and follow :math:`k` automatically when segment lengths vary or change: for a rigidity fitted as
+  the Prony series :math:`C(t) = C_\infty + \sum_b C_b\, e^{-t/\tau_b}`, author :math:`k` from
+  :math:`C_\infty` and the ratios :math:`r_b = C_b / C_\infty`. A spectrum shared by bending and
+  twisting has equal bend and twist ratios.
+- ``visco_bend_ke`` and ``visco_twist_ke`` [N·m/rad] and ``visco_stretch_ke`` [N/m] set
+  :math:`k_b` directly, supporting pure Maxwell rows whose authored stiffness :math:`k` is zero as
+  well as direct joint-stiffness fits; unlike ratios, they must be recomputed if segment lengths
+  change.
+
+Choose one coefficient form per row and branch; leave the other zero. Both positive is an error,
+including during an edit.
+
+A branch drives a row where its time and its stiffness on that row are positive. Register the VBD
+custom attributes before building, then author at least one active branch before constructing the
+solver. For one material across all rods, fill the Model arrays:
 
 .. code-block:: python
 
+   import newton
+   import warp as wp
+
    builder = newton.ModelBuilder()
    newton.solvers.SolverVBD.register_custom_attributes(builder)
-   builder.add_rod(rod=rod, stretch_stiffness=stretch_k, bend_stiffness=bend_k)
+   rod = newton.Rod.create_straight(
+       start=wp.vec3(0.0, 0.0, 1.0), direction=wp.vec3(1.0, 0.0, 0.0),
+       length=0.4, segment_count=20, radius=0.0032,
+   )
+   builder.add_rod(rod=rod, stretch_stiffness=1.0e5, bend_stiffness=0.6, twist_stiffness=0.4)
    builder.color()
    model = builder.finalize()
    # A fast and a slow branch on bending and twisting; the fast one also relaxes axial stretch.
@@ -613,6 +634,12 @@ rods, fill the Model arrays:
    model.vbd.visco_twist_ratio.fill_(wp.vec4(2.3, 0.7, 0.0, 0.0))
    model.vbd.visco_stretch_ratio.fill_(wp.vec4(1.0, 0.0, 0.0, 0.0))
    solver = newton.solvers.SolverVBD(model)
+   state_in, state_out = model.state(), model.state()
+   solver.step(state_in, state_out, None, None, 1.0 / 240.0)
+
+A new :class:`~newton.State` starts relaxed in the rest shape. If the cable starts in a deformed
+pose that it has held for a long time, call ``solver.relax_rod_history(state_in)`` before the
+first step (see *Initial history and restarts* below).
 
 For different materials on different cables, author the joint indices returned by
 :meth:`~newton.ModelBuilder.add_rod` before finalizing the builder instead. Update the
@@ -620,7 +647,7 @@ existing override map so assigning a second cable preserves the first cable's va
 
 .. code-block:: python
 
-   bodies, joints = builder.add_rod(rod=rod, stretch_stiffness=stretch_k, bend_stiffness=bend_k)
+   bodies, joints = builder.add_rod(rod=rod, stretch_stiffness=1.0e5, bend_stiffness=0.6)
    material = {"visco_tau": wp.vec4(0.5, 0.0, 0.0, 0.0), "visco_bend_ratio": wp.vec4(3.0, 0.0, 0.0, 0.0)}
    for name, value in material.items():
        builder.custom_attributes[f"vbd:{name}"].values.update(dict.fromkeys(joints, value))
@@ -631,69 +658,115 @@ and construct the solver. Unspecified joints retain their zero defaults. Model-w
 rod joints, :meth:`~newton.ModelBuilder.add_joint_rod` also accepts the same values through its
 ``custom_attributes`` argument, for example ``{"vbd:visco_tau": wp.vec4(0.5, 0.0, 0.0, 0.0)}``.
 
-In USD, author ``newton:vbd:visco_tau`` and the other attributes as ``float4`` values on the cable
+In USD, author ``newton:vbd:visco_tau`` and the other material attributes as ``float4`` values on the cable
 curve; they apply to every rod joint generated from it, and the importer's SI-stage requirement
 applies. After construction, edited values take
 effect through ``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``.
+
+**Damping and parameter limits**
 
 With no relaxation branch, an elastic row with ordinary viscous damping has a Kelvin--Voigt
 response. A pure SLS instead has an equilibrium spring in parallel with a spring--dashpot series
 branch: set the existing damping of the relaxed row (``bend_damping``, ``twist_damping``, or
 ``stretch_damping``) to zero to obtain this response. Retaining that damping adds a separate
 parallel dashpot; it is not a branch's internal viscosity, which is
-:math:`\eta_b = r_b k \tau_b` in the row's deformation coordinates.
-All parameters must be finite and non-negative. Enabling relaxation on a solver constructed
-without any active branch requires a new solver and recapturing any CUDA graphs that use it;
-edits to an already-enabled solver preserve
+:math:`\eta_b = k_b \tau_b` in the row's deformation coordinates (:math:`r_b k \tau_b` when
+authored by ratio).
+
+All parameters must be finite and non-negative. Each resolved branch stiffness, even with zero
+relaxation time, and the instantaneous sum of equilibrium and active branch stiffnesses must fit
+in float32. Enabling relaxation on a solver constructed without any active branch requires a new
+solver and recapturing any CUDA graphs that use it; edits to an already-enabled solver preserve
 buffer addresses for CUDA graph replay. Relaxation requires VBD to integrate the rod bodies;
 ``integrate_with_external_rigid_solver=True`` is not supported while a branch is active.
-A VBD solver with active branches also cannot be an entry of ``SolverCoupled``: the coupler
-does not synchronize this State-owned material history between global and entry states.
-Construction rejects that combination; use :class:`~newton.solvers.SolverVBD` directly.
 
-Each step uses backward Euler: with branch :math:`b`'s relaxation history :math:`u_b` from the
-input state, the branch adds :math:`g_b k (u - u_b)` with
-:math:`g_b = r_b\tau_b / (\tau_b + \Delta t)` to the row as a frozen stiffness and offset, outside
-the compliant-ALM multiplier, and the output state receives
+**Coupled solves**
+
+As an entry of ``SolverCoupled``, the VBD solver keeps the history itself, because the coupler
+refills its entry states every interval, and a restarted interval replays the history its first
+attempt started from. State copies do not carry the history there; to start relaxed in an initial
+pose, call ``coupled.sync_entry_states(state)`` and then
+``coupled.solver(name).relax_rod_history(coupled.entry_state(name, "input"))``, and use
+``coupled.reset(state)`` to restore the model default.
+Proxy schedules that advance the same entry more than once per interval without an explicit
+restart, such as bidirectional proxy groups, are not supported for rod relaxation: they advance
+the material history repeatedly. A single proxy group and explicitly restarted iterations
+do not have this limitation.
+
+**Time stepping and history**
+
+Each step uses backward Euler: with the current row deformation :math:`u` and branch
+:math:`b`'s relaxation history :math:`u_b` from the input state, the branch adds
+:math:`g_b (u - u_b)` with :math:`g_b = k_b \tau_b / (\tau_b + \Delta t)` to the row as a frozen
+stiffness and offset, outside the compliant-ALM multiplier, and the output state receives
 :math:`u_b \leftarrow u_b + \tfrac{\Delta t}{\tau_b + \Delta t}(u - u_b)` once per step.
-Where a branch does not drive a row, its history in that row tracks the current strain, so
-enabling it later starts that branch relaxed, independently of other rows and branches.
-This differs from a newly created state's virgin-at-rest history. Editing positive parameters
-preserves existing history and can change stored energy; such an edit is not passive material evolution.
+Where a branch does not drive a row, or its rod joint is disabled, its history tracks the current
+strain, so enabling it later starts that branch relaxed, independently of other rows and
+branches. This differs from a newly created state's virgin-at-rest history. Editing positive
+parameters preserves existing history and can change stored energy; such an edit is not passive
+material evolution.
+
 The history ``state.vbd.visco_history`` is a ``wp.mat44`` per joint whose row :math:`b` holds
 branch :math:`b`'s (bend x, bend y, twist, axial extension). It lives on the
 :class:`~newton.State`; zero means relaxed in the rest configuration, and
-:meth:`~newton.solvers.SolverVBD.reset` restores it for the selected worlds. Models without an
-active branch retain their existing material response.
+:meth:`~newton.solvers.SolverVBD.reset` restores it for the selected worlds.
+
+**Twist across half a turn**
+
+``state.vbd.visco_twist_reference`` [rad] records the previous principal twist angle so all
+branches can change angle coordinates together when crossing :math:`\pm\pi`. This is history,
+not another material parameter. It preserves the transient branches' accumulated elastic twist;
+wrapping each branch's strain separately would incorrectly erase that stress. Input pose edits
+and trial/accepted motion within a step must change twist by less than :math:`\pi`, since whole
+turns cannot be inferred from two poses. The existing equilibrium twist law still uses its
+principal angle and is limited to half a turn per joint; this feature does not change that law
+into an unwrapped torsional spring. A pure Maxwell twist row, with zero equilibrium twist
+stiffness, can retain transient twist across these crossings.
+
+**Initial history and restarts**
+
 An initially deformed state with zero history is a newly strained material, not a cable
 already relaxed in that deformed pose. For a cable that has been held in its initial pose,
 for example a measured shape before release, call
 :meth:`~newton.solvers.SolverVBD.relax_rod_history` after authoring that pose and before the
 first step. To restart a trajectory, copy its full State,
 including the material history, instead of only body poses and velocities. When the same solver
-continues it, :meth:`~newton.solvers.SolverVBD.reset` also restores the history, so assign the
-saved history again after that call.
+continues it, :meth:`~newton.solvers.SolverVBD.reset` also restores both history arrays, so restore
+both saved arrays (or assign the saved full State) after that call. A new solver can continue
+a saved State directly. For a known loading prehistory, assign its viscous deformation to
+``state.vbd.visco_history`` and its last principal twist angle to
+``state.vbd.visco_twist_reference``; the twist column is stored relative to that angle, as the
+principal angle minus the branch's elastic twist. Calling ``relax_rod_history`` on a scratch
+State with the desired body poses gives those poses' rod deformation coordinates without
+advancing the simulation; use a solver that is not a ``SolverCoupled`` entry for this, because
+an entry also relaxes the history it keeps itself.
+
+**Coordinates and scope**
+
 The bending history uses dimensionless geometric bend coordinates in the parent material frame,
-twist history is the material twist angle [rad], and axial history is an anchor extension [m],
-not engineering strain. Ratios are dimensionless and relaxation times are in seconds. A ratio
-parameterization cannot represent a pure Maxwell material with zero equilibrium stiffness. Dahl
-hysteresis remains a separate, additive mechanism; its ``dahl_tau`` is a deformation-memory
-scale, not a time. History is measured from the rest configuration and keeps its values when the
-rest shape is edited; such an edit is not a stress-preserving remapping.
+twist history uses the common material-angle coordinates described above [rad], and axial
+history is an anchor extension [m], not engineering strain. Ratios are dimensionless and
+relaxation times are in seconds. Dahl hysteresis remains a separate, additive mechanism; its
+``dahl_tau`` is a deformation-memory scale, not a time. History is measured from the rest
+configuration and keeps its values when the rest shape is edited; such an edit is not a
+stress-preserving remapping.
 
 The branches are linear viscoelasticity in these rod coordinates, combined with the existing
 nonlinear rod geometry. They do not relax shear and add no plastic flow or nonlinear
 stiffness law.
 
-With active branches, one kernel sums them per joint before the iterations and another commits
-the history after them. With no active branch at construction, the solve excludes relaxation
-array reads and both kernels are omitted. Registering the attributes still allocates their standard Model/State
+**Cost and convergence**
+
+Models without an active branch retain their existing material response. With active branches,
+one kernel sums them per joint before the iterations and another commits the history after them.
+With no active branch at construction, the solve excludes relaxation array reads and both
+kernels are omitted. Registering the attributes still allocates their standard Model/State
 storage, even when their values are zero. A solver initially
 constructed with active branches retains its buffers and history update when all are later
 disabled, so subsequent re-enabling has well-defined history.
 
 The transient branches increase stiffness and can require more iterations or smaller timesteps.
-In compliant-ALM mode, contact conditioning uses inertial support and a structural summary of
+Contact conditioning uses inertial support and a structural summary of
 the authored equilibrium stretch/shear stiffness; the transient branch stiffness is not included.
 A stiff contact loaded along a rod with stretch relaxation can therefore require more iterations.
 Bend and twist relaxation do not directly change this structural summary.
