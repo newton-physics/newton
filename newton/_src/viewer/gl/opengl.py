@@ -409,6 +409,7 @@ class MeshGL:
         self.version = 0
         self._host_triangles = None
         self._host_triangles_version = -1
+        self._local_size = None
         self._camera_clip = _CameraClip()
 
         # Set up vertex attributes in the packed format the shaders expect
@@ -584,32 +585,46 @@ class MeshGL:
     def is_huge(self, xform) -> bool:
         """Return whether ``xform`` scales a triangle of this mesh beyond :data:`CAMERA_CLIP_TRIANGLE_SIZE`.
 
-        The triangle size is measured once. Later updates, such as skinning,
-        read the mesh back only while it is huge, so ordinary animated meshes
-        keep their device-only update path.
+        The triangle size is measured once and only the size is kept. Later
+        updates, such as skinning, read the mesh back only while it is huge, so
+        ordinary animated meshes keep their device-only update path.
         """
         if self.dynamic or self._capsule_instancing or self.indices is None or self.num_indices < 3:
             return False
-        if self._host_triangles is None:
-            self.host_triangles()
-        local_size = self._host_triangles[2]
-        if np.linalg.norm(xform[:3, :3] * local_size[:, None]) <= CAMERA_CLIP_TRIANGLE_SIZE:
+        if self._local_size is None:
+            positions, triangles, _ = self._read_positions_and_triangles()
+            self._measure_triangle_size(positions, triangles)
+        if np.linalg.norm(xform[:3, :3] * self._local_size[:, None]) <= CAMERA_CLIP_TRIANGLE_SIZE:
             return False
         # Re-check sizes that changed since the first measurement.
-        local_size = self.host_triangles()[2]
-        return np.linalg.norm(xform[:3, :3] * local_size[:, None]) > CAMERA_CLIP_TRIANGLE_SIZE
+        self.host_triangles()
+        return np.linalg.norm(xform[:3, :3] * self._local_size[:, None]) > CAMERA_CLIP_TRIANGLE_SIZE
 
     def host_triangles(self):
-        """Return host vertices, triangles and the largest triangle size per local axis."""
+        """Return host vertices, triangles and the largest triangle size per local axis.
+
+        Only meshes that need clipping keep this copy.
+        """
         if self._host_triangles_version != self.version:
-            host = self.vertices[: self.num_points].numpy()
-            vertices = np.concatenate((host["pos"], host["normal"], host["uv"]), axis=1).astype(np.float64)
-            triangles = self.indices[: self.num_indices].numpy().astype(np.int64).reshape(-1, 3)
-            corners = vertices[triangles, :3]
-            local_size = (corners.max(axis=1) - corners.min(axis=1)).max(axis=0)
-            self._host_triangles = (vertices, triangles, local_size)
+            positions, triangles, host = self._read_positions_and_triangles()
+            self._measure_triangle_size(positions, triangles)
+            vertices = np.concatenate((positions, host["normal"], host["uv"]), axis=1).astype(np.float64)
+            self._host_triangles = (vertices, triangles.astype(np.int64), self._local_size)
             self._host_triangles_version = self.version
         return self._host_triangles
+
+    def _read_positions_and_triangles(self):
+        host = self.vertices[: self.num_points].numpy()
+        return host["pos"], self.indices[: self.num_indices].numpy().reshape(-1, 3), host
+
+    def _measure_triangle_size(self, positions, triangles):
+        """Store the largest triangle extent along each local axis."""
+        local_size = np.zeros(3)
+        for axis in range(3):
+            # Per-axis extents keep the temporaries at O(triangles).
+            a, b, c = (positions[triangles[:, k], axis] for k in range(3))
+            local_size[axis] = (np.maximum(np.maximum(a, b), c) - np.minimum(np.minimum(a, b), c)).max()
+        self._local_size = local_size
 
     def update_camera_clip(self, camera_pos):
         """Clip huge triangles to a box around ``camera_pos`` before drawing."""

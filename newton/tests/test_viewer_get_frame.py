@@ -508,15 +508,26 @@ class TestViewerGLGetFrame(unittest.TestCase):
             render()
             np.testing.assert_allclose(ground._clip_xform[3, :3], (0.0, 0.0, 0.5))
 
+            # Meshes that never need clipping keep only their triangle size on the host.
+            viewer.log_geo("/test/box", newton.GeoType.BOX, (0.5, 0.5, 0.5), 0.0, True)
+            render()
+            box = viewer.objects["/test/box"]
+            self.assertIsNotNone(box._local_size)
+            self.assertIsNone(box._host_triangles)
+
             # A small mesh measured once is not read back again when its points change.
-            mesh = viewer.objects["/test/quad"]
-            measured_version = mesh._host_triangles_version
-            for offset in (0.1, 0.2):
-                points = [(x, y, z + offset) for x, y, z in quad]
-                viewer.log_mesh("/test/quad", wp.array(points, dtype=wp.vec3, device=device), indices, hidden=True)
-                log_ground([(0.0, 0.0, 0.0)], 1.0)
-                render()
-            self.assertEqual(mesh._host_triangles_version, measured_version)
+            with mock.patch.object(
+                opengl.MeshGL,
+                "_read_positions_and_triangles",
+                autospec=True,
+                side_effect=opengl.MeshGL._read_positions_and_triangles,
+            ) as read_back:
+                for offset in (0.1, 0.2):
+                    points = [(x, y, z + offset) for x, y, z in quad]
+                    viewer.log_mesh("/test/quad", wp.array(points, dtype=wp.vec3, device=device), indices, hidden=True)
+                    log_ground([(0.0, 0.0, 0.0)], 1.0)
+                    render()
+            read_back.assert_not_called()
         finally:
             viewer.close()
 
