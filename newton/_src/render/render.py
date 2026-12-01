@@ -329,7 +329,10 @@ def create_kernel(
                 if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_colors.shape[0]:
                     albedo_color = srgb_to_linear_wp(triangle_colors[closest_hit.face_idx])
 
-            if wp.static(config.enable_textures) and closest_hit.shape_index < raytrace.MAX_SHAPE_ID:
+            if (
+                wp.static(config.enable_textures and state.has_shape_textures)
+                and closest_hit.shape_index < raytrace.MAX_SHAPE_ID
+            ):
                 texture_index = shape_texture_ids[closest_hit.shape_index]
                 if texture_index > -1:
                     tex_color = sample_texture(

@@ -162,7 +162,7 @@ Python decisions recorded during capture.
   repeating cycle of updates.
 - Recapture after changing a recorded value such as ``dt``, a launch dimension,
   a buffer address, or a Python-side collision schedule.
-- For in-place model edits, use :meth:`Model.get_attribute_update_flags` to
+- For in-place model edits, use :meth:`Model.get_attribute_notify_flags` to
   find the flags for :meth:`~solvers.SolverBase.notify_model_changed`. The
   experimental :meth:`~solvers.SolverBase.is_notify_model_changed_graphable`
   query checks whether the notification can run inside capture. If you update

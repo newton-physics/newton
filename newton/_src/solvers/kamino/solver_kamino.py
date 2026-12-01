@@ -1614,7 +1614,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="fk_actuation_flag",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 assignment=Model.AttributeAssignment.MODEL,
                 frequency=Model.AttributeFrequency.JOINT,
                 dtype=wp.int32,

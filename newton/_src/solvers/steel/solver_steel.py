@@ -37,6 +37,15 @@ from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from . import contact_compliance as _contact_compliance
 from ._testing import current_kernel_overrides
+from .contact_angular_friction import (
+    accumulate_free_rigid_angular_wrenches,
+    configure_free_rigid_angular_friction,
+    free_rigid_angular_friction_gs_sources,
+    free_rigid_angular_rows_supported,
+    launch_free_rigid_angular_friction_rows,
+    refresh_free_rigid_angular_friction,
+    validate_free_rigid_angular_friction,
+)
 from .contact_torsion import (
     configure_contact_torsion,
     prepare_torsion_rows,
@@ -55,6 +64,7 @@ from .kernels import (
     MF_META_ROW_TYPE_BITS,
     MF_META_ROW_TYPE_MASK,
     PGS_CONSTRAINT_TYPE_CONTACT,
+    PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
     PGS_CONSTRAINT_TYPE_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_FRICTION,
     PGS_CONSTRAINT_TYPE_JOINT_LIMIT,
@@ -614,13 +624,6 @@ def _finalize_constraint_status(
             lost = True
     if lost:
         overflow[slot] = True
-
-
-@wp.kernel
-def _count_constraint_overflow(overflow: wp.array[wp.bool], count: wp.array[int]):
-    """Count the flagged status entries into ``count[0]``, which starts at zero."""
-    if overflow[wp.tid()]:
-        wp.atomic_add(count, 0, 1)
 
 
 @wp.kernel
@@ -1564,8 +1567,29 @@ class SolverSteel(SolverBase, CouplingInterface):
       regularization, warm start from the previous step's impulses, velocity-only
       iterations and gap gates for speculative contacts are configured on the
       constructor. Experimental contact torsion (per-shape ``steel:min_torsional_patch_radius``)
-      adds a load-bounded spin-friction row per contact group, and experimental implicit
+      adds a load-bounded spin-friction row per contact group. Experimental rolling and spin
+      friction rows for free-body contacts follow the shapes'
+      :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode` (see below), and experimental implicit
       compliance of hydroelastic contacts is opt-in (``contact_compliance``).
+
+      The free-body angular rows act on contacts between free bodies, and of free bodies with static
+      or kinematic geometry. A contact gets a row when either shape's :class:`~newton.ShapeFrictionMode`
+      enables its component: torsional friction adds a spin row about the normal bounded by
+      :attr:`~newton.Model.shape_material_mu_torsional` [m] times the normal load, and rolling friction
+      a rolling pair bounded by :attr:`~newton.Model.shape_material_mu_rolling` [m]. Each coefficient is
+      the larger of the two shapes' values, times ``contact_friction_scale``. Under friction patches,
+      contacts share a patch only if their angular coefficients match. A contact with angular rows takes
+      up to 6 free-body rows instead of 3; raise ``free_body_constraint_max`` if
+      :attr:`constraint_overflow` reports dropped rows. The rows need a CUDA device,
+      ``solve_mode="serial"`` with ``articulated_contact_response="immediate"``,
+      ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"`` and no contact compliance; otherwise
+      free-body contacts keep sliding friction. Construction warns about rolling friction on shapes that
+      get no rolling pair: all of them under unsupported options, else those on articulated bodies. The
+      solver decides at construction whether to build the rows, so a solver built without them must be
+      rebuilt to gain them. On a solver with the rows, construction and an eager ``SHAPE_PROPERTIES``
+      notification raise :class:`ValueError` for a mode outside :class:`~newton.ShapeFrictionMode`, or for
+      a coefficient that a mode enables if it is negative or non-finite, or not finite in float32 once
+      scaled.
     - Kinematic bodies (:attr:`~newton.BodyFlags.KINEMATIC`) and heterogeneous worlds. A body
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
@@ -1629,8 +1653,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     per world plus a final entry for global (world ``-1``) articulations. It also records
     contact-buffer overflow and contacts dropped by global contact reduction. The flags persist
     until :meth:`reset`. Read the flags in a device kernel (for example an RL termination term)
-    or call :meth:`check_constraint_capacity` outside graph capture; with
-    ``raise_constraint_overflow`` a later eager :meth:`step` raises once a world is flagged.
+    or call :meth:`check_constraint_capacity` outside graph capture.
 
     Global articulations are solved together with world 0. A kinematic global free body
     (for example a moving platform) contacts the bodies of every world.
@@ -1785,7 +1808,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     free_body_constraint_max = _ConstructionOption()
     propagation_constraint_max = _ConstructionOption()
     warn_constraint_overflow = _StepOption(lambda name, value: bool(value))
-    raise_constraint_overflow = _StepOption(lambda name, value: bool(value))
     row_watermark = _ConstructionOption()
     drive_mode = _ConstructionOption()
     fuse_joint_velocity_limits = _ConstructionOption()
@@ -1892,7 +1914,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="rigid_body_angular_damping",
-                update_flags=ModelFlags.NONE,
+                notify_flags=ModelFlags.NONE,
                 namespace=_ATTRIBUTE_NAMESPACE,
                 frequency=Model.AttributeFrequency.BODY,
                 assignment=Model.AttributeAssignment.MODEL,
@@ -1904,7 +1926,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="rigid_body_linear_damping",
-                update_flags=ModelFlags.NONE,
+                notify_flags=ModelFlags.NONE,
                 namespace=_ATTRIBUTE_NAMESPACE,
                 frequency=Model.AttributeFrequency.BODY,
                 assignment=Model.AttributeAssignment.MODEL,
@@ -1916,7 +1938,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="rigid_body_max_linear_velocity",
-                update_flags=ModelFlags.NONE,
+                notify_flags=ModelFlags.NONE,
                 namespace=_ATTRIBUTE_NAMESPACE,
                 frequency=Model.AttributeFrequency.BODY,
                 assignment=Model.AttributeAssignment.MODEL,
@@ -1928,7 +1950,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="rigid_body_max_angular_velocity",
-                update_flags=ModelFlags.NONE,
+                notify_flags=ModelFlags.NONE,
                 namespace=_ATTRIBUTE_NAMESPACE,
                 frequency=Model.AttributeFrequency.BODY,
                 assignment=Model.AttributeAssignment.MODEL,
@@ -1952,7 +1974,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="rigid_body_max_depenetration_velocity",
-                update_flags=ModelFlags.NONE,
+                notify_flags=ModelFlags.NONE,
                 namespace=_ATTRIBUTE_NAMESPACE,
                 frequency=Model.AttributeFrequency.BODY,
                 assignment=Model.AttributeAssignment.MODEL,
@@ -1964,7 +1986,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="joint_friction_load_coefficient",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 namespace=_ATTRIBUTE_NAMESPACE,
                 frequency=Model.AttributeFrequency.JOINT_DOF,
                 assignment=Model.AttributeAssignment.MODEL,
@@ -1993,7 +2015,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         free_body_constraint_max: int = 512,
         propagation_constraint_max: int | None = None,
         warn_constraint_overflow: bool = True,
-        raise_constraint_overflow: bool = False,
         row_watermark: bool = False,
         drive_mode: Literal["augmented", "rows"] = "augmented",
         fuse_joint_velocity_limits: bool = True,
@@ -2189,21 +2210,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 compatible with CUDA graph capture. The host contact torsion preparation
                 emits its overflow warning as a :class:`~newton.NewtonWarning`
                 through :mod:`warnings` instead.
-            raise_constraint_overflow: Raise :class:`RuntimeError` from :meth:`step`, before it
-                launches any work, once an eager step has flagged a world in
-                :attr:`constraint_overflow`; the error names the capacity to raise. Off by default,
-                so the check adds no host copy or device wait to :meth:`step`; dropped rows are
-                then reported by :attr:`constraint_overflow` and :meth:`check_constraint_capacity`.
-                When on, an eager step with no unread sample counts the flagged entries after its
-                work and copies the count to pinned host memory without waiting. A later eager step
-                reads it once the device has finished that step; a nonzero count is confirmed on the
-                live status, which synchronizes the device. The raise therefore comes at the first
-                eager step after the device finishes a sampled step at or after the loss; how many
-                steps later depends on how far the host runs ahead of the device. After a raise, each
-                eager step re-checks the live status, synchronizing, and raises until a
-                :meth:`reset` clears the flagged worlds; a captured reset clears them when its graph
-                replays. Captured steps do not check: call
-                :meth:`check_constraint_capacity` after replays.
             row_watermark: Accumulate the high-water marks of the per-world row counts of
                 every row family and of the contact count on the device in every step,
                 including captured ones; read them with :meth:`constraint_row_watermarks`.
@@ -2736,7 +2742,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         if model.device.is_cuda and self._free_body_constraint_max - 1 > max_free_parent:
             raise ValueError(f"free_body_constraint_max must be at most {max_free_parent + 1} on CUDA")
         self.warn_constraint_overflow = warn_constraint_overflow
-        self.raise_constraint_overflow = raise_constraint_overflow
         self._row_watermark = bool(row_watermark)
         self._row_watermarks = (
             wp.zeros(ROW_WATERMARK_CONTACT_SLOT + 1, dtype=wp.int32, device=model.device)
@@ -2810,20 +2815,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stacklevel=2,
             )
         configure_contact_torsion(self)
-        torsion_radius = self._contact_torsion_shape_radius
-        if model.shape_count and model.shape_material_friction_mode is not None:
-            modes = model.shape_material_friction_mode.numpy()
-            radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
-            limits = []
-            if np.any(modes & FRICTION_ROLLING_BIT):
-                limits.append("does not support rolling friction")
-            if np.any((modes & FRICTION_TORSIONAL_BIT != 0) & (radii <= 0.0)):
-                limits.append(
-                    "applies torsional friction only to contacts of shapes with a positive "
-                    "steel:min_torsional_patch_radius"
-                )
-            if limits:
-                warnings.warn(f"SolverSteel {' and '.join(limits)}.", NewtonWarning, stacklevel=2)
         self._nesterov_momentum = bool(nesterov_momentum)
         if self._nesterov_momentum and (
             articulated_contact_response != "immediate" or self._row_schedule != "interleaved"
@@ -3010,6 +3001,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Kinematic bodies and moving mesh surfaces both enter contact rows as target velocities.
         self._has_contact_target_velocity = self._has_prescribed_response or self._has_surface_velocity
         self._compute_articulation_metadata(model)
+        configure_free_rigid_angular_friction(self, model)
+        self._warn_unsupported_friction_modes(model)
         self._init_joint_friction(model)
         if self._enable_joint_friction:
             self._validate_joint_friction()
@@ -3221,6 +3214,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._shape_mu_invalid_world = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         self._shape_friction_rejected = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
         self._shape_restitution = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
+        # Free-rigid angular coefficients, clamped; the kernels read them only when the rows are enabled.
+        self._free_rigid_mu_torsional = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
+        self._free_rigid_mu_rolling = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
         self._refresh_shape_materials()
         self._validate_shape_friction()
 
@@ -3293,16 +3289,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._fk_id_next_state_token = 1
         # Worlds whose step read invalid joint friction; allocated after the step's buffers to keep their layout.
         self._joint_friction_invalid = wp.zeros(int(model.world_count) + 1, dtype=wp.bool, device=model.device)
-        # Kinds of loss latched with constraint_overflow, and the flagged count an eager step copies to the host.
+        # Kinds of loss latched with constraint_overflow; check_constraint_capacity() names their capacities.
         self._overflow_causes = wp.zeros(
             (int(model.world_count) + 1, _OVERFLOW_CAUSE_COUNT), dtype=wp.int32, device=model.device
         )
-        self._overflow_report = wp.zeros(1, dtype=wp.int32, device=model.device)
-        self._overflow_report_host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=model.device.is_cuda)
-        self._overflow_report_event = wp.Event(model.device) if model.device.is_cuda else None
-        # A recorded count not yet read, and a loss already raised that later steps re-check on the live status.
-        self._overflow_report_pending = False
-        self._overflow_raised = False
         # Allocated by the first snapshot_constraint_status(): device copies, host copies and the snapshot's event.
         self._status_snapshot = None
         self._status_snapshot_host = None
@@ -3336,6 +3326,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
+        refresh_free_rigid_angular_friction(self)
 
     def _validate_shape_friction(self) -> None:
         """Raise if the last material refresh found a scaled friction coefficient that is not finite."""
@@ -3547,7 +3538,11 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
-        raises :class:`ValueError` for invalid values, after applying every other update. With loop-closing
+        raises :class:`ValueError` for invalid values, after applying every other update. Likewise, on a
+        solver constructed with free-body angular rows, an eager shape notification reads the friction modes and the
+        torsional and rolling coefficients they enable on the host and raises :class:`ValueError` for a mode outside
+        :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
+        this check. With loop-closing
         REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
         DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
         Steel spring, an eager joint DOF or DOF force notification also reads
@@ -3654,6 +3649,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._warn_ignored_revolute_loop_inputs(stacklevel=3)
             if flags & dof_force:
                 self._warn_ignored_spring_stiffness(stacklevel=3)
+        if flags & ModelFlags.SHAPE_PROPERTIES and not self.model.device.is_capturing:
+            validate_free_rigid_angular_friction(self)
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -3675,6 +3672,36 @@ class SolverSteel(SolverBase, CouplingInterface):
             # Sparse mass factors check restitution support on the host.
             flags |= ModelFlags.SHAPE_PROPERTIES
         return int(flags)
+
+    def _warn_unsupported_friction_modes(self, model) -> None:
+        """Warn once, in one message, for the friction components this configuration leaves as sliding friction."""
+        if not model.shape_count or model.shape_material_friction_mode is None:
+            return
+        rows = self._free_rigid_angular_rows
+        modes = model.shape_material_friction_mode.numpy()
+        torsion_radius = self._contact_torsion_shape_radius
+        radii = torsion_radius.numpy() if torsion_radius is not None else np.zeros(model.shape_count)
+        missing = ((modes & FRICTION_TORSIONAL_BIT) != 0) & (radii <= 0.0)
+        rolling = (modes & FRICTION_ROLLING_BIT) != 0
+        if rows:
+            # The free-body angular rows cover the shapes whose contacts take the free-body route.
+            shape_body = model.shape_body.numpy()
+            route = self._free_rigid_route_body.numpy()
+            articulated = (shape_body >= 0) & (route[np.maximum(shape_body, 0)] == 0)
+            missing &= articulated
+            rolling &= articulated
+        limits = []
+        if np.any(rolling):
+            where = "on articulated contacts" if free_rigid_angular_rows_supported(self) else "in this configuration"
+            limits.append(f"does not support rolling friction {where}")
+        if np.any(missing):
+            limits.append(
+                "applies torsional friction to articulated contacts only for shapes with a positive "
+                "steel:min_torsional_patch_radius"
+            )
+        if limits:
+            message = f"SolverSteel {' and '.join(limits)}; the other contacts of those shapes use sliding friction."
+            warnings.warn(message, NewtonWarning, stacklevel=3)
 
     def _validate_joint_friction(self) -> None:
         """Reject joint friction the per-DOF friction rows cannot represent."""
@@ -3910,10 +3937,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
-        if world_mask is None and not self.model.device.is_capturing:
-            # A masked or captured reset keeps both: the live status decides whether a later step still raises.
-            self._overflow_report_pending = False
-            self._overflow_raised = False
         if self._friction_anchors_enabled:
             self._friction_patches.reset(world_mask, int(self.model.world_count))
         self._clear_warmstart_history(world_mask)
@@ -5382,16 +5405,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         They solve hard contacts with point friction or persistent friction patches (one
         normal row per contact and two tangent rows per point contact or surviving patch
         anchor, the patch load pooled over the region's linked normal rows), so the
-        propagation responses, the other friction modes, contact torsion, contact compliance,
-        warm start, regularization, velocity-only iterations, a friction gap threshold and late
-        friction (``contact_friction_position_iterations``) keep the dense path, and so does enabled
-        restitution when a shape has a positive restitution coefficient (with all coefficients zero
-        it does not).
+        propagation responses, the other friction modes, contact torsion, free-body angular
+        friction rows, contact compliance, warm start, regularization, velocity-only iterations,
+        a friction gap threshold and late friction (``contact_friction_position_iterations``)
+        keep the dense path, and so does enabled restitution when a shape has a positive
+        restitution coefficient (with all coefficients zero it does not).
         """
         if (
             self._articulated_contact_response != "immediate"
             or self._friction_mode != "fixed_normal"
             or self._contact_torsion_enabled
+            or self._free_rigid_angular_rows
             or self._contact_compliance
             or self._contact_warmstart
             or self._regularization_enabled
@@ -5490,6 +5514,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._enable_joint_friction
             # The factor-coordinate solve owns no torsion rows.
             and not self._contact_torsion_enabled
+            and not self._free_rigid_angular_rows
         )
         # Patches allocate one tangent pair per surviving anchor, so their rows are not uniform triples.
         self._factor_coordinate_contact_triples = bool(
@@ -5728,8 +5753,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._contact_warmstart
             and not self._preelim_active
             and self._local_solve_max_rows > 0
-            # The local owners do not solve torsion rows.
+            # The local owners do not solve torsion or free-rigid angular rows.
             and not self._contact_torsion_enabled
+            and not self._free_rigid_angular_rows
             # Nor do they add the compliant residual term, and they rebuild the diagonal that compliance replaces.
             and not self._contact_compliance
             and not self._nesterov_momentum
@@ -6837,6 +6863,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 skip_local_internal_worlds=self._local_internal_fast_path,
                 joint_friction=bool(self._joint_friction_warp_kernels),
                 contact_compliance=self._contact_compliance,
+                free_rigid_angular_friction=self._free_rigid_angular_rows,
                 pair_cache=self._mfgs_pair_cache,
                 stream_mf_lambda=self._mfgs_stream_mf_lambda,
                 torsion_links=self._mfgs_torsion_links,
@@ -7493,11 +7520,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
             else None
         )
-        report = (
-            self._raise_constraint_overflow and self.model.articulation_count > 0 and not self.model.device.is_capturing
-        )
-        if report:
-            self._raise_reported_overflow()
         try:
             self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
         except BaseException:
@@ -7522,60 +7544,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if observables is not None and observables.is_requested(self.ObservableKind.BODY_AWAKE):
             self._copy_body_awake(observables)
-        if report:
-            self._record_overflow_report()
         return state_out
-
-    def _record_overflow_report(self) -> None:
-        """Count the flagged status entries after an eager step into host memory, unless an earlier count is unread."""
-        if self._overflow_report_pending or self._overflow_raised:
-            return
-        device = self.model.device
-        self._overflow_report.zero_()
-        wp.launch(
-            _count_constraint_overflow,
-            dim=self.constraint_overflow.shape[0],
-            inputs=[self.constraint_overflow],
-            outputs=[self._overflow_report],
-            device=device,
-        )
-        # An asynchronous copy into pinned memory, read once the event shows the step finished.
-        wp.copy(self._overflow_report_host, self._overflow_report)
-        if self._overflow_report_event is not None:
-            wp.get_stream(device).record_event(self._overflow_report_event)
-        self._overflow_report_pending = True
-
-    def _raise_reported_overflow(self) -> None:
-        """Raise if the recorded count, once its step has finished on the device, or an earlier raise reports a loss."""
-        if not self._overflow_raised:
-            event = self._overflow_report_event
-            if not self._overflow_report_pending or (event is not None and not event.is_complete):
-                return
-            self._overflow_report_pending = False
-            if not self._overflow_report_host.numpy()[0]:
-                return
-        # A reset replayed in a graph since can have cleared the flags; confirm on the live status.
-        flagged = int(np.count_nonzero(self.constraint_overflow.numpy()))
-        self._overflow_raised = flagged > 0
-        if not flagged:
-            return
-        causes = self._overflow_causes.numpy()[self.constraint_overflow.numpy()].any(axis=0)
-        remedies = [
-            remedy
-            for cause, remedy in (
-                (_OVERFLOW_CAUSE_DENSE, "raise articulation_constraint_max"),
-                (_OVERFLOW_CAUSE_FREE_BODY, "raise free_body_constraint_max"),
-                (_OVERFLOW_CAUSE_PROPAGATION, "raise propagation_constraint_max"),
-                (_OVERFLOW_CAUSE_CONTACTS, "raise the collision pipeline's rigid_contact_max"),
-                (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
-                (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
-            )
-            if causes[cause]
-        ] or ["raise articulation_constraint_max, free_body_constraint_max or propagation_constraint_max"]
-        raise RuntimeError(
-            f"SolverSteel dropped contacts or constraint rows since the last reset (flagged worlds: {flagged}); "
-            f"{', '.join(remedies)}, or pass raise_constraint_overflow=False to keep stepping."
-        )
 
     def _advance(
         self,
@@ -8140,6 +8109,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[contact_wrench, dense_slot_contact, propagation_slot_contact],
                 device=model.device,
             )
+            if self._free_rigid_angular_rows:
+                accumulate_free_rigid_angular_wrenches(self, contacts, rigid_contact_max, inv_dt, contact_wrench)
             spin_families = []
             if self._contact_torsion_enabled:
                 spin_families.append(
@@ -8858,6 +8829,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             where = f"worlds {worlds[:16].tolist()} ({worlds.size} invalid worlds)"
             if global_flagged:
                 where += " and global (world -1) articulations"
+            causes = arrays["overflow_causes"].numpy()[flags].any(axis=0)
+            remedies = [
+                remedy
+                for cause, remedy in (
+                    (_OVERFLOW_CAUSE_DENSE, "raise articulation_constraint_max"),
+                    (_OVERFLOW_CAUSE_FREE_BODY, "raise free_body_constraint_max"),
+                    (_OVERFLOW_CAUSE_PROPAGATION, "raise propagation_constraint_max"),
+                    (_OVERFLOW_CAUSE_CONTACTS, "raise the collision pipeline's rigid_contact_max"),
+                    (_OVERFLOW_CAUSE_REDUCTION, "enlarge the collision pipeline's contact-reduction buffers"),
+                    (_OVERFLOW_CAUSE_CROSS_WORLD, "add bodies that touch several worlds to every world"),
+                )
+                if causes[cause]
+            ] or ["raise the row capacities"]
             raise RuntimeError(
                 f"Steel dropped contacts or constraint rows in {where} (capacity exceeded, or "
                 "contacts that cannot be solved per world). Rows beyond articulation_constraint_max, "
@@ -8866,7 +8850,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "dropped by contact reduction, need larger capacities. Contacts that couple a dynamic "
                 "global body, or a kinematic global articulation with joints, with another world cannot "
                 "be solved per world at any capacity and need a different scene layout. Reset the "
-                "affected worlds before accepting transitions."
+                f"affected worlds before accepting transitions. For the flagged worlds: {', '.join(remedies)}."
             )
 
     def _status_sources(self) -> dict[str, wp.array]:
@@ -8877,6 +8861,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             "shape_friction_invalid": self._shape_mu_invalid,
             "shape_friction_rejected": self._shape_friction_rejected,
             "constraint_overflow": self.constraint_overflow,
+            "overflow_causes": self._overflow_causes,
         }
         if self._device_torsion is not None:
             sources["torsion"] = self._device_torsion.work.status
@@ -10596,6 +10581,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     contact_gap_limit=self._contact_gap_limit,
                     friction_gap_limit=self._friction_gap,
                     frozen_bodies=frozen_bodies,
+                    angular_mu=(self._free_rigid_mu_torsional, self._free_rigid_mu_rolling, self._free_rigid_route_body)
+                    if self._free_rigid_angular_rows
+                    else None,
                     recovery_phi=recovery_phi,
                     dt=dt,
                 )
@@ -10631,6 +10619,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._contact_gap_limit,
                     self._friction_gap,
                     self._friction_patches.view,
+                    int(self._free_rigid_angular_rows),
+                    model.shape_material_friction_mode,
+                    self._free_rigid_mu_torsional,
+                    self._free_rigid_mu_rolling,
                     int(self._ordered_rows),
                     self._contact_torsion_shape_radius if self._propagation_torsion_rows else self._no_torsion_radius,
                     int(self._propagation_torsion_rows),
@@ -10855,6 +10847,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
+                if self._free_rigid_angular_rows:
+                    launch_free_rigid_angular_friction_rows(self, state_aug, contacts, contact_build_threads)
                 wp.launch(
                     finalize_mf_constraint_counts,
                     dim=self._world_count,
@@ -15851,6 +15845,7 @@ def _get_pgs_solve_mf_gs_kernel(
     skip_local_internal_worlds: bool = False,
     joint_friction: bool = False,
     contact_compliance: bool = False,
+    free_rigid_angular_friction: bool = False,
     row_phase: int | None = None,
     pair_cache: bool = False,
     stream_mf_lambda: bool = False,
@@ -15930,7 +15925,12 @@ def _get_pgs_solve_mf_gs_kernel(
             (``enable_joint_friction``).
         contact_compliance: Add ``gamma * lambda`` to every contact-normal residual in each
             sweep (``contact_compliance``); ``gamma`` is zero on rigid rows.
+        free_rigid_angular_friction: Solve the rolling pair and spin row that follow free-body
+            contacts' sliding pairs (a shape mode with torsional or rolling friction); requires
+            ``"fixed_normal"`` and no factor coordinates.
     """
+    if free_rigid_angular_friction and (friction_mode != "fixed_normal" or factor_coordinates):
+        raise ValueError("free-rigid angular friction rows require the fixed-normal free-body solve")
     if fuse_vel_limits and not has_drive_rows:
         raise ValueError("fuse_vel_limits requires has_drive_rows")
     if row_phase is not None and not row_phases:
@@ -16325,6 +16325,11 @@ def _get_pgs_solve_mf_gs_kernel(
         dense_friction_denominator_guard = ""
         mf_friction_denominator_guard = ""
 
+    mf_angular_skip, mf_angular_radius, mf_angular_update = "", "", ""
+    if free_rigid_angular_friction:
+        mf_angular_skip, mf_angular_radius, mf_angular_update = free_rigid_angular_friction_gs_sources()
+        mf_friction_denominator_guard += f" && mf_rt != {int(PGS_CONSTRAINT_TYPE_CONTACT_ROLLING)}"
+
     # The pair solve at a contact's first friction row also writes the second, so the sweep skips that row.
     dense_second_friction_skip = (
         f"            if (row_type == {friction_type} && i != ((s_meta_dense[i] >> {type_bits}) - 1) + 1) continue;"
@@ -16574,9 +16579,9 @@ def _get_pgs_solve_mf_gs_kernel(
                 __syncwarp();
                 continue;
             }}
-            if (mf_rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && i != mf_par + 1) continue;
+            if (mf_rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && i != mf_par + 1) continue;{mf_angular_skip}
             if (mf_diag <= 0.0f{mf_friction_denominator_guard}) continue;
-{mf_friction_radius}
+{mf_friction_radius}{mf_angular_radius}
 
             float my_sum = 0.0f;
             if (lane < 6 && dof_a >= 0) my_sum = cur_Ja * s_v[dof_a + lane];
@@ -16595,7 +16600,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 if (new_impulse < 0.0f) new_impulse = 0.0f;
             }} else if (mf_rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)}) {{
 {mf_friction_update}
-            }}
+            }}{mf_angular_update}
             float delta_impulse = new_impulse - old_impulse;
             __syncwarp();
             s_lam_mf[i] = new_impulse;
@@ -16756,6 +16761,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 factor_coordinates,
                 joint_friction,
                 contact_compliance,
+                free_rigid_angular_friction,
                 row_phase,
                 pair_cache,
                 torsion_links,
@@ -16907,6 +16913,7 @@ def _get_pgs_solve_mf_gs_kernel(
         factor_coordinates,
         joint_friction,
         contact_compliance,
+        free_rigid_angular_friction,
         row_phase,
         pair_cache,
         torsion_links,
@@ -16931,6 +16938,7 @@ def _mf_gs_kernel_name(
     factor_coordinates: bool,
     joint_friction: bool,
     contact_compliance: bool,
+    free_rigid_angular_friction: bool = False,
     row_phase: int | None = None,
     pair_cache: bool = False,
     torsion_links: bool = False,
@@ -16949,6 +16957,7 @@ def _mf_gs_kernel_name(
         f"{'_factor' if factor_coordinates else ''}"
         f"{'_jfric' if joint_friction else ''}"
         f"{'_compliance' if contact_compliance else ''}"
+        f"{'_free_rigid_angular' if free_rigid_angular_friction else ''}"
         f"{'_momentum' if nesterov_momentum else ''}"
     )
 

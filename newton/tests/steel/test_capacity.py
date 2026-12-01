@@ -327,113 +327,19 @@ def test_default_capacity_keeps_every_pad_contact(test, device):
     np.testing.assert_array_equal(solver._constraint_count.numpy(), [216, 216])
 
 
-def test_explicit_capacity_drops_rows_and_raises(test, device):
-    """Keep an explicit capacity, drop the rows beyond it and raise from the next step until reset."""
+def test_explicit_capacity_drops_rows_and_names_it(test, device):
+    """Keep an explicit capacity, drop the rows beyond it and name that capacity in the check until reset."""
     model, pipeline, contacts = _pad_slider(device)
-    solver = SolverSteel(
-        model, articulation_constraint_max=32, warn_constraint_overflow=False, raise_constraint_overflow=True
-    )
+    solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
     test.assertEqual(solver.articulation_constraint_max, 32)
     states = (model.state(), model.state())
     _step(solver, model, pipeline, contacts, states)
     test.assertTrue(solver.constraint_overflow.numpy()[0])
     test.assertLessEqual(int(solver._constraint_count.numpy()[0]), 32)
-    joint_qd = states[1].joint_qd.numpy()
-    states[1].joint_qd.fill_(7.0)
-    for _ in range(2):
-        with test.assertRaisesRegex(RuntimeError, r"; raise articulation_constraint_max, or pass raise_constraint"):
-            _step(solver, model, pipeline, contacts, states)
-    # The raising steps launched no work.
-    np.testing.assert_array_equal(states[1].joint_qd.numpy(), np.full_like(joint_qd, 7.0))
-    with test.assertRaisesRegex(RuntimeError, "capacity"):
+    with test.assertRaisesRegex(RuntimeError, r"For the flagged worlds: raise articulation_constraint_max\.$"):
         solver.check_constraint_capacity()
     solver.reset(states[0])
-    _step(solver, model, pipeline, contacts, states)
-
-
-def test_overflow_raise_is_opt_in(test, device):
-    """Step on with rows dropped by default, and raise once raise_constraint_overflow is switched on."""
-    model, pipeline, contacts = _pad_slider(device)
-    solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
-    states = (model.state(), model.state())
-    _step(solver, model, pipeline, contacts, states, steps=3)
-    test.assertTrue(solver.constraint_overflow.numpy()[0])
-    with test.assertRaisesRegex(RuntimeError, "capacity"):
-        solver.check_constraint_capacity()
-    solver.raise_constraint_overflow = True
-    _step(solver, model, pipeline, contacts, states)
-    with test.assertRaisesRegex(RuntimeError, "articulation_constraint_max"):
-        _step(solver, model, pipeline, contacts, states)
-
-
-def test_overflow_raise_keeps_graph_capture(test, device):
-    """Capture steps with the overflow raise on; replays report through the check and the eager step after one."""
-    for capacity in (None, 32):
-        model, pipeline, contacts = _pad_slider(device)
-        solver = SolverSteel(
-            model, articulation_constraint_max=capacity, warn_constraint_overflow=False, raise_constraint_overflow=True
-        )
-        states = (model.state(), model.state())
-        # First use inside the capture: no eager step ran before.
-        with wp.ScopedCapture(device) as capture:
-            pipeline.collide(states[0], contacts)
-            solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
-        for _ in range(3):
-            wp.capture_launch(capture.graph)
-        wp.synchronize_device(device)
-        test.assertTrue(np.isfinite(states[1].joint_qd.numpy()).all())
-        if capacity is None:
-            solver.check_constraint_capacity()
-            _step(solver, model, pipeline, contacts, states, steps=2)
-            continue
-        with test.assertRaisesRegex(RuntimeError, "capacity"):
-            solver.check_constraint_capacity()
-        # The first eager step copies the status the replays latched; the next one raises.
-        _step(solver, model, pipeline, contacts, states)
-        with test.assertRaisesRegex(RuntimeError, "articulation_constraint_max"):
-            _step(solver, model, pipeline, contacts, states)
-
-
-class _LaggingEvent:
-    """Complete two eager steps after being recorded, like a device that runs behind the host."""
-
-    def __init__(self):
-        self.clock = 0
-        self.recorded = None
-
-    @property
-    def is_complete(self):
-        return self.recorded is not None and self.clock - self.recorded >= 2
-
-
-def test_overflow_raise_reads_every_sample_while_the_host_runs_ahead(test, device):
-    """Keep the recorded sample until its step finishes, so a lagging device still raises a few steps later."""
-    model, pipeline, contacts = _pad_slider(device)
-    solver = SolverSteel(
-        model, articulation_constraint_max=32, warn_constraint_overflow=False, raise_constraint_overflow=True
-    )
-    event = _LaggingEvent()
-    solver._overflow_report_event = event
-    record_event = wp.Stream.record_event
-
-    def record(stream, target=None):
-        if target is event:
-            event.recorded = event.clock
-            return event
-        return record_event(stream, target)
-
-    states = (model.state(), model.state())
-    raised_at = None
-    with unittest.mock.patch.object(wp.Stream, "record_event", record):
-        for step in range(10):
-            try:
-                _step(solver, model, pipeline, contacts, states)
-            except RuntimeError as error:
-                test.assertIn("articulation_constraint_max", str(error))
-                raised_at = step
-                break
-            event.clock += 1
-    test.assertEqual(raised_at, 2)
+    solver.check_constraint_capacity()
 
 
 def test_auto_capacity_counts_joint_rows(test, device):
@@ -477,31 +383,6 @@ def test_auto_capacity_counts_dense_self_contacts_under_propagation(test, device
     test.assertEqual(SolverSteel(model, articulated_contact_response="propagation").articulation_constraint_max, 150)
     moved = SolverSteel(model, articulated_contact_response="propagation", propagation_same_articulation_rows=True)
     test.assertEqual(moved.articulation_constraint_max, 32)
-
-
-def test_overflow_raise_survives_masked_resets_of_other_worlds(test, device):
-    """Keep raising, with the flagged world's remedy, while every step first resets only another world."""
-    model, pipeline, contacts = _pad_slider(device, lifted_worlds=1)
-    solver = SolverSteel(
-        model, articulation_constraint_max=32, warn_constraint_overflow=False, raise_constraint_overflow=True
-    )
-    states = (model.state(), model.state())
-    other_world = wp.array([False, True, False], dtype=wp.bool, device=device)
-    raised_at = None
-    for step in range(6):
-        solver.reset(states[0], other_world)
-        try:
-            _step(solver, model, pipeline, contacts, states)
-        except RuntimeError as error:
-            test.assertIn("raise articulation_constraint_max, or pass", str(error))
-            raised_at = step
-            break
-    test.assertEqual(raised_at, 1)
-    # Later steps keep raising after another masked reset.
-    solver.reset(states[0], other_world)
-    with test.assertRaisesRegex(RuntimeError, "raise articulation_constraint_max, or pass"):
-        _step(solver, model, pipeline, contacts, states)
-    np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, False, False])
 
 
 def test_auto_capacity_follows_the_contact_response(test, device):
@@ -613,32 +494,8 @@ def test_auto_capacity_counts_contacts_in_their_solve_world(test, device):
             test.assertEqual(int(solver._constraint_count.numpy()[plate_world]), 36)
 
 
-def test_overflow_raise_waits_for_a_captured_reset(test, device):
-    """Keep raising until a captured full reset replays, whether the loss was reported or already raised."""
-    model, pipeline, contacts = _pad_slider(device)
-    states = (model.state(), model.state())
-    for raised in (False, True):
-        with test.subTest(raised=raised):
-            solver = SolverSteel(
-                model, articulation_constraint_max=32, warn_constraint_overflow=False, raise_constraint_overflow=True
-            )
-            _step(solver, model, pipeline, contacts, states)
-            if raised:
-                with test.assertRaisesRegex(RuntimeError, "articulation_constraint_max"):
-                    _step(solver, model, pipeline, contacts, states)
-            for _ in range(3):
-                with wp.ScopedCapture(device) as capture:
-                    solver.reset(states[0])
-                joint_qd = states[1].joint_qd.numpy()
-                with test.assertRaisesRegex(RuntimeError, "articulation_constraint_max"):
-                    _step(solver, model, pipeline, contacts, states)
-                np.testing.assert_array_equal(states[1].joint_qd.numpy(), joint_qd)
-            wp.capture_launch(capture.graph)
-            _step(solver, model, pipeline, contacts, states)
-
-
 def test_default_step_reads_nothing_back(test, device):
-    """Copy nothing to the host and never synchronize in clean eager steps by default; the opt-in raise only copies."""
+    """Copy nothing to the host and never synchronize in clean eager steps."""
     core = wp._src.context.runtime.core
     names = ("wp_memcpy_d2h", "wp_cuda_stream_synchronize", "wp_cuda_context_synchronize", "wp_cuda_event_synchronize")
     calls = dict.fromkeys(names, 0)
@@ -656,34 +513,44 @@ def test_default_step_reads_nothing_back(test, device):
 
     model, pipeline, contacts = _pad_slider(device)
     states = (model.state(), model.state())
-    steps = 10
-    for raise_overflow in (False, True):
-        solver = SolverSteel(model, raise_constraint_overflow=raise_overflow)
-        _step(solver, model, pipeline, contacts, states)
-        calls = dict.fromkeys(names, 0)
-        with contextlib.ExitStack() as stack:
-            for name in names:
-                stack.enter_context(unittest.mock.patch.object(core, name, counted(name)))
-            for _ in range(steps):
-                pipeline.collide(states[0], contacts)
-                stepping = True
-                solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
-                stepping = False
-            wp.synchronize_device(device)
-        solver.check_constraint_capacity()
-        copies = calls.pop("wp_memcpy_d2h")
-        test.assertEqual(calls, dict.fromkeys(names[1:], 0))
-        # The opt-in raise copies one count per sample, without waiting for it.
-        if raise_overflow:
-            test.assertIn(copies, range(1, steps + 1))
-        else:
-            test.assertEqual(copies, 0)
+    solver = SolverSteel(model)
+    _step(solver, model, pipeline, contacts, states)
+    with contextlib.ExitStack() as stack:
+        for name in names:
+            stack.enter_context(unittest.mock.patch.object(core, name, counted(name)))
+        for _ in range(10):
+            pipeline.collide(states[0], contacts)
+            stepping = True
+            solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+            stepping = False
+        wp.synchronize_device(device)
+    solver.check_constraint_capacity()
+    test.assertEqual(calls, dict.fromkeys(names, 0))
+
+
+def test_released_solver_keeps_another_capture_valid(test, device):
+    """Release a solver, fresh or after eager steps that dropped rows, while another graph is being captured."""
+    model, pipeline, contacts = _pad_slider(device)
+    states = (model.state(), model.state())
+    for steps in (0, 2):
+        with test.subTest(steps=steps):
+            solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
+            _step(solver, model, pipeline, contacts, states, steps=steps)
+            counter = wp.zeros(1, dtype=int, device=device)
+            with wp.ScopedCapture(device) as capture:
+                counter.fill_(1)
+                reference = weakref.ref(solver)
+                del solver
+                gc.collect()
+                test.assertIsNone(reference())
+                counter.fill_(2)
+            wp.capture_launch(capture.graph)
+            test.assertEqual(int(counter.numpy()[0]), 2)
 
 
 for name, function in (
     ("test_default_capacity_keeps_every_pad_contact", test_default_capacity_keeps_every_pad_contact),
-    ("test_explicit_capacity_drops_rows_and_raises", test_explicit_capacity_drops_rows_and_raises),
-    ("test_overflow_raise_is_opt_in", test_overflow_raise_is_opt_in),
+    ("test_explicit_capacity_drops_rows_and_names_it", test_explicit_capacity_drops_rows_and_names_it),
     ("test_auto_capacity_counts_joint_rows", test_auto_capacity_counts_joint_rows),
     ("test_auto_capacity_follows_the_contact_response", test_auto_capacity_follows_the_contact_response),
     (
@@ -698,36 +565,8 @@ for name, function in (
         "test_auto_capacity_counts_dense_self_contacts_under_propagation",
         test_auto_capacity_counts_dense_self_contacts_under_propagation,
     ),
-    (
-        "test_overflow_raise_survives_masked_resets_of_other_worlds",
-        test_overflow_raise_survives_masked_resets_of_other_worlds,
-    ),
 ):
     add_function_test(TestSteelCapacityStatus, name, function, devices=get_test_devices())
-
-
-add_function_test(
-    TestSteelCapacityStatus,
-    "test_overflow_raise_keeps_graph_capture",
-    test_overflow_raise_keeps_graph_capture,
-    devices=devices,
-)
-
-
-add_function_test(
-    TestSteelCapacityStatus,
-    "test_overflow_raise_reads_every_sample_while_the_host_runs_ahead",
-    test_overflow_raise_reads_every_sample_while_the_host_runs_ahead,
-    devices=devices,
-)
-
-
-add_function_test(
-    TestSteelCapacityStatus,
-    "test_overflow_raise_waits_for_a_captured_reset",
-    test_overflow_raise_waits_for_a_captured_reset,
-    devices=devices,
-)
 
 
 add_function_test(
@@ -892,6 +731,10 @@ def test_allocator_rejects_incomplete_contact_frame(test, device):
             float("inf"),
             _point_friction(device),
             0,
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             None,
@@ -1027,6 +870,10 @@ def _allocate_overflowing_contacts(device, contact_count, row_capacity, propagat
             float("inf"),
             float("inf"),
             _point_friction(device),
+            0,
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -1520,6 +1367,14 @@ add_function_test(
     "test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget",
     test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget,
     devices=get_cuda_test_devices(),
+)
+
+
+add_function_test(
+    TestSteelCapacityStatus,
+    "test_released_solver_keeps_another_capture_valid",
+    test_released_solver_keeps_another_capture_valid,
+    devices=devices,
 )
 
 
