@@ -2455,6 +2455,90 @@ In deterministic mode, the final iso-voxel buffer has a hard fingerprint-safe
 capacity limit that these settings cannot raise. If that limit overflows, reduce
 the SDF resolution or disable deterministic mode.
 
+.. _Rigid Hydroelastic Shapes:
+
+Rigid hydroelastic shapes
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. experimental::
+
+   ``ShapeConfig.hydroelastic_rigid``, :attr:`~newton.ShapeFlags.HYDROELASTIC_RIGID`,
+   ``HydroelasticSDF.Config.rigid_sample_spacing`` and
+   ``HydroelasticSDF.Config.rigid_buffer_fraction`` may change without the
+   normal deprecation period.
+
+A hydroelastic mesh shape with ``hydroelastic_rigid=True`` is rigid against
+compliant hydroelastic shapes, following Drake's rigid-versus-compliant
+hydroelastic model: the rigid shape contributes only its surface, and the
+compliant shape's pressure field alone sets the force.
+
+Use it for thin walls that a compliant shape presses on. Between two compliant
+shapes, a thin wall's pressure field is capped by half its thickness and its
+far face adds an opposing force, so the force stops growing once the
+indentation approaches the wall thickness, and
+:class:`~newton.sensors.SensorTactile` reads zero where the undeformed sensor
+surface has passed the far face. Against a rigid wall the force keeps growing
+with indentation, and the sensor reads the wall's near face.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Pair
+     - Contact model
+   * - Compliant, compliant
+     - Hydroelastic.
+   * - Rigid, compliant
+     - The rigid surface against the compliant pressure field.
+   * - Rigid, rigid
+     - Ordinary contact.
+   * - Rigid or compliant, non-hydroelastic
+     - Ordinary contact.
+
+.. testcode:: rigid-hydroelastic
+
+    builder = newton.ModelBuilder()
+
+    # Compliant pad: a 20 mm cube with an SDF pressure field.
+    pad_cfg = builder.ShapeConfig(is_hydroelastic=True, sdf_max_resolution=64, kh=3.0e8, gap=0.0)
+    pad = builder.add_body(xform=wp.transform((0.0, 0.0, 0.0096), wp.quat_identity()))
+    builder.add_shape_box(pad, hx=0.01, hy=0.01, hz=0.01, cfg=pad_cfg)
+
+    # Rigid 1.2 mm wall: a closed, outward-wound mesh. It needs no SDF and its kh is ignored.
+    wall_cfg = builder.ShapeConfig(is_hydroelastic=True, hydroelastic_rigid=True, gap=0.0)
+    wall_mesh = newton.Mesh.create_box(0.016, 0.016, 0.0006, compute_inertia=False)
+    wall = builder.add_body()
+    builder.add_shape_mesh(wall, mesh=wall_mesh, cfg=wall_cfg)
+
+    if wp.get_device().is_cuda:  # texture SDFs and hydroelastic contact need CUDA
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model)
+        state = model.state()
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+
+When the pipeline is built, each rigid mesh that can touch a compliant shape is
+sampled on its surface. Each step, a sample inside a compliant shape becomes
+one hydroelastic face with the compliant shape's pressure at its depth, the
+rigid face's outward normal and the sample area; faces whose normal points away
+from the compliant shape's interior are ignored. The faces go through the same
+contact reduction as marching-cubes faces.
+:class:`~newton.sensors.SensorTactile` reads a rigid object by casting each
+taxel's inward ray against its mesh.
+
+``HydroelasticSDF.Config.rigid_sample_spacing`` sets the sample spacing, and
+``rigid_buffer_fraction`` scales the face reserve of each rigid-compliant pair.
+A pair that exceeds its reserve drops only its own faces and prints a warning.
+
+Limitations:
+
+- Mesh shapes only: closed, with every connected component wound outward.
+- Requires ``reduce_contacts=True`` and ``output_contact_surface=False``.
+- Candidate pairs, flags, samples and scale are fixed when the collision
+  pipeline is built.
+- There is no continuous collision detection: for thin walls, run ``collide``
+  every substep.
+- ``hydroelastic_rigid`` is not a USD attribute.
+
 .. _Contact Material Properties:
 
 Contact Materials
@@ -2796,7 +2880,10 @@ contributions across threads:
    capacity so the sum cannot overflow.
 
 Together these give bit-exact repeatability across runs on the same GPU
-architecture when the consuming solver is deterministic as well.
+architecture when the consuming solver is deterministic as well. A
+rigid-compliant pair that overflows its face reserve, or the shared rigid block
+buffer, is the exception: what is dropped depends on thread scheduling (see
+:ref:`Rigid Hydroelastic Shapes`).
 For example, :class:`~newton.solvers.SolverSteel` reserves its constraint rows
 in contact-buffer order when constructed with
 ``deterministic=wp.DeterministicMode.RUN_TO_RUN``:

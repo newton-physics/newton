@@ -527,5 +527,117 @@ class TestSensorTactile(unittest.TestCase):
         _assert_depth(sensor.deformation.numpy()[0, self.inside], overlap * PAD_SHARE)
 
 
+CUBE_HALF = 0.01  # Rigid-readout pads are 20 mm mesh cubes.
+RIGID_TOLERANCE = 2.0e-6
+
+
+def _bottom_taxels(spacing=0.002, count=9):
+    """Taxels on a cube pad's bottom face with outward -z normals, row-major in x then y."""
+    coords = (np.arange(count) - count // 2) * spacing
+    xs, ys = np.meshgrid(coords, coords, indexing="ij")
+    points = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, -CUBE_HALF)])
+    normals = np.tile([0.0, 0.0, -1.0], (len(points), 1))
+    return points, normals
+
+
+def _rigid_cfg():
+    return newton.ModelBuilder.ShapeConfig(
+        is_hydroelastic=True, hydroelastic_rigid=True, kh=OBJECT_KH, gap=0.0, margin=0.0
+    )
+
+
+class TestSensorTactileRigid(unittest.TestCase):
+    """Rigid hydroelastic objects are read by ray casting their mesh along each taxel's inward ray."""
+
+    @classmethod
+    def setUpClass(cls):
+        devices = get_selected_cuda_test_devices()
+        if not devices:
+            raise unittest.SkipTest("Hydroelastic fields require CUDA")
+        cls.device = devices[0]
+        vertices, faces = _box_mesh(-np.full(3, CUBE_HALF), np.full(3, CUBE_HALF))
+        cls.cube = newton.Mesh(vertices, faces.ravel(), compute_inertia=False)
+        cls.cube.build_sdf(device=cls.device, target_voxel_size=0.0005, narrow_band_range=(-0.012, 0.012), margin=0.005)
+
+    def _model(self, objects, pad_pose, pad_mesh=None, scales=None):
+        """Pad body at ``pad_pose`` and object bodies ``(vertices, faces, pose, rigid)`` with optional shape scales."""
+        builder = newton.ModelBuilder()
+        pad = builder.add_body(xform=pad_pose, label="pad_body")
+        builder.add_shape_mesh(pad, mesh=pad_mesh or self.cube, cfg=_mesh_cfg(PAD_KH), label="pad")
+        for index, (vertices, faces, pose, rigid) in enumerate(objects):
+            mesh = newton.Mesh(vertices, faces.ravel(), compute_inertia=False)
+            if rigid:
+                cfg = _rigid_cfg()
+            else:
+                mesh.build_sdf(device=self.device, target_voxel_size=0.0002, margin=0.002)
+                cfg = _mesh_cfg(OBJECT_KH)
+            body = builder.add_body(xform=pose, mass=0.01, inertia=wp.mat33(np.eye(3) * 1.0e-6), label=f"body{index}")
+            scale = scales[index] if scales is not None else None
+            builder.add_shape_mesh(body, mesh=mesh, scale=scale, cfg=cfg, label=f"object{index}")
+        return builder.finalize(device=self.device)
+
+    def _read(self, model, points, normals, **kwargs):
+        sensor = SensorTactile(model, newton.CollisionPipeline(model), "pad", points, normals, **kwargs)
+        sensor.update(model.state())
+        return sensor, sensor.deformation.numpy()[0], sensor.status.numpy()[0]
+
+    @staticmethod
+    def _pressed_pose(q, top, tilt=0.0):
+        """Cube pose whose bottom-face centre sits ``q`` below height ``top``, tilted about x."""
+        rotation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
+        bottom = wp.quat_rotate(rotation, wp.vec3(0.0, 0.0, -CUBE_HALF))
+        return wp.transform(wp.vec3(0.0, 0.0, top - q) - bottom, rotation)
+
+    def test_reads_front_face_after_passing_thin_wall(self):
+        """Read a thin wall's near face from reference points beyond its far face."""
+        q, half_t = 0.003, 0.0006
+        slab = (*_box_mesh((-0.016, -0.016, -half_t), (0.016, 0.016, half_t)), wp.transform_identity(), True)
+        points, normals = _bottom_taxels()
+        model = self._model([slab], self._pressed_pose(q, half_t))
+        _, depth, status = self._read(model, points, normals)
+        np.testing.assert_array_equal(status, SensorTactile.Status.HIT)
+        np.testing.assert_allclose(depth, q, rtol=0.0, atol=RIGID_TOLERANCE)
+
+    def test_two_rigid_objects_on_one_ray_read_the_deeper(self):
+        """Report the larger of two rigid objects' readings on one ray, whatever their order.
+
+        Each object contributes its nearest accepted crossing: the slab's top face 0.5 mm in, and
+        the top face of a plate embedded 1.5 mm in. With ``max_depth`` short of the plate only the
+        slab is read.
+        """
+        q = 0.5e-3
+        slab = (*_box_mesh((-0.012, -0.012, -0.0012), (0.012, 0.012, 0.0)), wp.transform_identity(), True)
+        plate = (*_box_mesh((-0.01, -0.01, 0.0008), (0.01, 0.01, 0.001)), wp.transform_identity(), True)
+        points, normals = _bottom_taxels()
+        for order in ((slab, plate), (plate, slab)):
+            model = self._model(list(order), self._pressed_pose(q, 0.0))
+            for max_depth, expected in ((0.006, q + 0.001), (0.0012, q)):
+                with self.subTest(slab_first=order[0] is slab, max_depth=max_depth):
+                    _, depth, status = self._read(model, points, normals, max_depth=max_depth)
+                    np.testing.assert_array_equal(status, SensorTactile.Status.HIT)
+                    np.testing.assert_allclose(depth, expected, rtol=0.0, atol=RIGID_TOLERANCE)
+
+    def test_thin_plate_far_off_the_ray_axis(self):
+        """Read a 10 um plate whose mesh is stored 50 m off the ray's axis, without stepping over it."""
+        q, half_t, offset = 2.0e-3, 5.0e-6, 50.0
+        vertices, faces = _box_mesh((-0.016, -0.016, -half_t), (0.016, 0.016, half_t))
+        shift = np.array([offset, 0.0, 0.0], dtype=np.float32)
+        builder = newton.ModelBuilder()
+        pad = builder.add_body(xform=self._pressed_pose(q, half_t), label="pad_body")
+        builder.add_shape_mesh(pad, mesh=self.cube, cfg=_mesh_cfg(PAD_KH), label="pad")
+        builder.add_shape_mesh(
+            -1,
+            xform=wp.transform(wp.vec3(-offset, 0.0, 0.0)),
+            mesh=newton.Mesh(vertices + shift, faces.ravel(), compute_inertia=False),
+            cfg=_rigid_cfg(),
+            label="far_plate",
+        )
+        model = builder.finalize(device=self.device)
+        points, normals = _bottom_taxels()
+        _, depth, status = self._read(model, points, normals, max_depth=0.005)
+        np.testing.assert_array_equal(status, SensorTactile.Status.HIT)
+        np.testing.assert_allclose(depth, q, rtol=0.0, atol=RIGID_TOLERANCE)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
