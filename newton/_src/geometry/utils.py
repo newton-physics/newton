@@ -1333,11 +1333,9 @@ def outside_warp_determinism(method):
     def wrapper(*args, **kwargs):
         global _inherited_deterministic
         mode = wp.config.deterministic
-        if mode == wp.DeterministicMode.NOT_GUARANTEED:
-            return method(*args, **kwargs)
         if method.__name__ == "__init__":
-            # Modules created at import, including those of module-level kernels, take the mode set at
-            # that time; constructors reset them.
+            # Modules created at import, including those of module-level kernels, keep the mode set at
+            # that time, even after the config changes; constructors reset them in every mode.
             for name, py_module in list(sys.modules.items()):
                 if not name.startswith(_COLLISION_MODULE_PREFIXES):
                     continue
@@ -1345,6 +1343,8 @@ def outside_warp_determinism(method):
                 for module in (py_module, *kernel_modules):
                     if wp.get_module_options(module)["deterministic"] != wp.DeterministicMode.NOT_GUARANTEED:
                         wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, module)
+        if mode == wp.DeterministicMode.NOT_GUARANTEED:
+            return method(*args, **kwargs)
         # Modules created inside the scope, such as unique kernels, take the config.
         _inherited_deterministic, wp.config.deterministic = mode, wp.DeterministicMode.NOT_GUARANTEED
         try:

@@ -339,19 +339,24 @@ def _check_rigid_pile_determinism(device, solver_name, use_graph):
     _assert_snapshots_equal(first, second)
 
 
+def _global_mode_collision_scene(device):
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
+    builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1, 0.1, 0.1))
+    for i in range(2):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.3 * (i + 1), 0.0, 0.09), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    return model, state
+
+
 def _check_collision_inherits_global_mode(device):
     """Collide under a process-wide RUN_TO_RUN with an inherited and an explicit mode."""
     with wp.ScopedDevice(device):
-        builder = newton.ModelBuilder()
-        builder.add_ground_plane()
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
-        builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1, 0.1, 0.1))
-        for i in range(2):
-            body = builder.add_body(xform=wp.transform(wp.vec3(0.3 * (i + 1), 0.0, 0.09), wp.quat_identity()))
-            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        model = builder.finalize(device=device)
-        state = model.state()
-        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        model, state = _global_mode_collision_scene(device)
         results = []
         for deterministic in (None, wp.DeterministicMode.RUN_TO_RUN):
             pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
@@ -369,6 +374,29 @@ def _check_collision_inherits_global_mode(device):
 def test_collision_inherits_global_mode(test, device):
     _run_isolated(
         test, "_check_collision_inherits_global_mode", str(device), deterministic_mode=wp.DeterministicMode.RUN_TO_RUN
+    )
+
+
+def _check_collision_after_global_mode_reset(device):
+    """Collide with the default mode after the global RUN_TO_RUN active at import is cleared."""
+    wp.config.deterministic = wp.DeterministicMode.NOT_GUARANTEED
+    with wp.ScopedDevice(device):
+        model, state = _global_mode_collision_scene(device)
+        pipeline = newton.CollisionPipeline(model)
+        if pipeline.deterministic != wp.DeterministicMode.NOT_GUARANTEED:
+            raise AssertionError(f"pipeline runs {pipeline.deterministic!r}")
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        if int(contacts.rigid_contact_count.numpy()[0]) == 0:
+            raise AssertionError("scene produced no contacts")
+
+
+def test_collision_after_global_mode_reset(test, device):
+    _run_isolated(
+        test,
+        "_check_collision_after_global_mode_reset",
+        str(device),
+        deterministic_mode=wp.DeterministicMode.RUN_TO_RUN,
     )
 
 
@@ -732,6 +760,14 @@ add_function_test(
     TestSolverDeterminism,
     "test_collision_inherits_global_mode",
     test_collision_inherits_global_mode,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverDeterminism,
+    "test_collision_after_global_mode_reset",
+    test_collision_after_global_mode_reset,
     devices=get_test_devices(mode="basic"),
     check_output=False,
 )
