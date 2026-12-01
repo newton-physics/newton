@@ -1456,6 +1456,8 @@ class SolverKamino(SolverBase, CouplingInterface):
             # Newton contacts read shape geometry directly, and the Kamino detector rejects models
             # with body variants at construction, so nothing caches what this flag changes.
             | ModelFlags.SHAPE_TYPE_AND_SOURCE
+            # Kamino simulates no particles, so there is no particle data to refresh.
+            | ModelFlags.PARTICLE_PROPERTIES
         )
         unsupported = int(flags) & ~int(handled)
         if unsupported:
@@ -1614,7 +1616,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="fk_actuation_flag",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 assignment=Model.AttributeAssignment.MODEL,
                 frequency=Model.AttributeFrequency.JOINT,
                 dtype=wp.int32,

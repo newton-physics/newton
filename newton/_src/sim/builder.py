@@ -1737,14 +1737,14 @@ class ModelBuilder:
         default: Any = None
         """Default value for the attribute. If None, the default value is determined based on the dtype."""
 
-        update_flags: int | None = field(default=None, kw_only=True)
+        notify_flags: int | None = field(default=None, kw_only=True)
         """:class:`~newton.ModelFlags` announcing an edit of a model-assigned attribute in a finalized
         :class:`~newton.Model`, to pass to :meth:`~newton.solvers.SolverBase.notify_model_changed`, or
         ``None`` when no flag covers it, for example because solvers read the attribute only at
         construction. :attr:`ModelFlags.NONE <newton.ModelFlags.NONE>` declares that solvers read the
         attribute at every step. Only attributes assigned to :attr:`Model.AttributeAssignment.MODEL`
         declare it. Solvers set it for the custom attributes they register.
-        :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>` returns it.
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns it.
 
         A redeclaration of the attribute without flags, for example from an imported asset, is
         compatible with the declared flags and keeps them; two different non-``None`` flags conflict."""
@@ -3020,18 +3020,18 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
-            # A declaration without update flags is compatible with any flags.
+            # A declaration without notify flags is compatible with any flags.
             and (
-                existing.update_flags is None
-                or incoming.update_flags is None
-                or existing.update_flags == incoming.update_flags
+                existing.notify_flags is None
+                or incoming.notify_flags is None
+                or existing.notify_flags == incoming.notify_flags
             )
         )
 
-    def _adopt_custom_attribute_update_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
-        """Keep the update flags of a matching redeclaration when ``existing`` declares none."""
-        if existing.update_flags is None and incoming.update_flags is not None:
-            existing.update_flags = incoming.update_flags
+    def _adopt_custom_attribute_notify_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
+        """Keep the notify flags of a matching redeclaration when ``existing`` declares none."""
+        if existing.notify_flags is None and incoming.notify_flags is not None:
+            existing.notify_flags = incoming.notify_flags
             self._custom_schema_epoch += 1
 
     @staticmethod
@@ -3060,7 +3060,7 @@ class ModelBuilder:
             ValueError: If the attribute key already exists with incompatible specification,
                 if the attribute uses a custom string frequency that hasn't been registered,
                 if the attribute uses a contact frequency (reserved for solver observables),
-                if it declares ``update_flags`` without being assigned to the model,
+                if it declares ``notify_flags`` without being assigned to the model,
                 or if ``usd_attribute_name`` is ``"*"`` without a ``usd_value_transformer``.
 
         Example:
@@ -3094,15 +3094,15 @@ class ModelBuilder:
             raise ValueError(
                 "Contact frequencies are only supported by SolverBase.Observables, not builder custom attributes."
             )
-        if attribute.update_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
-            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare update flags")
+        if attribute.notify_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
+            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare notify flags")
         key = attribute.key
 
         existing = self.custom_attributes.get(key)
         if existing:
             if not self._custom_attribute_specs_match(existing, attribute):
                 raise ValueError(f"Custom attribute '{key}' already exists with incompatible spec")
-            self._adopt_custom_attribute_update_flags(existing, attribute)
+            self._adopt_custom_attribute_notify_flags(existing, attribute)
             self._index_custom_world_reference_attribute(existing)
             return
 
@@ -5075,7 +5075,7 @@ class ModelBuilder:
             if merged is not None:
                 if not self._custom_attribute_specs_match(merged, attr):
                     raise ValueError(f"Custom attribute '{full_key}' already exists with incompatible spec")
-                self._adopt_custom_attribute_update_flags(merged, attr)
+                self._adopt_custom_attribute_notify_flags(merged, attr)
                 if not self._custom_attribute_defaults_match(merged.default, attr.default):
                     raise ValueError(
                         f"Custom attribute '{full_key}' default mismatch when merging builders: "
@@ -7232,7 +7232,7 @@ class ModelBuilder:
             _validate_variant_builder(self, variant)
         variant_set = _snapshot_variants(variants, labels, self._shape_row_attributes())
         rows = _plan_variant_rows(variant_set, initial, self.body_label[body])
-        # Merge the declarations into copies, so the variants' own declarations keep their update flags.
+        # Merge the declarations into copies, so the variants' own declarations keep their notify flags.
         declarations: dict[str, ModelBuilder.CustomAttribute] = {}
         for row in rows:
             for candidate in row.candidates:
@@ -7245,8 +7245,8 @@ class ModelBuilder:
                             f"Variant shape custom attribute '{key}' is declared differently than in this "
                             "builder or another variant."
                         )
-                    if merged.update_flags is None:
-                        merged.update_flags = declaration.update_flags
+                    if merged.notify_flags is None:
+                        merged.notify_flags = declaration.notify_flags
         # Declare every variant's attributes now, so later declarations are checked against them and
         # finalize() declares nothing. This also adopts flags for attributes declared without them.
         for declaration in declarations.values():
@@ -10217,11 +10217,12 @@ class ModelBuilder:
             # -(d/||n||) * (n/||n||), so the signed offset along the normalized normal is -d/||n||.
             normal = np.array(plane[:3])
             norm = np.linalg.norm(normal)
-            normal /= norm
+            normal = normal / norm
             d_normalized = plane[3] / norm
             pos = -d_normalized * normal
-            # compute rotation from local +Z axis to plane normal
-            rot = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal))
+            # compute rotation from local +Z axis to plane normal; eps=0 special-cases only an exactly
+            # anti-parallel (-Z) normal, for which wp.quat_between_vectors returns the identity
+            rot = quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal), 0.0)
             xform = wp.transform(pos, rot)
         if cfg is None:
             cfg = self.default_shape_cfg
@@ -17845,8 +17846,8 @@ class ModelBuilder:
             # Also covers attributes finalized by their own callback.
             for key, custom_attr in self.custom_attributes.items():
                 spec = m.attribute_specs.get(key)
-                if spec is not None and custom_attr.update_flags is not None:
-                    m._set_attribute_spec(key, replace(spec, update_flags=custom_attr.update_flags))
+                if spec is not None and custom_attr.notify_flags is not None:
+                    m._set_attribute_spec(key, replace(spec, notify_flags=custom_attr.notify_flags))
 
             self._finalize_custom_frequency_metadata(m, device)
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)

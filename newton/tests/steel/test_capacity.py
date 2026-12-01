@@ -15,7 +15,14 @@ import warp as wp
 
 import newton
 from newton._src.solvers.steel.friction_patches import FrictionPatches
-from newton._src.solvers.steel.kernels import allocate_world_contact_slots, finalize_mf_constraint_counts
+from newton._src.solvers.steel.kernels import (
+    PGS_CONSTRAINT_TYPE_CONTACT_ROLLING,
+    PGS_CONSTRAINT_TYPE_CONTACT_SPIN,
+    PGS_CONSTRAINT_TYPE_FRICTION,
+    allocate_world_contact_slots,
+    finalize_mf_constraint_counts,
+)
+from newton._src.solvers.steel.solver_steel import _STATIC_SHARED_MEMORY_BYTES, _mfgs_block_shared_bytes
 from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import printf_capture_is_reliable
 from newton.tests.unittest_utils import StdOutCapture, add_function_test, get_cuda_test_devices, get_test_devices
@@ -322,113 +329,19 @@ def test_default_capacity_keeps_every_pad_contact(test, device):
     np.testing.assert_array_equal(solver._constraint_count.numpy(), [216, 216])
 
 
-def test_explicit_capacity_drops_rows_and_raises(test, device):
-    """Keep an explicit capacity, drop the rows beyond it and raise from the next step until reset."""
+def test_explicit_capacity_drops_rows_and_names_it(test, device):
+    """Keep an explicit capacity, drop the rows beyond it and name that capacity in the check until reset."""
     model, pipeline, contacts = _pad_slider(device)
-    solver = SolverSteel(
-        model, articulation_constraint_max=32, warn_constraint_overflow=False, raise_constraint_overflow=True
-    )
+    solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
     test.assertEqual(solver.articulation_constraint_max, 32)
     states = (model.state(), model.state())
     _step(solver, model, pipeline, contacts, states)
     test.assertTrue(solver.constraint_overflow.numpy()[0])
     test.assertLessEqual(int(solver._constraint_count.numpy()[0]), 32)
-    joint_qd = states[1].joint_qd.numpy()
-    states[1].joint_qd.fill_(7.0)
-    for _ in range(2):
-        with test.assertRaisesRegex(RuntimeError, r"; raise articulation_constraint_max, or pass raise_constraint"):
-            _step(solver, model, pipeline, contacts, states)
-    # The raising steps launched no work.
-    np.testing.assert_array_equal(states[1].joint_qd.numpy(), np.full_like(joint_qd, 7.0))
-    with test.assertRaisesRegex(RuntimeError, "capacity"):
+    with test.assertRaisesRegex(RuntimeError, r"For the flagged worlds: raise articulation_constraint_max\.$"):
         solver.check_constraint_capacity()
     solver.reset(states[0])
-    _step(solver, model, pipeline, contacts, states)
-
-
-def test_overflow_raise_is_opt_in(test, device):
-    """Step on with rows dropped by default, and raise once raise_constraint_overflow is switched on."""
-    model, pipeline, contacts = _pad_slider(device)
-    solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
-    states = (model.state(), model.state())
-    _step(solver, model, pipeline, contacts, states, steps=3)
-    test.assertTrue(solver.constraint_overflow.numpy()[0])
-    with test.assertRaisesRegex(RuntimeError, "capacity"):
-        solver.check_constraint_capacity()
-    solver.raise_constraint_overflow = True
-    _step(solver, model, pipeline, contacts, states)
-    with test.assertRaisesRegex(RuntimeError, "articulation_constraint_max"):
-        _step(solver, model, pipeline, contacts, states)
-
-
-def test_overflow_raise_keeps_graph_capture(test, device):
-    """Capture steps with the overflow raise on; replays report through the check and the eager step after one."""
-    for capacity in (None, 32):
-        model, pipeline, contacts = _pad_slider(device)
-        solver = SolverSteel(
-            model, articulation_constraint_max=capacity, warn_constraint_overflow=False, raise_constraint_overflow=True
-        )
-        states = (model.state(), model.state())
-        # First use inside the capture: no eager step ran before.
-        with wp.ScopedCapture(device) as capture:
-            pipeline.collide(states[0], contacts)
-            solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
-        for _ in range(3):
-            wp.capture_launch(capture.graph)
-        wp.synchronize_device(device)
-        test.assertTrue(np.isfinite(states[1].joint_qd.numpy()).all())
-        if capacity is None:
-            solver.check_constraint_capacity()
-            _step(solver, model, pipeline, contacts, states, steps=2)
-            continue
-        with test.assertRaisesRegex(RuntimeError, "capacity"):
-            solver.check_constraint_capacity()
-        # The first eager step copies the status the replays latched; the next one raises.
-        _step(solver, model, pipeline, contacts, states)
-        with test.assertRaisesRegex(RuntimeError, "articulation_constraint_max"):
-            _step(solver, model, pipeline, contacts, states)
-
-
-class _LaggingEvent:
-    """Complete two eager steps after being recorded, like a device that runs behind the host."""
-
-    def __init__(self):
-        self.clock = 0
-        self.recorded = None
-
-    @property
-    def is_complete(self):
-        return self.recorded is not None and self.clock - self.recorded >= 2
-
-
-def test_overflow_raise_reads_every_sample_while_the_host_runs_ahead(test, device):
-    """Keep the recorded sample until its step finishes, so a lagging device still raises a few steps later."""
-    model, pipeline, contacts = _pad_slider(device)
-    solver = SolverSteel(
-        model, articulation_constraint_max=32, warn_constraint_overflow=False, raise_constraint_overflow=True
-    )
-    event = _LaggingEvent()
-    solver._overflow_report_event = event
-    record_event = wp.Stream.record_event
-
-    def record(stream, target=None):
-        if target is event:
-            event.recorded = event.clock
-            return event
-        return record_event(stream, target)
-
-    states = (model.state(), model.state())
-    raised_at = None
-    with unittest.mock.patch.object(wp.Stream, "record_event", record):
-        for step in range(10):
-            try:
-                _step(solver, model, pipeline, contacts, states)
-            except RuntimeError as error:
-                test.assertIn("articulation_constraint_max", str(error))
-                raised_at = step
-                break
-            event.clock += 1
-    test.assertEqual(raised_at, 2)
+    solver.check_constraint_capacity()
 
 
 def test_auto_capacity_counts_joint_rows(test, device):
@@ -472,31 +385,6 @@ def test_auto_capacity_counts_dense_self_contacts_under_propagation(test, device
     test.assertEqual(SolverSteel(model, articulated_contact_response="propagation").articulation_constraint_max, 150)
     moved = SolverSteel(model, articulated_contact_response="propagation", propagation_same_articulation_rows=True)
     test.assertEqual(moved.articulation_constraint_max, 32)
-
-
-def test_overflow_raise_survives_masked_resets_of_other_worlds(test, device):
-    """Keep raising, with the flagged world's remedy, while every step first resets only another world."""
-    model, pipeline, contacts = _pad_slider(device, lifted_worlds=1)
-    solver = SolverSteel(
-        model, articulation_constraint_max=32, warn_constraint_overflow=False, raise_constraint_overflow=True
-    )
-    states = (model.state(), model.state())
-    other_world = wp.array([False, True, False], dtype=wp.bool, device=device)
-    raised_at = None
-    for step in range(6):
-        solver.reset(states[0], other_world)
-        try:
-            _step(solver, model, pipeline, contacts, states)
-        except RuntimeError as error:
-            test.assertIn("raise articulation_constraint_max, or pass", str(error))
-            raised_at = step
-            break
-    test.assertEqual(raised_at, 1)
-    # Later steps keep raising after another masked reset.
-    solver.reset(states[0], other_world)
-    with test.assertRaisesRegex(RuntimeError, "raise articulation_constraint_max, or pass"):
-        _step(solver, model, pipeline, contacts, states)
-    np.testing.assert_array_equal(solver.constraint_overflow.numpy(), [True, False, False])
 
 
 def test_auto_capacity_follows_the_contact_response(test, device):
@@ -608,32 +496,8 @@ def test_auto_capacity_counts_contacts_in_their_solve_world(test, device):
             test.assertEqual(int(solver._constraint_count.numpy()[plate_world]), 36)
 
 
-def test_overflow_raise_waits_for_a_captured_reset(test, device):
-    """Keep raising until a captured full reset replays, whether the loss was reported or already raised."""
-    model, pipeline, contacts = _pad_slider(device)
-    states = (model.state(), model.state())
-    for raised in (False, True):
-        with test.subTest(raised=raised):
-            solver = SolverSteel(
-                model, articulation_constraint_max=32, warn_constraint_overflow=False, raise_constraint_overflow=True
-            )
-            _step(solver, model, pipeline, contacts, states)
-            if raised:
-                with test.assertRaisesRegex(RuntimeError, "articulation_constraint_max"):
-                    _step(solver, model, pipeline, contacts, states)
-            for _ in range(3):
-                with wp.ScopedCapture(device) as capture:
-                    solver.reset(states[0])
-                joint_qd = states[1].joint_qd.numpy()
-                with test.assertRaisesRegex(RuntimeError, "articulation_constraint_max"):
-                    _step(solver, model, pipeline, contacts, states)
-                np.testing.assert_array_equal(states[1].joint_qd.numpy(), joint_qd)
-            wp.capture_launch(capture.graph)
-            _step(solver, model, pipeline, contacts, states)
-
-
 def test_default_step_reads_nothing_back(test, device):
-    """Copy nothing to the host and never synchronize in clean eager steps by default; the opt-in raise only copies."""
+    """Copy nothing to the host and never synchronize in clean eager steps."""
     core = wp._src.context.runtime.core
     names = ("wp_memcpy_d2h", "wp_cuda_stream_synchronize", "wp_cuda_context_synchronize", "wp_cuda_event_synchronize")
     calls = dict.fromkeys(names, 0)
@@ -651,34 +515,44 @@ def test_default_step_reads_nothing_back(test, device):
 
     model, pipeline, contacts = _pad_slider(device)
     states = (model.state(), model.state())
-    steps = 10
-    for raise_overflow in (False, True):
-        solver = SolverSteel(model, raise_constraint_overflow=raise_overflow)
-        _step(solver, model, pipeline, contacts, states)
-        calls = dict.fromkeys(names, 0)
-        with contextlib.ExitStack() as stack:
-            for name in names:
-                stack.enter_context(unittest.mock.patch.object(core, name, counted(name)))
-            for _ in range(steps):
-                pipeline.collide(states[0], contacts)
-                stepping = True
-                solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
-                stepping = False
-            wp.synchronize_device(device)
-        solver.check_constraint_capacity()
-        copies = calls.pop("wp_memcpy_d2h")
-        test.assertEqual(calls, dict.fromkeys(names[1:], 0))
-        # The opt-in raise copies one count per sample, without waiting for it.
-        if raise_overflow:
-            test.assertIn(copies, range(1, steps + 1))
-        else:
-            test.assertEqual(copies, 0)
+    solver = SolverSteel(model)
+    _step(solver, model, pipeline, contacts, states)
+    with contextlib.ExitStack() as stack:
+        for name in names:
+            stack.enter_context(unittest.mock.patch.object(core, name, counted(name)))
+        for _ in range(10):
+            pipeline.collide(states[0], contacts)
+            stepping = True
+            solver.step(states[0], states[1], model.control(), contacts, 1.0 / 240.0)
+            stepping = False
+        wp.synchronize_device(device)
+    solver.check_constraint_capacity()
+    test.assertEqual(calls, dict.fromkeys(names, 0))
+
+
+def test_released_solver_keeps_another_capture_valid(test, device):
+    """Release a solver, fresh or after eager steps that dropped rows, while another graph is being captured."""
+    model, pipeline, contacts = _pad_slider(device)
+    states = (model.state(), model.state())
+    for steps in (0, 2):
+        with test.subTest(steps=steps):
+            solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
+            _step(solver, model, pipeline, contacts, states, steps=steps)
+            counter = wp.zeros(1, dtype=int, device=device)
+            with wp.ScopedCapture(device) as capture:
+                counter.fill_(1)
+                reference = weakref.ref(solver)
+                del solver
+                gc.collect()
+                test.assertIsNone(reference())
+                counter.fill_(2)
+            wp.capture_launch(capture.graph)
+            test.assertEqual(int(counter.numpy()[0]), 2)
 
 
 for name, function in (
     ("test_default_capacity_keeps_every_pad_contact", test_default_capacity_keeps_every_pad_contact),
-    ("test_explicit_capacity_drops_rows_and_raises", test_explicit_capacity_drops_rows_and_raises),
-    ("test_overflow_raise_is_opt_in", test_overflow_raise_is_opt_in),
+    ("test_explicit_capacity_drops_rows_and_names_it", test_explicit_capacity_drops_rows_and_names_it),
     ("test_auto_capacity_counts_joint_rows", test_auto_capacity_counts_joint_rows),
     ("test_auto_capacity_follows_the_contact_response", test_auto_capacity_follows_the_contact_response),
     (
@@ -693,36 +567,8 @@ for name, function in (
         "test_auto_capacity_counts_dense_self_contacts_under_propagation",
         test_auto_capacity_counts_dense_self_contacts_under_propagation,
     ),
-    (
-        "test_overflow_raise_survives_masked_resets_of_other_worlds",
-        test_overflow_raise_survives_masked_resets_of_other_worlds,
-    ),
 ):
     add_function_test(TestSteelCapacityStatus, name, function, devices=get_test_devices())
-
-
-add_function_test(
-    TestSteelCapacityStatus,
-    "test_overflow_raise_keeps_graph_capture",
-    test_overflow_raise_keeps_graph_capture,
-    devices=devices,
-)
-
-
-add_function_test(
-    TestSteelCapacityStatus,
-    "test_overflow_raise_reads_every_sample_while_the_host_runs_ahead",
-    test_overflow_raise_reads_every_sample_while_the_host_runs_ahead,
-    devices=devices,
-)
-
-
-add_function_test(
-    TestSteelCapacityStatus,
-    "test_overflow_raise_waits_for_a_captured_reset",
-    test_overflow_raise_waits_for_a_captured_reset,
-    devices=devices,
-)
 
 
 add_function_test(
@@ -887,6 +733,10 @@ def test_allocator_rejects_incomplete_contact_frame(test, device):
             float("inf"),
             _point_friction(device),
             0,
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             None,
@@ -1022,6 +872,10 @@ def _allocate_overflowing_contacts(device, contact_count, row_capacity, propagat
             float("inf"),
             float("inf"),
             _point_friction(device),
+            0,
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             0,
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
@@ -1515,6 +1369,221 @@ add_function_test(
     "test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget",
     test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget,
     devices=get_cuda_test_devices(),
+)
+
+
+add_function_test(
+    TestSteelCapacityStatus,
+    "test_released_solver_keeps_another_capture_valid",
+    test_released_solver_keeps_another_capture_valid,
+    devices=devices,
+)
+
+
+def _stacked_boxes(device):
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    for i in range(4):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + 0.2 * i), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    return builder.finalize(device=device)
+
+
+def _rollout(model, steps=30, **options):
+    solver = SolverSteel(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, **options)
+    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    for _ in range(steps):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    return solver, state_0.body_q.numpy(), state_0.body_qd.numpy()
+
+
+def _sweep_block_bytes(solver):
+    mf_rows = solver._mf_meta_packed.shape[1] // 4
+    return _mfgs_block_shared_bytes(
+        solver._articulation_constraint_max,
+        mf_rows,
+        solver._max_world_dofs,
+        shared_metadata=solver._mfgs_shared_metadata,
+        has_drive_rows=solver._has_drive_rows,
+        fuse_vel_limits=solver._velocity_limits_fused,
+        pair_cache=solver._mfgs_pair_cache,
+        torsion_links=solver._mfgs_torsion_links,
+        stream_mf_lambda=solver._mfgs_stream_mf_lambda,
+    )
+
+
+def test_free_body_capacity_past_sweep_shared_memory(test, device):
+    """Step with a free-body capacity whose impulses do not fit the sweep's shared memory, as a small capacity does."""
+    model = _stacked_boxes(device)
+    small, small_q, small_qd = _rollout(model, free_body_constraint_max=1024)
+    large, large_q, large_qd = _rollout(model, free_body_constraint_max=16384)
+    test.assertFalse(small._mfgs_stream_mf_lambda)
+    test.assertTrue(large._mfgs_stream_mf_lambda)
+    test.assertTrue(np.isfinite(large_q).all())
+    np.testing.assert_array_equal(large_q, small_q)
+    np.testing.assert_array_equal(large_qd, small_qd)
+
+
+def test_sweep_shared_memory_fits_static_limit(test, device):
+    """Keep the selected sweep layout within static shared memory on both sides of the free-body boundary."""
+    model = _stacked_boxes(device)
+    probe = SolverSteel(model)
+    dims = (probe._articulation_constraint_max, probe._max_world_dofs)
+    rows = {"has_drive_rows": probe._has_drive_rows, "fuse_vel_limits": probe._velocity_limits_fused}
+
+    def fits(mf_rows):
+        return _mfgs_block_shared_bytes(dims[0], mf_rows, dims[1], shared_metadata=False, **rows) <= (
+            _STATIC_SHARED_MEMORY_BYTES
+        )
+
+    boundary = next(n for n in range(_STATIC_SHARED_MEMORY_BYTES // 4, 0, -1) if fits(n))
+    for capacity, streamed in ((boundary, False), (boundary + 1, True)):
+        with test.subTest(free_body_constraint_max=capacity):
+            solver, body_q, _ = _rollout(model, steps=2, free_body_constraint_max=capacity)
+            test.assertEqual(solver._mfgs_stream_mf_lambda, streamed)
+            test.assertLessEqual(_sweep_block_bytes(solver), _STATIC_SHARED_MEMORY_BYTES)
+            test.assertTrue(np.isfinite(body_q).all())
+    with test.assertRaisesRegex(ValueError, "articulation_constraint_max=16384"):
+        SolverSteel(model, articulation_constraint_max=16384)
+    with test.assertRaisesRegex(ValueError, "articulation_constraint_max=16384"):
+        SolverSteel(model, iterations=0, velocity_iterations=1, articulation_constraint_max=16384)
+    # A solve without sweeps never compiles the sweep, so its shared memory does not limit the shape.
+    _, body_q, _ = _rollout(model, steps=2, iterations=0, articulation_constraint_max=16384)
+    test.assertTrue(np.isfinite(body_q).all())
+
+
+def test_free_body_rows_past_16_bit_parent_index(test, device):
+    """Apply the sliding rows of free-body contacts whose normal row index is 32768 or more."""
+    # 900 bodies of nine boxes each: about 36,000 live rows from 5,400 DOFs.
+    builder = newton.ModelBuilder()
+    builder.rigid_gap = 0.002
+    builder.add_ground_plane()
+    for ix in range(30):
+        for iy in range(30):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.1 * ix, 0.1 * iy, 0.01), wp.quat_identity()))
+            for k in range(9):
+                offset = wp.vec3(0.025 * (k % 3), 0.025 * (k // 3), 0.0)
+                builder.add_shape_box(body, xform=wp.transform(offset, wp.quat_identity()), hx=0.01, hy=0.01, hz=0.01)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, free_body_constraint_max=65536)
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap")
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[0::6] = 0.5
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(12):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    test.assertFalse(solver.constraint_overflow.numpy().any())
+    live_rows = int(solver._mf_constraint_count.numpy()[0])
+    row_type = solver._mf_row_type.numpy()[0, :live_rows]
+    row_parent = solver._mf_row_parent.numpy()[0, :live_rows]
+    test.assertTrue((row_parent[row_type == PGS_CONSTRAINT_TYPE_FRICTION] >= 32768).any())
+    # Friction of mu 1 over 0.05 s stops every box; a box whose sliding rows were skipped keeps 0.5 m/s.
+    np.testing.assert_array_less(np.abs(state_0.body_qd.numpy()[:, 0]), 0.1)
+    with test.assertRaisesRegex(ValueError, "free_body_constraint_max must be at most 8388608 on CUDA"):
+        SolverSteel(model, free_body_constraint_max=(1 << 23) + 1)
+    # 43 worlds of 2**23 rows hold more than 2**31 floats in the six-wide free-body arrays.
+    with test.assertRaisesRegex(ValueError, "exceeds 357913941 free-body rows in total on CUDA"):
+        SolverSteel(_box_on_ground(device, worlds=43), free_body_constraint_max=1 << 23)
+
+
+def test_free_body_angular_rows_past_16_bit_parent_index(test, device):
+    """Bound the spin rows of free-body friction patches whose normal row index is 65536 or more by the pooled load."""
+    # 1,024 spinning bodies of 16 boxes each, one 64-contact patch per body: about 73,000 rows.
+    torsional, spin, dt, steps = 2.0e-3, 6.0, 1.0 / 240.0, 8
+    builder = newton.ModelBuilder()
+    builder.rigid_gap = 0.002
+    builder.default_shape_cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
+    builder.default_shape_cfg.mu = 0.0
+    builder.default_shape_cfg.mu_torsional = torsional
+    builder.default_shape_cfg.mu_rolling = 1.0e-3
+    builder.add_ground_plane()
+    for ix in range(32):
+        for iy in range(32):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.16 * ix, 0.16 * iy, 0.01), wp.quat_identity()))
+            for k in range(16):
+                offset = wp.vec3(0.025 * (k % 4 - 1.5), 0.025 * (k // 4 - 1.5), 0.0)
+                builder.add_shape_box(body, xform=wp.transform(offset, wp.quat_identity()), hx=0.01, hy=0.01, hz=0.01)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, free_body_constraint_max=1 << 17, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap")
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    joint_qd = state_0.joint_qd.numpy()
+    joint_qd[5::6] = spin
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(steps):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, dt)
+        state_0, state_1 = state_1, state_0
+    test.assertFalse(solver.constraint_overflow.numpy().any())
+    live_rows = int(solver._mf_constraint_count.numpy()[0])
+    row_type = solver._mf_row_type.numpy()[0, :live_rows]
+    row_parent = solver._mf_row_parent.numpy()[0, :live_rows]
+    for angular_type in (PGS_CONSTRAINT_TYPE_CONTACT_ROLLING, PGS_CONSTRAINT_TYPE_CONTACT_SPIN):
+        test.assertTrue((row_parent[row_type == angular_type] >= 65536).any())
+    # The spin row takes the whole patch's load; one anchor's load would barely slow the spin.
+    loss = torsional * 9.81 * model.body_mass.numpy() / model.body_inertia.numpy()[:, 2, 2] * steps * dt
+    np.testing.assert_allclose(state_0.body_qd.numpy()[:, 5], spin - loss, atol=0.25 * loss.min())
+
+
+def test_cpu_free_body_capacity_past_the_cuda_index_limit(test, device):
+    """Construct and step on CPU with a free-body capacity above the CUDA sweep's 8,388,608-row limit."""
+    builder = newton.ModelBuilder()
+    link = builder.add_link()
+    builder.add_shape_sphere(link, radius=0.1)
+    builder.add_articulation([builder.add_joint_revolute(-1, link, axis=(1.0, 0.0, 0.0))])
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, free_body_constraint_max=(1 << 23) + 1)
+    state_0, state_1 = model.state(), model.state()
+    for _ in range(3):
+        solver.step(state_0, state_1, model.control(), None, 1.0 / 240.0)
+        state_0, state_1 = state_1, state_0
+    test.assertTrue(np.isfinite(state_0.joint_q.numpy()).all())
+
+
+class TestSteelSweepSharedMemory(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_free_body_capacity_past_sweep_shared_memory",
+    test_free_body_capacity_past_sweep_shared_memory,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_sweep_shared_memory_fits_static_limit",
+    test_sweep_shared_memory_fits_static_limit,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_free_body_rows_past_16_bit_parent_index",
+    test_free_body_rows_past_16_bit_parent_index,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_free_body_angular_rows_past_16_bit_parent_index",
+    test_free_body_angular_rows_past_16_bit_parent_index,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelSweepSharedMemory,
+    "test_cpu_free_body_capacity_past_the_cuda_index_limit",
+    test_cpu_free_body_capacity_past_the_cuda_index_limit,
+    devices=["cpu"],
 )
 
 
