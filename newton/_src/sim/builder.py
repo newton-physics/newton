@@ -3921,10 +3921,8 @@ class ModelBuilder:
         :meth:`finalize <ModelBuilder.finalize>`.  Per-supply parameters,
         such as the nominal voltage, may differ within the same group.
         :meth:`finalize <ModelBuilder.finalize>` stacks the parameters of the
-        group with the class's ``stack`` class method when it defines one,
-        e.g. :meth:`PowerSupplyBattery.stack <newton.actuators.PowerSupplyBattery.stack>`
-        for tuple-valued parameters, and into one array of shape ``(B,)`` per
-        scalar parameter otherwise.
+        group with the class's
+        :meth:`~newton.actuators.PowerSupplyBase.stack` class method.
 
         Args:
             power_supply_class: Power supply class (e.g. :class:`~newton.actuators.PowerSupplyDCSource`).
@@ -17767,10 +17765,9 @@ class ModelBuilder:
             m.power_supplies = []
             for entry in self._power_supply_entries.values():
                 actuator_counts = [len(actuators) for actuators in entry.actuators]
-                stack = getattr(entry.power_supply_class, "stack", self._stack_args_to_arrays)
                 m.power_supplies.append(
                     entry.power_supply_class(
-                        **stack(entry.args, device=device, requires_grad=requires_grad),
+                        **entry.power_supply_class.stack(entry.args, device=device, requires_grad=requires_grad),
                         load_start=wp.array(
                             np.concatenate(([0], np.cumsum(actuator_counts))), dtype=wp.int32, device=device
                         ),

@@ -972,8 +972,9 @@ writes its initial condition and open-circuit voltage, and
 ``_advance(total_current, current_state, next_state, terminal_voltage, dt)``,
 which advances its state, writes its settled voltage and sets ``cutoff`` when
 it disconnects.  A subclass whose :class:`~PowerSupplyBase.State` holds more
-arrays also overrides ``_new_state()``.  The base class sums the currents,
-applies the lag and the cutoff, publishes the voltage, and resets.
+arrays also overrides ``_new_state()``, and one with an argument that is not a
+scalar overrides :meth:`~PowerSupplyBase.stack`.  The base class sums the
+currents, applies the lag and the cutoff, publishes the voltage, and resets.
 
 Below, the hip and knee share a six-cell battery and the ankle draws from a
 DC source:

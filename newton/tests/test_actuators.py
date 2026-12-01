@@ -3076,14 +3076,9 @@ class TestMotorDC(unittest.TestCase):
 def _supplies(supply_class: type, *args: dict[str, Any], requires_grad: bool = False, world_count: int = 0):
     """Construct one supply of *supply_class* per dictionary of *args*, each powering one load in world ``b``."""
     resolved = [supply_class.resolve_arguments(a) for a in args]
-    stack = getattr(supply_class, "stack", None)
-    if stack is not None:
-        arrays = stack(resolved, requires_grad=requires_grad)
-    else:
-        arrays = {k: wp.array([r[k] for r in resolved], dtype=float, requires_grad=requires_grad) for k in resolved[0]}
     count = len(args)
     return supply_class(
-        **arrays,
+        **supply_class.stack(resolved, requires_grad=requires_grad),
         load_start=wp.array(np.arange(count + 1), dtype=wp.int32),
         loads=wp.array(np.arange(count), dtype=wp.int32),
         world=wp.array(np.arange(count), dtype=wp.int32) if world_count else None,

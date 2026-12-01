@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import warp as wp
@@ -131,8 +131,8 @@ class PowerSupplyBase:
     :attr:`bus_time_constant`, integrated exactly over the step.
 
     Subclasses implement :meth:`resolve_arguments`, :meth:`_initial_state` and
-    :meth:`_advance`, and :meth:`_new_state` when their :class:`State` holds
-    more arrays. The base class sums the currents, applies the bus lag and the
+    :meth:`_advance`, :meth:`_new_state` when their :class:`State` holds more
+    arrays, and :meth:`stack` when an argument is not a scalar. The base class sums the currents, applies the bus lag and the
     cutoff, publishes the voltage, and implements :meth:`state` and :meth:`reset`.
 
     **Validation contract:** :meth:`resolve_arguments` validates the values of
@@ -193,6 +193,28 @@ class PowerSupplyBase:
             ValueError: An argument is unknown, missing or out of range.
         """
         raise NotImplementedError(f"{cls.__name__} must implement resolve_arguments")
+
+    @classmethod
+    def stack(
+        cls, resolved: Sequence[Mapping[str, Any]], device: Devicelike = None, requires_grad: bool = False
+    ) -> dict[str, wp.array]:
+        """Stack the resolved arguments of several supplies into the arrays of ``__init__``.
+
+        Each argument gives one array of shape ``(B,)``. Override it for
+        arguments that are not scalars.
+
+        Args:
+            resolved: Arguments of each supply, as returned by :meth:`resolve_arguments`.
+            device: Device of the arrays.
+            requires_grad: Whether the arrays require gradients.
+
+        Returns:
+            One array per argument.
+        """
+        return {
+            key: wp.array([r[key] for r in resolved], dtype=float, device=device, requires_grad=requires_grad)
+            for key in resolved[0]
+        }
 
     @classmethod
     def _validate_names(cls, args: dict[str, Any], known: Sequence[str], required: Sequence[str] = ()) -> None:
