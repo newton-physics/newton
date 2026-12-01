@@ -47,8 +47,10 @@ values to radians or radians/s.
 `USD Preview Surface <https://openusd.org/release/spec_usdpreviewsurface.html>`__
 shaders and from ``primvars:displayColor`` / ``primvars:displayOpacity``.
 Proprietary shading systems such as MDL and OmniPBR are not supported, so their
-properties may not survive import; Newton uses its defaults instead. Author
-materials with USD Preview Surface to import them reliably.
+properties may not survive import. A visible shape with no supported material
+or display color is shown in mid-grey, the USD Preview Surface default
+``diffuseColor``. Author materials with USD Preview Surface to import them
+reliably.
 
 **USD joint direction:** Newton imports ``physics:body0`` as the parent body and
 ``physics:body1`` as the child body. UsdPhysics measures the joint position from
