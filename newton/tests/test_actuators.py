@@ -1435,6 +1435,11 @@ class TestDriveNeuralGRU(unittest.TestCase):
         class _RecordingDrive(DrivePD):
             custom_inputs = ("bias_force",)
             seen = None
+            finalize_kwargs = None
+
+            def finalize(self, device, num_actuators, **kwargs):
+                type(self).finalize_kwargs = kwargs
+                super().finalize(device, num_actuators, **kwargs)
 
             def prepare_implicit(self, *args, custom_inputs=None, **kwargs):
                 type(self).seen = custom_inputs
@@ -1459,6 +1464,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         control.joint_f.zero_()
         actuator.step(state, control, dt=0.01)
 
+        self.assertEqual(_RecordingDrive.finalize_kwargs, {"requires_grad": False})
         self.assertIsNotNone(_RecordingDrive.seen)
         self.assertIs(_RecordingDrive.seen["bias_force"], bias)
 
@@ -1472,6 +1478,11 @@ class TestDriveNeuralGRU(unittest.TestCase):
 
         class _LegacyDrive(DrivePD):
             prepared = False
+            finalized = False
+
+            def finalize(self, device, num_actuators):
+                type(self).finalized = True
+                super().finalize(device, num_actuators)
 
             def prepare_implicit(self, *args, inv_mass=None, device=None):
                 type(self).prepared = True
@@ -1493,6 +1504,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         response.refresh(state)
         actuator.step(state, control, dt=0.01)
 
+        self.assertTrue(_LegacyDrive.finalized)
         self.assertTrue(_LegacyDrive.prepared)
 
     def test_custom_input_name_comes_from_metadata(self):
