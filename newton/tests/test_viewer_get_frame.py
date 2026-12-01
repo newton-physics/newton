@@ -429,6 +429,94 @@ class TestViewerGLGetFrame(unittest.TestCase):
                         f"{ground} differs from a small ground in {changed_fraction:.2%} of the frame "
                         f"seen from {camera_pos}",
                     )
+
+            # The source edges of the offset grounds are far away, so the edge
+            # overlay and wireframe mode must not show the edges that clipping adds.
+            viewer.objects["/test/boxes"].hidden = True
+            renderer.draw_shadows = False
+            # Look almost straight down so any diagonal through the clip box center is in view.
+            viewer.set_camera(wp.vec3(1.0, -1.0, 30.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((0.0, 0.0, 0.0))
+            for ground in grounds[1:]:
+                for name in grounds:
+                    viewer.objects[name].hidden = name != ground
+                frames = {}
+                for mode in ("fill", "edges", "wireframe"):
+                    renderer.draw_edges = mode == "edges"
+                    renderer.draw_wireframe = mode == "wireframe"
+                    for _ in range(2):
+                        viewer.begin_frame(0.0)
+                        viewer.end_frame()
+                    frames[mode] = viewer.get_frame().numpy().astype(np.int16)
+                renderer.draw_edges = renderer.draw_wireframe = False
+                edge_fraction = np.mean(np.any(np.abs(frames["edges"] - frames["fill"]) > 2, axis=-1))
+                self.assertLess(edge_fraction, 0.001, f"{ground} shows edges that are not in the source mesh")
+                self.assertLess(
+                    np.mean(frames["wireframe"].max(axis=-1) > 10),
+                    0.001,
+                    f"{ground} wireframe shows edges that are not in the source mesh",
+                )
+        finally:
+            viewer.close()
+
+    def test_camera_clip_follows_instance_and_mesh_updates(self):
+        """Track instance transforms through ineligible frames and skip read-backs of small animated meshes."""
+        viewer = _make_headless_viewer_gl_or_skip(self, width=64, height=48)
+
+        try:
+            device = viewer.device
+            quad = [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)]
+            indices = wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32, device=device)
+            viewer.log_mesh("/test/quad", wp.array(quad, dtype=wp.vec3, device=device), indices, hidden=True)
+
+            def log_ground(positions, size, hidden=False):
+                count = len(positions)
+                viewer.log_instances(
+                    "/test/ground",
+                    "/test/quad",
+                    wp.array(
+                        [wp.transform(p, wp.quat_identity()) for p in positions], dtype=wp.transform, device=device
+                    ),
+                    wp.array([(size, size, 1.0)] * count, dtype=wp.vec3, device=device),
+                    wp.array([(0.7, 0.7, 0.7)] * count, dtype=wp.vec3, device=device),
+                    wp.array([(0.5, 0.0, 0.0, 0.0)] * count, dtype=wp.vec4, device=device),
+                    hidden=hidden,
+                )
+
+            def render():
+                viewer.begin_frame(0.0)
+                viewer.end_frame()
+
+            viewer.set_camera(wp.vec3(8.0, -8.0, 6.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((0.0, 0.0, 0.0))
+            ground = None
+            # Each ineligible frame must not stop later frames from clipping.
+            for positions, size, hidden in (
+                ([(0.0, 0.0, 0.0), (5.0, 0.0, 0.0)], 2.0e8, False),
+                ([(0.0, 0.0, 0.0)], 1.0, False),
+                ([(0.0, 0.0, 0.0)], 2.0e8, True),
+            ):
+                log_ground(positions, size, hidden)
+                render()
+                ground = viewer.objects["/test/ground"]
+                self.assertFalse(ground._camera_clip.active, f"clipped {len(positions)} instances of size {size}")
+
+            log_ground([(0.0, 0.0, -0.5)], 2.0e8)
+            render()
+            self.assertTrue(ground._camera_clip.active)
+            log_ground([(0.0, 0.0, 0.5)], 2.0e8)
+            render()
+            np.testing.assert_allclose(ground._clip_xform[3, :3], (0.0, 0.0, 0.5))
+
+            # A small mesh measured once is not read back again when its points change.
+            mesh = viewer.objects["/test/quad"]
+            measured_version = mesh._host_triangles_version
+            for offset in (0.1, 0.2):
+                points = [(x, y, z + offset) for x, y, z in quad]
+                viewer.log_mesh("/test/quad", wp.array(points, dtype=wp.vec3, device=device), indices, hidden=True)
+                log_ground([(0.0, 0.0, 0.0)], 1.0)
+                render()
+            self.assertEqual(mesh._host_triangles_version, measured_version)
         finally:
             viewer.close()
 
@@ -847,8 +935,12 @@ class TestCameraClip(unittest.TestCase):
         """Clip huge triangles to the box and keep their attributes consistent."""
         lower = np.array((-7.0, -12.0, -10.0))
         upper = np.array((13.0, 8.0, 10.0))
-        vertices, indices = opengl._clip_triangles_to_box(self.vertices, self.triangles, self.xform, lower, upper)
+        vertices, indices, lines = opengl._clip_triangles_to_box(
+            self.vertices, self.triangles, self.xform, lower, upper
+        )
 
+        # The source edges are far from the box, so clipping must not add edges.
+        self.assertEqual(len(lines), 0)
         local = vertices[:, :3].astype(np.float64)
         world = local @ self.xform[:3, :3] + self.xform[3, :3]
         # Float32 local coordinates scaled by 2e8 resolve world positions to about 0.1 m.
@@ -862,11 +954,25 @@ class TestCameraClip(unittest.TestCase):
 
     def test_clip_drops_triangles_outside_the_box(self):
         """Return no geometry when the box does not reach the ground."""
-        vertices, indices = opengl._clip_triangles_to_box(
+        vertices, indices, lines = opengl._clip_triangles_to_box(
             self.vertices, self.triangles, self.xform, np.array((-10.0, -10.0, 90.0)), np.array((10.0, 10.0, 110.0))
         )
         self.assertEqual(vertices.shape, (0, 8))
         self.assertEqual(len(indices), 0)
+        self.assertEqual(len(lines), 0)
+
+    def test_clip_keeps_only_source_edges(self):
+        """Report the source diagonal inside the box but none of the edges that clipping adds."""
+        xform = np.diag([2.0e8, 2.0e8, 1.0, 1.0])
+        vertices, _, lines = opengl._clip_triangles_to_box(
+            self.vertices, self.triangles, xform, np.array((-10.0, -10.0, -10.0)), np.array((10.0, 10.0, 10.0))
+        )
+
+        # Both triangles share the diagonal x == y, which crosses the whole box.
+        segments = vertices[lines.reshape(-1, 2), :2].astype(np.float64) * 2.0e8
+        self.assertEqual(len(segments), 2)
+        np.testing.assert_allclose(segments[..., 0], segments[..., 1], atol=0.1)
+        np.testing.assert_allclose(np.sort(np.abs(segments[..., 0]), axis=-1), np.full((2, 2), 10.0), atol=0.1)
 
 
 class TestViewerGLMinimumVersion(unittest.TestCase):
