@@ -129,9 +129,10 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
      - CPU; partial GPU
      - The CPU backend (``use_mujoco_cpu=True``) is deterministic. Native
        MuJoCo Warp backends receive ``DeterminismType.ALL`` before constants
-       are initialized, and select their supported deterministic kernels.
-       MuJoCo Warp still lacks contact and constraint sorting, so this
-       is not a bitwise trajectory guarantee. See
+       are initialized, select their supported deterministic kernels, and
+       sort contacts and constraint rows canonically. MuJoCo Warp does not
+       promise complete stepping determinism, so this is not a bitwise
+       guarantee for every model. See
        :ref:`mujoco-determinism` for configuration and downstream limits.
    * - :class:`~solvers.SolverStyle3D`
      - No
@@ -181,6 +182,9 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   the lifetime of a captured graph.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
+  MuJoCo Warp also sorts its contacts and constraint rows itself; the MuJoCo
+  Warp developers measured that sorting at 15-19% of step time for humanoid
+  scenes with 8192 worlds, on top of its deterministic reductions.
 
 Some combinations currently hit record-buffer limits:
 

@@ -33,6 +33,21 @@ def _build_model(device):
             )
         )
     template.add_articulation(joints)
+    # A touching pile gives each step enough contacts for the backend to emit
+    # constraint rows in a racy order unless it sorts them.
+    for i in range(3):
+        for j in range(3):
+            for k in range(2):
+                pile_body = template.add_body(
+                    xform=wp.transform(
+                        (0.4 + 0.095 * i, -0.1 + 0.095 * j, 0.045 + 0.09 * k),
+                        wp.quat_rpy(0.05 * i, 0.04 * j, 0.03 * k),
+                    )
+                )
+                if (i + j + k) % 2:
+                    template.add_shape_box(pile_body, hx=0.05, hy=0.05, hz=0.05)
+                else:
+                    template.add_shape_sphere(pile_body, radius=0.05)
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     for _ in range(2):
@@ -118,7 +133,7 @@ def _check_native_configuration(device_name, disable_first=False):
 
 
 def _check_native_rollout(device_name, use_mujoco_contacts):
-    """Exercise one small contact workload in an isolated process."""
+    """Repeat a contact-rich workload bit for bit in an isolated process."""
 
     test = unittest.TestCase()
     device = wp.get_device(device_name)
@@ -135,7 +150,11 @@ def _check_native_rollout(device_name, use_mujoco_contacts):
                 jacobian="sparse",
                 iterations=20,
                 ls_iterations=50,
+                # Newton contacts size nconmax from the collision pipeline.
+                nconmax=400 if use_mujoco_contacts else None,
+                njmax=800,
             )
+            observables = solver.observables({solver.ObservableKind.OVERFLOW})
             state0, state1 = model.state(), model.state()
             control = model.control()
             newton.eval_fk(model, state0.joint_q, state0.joint_qd, state0)
@@ -147,9 +166,9 @@ def _check_native_rollout(device_name, use_mujoco_contacts):
                 """Keep graph bindings fixed while advancing both state buffers."""
                 if pipeline is not None:
                     pipeline.collide(state0, contacts)
-                solver.step(state0, state1, control, contacts, 0.005)
+                solver.step(state0, state1, control, contacts, 0.005, observables=observables)
                 # Reuse this contact generation to exercise the cached conversion path.
-                solver.step(state1, state0, control, contacts, 0.005)
+                solver.step(state1, state0, control, contacts, 0.005, observables=observables)
 
             step_pair()
             graph = None
@@ -164,12 +183,14 @@ def _check_native_rollout(device_name, use_mujoco_contacts):
                 else:
                     wp.capture_launch(graph)
                 test.assertFalse(solver.mjw_data.overflow.numpy().any())
+                test.assertFalse(observables.overflow.numpy().any())
                 values = {name: getattr(solver.mjw_data, name).numpy().copy() for name in ("qpos", "qvel", "qacc")}
                 for name, value in values.items():
                     test.assertTrue(np.isfinite(value).all(), name)
                     np.testing.assert_array_equal(value[0], value[1], err_msg=name)
                 snapshots.append(values)
-            test.assertGreater(solver.mjw_data.nacon.numpy()[0], 0)
+            # The pile must produce enough contacts for row order to matter.
+            test.assertGreater(solver.mjw_data.nacon.numpy()[0], 40)
             return snapshots
 
     baseline = run(False)

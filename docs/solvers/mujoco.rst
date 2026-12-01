@@ -70,31 +70,31 @@ Warp mode separately.
 smooth dynamics (including mass/inertia and force accumulation), supported
 constraint/solver operations, passive forces, derivatives, sleeping, and
 selected sensors. This is per-kernel coverage, not a promise that every
-operation in those stages is deterministic. ``CONTACTS`` and ``CONSTRAINT``
-request the ordering hooks described below. Newton neither adds missing
-backend sorts nor broadens native atomic coverage with global compilation.
+operation in those stages is deterministic. Newton does not broaden native
+atomic coverage with global compilation.
+
+``CONTACTS`` sorts the contacts that MuJoCo Warp collision detection writes
+into a canonical order keyed by world, geometry, and contact data instead of
+by allocation slot. ``CONSTRAINT`` sorts the assembled constraint rows the
+same way and remaps the contact, friction, and sparse-Jacobian references to
+them. Constraint sorting ranks contacts by their keys, so it also orders
+contacts that Newton converts with ``use_mujoco_contacts=False``.
 
 .. important::
 
-   This is a request for the backend's available determinism features, **not
-   a certification of bitwise-identical trajectories**. MuJoCo Warp
-   exposes ``CONTACTS``, ``CONSTRAINT``, and ``ATOMICS`` bits, but its contact
-   and constraint sorting functions are still unimplemented hooks. Reading
-   back ``ALL`` only confirms configuration. See `MJWarp issue #1925
-   <https://github.com/google-deepmind/mujoco_warp/issues/1925>`_ and the
-   separate proposed `contact sorting #1923
-   <https://github.com/google-deepmind/mujoco_warp/pull/1923>`_ and
-   `constraint sorting #1924
-   <https://github.com/google-deepmind/mujoco_warp/pull/1924>`_ changes.
-   Newton does not include those patches or infer their presence from the enum.
+   This requests the backend's available determinism features; it is **not a
+   certification of bitwise-identical trajectories** for every model: MuJoCo
+   Warp does not promise complete stepping determinism, and ``ATOMICS``
+   coverage is per kernel. Reading back ``ALL`` only confirms configuration.
+   See the `MuJoCo Warp sorting change
+   <https://github.com/google-deepmind/mujoco_warp/pull/1422>`_ and `issue
+   #1925 <https://github.com/google-deepmind/mujoco_warp/issues/1925>`_.
 
 Downstream callers must account for the following boundaries:
 
 * With ``use_mujoco_contacts=False``, also construct
   ``newton.CollisionPipeline(model, deterministic=True)`` and pass its contacts
-  to the solver. The solver flag does not configure collision generation;
-  deterministic input contacts and conversion alone do not fix missing
-  backend constraint ordering.
+  to the solver. The solver flag does not configure collision generation.
 * Keep the device, backend/Warp versions, world count/order, solver settings,
   initial state, and control sequence fixed when testing repeatability.
   Cross-device, cross-version, cross-batch-size, and arbitrary-model equality

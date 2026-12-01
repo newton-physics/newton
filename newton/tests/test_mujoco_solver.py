@@ -8055,11 +8055,12 @@ class TestMuJoCoConversion(unittest.TestCase):
             atol=1.0e-6,
             rtol=0.0,
         )
-        geom_quat_wxyz = solver.mjw_model.geom_quat.numpy()[:, 0]
-        expected_xmat = np.stack(
-            [np.asarray(wp.quat_to_matrix(wp.quat(q[1], q[2], q[3], q[0]))).reshape(3, 3) for q in geom_quat_wxyz]
+        np.testing.assert_allclose(
+            solver.mjw_data.geom_xquat.numpy()[:, 0],
+            solver.mjw_model.geom_quat.numpy()[:, 0],
+            atol=1.0e-6,
+            rtol=0.0,
         )
-        np.testing.assert_allclose(solver.mjw_data.geom_xmat.numpy()[:, 0], expected_xmat, atol=1.0e-6, rtol=0.0)
 
         state_0 = model.state()
         state_1 = model.state()
