@@ -9434,6 +9434,7 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_subtree_tendon_survives_deferred_body_import(self):
+        """Keep custom-frequency imports within the requested subtree."""
         from pxr import Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -9448,7 +9449,8 @@ def Xform "Articulation" (
 
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
-        builder.add_usd(stage, root_path="/World/envs/env_0/plant")
+        with self.assertWarnsRegex(newton.NewtonWarning, "mjc:path has no wrap targets"):
+            builder.add_usd(stage, root_path="/World/envs/env_0/plant")
         model = builder.finalize(device="cpu")
         self.assertEqual(model.mujoco.tendon_label, [tendon_path])
 
@@ -9573,6 +9575,7 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_excluded_joint_single_body_articulations(self):
+        """Keep each excluded-joint endpoint in its own articulation."""
         from pxr import Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -9597,6 +9600,7 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_excluded_descendant_override_root_xform(self):
+        """Rebase deferred descendants with their articulation root."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()

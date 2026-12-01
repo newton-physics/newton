@@ -2106,6 +2106,8 @@ def parse_usd(
     # (root joints for these bodies will be added after mass properties are resolved)
     for path, rigid_body_desc in body_specs.items():
         key = str(path)
+        if collect_schema_attrs:
+            R.collect_prim_attrs(stage.GetPrimAtPath(path))
         # A deferred body under an articulation root must use the same root
         # rebasing as the bodies imported with that articulation.
         body_root_path = Sdf.Path(path).GetParentPath()
