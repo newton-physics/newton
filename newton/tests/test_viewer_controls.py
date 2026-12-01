@@ -2041,12 +2041,21 @@ class TestViewerProperties(unittest.TestCase):
         ws.model, ws.viewer = model, viewer
         ws._bindings = ws._bindings_components = None
         ws.history = ws._kinematic_state = ws._kinematic_indices = None
+        ws._kinematic_bodies = ws._joint_state_mismatch = None
         ws._cache, ws._live_cache = {}, {}
         ws.selection = {("articulation", 0), ("joint", 1)}
         ws.selected = ("joint", 1)
         shown = ws.joint_display_state()
         np.testing.assert_allclose(shown.joint_q.numpy(), expected_q, atol=1e-6)
         np.testing.assert_allclose(shown.joint_qd.numpy(), expected_qd, atol=1e-6)
+        # Stale joint state is recognized from the logged poses alone, so a
+        # custom loop without set_solver() is shown the same coordinates.
+        viewer.set_solver(None)
+        ws._live_cache.clear()
+        shown = ws.joint_display_state()
+        np.testing.assert_allclose(shown.joint_q.numpy(), expected_q, atol=1e-6)
+        np.testing.assert_allclose(shown.joint_qd.numpy(), expected_qd, atol=1e-6)
+        viewer.set_solver(SolverXPBD(model))
 
         # A body can be the active row while joint domains from the other
         # selected items are still displayed by the property inspector.
@@ -2139,7 +2148,7 @@ class TestViewerProperties(unittest.TestCase):
         rod_ws.tree = ModelTree(rod_model)
         rod_ws._bindings = rod_ws._bindings_components = None
         rod_ws.history = rod_ws._kinematic_state = rod_ws._kinematic_indices = None
-        rod_ws._kinematic_articulations = None
+        rod_ws._kinematic_articulations = rod_ws._kinematic_bodies = rod_ws._joint_state_mismatch = None
         rod_ws._cache, rod_ws._live_cache = {}, {}
 
         # Curve-only selection recovers curve joint coordinates instead of stale zeros.
@@ -3243,15 +3252,6 @@ class TestViewerProperties(unittest.TestCase):
         np.testing.assert_allclose(replayed.rigid_contact_surface_velocity.numpy()[0], [1.0, 2.0, 3.0])
         np.testing.assert_array_equal(replayed.soft_contact_rigid_indices.numpy()[0], [1, 2, 3])
 
-        # Maximal-coordinate solver detection distinguishes maximal vs reduced-coordinate solvers
-        # and handles subclasses via isinstance() rather than exact class-name matching.
-        class _CustomXPBD(newton.solvers.SolverXPBD):
-            pass
-
-        self.assertTrue(ViewerWorkspace._uses_maximal_coordinates(newton.solvers.SolverXPBD(model)))
-        self.assertTrue(ViewerWorkspace._uses_maximal_coordinates(_CustomXPBD(model)))
-        self.assertTrue(ViewerWorkspace._uses_maximal_coordinates(newton.solvers.SolverSemiImplicit(model)))
-        self.assertFalse(ViewerWorkspace._uses_maximal_coordinates(newton.solvers.SolverFeatherstone(model)))
 
     def test_frequency_discovery_and_live_control_edits(self) -> None:
         builder = newton.ModelBuilder()

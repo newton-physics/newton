@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import math
-import sys
 from time import perf_counter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
@@ -18,7 +17,7 @@ from ...._version import __version__
 from ...geometry.flags import ShapeFlags
 from ...geometry.raycast import raycast_kernel
 from ...geometry.types import GeoType
-from ...sim.articulation import eval_ik
+from ...sim.articulation import eval_fk, eval_ik
 from ...sim.enums import BodyFlags, JointType, ModelFlags
 from ...sim.model import Model
 from ...sim.state import State
@@ -112,6 +111,29 @@ def _frame_shape_bounds(
             wp.atomic_max(bounds, 1, axis, point[axis])
 
 
+
+@wp.kernel
+def _flag_joint_state_mismatch(
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    fk_body_q: wp.array[wp.transform],
+    fk_body_qd: wp.array[wp.spatial_vector],
+    mismatch: wp.array[wp.int32],
+):
+    """Flag bodies whose logged pose or velocity differs from forward kinematics of the logged joint state."""
+    i = wp.tid()
+    p = wp.transform_get_translation(body_q[i])
+    dp = wp.length(p - wp.transform_get_translation(fk_body_q[i]))
+    # Forward kinematics reproduces a solver's own result up to float rounding.
+    if dp > 1.0e-5 * (1.0 + wp.length(p)):
+        wp.atomic_max(mismatch, 0, 1)
+    if 1.0 - wp.abs(wp.dot(wp.transform_get_rotation(body_q[i]), wp.transform_get_rotation(fk_body_q[i]))) > 1.0e-6:
+        wp.atomic_max(mismatch, 0, 1)
+    v = body_qd[i]
+    if wp.length(v - fk_body_qd[i]) > 1.0e-4 * (1.0 + wp.length(v)):
+        wp.atomic_max(mismatch, 0, 1)
+
+
 class ViewerWorkspace:
     """Coordinate ViewerGL panels, selection, and edits for the active layer.
 
@@ -176,6 +198,9 @@ class ViewerWorkspace:
         self._kinematic_state = None
         self._kinematic_indices = None
         self._kinematic_articulations: tuple[int, ...] = ()
+        self._kinematic_bodies = None
+        """Forward-kinematics scratch for checking whether logged joint state matches the logged poses."""
+        self._joint_state_mismatch = None
         self._joint_values = None
         self.property_inspector = None
         self._bvh_options: dict[str, Any] = {}
@@ -483,6 +508,8 @@ class ViewerWorkspace:
         self._undo = None
         self._kinematic_state = None
         self._kinematic_indices = None
+        self._kinematic_bodies = None
+        self._joint_state_mismatch = None
         self._joint_values = None
         self._drag_undo = None
         self.message = ""
@@ -2296,29 +2323,6 @@ class ViewerWorkspace:
             self.property_inspector = PropertyInspector(self)
         return self.property_inspector
 
-    _MAXIMAL_SOLVER_CLASSES: ClassVar[tuple[tuple[str, str], ...]] = (
-        ("newton._src.solvers.xpbd.solver_xpbd", "SolverXPBD"),
-        ("newton._src.solvers.vbd.solver_vbd", "SolverVBD"),
-        ("newton._src.solvers.semi_implicit.solver_semi_implicit", "SolverSemiImplicit"),
-        ("newton._src.solvers.kamino.solver_kamino", "SolverKamino"),
-    )
-
-    @classmethod
-    def _uses_maximal_coordinates(cls, solver: object | None) -> bool:
-        """Report whether a solver steps maximal body coordinates without updating reduced joint_q/joint_qd."""
-        if solver is None:
-            return False
-        for module_name, class_name in cls._MAXIMAL_SOLVER_CLASSES:
-            module = sys.modules.get(module_name)
-            solver_cls = getattr(module, class_name, None) if module is not None else None
-            if isinstance(solver_cls, type) and isinstance(solver, solver_cls):
-                return True
-        coupled_mod = sys.modules.get("newton._src.solvers.coupled.solver_coupled")
-        coupled_cls = getattr(coupled_mod, "SolverCoupled", None) if coupled_mod is not None else None
-        if isinstance(coupled_cls, type) and isinstance(solver, coupled_cls):
-            return any(cls._uses_maximal_coordinates(entry.solver) for entry in solver._entries.values())
-        return False
-
     def _solver_properties(self) -> None:
         """Show generic ``SolverBase`` metadata and logged solver observables."""
         ui, w = self.gui.ui.imgui, self.widgets
@@ -2521,12 +2525,18 @@ class ViewerWorkspace:
         return self.viewer._last_state
 
     def joint_display_state(self) -> State | SimpleNamespace | None:
-        """Recover reduced coordinates for maximal-coordinate solvers on demand."""
+        """Return the displayed State, with joint coordinates recovered from body poses where they are stale.
+
+        Solvers that step maximal coordinates leave ``joint_q`` and ``joint_qd``
+        unchanged. For the selected articulations, the logged joint state is
+        shown only where its forward kinematics reproduces the logged body
+        poses and velocities; otherwise it is recovered with inverse
+        kinematics. No knowledge of the solver is needed, and consistent
+        coordinates keep multi-turn revolute winding.
+        """
         state = self.live_state()
         if state is None:
             return None
-        if not self._uses_maximal_coordinates(self.bindings.solver):
-            return state
         articulations = set()
         for kind, index in self.selection or ((self.selected,) if self.selected else ()):
             if kind == "articulation":
@@ -2558,17 +2568,43 @@ class ViewerWorkspace:
             self._kinematic_articulations = selected
             self._live_cache.pop("ik", None)
         if self._live_cache.get("ik") != id(state):
-            wp.copy(self._kinematic_state.joint_q, state.joint_q)
-            wp.copy(self._kinematic_state.joint_qd, state.joint_qd)
-            eval_ik(
-                self.model,
-                state,
-                self._kinematic_state.joint_q,
-                self._kinematic_state.joint_qd,
-                indices=self._kinematic_indices,
-            )
             self._live_cache["ik"] = id(state)
-        return self._kinematic_state
+            self._live_cache["joint_state_stale"] = stale = self._joint_state_is_stale(state)
+            if stale:
+                wp.copy(self._kinematic_state.joint_q, state.joint_q)
+                wp.copy(self._kinematic_state.joint_qd, state.joint_qd)
+                eval_ik(
+                    self.model,
+                    state,
+                    self._kinematic_state.joint_q,
+                    self._kinematic_state.joint_qd,
+                    indices=self._kinematic_indices,
+                )
+        return self._kinematic_state if self._live_cache["joint_state_stale"] else state
+
+    def _joint_state_is_stale(self, state: State) -> bool:
+        """Report whether the selected articulations' logged joint state disagrees with the logged body state."""
+        if state.body_q is None or state.body_qd is None or not len(state.body_q):
+            return False
+        bodies = self._kinematic_bodies
+        if bodies is None or len(bodies.body_q) != len(state.body_q) or bodies.body_q.device != state.body_q.device:
+            bodies = self._kinematic_bodies = SimpleNamespace(
+                body_q=wp.empty_like(state.body_q), body_qd=wp.empty_like(state.body_qd)
+            )
+            self._joint_state_mismatch = wp.zeros(1, dtype=wp.int32, device=state.body_q.device)
+        # Bodies outside the selected articulations keep the logged values.
+        wp.copy(bodies.body_q, state.body_q)
+        wp.copy(bodies.body_qd, state.body_qd)
+        eval_fk(self.model, state.joint_q, state.joint_qd, bodies, indices=self._kinematic_indices)
+        self._joint_state_mismatch.zero_()
+        wp.launch(
+            _flag_joint_state_mismatch,
+            dim=len(state.body_q),
+            inputs=[state.body_q, state.body_qd, bodies.body_q, bodies.body_qd],
+            outputs=[self._joint_state_mismatch],
+            device=state.body_q.device,
+        )
+        return bool(self._joint_state_mismatch.numpy()[0])
 
     def apply_edit(
         self,
