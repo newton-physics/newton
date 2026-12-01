@@ -335,9 +335,10 @@ class SolverKamino(SolverBase, CouplingInterface):
 
         angular_velocity_damping: float = 0.0
         """
-        A damping factor applied to the angular velocity of bodies during state integration.\n
-        This can help stabilize simulations with large time steps or high angular velocities.\n
-        Defaults to `0.0` (i.e. no damping).
+        The angular velocity damping rate [1/s] applied during state integration. Each step scales
+        the angular velocity of every dynamic body by ``1 - angular_velocity_damping * dt``.
+        This can help stabilize simulations with large time steps or high angular velocities.
+        Must be in the range ``[0.0, 1.0]``. Defaults to `0.0` (no damping).
         """
 
         collect_solver_info: bool = False

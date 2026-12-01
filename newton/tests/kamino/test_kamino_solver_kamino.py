@@ -2536,6 +2536,41 @@ class TestSolverKaminoImpl(NewtonTestCase):
         np.testing.assert_allclose(multi_state_n.dq_j.numpy(), multi_final_dq_j, rtol=rtol, atol=atol)
 
 
+class TestSolverKaminoAngularVelocityDamping(NewtonTestCase):
+    """Angular velocity damping scales body spin in every integrator."""
+
+    def setUp(self):
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.default_device = wp.get_device(test_context.device)
+        setup_test_output(self)
+
+    def test_angular_velocity_damping_scales_spin_each_step(self):
+        """Verify torque-free spin of an isotropic body decays by ``1 - damping * dt`` per step."""
+        omega0, damping, dt, num_steps = 5.0, 0.5, 0.01, 50
+        for integrator in ("euler", "moreau"):
+            with self.subTest(integrator=integrator):
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+                SolverKamino.register_custom_attributes(builder)
+                body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 10.0)), mass=1.0)
+                builder.add_shape_sphere(body, radius=0.1)
+                builder.add_ground_plane()
+                model = builder.finalize(device=self.default_device)
+                config = SolverKamino.Config(integrator=integrator, angular_velocity_damping=damping)
+                # Moreau-Jean requires a solver-owned pipeline to detect contacts at the mid-point.
+                pipeline = newton.CollisionPipeline(model) if integrator == "moreau" else None
+                solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                state_0.body_qd.assign(np.array([[0.0, 0.0, 0.0, 0.0, 0.0, omega0]], dtype=np.float32))
+                for _ in range(num_steps):
+                    solver.step(state_0, state_1, control, None, dt)
+                    state_0, state_1 = state_1, state_0
+
+                expected = omega0 * (1.0 - damping * dt) ** num_steps
+                np.testing.assert_allclose(state_0.body_qd.numpy()[0, 3:], [0.0, 0.0, expected], rtol=1e-4)
+
+
 class TestSolverKaminoMasslessBodies(NewtonTestCase):
     """Massless bodies are supported when fixed or prescribed and rejected otherwise."""
 
