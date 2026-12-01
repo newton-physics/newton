@@ -916,10 +916,33 @@ class ViewerBase(ABC):
 
         Raises:
             RuntimeError: No model has been set.
+            ValueError: An array declared by the active Model has a different
+                row count or device, for example because ``control`` was
+                created by another Model.
 
         .. experimental::
         """
+        if control is not None:
+            self._check_control_layout(control)
         self._set_inspection_component("control", control)
+
+    def _check_control_layout(self, control: newton.Control) -> None:
+        """Reject a Control whose declared arrays do not match the active Model's rows and device."""
+        model = self.model
+        if model is None:
+            raise RuntimeError("Call set_model() before setting inspection components.")
+        from .viewer_history import _component_arrays  # noqa: PLC0415
+
+        for name, array in _component_arrays(control, model=model).items():
+            spec = model._attribute_spec(name)
+            rows = model._attribute_frequency_count(spec.frequency) * spec.row_width
+            if array.shape[0] != rows:
+                raise ValueError(
+                    f"control.{name} has {array.shape[0]} rows, but the active model expects {rows}; "
+                    "pass a Control created by this model's control()"
+                )
+            if array.device != model.device:
+                raise ValueError(f"control.{name} is on {array.device}, but the active model is on {model.device}")
 
     def set_solver(self, solver: SolverBase | None) -> None:
         """Set the solver inspected in the active viewer layer.

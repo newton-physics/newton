@@ -2226,6 +2226,14 @@ class TestViewerProperties(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "active model"):
                 setter(component)
+        # A Control from a Model with another layout would be read with the
+        # active Model's rows, so it is rejected.
+        mismatched = newton.ModelBuilder()
+        link = mismatched.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        mismatched.add_articulation([mismatched.add_joint_free(link)])
+        with self.assertRaisesRegex(ValueError, "rows"):
+            viewer.set_control(mismatched.finalize(device="cpu").control())
+        self.assertIsNone(ws.bindings.control)
         viewer.set_control(other_model.control())
         self.assertIsNot(ws.bindings.control, control)
         viewer.activate(original_layer)
