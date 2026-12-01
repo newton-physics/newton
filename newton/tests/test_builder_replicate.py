@@ -1198,8 +1198,8 @@ class TestModelBuilderReplicate(unittest.TestCase):
         model = builder.finalize()
 
         (supplies,) = model.power_supplies
-        np.testing.assert_array_equal(supplies.actuators.numpy(), [1, 2])
-        np.testing.assert_array_equal(supplies.actuator_start.numpy(), [0, 1, 2])
+        np.testing.assert_array_equal(supplies.loads.numpy(), [1, 2])
+        np.testing.assert_array_equal(supplies.load_start.numpy(), [0, 1, 2])
         np.testing.assert_array_equal(supplies.world.numpy(), [1, 2])
 
 

@@ -2797,14 +2797,21 @@ class TestMotorDC(unittest.TestCase):
                 )
                 builder.add_power_supply(PowerSupplyDCSource, [slot], nominal_voltage=10.0, resistance=1.0)
                 model = builder.finalize(device=device, requires_grad=True)
-                actuator, state = model.actuators[0], model.state()
+                actuator, state, supply = model.actuators[0], model.state(), model.power_supplies[0]
                 controls = tuple(model.control() for _ in range(4))
+                supply_states = [supply.state() for _ in range(4)]
                 for control in controls:
                     control.joint_target_q.fill_(0.5)
                 with wp.Tape() as tape:
                     for k in range(3):
                         actuator.step(state, controls[k], dt=0.01)
-                        model.power_supplies[0].step(controls[k], dt=0.01, next_control=controls[k + 1])
+                        supply.step(
+                            controls[k].actuator_supply_current,
+                            controls[k + 1].actuator_supply_voltage,
+                            supply_states[k],
+                            supply_states[k + 1],
+                            dt=0.01,
+                        )
                 tape.backward(grads={controls[2].joint_f: wp.ones_like(controls[2].joint_f)})
                 np.testing.assert_allclose(controls[2].joint_f.numpy(), [4.0625], rtol=1e-6)
                 np.testing.assert_allclose(actuator.drive.kp.grad.numpy(), [2.8125], rtol=1e-6)
@@ -2820,21 +2827,15 @@ class TestMotorDC(unittest.TestCase):
         supply = PowerSupplyDCSource(
             nominal_voltage=wp.full(1, 10.0, dtype=float, device=device),
             resistance=wp.full(1, 1.0, dtype=float, device=device, requires_grad=True),
-            capacitance=wp.zeros(1, dtype=float, device=device),
-            actuator_start=wp.array([0, 1], dtype=wp.int32, device=device),
-            actuators=wp.array([0], dtype=wp.int32, device=device),
+            load_start=wp.array([0, 1], dtype=wp.int32, device=device),
+            loads=wp.array([0], dtype=wp.int32, device=device),
         )
-        controls = [
-            {
-                "actuator_supply_current": wp.full(1, current, dtype=float, device=device),
-                "actuator_supply_voltage": wp.zeros(1, dtype=float, device=device, requires_grad=True),
-            }
-            for current in (2.0, 4.0, 0.0)
-        ]
+        states = [supply.state() for _ in range(3)]
+        voltages = [wp.zeros(1, dtype=float, device=device, requires_grad=True) for _ in range(2)]
         with wp.Tape() as tape:
-            for k in range(2):
-                supply.step(controls[k], dt=0.01, next_control=controls[k + 1])
-        voltages = [c["actuator_supply_voltage"] for c in controls[1:]]
+            for k, current in enumerate((2.0, 4.0)):
+                load_current = wp.full(1, current, dtype=float, device=device)
+                supply.step(load_current, voltages[k], states[k], states[k + 1], dt=0.01)
         tape.backward(grads={v: wp.ones(1, dtype=float, device=device) for v in voltages})
         np.testing.assert_allclose([v.numpy()[0] for v in voltages], [8.0, 6.0])
         np.testing.assert_allclose(supply.resistance.grad.numpy(), [-6.0], rtol=1e-6)
@@ -2933,8 +2934,9 @@ class TestMotorDC(unittest.TestCase):
         self.assertEqual(len(model.actuators), 2)
         source = np.array([0, 0, 1, 2, 2, 3])
         (sources,) = model.power_supplies
-        np.testing.assert_array_equal(sources.actuator_start.numpy(), [0, 2, 3, 5, 6])
-        np.testing.assert_array_equal(sources.actuators.numpy(), np.arange(6))
+        np.testing.assert_array_equal(sources.load_start.numpy(), [0, 2, 3, 5, 6])
+        np.testing.assert_array_equal(sources.loads.numpy(), np.arange(6))
+        supply_states = [sources.state(), sources.state()]
 
         q = np.array([0.3, 0.015, -0.1, -0.2, -0.017, 0.4], dtype=np.float32)
         qd = np.array([0.0, 0.0, 6.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -2963,260 +2965,290 @@ class TestMotorDC(unittest.TestCase):
             applied = np.zeros(model.joint_dof_count)
             np.add.at(applied, dof, kt * current)
             np.testing.assert_allclose(control.joint_f.numpy(), applied, rtol=1e-4)
-            sources.step(control, dt=dt)
+            sources.step(control.actuator_supply_current, control.actuator_supply_voltage, *supply_states, dt=dt)
+            supply_states.reverse()
             drawn = np.bincount(source, duty * current, minlength=4)
+            np.testing.assert_allclose(supply_states[0].current.numpy(), drawn, rtol=1e-4, atol=1e-6)
             if step == 0:
                 self.assertTrue(0.0 < drawn[0] < duty[0] * current[0] and drawn[1] < 0.0)
 
-        sources.reset(control, world_mask=wp.array([True, False, False], dtype=wp.bool))
-        dropped = nominal - source_resistance * drawn
-        np.testing.assert_allclose(
-            control.actuator_supply_voltage.numpy(), np.where(np.arange(4) < 2, nominal, dropped)[source], rtol=1e-5
+        sources.reset(
+            control.actuator_supply_voltage, supply_states[0], world_mask=wp.array([True, False, False], dtype=wp.bool)
         )
+        expected = np.where(np.arange(4) < 2, nominal, nominal - source_resistance * drawn)
+        np.testing.assert_allclose(supply_states[0].voltage.numpy(), expected, rtol=1e-5)
+        np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), expected[source], rtol=1e-5)
 
 
-def _supply_control(current: float | Sequence[float], device=None, requires_grad: bool = False) -> dict[str, wp.array]:
-    """Return a ``sim_control`` mapping for one actuator per entry of *current*."""
-    current = np.atleast_1d(np.asarray(current, dtype=np.float32))
-    return {
-        "actuator_supply_current": wp.array(current, dtype=float, device=device),
-        "actuator_supply_voltage": wp.zeros(len(current), dtype=float, device=device, requires_grad=requires_grad),
-    }
-
-
-def _one_per_actuator(supply_class: type, count: int = 1, device=None, requires_grad: bool = False, **kwargs: Any):
-    """Construct *count* supplies of *supply_class*, each powering one actuator, from resolved arguments."""
-    args = supply_class.resolve_arguments(kwargs)
+def _supplies(supply_class: type, *args: dict[str, Any], requires_grad: bool = False, world_count: int = 0):
+    """Construct one supply of *supply_class* per dictionary of *args*, each powering one load in world ``b``."""
+    resolved = [supply_class.resolve_arguments(a) for a in args]
+    stack = getattr(supply_class, "stack", None)
+    if stack is not None:
+        arrays = stack(resolved, requires_grad=requires_grad)
+    else:
+        arrays = {k: wp.array([r[k] for r in resolved], dtype=float, requires_grad=requires_grad) for k in resolved[0]}
+    count = len(args)
     return supply_class(
-        **{
-            name: wp.full(count, value, dtype=float, device=device, requires_grad=requires_grad)
-            for name, value in args.items()
-        },
-        actuator_start=wp.array(np.arange(count + 1), dtype=wp.int32, device=device),
-        actuators=wp.array(np.arange(count), dtype=wp.int32, device=device),
+        **arrays,
+        load_start=wp.array(np.arange(count + 1), dtype=wp.int32),
+        loads=wp.array(np.arange(count), dtype=wp.int32),
+        world=wp.array(np.arange(count), dtype=wp.int32) if world_count else None,
+        world_count=world_count,
     )
 
 
 def _cell_ocv(state_of_charge: float | np.ndarray) -> np.ndarray:
-    cell_voltage = np.array(PowerSupplyBattery.OCV_CELL_VOLTAGE)
+    cell_voltage = np.array(PowerSupplyBattery.OCV_LITHIUM_ION_NMC)
     return np.interp(state_of_charge, np.linspace(0.0, 1.0, len(cell_voltage)), cell_voltage)
 
 
 class TestPowerSupply(unittest.TestCase):
-    """DC sources and batteries driven directly by the current of their actuators."""
+    """DC sources and batteries driven directly by the current of their loads."""
 
-    def test_dc_source_capacitor_relaxes_exponentially(self):
+    def test_dc_source_bus_lag(self):
         """The bus voltage relaxes toward ``E - R I`` with time constant ``R C``, above ``E`` under regeneration.
 
         A 10 V source with ``R = 1`` and ``C = 0.5`` has ``R C = 0.5``. Starting
-        charged to 10 V, a 2 A load gives ``V_k = 8 + 2 exp(-k dt / 0.5)``,
-        and a 2 A regenerative current then pulls it toward 12 V. Without a
-        capacitor, the voltage is ``E - R I`` at once.
+        at 10 V, a 2 A load gives ``V_k = 8 + 2 exp(-k dt / 0.5)``, and a 2 A
+        regenerative current then pulls it toward 12 V. Without a capacitor,
+        the voltage is ``E - R I`` at once.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
                 dt = 0.1
-                supply = _one_per_actuator(PowerSupplyDCSource, nominal_voltage=10.0, resistance=1.0, capacitance=0.5)
-                self.assertFalse(supply.is_stateful())
-                self.assertIsNone(supply.state())
-                control = _supply_control(2.0)
-                supply.reset(control)
-                np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), [10.0])
+                supply = _supplies(
+                    PowerSupplyDCSource, {"nominal_voltage": 10.0, "resistance": 1.0, "capacitance": 0.5}
+                )
+                np.testing.assert_allclose(supply.bus_time_constant.numpy(), [0.5])
+                states = [supply.state(), supply.state()]
+                current, voltage = wp.full(1, 2.0, dtype=float), wp.zeros(1, dtype=float)
+                supply.reset(voltage, states[0])
+                np.testing.assert_allclose(voltage.numpy(), [10.0])
                 for k in range(1, 4):
-                    supply.step(control, dt=dt)
+                    supply.step(current, voltage, *states, dt=dt)
+                    states.reverse()
                     expected = 8.0 + 2.0 * math.exp(-k * dt / 0.5)
-                    np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), [expected], rtol=1e-6)
-                control["actuator_supply_current"].fill_(-2.0)
+                    np.testing.assert_allclose(voltage.numpy(), [expected], rtol=1e-6)
+                current.fill_(-2.0)
                 for _ in range(200):
-                    supply.step(control, dt=dt)
-                np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), [12.0], rtol=1e-5)
+                    supply.step(current, voltage, *states, dt=dt)
+                    states.reverse()
+                np.testing.assert_allclose(voltage.numpy(), [12.0], rtol=1e-5)
 
-                resistive = _one_per_actuator(PowerSupplyDCSource, nominal_voltage=10.0, resistance=1.0)
-                control = _supply_control(2.0)
-                resistive.step(control, dt=dt)
-                np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), [8.0])
+                resistive = _supplies(PowerSupplyDCSource, {"nominal_voltage": 10.0, "resistance": 1.0})
+                states = [resistive.state(), resistive.state()]
+                current.fill_(2.0)
+                resistive.step(current, voltage, *states, dt=dt)
+                np.testing.assert_allclose(voltage.numpy(), [8.0])
                 with self.assertRaisesRegex(ValueError, "requires dt"):
-                    resistive.step(control)
+                    resistive.step(current, voltage, *states, dt=None)
+                with self.assertRaisesRegex(ValueError, "two distinct states"):
+                    resistive.step(current, voltage, states[0], states[0], dt=dt)
 
     def test_battery_discharge_follows_ocv_curve(self):
-        """A discharging pack loses charge at ``I / Q`` and sags by ``R0 I`` and the polarization voltage.
+        """A discharging pack loses charge at ``I / Q`` and sags by ``R I`` and its polarization voltage.
 
-        Six cells of 1 A·h discharge at 3.6 A, which takes 0.001 of the
-        charge per second. The terminal voltage is ``6 U_oc(s) - R0 I - V1``,
-        where ``V1`` relaxes toward ``R1 I`` with time constant ``R1 C1 = 20 s``.
+        Six cells of 1 A·h discharge at 3.6 A, which takes 0.001 of the charge
+        per second. The cell values are scaled to the pack: ``R = 6 * 0.01``
+        and ``R_1 = 6 * 0.004``. The voltage is ``6 U_oc(s) - R I - v_1``, with
+        the closed form ``v_1 = R_1 I (1 - exp(-t / 20))``.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
-                r0, r1, c1, current, dt = 0.05, 0.02, 1000.0, 3.6, 1.0
-                battery = _one_per_actuator(
+                current, dt, tau = 3.6, 1.0, 20.0
+                battery = _supplies(
                     PowerSupplyBattery,
-                    series_cells=6,
-                    capacity=1.0,
-                    resistance=r0,
-                    polarization_resistance=r1,
-                    polarization_capacitance=c1,
-                    initial_state_of_charge=0.8,
+                    {
+                        "ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
+                        "series_cells": 6,
+                        "capacity_ah": 1.0,
+                        "resistance": 0.01,
+                        "polarization_resistance": (0.004,),
+                        "polarization_time_constant": (tau,),
+                        "initial_state_of_charge": 0.8,
+                    },
                 )
-                self.assertTrue(battery.is_stateful())
-                np.testing.assert_allclose(battery.min_voltage.numpy(), [18.0])
-                state_0, state_1 = battery.state(), battery.state()
-                np.testing.assert_allclose(state_0.state_of_charge.numpy(), [0.8])
-                control = _supply_control(current)
-                battery.reset(control)
-                np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), 6.0 * _cell_ocv(0.8), rtol=1e-6)
-
-                polarization = 0.0
-                decay = math.exp(-dt / (r1 * c1))
+                np.testing.assert_allclose(battery.capacity.numpy(), [3600.0])
+                states = [battery.state(), battery.state()]
+                load_current, voltage = wp.full(1, current, dtype=float), wp.zeros(1, dtype=float)
+                battery.reset(voltage, states[0])
+                np.testing.assert_allclose(voltage.numpy(), 6.0 * _cell_ocv(0.8), rtol=1e-6)
                 for k in range(1, 6):
-                    battery.step(control, state_0, state_1, dt=dt)
-                    state_0, state_1 = state_1, state_0
+                    battery.step(load_current, voltage, *states, dt=dt)
+                    states.reverse()
                     state_of_charge = 0.8 - k * current * dt / 3600.0
-                    polarization = polarization * decay + r1 * current * (1.0 - decay)
-                    np.testing.assert_allclose(state_0.state_of_charge.numpy(), [state_of_charge], rtol=1e-6)
-                    np.testing.assert_allclose(state_0.polarization_voltage.numpy(), [polarization], rtol=1e-5)
-                    expected = 6.0 * _cell_ocv(state_of_charge) - r0 * current - polarization
-                    np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), [expected], rtol=1e-6)
-                with self.assertRaisesRegex(ValueError, "requires current_state and next_state"):
-                    battery.step(control, dt=dt)
+                    polarization = 0.024 * current * (1.0 - math.exp(-k * dt / tau))
+                    np.testing.assert_allclose(states[0].state_of_charge.numpy(), [state_of_charge], rtol=1e-6)
+                    np.testing.assert_allclose(states[0].polarization_voltage.numpy(), [[polarization]], rtol=1e-5)
+                    expected = 6.0 * _cell_ocv(state_of_charge) - 0.06 * current - polarization
+                    np.testing.assert_allclose(voltage.numpy(), [expected], rtol=1e-6)
 
     def test_battery_regeneration_charges_up_to_limit_and_full(self):
         """Regenerative current charges the pack, limited to ``max_charge_current`` and to a full pack.
 
         Pack 0, half charged, accepts 4 A of the 10 A the motors regenerate,
-        so its charge rises and its voltage exceeds the open-circuit voltage
-        by ``4 R0``. Pack 1 accepts all of it. Pack 2 is full and accepts
-        nothing, so it stays at the full open-circuit voltage.
+        so its charge rises by ``0.9 * 4 A * dt / Q`` with a Coulombic
+        efficiency of 0.9, and its voltage exceeds the open-circuit voltage by
+        ``4 R``. Pack 1 accepts all of it. Pack 2 is full and accepts nothing.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
-                r0, dt = 0.1, 2.0
-                packs = []
-                for initial, limit in ((0.5, 4.0), (0.5, math.inf), (1.0, math.inf)):
-                    packs.append(
-                        _one_per_actuator(
-                            PowerSupplyBattery,
-                            series_cells=4,
-                            capacity=2.0,
-                            resistance=r0,
-                            initial_state_of_charge=initial,
-                            max_charge_current=limit,
-                        )
-                    )
-                for pack, initial, accepted in zip(packs, (0.5, 0.5, 1.0), (4.0, 10.0, 0.0), strict=True):
-                    control = _supply_control(-10.0)
-                    state_0, state_1 = pack.state(), pack.state()
-                    pack.step(control, state_0, state_1, dt=dt)
-                    state_of_charge = min(initial + accepted * dt / (3600.0 * 2.0), 1.0)
-                    np.testing.assert_allclose(state_1.state_of_charge.numpy(), [state_of_charge], rtol=1e-6)
-                    expected = 4.0 * _cell_ocv(state_of_charge) + r0 * accepted
-                    np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), [expected], rtol=1e-6)
+                dt = 2.0
+                pack = {
+                    "ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
+                    "series_cells": 4,
+                    "capacity_ah": 2.0,
+                    "resistance": 0.025,
+                    "coulombic_efficiency": 0.9,
+                }
+                packs = _supplies(
+                    PowerSupplyBattery,
+                    {**pack, "initial_state_of_charge": 0.5, "max_charge_current": 4.0},
+                    {**pack, "initial_state_of_charge": 0.5},
+                    {**pack, "initial_state_of_charge": 1.0},
+                )
+                states = [packs.state(), packs.state()]
+                voltage = wp.zeros(3, dtype=float)
+                packs.step(wp.full(3, -10.0, dtype=float), voltage, *states, dt=dt)
+                accepted = np.array([4.0, 10.0, 0.0])
+                state_of_charge = np.minimum([0.5, 0.5, 1.0] + 0.9 * accepted * dt / 7200.0, 1.0)
+                np.testing.assert_allclose(states[1].state_of_charge.numpy(), state_of_charge, rtol=1e-6)
+                expected = 4.0 * _cell_ocv(state_of_charge) + 0.1 * accepted
+                np.testing.assert_allclose(voltage.numpy(), expected, rtol=1e-6)
 
-    def test_battery_cutoff_latches_until_reset(self):
-        """The pack disconnects below ``min_voltage`` or when empty, and stays off until reset.
+    def test_battery_cutoffs_latch_until_reset(self):
+        """Each cutoff sets its code and 0 V, which latch until a masked reset of the pack's world.
 
-        Pack 0 has 5 % charge, 3.35 V per cell, and sags below its 18 V
-        cutoff under 10 A through 0.5 Ω. Pack 1 has no cutoff voltage but
-        empties within the step. Both then supply 0 V without load, until a
-        reset of world 1 restores pack 1 only.
+        Pack 0 sags below 18 V under 10 A through 0.5 Ω. Pack 1 rises above
+        25.2 V while charging at 10 A through 0.6 Ω. Pack 2 has a two-point
+        table and empties within the step. All then supply 0 V without load,
+        until a reset of world 1 restores pack 1 only.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
-                args = PowerSupplyBattery.resolve_arguments
-                values = [
-                    args({"series_cells": 6, "capacity": 1.0, "resistance": 0.5, "initial_state_of_charge": 0.05}),
-                    args({"series_cells": 6, "capacity": 1e-3, "min_voltage": 0.0, "initial_state_of_charge": 0.001}),
+                nmc = {"ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC, "series_cells": 6, "capacity_ah": 1.0}
+                battery = _supplies(
+                    PowerSupplyBattery,
+                    {**nmc, "resistance": 0.5 / 6.0, "min_voltage": 3.0, "initial_state_of_charge": 0.05},
+                    {**nmc, "resistance": 0.1, "max_voltage": 4.2, "initial_state_of_charge": 0.5},
+                    {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity": 1e-3, "initial_state_of_charge": 0.001},
+                    world_count=3,
+                )
+                self.assertEqual(battery.ocv_voltage.shape, (3, 21))
+                states = [battery.state(), battery.state()]
+                current, voltage = wp.array([10.0, -10.0, 10.0], dtype=float), wp.zeros(3, dtype=float)
+                battery.step(current, voltage, *states, dt=1.0)
+                cutoffs = [
+                    PowerSupplyBase.CUTOFF_UNDERVOLTAGE,
+                    PowerSupplyBase.CUTOFF_OVERVOLTAGE,
+                    PowerSupplyBase.CUTOFF_EMPTY,
                 ]
-                battery = PowerSupplyBattery(
-                    **{name: wp.array([v[name] for v in values], dtype=float) for name in values[0]},
-                    actuator_start=wp.array([0, 1, 2], dtype=wp.int32),
-                    actuators=wp.array([0, 1], dtype=wp.int32),
-                    world=wp.array([0, 1], dtype=wp.int32),
-                    world_count=2,
-                )
-                state_0, state_1 = battery.state(), battery.state()
-                control = _supply_control([10.0, 10.0])
-                battery.step(control, state_0, state_1, dt=1.0)
-                np.testing.assert_array_equal(state_1.cutoff.numpy(), [1, 1])
-                np.testing.assert_allclose(state_1.state_of_charge.numpy()[1], 0.0)
-                np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), [0.0, 0.0])
+                np.testing.assert_array_equal(states[1].cutoff.numpy(), cutoffs)
+                np.testing.assert_allclose(states[1].state_of_charge.numpy()[2], 0.0)
+                np.testing.assert_allclose(voltage.numpy(), [0.0, 0.0, 0.0])
 
-                control["actuator_supply_current"].zero_()
-                battery.step(control, state_1, state_0, dt=1.0)
-                np.testing.assert_array_equal(state_0.cutoff.numpy(), [1, 1])
-                np.testing.assert_allclose(control["actuator_supply_voltage"].numpy(), [0.0, 0.0])
+                current.zero_()
+                battery.step(current, voltage, states[1], states[0], dt=1.0)
+                np.testing.assert_array_equal(states[0].cutoff.numpy(), cutoffs)
+                np.testing.assert_allclose(voltage.numpy(), [0.0, 0.0, 0.0])
 
-                battery.reset(control, state_0, world_mask=wp.array([False, True, False], dtype=wp.bool))
-                np.testing.assert_array_equal(state_0.cutoff.numpy(), [1, 0])
-                np.testing.assert_allclose(state_0.state_of_charge.numpy()[1], 0.001, rtol=1e-6)
-                np.testing.assert_allclose(
-                    control["actuator_supply_voltage"].numpy(), [0.0, 6.0 * _cell_ocv(0.001)], rtol=1e-6
-                )
-                state_1.assign(state_0)
-                np.testing.assert_array_equal(state_1.cutoff.numpy(), [1, 0])
+                battery.reset(voltage, states[0], world_mask=wp.array([False, True, False, False], dtype=wp.bool))
+                np.testing.assert_array_equal(states[0].cutoff.numpy(), [1, 0, 3])
+                np.testing.assert_allclose(states[0].state_of_charge.numpy()[1], 0.5)
+                np.testing.assert_allclose(voltage.numpy(), [0.0, 6.0 * _cell_ocv(0.5), 0.0], rtol=1e-6)
+                states[1].assign(states[0])
+                np.testing.assert_array_equal(states[1].cutoff.numpy(), [1, 0, 3])
                 with self.assertRaisesRegex(TypeError, "Cannot assign"):
-                    state_1.assign(PowerSupplyBase.State())
+                    states[1].assign(PowerSupplyBase.State(3, device))
 
     def test_battery_resistance_gradient_over_two_steps(self):
-        """With one state and ``Control`` per step, the terminal voltages differentiate through ``R0``.
+        """With one state and voltage array per step, the voltages differentiate through ``R``.
 
-        Under 2 A, then 4 A, the voltages fall by ``2 R0`` and ``4 R0``, so their
-        sum has derivative -6 with respect to ``R0``.
+        Under 2 A, then 4 A, the voltages fall by ``2 R`` and ``4 R``, so their
+        sum has derivative -6 with respect to ``R``.
         """
         device = wp.get_device()
-        battery = _one_per_actuator(
-            PowerSupplyBattery, device=device, requires_grad=True, series_cells=6, capacity=5.0, resistance=0.05
+        battery = _supplies(
+            PowerSupplyBattery,
+            {
+                "ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
+                "series_cells": 6,
+                "capacity_ah": 5.0,
+                "resistance": 0.01,
+            },
+            requires_grad=True,
         )
         states = [battery.state() for _ in range(3)]
-        controls = [_supply_control(current, device, requires_grad=True) for current in (2.0, 4.0, 0.0)]
+        voltages = [wp.zeros(1, dtype=float, requires_grad=True) for _ in range(2)]
         with wp.Tape() as tape:
-            for k in range(2):
-                battery.step(controls[k], states[k], states[k + 1], dt=0.01, next_control=controls[k + 1])
-        voltages = [c["actuator_supply_voltage"] for c in controls[1:]]
+            for k, current in enumerate((2.0, 4.0)):
+                battery.step(wp.full(1, current, dtype=float), voltages[k], states[k], states[k + 1], dt=0.01)
         tape.backward(grads={v: wp.ones(1, dtype=float, device=device) for v in voltages})
         np.testing.assert_allclose(battery.resistance.grad.numpy(), [-6.0], rtol=1e-5)
 
     def test_battery_in_model_powers_servo(self):
-        """A pack added with ``add_power_supply`` powers a servo, loses charge, and resets per world.
+        """Packs with tuple-valued arguments, added with ``add_power_supply``, power servos and reset per world.
 
-        Two worlds each have one DUTY servo on a 6-cell pack. Stepping the
-        servo and the pack lowers the charge of both packs and their voltage
-        below the full open-circuit voltage; resetting world 0 restores its
-        pack only.
+        Each of two worlds has two DUTY servos, one on a 6-cell NMC pack with
+        two polarization pairs and one on a pack with a two-point table and
+        none. ``finalize`` pads the tables and pairs into one object. Stepping
+        the servos and the packs lowers their charge and voltage; resetting
+        world 0 restores its packs only.
         """
         template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        joint = template.add_joint_revolute(-1, template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
-        template.add_articulation([joint])
-        servo = template.add_actuator(
-            DrivePD,
-            index=template.joint_qd_start[joint],
-            kp=1.0,
-            output_space=DriveOutputSpace.DUTY,
-            motor=(MotorDC, {"kt": 0.5, "resistance": 0.5, "use_power_supply": True}),
-        )
+        servos = []
+        for _ in range(2):
+            joint = template.add_joint_revolute(-1, template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
+            template.add_articulation([joint])
+            servos.append(
+                template.add_actuator(
+                    DrivePD,
+                    index=template.joint_qd_start[joint],
+                    kp=1.0,
+                    output_space=DriveOutputSpace.DUTY,
+                    motor=(MotorDC, {"kt": 0.5, "resistance": 0.5, "use_power_supply": True}),
+                )
+            )
         template.add_power_supply(
-            PowerSupplyBattery, [servo], series_cells=6, capacity=0.01, resistance=0.1, initial_state_of_charge=0.9
+            PowerSupplyBattery,
+            servos[:1],
+            ocv_voltage=PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
+            series_cells=6,
+            capacity_ah=0.01,
+            resistance=0.02,
+            polarization_resistance=(0.01, 0.005),
+            polarization_capacitance=(1000.0, 20000.0),
+            initial_state_of_charge=0.9,
         )
+        template.add_power_supply(PowerSupplyBattery, servos[1:], ocv_voltage=(20.0, 25.0), capacity=36.0)
         builder = newton.ModelBuilder()
         builder.replicate(template, 2)
         model = builder.finalize()
         (battery,) = model.power_supplies
         self.assertIsInstance(battery, PowerSupplyBattery)
+        np.testing.assert_allclose(battery.ocv_voltage.numpy()[1], [20.0] + [25.0] * 20)
+        np.testing.assert_allclose(battery.polarization_resistance.numpy(), [[0.06, 0.03], [0.0, 0.0]] * 2, rtol=1e-6)
+        np.testing.assert_allclose(battery.polarization_time_constant.numpy()[0], [10.0, 100.0], rtol=1e-6)
         state, control = model.state(), model.control()
-        full = 6.0 * _cell_ocv(0.9)
-        np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), [full, full], rtol=1e-6)
+        full = np.tile([6.0 * _cell_ocv(0.9), 25.0], 2)
+        np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), full, rtol=1e-6)
         control.joint_target_q.fill_(0.5)
-        supply_0, supply_1 = battery.state(), battery.state()
+        supply_states = [battery.state(), battery.state()]
         for _ in range(3):
             control.joint_f.zero_()
-            model.actuators[0].step(state, control, dt=0.01)
-            battery.step(control, supply_0, supply_1, dt=0.01)
-            supply_0, supply_1 = supply_1, supply_0
-        self.assertTrue(np.all(supply_0.state_of_charge.numpy() < 0.9))
+            for actuator in model.actuators:
+                actuator.step(state, control, dt=0.01)
+            battery.step(control.actuator_supply_current, control.actuator_supply_voltage, *supply_states, dt=0.01)
+            supply_states.reverse()
+        self.assertTrue(np.all(supply_states[0].state_of_charge.numpy() < [0.9, 1.0, 0.9, 1.0]))
         self.assertTrue(np.all(control.actuator_supply_voltage.numpy() < full))
-        battery.reset(control, supply_0, world_mask=wp.array([True, False, False], dtype=wp.bool))
-        np.testing.assert_allclose(supply_0.state_of_charge.numpy()[0], 0.9, rtol=1e-6)
-        self.assertLess(supply_0.state_of_charge.numpy()[1], 0.9)
-        np.testing.assert_allclose(control.actuator_supply_voltage.numpy()[0], full, rtol=1e-6)
+        battery.reset(
+            control.actuator_supply_voltage, supply_states[0], world_mask=wp.array([True, False, False], dtype=wp.bool)
+        )
+        np.testing.assert_allclose(supply_states[0].state_of_charge.numpy()[:2], [0.9, 1.0], rtol=1e-6)
+        self.assertTrue(np.all(supply_states[0].state_of_charge.numpy()[2:] < [0.9, 1.0]))
+        np.testing.assert_allclose(control.actuator_supply_voltage.numpy()[:2], full[:2], rtol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -5876,21 +5908,26 @@ class TestActuatorBuilder(unittest.TestCase):
         builder.add_power_supply(PowerSupplyDCSource, [1], nominal_voltage=12.0, resistance=0.5)
 
         valid = {"nominal_voltage": 12.0, "resistance": 0.5, "capacitance": 1e-3}
-        battery = {"series_cells": 6, "capacity": 2.0}
+        battery = {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity_ah": 2.0}
         cases = {
             "at least one": (PowerSupplyDCSource, [], valid),
             "requires 'nominal_voltage'": (PowerSupplyDCSource, [2], {"resistance": 0.5}),
             "resistance must be non-negative": (PowerSupplyDCSource, [2], {**valid, "resistance": -0.5}),
             "capacitance must be non-negative": (PowerSupplyDCSource, [2], {**valid, "capacitance": -1.0}),
             r"unknown argument\(s\) \['min_voltage'\]": (PowerSupplyDCSource, [2], {**valid, "min_voltage": 9.0}),
-            "requires 'capacity'": (PowerSupplyBattery, [2], {"series_cells": 6}),
-            "series_cells must be positive": (PowerSupplyBattery, [2], {**battery, "series_cells": 0}),
+            "requires 'capacity'": (PowerSupplyBattery, [2], {"ocv_voltage": (3.0, 4.2)}),
+            "series_cells must be a whole number": (PowerSupplyBattery, [2], {**battery, "series_cells": 0}),
+            "ocv_voltage must be finite, non-negative and not decrease": (
+                PowerSupplyBattery,
+                [2],
+                {**battery, "ocv_voltage": (4.2, 3.0)},
+            ),
             "max_charge_current must be non-negative": (
                 PowerSupplyBattery,
                 [2],
                 {**battery, "max_charge_current": -1.0},
             ),
-            "initial_state_of_charge must be at most 1": (
+            r"initial_state_of_charge must be in \[0, 1\]": (
                 PowerSupplyBattery,
                 [2],
                 {**battery, "initial_state_of_charge": 1.5},
@@ -5939,8 +5976,8 @@ class TestActuatorBuilder(unittest.TestCase):
         self.assertEqual(model.actuator_count, 6)
         (supplies,) = model.power_supplies
         self.assertEqual(supplies.num_power_supplies, 3)
-        np.testing.assert_array_equal(supplies.actuator_start.numpy(), [0, 1, 2, 3])
-        np.testing.assert_array_equal(supplies.actuators.numpy(), [1, 3, 5])
+        np.testing.assert_array_equal(supplies.load_start.numpy(), [0, 1, 2, 3])
+        np.testing.assert_array_equal(supplies.loads.numpy(), [1, 3, 5])
         np.testing.assert_array_equal(supplies.world.numpy(), [0, 1, 2])
         for name, frequency in {
             "actuator_supply_current": actuator,
@@ -6000,8 +6037,8 @@ class TestActuatorBuilder(unittest.TestCase):
         np.testing.assert_allclose(ankle_and_toe.motor.resistance.numpy(), [2.0] * 4)
         self.assertEqual(len(model.actuators), 2)
         (supplies,) = model.power_supplies
-        np.testing.assert_array_equal(supplies.actuator_start.numpy(), [0, 2, 4])
-        np.testing.assert_array_equal(supplies.actuators.numpy(), [0, 1, 3, 4])
+        np.testing.assert_array_equal(supplies.load_start.numpy(), [0, 2, 4])
+        np.testing.assert_array_equal(supplies.loads.numpy(), [0, 1, 3, 4])
         np.testing.assert_array_equal(supplies.world.numpy(), [0, 1])
 
         knee, backlash, ankle, toe = (
@@ -6021,6 +6058,7 @@ class TestActuatorBuilder(unittest.TestCase):
 
         targets = [0.1, -0.3, 0.6, -0.5, 0.9, -0.1, 0.4, -0.6]
         states = [(actuator, actuator.state(), actuator.state()) for actuator in model.actuators]
+        supply_states = [supplies.state(), supplies.state()]
         for step, target in enumerate(targets):
             control.joint_target_q.fill_(target)
             control.joint_f.zero_()
@@ -6035,7 +6073,8 @@ class TestActuatorBuilder(unittest.TestCase):
             expected = 0.6 * supply * duty / 2.0
             np.testing.assert_allclose(control.joint_f.numpy()[dof], expected, rtol=1e-5, err_msg=f"step {step}")
 
-            supplies.step(control, dt=0.01)
+            supplies.step(control.actuator_supply_current, control.actuator_supply_voltage, *supply_states, dt=0.01)
+            supply_states.reverse()
             drawn = (duty * supply * duty / 2.0).reshape(2, 3)[:, :2].sum(axis=1)
             supply = np.ravel([[6.0 - 0.5 * i] * 2 + [5.0] for i in drawn])
 
