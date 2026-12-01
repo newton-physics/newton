@@ -3013,10 +3013,10 @@ class TestViewerProperties(unittest.TestCase):
             tree.rebuild()
             self.assertIn((expected_key, 1), tree.rows)
 
-        # Model attribute tooltips include update_flags metadata.
+        # Model attribute tooltips include notify_flags metadata.
         spec = model.attribute_specs["shape_material_mu"]
         summary = attribute_summary("shape_material_mu", spec, model.shape_material_mu, Assignment.MODEL)
-        self.assertIn("Update flags:", summary)
+        self.assertIn("Notify flags:", summary)
         self.assertIn("SHAPE_PROPERTIES", summary)
 
     def test_tendons_attachments_mimics_and_actuators(self) -> None:

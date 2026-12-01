@@ -298,15 +298,15 @@ class TestApi(unittest.TestCase):
                 self.assertIn(icon, valid_icons, f"JointType.{joint.name} maps to unknown icon {icon!r}")
 
     def test_viewer_attribute_summary_covers_all_core_specs(self):
-        """Ensure attribute_summary formats every core Model AttributeSpec including update_flags cleanly."""
+        """Ensure attribute_summary formats every core Model AttributeSpec including notify_flags cleanly."""
         import newton  # noqa: PLC0415
         from newton._src.viewer.viewer_attributes import Assignment, attribute_summary  # noqa: PLC0415
 
         for name, spec in newton.Model._CORE_ATTRIBUTE_SPECS.items():
             summary = attribute_summary(name, spec, None, Assignment.MODEL)
             self.assertIn(f"Model.{name}", summary)
-            if spec.update_flags is not None:
-                self.assertIn("Update flags:", summary)
+            if spec.notify_flags is not None:
+                self.assertIn("Notify flags:", summary)
 
 
 if __name__ == "__main__":
