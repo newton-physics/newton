@@ -182,9 +182,8 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   the lifetime of a captured graph.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
-  MuJoCo Warp also sorts its contacts and constraint rows itself; the MuJoCo
-  Warp developers measured that sorting at 15-19% of step time for humanoid
-  scenes with 8192 worlds, on top of its deterministic reductions.
+  MuJoCo Warp also sorts its contacts and constraint rows itself, which adds
+  to the cost of its deterministic reductions.
 
 Some combinations currently hit record-buffer limits:
 
