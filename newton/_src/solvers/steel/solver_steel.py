@@ -1505,8 +1505,13 @@ class SolverSteel(SolverBase, CouplingInterface):
       after integration the articulation is translated so that the anchor is back on the bound.
       Orientations and velocities are unchanged by that move, so the next step's rows remove the
       rate out of the bound; the parent wrench does not include it, and a contact sees it only in
-      the next step. An anchor set past a bound is moved onto it in the first step. A kinematic
-      root gets no rows and is not moved. Any other
+      the next step. The move keeps kinetic energy but changes gravitational potential energy by
+      ``-M g . delta`` for articulation mass ``M`` and translation ``delta``, and angular momentum
+      about a fixed origin; with an offset center of mass it also changes how much energy the rows
+      dissipate. An anchor set past a bound is moved onto it in the first step. An articulation
+      with a loop closure to the world or a kinematic body is not moved and keeps only the rows;
+      closures inside the articulation move with it. A kinematic root gets no rows and is not
+      moved. Any other
       DISTANCE joint raises :class:`NotImplementedError` when limits are enabled, whatever its
       current bounds, since bounds are read every step. Joint limits are not enforced by default. Joint velocity limits
       (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
@@ -2985,6 +2990,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_distance_limit_plan(model)
         self._build_mimic_plan(model)
         self._build_connect_plan(model)
+        self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
             self._requested_dense_max_constraints = self._auto_articulation_constraint_max(model)
         self._warn_persistent_row_capacity(model)
@@ -4583,6 +4589,21 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._distance_limit_count = int(joints.size)
         self._distance_limit_sizes = frozenset(int(response[art]) for art in np.unique(owners))
 
+    def _build_distance_limit_projection(self, model) -> None:
+        """Mark the limited root DISTANCE joints whose articulation the end-of-step projection may translate.
+
+        An articulation with a loop closure to the world or a kinematic body keeps only its rows, since the move
+        would open the closure.
+        """
+        if not self._distance_limit_count:
+            return
+        closed_to_prescribed = np.zeros(model.articulation_count, dtype=bool)
+        if self._connect_count:
+            closed_to_prescribed[self._connect_art_np[self._connect_parent_prescribed_np != 0]] = True
+        articulation = model.joint_articulation.numpy()[self._distance_limit_joint.numpy()]
+        projected = (~closed_to_prescribed[articulation]).astype(np.int32)
+        self._distance_limit_projected = wp.array(projected, dtype=wp.int32, device=model.device)
+
     def _project_distance_limits(self, state_in: State, state_out: State) -> None:
         """Hold the integrated anchors of the limited root DISTANCE joints on their bounds."""
         model = self.model
@@ -4594,6 +4615,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             dim=self._distance_limit_count,
             inputs=[
                 self._distance_limit_joint,
+                self._distance_limit_projected,
                 model.joint_articulation,
                 active,
                 self._kinematic_joint_mask,

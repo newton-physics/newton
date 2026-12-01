@@ -8524,6 +8524,7 @@ def build_distance_limit_rows(
 @wp.kernel
 def project_distance_limits(
     distance_joint: wp.array[int],
+    distance_projected: wp.array[int],
     joint_articulation: wp.array[int],
     articulation_active: wp.array[int],
     kinematic_joint_mask: wp.array[int],
@@ -8540,8 +8541,13 @@ def project_distance_limits(
     Orientation, joint velocities and descendant coordinates are unchanged, and so is the kinetic energy; the next
     step's rows remove the rate out of the bound.
     """
-    joint = distance_joint[wp.tid()]
-    if articulation_active[joint_articulation[joint]] == 0 or kinematic_joint_mask[joint] != 0:
+    tid = wp.tid()
+    joint = distance_joint[tid]
+    if (
+        distance_projected[tid] == 0
+        or articulation_active[joint_articulation[joint]] == 0
+        or kinematic_joint_mask[joint] != 0
+    ):
         return
     dof = joint_qd_start[joint]
     lower = joint_limit_lower[dof]

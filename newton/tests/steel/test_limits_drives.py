@@ -3186,13 +3186,14 @@ def test_offset_com_holds_distance_bounds(test, device):
             solver = SolverSteel(model, enable_joint_limits=True)
             state_0, state_1, control = model.state(), model.state(), model.control()
             newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-            peak = 0.0
+            distances = []
             for _ in range(120):
                 solver.step(state_0, state_1, control, None, _TETHER_DT)
                 state_0, state_1 = state_1, state_0
-                peak = max(peak, float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
+                distances.append(float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
+            test.assertTrue(np.isfinite(distances).all())
             # The rows alone reach 0.95 mm from the zero cap and 12.9 mm from the 5 mm one.
-            test.assertLess(peak, cap + 1.0e-6)
+            test.assertLess(max(distances), cap + 1.0e-6)
     # An anchor that starts 1.4 m out, spinning about an anisotropic inertia, ends the first step on the cap.
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     body = builder.add_link(mass=1.0, com=wp.vec3(0.1, 0.0, 0.0), inertia=wp.mat33(np.diag([1.0e-4, 1.0e-3, 1.0e-3])))
@@ -3233,15 +3234,16 @@ def test_distance_bounds_hold_a_tree_without_energy_gain(test, device):
             energy += 0.5 * mass[body] * twist[:3] @ twist[:3] + 0.5 * twist[3:] @ world_inertia @ twist[3:]
         return energy
 
-    initial_energy, peak, peak_energy = kinetic_energy(state_0), 0.0, 0.0
+    initial_energy, distances, energies = kinetic_energy(state_0), [], []
     for _ in range(240):
         solver.step(state_0, state_1, control, None, _TETHER_DT)
         state_0, state_1 = state_1, state_0
-        peak = max(peak, float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
-        peak_energy = max(peak_energy, kinetic_energy(state_0))
+        distances.append(float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
+        energies.append(kinetic_energy(state_0))
+    test.assertTrue(np.isfinite(distances).all() and np.isfinite(energies).all())
     # The rows alone reach 1.77 mm past the cap.
-    test.assertLess(peak, cap + 1.0e-6)
-    test.assertLess(peak_energy, initial_energy * (1.0 + 1.0e-4))
+    test.assertLess(max(distances), cap + 1.0e-6)
+    test.assertLess(max(energies), initial_energy * (1.0 + 1.0e-4))
 
 
 def test_kinematic_distance_root_gets_no_limit_rows(test, device):
