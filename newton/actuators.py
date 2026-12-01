@@ -42,10 +42,8 @@ from ._src.actuators import (
     PowerSupplyBase,
     PowerSupplyBattery,
     PowerSupplyDCSource,
-    PowerSupplyParsed,
     SchemaNames,
     parse_actuator_prim,
-    parse_power_supply_prim,
     register_actuator_component,
 )
 from ._src.exceptions import NewtonDeprecationWarning
@@ -74,10 +72,8 @@ __all__ = [
     "PowerSupplyBase",
     "PowerSupplyBattery",
     "PowerSupplyDCSource",
-    "PowerSupplyParsed",
     "SchemaNames",
     "parse_actuator_prim",
-    "parse_power_supply_prim",
     "register_actuator_component",
 ]
 

@@ -702,15 +702,17 @@ computes ``x = M^-1 y``. The response recovers the matrix one column at a time,
 by passing unit vectors through that callable. MuJoCo is currently the only
 Newton solver that provides one. MuJoCo's free and ball joints use different
 coordinates from Newton's, so pass the state as well; the response then
-converts them at that pose.
+converts them at that pose. The solver's step does not factorize its inertia by
+default, so factorize it before refreshing the response.
 
 .. code-block:: python
 
    def solve_inverse(x, y):
-       # x = M^-1 y, using the factorization the solver already built
+       # x = M^-1 y, using the factorization of the solver's inertia
        mujoco_warp.solve_m(solver.mjw_model, solver.mjw_data, x, y)
 
    # Simulation loop, in place of response.refresh(sim_state)
+   mujoco_warp.factor_m(solver.mjw_model, solver.mjw_data)
    response.refresh_from_solve(solve_inverse, dof_map=solver.mjc_dof_to_newton_dof, state=sim_state)
 
 Both refresh paths launch only kernels, so the actuator, the solver step and the
@@ -723,8 +725,10 @@ solve's iteration count, line-search length and convergence tolerances.
 The following built-in drives support the implicit mode:
 :class:`~newton.actuators.DrivePD`,
 :class:`~newton.actuators.DrivePID`,
-:class:`~newton.actuators.DriveNeuralMLP` and
-:class:`~newton.actuators.DriveNeuralLSTM`.
+:class:`~newton.actuators.DriveNeuralMLP`,
+:class:`~newton.actuators.DriveNeuralLSTM` and
+:class:`~newton.actuators.DriveNeuralGRU`.
+
 The neural drives enter the solve as a per-step linearization of the
 network, whose slopes come from a Warp autodiff pass over the loaded network.
 
@@ -732,7 +736,7 @@ Limitations of the implicit mode.  In the cases marked *error*,
 :meth:`~newton.actuators.Actuator.set_effort_mode_implicit` raises
 ``NotImplementedError`` instead of falling back silently:
 
-* **Other drives** (error), e.g. :class:`~newton.actuators.DriveNeuralGRU`:
+* **Other drives** (error):
   they define no :attr:`~newton.actuators.DriveBase.evaluate_force` law for
   the solve.
 * **Motors** (error): the solve does not model the motor stage, e.g.
@@ -872,7 +876,7 @@ A voltage-controlled servo identified with BAM maps onto these components:
 * :class:`ClampingCurrentDuty` with the firmware ``max_current`` and
   ``max_duty`` of the servo;
 * :class:`MotorDC` with the fit's ``kt`` and ``R`` as ``kt`` and
-  ``resistance``, and the supply voltage of the servo as ``vin``;
+  ``resistance``, and the supply voltage of the servo as ``supply_voltage``;
 * the fit's armature as :attr:`~newton.Model.joint_armature`, and its command
   delay as :class:`InputProcessorDelay`.
 
@@ -1054,8 +1058,7 @@ USD
 the `newton-usd-schemas <https://github.com/newton-physics/newton-usd-schemas>`__
 package. These become external actuators in ``model.actuators`` after
 finalization and require explicit stepping before the physics solver, as
-shown in `Usage`_. Imported power supplies must also be stepped after
-the actuators. Standard USD joint drives instead run inside ``solver.step()``;
+shown in `Usage`_. Standard USD joint drives instead run inside ``solver.step()``;
 see :ref:`the stepping guidance above <actuator-stepping>`.
 
 Each applied API schema becomes one component:
@@ -1066,32 +1069,20 @@ Each applied API schema becomes one component:
    * - USD
      - Newton
    * - ``NewtonPDControlAPI``, ``NewtonPIDControlAPI``, ``NewtonNeuralControlAPI``
-     - :class:`DrivePD`, :class:`DrivePID`, a neural drive; ``newton:outputSpace``
-       sets ``output_space``
+     - :class:`DrivePD`, :class:`DrivePID`, a neural drive
    * - ``NewtonMaxEffortClampingAPI``, ``NewtonDCMotorClampingAPI``,
        ``NewtonPositionBasedClampingAPI``
      - :class:`ClampingMaxEffort`, :class:`ClampingDCMotor`,
        :class:`ClampingPositionBased`
-   * - ``NewtonCurrentDutyClampingAPI``
-     - :class:`ClampingCurrentDuty`
-   * - ``NewtonDCMotorAPI``
-     - :class:`MotorDC`
-   * - ``NewtonActuatorDelayAPI``, ``NewtonActuatorEncoderAPI`` with ``newton:outputJoint``
-     - :class:`InputProcessorDelay`, :class:`InputProcessorEncoder`
-   * - A ``NewtonConstantResistanceBattery`` prim, targeted by the actuator's
-       ``newton:battery`` relationship
-     - :class:`PowerSupplyDCSource`, added with
-       :meth:`~newton.ModelBuilder.add_power_supply`
+   * - ``NewtonActuatorDelayAPI``
+     - :class:`InputProcessorDelay`
 
-:class:`PowerSupplyBattery` has no USD prim yet; add batteries with
+Motors, power supplies, duty drives and clamps, and encoders have no USD schema
+yet; add them with :meth:`~newton.ModelBuilder.add_actuator` and
 :meth:`~newton.ModelBuilder.add_power_supply`.
 
-A clamping schema's ``newton:inputSpace`` must be the space its class bounds
-(``"effort"``, or ``"duty"`` for ``NewtonCurrentDutyClampingAPI``), and the
-import raises ``ValueError`` otherwise.
-
-:func:`parse_actuator_prim` and :func:`parse_power_supply_prim` return the parsed
-classes and arguments without building a model.  Register further schemas
+:func:`parse_actuator_prim` returns the parsed classes and arguments without
+building a model.  Register further schemas
 with :func:`register_actuator_component`.
 
 Customization

@@ -10,17 +10,17 @@ import warp as wp
 
 @wp.kernel
 def _motor_dc_supply_voltage_kernel(
-    vin: wp.array[float],
+    supply_voltage: wp.array[float],
     use_power_supply: wp.array[float],
     power_supply_voltage: wp.array[float],
     actuator_indices: wp.array[wp.uint32],
-    supply_voltage: wp.array[float],
+    out: wp.array[float],
 ):
     i = wp.tid()
-    voltage = vin[i]
+    voltage = supply_voltage[i]
     if use_power_supply[i] != 0.0 and power_supply_voltage:
         voltage = power_supply_voltage[actuator_indices[i]]
-    supply_voltage[i] = voltage
+    out[i] = voltage
 
 
 @wp.kernel
@@ -31,15 +31,15 @@ def _motor_dc_kernel(
     actuator_indices: wp.array[wp.uint32],
     kt: wp.array[float],
     resistance: wp.array[float],
-    src: wp.array[float],
-    dst: wp.array[float],
+    voltage_command: wp.array[float],
+    forces: wp.array[float],
     supply_current: wp.array[float],
 ):
     i = wp.tid()
     limit = wp.max(supply_voltage[i], 0.0)
-    voltage = wp.clamp(src[i], -limit, limit)
+    voltage = wp.clamp(voltage_command[i], -limit, limit)
     current = (voltage - kt[i] * velocities[vel_indices[i]]) / resistance[i]
-    dst[i] = kt[i] * current
+    forces[i] = kt[i] * current
     if supply_current:
         duty = float(0.0)
         if supply_voltage[i] > 0.0:
@@ -89,17 +89,17 @@ class MotorDC:
 
         Raises:
             ValueError: ``kt`` or ``resistance`` is missing or not positive,
-                or ``vin`` is without ``use_power_supply``.
+                or ``supply_voltage`` is without ``use_power_supply``.
         """
         use_power_supply = bool(args.get("use_power_supply", False))
-        required = {"kt", "resistance"} if use_power_supply else {"kt", "resistance", "vin"}
+        required = {"kt", "resistance"} if use_power_supply else {"kt", "resistance", "supply_voltage"}
         missing = required - set(args)
         if missing:
             raise ValueError(f"MotorDC is missing parameter(s): {', '.join(sorted(missing))}")
         resolved = {
             "kt": args["kt"],
             "resistance": args["resistance"],
-            "vin": args.get("vin", 0.0),
+            "supply_voltage": args.get("supply_voltage", 0.0),
             "use_power_supply": float(use_power_supply),
         }
         for name in required:
@@ -111,7 +111,7 @@ class MotorDC:
         self,
         kt: wp.array[float],
         resistance: wp.array[float],
-        vin: wp.array[float],
+        supply_voltage: wp.array[float],
         *,
         use_power_supply: wp.array[float] | None = None,
     ):
@@ -120,11 +120,11 @@ class MotorDC:
         Args:
             kt: Torque constant [N/A or N·m/A]. Shape ``(N,)``.
             resistance: Motor resistance [Ω]. Shape ``(N,)``.
-            vin: Supply voltage [V] without a power supply; unused with
+            supply_voltage: Supply voltage [V] without a power supply; unused with
                 ``use_power_supply``. Shape ``(N,)``.
             use_power_supply: Per actuator, nonzero to read the supply
-                voltage from the power supply instead of *vin*. Shape ``(N,)``.
-                ``None`` uses *vin* everywhere.
+                voltage from the power supply instead of *supply_voltage*. Shape
+                ``(N,)``. ``None`` uses *supply_voltage* everywhere.
 
         Raises:
             ValueError: An array shape does not match *kt*.
@@ -134,13 +134,17 @@ class MotorDC:
         """Torque constant [N·m/A or N/A], shape (N,)."""
         self.resistance = resistance
         """Motor resistance [Ω], shape (N,)."""
-        self.vin = vin
-        """Supply voltage [V] without a power supply, shape (N,)."""
+        self.supply_voltage = supply_voltage
+        """Fixed supply voltage [V] of the slots without a power supply, shape (N,).
+
+        Slots with :attr:`use_power_supply` set ignore it and read the
+        power supply voltage instead.
+        """
         self.use_power_supply = (
             use_power_supply if use_power_supply is not None else wp.zeros(n, dtype=float, device=kt.device)
         )
         """Per actuator, nonzero when the supply voltage is read from the power supply, shape (N,)."""
-        for name in ("resistance", "vin", "use_power_supply"):
+        for name in ("resistance", "supply_voltage", "use_power_supply"):
             shape = getattr(self, name).shape
             if shape != n:
                 raise ValueError(f"{name} shape {shape} must match kt shape {n}")
@@ -164,10 +168,10 @@ class MotorDC:
         self,
         power_supply_voltage: wp.array[float] | None,
         actuator_indices: wp.array[wp.uint32] | None,
-        supply_voltage: wp.array[float],
+        out: wp.array[float],
         device: wp.Device | None = None,
     ) -> None:
-        """Write ``vin``, or the power supply voltage with ``use_power_supply``, to *supply_voltage*.
+        """Write :attr:`supply_voltage`, or the power supply voltage with ``use_power_supply``, to *out*.
 
         Args:
             power_supply_voltage: Supply voltage of each actuator [V], one entry
@@ -176,7 +180,7 @@ class MotorDC:
                 or ``None`` without a power supply.
             actuator_indices: Index of each slot into *power_supply_voltage*, or
                 ``None`` without a power supply.
-            supply_voltage: Supply voltage of each slot [V]. Shape ``(N,)``.
+            out: Supply voltage of each slot [V]. Shape ``(N,)``.
             device: Warp device for kernel launches.
 
         Raises:
@@ -187,16 +191,16 @@ class MotorDC:
             raise ValueError("MotorDC with use_power_supply requires actuator_indices and the power supply voltage.")
         wp.launch(
             kernel=_motor_dc_supply_voltage_kernel,
-            dim=len(supply_voltage),
-            inputs=[self.vin, self.use_power_supply, power_supply_voltage, actuator_indices],
-            outputs=[supply_voltage],
+            dim=len(out),
+            inputs=[self.supply_voltage, self.use_power_supply, power_supply_voltage, actuator_indices],
+            outputs=[out],
             device=device,
         )
 
     def compute(
         self,
-        src_forces: wp.array[float],
-        dst_forces: wp.array[float],
+        voltage_command: wp.array[float],
+        forces: wp.array[float],
         velocities: wp.array[float],
         vel_indices: wp.array[wp.uint32],
         supply_voltage: wp.array[float],
@@ -204,17 +208,15 @@ class MotorDC:
         supply_current: wp.array[float] | None,
         device: wp.Device | None = None,
     ) -> None:
-        """Read the voltage command from *src*, write the motor effort to *dst*.
-
-        When src and dst are the same array, this is an in-place update.
+        """Read the voltage command from *voltage_command*, write the motor effort to *forces*.
 
         Args:
-            src_forces: Voltage command [V]. Shape ``(N,)``.
-            dst_forces: Motor effort [N or N·m]. Shape ``(N,)``.
+            voltage_command: Voltage command [V]. Shape ``(N,)``.
+            forces: Motor effort [N or N·m]. Shape ``(N,)``.
             velocities: Joint velocities [m/s or rad/s].
             vel_indices: Indices into *velocities* for each slot.
-            supply_voltage: Supply voltage of each slot [V], written by
-                :meth:`compute_supply_voltage`. Shape ``(N,)``.
+            supply_voltage: Actual supply voltage of each slot [V], written
+                by :meth:`compute_supply_voltage`. Shape ``(N,)``.
             actuator_indices: Index of each slot into *supply_current*, or
                 ``None`` without a power supply.
             supply_current: Current each actuator draws from its power supply [A],
@@ -226,7 +228,7 @@ class MotorDC:
         """
         wp.launch(
             kernel=_motor_dc_kernel,
-            dim=len(src_forces),
+            dim=len(voltage_command),
             inputs=[
                 velocities,
                 vel_indices,
@@ -234,8 +236,8 @@ class MotorDC:
                 actuator_indices,
                 self.kt,
                 self.resistance,
-                src_forces,
+                voltage_command,
             ],
-            outputs=[dst_forces, supply_current],
+            outputs=[forces, supply_current],
             device=device,
         )

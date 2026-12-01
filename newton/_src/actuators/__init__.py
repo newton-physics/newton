@@ -29,10 +29,8 @@ from .space import DriveOutputSpace
 from .usd_parser import (
     ActuatorParsed,
     ComponentKind,
-    PowerSupplyParsed,
     SchemaNames,
     parse_actuator_prim,
-    parse_power_supply_prim,
     register_actuator_component,
 )
 
@@ -60,9 +58,7 @@ __all__ = [
     "PowerSupplyBase",
     "PowerSupplyBattery",
     "PowerSupplyDCSource",
-    "PowerSupplyParsed",
     "SchemaNames",
     "parse_actuator_prim",
-    "parse_power_supply_prim",
     "register_actuator_component",
 ]

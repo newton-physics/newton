@@ -49,7 +49,6 @@ construction.
    PowerSupplyBase
    PowerSupplyBattery
    PowerSupplyDCSource
-   PowerSupplyParsed
    SchemaNames
 
 .. rubric:: Functions
@@ -59,7 +58,6 @@ construction.
    :signatures: long
 
    parse_actuator_prim
-   parse_power_supply_prim
    register_actuator_component
 
 .. rubric:: Deprecated
