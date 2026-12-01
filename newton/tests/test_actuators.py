@@ -3091,9 +3091,12 @@ def _supplies(supply_class: type, *args: dict[str, Any], requires_grad: bool = F
     )
 
 
+_CELL_OCV = (3.0, 3.6, 3.75, 3.93, 4.2)
+"""Open-circuit voltage of one cell [V] at the states of charge 0, 0.25, ..., 1."""
+
+
 def _cell_ocv(state_of_charge: float | np.ndarray) -> np.ndarray:
-    cell_voltage = np.array(PowerSupplyBattery.OCV_LITHIUM_ION_NMC)
-    return np.interp(state_of_charge, np.linspace(0.0, 1.0, len(cell_voltage)), cell_voltage)
+    return np.interp(state_of_charge, np.linspace(0.0, 1.0, len(_CELL_OCV)), _CELL_OCV)
 
 
 class TestPowerSupply(unittest.TestCase):
@@ -3142,7 +3145,7 @@ class TestPowerSupply(unittest.TestCase):
                 battery = _supplies(
                     PowerSupplyBattery,
                     {
-                        "ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
+                        "ocv_voltage": _CELL_OCV,
                         "series_cells": 6,
                         "capacity_ah": 1.0,
                         "resistance": 0.01,
@@ -3179,14 +3182,14 @@ class TestPowerSupply(unittest.TestCase):
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
-                nmc = {"ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC, "series_cells": 6, "capacity_ah": 1.0}
-                charging = {**nmc, "resistance": 0.025, "coulombic_efficiency": 0.9, "max_charge_current": 4.0}
+                cells = {"ocv_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 1.0}
+                charging = {**cells, "resistance": 0.025, "coulombic_efficiency": 0.9, "max_charge_current": 4.0}
                 packs = _supplies(
                     PowerSupplyBattery,
                     {**charging, "initial_state_of_charge": 0.5},
                     {**charging, "initial_state_of_charge": 1.0},
-                    {**nmc, "resistance": 0.5 / 6.0, "min_voltage": 3.0, "initial_state_of_charge": 0.05},
-                    {**nmc, "resistance": 0.1, "max_voltage": 4.2, "initial_state_of_charge": 0.5},
+                    {**cells, "resistance": 0.5 / 6.0, "min_voltage": 3.0, "initial_state_of_charge": 0.05},
+                    {**cells, "resistance": 0.1, "max_voltage": 4.2, "initial_state_of_charge": 0.5},
                     {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity": 1e-3, "initial_state_of_charge": 0.001},
                     world_count=5,
                 )
@@ -3223,7 +3226,7 @@ class TestPowerSupply(unittest.TestCase):
     def test_battery_in_model_powers_servo(self):
         """Packs with tuple-valued arguments, added with ``add_power_supply``, power the servos of each world.
 
-        Each of two worlds has two DUTY servos, one on a 6-cell NMC pack with
+        Each of two worlds has two DUTY servos, one on a 6-cell pack with
         two polarization pairs and one on a pack with a two-point table and
         none. ``finalize`` pads the tables and pairs into one object. Stepping
         the servos and the packs lowers their charge and voltage.
@@ -3245,7 +3248,7 @@ class TestPowerSupply(unittest.TestCase):
         template.add_power_supply(
             PowerSupplyBattery,
             servos[:1],
-            ocv_voltage=PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
+            ocv_voltage=_CELL_OCV,
             series_cells=6,
             capacity_ah=0.01,
             resistance=0.02,
@@ -3259,7 +3262,7 @@ class TestPowerSupply(unittest.TestCase):
         model = builder.finalize()
         (battery,) = model.power_supplies
         self.assertIsInstance(battery, PowerSupplyBattery)
-        np.testing.assert_allclose(battery.ocv_voltage.numpy()[1], [20.0] + [25.0] * 20)
+        np.testing.assert_allclose(battery.ocv_voltage.numpy()[1], [20.0] + [25.0] * 4)
         np.testing.assert_allclose(battery.polarization_resistance.numpy(), [[0.06, 0.03], [0.0, 0.0]] * 2, rtol=1e-6)
         np.testing.assert_allclose(battery.polarization_time_constant.numpy()[0], [10.0, 100.0], rtol=1e-6)
         state, control = model.state(), model.control()

@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from itertools import pairwise
-from typing import Any, ClassVar
+from typing import Any
 
 import warp as wp
 
@@ -139,7 +139,7 @@ class PowerSupplyBattery(PowerSupplyBase):
     Coulombic efficiency while charging. Zero pairs is the internal-resistance
     model, one the Thevenin model, two the dual-polarization model.
     :math:`U_{\\text{oc}}` interpolates a per-pack table over the state of
-    charge, e.g. :attr:`OCV_LITHIUM_ION_NMC`. :meth:`step` updates the pairs
+    charge. :meth:`step` updates the pairs
     and the charge exactly for a current held over the step.
 
     The cell current is the total current of the loads, except that the pack
@@ -150,15 +150,6 @@ class PowerSupplyBattery(PowerSupplyBase):
     above ``max_voltage`` (:attr:`~newton.actuators.PowerSupplyBase.CUTOFF_OVERVOLTAGE`)
     or runs empty while discharging (:attr:`~newton.actuators.PowerSupplyBase.CUTOFF_EMPTY`),
     and supplies 0 V until :meth:`reset`.
-    """
-
-    OCV_LITHIUM_ION_NMC: ClassVar[tuple[float, ...]] = (
-        3.00, 3.35, 3.46, 3.52, 3.57, 3.60, 3.63, 3.66, 3.69, 3.72, 3.75,
-        3.78, 3.81, 3.85, 3.89, 3.93, 3.98, 4.03, 4.08, 4.14, 4.20,
-    )  # fmt: skip
-    """Open-circuit voltage of one lithium-ion NMC cell [V] at the states of charge 0, 0.05, ..., 1.
-
-    Pass it as ``ocv_voltage`` together with ``series_cells``.
     """
 
     class State(PowerSupplyBase.State):

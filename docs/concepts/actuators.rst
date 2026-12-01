@@ -903,9 +903,8 @@ models subclass :class:`PowerSupplyBase`:
   a capacitor across its output.  Without capacitance it is the
   constant-resistance supply of BAM.
 * :class:`PowerSupplyBattery` — an equivalent-circuit battery pack: an
-  open-circuit voltage table over the state of charge, e.g.
-  :attr:`PowerSupplyBattery.OCV_LITHIUM_ION_NMC` for lithium-ion NMC cells, a
-  series resistance and any number of polarization pairs.  It tracks its
+  open-circuit voltage table over the state of charge, a series resistance
+  and any number of polarization pairs.  It tracks its
   state of charge and is recharged by regenerating motors up to a
   charge-current limit.
 
@@ -1010,7 +1009,7 @@ DC source:
    builder.add_power_supply(
        PowerSupplyBattery,
        actuators[:2],
-       ocv_voltage=PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
+       ocv_voltage=(3.0, 3.6, 3.75, 3.93, 4.2),  # of one cell, from empty to full
        series_cells=6,
        capacity_ah=5.0,
        resistance=0.008,
