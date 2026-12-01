@@ -132,9 +132,9 @@ one setting at a time.
 It is recommended to report latency in milliseconds per frame and throughput
 in world-frames per second, ``frames × worlds / elapsed seconds``. Throughput
 rises when you reduce substeps or iterations, but it only compares runs that
-use the same frame duration. To compare per-substep cost or runs with different
-frame durations, use world-steps per second or the real-time factor, as
-defined in :ref:`simulation-benchmark-metrics`.
+use the same frame duration. To compare per-substep cost, use world-steps per
+second. To compare runs with different frame durations, use the real-time
+factor. Both are defined in :ref:`simulation-benchmark-metrics`.
 
 A run that blows up or drops contacts can look faster because it is doing
 less work. Before you trust a performance improvement, check that:
