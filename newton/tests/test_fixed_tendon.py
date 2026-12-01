@@ -660,6 +660,80 @@ class TestMujocoFixedTendon(unittest.TestCase):
         self.assertEqual(world_model.mujoco.tendon_world_str.numpy().tolist(), [0, 1])
         self.assertEqual(world_model.mujoco.tendon_world_enum.numpy().tolist(), [0, 1])
 
+    def test_one_axis_d6_explicit_vs_omitted_dof_selector(self):
+        def make_two_world_model(world0_explicit: bool, world1_explicit: bool) -> newton.Model:
+            blueprint = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverMuJoCo.register_custom_attributes(blueprint)
+            link0 = blueprint.add_link(mass=1.0)
+            blueprint.add_shape_sphere(link0, radius=0.1)
+            d6 = blueprint.add_joint_d6(
+                parent=-1,
+                child=link0,
+                linear_axes=[],
+                angular_axes=[newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y)],
+            )
+            link1 = blueprint.add_link(mass=1.0)
+            blueprint.add_shape_sphere(link1, radius=0.05)
+            rev = blueprint.add_joint_revolute(parent=link0, child=link1, axis=newton.Axis.Y)
+            blueprint.add_articulation([d6, rev])
+            mjc_author.add_tendon_fixed(blueprint, [(rev, 2.0), (rev, 1.0)], label="t")
+
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverMuJoCo.register_custom_attributes(builder)
+            builder.replicate(blueprint, 2)
+            builder.custom_attributes["mujoco:tendon_joint"].values[:] = [0, 1, 2, 3]
+            builder.custom_attributes["mujoco:tendon_joint_dof"].values[:] = [
+                0 if world0_explicit else -1,
+                1,
+                2 if world1_explicit else -1,
+                3,
+            ]
+            return builder.finalize()
+
+        for world0_explicit, world1_explicit in ((True, False), (False, True)):
+            with self.subTest(order=(world0_explicit, world1_explicit)):
+                het_model = make_two_world_model(world0_explicit, world1_explicit)
+                with self.assertRaisesRegex(ValueError, "homogeneous worlds"):
+                    SolverMuJoCo(
+                        het_model,
+                        use_mujoco_cpu=False,
+                        disable_contacts=True,
+                        kinematic_switchable_roots=False,
+                    )
+
+        explicit_model = make_two_world_model(True, True)
+        explicit_solver = SolverMuJoCo(
+            explicit_model,
+            use_mujoco_cpu=False,
+            disable_contacts=True,
+            kinematic_switchable_roots=False,
+        )
+        np.testing.assert_allclose(explicit_solver.mj_model.wrap_prm, [2.0, 1.0])
+        state_in = explicit_model.state()
+        state_out = explicit_model.state()
+        control = explicit_model.control()
+        state_in.joint_q.assign([0.25, 0.5, 0.25, 0.5])
+        newton.eval_fk(explicit_model, state_in.joint_q, state_in.joint_qd, state_in)
+        explicit_solver.step(state_in=state_in, state_out=state_out, control=control, contacts=None, dt=1e-6)
+        np.testing.assert_allclose(explicit_solver.mjw_data.ten_length.numpy()[:, 0], [1.0, 1.0], atol=1e-4)
+
+        omitted_model = make_two_world_model(False, False)
+        with self.assertWarnsRegex(newton.NewtonWarning, "Skipping joint entry"):
+            omitted_solver = SolverMuJoCo(
+                omitted_model,
+                use_mujoco_cpu=False,
+                disable_contacts=True,
+                kinematic_switchable_roots=False,
+            )
+        np.testing.assert_allclose(omitted_solver.mj_model.wrap_prm, [1.0])
+        state_in = omitted_model.state()
+        state_out = omitted_model.state()
+        control = omitted_model.control()
+        state_in.joint_q.assign([0.25, 0.5, 0.25, 0.5])
+        newton.eval_fk(omitted_model, state_in.joint_q, state_in.joint_qd, state_in)
+        omitted_solver.step(state_in=state_in, state_out=state_out, control=control, contacts=None, dt=1e-6)
+        np.testing.assert_allclose(omitted_solver.mjw_data.ten_length.numpy()[:, 0], [0.5, 0.5], atol=1e-4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

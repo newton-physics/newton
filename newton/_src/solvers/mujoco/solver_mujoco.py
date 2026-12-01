@@ -12400,6 +12400,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 if (t_coef_attr is not None and len(t_coef_attr) == len(t_jnt_np))
                 else np.zeros(len(t_jnt_np), dtype=np.float32)
             )
+            jtype_np = model.joint_type.numpy()
             qd_start_np = model.joint_qd_start.numpy()
             dofs_per_world = model.joint_dof_count // world_count
             per_world_tendon_slot = [0] * world_count
@@ -12437,6 +12438,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             resolved_dof = dof
                             if (
                                 resolved_dof < 0
+                                and 0 <= nj < len(jtype_np)
+                                and int(jtype_np[nj]) in (JointType.PRISMATIC, JointType.REVOLUTE)
                                 and 0 <= nj < len(qd_start_np) - 1
                                 and int(qd_start_np[nj + 1]) - int(qd_start_np[nj]) == 1
                             ):
