@@ -2408,7 +2408,8 @@ def parse_mjcf(
             if incoming_xform is not None:
                 camera_xform = incoming_xform * camera_xform
 
-            resolution = None
+            # MuJoCo's resolution defaults to 1 1.
+            resolution = (1, 1)
             if "resolution" in camera_attrib:
                 res = np.array(camera_attrib["resolution"].split(), dtype=float)
                 if len(res) >= 2 and res[0] > 0 and res[1] > 0:
@@ -2419,8 +2420,7 @@ def parse_mjcf(
             intrinsics: dict[str, Any] = {}
             sensorsize = np.array(camera_attrib.get("sensorsize", "0 0").split(), dtype=float)
             if len(sensorsize) >= 2 and sensorsize[0] > 0.0 and sensorsize[1] > 0.0:
-                # MuJoCo's resolution defaults to 1 1, so pixel-valued intrinsics apply without one.
-                pitch = sensorsize[:2] / np.array(resolution or (1, 1), dtype=float)
+                pitch = sensorsize[:2] / np.array(resolution, dtype=float)
                 # An attribute that is empty and has no inherited value reads as zero.
                 pairs = {}
                 for attr in ("focal", "focalpixel", "principal", "principalpixel"):
@@ -2446,12 +2446,11 @@ def parse_mjcf(
                     # MuJoCo's principal point moves down the image as y grows; Newton's offset moves up.
                     "vertical_aperture_offset": -float(principal[1]) * scale,
                 }
-                if resolution is not None:
-                    # The aperture spans the authored resolution exactly, which fixes the pixel shape.
-                    intrinsics["pixel_aspect_ratio"] = float(
-                        (intrinsics["horizontal_aperture"] * resolution[1])
-                        / (intrinsics["vertical_aperture"] * resolution[0])
-                    )
+                # The aperture spans the resolution exactly, which fixes the pixel shape.
+                intrinsics["pixel_aspect_ratio"] = float(
+                    (intrinsics["horizontal_aperture"] * resolution[1])
+                    / (intrinsics["vertical_aperture"] * resolution[0])
+                )
             else:
                 # fovy is in degrees regardless of the compiler angle setting.
                 intrinsics = {"fov": float(np.radians(float(camera_attrib.get("fovy", 45.0))))}

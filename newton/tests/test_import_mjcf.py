@@ -239,6 +239,53 @@ class TestImportMjcfBasic(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(builder.camera_aperture[0]) / focal, extent, rtol=1e-6)
 
     @requires(*MUJOCO_MODULES)
+    def test_camera_omitted_resolution_matches_unit_resolution(self):
+        """Import an omitted camera resolution exactly like resolution="1 1", which MuJoCo takes as its default."""
+        mjcf = """
+<mujoco>
+    <worldbody>
+        <camera name="pixel" sensorsize="0.04 0.03" focalpixel="0.05 0.04" principalpixel="0.002 0.003"/>
+        <camera name="pixel_unit" sensorsize="0.04 0.03" focalpixel="0.05 0.04" principalpixel="0.002 0.003"
+                resolution="1 1"/>
+        <camera name="length" sensorsize="0.04 0.03" focal="0.02 0.03" principal="0.001 0.002"/>
+        <camera name="length_unit" sensorsize="0.04 0.03" focal="0.02 0.03" principal="0.001 0.002"
+                resolution="1 1"/>
+    </worldbody>
+</mujoco>
+"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        data = mujoco.MjData(native)
+        mujoco.mj_forward(native, data)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        cameras = {label.rsplit("/", 1)[-1]: index for index, label in enumerate(builder.camera_label)}
+
+        def intrinsics(name):
+            index = cameras[name]
+            return (
+                builder.camera_focal_length[index],
+                tuple(builder.camera_aperture[index]),
+                tuple(builder.camera_aperture_offset[index]),
+                builder.camera_pixel_aspect_ratio[index],
+            )
+
+        for name in ("pixel", "length"):
+            with self.subTest(intrinsics=name):
+                self.assertEqual(intrinsics(name), intrinsics(f"{name}_unit"))
+                for camera in (name, f"{name}_unit"):
+                    camera_id = native.camera(camera).id
+                    np.testing.assert_array_equal(native.cam_resolution[camera_id], (1, 1))
+                    focal, aperture, offset, pixel_aspect_ratio = intrinsics(camera)
+                    center, extent = _native_view_frustum(native, data, camera_id)
+                    np.testing.assert_allclose(np.asarray(offset) / focal, center, atol=1e-6)
+                    np.testing.assert_allclose(np.asarray(aperture) / focal, extent, rtol=1e-6)
+                    # Pixel width over height in the image plane at the native resolution.
+                    image_extent = native.cam_sensorsize[camera_id] / native.cam_intrinsic[camera_id, :2]
+                    pixel = image_extent / native.cam_resolution[camera_id]
+                    self.assertAlmostEqual(pixel_aspect_ratio, pixel[0] / pixel[1], places=6)
+
+    @requires(*MUJOCO_MODULES)
     def test_orthographic_camera_is_skipped(self):
         """Skip MJCF cameras with an orthographic projection and warn about them."""
         mjcf = '<mujoco><worldbody><camera name="ortho" projection="orthographic"/></worldbody></mujoco>'
