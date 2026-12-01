@@ -1639,6 +1639,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
             _screen_width=2,
             _screen_height=2,
             _frame_fbo=3,
+            _workspace_rect=None,
         )
         viewer.gui = None
         viewer._pbo = None
