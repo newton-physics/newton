@@ -818,7 +818,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
 
         for _ in range(3):
             frame()
-        x, y, width, height = viewer.renderer._workspace_rect
+        _, _, width, height = viewer.renderer._workspace_rect
         self.assertLess(width * height, 0.8 * 800 * 600)
         docked = viewer.get_frame().numpy().copy()
         # The window as displayed, captured after the scene-only capture,

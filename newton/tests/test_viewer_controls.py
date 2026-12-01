@@ -3252,7 +3252,6 @@ class TestViewerProperties(unittest.TestCase):
         np.testing.assert_allclose(replayed.rigid_contact_surface_velocity.numpy()[0], [1.0, 2.0, 3.0])
         np.testing.assert_array_equal(replayed.soft_contact_rigid_indices.numpy()[0], [1, 2, 3])
 
-
     def test_frequency_discovery_and_live_control_edits(self) -> None:
         builder = newton.ModelBuilder()
         joints = []

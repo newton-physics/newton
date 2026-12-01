@@ -111,7 +111,6 @@ def _frame_shape_bounds(
             wp.atomic_max(bounds, 1, axis, point[axis])
 
 
-
 @wp.kernel
 def _flag_joint_state_mismatch(
     body_q: wp.array[wp.transform],
