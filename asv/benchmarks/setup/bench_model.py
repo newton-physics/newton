@@ -290,6 +290,7 @@ class _InitializeModelSensorCamera:
 
 
 class KpiInitializeModelSensorCamera(_InitializeModelSensorCamera):
+    version = "2"  # The ground plane is added before replicate().
     params = (["franka_cabinet", "quadruped"], [4096])
     timeout = 3600
 
