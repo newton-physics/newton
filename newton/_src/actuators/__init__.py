@@ -29,11 +29,9 @@ from .space import DriveOutputSpace
 from .transmissions import TransmissionBase, TransmissionDirect, TransmissionFixed
 from .usd_parser import (
     ActuatorParsed,
-    BatteryParsed,
     ComponentKind,
     SchemaNames,
     parse_actuator_prim,
-    parse_battery_prim,
     register_actuator_component,
 )
 
@@ -42,7 +40,6 @@ __all__ = [
     "ActuatorParsed",
     "BatteryBase",
     "BatteryConstantResistance",
-    "BatteryParsed",
     "ClampingBase",
     "ClampingCurrentDuty",
     "ClampingDCMotor",
@@ -67,6 +64,5 @@ __all__ = [
     "TransmissionDirect",
     "TransmissionFixed",
     "parse_actuator_prim",
-    "parse_battery_prim",
     "register_actuator_component",
 ]
