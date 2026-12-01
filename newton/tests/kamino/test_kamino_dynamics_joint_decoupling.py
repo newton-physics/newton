@@ -140,7 +140,7 @@ class TestDynamicJointDecoupling(NewtonTestCase):
         vio = wp.zeros(1, dtype=wp.int32, device=device)
         inv_m_j = wp.full(self.model.size.sum_of_num_dynamic_joint_cts, r, dtype=wp.float32, device=device)
         self.decoupling.compute_body_share_dense(inv_m_j, dim, vio, D)
-        return self.decoupling.body_share.numpy(), self.decoupling.coupling_coef.numpy()
+        return self.decoupling.body_share.numpy().copy(), self.decoupling.coupling_coef.numpy().copy()
 
     def test_rebase_solution_preserves_original_variables(self):
         """Rebasing a solution to a new coupling coefficient leaves the original impulses and velocities unchanged."""

@@ -2160,6 +2160,10 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         Bounds the compliance of the joint dynamic and effort rows relative to the body-space
         diagonal of the current Jacobian and body inertias (see :data:`JOINT_MIN_RELATIVE_INERTIA`),
         and writes it to ``inv_m_j``, ``dq_b_j``, ``inv_m_a`` and ``dq_b_a`` of the joints data.
+
+        Must be called after each update of the joint kinematics, Jacobians or body inertias, and
+        before the products or :meth:`diagonal` of the operator, which otherwise use the compliance
+        of the previous call. :meth:`DualProblem.build` calls it.
         """
         if self._jacobian_velocity is None:
             return
@@ -2576,7 +2580,8 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             Returns the diagonal of the physical Delassus matrix. Armature,
             effort and material compliance terms, and the change of variables of
             decoupled joint friction and effort rows, are included; proximal
-            regularization (``eta``) and preconditioning are not.
+            regularization (``eta``) and preconditioning are not. The armature and
+            effort terms are those of the last :meth:`bound_joint_compliance` call.
 
         Args:
             diag: Output vector for the Delassus matrix diagonal entries.
