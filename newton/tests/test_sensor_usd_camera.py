@@ -115,7 +115,7 @@ class TestSensorCameraRays(unittest.TestCase):
             got_q = -got_q
         np.testing.assert_allclose(got_q, expected_q, atol=1e-6)
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_usd_camera_transform_keeps_view_and_up_under_mirrored_parent(self):
         """Keep the authored view and up axes under a mirrored parent, both in the camera helper and
         in ``add_usd`` for world-fixed and body-mounted cameras.
