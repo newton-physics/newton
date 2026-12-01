@@ -180,6 +180,169 @@ def fill_line_vertex_data(
     vertices[vertex_idx + 1].color = colors[tid]
 
 
+# Some drivers (Apple's OpenGL over Metal) lose precision when rasterizing
+# triangles that are much larger than the view frustum: huge ground meshes
+# shadow themselves or drop out of the frame. Triangles larger than this are
+# replaced by their intersection with a box around the camera. Fog hides
+# everything beyond 200 m, so the cut edge is never visible.
+CAMERA_CLIP_TRIANGLE_SIZE = 1.0e4
+CAMERA_CLIP_HALF_SIZE = 4.0e3
+CAMERA_CLIP_RECENTER_DISTANCE = 1.0e3
+
+
+def _bind_vertex_buffers(vao, vbo, ebo, stride):
+    """Point attributes 0-2 of ``vao`` at a packed ``RenderVertex`` buffer."""
+    gl = RendererGL.gl
+    gl.glBindVertexArray(vao)
+    gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
+    for location, (size, offset) in enumerate(((3, 0), (3, 12), (2, 24))):
+        gl.glVertexAttribPointer(location, size, gl.GL_FLOAT, gl.GL_FALSE, stride, ctypes.c_void_p(offset))
+        gl.glEnableVertexAttribArray(location)
+    gl.glBindVertexArray(0)
+
+
+def _clip_polygon(polygon, axis, sign, bound):
+    """Keep the part of a convex polygon with ``sign * (x[axis] - bound) <= 0``."""
+    distance = sign * (polygon[:, axis] - bound)
+    inside = distance <= 0.0
+    if inside.all():
+        return polygon
+    if not inside.any():
+        return polygon[:0]
+    clipped = []
+    for i in range(len(polygon)):
+        j = (i + 1) % len(polygon)
+        if inside[i]:
+            clipped.append(polygon[i])
+        if inside[i] != inside[j]:
+            t = distance[i] / (distance[i] - distance[j])
+            clipped.append(polygon[i] + t * (polygon[j] - polygon[i]))
+    return np.array(clipped)
+
+
+def _clip_triangles_to_box(vertices, triangles, xform, lower, upper):
+    """Clip local-space triangles to a world-space box.
+
+    Args:
+        vertices: Local vertices as ``(n, 8)`` rows of position, normal and UV.
+        triangles: Vertex indices with shape ``(m, 3)``.
+        xform: Instance matrix in the column-major layout of the instance buffer.
+        lower: Lower world-space corner of the box.
+        upper: Upper world-space corner of the box.
+
+    Returns:
+        Packed float32 vertices and uint32 indices of the clipped triangles.
+    """
+    world = vertices[:, :3] @ xform[:3, :3] + xform[3, :3]
+    corners = world[triangles]
+    overlapping = np.all(corners.max(axis=1) >= lower, axis=1) & np.all(corners.min(axis=1) <= upper, axis=1)
+    out_vertices = []
+    out_indices = []
+    count = 0
+    for triangle in triangles[overlapping]:
+        # Clip in world space and carry the local attributes along.
+        polygon = np.concatenate((world[triangle], vertices[triangle]), axis=1)
+        for axis in range(3):
+            polygon = _clip_polygon(polygon, axis, 1.0, upper[axis])
+            polygon = _clip_polygon(polygon, axis, -1.0, lower[axis])
+        if len(polygon) < 3:
+            continue
+        out_vertices.append(polygon[:, 3:])
+        out_indices.extend((count, count + k, count + k + 1) for k in range(1, len(polygon) - 1))
+        count += len(polygon)
+    if not out_vertices:
+        return np.zeros((0, 8), dtype=np.float32), np.zeros(0, dtype=np.uint32)
+    return (
+        np.ascontiguousarray(np.concatenate(out_vertices), dtype=np.float32),
+        np.asarray(out_indices, dtype=np.uint32).reshape(-1),
+    )
+
+
+class _CameraClip:
+    """Camera-centered replacement geometry for a mesh with huge triangles."""
+
+    def __init__(self):
+        self.active = False
+        self.num_indices = 0
+        self.vbo = None
+        self.ebo = None
+        self._center = None
+        self._key = None
+
+    def destroy(self):
+        gl = RendererGL.gl
+        try:
+            if self.vbo is not None:
+                gl.glDeleteBuffers(1, self.vbo)
+                gl.glDeleteBuffers(1, self.ebo)
+        except Exception:
+            pass
+        self.vbo = None
+        self.ebo = None
+
+    def update(self, vao, mesh, xform, camera_pos) -> bool:
+        """Refresh the clipped geometry bound to ``vao``.
+
+        Args:
+            vao: Vertex array object that draws ``mesh``.
+            mesh: The :class:`MeshGL` whose triangles are clipped.
+            xform: Instance matrix, or ``None`` to draw ``mesh`` unclipped.
+            camera_pos: World-space camera position.
+
+        Returns:
+            Whether ``mesh`` has triangles large enough to be clipped.
+        """
+        triangles = None if xform is None else mesh.host_triangles()
+        if triangles is not None:
+            vertices, indices, local_size = triangles
+            if np.linalg.norm(xform[:3, :3] * local_size[:, None]) <= CAMERA_CLIP_TRIANGLE_SIZE:
+                triangles = None
+        if triangles is None:
+            if self.active:
+                _bind_vertex_buffers(vao, mesh.vbo, mesh.ebo, mesh.vertex_byte_size)
+            self.reset()
+            return False
+
+        camera_pos = np.asarray(camera_pos, dtype=np.float64)
+        key = (mesh.version, xform.tobytes())
+        if (
+            self.active
+            and key == self._key
+            and np.max(np.abs(camera_pos - self._center)) <= CAMERA_CLIP_RECENTER_DISTANCE
+        ):
+            return True
+
+        self._key = key
+        self._center = camera_pos
+        clipped_vertices, clipped_indices = _clip_triangles_to_box(
+            vertices, indices, xform, camera_pos - CAMERA_CLIP_HALF_SIZE, camera_pos + CAMERA_CLIP_HALF_SIZE
+        )
+        gl = RendererGL.gl
+        if self.vbo is None:
+            self.vbo = gl.GLuint()
+            self.ebo = gl.GLuint()
+            gl.glGenBuffers(1, self.vbo)
+            gl.glGenBuffers(1, self.ebo)
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.vbo)
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, clipped_vertices.nbytes, clipped_vertices.ctypes.data, gl.GL_DYNAMIC_DRAW)
+        _bind_vertex_buffers(vao, self.vbo, self.ebo, mesh.vertex_byte_size)
+        gl.glBindVertexArray(vao)
+        gl.glBufferData(
+            gl.GL_ELEMENT_ARRAY_BUFFER, clipped_indices.nbytes, clipped_indices.ctypes.data, gl.GL_DYNAMIC_DRAW
+        )
+        gl.glBindVertexArray(0)
+        self.num_indices = len(clipped_indices)
+        self.active = True
+        return True
+
+    def reset(self):
+        """Forget the clipped geometry after the VAO was rebound elsewhere."""
+        self.active = False
+        self._center = None
+        self._key = None
+
+
 class MeshGL:
     """Encapsulates mesh data and OpenGL buffers for a shape."""
 
@@ -217,6 +380,10 @@ class MeshGL:
         self._texture_source = None
         self.opacity = 1.0
         self._capsule_instancing = False
+        self.version = 0
+        self._host_triangles = None
+        self._host_triangles_version = -1
+        self._camera_clip = _CameraClip()
 
         # Set up vertex attributes in the packed format the shaders expect
         self.vertex_byte_size = 12 + 12 + 8
@@ -296,6 +463,8 @@ class MeshGL:
             # CUDA must release the registration before OpenGL deletes the buffer.
             self.vertex_cuda_buffer = None
             self.index_cuda_buffer = None
+            if hasattr(self, "_camera_clip"):
+                self._camera_clip.destroy()
             if hasattr(self, "vao"):
                 gl.glDeleteVertexArrays(1, self.vao)
             if hasattr(self, "vbo"):
@@ -323,6 +492,7 @@ class MeshGL:
             raise RuntimeError("Number of indices exceeds mesh capacity")
 
         self._points = points
+        self.version += 1
         self.opacity = float(np.clip(1.0 if opacity is None else opacity, 0.0, 1.0))
         self.num_points = len(points)
         self.num_indices = len(indices)
@@ -384,6 +554,28 @@ class MeshGL:
                 gl.glBufferData(gl.GL_ARRAY_BUFFER, host_vertices.nbytes, host_vertices.ctypes.data, gl.GL_STATIC_DRAW)
 
         self.update_texture(texture, reuse_texture=reuse_texture)
+
+    def host_triangles(self):
+        """Return host vertices, triangles and the largest triangle size per local axis.
+
+        Returns ``None`` for meshes that change every frame; they are never huge ground meshes.
+        """
+        if self.dynamic or self._capsule_instancing or self.indices is None or self.num_indices < 3:
+            return None
+        if self._host_triangles_version != self.version:
+            host = self.vertices[: self.num_points].numpy()
+            vertices = np.concatenate((host["pos"], host["normal"], host["uv"]), axis=1).astype(np.float64)
+            triangles = self.indices[: self.num_indices].numpy().astype(np.int64).reshape(-1, 3)
+            corners = vertices[triangles, :3]
+            local_size = (corners.max(axis=1) - corners.min(axis=1)).max(axis=0)
+            self._host_triangles = (vertices, triangles, local_size)
+            self._host_triangles_version = self.version
+        return self._host_triangles
+
+    def update_camera_clip(self, camera_pos):
+        """Clip huge triangles to a box around ``camera_pos`` before drawing."""
+        xform = None if self.hidden else np.eye(4)
+        self._camera_clip.update(self.vao, self, xform, camera_pos)
 
     def recompute_normals(self):
         if self._points is None or self.indices is None:
@@ -455,7 +647,8 @@ class MeshGL:
             gl.glBindVertexArray(self.vao)
             gl.glVertexAttrib1f(9, self.opacity)
             gl.glVertexAttrib1f(10, 0.0)
-            gl.glDrawElements(gl.GL_TRIANGLES, self.num_indices, gl.GL_UNSIGNED_INT, None)
+            num_indices = self._camera_clip.num_indices if self._camera_clip.active else self.num_indices
+            gl.glDrawElements(gl.GL_TRIANGLES, num_indices, gl.GL_UNSIGNED_INT, None)
             gl.glBindVertexArray(0)
 
     def has_transparency(self) -> bool:
@@ -767,6 +960,10 @@ class MeshInstancerGL:
 
         self._has_transparency = False
         self._opacity_attribute_enabled = False
+        self._camera_clip = _CameraClip()
+        # Host copy of the single instance matrix, kept for camera clipping.
+        self._clip_xform = None
+        self._clip_candidate = None
 
         self.allocate(num_instances)
         self.active_instances = num_instances
@@ -778,6 +975,8 @@ class MeshInstancerGL:
         """Clean up OpenGL resources."""
         # CUDA must release the registration before OpenGL deletes the buffer.
         self._instance_transform_cuda_buffer = None
+        if hasattr(self, "_camera_clip"):
+            self._camera_clip.destroy()
         try:
             gl = RendererGL.gl
             if getattr(self, "vao", None) is not None:
@@ -876,31 +1075,9 @@ class MeshInstancerGL:
             self._instance_transform_cuda_buffer = _register_cuda_gl_buffer(self.instance_transform_buffer, self.device)
 
     def _bind_mesh_buffers(self):
-        gl = RendererGL.gl
-        gl.glBindVertexArray(self.vao)
-        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, self.mesh.ebo)
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.mesh.vbo)
-        gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, gl.GL_FALSE, self.mesh.vertex_byte_size, ctypes.c_void_p(0))
-        gl.glEnableVertexAttribArray(0)
-        gl.glVertexAttribPointer(
-            1,
-            3,
-            gl.GL_FLOAT,
-            gl.GL_FALSE,
-            self.mesh.vertex_byte_size,
-            ctypes.c_void_p(3 * 4),
-        )
-        gl.glEnableVertexAttribArray(1)
-        gl.glVertexAttribPointer(
-            2,
-            2,
-            gl.GL_FLOAT,
-            gl.GL_FALSE,
-            self.mesh.vertex_byte_size,
-            ctypes.c_void_p(6 * 4),
-        )
-        gl.glEnableVertexAttribArray(2)
-        gl.glBindVertexArray(0)
+        _bind_vertex_buffers(self.vao, self.mesh.vbo, self.mesh.ebo, self.mesh.vertex_byte_size)
+        self._camera_clip.reset()
+        self._clip_candidate = None
 
     def set_mesh(self, mesh):
         """Rebind this instancer to replacement prototype buffers."""
@@ -988,10 +1165,15 @@ class MeshInstancerGL:
                 wp.copy(vbo_transforms, xforms)
             finally:
                 self._instance_transform_cuda_buffer.unmap()
+            # Read the transform back only until the first frame shows it needs no
+            # clipping, so ordinary single-instance shapes avoid a sync per update.
+            if active_count == 1 and self._clip_candidate is not False:
+                self._set_clip_xform(xforms[:1].numpy())
         else:
             host_transforms = xforms.numpy()
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instance_transform_buffer)
             gl.glBufferData(gl.GL_ARRAY_BUFFER, host_transforms.nbytes, host_transforms.ctypes.data, gl.GL_DYNAMIC_DRAW)
+            self._set_clip_xform(host_transforms)
 
         # update other properties through CPU for now
         if colors is not None:
@@ -1025,6 +1207,7 @@ class MeshInstancerGL:
             nbytes = count * self.transform_byte_size
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instance_transform_buffer)
             gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, nbytes, host_transforms_np.ctypes.data)
+        self._set_clip_xform(host_transforms_np)
         if colors is not None:
             host_colors = np.ascontiguousarray(colors.numpy(), dtype=np.float32)
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instance_color_buffer)
@@ -1035,6 +1218,17 @@ class MeshInstancerGL:
             gl.glBufferData(gl.GL_ARRAY_BUFFER, host_materials.nbytes, host_materials.ctypes.data, gl.GL_STATIC_DRAW)
         if count > 0:
             self._update_opacity_buffer(count, opacities)
+
+    def _set_clip_xform(self, host_transforms):
+        if self.active_instances == 1:
+            self._clip_xform = np.asarray(host_transforms, dtype=np.float64).reshape(-1, 4, 4)[0].copy()
+        else:
+            self._clip_xform = None
+
+    def update_camera_clip(self, camera_pos):
+        """Clip huge triangles to a box around ``camera_pos`` before drawing."""
+        xform = None if self.hidden or self.active_instances != 1 else self._clip_xform
+        self._clip_candidate = self._camera_clip.update(self.vao, self.mesh, xform, camera_pos)
 
     def _update_opacity_buffer(self, count: int, opacities: wp.array | None):
         gl = RendererGL.gl
@@ -1108,9 +1302,8 @@ class MeshInstancerGL:
 
         gl.glBindVertexArray(self.vao)
         gl.glVertexAttrib1f(10, float(self.mesh._capsule_instancing))
-        gl.glDrawElementsInstanced(
-            gl.GL_TRIANGLES, self.mesh.num_indices, gl.GL_UNSIGNED_INT, None, self.active_instances
-        )
+        num_indices = self._camera_clip.num_indices if self._camera_clip.active else self.mesh.num_indices
+        gl.glDrawElementsInstanced(gl.GL_TRIANGLES, num_indices, gl.GL_UNSIGNED_INT, None, self.active_instances)
         gl.glBindVertexArray(0)
 
 
@@ -1444,6 +1637,11 @@ class RendererGL:
             }
             d = _sun_dirs.get(camera.up_axis, _sun_dirs[2])
             self._sun_direction = d / np.linalg.norm(d)
+
+        for obj in objects.values():
+            update_camera_clip = getattr(obj, "update_camera_clip", None)
+            if update_camera_clip is not None:
+                update_camera_clip(self.camera.pos)
 
         # Store matrices for other methods
         self._view_matrix = self.camera.get_view_matrix()

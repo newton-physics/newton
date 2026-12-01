@@ -346,6 +346,92 @@ class TestViewerGLGetFrame(unittest.TestCase):
         finally:
             viewer.close()
 
+    def test_huge_ground_renders_like_a_small_ground(self):
+        """Render huge instanced and direct ground meshes like a small ground under shadowing boxes."""
+        viewer = _make_headless_viewer_gl_or_skip(self, width=160, height=120)
+
+        try:
+            device = viewer.device
+            renderer = viewer.renderer
+            renderer.draw_sky = False
+            renderer.sky_upper = (0.0, 0.0, 0.0)
+            renderer.sky_lower = (0.0, 0.0, 0.0)
+            renderer.specular_scale = 0.0
+            renderer.spotlight_enabled = False
+            renderer.draw_shadows = True
+
+            quad = [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)]
+            indices = wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32, device=device)
+            normals = wp.array([(0.0, 0.0, 1.0)] * 4, dtype=wp.vec3, device=device)
+            viewer.log_mesh("/test/quad", wp.array(quad, dtype=wp.vec3, device=device), indices, normals, hidden=True)
+            color = wp.array([(0.7, 0.7, 0.7)], dtype=wp.vec3, device=device)
+            material = wp.array([(0.5, 0.0, 0.0, 0.0)], dtype=wp.vec4, device=device)
+            # Offset the huge grounds from the camera like imported USD ground assets.
+            center = (-850000.0, 850000.0, 0.0)
+            for name, size, position in (
+                ("/test/reference", 2.0e3, (0.0, 0.0, 0.0)),
+                ("/test/huge_instance", 2.0e8, center),
+            ):
+                viewer.log_instances(
+                    name,
+                    "/test/quad",
+                    wp.array([wp.transform(position, wp.quat_identity())], dtype=wp.transform, device=device),
+                    wp.array([(size, size, 1.0)], dtype=wp.vec3, device=device),
+                    color,
+                    material,
+                )
+            huge_points = [(x * 2.0e8 + center[0], y * 2.0e8 + center[1], 0.0) for x, y, _ in quad]
+            viewer.log_mesh(
+                "/test/huge_mesh",
+                wp.array(huge_points, dtype=wp.vec3, device=device),
+                indices,
+                normals,
+                color=(0.7, 0.7, 0.7),
+                roughness=0.5,
+                metallic=0.0,
+            )
+            viewer.log_geo("/test/box", newton.GeoType.BOX, (0.6, 0.6, 1.5), 0.0, True, hidden=True)
+            viewer.log_instances(
+                "/test/boxes",
+                "/test/box",
+                wp.array(
+                    [wp.transform((0.0, y, 3.0), wp.quat_identity()) for y in (-1.5, 0.0, 1.5)],
+                    dtype=wp.transform,
+                    device=device,
+                ),
+                wp.array([(1.0, 1.0, 1.0)] * 3, dtype=wp.vec3, device=device),
+                wp.array([(0.9, 0.1, 0.1), (0.1, 0.9, 0.1), (0.1, 0.1, 0.9)], dtype=wp.vec3, device=device),
+                wp.array([(0.5, 0.0, 0.0, 0.0)] * 3, dtype=wp.vec4, device=device),
+            )
+
+            grounds = ("/test/reference", "/test/huge_instance", "/test/huge_mesh")
+            cameras = (((8.0, -8.0, 6.0), (0.0, 0.0, 0.0)), ((0.0, -12.0, 1.2), (0.0, 10.0, 0.4)))
+            for camera_pos, target in cameras:
+                frames = {}
+                for ground in grounds:
+                    for name in grounds:
+                        viewer.objects[name].hidden = name != ground
+                    viewer.set_camera(wp.vec3(*camera_pos), pitch=0.0, yaw=0.0)
+                    viewer.camera.look_at(target)
+                    for _ in range(2):
+                        viewer.begin_frame(0.0)
+                        viewer.end_frame()
+                    frames[ground] = viewer.get_frame().numpy().copy()
+
+                reference = frames["/test/reference"].astype(np.int16)
+                self.assertGreater(np.mean(reference.max(axis=-1) > 10), 0.5, "the reference ground is not visible")
+                for ground in grounds[1:]:
+                    delta = np.abs(frames[ground].astype(np.int16) - reference)
+                    changed_fraction = np.mean(np.any(delta > 2, axis=-1))
+                    self.assertLess(
+                        changed_fraction,
+                        0.01,
+                        f"{ground} differs from a small ground in {changed_fraction:.2%} of the frame "
+                        f"seen from {camera_pos}",
+                    )
+        finally:
+            viewer.close()
+
     def test_contact_shadows_on_planar_and_concave_receivers(self):
         """Keep box shadows attached without darkening unobstructed ramps or bowls."""
         viewer = _make_headless_viewer_gl_or_skip(self, width=400, height=300)
@@ -739,6 +825,48 @@ class TestViewerGLGetFrame(unittest.TestCase):
             self.assertLess(np.abs(actual.astype(np.int16) - expected.astype(np.int16))[visible].mean(), 2.0)
         finally:
             viewer.close()
+
+
+class TestCameraClip(unittest.TestCase):
+    def setUp(self):
+        # A 2e8 m quad with UVs, offset like an imported USD ground.
+        self.vertices = np.array(
+            [
+                (-0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+                (0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+                (0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0),
+                (-0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0),
+            ]
+        )
+        self.triangles = np.array([(0, 1, 2), (0, 2, 3)])
+        # Column-major layout of the instance buffer: row 3 holds the translation.
+        self.xform = np.diag([2.0e8, 2.0e8, 1.0, 1.0])
+        self.xform[3, :3] = (-850000.0, 850000.0, 0.0)
+
+    def test_clip_keeps_the_ground_inside_the_box(self):
+        """Clip huge triangles to the box and keep their attributes consistent."""
+        lower = np.array((-7.0, -12.0, -10.0))
+        upper = np.array((13.0, 8.0, 10.0))
+        vertices, indices = opengl._clip_triangles_to_box(self.vertices, self.triangles, self.xform, lower, upper)
+
+        local = vertices[:, :3].astype(np.float64)
+        world = local @ self.xform[:3, :3] + self.xform[3, :3]
+        # Float32 local coordinates scaled by 2e8 resolve world positions to about 0.1 m.
+        self.assertTrue(np.all((world > lower - 0.2) & (world < upper + 0.2)), f"clipped vertices {world}")
+        np.testing.assert_allclose(vertices[:, 3:6], np.tile((0.0, 0.0, 1.0), (len(vertices), 1)))
+        np.testing.assert_allclose(vertices[:, 6:], local[:, :2] + 0.5, atol=1.0e-6)
+
+        corners = world[indices.reshape(-1, 3)]
+        area = 0.5 * np.abs(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])[:, 2]).sum()
+        self.assertAlmostEqual(area, 400.0, delta=8.0)
+
+    def test_clip_drops_triangles_outside_the_box(self):
+        """Return no geometry when the box does not reach the ground."""
+        vertices, indices = opengl._clip_triangles_to_box(
+            self.vertices, self.triangles, self.xform, np.array((-10.0, -10.0, 90.0)), np.array((10.0, 10.0, 110.0))
+        )
+        self.assertEqual(vertices.shape, (0, 8))
+        self.assertEqual(len(indices), 0)
 
 
 class TestViewerGLMinimumVersion(unittest.TestCase):
