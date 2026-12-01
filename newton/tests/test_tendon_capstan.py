@@ -3367,14 +3367,49 @@ def test_damping_after_slack_takeup(test, device):
                     )
 
 
+def test_pretension_during_pinhole_translation(test, device):
+    """Keep pretension when material slides through a frictionless pinhole at constant route length."""
+    with wp.ScopedDevice(device):
+        for solver_cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+            for preload, speed, damping in ((1.0, 1.0, 1.0), (5.0, 3.0, 1.0), (1.0, -3.0, 1.0), (10.0, 0.5, 20.0)):
+                with test.subTest(solver=solver_cls.__name__, preload=preload, speed=speed, damping=damping):
+                    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                    left, right = [
+                        builder.add_body(
+                            xform=wp.transform(p=wp.vec3(x, 0.0, 0.0)),
+                            mass=1.0e4 * damping,
+                            inertia=wp.mat33(np.eye(3)),
+                        )
+                        for x in (-1.0, 1.0)
+                    ]
+                    material = {"rest_length": 1.0 - 0.01 * preload, "compliance": 0.01, "damping": damping}
+                    builder.add_tendon(
+                        [
+                            newton.TendonGuide(body=left, guide_type=TendonGuideType.ANCHOR),
+                            newton.TendonGuide(body=-1, guide_type=TendonGuideType.PINHOLE, **material),
+                            newton.TendonGuide(body=right, guide_type=TendonGuideType.ANCHOR, **material),
+                        ]
+                    )
+                    builder.color()
+                    model = builder.finalize()
+                    solver = solver_cls(model, iterations=10)
+                    state, result, control = model.state(), model.state(), model.control()
+                    state.body_qd.assign([wp.spatial_vector(speed, 0.0, 0.0, 0.0, 0.0, 0.0)] * 2)
+                    for _ in range(3):
+                        solver.step(state, result, control, None, 1.0 / 60.0)
+                        material_force = solver.tendon_segment_material_tension.numpy()
+                        damping_force = solver.tendon_segment_damping_tension.numpy()
+                        np.testing.assert_allclose(material_force + damping_force, preload, atol=5.0e-4)
+                        state, result = result, state
+
+
 def test_frictionless_pinhole_equalizes_damped_tension(test, device):
     """A frictionless route must balance total tension, including axial damping."""
     with wp.ScopedDevice(device):
-        length_rate = 1.0e-3
         compliance = 0.1
-        for initial_tension in (0.0, 1.0):
+        for initial_tension, length_rate in ((0.0, 0.001), (1.0, 0.001), (1.0, 0.1)):
             for damping in (0.0, 5.0, 100.0, 200.0):
-                with test.subTest(initial_tension=initial_tension, damping=damping):
+                with test.subTest(initial_tension=initial_tension, damping=damping, rate=length_rate):
                     rest_length = 1.0 - compliance * initial_tension
                     builder = newton.ModelBuilder(up_axis=Axis.Z, gravity=(0.0, 0.0, 0.0))
                     left = builder.add_body(
@@ -3436,14 +3471,24 @@ def test_frictionless_pinhole_equalizes_damped_tension(test, device):
                     solver.step(state_0, state_1, model.control(), None, dt)
 
                     tension = -solver.tendon_segment_lambda.numpy() / dt
-                    expected_tension = initial_tension + 0.5 * damping * length_rate if initial_tension else 0.0
+                    # Feeding material to the moving end reduces its damped stroke.
+                    # With slip x, the two incremental tensions are k*x and
+                    # b*v - (k + b/dt)*x. At zero preload neither segment stretches.
+                    k = 1.0 / compliance
+                    expected_tension = (
+                        initial_tension + k * damping * length_rate / (2 * k + damping / dt) if initial_tension else 0.0
+                    )
+                    # Rest lengths are stored in float32 at the one-metre scale.
+                    # In the unsaturated branch an ulp is amplified by k + b/dt.
+                    force_tol = max(1.0e-5, float(np.spacing(np.float32(rest_length))) * (k + damping / dt))
                     test.assertAlmostEqual(
                         float(tension[0]),
                         float(tension[1]),
-                        delta=1.0e-5,
+                        delta=force_tol,
                         msg=f"Frictionless spans should balance damped tension: {tension}",
                     )
-                    test.assertAlmostEqual(float(tension[0]), expected_tension, delta=1.0e-5)
+                    test.assertAlmostEqual(float(tension[0]), expected_tension, delta=force_tol)
+                    test.assertAlmostEqual(float(tension[1]), expected_tension, delta=1.0e-5)
                     test.assertLess(int(solver.tendon_cone_sweep_count.numpy()[0]), 32)
 
 
@@ -3840,6 +3885,7 @@ def test_same_body_rolling_route_matches_length_gradient(test, device):
                 solver.tendon_segment_attachment_r,
                 solver.tendon_segment_active_compliance,
                 solver.tendon_segment_active_damping,
+                solver._tendon_extension_start,
                 solver.tendon_segment_lambda,
                 solver.tendon_segment_delta_lambda,
                 solver.tendon_segment_active,
@@ -4547,6 +4593,12 @@ add_test(
     "simple_cable_gravity_tension_independent_of_relaxation",
     devices,
     test_simple_cable_gravity_tension_independent_of_relaxation,
+)
+add_test(
+    TestTendonCapstan,
+    "pretension_during_pinhole_translation",
+    devices,
+    test_pretension_during_pinhole_translation,
 )
 add_test(
     TestTendonCapstan,

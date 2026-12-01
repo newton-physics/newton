@@ -169,8 +169,10 @@ The solver-owned arrays `tendon_segment_material_tension` and
 `tendon_segment_damping_tension` report the constitutive and signed damping
 components after a step. The instantaneous unilateral axial tension is
 `max(material_tension + damping_tension, 0)`. A slack segment transmits no force.
-If body motion takes up the slack during a substep, only the elongation beyond
-rest length contributes to damping. Shortening a taut segment reduces its tension.
+Damping resists the change in positive elongation during the substep, up to
+the rate supplied by the segment's endpoint motion. Motion spent taking up
+slack or feeding cable through a guide does not stretch the segment. Shortening
+a taut segment can reduce its tension to zero.
 VBD does not solve XPBD multipliers, so
 `tendon_segment_lambda` is zero on the VBD path.
 

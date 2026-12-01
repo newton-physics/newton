@@ -111,6 +111,7 @@ def _evaluate_roller_reaction(
         point_r,
         compliance,
         damping,
+        damping,  # zero initial extension for these undamped torque tests
         active,
         guide_l,
         guide_r,

@@ -30,6 +30,7 @@ def solve_material_case(
     segment_compliance=0.01,
     segment_lengths=None,
     capture=True,
+    start_extension=None,
 ):
     """Hold geometry fixed and exercise the production material-transfer kernel."""
     count = len(tensions)
@@ -79,6 +80,12 @@ def solve_material_case(
         wp.array(rest, device=device),
         wp.array(rest, device=device),
         stretch,
+        wp.array(
+            np.maximum(length - rest - damping_values / 60.0, 0.0)
+            if start_extension is None
+            else np.asarray(start_extension, dtype=np.float32),
+            device=device,
+        ),
         damping,
         active,
         wp.array(np.arange(count), dtype=int, device=device),
@@ -567,13 +574,17 @@ def test_rolling_trial_precedes_friction_projection(test, device):
 
 def test_damped_net_slip(test, device):
     """Project net slip using total tension, including the damping term."""
-    damping = np.array([0.5, -0.2, 0.3])
     rho = np.array([1.4, 1.0004])
-    tension, rest, initial, _ = solve_material_case(device, [9, 1, 9], rho, damping_tensions=damping)
-    initial_tension = (1.0 - initial.astype(float)) / float(np.float32(0.01)) + damping
-    middle = initial_tension.sum() / (1 + rho[0] + rho[1])
-    np.testing.assert_allclose(tension, [rho[0] * middle, middle, rho[1] * middle], atol=3.0e-5, rtol=1.0e-5)
-    np.testing.assert_allclose(rest.sum(), initial.sum(), atol=3.0e-7, rtol=0)
+    # Material moves from the middle to the two ends. When the endpoint motion
+    # changes stretch in the same direction it supplies the full damping;
+    # in the opposite direction the transfer cancels that viscous contribution.
+    for damping, active in ((np.array([-0.5, 0.2, -0.3]), True), (np.array([0.5, -0.2, 0.3]), False)):
+        with test.subTest(damping=damping):
+            tension, rest, initial, _ = solve_material_case(device, [9, 1, 9], rho, damping_tensions=damping)
+            spring = (1.0 - initial.astype(float)) / float(np.float32(0.01))
+            middle = (spring.sum() + (damping.sum() if active else 0.0)) / (1 + rho[0] + rho[1])
+            np.testing.assert_allclose(tension, [rho[0] * middle, middle, rho[1] * middle], atol=3.0e-5, rtol=1.0e-5)
+            np.testing.assert_allclose(rest.sum(), initial.sum(), atol=3.0e-7, rtol=0)
 
 
 def test_slack_takeup_at_guide(test, device):
@@ -593,6 +604,12 @@ def test_slack_takeup_at_guide(test, device):
             )
             np.testing.assert_allclose(tension[order], [expected_left, ratio * expected_left], atol=1.0e-5)
             np.testing.assert_allclose(rest.sum(), initial.sum(), atol=2.0e-7, rtol=0)
+
+    # The pair translates through the guide without stretching either segment.
+    tension, *_ = solve_material_case(
+        device, [2.0, 0.0], [1.0], damping_tensions=[1.0, -1.0], start_extension=[0.01, 0.01]
+    )
+    np.testing.assert_allclose(tension, 1.0, atol=1.0e-5)
 
     # Unequal opening speeds cannot drive a transfer when both segments remain slack.
     tension, rest, initial, _ = solve_material_case(device, [1.5, -2.0], [1.0], damping_tensions=[2.0, 0.0])
