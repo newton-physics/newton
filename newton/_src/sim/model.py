@@ -460,12 +460,12 @@ class Model:
         Coupled model views use it for the rows they synthesize.
         """
 
-        update_flags: int | None = field(default=None, compare=False)
+        notify_flags: int | None = field(default=None, compare=False)
         """:class:`~newton.ModelFlags` announcing an edit of the attribute, or ``None`` when no flag
-        covers it; see :meth:`Model.get_attribute_update_flags`.
+        covers it; see :meth:`Model.get_attribute_notify_flags`.
 
         :meth:`ModelBuilder.finalize() <newton.ModelBuilder.finalize>` sets it to
-        :attr:`ModelBuilder.CustomAttribute.update_flags <newton.ModelBuilder.CustomAttribute.update_flags>`.
+        :attr:`ModelBuilder.CustomAttribute.notify_flags <newton.ModelBuilder.CustomAttribute.notify_flags>`.
         """
 
         def __post_init__(self) -> None:
@@ -486,7 +486,7 @@ class Model:
 
     _CORE_ATTRIBUTE_SPECS: ClassVar[dict[str, AttributeSpec]] = {
         "gravity": AttributeSpec(
-            AttributeFrequency.WORLD, compaction_policy="passthrough", update_flags=ModelFlags.MODEL_PROPERTIES
+            AttributeFrequency.WORLD, compaction_policy="passthrough", notify_flags=ModelFlags.MODEL_PROPERTIES
         ),
         "camera_label": AttributeSpec(AttributeFrequency.CAMERA),
         "camera_world": AttributeSpec(AttributeFrequency.CAMERA, references=AttributeFrequency.WORLD),
@@ -507,18 +507,18 @@ class Model:
         "tendon_guide_type": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_radius": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_orientation": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
-        "tendon_guide_mu": AttributeSpec(AttributeFrequency.TENDON_GUIDE, update_flags=ModelFlags.TENDON_PROPERTIES),
+        "tendon_guide_mu": AttributeSpec(AttributeFrequency.TENDON_GUIDE, notify_flags=ModelFlags.TENDON_PROPERTIES),
         "tendon_guide_flags": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_offset": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_axis": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_segment_compliance": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, update_flags=ModelFlags.TENDON_PROPERTIES
+            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
         ),
         "tendon_segment_damping": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, update_flags=ModelFlags.TENDON_PROPERTIES
+            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
         ),
         "tendon_segment_rest_length": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, update_flags=ModelFlags.TENDON_PROPERTIES
+            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
         ),
         "tendon_segment_attachment_l_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
         "tendon_segment_attachment_r_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
@@ -529,10 +529,10 @@ class Model:
         "particle_qd": AttributeSpec(AttributeFrequency.PARTICLE),
         "particle_f": AttributeSpec(AttributeFrequency.PARTICLE),
         "particle_target_q": AttributeSpec(AttributeFrequency.PARTICLE),
-        "particle_mass": AttributeSpec(AttributeFrequency.PARTICLE, update_flags=ModelFlags.MODEL_PROPERTIES),
-        "particle_inv_mass": AttributeSpec(AttributeFrequency.PARTICLE),
-        "particle_radius": AttributeSpec(AttributeFrequency.PARTICLE, update_flags=ModelFlags.MODEL_PROPERTIES),
-        "particle_flags": AttributeSpec(AttributeFrequency.PARTICLE, update_flags=ModelFlags.MODEL_PROPERTIES),
+        "particle_mass": AttributeSpec(AttributeFrequency.PARTICLE, notify_flags=ModelFlags.PARTICLE_PROPERTIES),
+        "particle_inv_mass": AttributeSpec(AttributeFrequency.PARTICLE, notify_flags=ModelFlags.PARTICLE_PROPERTIES),
+        "particle_radius": AttributeSpec(AttributeFrequency.PARTICLE, notify_flags=ModelFlags.PARTICLE_PROPERTIES),
+        "particle_flags": AttributeSpec(AttributeFrequency.PARTICLE, notify_flags=ModelFlags.PARTICLE_PROPERTIES),
         "particle_world": AttributeSpec(AttributeFrequency.PARTICLE, references=AttributeFrequency.WORLD),
         "particle_colors": AttributeSpec(AttributeFrequency.PARTICLE),
         "particle_world_start": AttributeSpec(
@@ -546,15 +546,15 @@ class Model:
         # bodies
         "body_q": AttributeSpec(
             AttributeFrequency.BODY,
-            update_flags=ModelFlags.BODY_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES,
+            notify_flags=ModelFlags.BODY_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES,
         ),
-        "body_qd": AttributeSpec(AttributeFrequency.BODY, update_flags=ModelFlags.BODY_PROPERTIES),
-        "body_com": AttributeSpec(AttributeFrequency.BODY, update_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
-        "body_inertia": AttributeSpec(AttributeFrequency.BODY, update_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
-        "body_inv_inertia": AttributeSpec(AttributeFrequency.BODY, update_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
-        "body_mass": AttributeSpec(AttributeFrequency.BODY, update_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
-        "body_inv_mass": AttributeSpec(AttributeFrequency.BODY, update_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
-        "body_flags": AttributeSpec(AttributeFrequency.BODY, update_flags=ModelFlags.BODY_PROPERTIES),
+        "body_qd": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_PROPERTIES),
+        "body_com": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
+        "body_inertia": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
+        "body_inv_inertia": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
+        "body_mass": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
+        "body_inv_mass": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_INERTIAL_PROPERTIES),
+        "body_flags": AttributeSpec(AttributeFrequency.BODY, notify_flags=ModelFlags.BODY_PROPERTIES),
         "body_f": AttributeSpec(AttributeFrequency.BODY),
         "body_label": AttributeSpec(AttributeFrequency.BODY),
         "body_world": AttributeSpec(AttributeFrequency.BODY, references=AttributeFrequency.WORLD),
@@ -592,37 +592,37 @@ class Model:
         "_shape_variant_shape": AttributeSpec(AttributeFrequency.SHAPE),
         # shapes
         "shape_label": AttributeSpec(AttributeFrequency.SHAPE),
-        "shape_transform": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_transform": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_body": AttributeSpec(
             AttributeFrequency.SHAPE,
             references=AttributeFrequency.BODY,
         ),
         "shape_flags": AttributeSpec(AttributeFrequency.SHAPE),
-        "shape_material_ke": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
-        "shape_material_kd": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
-        "shape_material_kf": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
-        "shape_material_ka": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
-        "shape_material_mu": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
-        "shape_material_mu_static": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
-        "shape_material_restitution": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_ke": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_kd": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_kf": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_ka": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_mu": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_mu_static": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_restitution": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_material_mu_torsional": AttributeSpec(
-            AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES
+            AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES
         ),
-        "shape_material_mu_rolling": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_mu_rolling": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_material_friction_mode": AttributeSpec(AttributeFrequency.SHAPE),
-        "shape_material_kh": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
-        "shape_gap": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_material_kh": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_gap": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_type": AttributeSpec(AttributeFrequency.SHAPE),
-        "shape_is_solid": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
-        "shape_margin": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_is_solid": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_margin": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_source": AttributeSpec(AttributeFrequency.SHAPE),
         "shape_source_ptr": AttributeSpec(AttributeFrequency.SHAPE),
-        "shape_scale": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_scale": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_color": AttributeSpec(AttributeFrequency.SHAPE),
         "shape_opacity": AttributeSpec(AttributeFrequency.SHAPE),
         "shape_filter": AttributeSpec(AttributeFrequency.SHAPE),
         "shape_collision_group": AttributeSpec(AttributeFrequency.SHAPE),
-        "shape_collision_radius": AttributeSpec(AttributeFrequency.SHAPE, update_flags=ModelFlags.SHAPE_PROPERTIES),
+        "shape_collision_radius": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_world": AttributeSpec(AttributeFrequency.SHAPE, references=AttributeFrequency.WORLD),
         "shape_heightfield_index": AttributeSpec(
             AttributeFrequency.SHAPE,
@@ -686,13 +686,13 @@ class Model:
         ),
         "attachment_particle_body_body_point": AttributeSpec(AttributeFrequency.ATTACHMENT_PARTICLE_BODY),
         "attachment_particle_body_stiffness": AttributeSpec(
-            AttributeFrequency.ATTACHMENT_PARTICLE_BODY, update_flags=ModelFlags.CONSTRAINT_PROPERTIES
+            AttributeFrequency.ATTACHMENT_PARTICLE_BODY, notify_flags=ModelFlags.CONSTRAINT_PROPERTIES
         ),
         "attachment_particle_body_damping": AttributeSpec(
-            AttributeFrequency.ATTACHMENT_PARTICLE_BODY, update_flags=ModelFlags.CONSTRAINT_PROPERTIES
+            AttributeFrequency.ATTACHMENT_PARTICLE_BODY, notify_flags=ModelFlags.CONSTRAINT_PROPERTIES
         ),
         "attachment_particle_body_enabled": AttributeSpec(
-            AttributeFrequency.ATTACHMENT_PARTICLE_BODY, update_flags=ModelFlags.CONSTRAINT_PROPERTIES
+            AttributeFrequency.ATTACHMENT_PARTICLE_BODY, notify_flags=ModelFlags.CONSTRAINT_PROPERTIES
         ),
         "attachment_particle_body_world": AttributeSpec(
             AttributeFrequency.ATTACHMENT_PARTICLE_BODY,
@@ -739,11 +739,11 @@ class Model:
             AttributeFrequency.JOINT,
             references=AttributeFrequency.JOINT,
         ),
-        "joint_mimic_coeffs": AttributeSpec(AttributeFrequency.JOINT, update_flags=ModelFlags.CONSTRAINT_PROPERTIES),
-        "joint_X_p": AttributeSpec(AttributeFrequency.JOINT, update_flags=ModelFlags.JOINT_PROPERTIES),
-        "joint_X_c": AttributeSpec(AttributeFrequency.JOINT, update_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_mimic_coeffs": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.CONSTRAINT_PROPERTIES),
+        "joint_X_p": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_X_c": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_dof_dim": AttributeSpec(AttributeFrequency.JOINT),
-        "joint_enabled": AttributeSpec(AttributeFrequency.JOINT, update_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_enabled": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_label": AttributeSpec(AttributeFrequency.JOINT),
         "joint_world": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.WORLD),
         "joint_q_start": AttributeSpec(
@@ -772,54 +772,54 @@ class Model:
             AttributeFrequency.JOINT_CONSTRAINT,
             compaction_policy="world_start",
         ),
-        "joint_q": AttributeSpec(AttributeFrequency.JOINT_COORD, update_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_q": AttributeSpec(AttributeFrequency.JOINT_COORD, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_qd": AttributeSpec(AttributeFrequency.JOINT_DOF),
-        "joint_f": AttributeSpec(AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.NONE),
+        "joint_f": AttributeSpec(AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.NONE),
         "joint_armature": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
         ),
-        "joint_target_q": AttributeSpec(AttributeFrequency.JOINT_COORD, update_flags=ModelFlags.NONE),
-        "joint_target_qd": AttributeSpec(AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.NONE),
-        "joint_act": AttributeSpec(AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.NONE),
-        "joint_axis": AttributeSpec(AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_target_q": AttributeSpec(AttributeFrequency.JOINT_COORD, notify_flags=ModelFlags.NONE),
+        "joint_target_qd": AttributeSpec(AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.NONE),
+        "joint_act": AttributeSpec(AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.NONE),
+        "joint_axis": AttributeSpec(AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_target_mode": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_target_ke": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_target_kd": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_damping": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_stiffness": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_rest_q": AttributeSpec(
-            AttributeFrequency.JOINT_COORD, update_flags=ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
+            AttributeFrequency.JOINT_COORD, notify_flags=ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
         ),
         "joint_limit_lower": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_limit_upper": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_limit_ke": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_limit_kd": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_effort_limit": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_friction": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "joint_velocity_limit": AttributeSpec(
-            AttributeFrequency.JOINT_DOF, update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+            AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         # articulations
         "articulation_start": AttributeSpec(
@@ -1964,6 +1964,8 @@ class Model:
 
         Assign a replacement array to change pairs, or ``None`` to remove the
         model's pair array and set its count to zero. In-place edits are unsupported.
+        Only the explicit broad phase reads this array; the ``"sap"`` and ``"nxn"``
+        broad phases generate pairs from collision groups and filter pairs instead.
         """
         pairs = self._shape_contact_pairs
         if pairs is None and self._shape_contact_pair_data is not None:
@@ -3214,7 +3216,7 @@ class Model:
         namespace: str | None = None,
         references: Model.AttributeFrequency | str | None = None,
         *,
-        update_flags: int | None = None,
+        notify_flags: int | None = None,
     ):
         """
         Add a custom attribute to the model.
@@ -3237,15 +3239,15 @@ class Model:
                 ``"body"`` and ``"world"`` are also supported. Use enums for
                 ``CURVE``, ``SURFACE``, and ``VOLUME``; their string names refer
                 to custom frequencies.
-            update_flags: :class:`~newton.ModelFlags` announcing an edit of a model-assigned
-                attribute, or ``None`` when no flag covers it. See :meth:`get_attribute_update_flags`.
+            notify_flags: :class:`~newton.ModelFlags` announcing an edit of a model-assigned
+                attribute, or ``None`` when no flag covers it. See :meth:`get_attribute_notify_flags`.
 
         Raises:
             AttributeError: If the attribute already exists or is on the wrong device.
-            ValueError: If ``update_flags`` is given for an attribute not assigned to the model.
+            ValueError: If ``notify_flags`` is given for an attribute not assigned to the model.
         """
-        if update_flags is not None and assignment not in (None, Model.AttributeAssignment.MODEL):
-            raise ValueError(f"Attribute '{name}': only model-assigned attributes declare update flags")
+        if notify_flags is not None and assignment not in (None, Model.AttributeAssignment.MODEL):
+            raise ValueError(f"Attribute '{name}': only model-assigned attributes declare notify flags")
         if isinstance(attrib, wp.array) and attrib.device != self.device:
             raise AttributeError(f"Attribute '{name}' device mismatch (model={self.device}, got={attrib.device})")
 
@@ -3292,7 +3294,7 @@ class Model:
                 frequency=frequency,
                 assignment=assignment,
                 references=reference_frequency,
-                update_flags=update_flags,
+                notify_flags=notify_flags,
             ),
         )
 
@@ -3315,15 +3317,15 @@ class Model:
             raise KeyError(f"Attribute frequency of '{name}' is not known")
         return spec.frequency
 
-    def get_attribute_update_flags(self, name: str) -> ModelFlags | int | None:
+    def get_attribute_notify_flags(self, name: str) -> ModelFlags | int | None:
         """Get the flags that announce an edit of a model attribute to solvers.
 
         Solvers cache data derived from some model attributes, such as MuJoCo's per-world geom
         properties derived from :attr:`shape_material_mu`. After editing a model attribute in place,
         pass the returned flags to :meth:`~newton.solvers.SolverBase.notify_model_changed`. Solvers
         that read the attribute directly ignore the flags. Custom attributes report the flags
-        declared in :attr:`ModelBuilder.CustomAttribute.update_flags
-        <newton.ModelBuilder.CustomAttribute.update_flags>`, for example by the solver that registered
+        declared in :attr:`ModelBuilder.CustomAttribute.notify_flags
+        <newton.ModelBuilder.CustomAttribute.notify_flags>`, for example by the solver that registered
         them.
 
         Example:
@@ -3337,9 +3339,9 @@ class Model:
                 builder.add_shape_sphere(builder.add_body(), radius=0.1)
                 model = builder.finalize(device="cpu")
 
-                print(model.get_attribute_update_flags("shape_material_mu").name)
-                print(model.get_attribute_update_flags("mujoco:solref").name)
-                print(model.get_attribute_update_flags("shape_material_friction_mode"))
+                print(model.get_attribute_notify_flags("shape_material_mu").name)
+                print(model.get_attribute_notify_flags("mujoco:solref").name)
+                print(model.get_attribute_notify_flags("shape_material_friction_mode"))
 
             .. testoutput::
 
@@ -3366,7 +3368,7 @@ class Model:
             # Custom attribute with a declared assignment.
             if spec.assignment != Model.AttributeAssignment.MODEL:
                 raise KeyError(
-                    f"Attribute '{name}' is assigned to {spec.assignment.name}; only model attributes report update flags"
+                    f"Attribute '{name}' is assigned to {spec.assignment.name}; only model attributes report notify flags"
                 )
         else:
             # Check a deprecated alias through its target so the query does not warn.
@@ -3375,7 +3377,7 @@ class Model:
             owner = getattr(self, namespace, None) if namespace else self
             if owner is None or not hasattr(owner, attribute):
                 raise KeyError(f"No model attribute '{name}' exists")
-        flags = None if spec is None else spec.update_flags
+        flags = None if spec is None else spec.notify_flags
         if flags is None:
             return None
         try:

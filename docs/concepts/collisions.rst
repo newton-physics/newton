@@ -774,10 +774,18 @@ without enumerating pairs. The explicit pair array,
 :attr:`Model.shape_contact_pairs`, is constructed and cached on first
 access, normally when creating an explicit collision pipeline. SAP and NxN do
 not request this array. Hydroelastic setup uses the pipeline's explicit pairs
-when supplied; otherwise, it constructs only its hydroelastic subset.
+when supplied; otherwise, it constructs only the hydroelastic subset of the
+pairs SAP and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
 editing model arrays does not change them. Assigning ``None`` to
-``model.shape_contact_pairs`` disables the model's shape-contact pairs.
+``model.shape_contact_pairs`` disables the model's shape-contact pairs for
+explicit pipelines.
+
+SAP and NxN pipelines do not read an assigned ``model.shape_contact_pairs``:
+they still generate contacts, including hydroelastic contacts, for every pair
+that collision groups and filter pairs allow. Automatic ``rigid_contact_max``
+estimates do follow the assigned array, so pass ``rigid_contact_max`` explicitly
+when combining an assigned array with SAP or NxN.
 When using the pair array directly in CUDA graph capture, access it once before
 capture to initialize its storage.
 
@@ -1240,6 +1248,27 @@ Entries are content-addressed by mesh data and build parameters; changing any of
 produces a fresh entry automatically. ``shape_margin`` is applied at sample time and is
 not part of the cache key. The on-disk format is internal and may change between Newton
 versions — caches are invalidated and re-cooked transparently.
+
+**Saving and loading an SDF.** To reuse an SDF without rebuilding it, or to attach the SDF
+of a detailed mesh to a simpler collider, save it to a file and load it back. Like building
+a texture SDF, loading one requires a CUDA device; pass ``device`` when the current Warp
+device is not a CUDA device:
+
+.. code-block:: python
+
+    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64)
+    sdf.save("detailed_sdf.npz")
+
+    sdf = newton.SDF.create_from_file("detailed_sdf.npz")  # exactly as saved, nothing rebuilt
+    collider = newton.Mesh(vertices, indices, sdf=sdf)
+
+The loaded SDF samples exactly like the saved one. The file format has its own version,
+independent of the ``cache_dir`` cache, so saved files stay loadable when the cache format
+changes. The collider must use the frame and scale the SDF was built for. Broad-phase bounds
+come from the collider's vertices, so the collider must enclose the SDF surface; contacts on
+parts of the surface outside those bounds can be missed. SDF-based mesh-mesh contacts and
+hydroelastic contacts use the attached SDF; mesh-plane contacts, for example, use the
+collider's own vertices.
 
 .. note::
    **Watertight meshes are preferred.** An SDF works best on a closed
