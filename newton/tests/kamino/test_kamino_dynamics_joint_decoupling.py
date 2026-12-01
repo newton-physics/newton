@@ -12,12 +12,13 @@ import newton
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.dynamics.delassus import _set_decoupled_coupled_rows
 from newton._src.solvers.kamino._src.dynamics.dual import DualProblem
-from newton._src.solvers.kamino._src.dynamics.joint_decoupling import DynamicJointDecoupling
+from newton._src.solvers.kamino._src.dynamics.joint_decoupling import DecoupledJointDof, DynamicJointDecoupling
 from newton._src.solvers.kamino._src.linalg import LLTBlockedSolver
 from newton._src.solvers.kamino._src.solvers.padmm import PADMMSolver, PADMMWarmStartMode
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.make import make_containers, update_containers
+from newton.tests.unittest_utils import NewtonTestCase
 
 
 def _build_decoupled_model(num_joints: int = 3, friction: float = 0.5, effort_limit: float = 2.0) -> ModelKamino:
@@ -66,13 +67,16 @@ def _make_dual_problem(model: ModelKamino) -> tuple[DualProblem, ModelKamino]:
     return problem, model
 
 
-class TestDynamicJointDecoupling(unittest.TestCase):
+class TestDynamicJointDecoupling(NewtonTestCase):
     """The change of variables of :class:`DynamicJointDecoupling` and its uses."""
 
     def setUp(self):
         """Initialize the shared public Kamino test context."""
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
+
+        setup_test_output(self)
+
         # Constructs the constraint offsets of the model
         self.model, *_ = make_containers(model=_build_decoupled_model())
         self.decoupling = DynamicJointDecoupling(self.model)
@@ -89,6 +93,33 @@ class TestDynamicJointDecoupling(unittest.TestCase):
         rows = np.concatenate([self.table["dynamic_row"], self.table["friction_row"], self.table["effort_row"]])
         self.assertTrue(np.all(rows >= 0))
         self.assertEqual(np.unique(rows).size, rows.size)
+
+    def test_decouple_solution(self):
+        """Decoupling a preconditioned solution of the original rows applies the change of variables."""
+        device = self.model.device
+        s = self._shares(0.1, 0.9)
+        self.decoupling.body_share.assign(s)
+        P = self.rng.uniform(0.5, 2.0, self.num_rows).astype(np.float32)
+        # Preconditioned impulses x = lambda / P and velocities z = P v of the original rows
+        x = self.rng.standard_normal(self.num_rows).astype(np.float32)
+        z = self.rng.standard_normal(self.num_rows).astype(np.float32)
+        x_wp = wp.array(x, dtype=wp.float32, device=device)
+        z_wp = wp.array(z, dtype=wp.float32, device=device)
+
+        self.decoupling.decouple_solution(wp.array(P, dtype=wp.float32, device=device), x_wp, z_wp)
+
+        lambdas, v_plus = P * x, z / P
+        decoupled_lambdas, decoupled_v_plus = P * x_wp.numpy(), z_wp.numpy() / P
+        q, f, e = self.table["dynamic_row"], self.table["friction_row"], self.table["effort_row"]
+        c = s - 1.0
+        # lambda_q' = lambda_q - c (lambda_f + lambda_e), and v_f' = v_f + c v_q
+        np.testing.assert_allclose(
+            decoupled_lambdas[q], lambdas[q] - c * (lambdas[f] + lambdas[e]), rtol=1e-5, atol=1e-6
+        )
+        for row in (f, e):
+            np.testing.assert_allclose(decoupled_v_plus[row], v_plus[row] + c * v_plus[q], rtol=1e-5, atol=1e-6)
+            np.testing.assert_array_equal(x_wp.numpy()[row], x[row])
+        np.testing.assert_array_equal(z_wp.numpy()[q], z[q])
 
     def test_rebase_solution_preserves_original_variables(self):
         """Rebasing a solution to a new body share leaves the original impulses and velocities unchanged."""
@@ -137,16 +168,55 @@ class TestDynamicJointDecoupling(unittest.TestCase):
         D = self.rng.standard_normal((n, n)).astype(np.float32)
         s = self._shares(0.1, 0.9)
         self.decoupling.body_share.assign(s)
-        D_wp = wp.array(D.ravel(), dtype=wp.float32, device=device)
+        D_wp = wp.array(D.reshape(1, -1), dtype=wp.float32, device=device)
         dim = wp.array([n], dtype=wp.int32, device=device)
         offset = wp.zeros(1, dtype=wp.int32, device=device)
 
-        self.decoupling.scale_rows_dense(dim, offset, offset, n, D_wp)
+        self.decoupling.scale_rows_dense(dim, offset, n, D_wp)
 
         scale = np.ones(n, dtype=np.float32)
         scale[self.table["friction_row"]] = s
         scale[self.table["effort_row"]] = s
         np.testing.assert_allclose(D_wp.numpy().reshape(n, n), scale[:, None] * D * scale[None, :], rtol=1e-6)
+
+    def test_dense_decoupling_world_rows(self):
+        """Decouple independent world rows with different sizes and padding."""
+        device = self.model.device
+        table = np.zeros(2, dtype=DecoupledJointDof.numpy_dtype())
+        table[0] = (0, 0, 0, 0, 1, 2)
+        table[1] = (1, 1, -1, 3, 4, -1)
+        self.decoupling.dofs = wp.array(table, dtype=DecoupledJointDof, device=device)
+        self.decoupling.body_share = wp.zeros(2, dtype=wp.float32, device=device)
+
+        blocks = [np.array([[2.0, 0.2, 0.2], [0.2, 3.0, 0.4], [0.2, 0.4, 4.0]]), np.array([[3.0, 0.3], [0.3, 2.0]])]
+        sizes, vector_offsets = [3, 2], [0, 3]
+        storage = np.full((2, 16), -7.0, dtype=np.float32)
+        for i, block in enumerate(blocks):
+            storage[i, : block.size] = block.ravel()
+        D = wp.array(storage, dtype=wp.float32, device=device)
+        dims = wp.array(sizes, dtype=wp.int32, device=device)
+        vio = wp.array(vector_offsets, dtype=wp.int32, device=device)
+        inv_m_j = wp.array([0.5, 0.75], dtype=wp.float32, device=device)
+        inv_m_a = wp.array([0.4], dtype=wp.float32, device=device)
+
+        self.decoupling.compute_body_share_dense(inv_m_j, dims, vio, D)
+        shares = np.array([0.5 / 0.7, 0.75 / 1.05])
+        np.testing.assert_allclose(self.decoupling.body_share.numpy(), shares, rtol=1e-6)
+        self.decoupling.scale_rows_dense(dims, vio, max(sizes), D)
+        self.decoupling.add_joint_terms_dense(inv_m_j, inv_m_a, dims, vio, D)
+
+        for i, block in enumerate(blocks):
+            s = shares[i]
+            c = (s - 1.0) ** 2 * [0.5, 0.75][i]
+            scale = np.array([1.0] + [s] * (sizes[i] - 1))
+            expected = scale[:, None] * block * scale[None, :]
+            expected[0, 1:] = 0.0
+            expected[1:, 0] = 0.0
+            expected[1:, 1:] += c
+            if i == 0:
+                expected[2, 2] += (1.0 - s * s) * 0.4
+            storage[i, : block.size] = expected.ravel()
+        np.testing.assert_allclose(D.numpy(), storage, rtol=1e-6, atol=1e-6)
 
     def test_coupled_rows_with_zero_body_share(self):
         """A zero body share, from a zero joint compliance, gives finite zero couplings."""
@@ -177,7 +247,7 @@ class TestDynamicJointDecoupling(unittest.TestCase):
         decoupling = problem.joint_decoupling
         body_share = decoupling.body_share.numpy()
         self.assertTrue(np.all(body_share > 0.0))
-        solver = PADMMSolver(model=model, warmstart=PADMMWarmStartMode.INTERNAL)
+        solver = PADMMSolver(model=model, problem=problem, warmstart=PADMMWarmStartMode.INTERNAL)
         solver.reset()
         solver.coldstart()
         solver.solve(problem=problem)

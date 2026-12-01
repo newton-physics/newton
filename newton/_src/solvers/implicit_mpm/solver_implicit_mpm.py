@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import operator
 import re
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from functools import cache
+from functools import cache, wraps
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,18 +25,43 @@ import warp.sparse as wps
 import newton
 
 from ...core.types import override
+from ...exceptions import NewtonDeprecationWarning
 from ...geometry.particle_surface import ParticleSurface
 from ...sim import ModelFlags, StateFlags
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
+from .density_measurement import (
+    critical_offset_values,
+    deformed_particle_volumes,
+    drop_shielded_contacts,
+    feedback_offset_values,
+    make_free_box_mask_kernel,
+    make_grid_capacity_kernel,
+    make_grid_readback_kernel,
+    make_grid_volume_kernel,
+    make_particle_capacity_kernel,
+    make_particle_volume_kernel,
+    make_shielded_contact_kernel,
+    point_density_offset,
+)
 from .implicit_mpm_model import ImplicitMPMModel
 from .particle_surface_colliders import extrapolate_surface_sdf_into_colliders
 from .rasterized_collisions import (
     Collider,
+    PicContactMotion,
     build_rigidity_operator,
+    collider_distance_reflect,
+    collider_query_distance,
     interpolate_collider_normals,
+    particle_collider_penetration,
+    particle_contact_gap,
+    point_contact_radii,
+    prioritize_pic_contacts,
     project_outside_collider,
     rasterize_collider,
+    recover_node_penetration,
+    speculative_stop_distance,
+    stabilize_collider_velocity,
 )
 from .render_grains import sample_render_grains, update_render_grains
 from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldParamVec, solve_rheology
@@ -52,6 +79,7 @@ from .implicit_mpm_solver_kernels import (
     YIELD_PARAM_LENGTH,
     YieldMomentVec,
     _rebuild_capacity,
+    add_critical_strain_offset,
     advect_particles,
     allocate_by_voxels,
     average_elastic_parameters,
@@ -63,7 +91,6 @@ from .implicit_mpm_solver_kernels import (
     compute_color_offsets,
     compute_lattice_node_keys,
     compute_nodal_diagonalization,
-    compute_unilateral_strain_offset,
     count_particle_working_set,
     expand_particle_pages,
     fill_uniform_color_block_indices,
@@ -74,13 +101,13 @@ from .implicit_mpm_solver_kernels import (
     gimp_domain_corners,
     gimp_half_size,
     gimp_store_point_stress,
+    inertial_delassus_scale,
     integrate_active_fraction,
-    integrate_collider_fraction,
-    integrate_collider_fraction_apic,
     integrate_elastic_parameters,
     integrate_fraction,
     integrate_gimp_point_stress,
     integrate_mass,
+    integrate_particle_scalar,
     integrate_particle_stress,
     integrate_transformed_yield_parameters,
     integrate_velocity,
@@ -124,9 +151,6 @@ from .implicit_mpm_solver_kernels import (
     update_particle_strains,
     voxel_coordinates,
 )
-
-# Disabled until Warp includes the fix for NVIDIA/warp#2036 (see #4506).
-_ROW_COMPRESSED_CONTACT_CONSTRUCTION = False
 
 
 def _as_2d_array(array, shape, dtype):
@@ -250,20 +274,41 @@ def _make_grid_basis_space(grid: fem.Geometry, basis_str: str, family: fem.Polyn
     )
 
 
-class _PicQuadrature(fem.PicQuadrature):
-    """PIC quadrature whose cache name includes its domain.
+def _deprecate_config_positional_arguments(cls):
+    """Preserve legacy dataclass initialization while warning on positional options."""
+    init = cls.__init__
 
-    Warp 1.18 names PIC quadratures by index scope only, so point bases built on
-    different geometries share generated kernels. Remove once Newton requires
-    Warp 1.19, which includes the domain name itself (GH-1984).
-    """
+    @wraps(init)
+    def wrapper(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        if args:
+            warnings.warn(
+                "Passing positional arguments to SolverImplicitMPM.Config() is deprecated. "
+                "Pass these arguments as keyword arguments instead.",
+                NewtonDeprecationWarning,
+                stacklevel=2,
+            )
 
-    @property
-    def name(self):
-        return f"{super().name}_{self.domain.name}"
+    cls.__init__ = wrapper
+    return cls
 
 
-class _CompactPicQuadrature(_PicQuadrature):
+def _recovery_time(time: float | None, name: str) -> float | None:
+    """Validate a recovery time constant, ``None`` to disable."""
+    if time is None:
+        return None
+    time = float(time)
+    if not math.isfinite(time) or time <= 0.0:
+        raise ValueError(f"{name} must be None or finite and positive")
+    return time
+
+
+def _recovery_fraction(time: float, dt: float) -> float:
+    """Fraction of an error corrected over one step of ``dt`` with exponential decay over ``time``."""
+    return -math.expm1(-dt / time)
+
+
+class _CompactPicQuadrature(fem.PicQuadrature):
     """Fixed-capacity evaluations retaining original particle quadrature IDs."""
 
     def __init__(self, *args, particle_indices: wp.array[int], particle_count: int, **kwargs):
@@ -471,6 +516,7 @@ class ImplicitMPMScratchpad:
         self.particle_cells = None
         self.contact_pic = None
         self.collision_pic = None
+        self.density_pic = None
         self.pic_domain_element_indices = False
         self.gimp_particle_contact_nodes = None
         self.gimp_domain_corners = None
@@ -496,6 +542,8 @@ class ImplicitMPMScratchpad:
         self.transposed_strain_matrix = wps.bsr_zeros(0, 0, mat31)
 
         self.compliance_matrix = wps.bsr_zeros(0, 0, mat66)
+        self.velocity_node_particle_volume = None
+        self.velocity_node_elastic_parameters = None
 
         self.color_offsets = None
         self.color_indices = None
@@ -515,10 +563,10 @@ class ImplicitMPMScratchpad:
         self.transposed_collider_matrix = wps.bsr_zeros(0, 0, block_type=float)
 
         self.strain_node_particle_volume = None
+        self.delassus_scale = None
         self.strain_basis_transform = None
         self.strain_stress_transform = None
-        self.strain_node_volume = None
-        self.strain_node_collider_volume = None
+        self.critical_strain_offset = None
 
         self.collider_total_volumes = None
         self.collider_node_volume = None
@@ -877,7 +925,8 @@ class ImplicitMPMScratchpad:
         self,
         collider_count: int,
         has_compliant_bodies: bool,
-        has_critical_fraction: bool,
+        has_compliance: bool,
+        has_critical_offset: bool,
         max_colors: int,
         temporary_store: fem.TemporaryStore,
     ):
@@ -897,13 +946,32 @@ class ImplicitMPMScratchpad:
         self.unilateral_strain_offset = fem.borrow_temporary(temporary_store, shape=strain_node_count, dtype=float)
 
         wps.bsr_set_zero(self.strain_matrix, rows_of_blocks=strain_node_count, cols_of_blocks=vel_node_count)
-        wps.bsr_set_zero(self.compliance_matrix, rows_of_blocks=strain_node_count, cols_of_blocks=strain_node_count)
 
-        if has_critical_fraction:
-            self.strain_node_volume = fem.borrow_temporary(temporary_store, shape=strain_node_count, dtype=float)
-            self.strain_node_collider_volume = fem.borrow_temporary(
-                temporary_store, shape=strain_node_count, dtype=float
+        if has_compliance:
+            # The elasticity system may be skipped by a conditional graph node, whose body
+            # cannot allocate: reserve its outputs and the compliance matrix storage here.
+            self.velocity_node_particle_volume = fem.borrow_temporary(
+                temporary_store, shape=vel_node_count, dtype=float
             )
+            self.velocity_node_elastic_parameters = fem.borrow_temporary(
+                temporary_store, shape=vel_node_count, dtype=wp.vec3
+            )
+            compliance_capacity = (
+                self._strain_space_restriction.total_node_element_count() * self.strain_nodes_per_element
+            )
+            wps.bsr_set_zero(
+                self.compliance_matrix,
+                rows_of_blocks=strain_node_count,
+                cols_of_blocks=strain_node_count,
+                topology="padded",
+                row_capacity=0,
+                nnz_capacity=compliance_capacity,
+            )
+        else:
+            wps.bsr_set_zero(self.compliance_matrix, rows_of_blocks=strain_node_count, cols_of_blocks=strain_node_count)
+
+        if has_critical_offset:
+            self.critical_strain_offset = fem.borrow_temporary(temporary_store, shape=strain_node_count, dtype=float)
 
         if has_compliant_bodies:
             self.collider_total_volumes = fem.borrow_temporary(temporary_store, shape=collider_count, dtype=float)
@@ -937,12 +1005,18 @@ class ImplicitMPMScratchpad:
         self.strain_node_particle_volume.release()
         self.unilateral_strain_offset.release()
 
-        if self.strain_node_volume is not None:
-            self.strain_node_volume.release()
-            self.strain_node_collider_volume.release()
+        if self.critical_strain_offset is not None:
+            self.critical_strain_offset.release()
+            self.critical_strain_offset = None
 
         if self.collider_total_volumes is not None:
             self.collider_total_volumes.release()
+
+        if self.velocity_node_particle_volume is not None:
+            self.velocity_node_particle_volume.release()
+            self.velocity_node_elastic_parameters.release()
+            self.velocity_node_particle_volume = None
+            self.velocity_node_elastic_parameters = None
 
         if self.color_indices is not None and not self._persistent_colors:
             self.color_indices.release()
@@ -1129,9 +1203,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             or particles that are not stored contiguously by world.
     """
 
+    @_deprecate_config_positional_arguments
     @dataclass
     class Config:
         """Configuration for :class:`SolverImplicitMPM`.
+
+        .. deprecated:: 1.9
+
+            Passing configuration options positionally is deprecated. Use keyword
+            arguments, for example ``Config(max_iterations=100)``.
 
         Per-particle properties can be configured using custom attributes on the Model.
         See :meth:`SolverImplicitMPM.register_custom_attributes` for details.
@@ -1256,9 +1336,24 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         # material / background
         critical_fraction: float = 0.0
-        """Fraction for particles under which the yield surface collapses."""
+        """Packing fraction below which cohesion is disabled and recompression is allowed.
+
+        Each particle compares its measured packing with the available space
+        outside colliders, both from :attr:`critical_fraction_measurement`.
+        Underfilled material may recompress under external forces without
+        an attractive correction.
+        """
         air_drag: float = 1.0
         """Numerical drag for the background air."""
+        enable_compliance: bool = dataclasses.field(default=True, kw_only=True)
+        """Build the elasticity system for compliant particles (``mpm:young_modulus`` below 1e12 Pa).
+
+        The system is assembled only in steps where an active particle is
+        compliant, also within a captured CUDA graph. Set to ``False`` to treat
+        every particle as rigid and not reserve the elasticity system's memory.
+        With ``False``, ``mpm:young_modulus`` and ``mpm:poisson_ratio`` are
+        ignored, even if they change at runtime.
+        """
 
         # experimental
         gs_colored_contacts: bool | None = None
@@ -1278,8 +1373,111 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Cell-local contact solver ordering may change.
         """
+        collider_recovery_time: float | None = dataclass_field(default=None, kw_only=True)
+        """Time constant of collider penetration recovery [s].
+
+        Each step adds an outward normal target velocity of
+        ``(1 - exp(-dt / time)) * penetration / dt`` to collider contacts, so
+        penetration decays over about this time whatever the step size.
+        ``None`` disables penetration recovery; 0.1 s is a reasonable starting
+        value. Particle collider bases (``"pic"`` and ``"picN"``) take the
+        penetration of each contact's particle surface. Grid collider bases
+        take, at each node, the average depth of the particle centers it
+        carries inside colliders, weighted by particle volume and the
+        nonnegative part of the node shape function.
+
+        .. experimental::
+
+            Collider recovery may change without prior notice.
+        """
+        volume_recovery_time: float | None = dataclass_field(default=None, kw_only=True)
+        """Time constant of particle overpacking recovery [s].
+
+        Each step adds the nonpositive offset
+        ``(1 - exp(-dt / time)) * min(target * available / measured - 1, 0)``
+        to the divergence constraint, the volumetric strain that would bring the
+        measured particle volume fraction back to :attr:`volume_recovery_target`
+        times the space left free by colliders, with fractions from
+        :attr:`volume_recovery_measurement`. The strain quadrature samples the
+        offsets like the elastic strain, so they vary continuously as particles
+        move. Overfilled regions produce negative offsets, requesting expansion.
+        Underfilled regions, such as free surfaces, receive no correction.
+        ``None`` disables this feedback; 0.1 s is a reasonable starting value.
+
+        .. experimental::
+
+            Density-based divergence feedback may change without prior notice.
+        """
+        volume_recovery_target: float = dataclass_field(default=1.0, kw_only=True)
+        """Packing fraction restored by :attr:`volume_recovery_time`.
+
+        Particle volumes are ``(2 * radius)**3``, so particles spaced closer
+        than their diameter fill more than the available space at rest; set
+        the target to their rest packing fraction to keep such material from
+        expanding. Values slightly above one leave room for measurement noise
+        in disordered packings. Must be positive.
+
+        .. experimental::
+
+            Density-based divergence feedback may change without prior notice.
+        """
+        volume_recovery_measurement: Literal["grid", "particle"] = dataclass_field(default="grid", kw_only=True)
+        """Measurement of the packing fractions for :attr:`volume_recovery_time`.
+
+        Each particle contributes its deformed volume, the reference volume
+        times ``det(F_e)`` of its elastic deformation gradient. The measured
+        fraction and the available fraction, the part of the same kernel
+        outside colliders, use matching kernels, so packed material reads
+        full against walls. ``"grid"`` deposits volumes into cells with
+        quadratic B-splines and reads them back linearly at each particle,
+        averaging over about two voxels. ``"particle"`` sums neighbor volumes
+        with a cubic B-spline of one voxel radius around each particle, which
+        keeps the band that reads as loose at free surfaces thin, at the cost
+        of a neighbor search and a slight overestimate in disordered packings.
+
+        .. experimental::
+
+            Density measurements may change without prior notice.
+        """
+        critical_fraction_measurement: Literal["grid", "particle"] = dataclass_field(default="particle", kw_only=True)
+        """Measurement of the packing fractions for :attr:`critical_fraction`.
+
+        Accepts the measurements of :attr:`volume_recovery_measurement`. The
+        default ``"particle"`` keeps free surfaces from reading as loose over
+        a thick band, which would let them recompress without friction.
+
+        .. experimental::
+
+            Density measurements may change without prior notice.
+        """
+        collider_winding_number: bool = dataclass_field(default=False, kw_only=True)
+        """Sign collider distances with generalized winding numbers.
+
+        Default collider meshes are then built with winding-number support, and planes become slabs below their
+        surface. Shapes merged into one collider mesh, such as boxes resting on the ground, are then signed as their
+        union. Custom collider meshes use winding numbers when built with ``support_winding_number=True``, which
+        requires them to be closed; other custom meshes keep the default sign.
+        """
         collider_normal_from_sdf_gradient: bool = False
-        """Compute collider normals from sdf gradient rather than closest point"""
+        """Compute collider normals from the signed-distance gradient rather than the closest point.
+
+        Normals come from a quadratic B-spline reconstruction of the collider distance sampled
+        at the cell vertices, so they turn smoothly around concave and convex collider edges,
+        such as the seams between assembled boxes. Nodes of the B-spline stencil behind a
+        contact's tangent plane contribute their depth below that plane, which keeps the
+        reconstructed distance at or below the exact one, also across walls thinner than a
+        cell. Particle collider bases (``"pic"`` and ``"picN"``) also take their gap from this
+        reconstruction; grid collider bases keep the exact distance at their nodes.
+        """
+        collider_contact_shielding: bool = dataclass_field(default=True, kw_only=True)
+        """Deactivate particle collider contacts that another particle shields from the collider.
+
+        Applies to particle collider bases (``"pic"`` and ``"picN"``). A contact is shielded when
+        another particle lies on its closing path, between it and the collider, which then takes
+        the contact first. Resting contacts and contacts approaching faster than their gap allows
+        within the step stay active. Shielding removes most contacts behind the first particle
+        layer of piles and pools, which shortens the contact solve.
+        """
         collider_basis: _MPMColliderBasisName = "S2"
         """Collider basis function. Defaults to ``"S2"``; pass ``"Q1"``
         to restore the previous trilinear collider basis. Common values are
@@ -1289,9 +1487,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         form with integer ``N`` is accepted. Particle bases require an explicit
         per-cell limit for graph capture (``"picN"``).
 
-        Particle contacts activate within 0.25 voxels of the surface. Activated
-        contacts allow a normal approach speed up to the positive gap divided
-        by the timestep, so material can reach the surface without early stopping.
+        Particle contacts stop with their centers at the larger of their radius
+        and 0.25 voxels from the surface, in the band where grid contacts
+        activate, so particles near walls keep sampling the volume around them
+        instead of bunching against the surface. They activate within one
+        voxel of the particle surface, or within that stopping band if it is
+        farther, and allow a normal approach speed up to the remaining gap
+        divided by the timestep.
         """
         strain_basis: _MPMStrainBasisName = "P0"
         """Strain basis function. Common values are ``"P0"``, ``"P1d"``,
@@ -1613,6 +1815,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="young_modulus",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1623,6 +1826,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="poisson_ratio",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1633,6 +1837,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="damping",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1643,6 +1848,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="hardening",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1653,6 +1859,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="friction",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1663,6 +1870,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="yield_pressure",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1673,6 +1881,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="tensile_yield_ratio",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1683,6 +1892,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="yield_stress",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1693,6 +1903,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="hardening_rate",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1703,6 +1914,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="softening_rate",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1713,6 +1925,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="dilatancy",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1723,6 +1936,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="viscosity",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1806,6 +2020,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             )
         )
 
+    _rheology_acceleration = "nesterov"
+    """Acceleration of the rheology iterations, ``"nesterov"`` or ``"none"``, see ``solve_rheology``."""
+
     def __init__(
         self,
         model: newton.Model,
@@ -1816,6 +2033,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         enable_timers: bool = False,
     ):
         super().__init__(model)
+        self._raise_if_kinematic_particles()
         if model._has_body_variants:
             # The collider merges every particle-colliding shape of a body at setup.
             raise NotImplementedError("SolverImplicitMPM does not support body variants.")
@@ -1870,8 +2088,23 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.carry_residual_strain = config.carry_residual_strain
 
         self.temporary_store = temporary_store
+        # Pool for the elasticity assembly, which runs in a conditional graph node that
+        # cannot allocate: the buffers are reserved when the solver is constructed.
+        self._elasticity_temporary_store = fem.TemporaryStore()
+        # Whether the current step's compliance matrix is active: a host value, or the device flag in graphs.
+        self._has_compliance: bool | wp.array = False
         self.verbose = verbose if verbose is not None else wp.config.log_level <= wp.LOG_DEBUG
         self.enable_timers = enable_timers
+
+        self._volume_recovery_time = _recovery_time(config.volume_recovery_time, "volume_recovery_time")
+        self._volume_recovery_target = float(config.volume_recovery_target)
+        if not math.isfinite(self._volume_recovery_target) or self._volume_recovery_target <= 0.0:
+            raise ValueError("volume_recovery_target must be finite and positive")
+        for name in ("volume_recovery_measurement", "critical_fraction_measurement"):
+            if getattr(config, name) not in ("grid", "particle"):
+                raise ValueError(f"{name} must be 'grid' or 'particle', got {getattr(config, name)!r}")
+        self._volume_recovery_measurement = config.volume_recovery_measurement
+        self._critical_fraction_measurement = config.critical_fraction_measurement
 
         self.velocity_basis = "Q1"
         self.strain_basis = config.strain_basis
@@ -1934,6 +2167,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.gimp = config.integration_scheme == "gimp"
         self.collider_normal_from_sdf_gradient = config.collider_normal_from_sdf_gradient
         self.collider_basis = config.collider_basis
+        self.collider_contact_shielding = config.collider_contact_shielding
         supports_colored_contacts = (
             not self.strain_basis.startswith("pic")
             and _parse_grid_basis_name(self.strain_basis)[2]
@@ -1945,6 +2179,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         )
         if self.gs_colored_contacts and not supports_colored_contacts:
             raise ValueError("Colored contacts require discontinuous grid strain, particle contacts, and GS or GS-SOA")
+        self._collider_recovery_time = _recovery_time(config.collider_recovery_time, "collider_recovery_time")
+        self._collider_contact_gap = (
+            particle_contact_gap(self._mpm_model.voxel_size) if self.collider_basis.startswith("pic") else 0.0
+        )
 
         if config.collider_velocity_mode not in ("forward", "backward"):
             raise ValueError(f"Invalid collider velocity mode: {config.collider_velocity_mode}")
@@ -1972,12 +2210,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             self._scratchpad = ImplicitMPMScratchpad()
             pic = self._particles_to_cells(model.particle_q)
             self._rebuild_scratchpad(pic)
-            self._require_velocity_space_fields(self._scratchpad, self._mpm_model.has_compliant_particles)
+            self._require_velocity_space_fields(self._scratchpad, self._mpm_model.enable_compliance)
             self._require_collision_space_fields(self._scratchpad, self._last_step_data)
             self._require_strain_space_fields(self._scratchpad, self._last_step_data)
             if self._sparse_rebuildable and self.collider_basis[:3] != "pic":
                 # Allocated before any capture, so graphs do not record the initialization.
                 self._last_step_data.require_keyed_impulses(self._scratchpad.collider_node_count, model.device)
+            if self._mpm_model.enable_compliance:
+                self._warm_elasticity_temporaries(pic)
 
         self._velocity_nodes_per_strain_sample = (
             self._scratchpad.velocity_nodes_per_element
@@ -2013,7 +2253,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             collider_meshes: Warp triangular meshes used as colliders.
             collider_body_ids: For dynamic colliders, per-mesh body ids.
             collider_margins: Per-mesh signed distance offsets (m).
-            collider_friction: Per-mesh Coulomb friction coefficients.
+            collider_friction: Per-mesh Coulomb friction coefficients. They replace the shapes' values,
+                also for shapes whose friction mode is :attr:`~newton.ShapeFrictionMode.NONE`.
             collider_adhesion: Per-mesh adhesion (Pa).
             collider_projection_threshold: Per-mesh projection threshold (m).
             collider_particle_ids: For deformable mesh colliders, model particle ids corresponding to each mesh vertex.
@@ -2539,7 +2780,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 self._last_step_data.body_q_prev = previous["_last_step_data"].body_q_prev
                 pic = self._particles_to_cells(state.particle_q)
                 self._rebuild_scratchpad(pic)
-                self._require_velocity_space_fields(self._scratchpad, self._mpm_model.has_compliant_particles)
+                self._require_velocity_space_fields(self._scratchpad, self._mpm_model.enable_compliance)
                 self._require_collision_space_fields(self._scratchpad, self._last_step_data)
                 self._require_strain_space_fields(self._scratchpad, self._last_step_data)
                 if self.collider_basis[:3] != "pic":
@@ -2638,16 +2879,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if array.device != device:
             raise ValueError(f"state.{name} is on device {array.device}, expected {device}.")
 
-    def _validate_reset_inputs(self, state: newton.State) -> None:
-        if state is None:
-            raise ValueError("'state' argument is required.")
-
+    def _validate_particle_count(self) -> None:
+        """Raise if ``model.particle_count`` differs from the count at construction."""
         particle_count = int(self.model.particle_count)
         if particle_count != self._initial_particle_count:
             raise RuntimeError(
                 "SolverImplicitMPM model.particle_count changed after construction: "
-                f"expected {self._initial_particle_count}, got {particle_count}."
+                f"expected {self._initial_particle_count}, got {particle_count}. "
+                "Construct a new solver for a model with a different particle count."
             )
+
+    def _validate_reset_inputs(self, state: newton.State) -> None:
+        if state is None:
+            raise ValueError("'state' argument is required.")
+
+        self._validate_particle_count()
         world_count = int(self.model.world_count)
         if world_count != self._initial_world_count:
             raise RuntimeError(
@@ -3012,6 +3258,30 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         def solve():
             pic = self._bin_particles(state_in.particle_q, *grid_data)
+            if self.collider_basis[:3] == "pic" and self.collider_basis[3:].isdigit():
+                contact_pic = self._scratchpad.contact_pic if self.gimp else pic
+                if contact_pic is not None:
+                    motion = PicContactMotion()
+                    motion.flags = self._mpm_model.particle_flags
+                    motion.positions = state_in.particle_q
+                    motion.velocities = state_in.particle_qd
+                    motion.radii = self._mpm_model.particle_radius
+                    motion.world = self.model.particle_world
+                    motion.gravity = self.model.gravity
+                    motion.forces = state_in.particle_f
+                    motion.inv_mass = self.model.particle_inv_mass
+                    prioritize_pic_contacts(
+                        contact_pic,
+                        int(self.collider_basis[3:]),
+                        self._particle_environment,
+                        motion,
+                        self._mpm_model.collider,
+                        state_in.body_q,
+                        state_in.body_qd,
+                        dt,
+                        self._mpm_model.voxel_size,
+                        self.temporary_store,
+                    )
             scratch = self._rebuild_scratchpad(pic)
             self._step_impl(state_in, state_out, dt, pic, scratch)
             scratch.release_temporaries()
@@ -3022,10 +3292,45 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
-        if flags & ModelFlags.MODEL_PROPERTIES:
+        """Refresh solver data derived from the model.
+
+        ``ModelFlags.PARTICLE_PROPERTIES`` refreshes everything derived from
+        the particle flags, masses, radii and ``model.mpm.*`` material arrays:
+        particle volumes and densities, and the transfer and material particle
+        masks. This only launches kernels on existing arrays, so the
+        notification may be issued every step and recorded in a CUDA graph.
+
+        ``ModelFlags.MODEL_PROPERTIES`` triggers the same refresh, for
+        compatibility with code that notified material changes this way. The
+        particle and ``mpm:*`` attributes declare ``PARTICLE_PROPERTIES``
+        (see :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>`),
+        so wrappers that refresh attributes by flag, such as
+        :class:`~newton.solvers.experimental.coupled.SolverCoupled`, refresh them for that flag only.
+
+        Particle-property notifications restart the quiet timers when particle
+        sleeping is enabled. The arrays captured by existing steps stay valid.
+
+        The solver's code paths do not depend on the material values, so a CUDA
+        graph that captured :meth:`step` follows any material change. With
+        :attr:`Config.enable_compliance` set to ``False``, the elasticity
+        system stays disabled and the elastic material parameters are ignored.
+
+        Raises:
+            RuntimeError: If either flag is set and ``model.particle_count``
+                differs from the count at construction. The solver keeps
+                per-particle state sized at construction, so a new particle
+                count requires a new solver.
+        """
+        if flags & (ModelFlags.MODEL_PROPERTIES | ModelFlags.PARTICLE_PROPERTIES):
+            self._validate_particle_count()
             self._mpm_model.notify_particle_material_changed()
             if self._particle_activity is not None:
-                self._particle_activity.refresh(self._mpm_model)
+                self._particle_activity.refresh_particles()
+
+    @override
+    def _non_graphable_model_flags(self) -> int:
+        # Particle data is refreshed by kernels writing existing arrays, for both flags.
+        return 0
 
     @override
     def coupling_eval_gravity_acceleration(
@@ -3309,7 +3614,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             state_in: The input state.
             state_out: The output state. Only particle_q, particle_qd, and particle_qd_grad are written.
             dt: The time step, for extrapolating the collider end-of-step positions from its current position and velocity.
-            gap: Maximum distance for closest-point queries. If None, the default is the voxel size times sqrt(3).
+            gap: Maximum distance for closest-point queries. With particle collider bases (``"pic"`` and
+                ``"picN"``), it is measured from particle surfaces, so queries reach one particle radius further
+                from particle centers. If None, the default is the voxel size times sqrt(3).
         """
 
         if self._device_guarded:
@@ -3320,42 +3627,49 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._run_if_valid(lambda: self._project_outside_valid(state_in, state_out, dt, gap))
 
     def _project_outside_valid(self, state_in, state_out, dt, gap):
-        if gap is not None:
-            # Update max query dist if provided
-            prev_gap, self._mpm_model.collider.query_max_dist = self._mpm_model.collider.query_max_dist, gap
+        collider = self._mpm_model.collider
+        prev_gap = collider.query_max_dist
+        prev_max_radius = collider.max_particle_radius
+        prev_reach = collider.query_reach
+        # Particle contacts measure distances from the particle surface, one radius closer than its center
+        query_gap = gap if gap is not None else self._default_query_distance()
+        collider.query_max_dist = query_gap
+        collider.max_particle_radius = self._contact_max_particle_radius()
+        collider.query_reach = query_gap
 
         self._last_step_data.require_collider_previous_position(state_in.body_q)
-        wp.launch(
-            project_outside_collider,
-            dim=state_in.particle_count,
-            inputs=[
-                state_in.particle_q,
-                state_in.particle_qd,
-                state_in.mpm.particle_qd_grad,
-                (
+        try:
+            wp.launch(
+                project_outside_collider,
+                dim=state_in.particle_count,
+                inputs=[
+                    state_in.particle_q,
+                    state_in.particle_qd,
+                    state_in.mpm.particle_qd_grad,
                     self._mpm_model.particle_flags
                     if self._particle_activity is None
-                    else self._particle_activity.advect_flags
-                ),
-                self.model.particle_mass,
-                self._particle_environment,
-                self._mpm_model.collider,
-                state_in.body_q,
-                state_in.body_qd if self.collider_velocity_mode == "forward" else None,
-                self._last_step_data.body_q_prev if self.collider_velocity_mode == "backward" else None,
-                dt,
-            ],
-            outputs=[
-                state_out.particle_q,
-                state_out.particle_qd,
-                state_out.mpm.particle_qd_grad,
-            ],
-            device=state_in.particle_q.device,
-        )
-
-        if gap is not None:
-            # Restore previous max query dist
-            self._mpm_model.collider.query_max_dist = prev_gap
+                    else self._particle_activity.advect_flags,
+                    self.model.particle_mass,
+                    self._particle_environment,
+                    self._mpm_model.collider,
+                    state_in.body_q,
+                    state_in.body_qd if self.collider_velocity_mode == "forward" else None,
+                    self._last_step_data.body_q_prev if self.collider_velocity_mode == "backward" else None,
+                    dt,
+                    # Particle contacts keep particles one radius from collider surfaces
+                    self._mpm_model.particle_radius if self.collider_basis[:3] == "pic" else None,
+                ],
+                outputs=[
+                    state_out.particle_q,
+                    state_out.particle_qd,
+                    state_out.mpm.particle_qd_grad,
+                ],
+                device=state_in.particle_q.device,
+            )
+        finally:
+            collider.query_max_dist = prev_gap
+            collider.max_particle_radius = prev_max_radius
+            collider.query_reach = prev_reach
 
     def update_particle_frames(
         self,
@@ -3817,7 +4131,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             scratch.allocate_temporaries(
                 collider_count=self._mpm_model.collider.collider_mesh.shape[0],
                 has_compliant_bodies=self._mpm_model.has_compliant_colliders,
-                has_critical_fraction=self._mpm_model.critical_fraction > 0.0,
+                has_compliance=self._mpm_model.enable_compliance,
+                has_critical_offset=self._mpm_model.critical_fraction > 0.0,
                 max_colors=self._max_colors(),
                 temporary_store=self.temporary_store,
             )
@@ -3978,7 +4293,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     self._mpm_model.voxel_size,
                     self._particle_environment,
                 )
-                pic = _PicQuadrature(
+                pic = fem.PicQuadrature(
                     domain=domain,
                     positions=particle_locations,
                     measures=self._mpm_model.particle_volume,
@@ -3986,8 +4301,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     use_domain_element_indices=use_domain_element_indices,
                 )
                 self._scratchpad.particle_cells = particle_locations[0]
-                if self.collider_basis[:3] == "pic":
-                    self._scratchpad.contact_pic = _PicQuadrature(
+                center_pic = None
+                if self.collider_basis[:3] == "pic" or "particle" in self._density_measurements():
+                    center_pic = fem.PicQuadrature(
                         domain=domain,
                         positions=self._particle_cell_locations(
                             domain, positions, self._particle_environment, self._mpm_model.particle_flags
@@ -3996,6 +4312,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         temporary_store=self.temporary_store,
                         use_domain_element_indices=use_domain_element_indices,
                     )
+                if self.collider_basis[:3] == "pic":
+                    self._scratchpad.contact_pic = center_pic
+                # Particle-centered density measurements gather neighbors through one point per particle center
+                self._scratchpad.density_pic = center_pic
             else:
                 working_set = self._particle_working_set
                 if working_set is None:
@@ -4006,7 +4326,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         domain, positions, self._particle_environment, self._mpm_model.particle_flags
                     )
                     self._scratchpad.particle_cells = particle_locations[0].reshape((-1, 1))
-                    pic = _PicQuadrature(
+                    pic = fem.PicQuadrature(
                         domain=domain,
                         positions=particle_locations,
                         measures=self._mpm_model.particle_volume,
@@ -4039,6 +4359,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         temporary_store=self.temporary_store,
                         use_domain_element_indices=use_domain_element_indices,
                     )
+                self._scratchpad.density_pic = pic
 
         return pic
 
@@ -4388,10 +4709,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         last_step_data = self._last_step_data
 
         self._require_collision_space_fields(scratch, last_step_data)
-        self._require_velocity_space_fields(scratch, mpm_model.has_compliant_particles)
+        self._require_velocity_space_fields(scratch, mpm_model.enable_compliance)
 
         # Rasterize colliders to discrete space
-        self._rasterize_colliders(state_in, dt, last_step_data, scratch, inv_cell_volume)
+        self._rasterize_colliders(state_in, dt, last_step_data, scratch, pic, inv_cell_volume)
 
         # Velocity right-hand side and inverse mass matrix
         self._compute_unconstrained_velocity(state_in, dt, pic, scratch, inv_cell_volume)
@@ -4514,13 +4835,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         dt: float,
         last_step_data: LastStepData,
         scratch: ImplicitMPMScratchpad,
+        pic: fem.PicQuadrature,
         inv_cell_volume: float,
     ):
         # Rasterize collider to grid
         collider_node_count = scratch.collider_node_count
         vel_node_count = scratch.velocity_node_count
 
+        # Particle contacts close their gap in the rasterized velocity
+        speculative = self.collider_basis[:3] == "pic"
+
         with self._timer("Rasterize collider"):
+            # Rasterization, the rigidity operator, and force harvesting share this distance during the step
+            self._mpm_model.collider.query_max_dist = self._collider_query_distance()
+            self._mpm_model.collider.max_particle_radius = self._contact_max_particle_radius()
+            self._mpm_model.collider.query_reach = self._collider_contact_reach()
             # volume associated to each collider node
             fem.integrate(
                 integrate_fraction,
@@ -4530,6 +4859,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 output=scratch.collider_node_volume,
                 temporary_store=self.temporary_store,
             )
+
+            # Point contacts keep their particle's radius from collider surfaces
+            node_radii = None
+            if speculative:
+                node_radii = fem.borrow_temporary(self.temporary_store, shape=collider_node_count, dtype=float)
+                wp.launch(
+                    point_contact_radii,
+                    dim=collider_node_count,
+                    inputs=[
+                        scratch.collider_fraction_test.space_restriction.space_partition.space_node_indices(),
+                        scratch.collision_pic.cell_particle_indices,
+                        self._mpm_model.particle_radius,
+                    ],
+                    outputs=[node_radii],
+                )
 
             # rasterize sdf and properties to grid
             rasterize_collider(
@@ -4550,18 +4894,83 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 scratch.collider_ids,
                 temporary_store=self.temporary_store,
                 node_environment_offsets=scratch.collider_environment_offsets,
+                contact_gap=self._collider_contact_gap,
+                node_radii=node_radii,
             )
 
             # normal interpolation
             if self.collider_normal_from_sdf_gradient:
+                # Reflected-depth B-spline reconstruction of the collider distance at the cell vertices
+                distance_gradients, distance_values = collider_distance_reflect(
+                    scratch.grid,
+                    self._mpm_model.collider,
+                    state_in.body_q,
+                    self._mpm_model.voxel_size,
+                    scratch.collider_position_field.dof_values,
+                    scratch.collider_environment_offsets,
+                    self._separate_worlds,
+                    scratch.collider_normal_field.dof_values,
+                    scratch.collider_distance_field.dof_values,
+                    node_radii,
+                    self.temporary_store,
+                )
                 interpolate_collider_normals(
-                    scratch.collider_fraction_test.space_restriction,
                     scratch.collider_distance_field,
                     scratch.collider_normal_field,
-                    temporary_store=self.temporary_store,
+                    distance_gradients,
                     collider_velocity=scratch.collider_velocity,
                     dt=dt,
+                    stop_distance=speculative_stop_distance(self._mpm_model.voxel_size),
+                    node_radii=node_radii,
+                    distance_values=distance_values if speculative else None,
                 )
+
+            if speculative and self.collider_contact_shielding:
+                shield_pic = scratch.collision_pic
+                shielded = fem.borrow_temporary(self.temporary_store, shape=collider_node_count, dtype=int)
+                wp.launch(
+                    make_shielded_contact_kernel(shield_pic),
+                    dim=collider_node_count,
+                    inputs=[
+                        shield_pic.domain.geometry.cell_arg_value(self.model.device),
+                        shield_pic.domain.element_index_arg_value(self.model.device),
+                        shield_pic.cell_particle_offsets,
+                        shield_pic.cell_particle_indices,
+                        state_in.particle_q,
+                        self._mpm_model.particle_radius,
+                        self.model.particle_flags,
+                        self._particle_environment,
+                        scratch.collider_fraction_test.space_restriction.space_partition.space_node_indices(),
+                        scratch.collider_position_field.dof_values,
+                        scratch.collider_normal_field.dof_values,
+                        scratch.collider_distance_field.dof_values,
+                        scratch.collider_ids,
+                        state_in.particle_qd,
+                        self.model.gravity,
+                        self.model.particle_world,
+                        state_in.particle_f,
+                        self.model.particle_inv_mass,
+                        dt,
+                        scratch.collider_velocity,
+                        self._mpm_model.voxel_size,
+                        shielded,
+                    ],
+                    device=self.model.device,
+                )
+                wp.launch(
+                    drop_shielded_contacts,
+                    dim=collider_node_count,
+                    inputs=[
+                        shielded,
+                        scratch.collider_velocity,
+                        scratch.collider_normal_field.dof_values,
+                        scratch.collider_friction,
+                        scratch.collider_adhesion,
+                        scratch.collider_ids,
+                    ],
+                    device=self.model.device,
+                )
+                shielded.release()
 
             contact_nodes = scratch.gimp_particle_contact_nodes
             if contact_nodes is not None:
@@ -4592,17 +5001,102 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     reduction="first",
                     fields={"trial": scratch.fraction_trial, "normal": scratch.collider_normal_field},
                     temporary_store=self.temporary_store,
-                    # Preserve first-sample arithmetic; older Warp falls back to triplets.
+                    # Preserve first-sample arithmetic.
                     bsr_options={"construction": "auto"} if self._use_local_contact_construction(scratch) else None,
                 )
+
+            if self._collider_recovery_time is not None:
+                fraction = _recovery_fraction(self._collider_recovery_time, dt)
+                if speculative:
+                    wp.launch(
+                        stabilize_collider_velocity,
+                        dim=collider_node_count,
+                        inputs=[
+                            dt,
+                            fraction,
+                            scratch.collider_distance_field.dof_values,
+                            scratch.collider_normal_field.dof_values,
+                            scratch.collider_velocity,
+                        ],
+                    )
+                else:
+                    self._recover_grid_contact_penetration(state_in, dt, fraction, scratch, pic, inv_cell_volume)
+
+    def _recover_grid_contact_penetration(
+        self,
+        state_in: newton.State,
+        dt: float,
+        fraction: float,
+        scratch: ImplicitMPMScratchpad,
+        pic: fem.PicQuadrature,
+        inv_cell_volume: float,
+    ):
+        """Push grid contacts out by the average penetration of the particle centers they carry, weighted by particle
+        volume and the nonnegative part of the node shape function."""
+        penetration = fem.borrow_temporary(self.temporary_store, shape=state_in.particle_count, dtype=float)
+        wp.launch(
+            particle_collider_penetration,
+            dim=state_in.particle_count,
+            inputs=[
+                state_in.particle_q,
+                self._mpm_model.particle_flags,
+                self._particle_environment,
+                self._mpm_model.collider,
+                state_in.body_q,
+                None,
+                None,
+            ],
+            outputs=[penetration],
+        )
+        # Generic assembly evaluates each node's shape function, which the nonnegative clamp of the weights needs
+        node_penetration = fem.integrate(
+            integrate_particle_scalar,
+            quadrature=pic,
+            assembly="generic",
+            fields={"phi": scratch.collider_fraction_test},
+            values={
+                "inv_cell_volume": inv_cell_volume,
+                "particle_flags": self._mpm_model.particle_flags,
+                "values": penetration,
+            },
+            output_dtype=float,
+            temporary_store=self.temporary_store,
+        )
+        node_volume = fem.integrate(
+            integrate_particle_scalar,
+            quadrature=pic,
+            assembly="generic",
+            fields={"phi": scratch.collider_fraction_test},
+            values={
+                "inv_cell_volume": inv_cell_volume,
+                "particle_flags": self._mpm_model.particle_flags,
+                "values": None,
+            },
+            output_dtype=float,
+            temporary_store=self.temporary_store,
+        )
+        wp.launch(
+            recover_node_penetration,
+            dim=scratch.collider_node_count,
+            inputs=[
+                dt,
+                fraction,
+                node_penetration,
+                node_volume,
+                scratch.collider_normal_field.dof_values,
+                scratch.collider_velocity,
+            ],
+        )
+        node_penetration.release()
+        node_volume.release()
+        penetration.release()
 
     def _use_local_contact_construction(self, scratch: ImplicitMPMScratchpad) -> bool:
         """Prefer row compression for validated CUDA contact-map layouts."""
         # Compact maps with many inactive partition rows can still favor triplets,
         # even when Warp packs active-row candidate capacity.
         return (
-            _ROW_COMPRESSED_CONTACT_CONSTRUCTION
-            and self.model.device.is_cuda
+            self.model.device.is_cuda
             and self.velocity_basis == "Q1"
             and self.collider_basis in ("S2", "S3")
             and scratch.collider_node_count <= scratch.collider_fraction_test.space_restriction.node_count()
@@ -4650,80 +5144,128 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         mpm_model = self._mpm_model
 
-        if not mpm_model.has_compliant_particles:
+        if not mpm_model.enable_compliance:
             scratch.elastic_strain_delta_field.dof_values.zero_()
+            self._has_compliance = False
             return
 
+        def assemble():
+            self._assemble_elasticity_system(state_in.mpm.particle_elastic_strain, dt, pic, scratch, inv_cell_volume)
+
         with self._timer("Elasticity"):
-            node_particle_volume = fem.integrate(
-                integrate_active_fraction,
-                quadrature=pic,
-                fields={"phi": scratch.fraction_test},
-                values={
-                    "inv_cell_volume": inv_cell_volume,
-                    "particle_flags": mpm_model.material_particle_flags,
-                },
-                output_dtype=float,
-                temporary_store=self.temporary_store,
-            )
+            if self.model.device.is_capturing:
+                # The rheology solve reuses the device flag to select its kernel variant.
+                wp.capture_if(
+                    mpm_model.has_compliant_particles,
+                    on_true=assemble,
+                    on_false=lambda: self._clear_elasticity_system(scratch),
+                )
+                self._has_compliance = mpm_model.has_compliant_particles
+            else:
+                # Single host read of the flag per step, shared with the rheology solve.
+                self._has_compliance = bool(mpm_model.has_compliant_particles.numpy()[0])
+                if self._has_compliance:
+                    assemble()
+                else:
+                    self._clear_elasticity_system(scratch)
 
-            elastic_parameters_int = fem.integrate(
-                integrate_elastic_parameters,
-                quadrature=pic,
-                fields={"u": scratch.velocity_test},
-                values={
-                    "material_parameters": mpm_model.material_parameters,
-                    "particle_flags": mpm_model.material_particle_flags,
-                    "inv_cell_volume": inv_cell_volume,
-                },
-                output_dtype=wp.vec3,
-                temporary_store=self.temporary_store,
-            )
+    def _warm_elasticity_temporaries(self, pic: fem.PicQuadrature):
+        """Fill the elasticity temporary store by assembling the system once outside any graph capture."""
+        # Identity strains keep the warm-up finite: the Hencky strain takes the log of singular values
+        particle_elastic_strain = wp.full(self.model.particle_count, wp.mat33(np.eye(3)), dtype=wp.mat33)
+        self._assemble_elasticity_system(particle_elastic_strain, 1.0, pic, self._scratchpad, 1.0)
 
-            wp.launch(
-                average_elastic_parameters,
-                dim=scratch.elastic_parameters_field.space_partition.node_count(),
-                inputs=[
-                    elastic_parameters_int,
-                    node_particle_volume,
-                    scratch.elastic_parameters_field.dof_values,
-                ],
-            )
+    def _clear_elasticity_system(self, scratch: ImplicitMPMScratchpad):
+        """Empty the compliance matrix and elastic strain, as for rigid particles."""
+        scratch.elastic_strain_delta_field.dof_values.zero_()
+        scratch.compliance_matrix.row_counts.zero_()
 
-            fem.integrate(
-                strain_rhs,
-                quadrature=pic,
-                fields={
-                    "tau": scratch.sym_strain_test,
-                    "elastic_parameters": scratch.elastic_parameters_field,
-                },
-                values={
-                    "elastic_strains": state_in.mpm.particle_elastic_strain,
-                    "particle_flags": mpm_model.material_particle_flags,
-                    "inv_cell_volume": inv_cell_volume,
-                    "dt": dt,
-                },
-                temporary_store=self.temporary_store,
-                output=scratch.elastic_strain_delta_field.dof_values,
-            )
+    def _assemble_elasticity_system(
+        self,
+        particle_elastic_strain: wp.array[wp.mat33],
+        dt: float,
+        pic: fem.PicQuadrature,
+        scratch: ImplicitMPMScratchpad,
+        inv_cell_volume: float,
+    ):
+        """Assemble the compliance matrix and elastic strain right-hand side.
 
-            fem.integrate(
-                compliance_form,
-                quadrature=pic,
-                fields={
-                    "tau": scratch.sym_strain_test,
-                    "sig": scratch.sym_strain_trial,
-                    "elastic_parameters": scratch.elastic_parameters_field,
-                },
-                values={
-                    "elastic_strains": state_in.mpm.particle_elastic_strain,
-                    "particle_flags": mpm_model.material_particle_flags,
-                    "inv_cell_volume": inv_cell_volume,
-                    "dt": dt,
-                },
-                output=scratch.compliance_matrix,
-                temporary_store=self.temporary_store,
-            )
+        Runs in a conditional graph node, which cannot allocate: it writes the arrays reserved
+        by :meth:`ImplicitMPMScratchpad.allocate_temporaries`, borrows its scratch buffers from
+        the pool filled by :meth:`_warm_elasticity_temporaries`, and assembles the compliance
+        matrix into its reserved padded storage.
+        """
+        mpm_model = self._mpm_model
+        node_particle_volume = fem.integrate(
+            integrate_active_fraction,
+            quadrature=pic,
+            fields={"phi": scratch.fraction_test},
+            values={
+                "inv_cell_volume": inv_cell_volume,
+                "particle_flags": mpm_model.material_particle_flags,
+            },
+            output=scratch.velocity_node_particle_volume,
+            temporary_store=self._elasticity_temporary_store,
+        )
+
+        elastic_parameters_int = fem.integrate(
+            integrate_elastic_parameters,
+            quadrature=pic,
+            fields={"u": scratch.velocity_test},
+            values={
+                "material_parameters": mpm_model.material_parameters,
+                "particle_flags": mpm_model.material_particle_flags,
+                "inv_cell_volume": inv_cell_volume,
+            },
+            output=scratch.velocity_node_elastic_parameters,
+            temporary_store=self._elasticity_temporary_store,
+        )
+
+        wp.launch(
+            average_elastic_parameters,
+            dim=scratch.elastic_parameters_field.space_partition.node_count(),
+            inputs=[
+                elastic_parameters_int,
+                node_particle_volume,
+                scratch.elastic_parameters_field.dof_values,
+            ],
+        )
+
+        fem.integrate(
+            strain_rhs,
+            quadrature=pic,
+            fields={
+                "tau": scratch.sym_strain_test,
+                "elastic_parameters": scratch.elastic_parameters_field,
+            },
+            values={
+                "elastic_strains": particle_elastic_strain,
+                "particle_flags": mpm_model.material_particle_flags,
+                "inv_cell_volume": inv_cell_volume,
+                "dt": dt,
+            },
+            temporary_store=self._elasticity_temporary_store,
+            output=scratch.elastic_strain_delta_field.dof_values,
+        )
+
+        fem.integrate(
+            compliance_form,
+            quadrature=pic,
+            fields={
+                "tau": scratch.sym_strain_test,
+                "sig": scratch.sym_strain_trial,
+                "elastic_parameters": scratch.elastic_parameters_field,
+            },
+            values={
+                "elastic_strains": particle_elastic_strain,
+                "particle_flags": mpm_model.material_particle_flags,
+                "inv_cell_volume": inv_cell_volume,
+                "dt": dt,
+            },
+            output=scratch.compliance_matrix,
+            temporary_store=self._elasticity_temporary_store,
+            bsr_options={"construction": "row_compress", "capacity": "reuse", "topology": "padded"},
+        )
 
     def _build_plasticity_system(
         self,
@@ -4734,6 +5276,17 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         inv_cell_volume: float,
     ):
         mpm_model = self._mpm_model
+
+        # A full cell's inertial Delassus scale, dt^2 / (rho dx^2) for the densest material of each
+        # environment, sets that environment's rheology regularization
+        densities = mpm_model.environment_max_particle_density
+        scratch.delassus_scale = wp.empty(shape=densities.shape, dtype=float)
+        wp.launch(
+            inertial_delassus_scale,
+            dim=densities.shape,
+            inputs=[densities, dt * dt / (self.voxel_size * self.voxel_size)],
+            outputs=[scratch.delassus_scale],
+        )
 
         with self._timer("Strain-node particle volumes"):
             fem.integrate(
@@ -4748,58 +5301,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 temporary_store=self.temporary_store,
             )
 
-        # Void fraction (unilateral incompressibility offset)
-        if mpm_model.critical_fraction > 0.0:
-            with self._timer("Unilateral offset"):
-                fem.integrate(
-                    integrate_fraction,
-                    fields={"phi": scratch.divergence_test},
-                    values={"inv_cell_volume": inv_cell_volume},
-                    output=scratch.strain_node_volume,
-                    temporary_store=self.temporary_store,
-                )
-
-                if isinstance(scratch.collider_distance_field.space.basis, fem.PointBasisSpace):
-                    fem.integrate(
-                        integrate_collider_fraction_apic,
-                        fields={
-                            "phi": scratch.divergence_test,
-                            "sdf": scratch.collider_distance_field,
-                            "sdf_gradient": scratch.collider_normal_field,
-                        },
-                        values={
-                            "inv_cell_volume": inv_cell_volume,
-                        },
-                        output=scratch.strain_node_collider_volume,
-                        temporary_store=self.temporary_store,
-                    )
-                else:
-                    fem.integrate(
-                        integrate_collider_fraction,
-                        fields={
-                            "phi": scratch.divergence_test,
-                            "sdf": scratch.collider_distance_field,
-                        },
-                        values={
-                            "inv_cell_volume": inv_cell_volume,
-                        },
-                        output=scratch.strain_node_collider_volume,
-                        temporary_store=self.temporary_store,
-                    )
-
-                wp.launch(
-                    compute_unilateral_strain_offset,
-                    dim=scratch.strain_node_count,
-                    inputs=[
-                        mpm_model.critical_fraction,
-                        scratch.strain_node_particle_volume,
-                        scratch.strain_node_collider_volume,
-                        scratch.strain_node_volume,
-                        scratch.unilateral_strain_offset,
-                    ],
-                )
-        else:
-            scratch.unilateral_strain_offset.zero_()
+        scratch.unilateral_strain_offset.zero_()
+        if self._measures_density():
+            self._build_density_strain_offset(state_in, scratch, pic, dt)
 
         # Strain jacobian
         with self._timer("Strain matrix"):
@@ -4854,6 +5358,216 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 inputs=[values[:, YIELD_PARAM_LENGTH:], parameters],
             )
             scratch.strain_yield_parameters_field.dof_values = parameters.view(YieldParamVec)
+
+    def _contact_max_particle_radius(self) -> wp.array | None:
+        """Largest particle radius on the device, which particle collider bases subtract from collider distances.
+
+        Collider queries add it to their distance on the device, so captured graphs follow radius changes.
+        """
+        if self.collider_basis[:3] != "pic":
+            return None
+        return self._mpm_model.max_particle_radius
+
+    def _default_query_distance(self) -> float:
+        """Default closest-point query distance [m] from particle centers or surfaces: one cell diagonal."""
+        return self._mpm_model.voxel_size * math.sqrt(3.0)
+
+    def _collider_contact_reach(self) -> float:
+        """Predictive contact gap or contact band [m], whichever is larger, measured from particle surfaces."""
+        return max(self._collider_contact_gap, speculative_stop_distance(self._mpm_model.voxel_size))
+
+    def _collider_query_distance(self) -> float:
+        """Closest-point query distance [m] for collider rasterization, without the particle radius.
+
+        Covers one cell diagonal and the contact reach. Particle collider bases also reach the
+        largest particle radius plus the contact reach, evaluated on the device, see
+        :meth:`_contact_max_particle_radius`.
+        """
+        return max(self._default_query_distance(), self._collider_contact_reach())
+
+    def _measures_density(self) -> bool:
+        """Whether critical packing or density feedback needs a density measurement."""
+        return self._mpm_model.critical_fraction > 0.0 or self._volume_recovery_time is not None
+
+    def _density_measurements(self) -> set[str]:
+        """Measurements needed this step, among ``"grid"`` and ``"particle"``."""
+        measurements = set()
+        if self._mpm_model.critical_fraction > 0.0:
+            measurements.add(self._critical_fraction_measurement)
+        if self._volume_recovery_time is not None:
+            measurements.add(self._volume_recovery_measurement)
+        return measurements
+
+    def _build_density_strain_offset(
+        self,
+        state_in: newton.State,
+        scratch: ImplicitMPMScratchpad,
+        pic: fem.PicQuadrature,
+        dt: float,
+    ):
+        """Measure packing independently of the mass and strain quadrature.
+
+        Each particle gets a measured and an available volume fraction from the measurement of
+        each consumer: density feedback pushes overfilled particles apart, and the critical bound
+        lets underfilled particles compress. The strain quadrature samples both offsets like the
+        elastic strain, so they share the weights of the strain mass and stay bounded in every
+        strain mode.
+        """
+        model = self._mpm_model
+        device = state_in.particle_q.device
+        particle_count = state_in.particle_q.shape[0]
+        volumes = fem.borrow_temporary_like(model.material_particle_volume, self.temporary_store)
+        wp.launch(
+            deformed_particle_volumes,
+            dim=volumes.shape[0],
+            inputs=[model.material_particle_volume, state_in.mpm.particle_elastic_strain, volumes],
+            device=device,
+        )
+
+        grid = scratch.grid
+        environments = self._particle_environment if self._separate_worlds else None
+        collider = model.collider
+        old_query_distance = collider.query_max_dist
+        # Wall masks need distances up to the cell half-diagonal
+        collider.query_max_dist = max(old_query_distance, model.voxel_size)
+        try:
+            masks = fem.borrow_temporary(self.temporary_store, shape=grid.cell_count(), dtype=wp.uint32, device=device)
+            collider_inputs = [collider, state_in.body_q, None, None, self._separate_worlds]
+            wp.launch(
+                make_free_box_mask_kernel(grid),
+                dim=grid.cell_count(),
+                inputs=[grid.cell_arg_value(device), *collider_inputs, model.voxel_size, masks],
+                device=device,
+            )
+
+            fractions = {}
+            for measurement in self._density_measurements():
+                measured = fem.borrow_temporary(self.temporary_store, shape=particle_count, dtype=float, device=device)
+                available = fem.borrow_temporary_like(measured, self.temporary_store)
+                if measurement == "grid":
+                    cell_values = fem.borrow_temporary(
+                        self.temporary_store, shape=grid.cell_count(), dtype=float, device=device
+                    )
+                    cell_values.zero_()
+                    wp.launch(
+                        make_grid_volume_kernel(grid),
+                        dim=particle_count,
+                        inputs=[
+                            grid.cell_arg_value(device),
+                            state_in.particle_q,
+                            volumes,
+                            model.material_particle_flags,
+                            environments,
+                            model.voxel_size,
+                            cell_values,
+                        ],
+                        device=device,
+                    )
+                    readback = make_grid_readback_kernel(grid)
+                    readback_inputs = [
+                        grid.cell_arg_value(device),
+                        state_in.particle_q,
+                        model.material_particle_flags,
+                        environments,
+                    ]
+                    wp.launch(
+                        readback,
+                        dim=particle_count,
+                        inputs=[*readback_inputs, cell_values, model.voxel_size, measured],
+                        device=device,
+                    )
+                    wp.launch(
+                        make_grid_capacity_kernel(grid),
+                        dim=grid.cell_count(),
+                        inputs=[grid.cell_arg_value(device), masks, *collider_inputs, model.voxel_size, cell_values],
+                        device=device,
+                    )
+                    wp.launch(
+                        readback,
+                        dim=particle_count,
+                        inputs=[*readback_inputs, cell_values, model.voxel_size, available],
+                        device=device,
+                    )
+                else:
+                    center_pic = scratch.density_pic
+                    wp.launch(
+                        make_particle_volume_kernel(center_pic),
+                        dim=particle_count,
+                        inputs=[
+                            grid.cell_arg_value(device),
+                            center_pic.domain.element_index_arg_value(device),
+                            center_pic.cell_particle_offsets,
+                            center_pic.cell_particle_indices,
+                            state_in.particle_q,
+                            volumes,
+                            model.material_particle_flags,
+                            environments,
+                            model.voxel_size,
+                            measured,
+                        ],
+                        device=device,
+                    )
+                    wp.launch(
+                        make_particle_capacity_kernel(grid),
+                        dim=particle_count,
+                        inputs=[
+                            grid.cell_arg_value(device),
+                            state_in.particle_q,
+                            model.material_particle_flags,
+                            environments,
+                            masks,
+                            *collider_inputs,
+                            model.voxel_size,
+                            available,
+                        ],
+                        device=device,
+                    )
+                fractions[measurement] = (measured, available)
+        finally:
+            collider.query_max_dist = old_query_distance
+
+        values = fem.borrow_temporary(self.temporary_store, shape=particle_count, dtype=float, device=device)
+        laws = []
+        if model.critical_fraction > 0.0:
+            scratch.critical_strain_offset.zero_()
+            laws.append(
+                (
+                    critical_offset_values,
+                    self._critical_fraction_measurement,
+                    (model.critical_fraction,),
+                    scratch.critical_strain_offset,
+                )
+            )
+        if self._volume_recovery_time is not None:
+            laws.append(
+                (
+                    feedback_offset_values,
+                    self._volume_recovery_measurement,
+                    (_recovery_fraction(self._volume_recovery_time, dt), self._volume_recovery_target),
+                    scratch.unilateral_strain_offset,
+                )
+            )
+        for law, measurement, parameters, output in laws:
+            measured, available = fractions[measurement]
+            wp.launch(
+                law,
+                dim=particle_count,
+                inputs=[measured, available, model.material_particle_flags, *parameters, values],
+                device=device,
+            )
+            fem.integrate(
+                point_density_offset,
+                quadrature=pic,
+                fields={"tau": scratch.divergence_test},
+                values={
+                    "values": values,
+                    "flags": model.material_particle_flags,
+                    "inv_cell_volume": 1.0 / model.voxel_size**3,
+                },
+                output=output,
+                add=True,
+                temporary_store=self.temporary_store,
+            )
 
     def _build_strain_basis_transform(
         self,
@@ -4912,21 +5626,25 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             B = scratch.strain_matrix
             strain_mat_tmp = wp.empty_like(B.values)
             wp.launch(
-                rotate_matrix_rows, dim=B.nnz, inputs=[basis_transform, B.offsets, B.columns, B.values, strain_mat_tmp]
+                rotate_matrix_rows,
+                dim=B.nnz,
+                inputs=[basis_transform, B.offsets, B.columns, B.row_counts, B.values, strain_mat_tmp],
             )
-            B.values = strain_mat_tmp
+            # Captured assembly retains this pointer; replacing it can free the
+            # warm-up allocation before the first graph replay.
+            wp.copy(B.values, strain_mat_tmp)
 
             C = scratch.compliance_matrix
             compliance_mat_tmp = wp.empty_like(C.values)
             wp.launch(
                 rotate_matrix_rows,
                 dim=C.nnz,
-                inputs=[basis_transform, C.offsets, C.columns, C.values, compliance_mat_tmp],
+                inputs=[basis_transform, C.offsets, C.columns, C.row_counts, C.values, compliance_mat_tmp],
             )
             wp.launch(
                 rotate_matrix_columns,
                 dim=C.nnz,
-                inputs=[basis_transform, C.offsets, C.columns, compliance_mat_tmp, C.values],
+                inputs=[basis_transform, C.offsets, C.columns, C.row_counts, compliance_mat_tmp, C.values],
             )
 
             rotate_vectors = make_rotate_vectors(nodes_per_elt)
@@ -4941,6 +5659,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     _as_2d_array(scratch.stress_field.dof_values, shape=(node_count, 6), dtype=float),
                     _as_2d_array(scratch.unilateral_strain_offset, shape=(node_count, 1), dtype=float),
                 ],
+            )
+
+        if scratch.critical_strain_offset is not None:
+            wp.launch(
+                add_critical_strain_offset,
+                dim=node_count,
+                inputs=[basis_transform, scratch.critical_strain_offset, scratch.unilateral_strain_offset],
             )
 
         M_diag = scratch.strain_node_particle_volume
@@ -4962,18 +5687,18 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         # Un-integrate strains by scaling with inverse node volume
         M_diag = scratch.strain_node_particle_volume
-        if self._mpm_model.has_compliant_particles:
+        if self._mpm_model.enable_compliance:
             wp.launch(
                 inverse_scale_sym_tensor,
                 dim=node_count,
                 inputs=[M_diag, scratch.elastic_strain_delta_field.dof_values],
             )
-        if self._mpm_model.has_hardening or self.carry_residual_strain == "sampled":
-            wp.launch(
-                inverse_scale_sym_tensor,
-                dim=node_count,
-                inputs=[M_diag, scratch.plastic_strain_delta_field.dof_values],
-            )
+        # The plastic strain feeds the hardening law, which any particle may enable at runtime.
+        wp.launch(
+            inverse_scale_sym_tensor,
+            dim=node_count,
+            inputs=[M_diag, scratch.plastic_strain_delta_field.dof_values],
+        )
 
         if basis_transform is not None:
             # Reconstruct fields in the original nodal basis.
@@ -5021,8 +5746,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 plastic_strain_delta=scratch.plastic_strain_delta_field.dof_values,
                 stress=scratch.stress_field.dof_values,
                 strain_environment_offsets=scratch.strain_environment_offsets,
-                has_viscosity=self._mpm_model.has_viscosity,
-                has_dilatancy=self._mpm_model.has_dilatancy,
+                has_viscosity=True,
+                has_dilatancy=True,
                 strain_velocity_node_count=-1 if self._separate_worlds else self._velocity_nodes_per_strain_sample,
                 strain_nodes_per_cell=(
                     scratch.strain_nodes_per_element
@@ -5030,6 +5755,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     else 0
                 ),
                 include_unconverged_strain=self.carry_residual_strain == "unconverged",
+                has_compliance=self._has_compliance,
             )
             contact_temporaries = []
             contact_cell_offsets = None
@@ -5096,9 +5822,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 momentum_data,
                 rheology_data,
                 collision_data,
+                scratch.delassus_scale,
                 temporary_store=self.temporary_store,
                 use_graph=self._use_cuda_graph,
                 verbose=self.verbose,
+                acceleration=self._rheology_acceleration,
             )
 
         for temporary in contact_temporaries:
@@ -5120,73 +5848,70 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         model = self.model
         mpm_model = self._mpm_model
 
-        has_compliant_particles = mpm_model.min_young_modulus < INFINITY
-        has_hardening = mpm_model.max_hardening > 0.0
-        update_strains = self._stress_warmstart == "particles" or has_compliant_particles or has_hardening
         advect_flags = (
             mpm_model.particle_flags if self._particle_activity is None else self._particle_activity.advect_flags
         )
-        if self._particle_activity is not None or self._particle_working_set is not None:
+        if state_out is not state_in and (
+            self._particle_activity is not None or self._particle_working_set is not None
+        ):
             state_out.mpm.particle_transform.assign(state_in.mpm.particle_transform)
-            if not update_strains:
-                state_out.mpm.particle_Jp.assign(state_in.mpm.particle_Jp)
-                state_out.mpm.particle_stress.assign(state_in.mpm.particle_stress)
-                state_out.mpm.particle_elastic_strain.assign(state_in.mpm.particle_elastic_strain)
 
-        if update_strains:
-            with self._timer("Particle strain update"):
-                # Update particle elastic strain from grid strain delta
+        # Particle strains always evolve: the hardening law and the stress warm start read them,
+        # and the material parameters that select them may change at runtime.
+        with self._timer("Particle strain update"):
+            # Update particle elastic strain from grid strain delta
 
-                if state_in is state_out:
-                    elastic_strain_prev = wp.clone(state_in.mpm.particle_elastic_strain)
-                    particle_Jp_prev = wp.clone(state_in.mpm.particle_Jp)
-                else:
-                    elastic_strain_prev = state_in.mpm.particle_elastic_strain
-                    particle_Jp_prev = state_in.mpm.particle_Jp
+            if state_in is state_out:
+                elastic_strain_prev = wp.clone(state_in.mpm.particle_elastic_strain)
+                particle_Jp_prev = wp.clone(state_in.mpm.particle_Jp)
+            else:
+                elastic_strain_prev = state_in.mpm.particle_elastic_strain
+                particle_Jp_prev = state_in.mpm.particle_Jp
 
-                # In place, the copy for skipped particles is a no-op, so no clone is needed for stress
-                for previous, values in (
-                    (particle_Jp_prev, state_out.mpm.particle_Jp),
-                    (state_in.mpm.particle_stress, state_out.mpm.particle_stress),
-                    (elastic_strain_prev, state_out.mpm.particle_elastic_strain),
-                ):
-                    wp.launch(
-                        reset_particle_values,
-                        dim=model.particle_count,
-                        inputs=[
-                            scratch.particle_cells,
-                            mpm_model.material_particle_flags,
-                            mpm_model.particle_density,
-                            True,
-                            previous,
-                            values,
-                        ],
-                    )
-
-                fem.interpolate(
-                    update_particle_strains,
-                    at=pic,
-                    values={
-                        "dt": dt,
-                        "kinematic_elastic_strain": self.carry_residual_strain == "sampled",
-                        "particle_flags": mpm_model.material_particle_flags,
-                        "particle_density": mpm_model.particle_density,
-                        "particle_volume": mpm_model.material_particle_volume,
-                        "elastic_strain_prev": elastic_strain_prev,
-                        "elastic_strain": state_out.mpm.particle_elastic_strain,
-                        "particle_stress": state_out.mpm.particle_stress,
-                        "particle_Jp_prev": particle_Jp_prev,
-                        "particle_Jp": state_out.mpm.particle_Jp,
-                        "material_parameters": mpm_model.material_parameters,
-                    },
-                    fields={
-                        "grid_vel": scratch.velocity_field,
-                        "plastic_strain_delta": scratch.plastic_strain_delta_field,
-                        "elastic_strain_delta": scratch.elastic_strain_delta_field,
-                        "stress": scratch.stress_field,
-                    },
-                    temporary_store=self.temporary_store,
+            # In place, the copy for skipped particles is a no-op, so no clone is needed for stress
+            for previous, values in (
+                (particle_Jp_prev, state_out.mpm.particle_Jp),
+                (state_in.mpm.particle_stress, state_out.mpm.particle_stress),
+                (elastic_strain_prev, state_out.mpm.particle_elastic_strain),
+            ):
+                wp.launch(
+                    reset_particle_values,
+                    dim=model.particle_count,
+                    inputs=[
+                        scratch.particle_cells,
+                        mpm_model.material_particle_flags,
+                        mpm_model.particle_density,
+                        True,
+                        previous,
+                        values,
+                    ],
                 )
+
+            fem.interpolate(
+                update_particle_strains,
+                at=pic,
+                values={
+                    "dt": dt,
+                    "kinematic_elastic_strain": self.carry_residual_strain == "sampled",
+                    "enable_compliance": mpm_model.enable_compliance,
+                    "particle_flags": mpm_model.material_particle_flags,
+                    "particle_density": mpm_model.particle_density,
+                    "particle_volume": mpm_model.material_particle_volume,
+                    "elastic_strain_prev": elastic_strain_prev,
+                    "elastic_strain": state_out.mpm.particle_elastic_strain,
+                    "particle_stress": state_out.mpm.particle_stress,
+                    "particle_Jp_prev": particle_Jp_prev,
+                    "particle_Jp": state_out.mpm.particle_Jp,
+                    "material_parameters": mpm_model.material_parameters,
+                },
+                fields={
+                    "grid_vel": scratch.velocity_field,
+                    "plastic_strain_delta": scratch.plastic_strain_delta_field,
+                    "elastic_strain_delta": scratch.elastic_strain_delta_field,
+                    "stress": scratch.stress_field,
+                },
+                temporary_store=self.temporary_store,
+            )
 
         # (A)PIC advection
         with self._timer("Advection"):
@@ -5816,7 +6541,7 @@ def _harvest_mpm_proxy_particle_forces_kernel(
         return
 
     mesh = collider.collider_mesh[cid]
-    max_dist = collider.query_max_dist + collider.collider_max_thickness[cid]
+    max_dist = collider_query_distance(collider, cid)
     query = wp.mesh_query_point_no_sign(mesh, collider_impulse_pos[i], max_dist)
     if not query.result:
         return

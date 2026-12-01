@@ -498,7 +498,7 @@ def test_captured_overflow_reset(test, device, *, grid_overflow=False):
 
 
 def test_material_change_retains_velocity_partition(test, device):
-    """Allocate elasticity when rigid material becomes compliant on a retained partition."""
+    """Refresh material and eligibility used by an already captured adaptive step."""
     _require_capture(test, device)
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     SolverImplicitMPM.register_custom_attributes(builder)
@@ -525,17 +525,29 @@ def test_material_change_retains_velocity_partition(test, device):
         ),
     )
     state = model.state()
+    solver.set_particle_sleeping(sleep_time=1.0)
     solver.step(state, state, None, None, 0.005)
-    model.mpm.young_modulus.fill_(1.0e4)
-    solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
     state.particle_f.assign(np.array([[0.001, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32))
-    solver.step(state, state, None, None, 0.005)
-    with wp.ScopedCapture(device=device) as capture:
+    with wp.ScopedCapture(device=device) as step_capture:
         solver.step(state, state, None, None, 0.005)
-    wp.capture_launch(capture.graph)
+    with wp.ScopedCapture(device=device) as refresh_capture:
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    model.mpm.young_modulus.fill_(1.0e4)
+    wp.capture_launch(refresh_capture.graph)
+    wp.capture_launch(step_capture.graph)
     solver.check_sparse_grid_rebuild_status()
     test.assertTrue(np.isfinite(state.mpm.particle_stress.numpy()).all())
     test.assertGreater(np.linalg.norm(state.mpm.particle_stress.numpy()), 1.0e-6)
+
+    flags = model.particle_flags.numpy()
+    flags[0] &= ~int(newton.ParticleFlags.ACTIVE)
+    model.particle_flags.assign(flags)
+    position = state.particle_q.numpy()[0].copy()
+    wp.capture_launch(refresh_capture.graph)
+    wp.capture_launch(step_capture.graph)
+    solver.check_sparse_grid_rebuild_status()
+    test.assertEqual(int(solver.particle_activity.numpy()[0]), 0)
+    np.testing.assert_array_equal(state.particle_q.numpy()[0], position)
 
 
 def test_streaming_recycles_only_leaving_sites(test, device):

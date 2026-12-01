@@ -778,28 +778,16 @@ class ParticleActivity:
         self.transfer_gradient = wp.empty(count, dtype=wp.mat33, device=device)
         self.advect_flags = wp.empty(count, dtype=int, device=device)
         self.activity = wp.zeros(count, dtype=int, device=device)
+
+        self.base_flags = wp.empty_like(mpm_model.particle_flags)
+        self.base_material_flags = wp.empty_like(mpm_model.material_particle_flags)
+        self.base_density = wp.empty_like(mpm_model.particle_density)
         self.refresh(mpm_model)
 
     def refresh(self, mpm_model):
         """Refresh eligibility after particle properties or colliders change."""
         self.mpm_model = mpm_model
-        self.base_flags = wp.clone(mpm_model.particle_flags)
-        self.base_material_flags = wp.clone(mpm_model.material_particle_flags)
-        self.base_density = wp.clone(mpm_model.particle_density)
-        self.advect_flags.assign(self.base_flags)
-        wp.launch(
-            _initialize_activity,
-            dim=self.model.particle_count,
-            inputs=[self.base_flags, self.activity],
-            device=self.model.device,
-        )
-        self.quiet_time.zero_()
-        self.stress_elapsed.zero_()
-        self.planning_countdown.zero_()
-        self.planning_elapsed.zero_()
-        self.previous_stress.zero_()
-        self.stress_filter_valid.zero_()
-        self._patch_hash_valid.zero_()
+        self.refresh_particles()
         count = mpm_model.collider.collider_mesh.shape[0]
         device = self.model.device
         self.lower = wp.empty(count, dtype=wp.vec3, device=device)
@@ -824,6 +812,26 @@ class ParticleActivity:
         self._update_mesh_bounds(0.0, initialize=True)
         self.previous_lower.assign(self.lower)
         self.previous_upper.assign(self.upper)
+
+    def refresh_particles(self):
+        """Refresh the canonical masks and restart activity after particle properties change."""
+        self.base_flags.assign(self.mpm_model.particle_flags)
+        self.base_material_flags.assign(self.mpm_model.material_particle_flags)
+        self.base_density.assign(self.mpm_model.particle_density)
+        self.advect_flags.assign(self.base_flags)
+        wp.launch(
+            _initialize_activity,
+            dim=self.model.particle_count,
+            inputs=[self.base_flags, self.activity],
+            device=self.model.device,
+        )
+        self.quiet_time.zero_()
+        self.stress_elapsed.zero_()
+        self.planning_countdown.zero_()
+        self.planning_elapsed.zero_()
+        self.previous_stress.zero_()
+        self.stress_filter_valid.zero_()
+        self._patch_hash_valid.zero_()
 
     def restore(self):
         """Restore the caller's eligible transfer and material properties."""
