@@ -2,7 +2,7 @@
 .. SPDX-License-Identifier: CC-BY-4.0
 
 Style3D
-=======
+========
 
 :class:`~newton.solvers.SolverStyle3D` solves cloth with projective dynamics
 and free rigid bodies with affine body dynamics. Cloth and rigid bodies can

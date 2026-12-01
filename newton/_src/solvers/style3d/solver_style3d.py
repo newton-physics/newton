@@ -506,6 +506,8 @@ class SolverStyle3D(SolverBase):
                 stacklevel=2,
             )
 
+        super().__init__(model)
+        self._raise_if_kinematic_particles()
         if dynamics == SolverStyle3D.Dynamics.DEFORMABLE and not hasattr(model, "style3d"):
             raise AttributeError(
                 "Style3D custom attributes are missing from the model. "
@@ -517,7 +519,6 @@ class SolverStyle3D(SolverBase):
         enable_deformable = bool(dynamics & SolverStyle3D.Dynamics.DEFORMABLE)
         enable_affine_body = bool(dynamics & SolverStyle3D.Dynamics.AFFINE_BODY)
 
-        super().__init__(model)
         self._style3d_attr = getattr(model, "style3d", None)
         self.collision = Collision(model) if enable_deformable else None  # set None to disable
         self._dynamics = dynamics

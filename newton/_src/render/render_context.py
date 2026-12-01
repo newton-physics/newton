@@ -422,6 +422,7 @@ class RenderContext:
         if self._checkerboard_texture_id is None:
             self._checkerboard_texture_id = len(self._texture_data_source)
         texture_ids[shape_indices] = self._checkerboard_texture_id
+        self._render_state.has_shape_textures = len(shape_indices) > 0
 
         checkerboard_data = TextureData()
         checkerboard_data.texture = wp.Texture2D(
@@ -464,6 +465,11 @@ class RenderContext:
         albedo_image: wp.array3d[wp.uint32] | None = None,
         clear_data: ClearData | None = DEFAULT_CLEAR_DATA,
         config: RenderConfig | None = DEFAULT_RENDER_CONFIG,
+        image_size: tuple[int, int] | None = None,
+        sample_count: int | None = None,
+        view_ray_bundle: wp.array[wp.int32] | None = None,
+        view_pinhole: wp.array[wp.vec4f] | None = None,
+        view_clip: wp.array[wp.vec3f] | None = None,
     ):
         """Raytrace the scene into the provided output images.
 
@@ -526,7 +532,17 @@ class RenderContext:
             anti_aliasing = AntiAliasing(config.anti_aliasing)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid anti_aliasing mode: {config.anti_aliasing!r}") from exc
-        if camera_rays.ndim == 4 and camera_rays.shape[2] > 1 and anti_aliasing == AntiAliasing.NONE:
+        # Each view reads the bundle that ``view_ray_bundle`` selects in the stacked ``camera_rays``, or
+        # generates pinhole rays from ``view_pinhole`` when its index is negative. Without a table, every
+        # view reads the single bundle in ``camera_rays``.
+        shared_rays = view_ray_bundle is None
+        if not shared_rays and view_pinhole is None:
+            raise ValueError("view_ray_bundle requires view_pinhole")
+        if sample_count is None:
+            if camera_rays is None:
+                raise ValueError("sample_count is required when camera_rays is not given")
+            sample_count = camera_rays.shape[2]
+        if sample_count > 1 and anti_aliasing == AntiAliasing.NONE:
             raise ValueError("anti_aliasing must be SSAA or MSAA for camera_rays with more than one sample")
 
         if optix is not None:
@@ -555,8 +571,11 @@ class RenderContext:
             )
 
         if has_shapes or has_particles or self._has_triangle_mesh or self._has_gaussians:
-            height = camera_rays.shape[0]
-            width = camera_rays.shape[1]
+            if image_size is not None:
+                width, height = int(image_size[0]), int(image_size[1])
+            else:
+                height = camera_rays.shape[0]
+                width = camera_rays.shape[1]
 
             if clear_data is None:
                 clear_data = RenderContext.DEFAULT_CLEAR_DATA
@@ -569,6 +588,7 @@ class RenderContext:
             self._render_state.render_normal = normal_image is not None
             self._render_state.render_albedo = albedo_image is not None
             self._render_state.render_hdr_color = hdr_color_image is not None
+            self._render_state.has_view_clip = view_clip is not None
 
             # One view per camera transform; independent of the model world count.
             view_count = camera_transforms.shape[0]
@@ -583,10 +603,29 @@ class RenderContext:
                 if image is not None and image.shape != expected:
                     raise ValueError(f"{name} shape must be {expected}, got {tuple(image.shape)}")
 
-            if camera_rays.ndim != 4 or camera_rays.shape[2] <= 0 or camera_rays.shape[3] != 2:
-                raise ValueError(
-                    f"camera_rays shape must be ({height}, {width}, sample_count, 2), got {tuple(camera_rays.shape)}"
-                )
+            if shared_rays:
+                if (
+                    camera_rays.ndim != 4
+                    or camera_rays.shape[0] != height
+                    or camera_rays.shape[1] != width
+                    or camera_rays.shape[2] != sample_count
+                    or camera_rays.shape[3] != 2
+                ):
+                    raise ValueError(
+                        f"camera_rays shape must be ({height}, {width}, sample_count, 2), got {tuple(camera_rays.shape)}"
+                    )
+            else:
+                if (
+                    camera_rays.ndim != 4
+                    or camera_rays.shape[0] % height != 0
+                    or camera_rays.shape[1] != width
+                    or camera_rays.shape[2] != sample_count
+                    or camera_rays.shape[3] != 2
+                ):
+                    raise ValueError(
+                        f"stacked camera_rays shape must be (bundle_count * {height}, {width}, {sample_count}, 2), "
+                        f"got {tuple(camera_rays.shape)}"
+                    )
             # ``world_indices`` is optional: when ``None`` each view renders its own
             # world (``world_index == view_index``); otherwise validate the mapping.
             if world_indices is not None:
@@ -674,6 +713,10 @@ class RenderContext:
                     camera_rays,
                     camera_transforms,
                     world_indices,
+                    int(sample_count),
+                    view_ray_bundle,
+                    view_pinhole,
+                    view_clip,
                     # Shape BVH
                     model.bvh_shape_count_enabled if optix is None else 0,
                     optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),
@@ -787,8 +830,8 @@ class RenderContext:
         """Load mesh UV/normal data and textures from *model*.
 
         Populates mesh data, texture data, and the
-        per-shape texture/mesh-data index arrays. Textures and mesh
-        data are deduplicated by hash/identity.
+        per-shape texture/mesh-data index arrays. Textures are shared
+        by content hash, and mesh data by source object.
 
         Args:
             model: Newton simulation model containing shape sources.
@@ -837,19 +880,27 @@ class RenderContext:
                 self._texture_data_source.append(data)
             return texture_hashes[texture_hash]
 
-        def ids(sources: Sequence, shape_types: Sequence) -> tuple[list[int], list[int]]:
+        def ids(sources: Sequence, shape_types: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             """Texture and mesh-data ids of each source, loading data that is not loaded yet."""
-            texture_data_ids = []
-            mesh_data_ids = []
-            for shape, shape_type in zip(sources, shape_types, strict=True):
+            # Shapes that share a source object, such as the copies of a replicated world, share
+            # their ids, so look them up once per source. A convex hull takes no mesh data: it
+            # groups apart from the mesh shapes of its source, under the complement of the key.
+            source_keys = np.fromiter(map(id, sources), dtype=np.int64, count=len(sources))
+            is_hull = shape_types == int(GeoType.CONVEX_MESH)
+            _, first_shapes, groups = np.unique(
+                np.where(is_hull, ~source_keys, source_keys), return_index=True, return_inverse=True
+            )
+            group_texture_ids = np.full(first_shapes.shape[0], -1, dtype=np.int32)
+            group_mesh_data_ids = np.full(first_shapes.shape[0], -1, dtype=np.int32)
+            # Visit the groups in shape order: ids number the data in the order shapes first use it.
+            for group in np.argsort(first_shapes).tolist():
+                shape = sources[first_shapes[group]]
                 if not isinstance(shape, Mesh):
-                    texture_data_ids.append(-1)
-                    mesh_data_ids.append(-1)
                     continue
-                texture_data_ids.append(texture_id(shape.texture, shape.texture_hash))
+                group_texture_ids[group] = texture_id(shape.texture, shape.texture_hash)
                 # A convex hull renders its collision mesh, whose vertices may be deduplicated, so
                 # the per-vertex UVs and normals of its source mesh do not match the hit faces.
-                if shape_type != GeoType.CONVEX_MESH and (shape.uvs is not None or shape.normals is not None):
+                if not is_hull[first_shapes[group]] and (shape.uvs is not None or shape.normals is not None):
                     if shape not in mesh_hashes:
                         mesh_hashes[shape] = len(self._mesh_data_source)
 
@@ -863,13 +914,12 @@ class RenderContext:
                             data.normals = wp.array(shape.normals, dtype=wp.vec3f, device=self.device)
                         self._mesh_data_source.append(data)
 
-                    mesh_data_ids.append(mesh_hashes[shape])
-                else:
-                    mesh_data_ids.append(-1)
-            return texture_data_ids, mesh_data_ids
+                    group_mesh_data_ids[group] = mesh_hashes[shape]
+            return group_texture_ids[groups], group_mesh_data_ids[groups]
 
-        shape_types = model.shape_type.numpy() if model.shape_type is not None else ()
+        shape_types = model.shape_type.numpy() if model.shape_type is not None else np.empty(0, dtype=np.int32)
         texture_data_ids, mesh_data_ids = ids(model.shape_source, shape_types)
+        variant_texture_ids = []
         if self._variant_rows is not None:
             variant_types = model._variant_shape_geometry["shape_type"].numpy()
             variant_texture_ids, variant_mesh_data_ids = ids(model._variant_shape_source, variant_types)
@@ -885,12 +935,12 @@ class RenderContext:
             else -1
             for mesh in deformable_visual_meshes
         ]
+        # Without textures to sample, the render kernel compiles texture sampling out.
+        self._render_state.has_shape_textures = any(i >= 0 for i in (*texture_data_ids, *variant_texture_ids))
         self._render_state.has_triangle_mesh_textures = any(i >= 0 for i in skin_texture_ids)
 
         self._texture_data = wp.array(self._texture_data_source, dtype=TextureData, device=self.device)
-        self._shape_texture_ids = wp.array(
-            np.asarray(texture_data_ids, dtype=np.int32), dtype=wp.int32, device=self.device
-        )
+        self._shape_texture_ids = wp.array(texture_data_ids, dtype=wp.int32, device=self.device)
 
         self._mesh_data = wp.array(self._mesh_data_source, dtype=MeshData, device=self.device)
         self._shape_mesh_data_ids = wp.array(mesh_data_ids, dtype=wp.int32, device=self.device)

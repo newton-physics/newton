@@ -6,7 +6,7 @@ from functools import cache
 import warp as wp
 
 from ...geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
-from ...sim import BodyFlags, JointType
+from ...sim import BodyFlags, JointType, ShapeFrictionMode
 from ...sim.articulation import (
     compute_2d_rotational_dofs,
     compute_3d_rotational_dofs,
@@ -14,8 +14,14 @@ from ...sim.articulation import (
 )
 from ...sim.contacts import GENERATION_SENTINEL
 from ..featherstone.kernels import jcalc_motion
+from ..solver import contact_friction_mode
 from .friction import contact_tangent_basis
-from .friction_patches import WARP_DETERMINISM_OFF, FrictionPatches, warmstart_dt_scale
+from .friction_patches import (
+    WARP_DETERMINISM_OFF,
+    FrictionPatches,
+    free_rigid_angular_friction_coefficients,
+    warmstart_dt_scale,
+)
 
 # SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -52,6 +58,10 @@ PGS_CONSTRAINT_TYPE_TORSION = 7
 # impulse is boxed to ``[-f dt, f dt]`` (the bound is stored in the row's ``mu``), so
 # the DOF sticks until the required impulse saturates the box.
 PGS_CONSTRAINT_TYPE_JOINT_FRICTION = 8
+# Experimental free-rigid contact rows after the sliding pair: a rolling pair about the tangents, then a spin row about
+# the normal, each present only for a positive pair coefficient [m] and bounded by that coefficient times the normal load.
+PGS_CONSTRAINT_TYPE_CONTACT_ROLLING = 9
+PGS_CONSTRAINT_TYPE_CONTACT_SPIN = 10
 
 # Positive gaps below this slop [m] count as touching: it absorbs float32 residuals of
 # rows that land exactly at contact.
@@ -3526,8 +3536,8 @@ def _reserve_bilateral_rows(
 
 @wp.kernel
 def allocate_mimic_slots(
-    mimic_legacy: wp.array[int],
-    mimic_enabled: wp.array[wp.bool],
+    mimic_equality: wp.array[int],
+    equality_enabled: wp.array[wp.bool],
     mimic_world: wp.array[int],
     max_constraints: int,
     # outputs
@@ -3540,15 +3550,14 @@ def allocate_mimic_slots(
 ):
     """Allocate one dense row per enabled mimic row.
 
-    Launched with one thread per mimic row. A row from a disabled
-    :attr:`~newton.Model.constraint_mimic_enabled` entry gets ``mimic_slot = -1``;
-    joint-owned rows are always enabled.
+    Launched with one thread per mimic row. A row from a disabled MuJoCo joint equality
+    gets ``mimic_slot = -1``; joint-owned rows are always enabled.
     """
     k = wp.tid()
     mimic_slot[k] = -1
-    legacy = mimic_legacy[k]
-    if legacy >= 0:
-        if not mimic_enabled[legacy]:
+    equality = mimic_equality[k]
+    if equality >= 0:
+        if not equality_enabled[equality]:
             return
     mimic_slot[k] = _reserve_bilateral_rows(
         mimic_world[k],
@@ -3575,10 +3584,9 @@ def populate_mimic_J_for_size(
     mimic_dof1: wp.array[int],
     mimic_q0: wp.array[int],
     mimic_q1: wp.array[int],
-    mimic_legacy: wp.array[int],
+    mimic_equality: wp.array[int],
     mimic_owner: wp.array[int],
-    mimic_coef0: wp.array[float],
-    mimic_coef1: wp.array[float],
+    equality_polycoef: wp.array2d[float],
     joint_mimic_coeffs: wp.array[wp.vec2],
     joint_q: wp.array[float],
     # outputs
@@ -3606,12 +3614,12 @@ def populate_mimic_J_for_size(
         if slot < 0:
             continue
 
-        legacy = mimic_legacy[k]
+        equality = mimic_equality[k]
         c0 = float(0.0)
         c1 = float(0.0)
-        if legacy >= 0:
-            c0 = mimic_coef0[legacy]
-            c1 = mimic_coef1[legacy]
+        if equality >= 0:
+            c0 = equality_polycoef[equality, 0]
+            c1 = equality_polycoef[equality, 1]
         else:
             coeffs = joint_mimic_coeffs[mimic_owner[k]]
             c0 = coeffs[0]
@@ -4817,6 +4825,28 @@ def contact_row_points(
 
 
 @wp.func
+def free_rigid_angular_slots(torsional: float, rolling: float):
+    """Return a free-body contact's row count with sliding friction: normal, sliding pair, rolling pair, spin."""
+    slots = int(3)
+    if rolling > 0.0:
+        slots += 2
+    if torsional > 0.0:
+        slots += 1
+    return slots
+
+
+@wp.func
+def _first_patch_anchor(patches: FrictionPatches, c: int):
+    """Return whether no anchor of contact ``c``'s friction patch precedes it in contact order."""
+    row = patches.next_contact[c]
+    while row >= 0 and row != c:
+        if row < c and patches.weight[row] > 0.0:
+            return False
+        row = patches.next_contact[row]
+    return True
+
+
+@wp.func
 def contact_base_rows(slots_needed: int):
     """Return a contact's normal and friction row count, without its propagation torsion spare."""
     if slots_needed >= 3:
@@ -4863,6 +4893,10 @@ def _allocate_world_contact_slot(
     contact_gap_limit: float,
     contact_friction_gap_limit: float,
     friction_patches: FrictionPatches,
+    free_rigid_angular: int,
+    shape_material_friction_mode: wp.array[wp.int32],
+    free_rigid_mu_torsional: wp.array[float],
+    free_rigid_mu_rolling: wp.array[float],
     classify_only: int,
     shape_torsion_radius: wp.array[float],
     torsion_spares: int,
@@ -4896,10 +4930,13 @@ def _allocate_world_contact_slot(
 
     A contact reserves one normal row, plus two adjacent friction rows when its gap
     is within the friction gap threshold and, with friction patches, when it is one
-    of its region's friction anchors. ``contact_slots_needed`` records the reservation
-    (1 or 3), which every later row builder follows. With ``torsion_spares``, a propagation
-    contact that is not between free bodies and whose shapes have a torsion radius reserves
-    one more row after them, for its contact torsion group (see :func:`contact_base_rows`).
+    of its region's friction anchors. With ``free_rigid_angular``, a free-body contact with
+    friction also reserves a rolling pair and a spin row for its positive pair coefficients,
+    on the first anchor of its patch. With ``torsion_spares``, a propagation contact that is not
+    between free bodies and whose shapes have a torsion radius reserves one more row after them,
+    for its contact torsion group (see :func:`contact_base_rows`). ``contact_slots_needed`` records
+    the reservation (1, 3, up to 6 with free-body angular rows, or 4 with a torsion spare), which
+    every later row builder follows.
 
     With a propagation response (``propagation_articulated``), contacts touching an
     articulation that is not a free body go to the body-space propagation rows
@@ -5021,6 +5058,20 @@ def _allocate_world_contact_slot(
         add_friction = add_friction and friction_patches.weight[c] > 0.0
     if add_friction:
         slots_needed = 3
+        # A friction patch carries one set of angular rows, on its first anchor, with the patch's whole budget.
+        if (
+            free_rigid_angular != 0
+            and is_mf
+            and (friction_patches.enabled == 0 or _first_patch_anchor(friction_patches, c))
+        ):
+            torsional, rolling = free_rigid_angular_friction_coefficients(
+                contact_shape0[c],
+                contact_shape1[c],
+                shape_material_friction_mode,
+                free_rigid_mu_torsional,
+                free_rigid_mu_rolling,
+            )
+            slots_needed = free_rigid_angular_slots(torsional, rolling)
     if (
         torsion_spares != 0
         and is_propagation
@@ -5110,6 +5161,10 @@ def allocate_world_contact_slots(
     contact_gap_limit: float,
     contact_friction_gap_limit: float,
     friction_patches: FrictionPatches,
+    free_rigid_angular: int,
+    shape_material_friction_mode: wp.array[wp.int32],
+    free_rigid_mu_torsional: wp.array[float],
+    free_rigid_mu_rolling: wp.array[float],
     classify_only: int,
     shape_torsion_radius: wp.array[float],
     torsion_spares: int,
@@ -5182,6 +5237,10 @@ def allocate_world_contact_slots(
             contact_gap_limit,
             contact_friction_gap_limit,
             friction_patches,
+            free_rigid_angular,
+            shape_material_friction_mode,
+            free_rigid_mu_torsional,
+            free_rigid_mu_rolling,
             classify_only,
             shape_torsion_radius,
             torsion_spares,
@@ -5335,18 +5394,22 @@ def surface_contact_target(contact_surface_velocity: wp.array[wp.vec3], c: int, 
 
 
 @wp.func
-def _contact_mu(shape_a: int, shape_b: int, shape_material_mu: wp.array[float]):
-    """Return the arithmetic-mean friction coefficient of one shape pair."""
+def _contact_mu(
+    shape_a: int, shape_b: int, shape_material_mu: wp.array[float], shape_material_friction_mode: wp.array[wp.int32]
+):
+    """Return the arithmetic-mean friction coefficient of one shape pair, zero for frictionless pairs.
+
+    The mean of two finite coefficients is finite: halving each before the sum keeps it in float32 range.
+    """
     mu = float(0.0)
-    material_count = int(0)
-    if shape_a >= 0:
-        mu += shape_material_mu[shape_a]
-        material_count += 1
-    if shape_b >= 0:
-        mu += shape_material_mu[shape_b]
-        material_count += 1
-    if material_count > 0:
-        mu /= float(material_count)
+    if shape_a >= 0 and shape_b >= 0:
+        mu = 0.5 * shape_material_mu[shape_a] + 0.5 * shape_material_mu[shape_b]
+    elif shape_a >= 0:
+        mu = shape_material_mu[shape_a]
+    elif shape_b >= 0:
+        mu = shape_material_mu[shape_b]
+    if contact_friction_mode(shape_material_friction_mode, shape_a, shape_b) == int(ShapeFrictionMode.NONE):
+        mu = 0.0
     return mu
 
 
@@ -5489,6 +5552,7 @@ def prepare_world_contact_rows(
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     shape_material_restitution: wp.array[float],
     friction_patches: FrictionPatches,
     contact_shared_anchor: int,
@@ -5538,7 +5602,7 @@ def prepare_world_contact_rows(
         if recovery_phi and recovery_phi[c] <= 0.0:
             phi = recovery_phi[c]
             restitution = 0.0
-        mu = _contact_mu(shape_a, shape_b, shape_material_mu)
+        mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode)
         tangent0, tangent1 = contact_tangent_basis(normal)
 
         world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_CONTACT
@@ -6794,6 +6858,7 @@ def _build_mf_contact_row(
     prescribed_articulation: wp.array[int],
     has_target_velocity: int,
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     contact_slots_needed: wp.array[int],
     shape_material_restitution: wp.array[float],
     friction_patches: FrictionPatches,
@@ -6814,7 +6879,7 @@ def _build_mf_contact_row(
     mf_target_velocity: wp.array2d[float],
     mf_row_rebound_velocity: wp.array2d[float],
 ):
-    """Build the normal row and, when allocated, the two friction rows of a free-body contact.
+    """Build the normal row and, when allocated, the two sliding friction rows of a free-body contact.
 
     A free body's generalized velocity is ``[v, omega]`` of its articulation origin, so
     each side's row is ``J = [d, r x d]`` with ``r`` the contact point relative to that
@@ -6855,7 +6920,7 @@ def _build_mf_contact_row(
     if recovery_phi and recovery_phi[c] <= 0.0:
         phi = recovery_phi[c]
         restitution = 0.0
-    mu = _contact_mu(shape_a, shape_b, shape_material_mu)
+    mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode)
     point_a_normal, point_b_normal = contact_row_points(
         c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
     )
@@ -6874,7 +6939,11 @@ def _build_mf_contact_row(
     )
     t0, t1 = contact_tangent_basis(normal)
 
+    # The data-dependent bound keeps this loop from being unrolled, which would change its float rounding.
     for row_offset in range(contact_slots_needed[c]):
+        # Rows past the sliding pair are angular; build_mf_angular_friction_rows writes them.
+        if row_offset >= 3:
+            continue
         row_idx = slot + row_offset
         d = normal
         if row_offset == 1:
@@ -6964,6 +7033,7 @@ def build_mf_contact_rows(
     prescribed_articulation: wp.array[int],
     has_target_velocity: int,
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     contact_slots_needed: wp.array[int],
     shape_material_restitution: wp.array[float],
     friction_patches: FrictionPatches,
@@ -7010,6 +7080,7 @@ def build_mf_contact_rows(
             prescribed_articulation,
             has_target_velocity,
             shape_material_mu,
+            shape_material_friction_mode,
             contact_slots_needed,
             shape_material_restitution,
             friction_patches,
@@ -7029,6 +7100,170 @@ def build_mf_contact_rows(
             mf_target_velocity,
             mf_row_rebound_velocity,
         )
+
+
+@wp.kernel
+def clamp_free_rigid_angular_coefficients(
+    shape_mu_torsional: wp.array[float],
+    shape_mu_rolling: wp.array[float],
+    scale: float,
+    # outputs
+    free_rigid_mu_torsional: wp.array[float],
+    free_rigid_mu_rolling: wp.array[float],
+):
+    """Write each shape's torsional and rolling coefficients [m] times ``scale``, zero if negative or non-finite."""
+    shape = wp.tid()
+    torsional = shape_mu_torsional[shape] * scale
+    rolling = shape_mu_rolling[shape] * scale
+    if not wp.isfinite(torsional) or torsional < 0.0:
+        torsional = 0.0
+    if not wp.isfinite(rolling) or rolling < 0.0:
+        rolling = 0.0
+    free_rigid_mu_torsional[shape] = torsional
+    free_rigid_mu_rolling[shape] = rolling
+
+
+@wp.kernel
+def build_mf_angular_friction_rows(
+    contact_count: wp.array[int],
+    total_num_threads: int,
+    contact_normal: wp.array[wp.vec3],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    contact_world: wp.array[int],
+    contact_slot: wp.array[int],
+    contact_path: wp.array[int],
+    contact_slots_needed: wp.array[int],
+    contact_art_a: wp.array[int],
+    contact_art_b: wp.array[int],
+    articulation_response_dof_count: wp.array[int],
+    shape_body: wp.array[int],
+    body_v_s: wp.array[wp.spatial_vector],
+    prescribed_articulation: wp.array[int],
+    has_target_velocity: int,
+    shape_material_friction_mode: wp.array[wp.int32],
+    free_rigid_mu_torsional: wp.array[float],
+    free_rigid_mu_rolling: wp.array[float],
+    # outputs
+    mf_body_a: wp.array2d[int],
+    mf_body_b: wp.array2d[int],
+    mf_J_a: wp.array3d[float],
+    mf_J_b: wp.array3d[float],
+    mf_row_type: wp.array2d[int],
+    mf_row_parent: wp.array2d[int],
+    mf_row_mu: wp.array2d[float],
+    mf_phi: wp.array2d[float],
+    mf_target_velocity: wp.array2d[float],
+    mf_row_rebound_velocity: wp.array2d[float],
+):
+    """Write the rolling pair and spin row that follow a free-body contact's sliding pair.
+
+    The rows are pure angular, ``J = [0, axis]`` on body A and ``[0, -axis]`` on body B, about the sliding
+    rows' tangents and the B-to-A normal. Their coefficient [m] times the pooled normal load bounds them.
+    """
+    total_contacts = wp.min(contact_count[0], contact_normal.shape[0])
+    for c in range(wp.tid(), total_contacts, total_num_threads):
+        slots = contact_slots_needed[c]
+        slot = contact_slot[c]
+        if contact_path[c] != 1 or slot < 0 or slots <= 3:
+            continue
+        world = contact_world[c]
+        shape_a = contact_shape0[c]
+        shape_b = contact_shape1[c]
+        torsional, rolling = free_rigid_angular_friction_coefficients(
+            shape_a, shape_b, shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
+        )
+        body_a = -1
+        body_b = -1
+        if shape_a >= 0:
+            body_a = shape_body[shape_a]
+        if shape_b >= 0:
+            body_b = shape_body[shape_b]
+        response_body_a = -1
+        response_body_b = -1
+        if body_a >= 0 and contact_art_a[c] >= 0 and articulation_response_dof_count[contact_art_a[c]] > 0:
+            response_body_a = body_a
+        if body_b >= 0 and contact_art_b[c] >= 0 and articulation_response_dof_count[contact_art_b[c]] > 0:
+            response_body_b = body_b
+        normal = -contact_normal[c]
+        t0, t1 = contact_tangent_basis(normal)
+        for row_offset in range(3, slots):
+            axis = normal
+            row_type = PGS_CONSTRAINT_TYPE_CONTACT_SPIN
+            mu = torsional
+            if rolling > 0.0 and row_offset < 5:
+                row_type = PGS_CONSTRAINT_TYPE_CONTACT_ROLLING
+                mu = rolling
+                axis = t0
+                if row_offset == 4:
+                    axis = t1
+            row = slot + row_offset
+            for k in range(3):
+                mf_J_a[world, row, k] = 0.0
+                mf_J_b[world, row, k] = 0.0
+                mf_J_a[world, row, 3 + k] = axis[k]
+                mf_J_b[world, row, 3 + k] = -axis[k]
+            mf_body_a[world, row] = response_body_a
+            mf_body_b[world, row] = response_body_b
+            mf_row_type[world, row] = row_type
+            mf_row_parent[world, row] = slot
+            mf_row_mu[world, row] = mu
+            mf_phi[world, row] = 0.0
+            mf_row_rebound_velocity[world, row] = 0.0
+            if has_target_velocity != 0:
+                # A prescribed side's angular rate moves into the target, as its linear rate does for sliding rows.
+                known = float(0.0)
+                art_a = contact_art_a[c]
+                art_b = contact_art_b[c]
+                if body_a >= 0 and art_a >= 0 and prescribed_articulation[art_a] != 0:
+                    known += wp.dot(axis, wp.spatial_bottom(body_v_s[body_a]))
+                if body_b >= 0 and art_b >= 0 and prescribed_articulation[art_b] != 0:
+                    known -= wp.dot(axis, wp.spatial_bottom(body_v_s[body_b]))
+                mf_target_velocity[world, row] = -known
+
+
+@wp.kernel
+def accumulate_free_rigid_angular_wrenches_from_impulses(
+    contact_count: wp.array[wp.int32],
+    rigid_contact_max: int,
+    contact_world: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_path: wp.array[wp.int32],
+    contact_slots_needed: wp.array[wp.int32],
+    contact_normal: wp.array[wp.vec3],
+    contact_shape0: wp.array[int],
+    contact_shape1: wp.array[int],
+    shape_body: wp.array[int],
+    mf_constraint_count: wp.array[wp.int32],
+    mf_row_type: wp.array2d[int],
+    mf_impulses: wp.array2d[wp.float32],
+    inv_dt: float,
+    # outputs
+    body_contact_wrench: wp.array[wp.spatial_vector],
+):
+    """Add the rolling and spin rows of each free-body contact to its two bodies as world-frame torques."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], rigid_contact_max) or contact_path[c] != 1:
+        return
+    slot = contact_slot[c]
+    if slot < 0:
+        return
+    world = contact_world[c]
+    # Rebuild the row axes from the world contact basis; the rows' J is in each free body's anchor frame.
+    normal = -contact_normal[c]
+    t0, t1 = contact_tangent_basis(normal)
+    torque = wp.vec3(0.0)
+    for row in range(slot + 3, wp.min(slot + contact_slots_needed[c], mf_constraint_count[world])):
+        axis = normal
+        if mf_row_type[world, row] == PGS_CONSTRAINT_TYPE_CONTACT_ROLLING:
+            axis = t0
+            if row == slot + 4:
+                axis = t1
+        torque += mf_impulses[world, row] * inv_dt * axis
+    if contact_shape0[c] >= 0 and shape_body[contact_shape0[c]] >= 0:
+        wp.atomic_add(body_contact_wrench, shape_body[contact_shape0[c]], wp.spatial_vector(wp.vec3(0.0), torque))
+    if contact_shape1[c] >= 0 and shape_body[contact_shape1[c]] >= 0:
+        wp.atomic_add(body_contact_wrench, shape_body[contact_shape1[c]], wp.spatial_vector(wp.vec3(0.0), -torque))
 
 
 @wp.kernel
@@ -7428,7 +7663,7 @@ def compute_mf_effective_mass_and_rhs(
 ):
     """Compute the response ``H^-1 J^T``, inverse effective mass and bias of each free-body row.
 
-    The effective mass is ``J_a H_a^-1 J_a^T + J_b H_b^-1 J_b^T + cfm`` with the full
+    The step denominator is ``J_a H_a^-1 J_a^T + J_b H_b^-1 J_b^T + cfm`` with the full
     6x6 inverse spatial inertia of each free body. The right-hand side holds only the
     bias; the solve recomputes ``J v`` every iteration. Penetrating contacts get the
     Baumgarte term, bounded by the bodies' maximum depenetration velocity; separated
@@ -8142,10 +8377,183 @@ def build_joint_limit_rows(
 
 
 @wp.kernel
-def scale_array_inplace(values: wp.array[float], scale: float):
-    """Multiply every entry of ``values`` by ``scale``."""
-    i = wp.tid()
-    values[i] = values[i] * scale
+def build_distance_limit_rows(
+    articulation_dof_start: wp.array[int],
+    art_to_world: wp.array[int],
+    group_to_art: wp.array[int],
+    articulation_active: wp.array[int],
+    distance_start: wp.array[int],
+    distance_joint: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    joint_child: wp.array[int],
+    joint_X_c: wp.array[wp.transform],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_limit_lower: wp.array[float],
+    joint_limit_upper: wp.array[float],
+    body_com: wp.array[wp.vec3],
+    joint_q: wp.array[float],
+    activation_gap: float,
+    joint_qd: wp.array[float],
+    dt: float,
+    max_constraints: int,
+    # outputs
+    world_slot_counter: wp.array[int],
+    J_group: wp.array3d[float],
+    world_row_type: wp.array2d[int],
+    world_row_parent: wp.array2d[int],
+    world_row_mu: wp.array2d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+    row_slot_mode: int,
+    element_row_cursor: wp.array[int],
+):
+    """Allocate and fill the anchor-distance limit rows of the root DISTANCE joint of one articulation per thread.
+
+    A lower bound is active when positive and an upper bound when non-negative, both finite, as in
+    :class:`~newton.solvers.SolverXPBD`; a zero minimum distance is no bound. The distance is
+    ``|p|``, the child anchor's position in the parent anchor frame (the joint's linear coordinates). With the
+    joint velocity ``(v, w)`` of the child COM in that frame, the anchor moves at ``u = v + w x r`` for
+    ``r = p - p_com``, and a row along a unit ``n`` has the rate ``n . v + (r x n) . w``, so each row spans only the
+    joint's own six DOFs. Both bounds act along the predicted end-of-step separation ``p + dt u``, which keeps the
+    anchor on the bounds when it moves across ``p`` or through the parent anchor, as long as the anchor's
+    translational response is isotropic, as for a lone body whose COM is at the anchor; the lower row's
+    target velocity carries the part of its gap along that direction beyond the distance gap. When the step crosses
+    the parent anchor, the lower bound acts along ``p / |p|`` instead, or along ``u`` at coincident anchors, so that
+    it stops the anchor on the near side; with an upper bound active in the same step, the two rows then act along
+    different directions and the anchor can pass the upper bound. With an offset COM or descendant bodies, the
+    impulse also changes the anchor's transverse velocity, and with an offset COM rotation adds integration error, so
+    the anchor can pass a bound. A zero maximum distance bounds each axis of ``p`` at zero with two opposing rows,
+    which are always active, and the minimum is ignored; with an offset COM the anchor drifts from zero the same
+    way. ``u`` is taken before the solve, so a velocity change from contacts or other
+    rows in the same step can carry the anchor past the upper bound. A kinematic root follows its prescribed motion and gets no rows.
+    """
+    group_idx = wp.tid()
+    art = group_to_art[group_idx]
+    if articulation_active[art] == 0:
+        return
+    world = art_to_world[art]
+    dof_start = articulation_dof_start[art]
+    for k in range(distance_start[art], distance_start[art + 1]):
+        joint = distance_joint[k]
+        if kinematic_joint_mask[joint] != 0:
+            continue
+        dof = joint_qd_start[joint]
+        lower = joint_limit_lower[dof]
+        upper = joint_limit_upper[dof]
+        has_lower = lower > 0.0 and wp.isfinite(lower)
+        has_upper = upper >= 0.0 and wp.isfinite(upper)
+        if not has_lower and not has_upper:
+            continue
+        q = joint_q_start[joint]
+        p = wp.vec3(joint_q[q], joint_q[q + 1], joint_q[q + 2])
+        X_j = wp.transform(p, wp.quat(joint_q[q + 3], joint_q[q + 4], joint_q[q + 5], joint_q[q + 6]))
+        com = wp.transform_point(X_j * wp.transform_inverse(joint_X_c[joint]), body_com[joint_child[joint]])
+        local = dof - dof_start
+        if has_upper and upper == 0.0:
+            # The distance has no direction at coincident anchors, so bound each axis of p instead.
+            for row in range(6):
+                axis = row // 2
+                sign = 1.0 - 2.0 * float(row % 2)
+                e = wp.vec3(0.0, 0.0, 0.0)
+                e[axis] = sign
+                slot = reserve_world_rows(row_slot_mode, world_slot_counter, world, 1, element_row_cursor, art)
+                if row_slot_mode == ROW_SLOTS_COUNT or slot >= max_constraints:
+                    continue
+                e_w = wp.cross(p - com, e)
+                for i in range(3):
+                    J_group[group_idx, slot, local + i] = e[i]
+                    J_group[group_idx, slot, local + 3 + i] = e_w[i]
+                world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_JOINT_LIMIT
+                world_row_parent[world, slot] = -1
+                world_row_mu[world, slot] = 0.0
+                world_phi[world, slot] = sign * p[axis]
+                world_target_velocity[world, slot] = 0.0
+            continue
+        distance = wp.length(p)
+        r = p - com
+        v = wp.vec3(joint_qd[dof], joint_qd[dof + 1], joint_qd[dof + 2])
+        w = wp.vec3(joint_qd[dof + 3], joint_qd[dof + 4], joint_qd[dof + 5])
+        u = v + wp.cross(w, r)
+        n = wp.vec3(1.0, 0.0, 0.0)
+        if distance > 1.0e-9:
+            n = p / distance
+        elif wp.length(u) > 1.0e-9:
+            # Coincident anchors separate along the anchor's predicted velocity, so bound that direction.
+            n = wp.normalize(u)
+        n_lower = n
+        target_lower = 0.0
+        n_upper = n
+        phi_upper = upper - distance
+        p_end = p + dt * u
+        end_distance = wp.length(p_end)
+        if end_distance > 1.0e-9:
+            n_upper = p_end / end_distance
+            phi_upper = upper - wp.dot(n_upper, p)
+            # The lower bound shares the direction unless the step crosses the parent anchor, so it stops the anchor
+            # on the near side.
+            if wp.dot(p_end, p) > 0.0:
+                n_lower = n_upper
+                # phi stays the distance gap, so only a real violation is stabilized; the target adds the rest.
+                target_lower = (distance - wp.dot(n_upper, p)) / dt
+        for side in range(2):
+            phi = distance - lower
+            target = target_lower
+            active = has_lower and distance <= lower + activation_gap
+            d = n_lower
+            if side == 1:
+                phi = phi_upper
+                target = 0.0
+                active = has_upper and distance >= upper - activation_gap
+                d = -n_upper
+            if not active:
+                continue
+            slot = reserve_world_rows(row_slot_mode, world_slot_counter, world, 1, element_row_cursor, art)
+            if row_slot_mode == ROW_SLOTS_COUNT or slot >= max_constraints:
+                continue
+            d_w = wp.cross(r, d)
+            for i in range(3):
+                J_group[group_idx, slot, local + i] = d[i]
+                J_group[group_idx, slot, local + 3 + i] = d_w[i]
+            world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_JOINT_LIMIT
+            world_row_parent[world, slot] = -1
+            world_row_mu[world, slot] = 0.0
+            world_phi[world, slot] = phi
+            world_target_velocity[world, slot] = target
+
+
+@wp.kernel
+def scale_shape_friction(
+    shape_material_mu: wp.array[float],
+    scale: float,
+    shape_world: wp.array[wp.int32],
+    world_count: int,
+    # outputs
+    shape_mu: wp.array[float],
+    shape_mu_invalid: wp.array[wp.int32],
+    shape_mu_invalid_world: wp.array[wp.bool],
+    shape_friction_rejected: wp.array[wp.bool],
+):
+    """Write ``scale * shape_material_mu``, flagging shapes whose scaled coefficient is not finite and zeroing them.
+
+    ``shape_mu_invalid_world`` and ``shape_friction_rejected`` (``world_count + 1`` entries) mark the worlds
+    a flagged shape collides in.
+    """
+    shape = wp.tid()
+    mu = shape_material_mu[shape] * scale
+    if not wp.isfinite(mu):
+        wp.atomic_min(shape_mu_invalid, 0, shape)
+        mu = 0.0
+        world = shape_world[shape]
+        if world >= 0:
+            shape_mu_invalid_world[world] = True
+            shape_friction_rejected[world] = True
+        else:
+            # A global shape collides with every world.
+            for entry in range(world_count + 1):
+                shape_mu_invalid_world[entry] = True
+                shape_friction_rejected[entry] = True
+    shape_mu[shape] = mu
 
 
 # ---------------------------------------------------------------------------
@@ -8229,6 +8637,7 @@ def build_propagation_contact_rows(
     prescribed_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     shape_material_restitution: wp.array[float],
     contact_slots_needed: wp.array[int],
     contact_shared_anchor: int,
@@ -8295,7 +8704,7 @@ def build_propagation_contact_rows(
         if recovery_phi and recovery_phi[c] <= 0.0:
             phi = recovery_phi[c]
             restitution = 0.0
-        mu = _contact_mu(shape_a, shape_b, shape_material_mu)
+        mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode)
         tangent0, tangent1 = contact_tangent_basis(normal)
         com_a = wp.vec3(0.0)
         com_b = wp.vec3(0.0)

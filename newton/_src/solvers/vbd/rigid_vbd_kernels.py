@@ -33,9 +33,10 @@ from newton._src.geometry.kernels import triangle_closest_point
 from newton._src.geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
 from newton._src.geometry.soft_contacts_mesh import _soft_contact_force_enabled, _SoftContactFilterData
 from newton._src.math import orthonormal_basis, quat_velocity
-from newton._src.sim import JointType
+from newton._src.sim import JointType, ShapeFrictionMode
 from newton._src.sim.articulation import eval_angular_coordinates
 from newton._src.sim.contacts import contact_surface_point, contact_surface_separation
+from newton._src.sim.enums import FRICTION_ROLLING_BIT, FRICTION_SLIDING_BIT, FRICTION_TORSIONAL_BIT
 from newton._src.solvers.rod_kernels import (
     assemble_geometric_rod_kappa_z,
     compute_geometric_rod_kappa_cached_z,
@@ -44,7 +45,7 @@ from newton._src.solvers.rod_kernels import (
     rod_bend_twist_delta,
     rod_bend_twist_jacobian_z_from_measure,
 )
-from newton._src.solvers.solver import integrate_rigid_body
+from newton._src.solvers.solver import contact_friction_mode, integrate_rigid_body
 from newton._src.solvers.vbd.interval_arithmetic import (
     rigid_point_plane_signed_distance_derivative_interval,
     rigid_point_plane_signed_distance_interval,
@@ -60,6 +61,9 @@ wp.set_module_options({"enable_backward": False})
 
 _SMALL_ANGLE_EPS = wp.constant(1.0e-7)
 """Small-angle threshold [rad] for guards and series expansions"""
+
+_HINGE_ANCHOR_BOUND_TOLERANCE = wp.constant(0.1)
+"""Largest distance [rad] past a limit bound at which a re-anchored hinge still counts as resting on that bound"""
 
 _DRIVE_LIMIT_MODE_NONE = wp.constant(0)
 _DRIVE_LIMIT_MODE_LIMIT_LOWER = wp.constant(1)
@@ -718,15 +722,22 @@ def _average_rigid_contact_material(
     mu1: float,
     mu_torsional1: float,
     mu_rolling1: float,
+    friction_mode: int,
 ):
     """Average material properties for a rigid contact pair.
 
     ke, kd: arithmetic mean.
-    mu, mu_torsional, mu_rolling: geometric mean.
+    mu, mu_torsional, mu_rolling: geometric mean, zero unless ``friction_mode`` enables the component.
     """
     avg_ke, avg_kd, avg_mu = _average_contact_material(ke0, kd0, mu0, ke1, kd1, mu1)
     avg_mu_torsional = wp.sqrt(mu_torsional0) * wp.sqrt(mu_torsional1)
     avg_mu_rolling = wp.sqrt(mu_rolling0) * wp.sqrt(mu_rolling1)
+    if (friction_mode & FRICTION_SLIDING_BIT) == 0:
+        avg_mu = 0.0
+    if (friction_mode & FRICTION_TORSIONAL_BIT) == 0:
+        avg_mu_torsional = 0.0
+    if (friction_mode & FRICTION_ROLLING_BIT) == 0:
+        avg_mu_rolling = 0.0
     return avg_ke, avg_kd, avg_mu, avg_mu_torsional, avg_mu_rolling
 
 
@@ -2900,6 +2911,36 @@ def _unwrap_hinge_angle(angle: float, reference: float) -> float:
 
 
 @wp.func
+def _anchor_hinge_angle(angle: float, rest: float, lower: float, upper: float, limit_ke: float) -> float:
+    """Select the equivalent hinge angle nearest ``rest``, or least violating active limits narrower than a turn."""
+    theta = _unwrap_hinge_angle(angle, rest)
+    if not (limit_ke > 0.0 and lower > -MAXVAL and upper < MAXVAL and lower <= upper):
+        return theta
+    two_pi = 2.0 * wp.pi
+    # Only a range narrower than a full turn holds at most one equivalent. Leave a few
+    # float32 spacings so shifted or degree-converted full-turn ranges still keep nearest rest.
+    full_turn_tol = 4.0 * _FLOAT32_EPS * wp.max(two_pi, wp.max(wp.abs(lower), wp.abs(upper)))
+    if upper - lower >= two_pi - full_turn_tol:
+        return theta
+    # Compare the two equivalents that straddle the bound the nearest-rest angle violates.
+    other = theta
+    if theta < lower:
+        theta = theta + two_pi * wp.ceil((lower - theta) / two_pi)
+        other = theta - two_pi
+    elif theta > upper:
+        theta = theta - two_pi * wp.ceil((theta - upper) / two_pi)
+        other = theta + two_pi
+    # A range just under a full turn (such as URDF +-3.14) leaves a forbidden arc thinner than
+    # a stop's compliance. Within the tolerance both equivalents tie, so a stop keeps its turn.
+    tolerance = _HINGE_ANCHOR_BOUND_TOLERANCE
+    violation = wp.max(wp.max(lower - theta, theta - upper) - tolerance, 0.0)
+    other_violation = wp.max(wp.max(lower - other, other - upper) - tolerance, 0.0)
+    if other_violation < violation or (other_violation == violation and wp.abs(other - rest) < wp.abs(theta - rest)):
+        return other
+    return theta
+
+
+@wp.func
 def evaluate_joint_force_hessian(
     body_index: int,
     joint_index: int,
@@ -4244,7 +4285,7 @@ def step_joint_C0_lambda_rho(
 
     Sole owner of hinge-angle history and all per-step joint maintenance:
       0. revolute and one-axis-D6 winding history (enabled or not; reset-selected
-         worlds re-anchor to the rest coordinate);
+         worlds re-anchor near the rest coordinate, or by least violation of active limits narrower than a turn);
       1. compliant-ALM auto-``rho`` refresh for structural rows;
       2. directional support + multiplier retention for drive/limit rows;
       3. C0 snapshot + lambda retention for stabilized structural rows.
@@ -4283,7 +4324,9 @@ def step_joint_C0_lambda_rho(
         reference = joint_angle_prev[dof]
         # Re-anchor winding after construction or reset instead of retaining old turns.
         if _world_selected(joint_world[j], pose_rebaseline_mask):
-            reference = joint_rest_angle[dof]
+            reference = _anchor_hinge_angle(
+                angle, joint_rest_angle[dof], joint_limit_lower[dof], joint_limit_upper[dof], joint_limit_ke[dof]
+            )
         joint_angle_prev[dof] = _unwrap_hinge_angle(angle, reference)
 
     # Auto-rho refresh has no enabled gate; a disabled joint's rho is unused.
@@ -4534,6 +4577,7 @@ def init_body_body_contact_materials(
     shape_material_mu: wp.array[float],
     shape_material_mu_torsional: wp.array[float],
     shape_material_mu_rolling: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     # Outputs
     contact_material_kd: wp.array[float],
     contact_material_mu: wp.array[wp.vec3],
@@ -4564,6 +4608,7 @@ def init_body_body_contact_materials(
         shape_material_mu[shape_id_1],
         shape_material_mu_torsional[shape_id_1],
         shape_material_mu_rolling[shape_id_1],
+        contact_friction_mode(shape_material_friction_mode, shape_id_0, shape_id_1),
     )
 
     contact_material_kd[i] = avg_kd
@@ -4585,6 +4630,7 @@ def init_body_body_contacts_alm(
     shape_material_mu: wp.array[float],
     shape_material_mu_torsional: wp.array[float],
     shape_material_mu_rolling: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     restore_compliant_tangent_warmstart: int,
     # Pipeline-owned correspondence and VBD-owned cross-step state
     match_index: wp.array[wp.int32],
@@ -4641,6 +4687,7 @@ def init_body_body_contacts_alm(
         shape_material_mu[s1],
         shape_material_mu_torsional[s1],
         shape_material_mu_rolling[s1],
+        contact_friction_mode(shape_material_friction_mode, s0, s1),
     )
     contact_material_ke[i] = avg_ke
     contact_material_kd[i] = avg_kd
@@ -4905,6 +4952,7 @@ def init_body_particle_contacts(
     shape_material_ke: wp.array[float],
     shape_material_kd: wp.array[float],
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     body_particle_contact_material_ke: wp.array[float],
     body_particle_contact_material_kd: wp.array[float],
     body_particle_contact_material_mu: wp.array[float],
@@ -4933,6 +4981,8 @@ def init_body_particle_contacts(
 
     body_particle_contact_material_ke[i] = avg_ke
     body_particle_contact_material_kd[i] = avg_kd
+    if contact_friction_mode(shape_material_friction_mode, shape_idx, -1) == int(ShapeFrictionMode.NONE):
+        avg_mu = 0.0
     body_particle_contact_material_mu[i] = avg_mu
 
 
