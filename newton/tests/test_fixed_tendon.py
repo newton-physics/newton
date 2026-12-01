@@ -331,7 +331,6 @@ class TestMujocoFixedTendon(unittest.TestCase):
                 solver = SolverMuJoCo(
                     model,
                     use_mujoco_cpu=use_mujoco_cpu,
-                    separate_worlds=True,
                     disable_contacts=True,
                     kinematic_switchable_roots=False,
                 )
@@ -403,7 +402,6 @@ class TestMujocoFixedTendon(unittest.TestCase):
         mixed_solver = SolverMuJoCo(
             mixed_model,
             use_mujoco_cpu=False,
-            separate_worlds=True,
             disable_contacts=True,
             kinematic_switchable_roots=False,
         )
@@ -414,7 +412,6 @@ class TestMujocoFixedTendon(unittest.TestCase):
             SolverMuJoCo(
                 mixed_builder.finalize(device="cpu"),
                 use_mujoco_cpu=False,
-                separate_worlds=True,
                 disable_contacts=True,
                 kinematic_switchable_roots=False,
             )
@@ -454,7 +451,6 @@ class TestMujocoFixedTendon(unittest.TestCase):
             SolverMuJoCo(
                 boundary_builder.finalize(device="cpu"),
                 use_mujoco_cpu=False,
-                separate_worlds=True,
                 disable_contacts=True,
                 kinematic_switchable_roots=False,
             )
@@ -547,7 +543,6 @@ class TestMujocoFixedTendon(unittest.TestCase):
             SolverMuJoCo(
                 model,
                 use_mujoco_cpu=False,
-                separate_worlds=True,
                 disable_contacts=True,
                 kinematic_switchable_roots=False,
             )
@@ -583,6 +578,10 @@ class TestMujocoFixedTendon(unittest.TestCase):
     def test_add_tendon_fixed_preserves_omitted_custom_references_and_enum_world(self):
         ca = newton.ModelBuilder.CustomAttribute
 
+        def remap_body_ref(values, context):
+            body_offset = context["entity_offsets"]["body"]
+            return [None if value is None else value + body_offset for value in values]
+
         blueprint = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(blueprint)
         blueprint.add_custom_attribute(
@@ -592,7 +591,7 @@ class TestMujocoFixedTendon(unittest.TestCase):
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.int32,
                 default=-1,
-                references="body",
+                reference_value_transformer=remap_body_ref,
                 namespace="mujoco",
             )
         )
@@ -617,11 +616,11 @@ class TestMujocoFixedTendon(unittest.TestCase):
                 assignment=newton.Model.AttributeAssignment.MODEL,
                 dtype=wp.int32,
                 default=-1,
-                references="body",
+                reference_value_transformer=remap_body_ref,
                 namespace="mujoco",
             )
         )
-        replicated.replicate(blueprint, num_worlds=2)
+        replicated.replicate(blueprint, 2)
         rep_model = replicated.finalize(device="cpu")
         self.assertEqual(rep_model.mujoco.tendon_ref_body.numpy().tolist(), [-1, 0, -1, 1])
 
