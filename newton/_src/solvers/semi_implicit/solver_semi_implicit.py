@@ -147,6 +147,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
         # State.body_f and State.particle_f are read-only step inputs; internal forces accumulate in
         # these solver-owned work buffers instead. Differentiable steps allocate their own buffers.
         self._body_f_work, self._particle_f_work = self._allocate_force_work(requires_grad=False)
+        self._allocate_particle_qd_force_work()
 
     def _allocate_force_work(self, requires_grad: bool) -> tuple[wp.array | None, wp.array | None]:
         model = self.model

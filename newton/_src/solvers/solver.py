@@ -1220,6 +1220,16 @@ class SolverBase:
                 device=model.device,
             )
 
+    def _allocate_particle_qd_force_work(self) -> None:
+        """Allocate the non-differentiable :meth:`_particle_force_state` buffer up front.
+
+        Solvers that use :meth:`_particle_force_state` call this from ``__init__`` so that graph
+        capture never has to allocate it, like their other non-differentiable work buffers.
+        """
+        model = self.model
+        if model.particle_count:
+            self._particle_qd_force_work = wp.empty(model.particle_count, dtype=wp.vec3, device=model.device)
+
     def _particle_force_state(self, state_in: State, control: Control | None, dt: float) -> State:
         """Return the state that explicit particle force kernels should read.
 

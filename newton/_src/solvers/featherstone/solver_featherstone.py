@@ -248,6 +248,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         self._particle_f_work = (
             wp.empty((model.particle_count,), dtype=wp.vec3, device=model.device) if model.particle_count else None
         )
+        self._allocate_particle_qd_force_work()
 
         if self.use_tile_gemm and model.joint_count:
             if self.fuse_cholesky and not self._has_joint_mimics:
