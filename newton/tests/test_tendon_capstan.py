@@ -3313,6 +3313,60 @@ def test_simple_cable_gravity_tension_independent_of_relaxation(test, device):
             )
 
 
+def test_damping_after_slack_takeup(test, device):
+    """Check the one-step impulse and diagnostic against a 1 kg mass on one segment."""
+    dt = 1.0 / 120.0
+    stiffness = 1000.0
+    damping = 100.0
+    rest = 1.0
+    with wp.ScopedDevice(device):
+        for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+            for start, speed in ((0.25, 30.0), (0.9, 30.0), (1.1, 30.0), (1.1, 0.0), (1.02, -20.0)):
+                with test.subTest(solver=solver_type.__name__, start=start, speed=speed):
+                    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                    body = builder.add_body(
+                        xform=wp.transform(p=wp.vec3(start, 0.0, 0.0)), mass=1.0, inertia=wp.mat33(np.eye(3))
+                    )
+                    builder.add_tendon(
+                        [
+                            newton.TendonGuide(body=-1, guide_type=newton.TendonGuideType.ANCHOR),
+                            newton.TendonGuide(
+                                body=body,
+                                guide_type=newton.TendonGuideType.ANCHOR,
+                                rest_length=rest,
+                                compliance=1.0 / stiffness,
+                                damping=damping,
+                            ),
+                        ]
+                    )
+                    builder.color()
+                    model = builder.finalize()
+                    solver = solver_type(model, iterations=20)
+                    state, result = model.state(), model.state()
+                    state.body_qd.assign([wp.spatial_vector(speed, 0.0, 0.0, 0.0, 0.0, 0.0)])
+                    solver.step(state, result, model.control(), None, dt)
+
+                    # Free motion until taut. On the taut branch, solve momentum balance
+                    # with damping proportional to the change in positive elongation.
+                    velocity = speed
+                    if start + dt * speed > rest:
+                        velocity = (speed - dt * stiffness * (start - rest) + damping * max(rest - start, 0.0)) / (
+                            1.0 + dt * damping + dt * dt * stiffness
+                        )
+                        velocity = min(speed, velocity)
+                    extension = start + dt * velocity - rest
+                    damping_force = damping * (extension - max(start - rest, 0.0)) / dt if extension > 0.0 else 0.0
+                    test.assertAlmostEqual(float(result.body_qd.numpy()[body, 0]), velocity, delta=1.0e-3)
+                    test.assertAlmostEqual(
+                        float(solver.tendon_segment_damping_tension.numpy()[0]), damping_force, delta=0.05
+                    )
+                    test.assertAlmostEqual(
+                        float(solver.tendon_segment_material_tension.numpy()[0]),
+                        stiffness * max(extension, 0.0),
+                        delta=0.01,
+                    )
+
+
 def test_frictionless_pinhole_equalizes_damped_tension(test, device):
     """A frictionless route must balance total tension, including axial damping."""
     with wp.ScopedDevice(device):
@@ -3382,7 +3436,7 @@ def test_frictionless_pinhole_equalizes_damped_tension(test, device):
                     solver.step(state_0, state_1, model.control(), None, dt)
 
                     tension = -solver.tendon_segment_lambda.numpy() / dt
-                    expected_tension = initial_tension + 0.5 * damping * length_rate
+                    expected_tension = initial_tension + 0.5 * damping * length_rate if initial_tension else 0.0
                     test.assertAlmostEqual(
                         float(tension[0]),
                         float(tension[1]),
@@ -4493,6 +4547,12 @@ add_test(
     "simple_cable_gravity_tension_independent_of_relaxation",
     devices,
     test_simple_cable_gravity_tension_independent_of_relaxation,
+)
+add_test(
+    TestTendonCapstan,
+    "damping_after_slack_takeup",
+    devices,
+    test_damping_after_slack_takeup,
 )
 add_test(
     TestTendonCapstan,

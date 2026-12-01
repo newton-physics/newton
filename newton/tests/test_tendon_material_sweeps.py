@@ -576,6 +576,30 @@ def test_damped_net_slip(test, device):
     np.testing.assert_allclose(rest.sum(), initial.sum(), atol=3.0e-7, rtol=0)
 
 
+def test_slack_takeup_at_guide(test, device):
+    """Redistribution must use the taut part of the stroke at the final material split."""
+    # Left starts slack by 0.01 m and extends at 1 m/s. With dt = 1/60 s,
+    # its force per metre is 160 N/m until 1/60 m, then 100 N/m plus 1 N.
+    # The right segment contracts by the same transfer and has stiffness 100 N/m.
+    for initial_right, ratio, expected_left in (
+        (3.0, 1.0, 0.02 / (1 / 160 + 1 / 100)),
+        (3.0, 1.5, 0.02 / (1 / 160 + 1.5 / 100)),
+        (7.0, 1.5, 2.8),  # Final stretch crosses the kink during the transfer.
+    ):
+        for reverse in (False, True):
+            order = slice(None, None, -1 if reverse else 1)
+            tension, rest, initial, _ = solve_material_case(
+                device, [0.0, initial_right][order], [ratio], damping_tensions=[1.0, 0.0][order]
+            )
+            np.testing.assert_allclose(tension[order], [expected_left, ratio * expected_left], atol=1.0e-5)
+            np.testing.assert_allclose(rest.sum(), initial.sum(), atol=2.0e-7, rtol=0)
+
+    # Unequal opening speeds cannot drive a transfer when both segments remain slack.
+    tension, rest, initial, _ = solve_material_case(device, [1.5, -2.0], [1.0], damping_tensions=[2.0, 0.0])
+    np.testing.assert_array_equal(tension, 0.0)
+    np.testing.assert_array_equal(rest, initial)
+
+
 def test_slack_span_and_sticking_contact(test, device):
     """Preserve slack material and sticking contacts while taking up slack before tension."""
     for initial, rho, expected in (
@@ -723,6 +747,7 @@ add_function_test(
     test_rolling_trial_precedes_friction_projection,
     devices=devices,
 )
+add_function_test(TestTendonMaterialSweeps, "test_slack_takeup_at_guide", test_slack_takeup_at_guide, devices=devices)
 add_function_test(TestTendonMaterialSweeps, "test_damped_net_slip", test_damped_net_slip, devices=devices)
 add_function_test(
     TestTendonMaterialSweeps,

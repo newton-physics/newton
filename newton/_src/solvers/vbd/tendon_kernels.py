@@ -6,6 +6,7 @@ import warp as wp
 from ...sim.tendon import TendonGuideType
 from ..tendon_kernels import (
     tendon_body_pose,
+    tendon_damping_tension,
     tendon_material_tension,
     tendon_segment_length_rate_from_poses,
 )
@@ -125,7 +126,10 @@ def update_tendon_segment_diagnostics(
     length_rate = (length - seg_length_prev[seg]) / dt
     compliance = wp.max(seg_active_compliance[seg], _MIN_TENDON_COMPLIANCE)
     seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], compliance)
-    seg_damping_tension[seg] = seg_active_damping[seg] * length_rate
+    damping = seg_active_damping[seg]
+    seg_damping_tension[seg] = tendon_damping_tension(
+        length - seg_rest_length[seg], damping * length_rate, damping / dt
+    )
 
 
 @wp.func
@@ -174,8 +178,9 @@ def _tendon_span_tension(
         attachment_r,
     )
     stiffness = 1.0 / compliance
-    material_tension = stiffness * (length - rest_length)
-    return wp.max(material_tension + seg_active_damping[seg] * length_rate, 0.0)
+    stretch = length - rest_length
+    damping = seg_active_damping[seg]
+    return wp.max(stiffness * stretch + tendon_damping_tension(stretch, damping * length_rate, damping / dt), 0.0)
 
 
 @wp.func
@@ -353,7 +358,8 @@ def evaluate_tendon_force_hessians(
 
         stiffness = 1.0 / compliance
         damping = seg_active_damping[seg]
-        tension = stiffness * (length - rest_length) + damping * length_rate
+        stretch = length - rest_length
+        tension = stiffness * stretch + tendon_damping_tension(stretch, damping * length_rate, damping / dt)
         tension = wp.max(tension, 0.0)
 
         if tension <= 0.0:

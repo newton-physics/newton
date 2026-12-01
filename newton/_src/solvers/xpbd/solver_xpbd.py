@@ -1288,6 +1288,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.tendon_segment_active,
                         self.tendon_segment_active_guide_l,
                         self.tendon_segment_active_guide_r,
+                        dt,
                     ],
                     outputs=[self.tendon_segment_material_tension, self.tendon_segment_damping_tension],
                     device=model.device,

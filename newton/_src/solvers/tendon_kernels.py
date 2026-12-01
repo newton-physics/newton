@@ -38,12 +38,47 @@ def _material_sweep_contact_error(
 
 
 @wp.func
+def tendon_damping_tension(stretch: float, viscous_force: float, damping_per_dt: float) -> float:
+    """Damp only motion under tension; exclude travel spent taking up slack."""
+    if stretch <= 0.0:
+        return 0.0
+    return wp.min(viscous_force, damping_per_dt * stretch)
+
+
+@wp.func
+def _material_branch(
+    total_stretch: float,
+    ratio: float,
+    compliance: float,
+    viscous: float,
+    slope: float,
+    other_compliance: float,
+    other_viscous: float,
+    other_slope: float,
+):
+    """Return the affine law at the sliding solution T = ratio * T_other."""
+    if viscous > 0.0 and slope > 0.0:
+        # At the kink the segment has just enough stretch to damp the full stroke.
+        # Its tension increases with its stretch while its neighbor's decreases.
+        kink = viscous / slope
+        other = total_stretch - kink
+        other_tension = wp.max(
+            other / other_compliance + tendon_damping_tension(other, other_viscous, other_slope), 0.0
+        )
+        if kink / compliance + viscous >= ratio * other_tension:
+            return compliance / (1.0 + compliance * slope), 0.0
+    return compliance, viscous
+
+
+@wp.func
 def _material_sweep_guide_converged(
     guide: int,
     stretch: wp.array[float],
     length: wp.array[float],
     compliance: wp.array[float],
+    viscous: wp.array[float],
     damping: wp.array[float],
+    inv_dt: float,
     ratio: wp.array[float],
     cone_l: wp.array[int],
     cone_r: wp.array[int],
@@ -55,8 +90,14 @@ def _material_sweep_guide_converged(
     """Check an active guide after both adjacent spans have their final sweep values."""
     left = cone_l[guide]
     right = cone_r[guide]
-    damping_l = damping[left] if compliance[left] > 0.0 else 0.0
-    damping_r = damping[right] if compliance[right] > 0.0 else 0.0
+    damping_l = (
+        tendon_damping_tension(stretch[left], viscous[left], damping[left] * inv_dt) if compliance[left] > 0.0 else 0.0
+    )
+    damping_r = (
+        tendon_damping_tension(stretch[right], viscous[right], damping[right] * inv_dt)
+        if compliance[right] > 0.0
+        else 0.0
+    )
     tension_l = wp.max(stretch[left] / wp.max(compliance[left], 1.0e-30) + damping_l, 0.0)
     tension_r = wp.max(stretch[right] / wp.max(compliance[right], 1.0e-30) + damping_r, 0.0)
     # Bounds are applied at stretch scale in the pair update. Any remaining
@@ -1352,6 +1393,7 @@ def solve_tendon_material(
 
     min_rest = 1.0e-6
     material_added = float(0.0)
+    inv_dt = 1.0 / dt
 
     for s in range(num_segs):
         seg = seg_offset + s
@@ -1514,7 +1556,7 @@ def solve_tendon_material(
                 len_l = seg_length[seg_left]
                 len_r = seg_length[seg_right]
                 # Project the same unilateral Kelvin-Voigt tension used by
-                # solve_tendon_stretch, including damping at zero stretch.
+                # solve_tendon_stretch, including partial take-up of slack.
                 # Retract this guide's previous transfer, retaining neighbor
                 # updates. Reprojecting net slip lets a later sweep undo an
                 # excessive earlier transfer rather than stop inside the cone.
@@ -1534,17 +1576,38 @@ def solve_tendon_material(
                 comp_r = wp.max(compliance_r, 1.0e-30)
                 damping_tension_l = seg_damping_tension[seg_left] if compliance_l > 0.0 else 0.0
                 damping_tension_r = seg_damping_tension[seg_right] if compliance_r > 0.0 else 0.0
+                slope_l = seg_active_damping[seg_left] * inv_dt
+                slope_r = seg_active_damping[seg_right] * inv_dt
+                force_l = wp.max(d_l_raw / comp_l + tendon_damping_tension(d_l_raw, damping_tension_l, slope_l), 0.0)
+                force_r = wp.max(d_r_raw / comp_r + tendon_damping_tension(d_r_raw, damping_tension_r, slope_r), 0.0)
+                # Stop as soon as both sides are slack, even if the affine sliding
+                # solution extrapolated below zero would transfer more material.
+                to_slack_l = d_l_raw + comp_l * wp.min(damping_tension_l, 0.0)
+                to_slack_r = d_r_raw + comp_r * wp.min(damping_tension_r, 0.0)
+                if (damping_tension_l > 0.0 or damping_tension_r > 0.0) and (
+                    force_l > force_r * cap_ratio or force_r > force_l * cap_ratio
+                ):
+                    ratio = cap_ratio if force_l > force_r * cap_ratio else 1.0 / cap_ratio
+                    total = current_l + current_r
+                    c_l, d_l = _material_branch(
+                        total, ratio, comp_l, damping_tension_l, slope_l, comp_r, damping_tension_r, slope_r
+                    )
+                    c_r, d_r = _material_branch(
+                        total, 1.0 / ratio, comp_r, damping_tension_r, slope_r, comp_l, damping_tension_l, slope_l
+                    )
+                    comp_l = c_l
+                    comp_r = c_r
+                    damping_tension_l = d_l
+                    damping_tension_r = d_r
                 effective_stretch_l = d_l_raw + comp_l * damping_tension_l
                 effective_stretch_r = d_r_raw + comp_r * damping_tension_r
-                force_l = wp.max(effective_stretch_l / comp_l, 0.0)
-                force_r = wp.max(effective_stretch_r / comp_r, 0.0)
                 delta = float(0.0)
                 max_delta = float(0.0)
 
                 if force_l > force_r * cap_ratio:
                     # rest_right -= delta must keep rest_right >= min_rest.
                     max_delta = wp.max(len_r - d_r_raw - min_rest, 0.0)
-                    max_delta = wp.min(max_delta, effective_stretch_l)
+                    max_delta = wp.min(max_delta, to_slack_l)
                     delta = (comp_r * effective_stretch_l - cap_ratio * comp_l * effective_stretch_r) / (
                         comp_r + cap_ratio * comp_l
                     )
@@ -1552,7 +1615,7 @@ def solve_tendon_material(
                     delta = wp.min(delta, max_delta)
                 elif force_r > force_l * cap_ratio:
                     max_delta = wp.max(len_l - d_l_raw - min_rest, 0.0)
-                    max_delta = wp.min(max_delta, effective_stretch_r)
+                    max_delta = wp.min(max_delta, to_slack_r)
                     delta = (comp_l * effective_stretch_r - cap_ratio * comp_r * effective_stretch_l) / (
                         comp_l + cap_ratio * comp_r
                     )
@@ -1618,6 +1681,8 @@ def solve_tendon_material(
                         seg_length,
                         seg_active_compliance,
                         seg_damping_tension,
+                        seg_active_damping,
+                        inv_dt,
                         tendon_guide_cap_ratio,
                         tendon_guide_cone_seg_l,
                         tendon_guide_cone_seg_r,
@@ -1656,6 +1721,8 @@ def solve_tendon_material(
                         seg_length,
                         seg_active_compliance,
                         seg_damping_tension,
+                        seg_active_damping,
+                        inv_dt,
                         tendon_guide_cap_ratio,
                         tendon_guide_cone_seg_l,
                         tendon_guide_cone_seg_r,
@@ -1683,6 +1750,11 @@ def solve_tendon_material(
                     if added > roundoff:
                         material_added = material_added + added
                 seg_rest_length[seg] = wp.max(raw_rest, min_rest)
+                seg_damping_tension[seg] = tendon_damping_tension(
+                    wp.min(seg_stretch[seg], len_wb - min_rest),
+                    seg_damping_tension[seg],
+                    seg_active_damping[seg] * inv_dt,
+                )
 
     if report_material_exhaustion != 0 and material_added > 0.0:
         wp.printf(

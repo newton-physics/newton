@@ -723,51 +723,6 @@ def test_vbd_tendon_compliance_uses_physical_tension(test, device):
         )
 
 
-def test_vbd_slack_damped_tendon_opposes_extension(test, device):
-    """Positive length rate may activate unilateral damping before positive stretch."""
-    with wp.ScopedDevice(device):
-        builder = newton.ModelBuilder(up_axis=Axis.Z, gravity=(0.0, 0.0, 0.0))
-        anchor = builder.add_body(mass=0.0, is_kinematic=True)
-        body = builder.add_body(
-            xform=wp.transform(p=wp.vec3(0.25, 0.0, 0.0)),
-            mass=1.0,
-            inertia=wp.mat33(np.eye(3)),
-        )
-        route = []
-        route.append(newton.TendonGuide(body=anchor, guide_type=int(TendonGuideType.ANCHOR)))
-        route.append(
-            newton.TendonGuide(
-                body=body,
-                guide_type=int(TendonGuideType.ANCHOR),
-                compliance=1.0e-3,
-                damping=100.0,
-                rest_length=1.0,
-            )
-        )
-        builder.add_tendon(route)
-        builder.color()
-        model = builder.finalize()
-        solver = _make_tendon_vbd_solver(model)
-        state_0 = model.state()
-        state_1 = model.state()
-        state_0.body_qd.assign(
-            [
-                wp.spatial_vector(0.0),
-                wp.spatial_vector(30.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-            ]
-        )
-
-        dt = 1.0 / 120.0
-        solver.step(state_0, state_1, model.control(), None, dt)
-
-        final_vx = float(state_1.body_qd.numpy()[body][0])
-        material_tension = float(solver.tendon_segment_material_tension.numpy()[0])
-        reported_lambda = float(solver.tendon_segment_lambda.numpy()[0])
-        test.assertLess(final_vx, 25.0)
-        test.assertEqual(material_tension, 0.0)
-        test.assertEqual(reported_lambda, 0.0, "VBD must not report a synthetic XPBD multiplier")
-
-
 def test_vbd_reset_restores_tendon_state(test, device):
     """VBD reset should restore persistent tendon material and routing state."""
     with wp.ScopedDevice(device):
@@ -1572,12 +1527,6 @@ add_test(
     "vbd_tendon_compliance_uses_physical_tension",
     devices,
     test_vbd_tendon_compliance_uses_physical_tension,
-)
-add_test(
-    TestTendonVBD,
-    "vbd_slack_damped_tendon_opposes_extension",
-    devices,
-    test_vbd_slack_damped_tendon_opposes_extension,
 )
 add_test(TestTendonVBD, "vbd_reset_restores_tendon_state", devices, test_vbd_reset_restores_tendon_state)
 add_test(

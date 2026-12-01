@@ -168,7 +168,10 @@ constraints, relaxation may need adjustment for strongly coupled routes.
 The solver-owned arrays `tendon_segment_material_tension` and
 `tendon_segment_damping_tension` report the constitutive and signed damping
 components after a step. The instantaneous unilateral axial tension is
-`max(material_tension + damping_tension, 0)`. VBD does not solve XPBD multipliers, so
+`max(material_tension + damping_tension, 0)`. A slack segment transmits no force.
+If body motion takes up the slack during a substep, only the elongation beyond
+rest length contributes to damping. Shortening a taut segment reduces its tension.
+VBD does not solve XPBD multipliers, so
 `tendon_segment_lambda` is zero on the VBD path.
 
 These arrays are debugging/analysis outputs, **not a stable solver-neutral
