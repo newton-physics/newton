@@ -84,9 +84,9 @@ class TransmissionFixed(TransmissionBase):
     transmission that loses 20 % of the power: it scales only the effort,
     not the positions and velocities. It is constant and does not depend on
     the direction of the power flow, so a joint that back-drives the
-    actuator also receives :math:`\\eta \\, g \\, \\tau`: back-driving
-    losses are not modeled, and the joint returns less power than the
-    actuator absorbs. With efficiency 1, the default, the transmission
+    actuator also receives :math:`\\eta \\, g \\, \\tau`: the actuator
+    then absorbs more power than the joint gives, so the transmission
+    creates energy instead of losing it. With efficiency 1, the default, the transmission
     conserves power.
 
     Covers gearboxes, belt and cable reductions, differentials, and MuJoCo's ``gear`` and fixed

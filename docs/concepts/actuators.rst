@@ -154,7 +154,7 @@ copies world by world: with ``K`` actuators per copy, actuator ``k`` of world
 ``control.actuator_target_pos.reshape((world_count, K))`` holds one row per
 world.  With the
 default :class:`TransmissionDirect`, the actuator reads ``joint_target_q``,
-``joint_target_qd`` and ``joint_act`` at its joint.  Drives with custom inputs
+``joint_target_qd`` and ``joint_act`` at the joint it drives.  Drives with custom inputs
 require :class:`TransmissionDirect` and no sensor.
 
 Typical transmissions:
@@ -940,8 +940,8 @@ Transmissions
   ``add_actuator(DrivePD, index=[left, right], transmission=(TransmissionFixed, {"gear": [0.5, 0.5]}))``
   for a gripper, or ``{"gear": 3.0, "efficiency": 0.8}`` for a gearbox that
   loses 20 % of the power.  The efficiency is constant and does not depend
-  on the direction of the power flow, so back-driving losses are not
-  modeled.  Not supported in implicit mode.
+  on the direction of the power flow: when the joint back-drives the
+  actuator, the transmission creates energy instead of losing it.  Not supported in implicit mode.
 
 Motors
 ^^^^^^

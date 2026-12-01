@@ -28,8 +28,8 @@ def _scatter_add_kernel(
 class TransmissionDirect(TransmissionBase):
     """Default transmission: reads a single joint and applies the effort to it without scaling.
 
-    The actuator position and velocity are the joint's, and the effort goes
-    unscaled to it. :meth:`finalize` raises :class:`ValueError` for an
+    The effort goes to the DOF in ``effort_indices``, by default the same
+    joint. :meth:`finalize` raises :class:`ValueError` for an
     actuator with more than one joint.
     """
 
