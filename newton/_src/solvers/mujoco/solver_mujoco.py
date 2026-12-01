@@ -7476,9 +7476,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "flex particles into world 0."
                 )
 
+        actuator_world_rows: tuple[np.ndarray, np.ndarray] | None = None
         # Validate model compatibility with separate_worlds mode
         if separate_worlds:
-            self._validate_model_for_separate_worlds(model, particle_world)
+            actuator_world_rows = self._validate_model_for_separate_worlds(model, particle_world)
             if self.enable_sleeping and model.world_count > 1:
                 dofs_per_world = model.joint_dof_count // model.world_count
                 joint_qd = model.joint_qd.numpy().reshape(model.world_count, dofs_per_world)
@@ -10066,50 +10067,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if nu > 0:
                 if nworld <= 1:
                     mjc_actuator_to_newton_actuator_np[0, :] = actuator_custom_attr_idx
-                else:
-                    actuator_world_arr = get_custom_attribute("actuator_world")
-                    if actuator_world_arr is None:
-                        total_actuators = model.custom_frequency_counts.get("mujoco:actuator", 0)
-                        actuators_per_world = total_actuators // nworld if nworld > 0 else total_actuators
-                        for mjc_act, template_act in enumerate(actuator_custom_attr_idx):
-                            if template_act >= 0:
-                                local_act = (
-                                    template_act % actuators_per_world if actuators_per_world > 0 else template_act
-                                )
-                                mjc_actuator_to_newton_actuator_np[:, mjc_act] = (
-                                    world_offsets * actuators_per_world + local_act
-                                )
-                    else:
-                        valid_rows = np.flatnonzero((actuator_world_arr >= 0) & (actuator_world_arr < nworld))
-                        sorted_rows = valid_rows[np.argsort(actuator_world_arr[valid_rows], kind="stable")]
-                        counts = np.bincount(actuator_world_arr[valid_rows], minlength=nworld)
-                        world_starts = np.zeros(nworld + 1, dtype=np.intp)
-                        np.cumsum(counts, out=world_starts[1:])
-                        template_world_rows = (
-                            sorted_rows[world_starts[first_world] : world_starts[first_world + 1]]
-                            if 0 <= first_world < nworld
-                            else np.flatnonzero(actuator_world_arr == first_world)
-                        )
-                        template_row_to_ordinal = {int(row): idx for idx, row in enumerate(template_world_rows)}
-                        uniform_counts = bool(len(counts) > 0 and np.all(counts == counts[0]))
-                        for mjc_act, template_act in enumerate(actuator_custom_attr_idx):
-                            template_act_int = int(template_act)
-                            if template_act_int < 0:
-                                continue
-                            if int(actuator_world_arr[template_act_int]) < 0:
-                                mjc_actuator_to_newton_actuator_np[:, mjc_act] = template_act_int
-                            else:
-                                ordinal = template_row_to_ordinal.get(template_act_int)
-                                if ordinal is not None:
-                                    if uniform_counts and ordinal < counts[0]:
-                                        mjc_actuator_to_newton_actuator_np[:, mjc_act] = sorted_rows[
-                                            world_starts[:-1] + ordinal
-                                        ]
-                                    else:
-                                        target_worlds = np.flatnonzero(ordinal < counts)
-                                        mjc_actuator_to_newton_actuator_np[target_worlds, mjc_act] = sorted_rows[
-                                            world_starts[target_worlds] + ordinal
-                                        ]
+                elif actuator_world_rows is not None:
+                    actuator_world_np, world_rows = actuator_world_rows
+                    row_rank = np.full(len(actuator_world_np), -1, dtype=np.int32)
+                    if world_rows.shape[1] > 0:
+                        row_rank[world_rows] = np.arange(world_rows.shape[1], dtype=np.int32)
+                    for mjc_act, newton_act in enumerate(actuator_custom_attr_idx):
+                        row = int(newton_act)
+                        if row < 0:
+                            continue
+                        if int(actuator_world_np[row]) < 0:
+                            mjc_actuator_to_newton_actuator_np[:, mjc_act] = row
+                        else:
+                            rank = int(row_rank[row])
+                            if rank >= 0:
+                                mjc_actuator_to_newton_actuator_np[:, mjc_act] = world_rows[:, rank]
             self.mjc_actuator_to_newton_actuator = wp.array(mjc_actuator_to_newton_actuator_np, dtype=wp.int32)
 
             if separate_worlds:
@@ -12217,7 +12189,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return np.arange(model.world_count)
         return np.array([self._option_world])
 
-    def _validate_model_for_separate_worlds(self, model: Model, particle_world: np.ndarray) -> None:
+    def _validate_model_for_separate_worlds(
+        self, model: Model, particle_world: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray] | None:
         """Validate that the Newton model is compatible with MuJoCo's separate_worlds mode.
 
         MuJoCo's separate_worlds mode creates identical copies of a single MuJoCo model
@@ -12237,6 +12211,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Args:
             model: The Newton model to validate.
             particle_world: World index of each particle, or empty without flexes.
+
+        Returns:
+            ``(actuator_world, rows)`` when ``world_count > 1`` and ``model.mujoco.actuator_world``
+            is present, where ``rows`` has shape ``[world_count, rows_per_world]`` in authored
+            order; ``None`` otherwise.
 
         Raises:
             ValueError: If the model is not compatible with separate_worlds mode.
@@ -12295,8 +12274,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         # Skip homogeneity checks for single-world models
         if world_count <= 1:
-            return
+            return None
 
+        actuator_world_rows: tuple[np.ndarray, np.ndarray] | None = None
         actuator_world_attribute = getattr(model.mujoco, "actuator_world", None)
         if actuator_world_attribute is not None:
             # Group once in actuator order; these fields are not batched by MuJoCo-Warp.
@@ -12316,6 +12296,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             f"(mujoco:{name}) across worlds."
                         )
             dcmotor.validate_worlds(model, rows, dcmotor_type=SolverMuJoCo.CtrlType.DCMOTOR)
+            actuator_world_rows = (actuator_world, rows)
 
         # --- Check entity count homogeneity ---
         # Count entities per world (excluding global shapes)
@@ -12523,3 +12504,5 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         f"world 0 references tendon {tendon_refs[0, c]}, "
                         f"but other worlds reference {tendon_refs[1:, c].tolist()}."
                     )
+
+        return actuator_world_rows
