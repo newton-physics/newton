@@ -428,8 +428,8 @@ class Actuator:
                 drive, clamps and motor read, and maps the
                 actuator effort onto the DOFs in *effort_indices* (e.g.
                 :class:`~newton.actuators.TransmissionFixed`). ``None`` uses
-                :class:`~newton.actuators.TransmissionDirect`: the actuator is
-                its single joint.
+                :class:`~newton.actuators.TransmissionDirect`, which reads a
+                single joint and applies the effort to it without scaling.
             actuator_indices: Index of each actuator into per-actuator arrays,
                 i.e. arrays with one entry per actuator of the model rather
                 than per DOF. Required when the motor draws from a battery or

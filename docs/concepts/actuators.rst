@@ -49,9 +49,7 @@ customize and extend for specific actuator models.
 Architecture
 ------------
 
-An actuator is composed of six building blocks.  After the optional
-sensor, the transmission maps the state at the start of each step and the
-effort at its end; the others are applied in this order:
+An actuator is composed of six building blocks, applied in this order:
 
 .. code-block:: text
 
@@ -59,7 +57,7 @@ effort at its end; the others are applied in this order:
    ├── Sensor        (optional: measures the joint positions and velocities, e.g. behind a backlash joint)
    │   └── SensorEncoder           (encoder behind a passive output joint)
    ├── Transmission  (maps the joints onto one actuator coordinate, and the effort back)
-   │   ├── TransmissionDirect      (default: the actuator is its single joint)
+   │   ├── TransmissionDirect      (default: one joint, effort applied without scaling)
    │   └── TransmissionFixed       (constant gear ratio and efficiency per joint)
    ├── Interface     (optional: transforms the targets and feedforward)
    │   └── InterfaceDelay          (delays the commands by N actuator timesteps)
@@ -88,8 +86,9 @@ effort at its end; the others are applied in this order:
    the actuator effort onto the joints in :attr:`Actuator.effort_indices`, by
    default the same DOFs, with the same ratios, so that power is conserved
    unless the transmission models losses.
-   The default, :class:`TransmissionDirect`, makes the actuator its single
-   joint.
+   The default, :class:`TransmissionDirect`, reads the position and velocity
+   from a single joint and applies the actuator's effort directly to that
+   joint, without scaling.
 
 **Interface**
    Models how the commands reach the actuator: it transforms the control
@@ -935,7 +934,9 @@ and voltage threshold.
 Transmissions
 ^^^^^^^^^^^^^
 
-* :class:`TransmissionDirect` — default: the actuator is its single joint.
+* :class:`TransmissionDirect` — default: reads the position and velocity
+  from a single joint and applies the actuator's effort directly to that
+  joint, without scaling.
 * :class:`TransmissionFixed` — constant gear ratio and efficiency per joint,
   e.g.
   ``add_actuator(DrivePD, index=[left, right], transmission=(TransmissionFixed, {"gear": [0.5, 0.5]}))``
