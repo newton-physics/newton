@@ -13,6 +13,7 @@ import newton
 from newton import NewtonDeprecationWarning
 from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
+from newton._src.solvers.style3d.kernels import eval_tet_constraint_kernel
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -251,6 +252,45 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
             wp.capture_launch(capture.graph)
             np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
             test.assertEqual(solver._tet_volume_targets.ptr, target_ptr)
+
+
+def _check_tet_volume_projection(test, device, deformation, previous, feasible):
+    """Evaluate the volume force on a unit rest tet with mu=0 and lambda=1."""
+    positions = np.vstack((np.zeros(3), deformation.T))
+    with wp.ScopedDevice(device):
+        target = wp.array([previous], dtype=wp.mat33)
+        forces = wp.zeros(4, dtype=wp.vec3)
+        wp.launch(
+            eval_tet_constraint_kernel,
+            dim=1,
+            inputs=[
+                wp.array(positions, dtype=wp.vec3),
+                wp.array([[0, 1, 2, 3]], dtype=int),
+                wp.array([np.eye(3)], dtype=wp.mat33),
+                wp.array([[0, 1, 0]], dtype=float),
+                target,
+            ],
+            outputs=[forces],
+        )
+    projected = target.numpy()[0]
+    test.assertAlmostEqual(np.linalg.det(projected), 1.0, delta=2e-5)
+    torque = np.cross(positions, forces.numpy()).sum(axis=0)
+    np.testing.assert_allclose(torque, 0.0, atol=1e-5)
+    bound = np.sum((deformation - feasible) ** 2)
+    test.assertLessEqual(np.sum((deformation - projected) ** 2), bound * 1.00001 + 1e-10)
+
+
+def test_tet_volume_projection_rotated_history(test, device):
+    """Keep the previous stretches competitive without introducing internal torque."""
+    c, s = np.cos(0.05), np.sin(0.05)
+    rotation = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    stretches = np.diag([1.5, 1.5, 4 / 9])
+    _check_tet_volume_projection(test, device, 1.95 * np.eye(3), rotation @ stretches, stretches)
+
+
+def test_tet_volume_projection_anisotropic(test, device):
+    """Match the residual of restoring unit volume along the shortest axis."""
+    _check_tet_volume_projection(test, device, np.diag([30, 30, 0.001]), np.eye(3), np.diag([30, 30, 1 / 900]))
 
 
 def test_usd_tet_matches_builder(test, device):
@@ -1625,6 +1665,16 @@ def test_affine_body_state_conversion(test, device):
 
 
 devices = get_test_devices()
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_tet_volume_projection_rotated_history",
+    test_tet_volume_projection_rotated_history,
+    devices=devices,
+)
+add_function_test(
+    TestSolverStyle3D, "test_tet_volume_projection_anisotropic", test_tet_volume_projection_anisotropic, devices=devices
+)
 
 
 add_function_test(

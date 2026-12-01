@@ -77,15 +77,6 @@ def triangle_deformation_gradient(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, inv_dm:
 
 
 @wp.func
-def proper_rotation(F: wp.mat33):
-    U, _s, V = wp.svd3(F)
-    correction = wp.identity(3, dtype=float)
-    if wp.determinant(U * wp.transpose(V)) < 0.0:
-        correction[2, 2] = -1.0
-    return U * correction * wp.transpose(V)
-
-
-@wp.func
 def volume_roots(s: wp.vec3, multiplier: float, small_root: bool):
     result = wp.vec3(0.0)
     for i in range(3):
@@ -101,7 +92,7 @@ def volume_roots(s: wp.vec3, multiplier: float, small_root: bool):
 
 @wp.func
 def project_tet_volume(F: wp.mat33, previous: wp.mat33):
-    """Choose a feasible SL(3) target without increasing the local PD residual.
+    """Return the proper rotation and a feasible SL(3) target from the same SVD.
 
     Scalar KKT roots give the compression projection. For expansion, test
     both bracketed branches plus a normalized feasible seed. This is an
@@ -112,12 +103,16 @@ def project_tet_volume(F: wp.mat33, previous: wp.mat33):
     correction = wp.identity(3, dtype=float)
     if wp.determinant(U * wp.transpose(V)) < 0.0:
         correction[2, 2] = -1.0
-    Q = U * correction * wp.transpose(V)
+    rotation = U * correction * wp.transpose(V)
+    Q = rotation
     residual = F - Q
     best = wp.ddot(residual, residual)
-    residual = F - previous
+    # Align the history stretches with F so the volume force has no net torque.
+    _, previous_s, _ = wp.svd3(previous)
+    candidate = U * wp.diag(previous_s) * wp.transpose(V)
+    residual = F - candidate
     if wp.ddot(residual, residual) < best:
-        Q = previous
+        Q = candidate
         best = wp.ddot(residual, residual)
     product = s[0] * s[1] * s[2]
     if product > 0.0:
@@ -134,6 +129,11 @@ def project_tet_volume(F: wp.mat33, previous: wp.mat33):
         if product <= 1.0 and branch == 0:
             # At this upper bound every positive root is at least one.
             upper = wp.max(1.0, 1.0 - s[2])
+            if s[1] > 0.0:
+                # r * (r - s[2]) is the multiplier for the smallest stretch r.
+                # Holding the two larger stretches fixed gives an upper bound on r.
+                target_min = 1.0 / (s[0] * s[1])
+                upper = wp.min(upper, target_min * wp.max(0.0, target_min - s[2]))
             active = True
         elif product > 1.0:
             lower = -0.25 * s[2] * s[2]
@@ -141,22 +141,29 @@ def project_tet_volume(F: wp.mat33, previous: wp.mat33):
             end_product = end[0] * end[1] * end[2]
             active = (branch == 0 and end_product <= 1.0) or (branch == 1 and end_product >= 1.0)
         if active:
-            for _iteration in range(24):
+            roots = wp.vec3(0.0)
+            for _iteration in range(64):
                 middle = 0.5 * (lower + upper)
                 roots = volume_roots(s, middle, small)
-                below = roots[0] * roots[1] * roots[2] < 1.0
+                volume_ratio = roots[0] * roots[1] * roots[2]
+                if wp.abs(volume_ratio - 1.0) <= 1.0e-7 or middle == lower or middle == upper:
+                    break
+                below = volume_ratio < 1.0
                 if below != small:
                     lower = middle
                 else:
                     upper = middle
-            roots = volume_roots(s, 0.5 * (lower + upper), small)
-            roots /= wp.pow(roots[0] * roots[1] * roots[2], 1.0 / 3.0)
-            candidate = U * wp.diag(roots) * wp.transpose(V)
+            roots[2] = 1.0 / (roots[0] * roots[1])
+            if product > 0.0 and product <= 1.0:
+                # Apply the increment to preserve large, nearly unchanged components.
+                candidate = F + U * wp.diag(roots - s) * wp.transpose(V)
+            else:
+                candidate = U * wp.diag(roots) * wp.transpose(V)
             residual = F - candidate
             if wp.ddot(residual, residual) < best:
                 Q = candidate
                 best = wp.ddot(residual, residual)
-    return Q
+    return rotation, Q
 
 
 @wp.func
@@ -187,13 +194,12 @@ def eval_tet_constraint_kernel(
     tid = wp.tid()
     inv_dm = tet_poses[tid]
     F = tet_deformation_gradient(pos, tet_indices, tet_poses, tid)
-    rotation = proper_rotation(F)
+    rotation, target = project_tet_volume(F, volume_targets[tid])
 
     volume = 1.0 / (6.0 * wp.determinant(inv_dm))
     mu = tet_materials[tid, 0]
     lam = tet_materials[tid, 1]
     stress = (2.0 * mu * volume) * (F - rotation)
-    target = project_tet_volume(F, volume_targets[tid])
     volume_targets[tid] = target
     stress += (3.0 * lam * volume) * (F - target)
 
