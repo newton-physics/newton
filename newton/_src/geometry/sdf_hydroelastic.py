@@ -78,7 +78,7 @@ from .sdf_texture import (
     _texture_sample_sdf_scalar,
     _texture_sample_sdf_zfiltered,
 )
-from .utils import _scan_scratch_size, resolve_deterministic_mode, scan_with_total
+from .utils import _scan_scratch_size, outside_warp_determinism, resolve_deterministic_mode, scan_with_total
 
 vec8f = wp.types.vector(length=8, dtype=wp.float32)
 PRE_PRUNE_MAX_PENETRATING = 2
@@ -396,9 +396,16 @@ class HydroelasticSDF:
             contact allocation. Pass a :class:`warp.DeterministicMode`, or
             ``None`` (default) to inherit ``wp.config.deterministic``.
             ``RUN_TO_RUN`` makes them reproducible across runs on the same GPU
-            architecture; ``GPU_TO_GPU`` is not supported. Must be chosen at
-            construction because it changes code generation. Passing a
-            ``bool`` is deprecated.
+            architecture. Must be chosen at construction because it changes
+            code generation. ``GPU_TO_GPU`` is not supported: passing it raises
+            :class:`ValueError`, and an inherited one emits a
+            :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``. The
+            ``deterministic`` attribute holds the mode that runs.
+
+            .. deprecated:: 1.9
+                Passing a ``bool`` is deprecated; pass
+                ``wp.DeterministicMode.RUN_TO_RUN`` for ``True`` and
+                ``wp.DeterministicMode.NOT_GUARANTEED`` for ``False``.
 
     Note:
         Instances are typically created internally when constructing a
@@ -564,6 +571,7 @@ class HydroelasticSDF:
         max_num_face_contacts: int
         """Maximum number of face contacts (buffer size)."""
 
+    @outside_warp_determinism
     def __init__(
         self,
         num_shape_pairs: int,
@@ -911,6 +919,7 @@ class HydroelasticSDF:
             max_num_face_contacts=self.max_num_face_contacts,
         )
 
+    @outside_warp_determinism
     def launch(
         self,
         texture_sdf_data: wp.array[TextureSDFData],

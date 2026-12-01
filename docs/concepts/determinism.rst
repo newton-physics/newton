@@ -43,10 +43,11 @@ defaults to ``None``, which inherits ``wp.config.deterministic`` at
 construction. Prefer the per-object arguments over setting
 ``wp.config.deterministic = wp.DeterministicMode.RUN_TO_RUN`` process-wide: the
 global setting is also Warp's default for every module that does not set its
-own option, so it additionally compiles the collision pipeline's kernels, other
-Newton utility kernels, and your own kernels with recorded atomics. That costs
-speed and memory and can overflow the record buffers of kernels with many
-atomics per thread.
+own option, so it additionally compiles other Newton utility kernels and your
+own kernels with recorded atomics. That costs speed and memory and can overflow
+the record buffers of kernels with many atomics per thread. The collision
+pipeline's kernels opt out of it and rely on the pipeline's own deterministic
+mode.
 
 Sources of nondeterminism
 -------------------------

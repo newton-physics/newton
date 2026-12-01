@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
+import sys
 import warnings
 from collections import defaultdict
 from typing import Any, Literal
@@ -14,7 +16,7 @@ import warp as wp
 
 from ..core.types import Vec3
 from ..exceptions import NewtonWarning
-from ..utils.deprecation import warn_deprecation
+from ..utils.deprecation import external_stacklevel, warn_deprecation
 from .inertia import compute_inertia_mesh
 from .types import (
     GeoType,
@@ -1298,16 +1300,56 @@ def resolve_deterministic_mode(deterministic: wp.DeterministicMode | bool | None
         )
         return mode
     if deterministic is None:
-        if wp.config.deterministic == wp.DeterministicMode.GPU_TO_GPU:
+        inherited = wp.config.deterministic if _inherited_deterministic is None else _inherited_deterministic
+        if inherited == wp.DeterministicMode.GPU_TO_GPU:
             warnings.warn(
                 f"wp.config.deterministic is GPU_TO_GPU; {owner} supports at most RUN_TO_RUN and runs that mode.",
                 NewtonWarning,
-                stacklevel=3,
+                stacklevel=external_stacklevel(),
             )
             return wp.DeterministicMode.RUN_TO_RUN
-        return wp.config.deterministic
+        return inherited
     if not isinstance(deterministic, wp.DeterministicMode):
         raise TypeError(f"deterministic must be a warp.DeterministicMode or None, got {deterministic!r}")
     if deterministic == wp.DeterministicMode.GPU_TO_GPU:
         raise ValueError(f"{owner} supports deterministic=RUN_TO_RUN or NOT_GUARANTEED, not GPU_TO_GPU")
     return deterministic
+
+
+# Mode of ``wp.config.deterministic`` outside an ``outside_warp_determinism`` scope.
+_inherited_deterministic: wp.DeterministicMode | None = None
+_COLLISION_MODULE_PREFIXES = ("newton._src.geometry.", "newton._src.sim.collide", "newton._src.sim.contacts")
+
+
+def outside_warp_determinism(method):
+    """Compile the kernels ``method`` builds or launches outside Warp's deterministic lowering.
+
+    Collision detection selects its own deterministic mechanism through its ``deterministic``
+    argument. A process-wide ``wp.config.deterministic`` would also make Warp compile the collision
+    kernels with recorded atomics, which some of them cannot use, so they always opt out of it.
+    """
+
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        global _inherited_deterministic
+        mode = wp.config.deterministic
+        if mode == wp.DeterministicMode.NOT_GUARANTEED:
+            return method(*args, **kwargs)
+        if method.__name__ == "__init__":
+            # Modules created at import, including those of module-level kernels, take the mode set at
+            # that time; constructors reset them.
+            for name, py_module in list(sys.modules.items()):
+                if not name.startswith(_COLLISION_MODULE_PREFIXES):
+                    continue
+                kernel_modules = [v.module for v in vars(py_module).values() if isinstance(v, wp.Kernel)]
+                for module in (py_module, *kernel_modules):
+                    if wp.get_module_options(module)["deterministic"] != wp.DeterministicMode.NOT_GUARANTEED:
+                        wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, module)
+        # Modules created inside the scope, such as unique kernels, take the config.
+        _inherited_deterministic, wp.config.deterministic = mode, wp.DeterministicMode.NOT_GUARANTEED
+        try:
+            return method(*args, **kwargs)
+        finally:
+            _inherited_deterministic, wp.config.deterministic = None, mode
+
+    return wrapper

@@ -98,7 +98,7 @@ from ..geometry.support_function import (
     support_map_lean_accelerated,
 )
 from ..geometry.types import GeoType
-from ..geometry.utils import resolve_deterministic_mode
+from ..geometry.utils import outside_warp_determinism, resolve_deterministic_mode
 from ..utils.heightfield import (
     HeightfieldData,
     get_triangle_shape_from_heightfield,
@@ -2659,6 +2659,7 @@ class NarrowPhase:
 
     _tetrahedron_separation = False
 
+    @outside_warp_determinism
     def __init__(
         self,
         *,
@@ -3408,6 +3409,7 @@ class NarrowPhase:
                     record_tape=False,
                 )
 
+    @outside_warp_determinism
     def launch_custom_write(
         self,
         *,
@@ -4335,6 +4337,7 @@ class NarrowPhase:
     _launch_with_prepared_counters = _launch_custom_write
     launch_custom_write = _with_counter_reset(launch_custom_write)
 
+    @outside_warp_determinism
     def launch(
         self,
         *,

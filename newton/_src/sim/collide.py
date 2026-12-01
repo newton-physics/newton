@@ -58,7 +58,7 @@ from ..geometry.support_function import (
 )
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
-from ..geometry.utils import resolve_deterministic_mode
+from ..geometry.utils import outside_warp_determinism, resolve_deterministic_mode
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
@@ -1842,6 +1842,7 @@ class CollisionPipeline:
                     )
                 object.__setattr__(self, "material_attributes", tuple(self.material_attributes))
 
+    @outside_warp_determinism
     def __init__(
         self,
         model: Model,
@@ -3213,6 +3214,7 @@ class CollisionPipeline:
             return contacts._mesh_recovery_contacts
         return None
 
+    @outside_warp_determinism
     def collide(
         self,
         state: State,

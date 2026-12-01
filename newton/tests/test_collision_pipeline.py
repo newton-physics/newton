@@ -537,8 +537,11 @@ class TestCollisionPipeline(unittest.TestCase):
             self.assertEqual(pipeline_mode(), mode.RUN_TO_RUN)
             self.assertEqual(pipeline_mode(deterministic=mode.NOT_GUARANTEED), mode.NOT_GUARANTEED)
             wp.config.deterministic = mode.GPU_TO_GPU
-            with self.assertWarnsRegex(newton.NewtonWarning, "is GPU_TO_GPU; CollisionPipeline supports at most"):
+            with self.assertWarnsRegex(
+                newton.NewtonWarning, "is GPU_TO_GPU; CollisionPipeline supports at most"
+            ) as caught:
                 self.assertEqual(pipeline_mode(), mode.RUN_TO_RUN)
+            self.assertEqual(caught.filename, __file__)
             with self.assertWarnsRegex(newton.NewtonWarning, "is GPU_TO_GPU; NarrowPhase supports at most"):
                 self.assertEqual(
                     NarrowPhase(max_candidate_pairs=1, device="cpu", has_meshes=False).deterministic, mode.RUN_TO_RUN
