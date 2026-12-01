@@ -1101,6 +1101,187 @@ def test_fk_ik_d6_left_handed_angular_axes(test, device):
     assert_np_equal(qd_ik.numpy(), qd_vals, tol=1e-6)
 
 
+def test_fk_d6_angular_axes(test, device):
+    """Check D6 FK rotation and angular velocity against chained rotations for skew axes.
+
+    The axes are used as given: the body rotation is the intrinsic product
+    ``qfa(axis_0, q0) * qfa(axis_1, q1) * ...``.
+    """
+    cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
+    cases = {
+        "2 skew axes": ([(1.0, 0.0, 0.0), (0.6, 0.0, 0.8)], [0.5, -0.4], [0.9, -0.6]),
+        "3 skew axes": ([(1.0, 0.0, 0.0), (0.6, 0.8, 0.0), (0.0, 0.6, 0.8)], [0.5, -0.4, 0.7], [0.9, -0.6, 0.3]),
+    }
+    for name, (axes, q_list, qd_list) in cases.items():
+        with test.subTest(case=name):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+            j = builder.add_joint_d6(parent=-1, child=child, angular_axes=[cfg(axis=axis) for axis in axes])
+            builder.add_articulation([j])
+            model = builder.finalize(device=device)
+
+            q_vals = np.array(q_list, dtype=np.float32)
+            qd_vals = np.array(qd_list, dtype=np.float32)
+            state = model.state()
+            state.joint_q.assign(q_vals)
+            state.joint_qd.assign(qd_vals)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+            # Each axis is carried by the rotations before it.
+            expected_rot = wp.quat_identity()
+            expected_w = wp.vec3(0.0)
+            for axis, q, qd in zip(axes, q_vals, qd_vals, strict=True):
+                axis_w = wp.quat_rotate(expected_rot, wp.vec3(*axis))
+                expected_w += axis_w * float(qd)
+                expected_rot = expected_rot * wp.quat_from_axis_angle(wp.vec3(*axis), float(q))
+            body_q = state.body_q.numpy()[child]
+            rot = np.array(body_q[3:7])
+            assert_np_equal(rot * np.sign(np.dot(rot, np.array(expected_rot))), np.array(expected_rot), tol=1e-6)
+            assert_np_equal(state.body_qd.numpy()[child][3:6], np.array(expected_w), tol=1e-6)
+
+
+def test_fk_ik_d6_linear_axes(test, device):
+    """Recover D6 linear coordinates and velocities in orthogonal and skew bases."""
+    cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
+    cases = {
+        "1 axis": [(1.0, 0.0, 0.0)],
+        "2 orthogonal axes": [(0.6, 0.8, 0.0), (-0.8, 0.6, 0.0)],
+        "2 skew axes": [(1.0, 0.0, 0.0), (0.6, 0.8, 0.0)],
+        "2 nearly parallel axes": [(1.0, 0.0, 0.0), (1.0, 1.0e-3, 0.0)],
+        "3 skew axes": [(1.0, 0.0, 0.0), (0.6, 0.8, 0.0), (0.0, 0.6, 0.8)],
+        "3 independent axes with small volume": [(1.0, 0.0, 0.0), (1.0, 8e-4, 0.0), (1.0, 0.0, 8e-4)],
+        "3 left-handed axes": [(1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0)],
+    }
+    for name, axes in cases.items():
+        with test.subTest(case=name):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+            j = builder.add_joint_d6(parent=-1, child=child, linear_axes=[cfg(axis=axis) for axis in axes])
+            builder.add_articulation([j])
+            model = builder.finalize(
+                device=device, requires_grad=name in ("2 skew axes", "3 skew axes", "3 left-handed axes")
+            )
+            state = model.state()
+            q_vals = np.array([0.5, -0.4, 0.7][: len(axes)], dtype=np.float32)
+            qd_vals = np.array([0.9, -0.6, 0.3][: len(axes)], dtype=np.float32)
+            state.joint_q.assign(q_vals)
+            state.joint_qd.assign(qd_vals)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+            # Check FK independently so matching FK/IK errors cannot hide a regression.
+            basis = np.array(axes, dtype=np.float32)
+            basis /= np.linalg.norm(basis, axis=1, keepdims=True)
+            assert_np_equal(state.body_q.numpy()[child, :3], q_vals @ basis, tol=1e-6)
+            assert_np_equal(state.body_qd.numpy()[child, :3], qd_vals @ basis, tol=1e-6)
+
+            if name == "2 skew axes":
+                # Off-plane motion also contributes to the derivative with respect to the axes.
+                state.body_q.assign([[0.3, -0.7, 0.45, 0.0, 0.0, 0.0, 1.0]])
+                q_vals = np.array([0.825, -0.875], dtype=np.float32)
+
+            q_ik = wp.zeros_like(model.joint_q)
+            qd_ik = wp.zeros_like(model.joint_qd)
+            if model.requires_grad:
+                with wp.Tape() as tape:
+                    newton.eval_ik(model, state, q_ik, qd_ik)
+                seed = np.zeros(len(axes), dtype=np.float32)
+                seed[0] = 1.0
+                tape.backward(grads={q_ik: wp.array(seed, dtype=float, device=device)})
+                A = model.joint_axis.numpy().T.astype(np.float64)
+                position = state.body_q.numpy()[child, :3]
+                coords = np.linalg.lstsq(A, position, rcond=None)[0]
+                dual = np.linalg.pinv(A)
+                body_grad = dual.T @ seed
+                expected = np.outer(dual @ body_grad, position - A @ coords) - np.outer(coords, body_grad)
+                assert_np_equal(model.joint_axis.grad.numpy(), expected, tol=1e-6)
+            else:
+                newton.eval_ik(model, state, q_ik, qd_ik)
+            # Nearly parallel axes amplify rounding errors in the recovered coefficients.
+            ik_tol = 1e-4 if name == "2 nearly parallel axes" else 1e-6
+            assert_np_equal(q_ik.numpy(), q_vals, tol=ik_tol)
+            assert_np_equal(qd_ik.numpy(), qd_vals, tol=ik_tol)
+
+
+def test_ik_d6_linear_normal(test, device):
+    """Reject normal motion through nearly parallel slides and differentiate their coordinate solve."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+    cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
+    axes = [(1.0, 1.0, 1.0), (1.000003, 0.999997, 1.0)]
+    j = builder.add_joint_d6(-1, child, linear_axes=[cfg(axis=axis) for axis in axes])
+    builder.add_articulation([j])
+    model = builder.finalize(device=device, requires_grad=True)
+    state = model.state()
+    state.body_q.assign([[0.5, 0.5, -1.0, 0.0, 0.0, 0.0, 1.0]])
+    state.body_qd.assign([[0.5, 0.5, -1.0, 0.0, 0.0, 0.0]])
+    with wp.Tape() as tape:
+        newton.eval_ik(model, state, state.joint_q, state.joint_qd)
+
+    basis = model.joint_axis.numpy().T.astype(np.float64)
+    # Float32 input and orthogonalization errors are amplified by the basis condition number.
+    tol = np.finfo(np.float32).eps * np.linalg.cond(basis)
+    assert_np_equal(state.joint_q.numpy(), np.zeros(2), tol=tol)
+    assert_np_equal(state.joint_qd.numpy(), np.zeros(2), tol=tol)
+    assert_np_equal(basis @ state.joint_q.numpy(), np.zeros(3), tol=1e-6)
+    assert_np_equal(basis @ state.joint_qd.numpy(), np.zeros(3), tol=1e-6)
+    tape.backward(
+        grads={
+            state.joint_q: wp.array([1.0, 0.0], dtype=float, device=device),
+            state.joint_qd: wp.array([0.0, 1.0], dtype=float, device=device),
+        }
+    )
+    dual = np.linalg.pinv(basis)
+    for actual, expected in (
+        (state.body_q.grad.numpy()[child, :3], dual[0]),
+        (state.body_qd.grad.numpy()[child, :3], dual[1]),
+    ):
+        # Cancellation in small components is measured against the norm of the full derivative.
+        test.assertLessEqual(np.linalg.norm(actual - expected), 4 * np.finfo(np.float32).eps * np.linalg.norm(expected))
+
+
+def test_ik_d6_dependent_linear_axes(test, device):
+    """Recover motion through independent axes and zero redundant D6 linear coordinates."""
+    cfg = newton.ModelBuilder.JointDofConfig.create_unlimited
+    x, y = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+    cases = {
+        "parallel": ([x, x], 1),
+        "repeated": ([x, y, x], 2),
+        "early duplicate": ([x, x, y], 1),
+        "coplanar": ([x, y, (0.6, 0.8, 0.0)], 2),
+        "coplanar nearly parallel": ([(5.0, 6.0, 0.02), (5.0, 6.0, -0.02), (0.0, 0.0, 1.0)], 1),
+    }
+    for name, (axes, redundant) in cases.items():
+        with test.subTest(case=name):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+            j = builder.add_joint_d6(parent=-1, child=child, linear_axes=[cfg(axis=axis) for axis in axes])
+            builder.add_articulation([j])
+            model = builder.finalize(device=device)
+            state = model.state()
+            state.joint_q.assign(np.array([0.5, -0.4, 0.7][: len(axes)], dtype=np.float32))
+            state.joint_qd.assign(np.array([0.9, -0.6, 0.3][: len(axes)], dtype=np.float32))
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+            q_ik = wp.zeros_like(model.joint_q)
+            qd_ik = wp.zeros_like(model.joint_qd)
+            newton.eval_ik(model, state, q_ik, qd_ik)
+            q_result, qd_result = q_ik.numpy(), qd_ik.numpy()
+            basis = model.joint_axis.numpy()
+            assert_np_equal(q_result @ basis, state.body_q.numpy()[child, :3], tol=1e-6)
+            assert_np_equal(qd_result @ basis, state.body_qd.numpy()[child, :3], tol=1e-6)
+            test.assertEqual(float(q_result[redundant]), 0.0)
+            test.assertEqual(float(qd_result[redundant]), 0.0)
+            test.assertTrue(np.isfinite(q_result).all())
+            test.assertTrue(np.isfinite(qd_result).all())
+
+            if name == "coplanar nearly parallel":
+                normal = np.array([-basis[0, 1], basis[0, 0], 0.0], dtype=np.float32)
+                state.body_qd.assign([[*normal, 0.0, 0.0, 0.0]])
+                newton.eval_ik(model, state, q_ik, qd_ik)
+                assert_np_equal(qd_ik.numpy() @ basis, np.zeros(3), tol=1e-6)
+                assert_np_equal(qd_ik.numpy(), np.zeros(3), tol=5e-5)
+
+
 devices = get_test_devices()
 
 
@@ -1196,6 +1377,13 @@ add_function_test(
     devices=devices,
 )
 
+
+add_function_test(TestSimKinematics, "test_fk_d6_angular_axes", test_fk_d6_angular_axes, devices=devices)
+add_function_test(TestSimKinematics, "test_fk_ik_d6_linear_axes", test_fk_ik_d6_linear_axes, devices=devices)
+add_function_test(TestSimKinematics, "test_ik_d6_linear_normal", test_ik_d6_linear_normal, devices=devices)
+add_function_test(
+    TestSimKinematics, "test_ik_d6_dependent_linear_axes", test_ik_d6_dependent_linear_axes, devices=devices
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
