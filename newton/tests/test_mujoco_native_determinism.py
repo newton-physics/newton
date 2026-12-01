@@ -234,8 +234,10 @@ def test_newton_contact_row_bound(test, device):
     # MuJoCo contacts touch one chain at most: its 6 free and 3 hinge DOFs.
     test.assertEqual(SolverMuJoCo(model, jacobian="sparse").mjw_model.max_efc_J_rownnz, 9)
     # A Newton contact between the chain tips touches all 18 DOFs.
-    solver = SolverMuJoCo(model, use_mujoco_contacts=False, jacobian="sparse")
+    solver = SolverMuJoCo(model, use_mujoco_contacts=False, jacobian="sparse", njmax=50)
     test.assertEqual(solver.mjw_model.max_efc_J_rownnz, 18)
+    # The default sparse Jacobian capacity fits a full set of such rows.
+    test.assertGreaterEqual(solver.mjw_data.njmax_nnz, 50 * 18)
 
 
 def test_native_rollout(test, device, use_mujoco_contacts=True):
