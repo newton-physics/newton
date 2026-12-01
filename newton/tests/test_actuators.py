@@ -2896,11 +2896,7 @@ class TestMotorDC(unittest.TestCase):
                     for k in range(3):
                         actuator.step(state, controls[k], dt=0.01)
                         supply.step(
-                            controls[k].actuator_supply_current,
-                            controls[k + 1].actuator_supply_voltage,
-                            supply_states[k],
-                            supply_states[k + 1],
-                            dt=0.01,
+                            controls[k], supply_states[k], supply_states[k + 1], dt=0.01, next_control=controls[k + 1]
                         )
                 tape.backward(grads={controls[2].joint_f: wp.ones_like(controls[2].joint_f)})
                 np.testing.assert_allclose(controls[2].joint_f.numpy(), [4.0625], rtol=1e-6)
@@ -2921,11 +2917,17 @@ class TestMotorDC(unittest.TestCase):
             loads=wp.array([0], dtype=wp.int32, device=device),
         )
         states = [supply.state() for _ in range(3)]
-        voltages = [wp.zeros(1, dtype=float, device=device, requires_grad=True) for _ in range(2)]
+        controls = [
+            {
+                "actuator_supply_current": wp.full(1, current, dtype=float, device=device),
+                "actuator_supply_voltage": wp.zeros(1, dtype=float, device=device, requires_grad=True),
+            }
+            for current in (2.0, 4.0, 0.0)
+        ]
         with wp.Tape() as tape:
-            for k, current in enumerate((2.0, 4.0)):
-                load_current = wp.full(1, current, dtype=float, device=device)
-                supply.step(load_current, voltages[k], states[k], states[k + 1], dt=0.01)
+            for k in range(2):
+                supply.step(controls[k], states[k], states[k + 1], dt=0.01, next_control=controls[k + 1])
+        voltages = [c["actuator_supply_voltage"] for c in controls[1:]]
         tape.backward(grads={v: wp.ones(1, dtype=float, device=device) for v in voltages})
         np.testing.assert_allclose([v.numpy()[0] for v in voltages], [8.0, 6.0])
         np.testing.assert_allclose(supply.resistance.grad.numpy(), [-6.0], rtol=1e-6)
@@ -3058,16 +3060,14 @@ class TestMotorDC(unittest.TestCase):
             applied = np.zeros(model.joint_dof_count)
             np.add.at(applied, dof, kt * current)
             np.testing.assert_allclose(control.joint_f.numpy(), applied, rtol=1e-4)
-            sources.step(control.actuator_supply_current, control.actuator_supply_voltage, *supply_states, dt=dt)
+            sources.step(control, *supply_states, dt=dt)
             supply_states.reverse()
             drawn = np.bincount(source, duty * current, minlength=4)
             np.testing.assert_allclose(supply_states[0].current.numpy(), drawn, rtol=1e-4, atol=1e-6)
             if step == 0:
                 self.assertTrue(0.0 < drawn[0] < duty[0] * current[0] and drawn[1] < 0.0)
 
-        sources.reset(
-            control.actuator_supply_voltage, supply_states[0], world_mask=wp.array([True, False, False], dtype=wp.bool)
-        )
+        sources.reset(control, supply_states[0], world_mask=wp.array([True, False, False], dtype=wp.bool))
         expected = np.where(np.arange(4) < 2, nominal, nominal - source_resistance * drawn)
         np.testing.assert_allclose(supply_states[0].voltage.numpy(), expected, rtol=1e-5)
         np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), expected[source], rtol=1e-5)
@@ -3113,16 +3113,17 @@ class TestPowerSupply(unittest.TestCase):
                 np.testing.assert_allclose(supply.bus_time_constant.numpy(), [0.5])
                 states = [supply.state(), supply.state()]
                 current, voltage = wp.full(1, 2.0, dtype=float), wp.zeros(1, dtype=float)
-                supply.reset(voltage, states[0])
+                control = {"actuator_supply_current": current, "actuator_supply_voltage": voltage}
+                supply.reset(control, states[0])
                 np.testing.assert_allclose(voltage.numpy(), [10.0])
                 for k in range(1, 4):
-                    supply.step(current, voltage, *states, dt=dt)
+                    supply.step(control, *states, dt=dt)
                     states.reverse()
                     expected = 8.0 + 2.0 * math.exp(-k * dt / 0.5)
                     np.testing.assert_allclose(voltage.numpy(), [expected], rtol=1e-6)
                 current.fill_(-2.0)
                 for _ in range(200):
-                    supply.step(current, voltage, *states, dt=dt)
+                    supply.step(control, *states, dt=dt)
                     states.reverse()
                 np.testing.assert_allclose(voltage.numpy(), [12.0], rtol=1e-5)
 
@@ -3151,11 +3152,15 @@ class TestPowerSupply(unittest.TestCase):
                 )
                 np.testing.assert_allclose(battery.capacity.numpy(), [3600.0])
                 states = [battery.state(), battery.state()]
-                load_current, voltage = wp.full(1, current, dtype=float), wp.zeros(1, dtype=float)
-                battery.reset(voltage, states[0])
+                voltage = wp.zeros(1, dtype=float)
+                control = {
+                    "actuator_supply_current": wp.full(1, current, dtype=float),
+                    "actuator_supply_voltage": voltage,
+                }
+                battery.reset(control, states[0])
                 np.testing.assert_allclose(voltage.numpy(), 6.0 * _cell_ocv(0.8), rtol=1e-6)
                 for k in range(1, 6):
-                    battery.step(load_current, voltage, *states, dt=dt)
+                    battery.step(control, *states, dt=dt)
                     states.reverse()
                     state_of_charge = 0.8 - k * current * dt / 3600.0
                     polarization = 0.024 * current * (1.0 - math.exp(-k * dt / tau))
@@ -3191,7 +3196,8 @@ class TestPowerSupply(unittest.TestCase):
                 states = [packs.state(), packs.state()]
                 current = wp.array([-10.0, -10.0, 10.0, -10.0, 10.0], dtype=float)
                 voltage = wp.zeros(5, dtype=float)
-                packs.step(current, voltage, *states, dt=1.0)
+                control = {"actuator_supply_current": current, "actuator_supply_voltage": voltage}
+                packs.step(control, *states, dt=1.0)
                 cutoffs = [
                     PowerSupplyBase.CUTOFF_NONE,
                     PowerSupplyBase.CUTOFF_NONE,
@@ -3206,12 +3212,12 @@ class TestPowerSupply(unittest.TestCase):
                 np.testing.assert_allclose(voltage.numpy(), expected, rtol=1e-6)
 
                 current.zero_()
-                packs.step(current, voltage, states[1], states[0], dt=1.0)
+                packs.step(control, states[1], states[0], dt=1.0)
                 np.testing.assert_array_equal(states[0].cutoff.numpy(), cutoffs)
                 np.testing.assert_allclose(voltage.numpy()[2:], 0.0)
 
                 mask = wp.array([False, False, False, True, False, False], dtype=wp.bool)
-                packs.reset(voltage, states[0], world_mask=mask)
+                packs.reset(control, states[0], world_mask=mask)
                 np.testing.assert_array_equal(states[0].cutoff.numpy(), [0, 0, 1, 0, 3])
                 np.testing.assert_allclose(states[0].state_of_charge.numpy()[3], 0.5)
                 np.testing.assert_allclose(voltage.numpy()[2:], [0.0, 6.0 * _cell_ocv(0.5), 0.0], rtol=1e-6)
@@ -3269,7 +3275,7 @@ class TestPowerSupply(unittest.TestCase):
             control.joint_f.zero_()
             for actuator in model.actuators:
                 actuator.step(state, control, dt=0.01)
-            battery.step(control.actuator_supply_current, control.actuator_supply_voltage, *supply_states, dt=0.01)
+            battery.step(control, *supply_states, dt=0.01)
             supply_states.reverse()
         self.assertTrue(np.all(supply_states[0].state_of_charge.numpy() < [0.9, 1.0, 0.9, 1.0]))
         self.assertTrue(np.all(control.actuator_supply_voltage.numpy() < full))

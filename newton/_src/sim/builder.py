@@ -17860,7 +17860,7 @@ class ModelBuilder:
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)
 
             for supply in m.power_supplies:
-                supply.reset(m.actuator_supply_voltage, supply.state())
+                supply.reset(m, supply.state())
 
             m.bvh_build_shapes(
                 m,

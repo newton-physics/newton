@@ -11,6 +11,7 @@ import warp as wp
 
 from ...core.reset import normalize_reset_world_mask
 from ...core.types import Devicelike
+from ..actuator import _require_array
 
 
 @wp.func
@@ -279,24 +280,27 @@ class PowerSupplyBase:
 
     def step(
         self,
-        load_current: wp.array[float],
-        load_voltage: wp.array[float],
+        sim_control: Any,
         current_state: PowerSupplyBase.State,
         next_state: PowerSupplyBase.State,
         dt: float,
+        *,
+        next_control: Any | None = None,
     ) -> None:
         """Advance the supplies by *dt* and publish their new voltage to their loads.
 
-        Call once per step, after the actuators have stepped.
+        Reads ``actuator_supply_current`` from *sim_control* and writes
+        ``actuator_supply_voltage`` to *next_control*. Call once per step,
+        after the actuators have stepped.
 
         Args:
-            load_current: Current each load draws [A], negative while it
-                regenerates, e.g. ``control.actuator_supply_current``.
-            load_voltage: Supply voltage of each load [V], written, e.g.
-                ``control.actuator_supply_voltage``.
+            sim_control: Object carrying ``actuator_supply_current``, e.g.
+                :class:`~newton.Control`.
             current_state: State at the start of the step.
             next_state: State to write; must not be *current_state*.
             dt: Timestep [s].
+            next_control: Object carrying ``actuator_supply_voltage`` for the
+                next step. ``None`` writes it to *sim_control*.
         """
         name = type(self).__name__
         if dt is None:
@@ -305,6 +309,8 @@ class PowerSupplyBase:
             raise ValueError(f"{name}.step() requires current_state and next_state; create them with state()")
         if next_state is current_state:
             raise ValueError(f"{name}.step() requires two distinct states")
+        load_current = _require_array(sim_control, "actuator_supply_current")
+        load_voltage = _require_array(sim_control if next_control is None else next_control, "actuator_supply_voltage")
         terminal_voltage = self._terminal_voltage
         if self.requires_grad or load_current.requires_grad:
             # A fresh array per step keeps the values recorded on a tape.
@@ -335,7 +341,7 @@ class PowerSupplyBase:
 
     def reset(
         self,
-        load_voltage: wp.array[float],
+        sim_control: Any,
         state: PowerSupplyBase.State,
         *,
         world_mask: wp.array[wp.bool] | None = None,
@@ -343,8 +349,8 @@ class PowerSupplyBase:
         """Restore the initial condition of the selected supplies and publish their voltage.
 
         Args:
-            load_voltage: Supply voltage of each load [V], written for the
-                loads of the selected supplies.
+            sim_control: Object carrying ``actuator_supply_voltage``, written
+                for the loads of the selected supplies, e.g. :class:`~newton.Control`.
             state: State to reset, i.e. the *current_state* of the next :meth:`step`.
             world_mask: Optional boolean mask of shape ``(world_count + 1,)``
                 specifying which worlds to reset. Entries before the last select
@@ -369,7 +375,7 @@ class PowerSupplyBase:
             _reset_load_voltage,
             dim=self.num_power_supplies,
             inputs=[*selection, self.load_start, self.loads, state.voltage],
-            outputs=[load_voltage],
+            outputs=[_require_array(sim_control, "actuator_supply_voltage")],
             device=self.device,
         )
 

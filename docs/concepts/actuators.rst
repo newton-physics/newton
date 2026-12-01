@@ -190,9 +190,7 @@ This loop also applies when :meth:`~newton.ModelBuilder.add_usd` populated
            actuator.step(state_0, control, act_state, next_act_state, dt=dt)
        act_states, next_act_states = next_act_states, act_states
        for supply, supply_state, next_supply_state in zip(model.power_supplies, supply_states, next_supply_states):
-           supply.step(
-               control.actuator_supply_current, control.actuator_supply_voltage, supply_state, next_supply_state, dt
-           )
+           supply.step(control, supply_state, next_supply_state, dt)
        supply_states, next_supply_states = next_supply_states, supply_states
        # Apply the computed effort and advance physics.
        solver.step(state_0, state_1, control, None, dt)
@@ -792,13 +790,7 @@ pass.  Neural-network drives support one step per tape.
            for i, actuator in enumerate(model.actuators):
                actuator.step(states[k], controls[k], act_states[k][i], act_states[k + 1][i], dt=dt)
            for i, supply in enumerate(model.power_supplies):
-               supply.step(
-                   controls[k].actuator_supply_current,
-                   controls[k + 1].actuator_supply_voltage,
-                   supply_states[k][i],
-                   supply_states[k + 1][i],
-                   dt,
-               )
+               supply.step(controls[k], supply_states[k][i], supply_states[k + 1][i], dt, next_control=controls[k + 1])
            solver.step(states[k], states[k + 1], controls[k], None, dt)
 
 Each step then allocates fresh intermediate buffers, so capturing such steps in
@@ -910,8 +902,8 @@ models subclass :class:`PowerSupplyBase`:
 
 See the class documentation for the model equations.
 
-A power supply reads one array and writes one array, each with one entry per
-actuator of the model
+A power supply reads one array of ``Control`` and writes another, each with
+one entry per actuator of the model
 (:attr:`Model.AttributeFrequency.ACTUATOR <newton.Model.AttributeFrequency.ACTUATOR>`):
 
 * input ``control.actuator_supply_current``: the current each motor draws
@@ -919,7 +911,7 @@ actuator of the model
   negative while the motor regenerates;
 * output ``control.actuator_supply_voltage``: the supply voltage of each
   motor, read by the motor in the next :meth:`Actuator.step`.  With one
-  ``Control`` per step, pass the array of the next step's ``Control``.
+  ``Control`` per step, pass the next step's as ``next_control``.
 
 The motors and the supplies form an explicit loop: a motor computes its current
 from the voltage of the previous step, and :meth:`PowerSupplyBase.step` turns
@@ -1035,9 +1027,7 @@ DC source:
        for actuator in model.actuators:
            actuator.step(state_0, control, dt=dt)
        for supply, supply_state, next_supply_state in zip(model.power_supplies, supply_states, next_supply_states):
-           supply.step(
-               control.actuator_supply_current, control.actuator_supply_voltage, supply_state, next_supply_state, dt
-           )
+           supply.step(control, supply_state, next_supply_state, dt)
        supply_states, next_supply_states = next_supply_states, supply_states
        solver.step(state_0, state_1, control, None, dt)
        state_0, state_1 = state_1, state_0
