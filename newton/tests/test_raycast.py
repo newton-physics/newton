@@ -103,18 +103,23 @@ def kernel_test_box_normal(
 
 
 def test_ray_intersect_box_edge_normal(test: TestRaycast, device: str):
-    """Verify ray-box edge hits return a unit face normal."""
+    """Verify ray-box edge hits return the normal of one adjacent entry face."""
     out_t = wp.zeros(1, dtype=float, device=device)
     out_n = wp.zeros(1, dtype=wp.vec3, device=device)
     size = wp.vec3(0.30, 0.24, 0.04)
-    # Ray that hits a box edge; previously returned a zero normal.
+    # Ray that hits the edge shared by the -y and +z faces; previously returned a zero normal.
     origin = wp.vec3(5.050293260982222, -1.8969020617206513, 7.960762088902726)
     direction = wp.vec3(-0.530973067765775, 0.17350523356487588, -0.8294356727516604)
     wp.launch(kernel_test_box_normal, dim=1, inputs=[out_t, out_n, origin, direction, size], device=device)
     t = out_t.numpy()[0]
     n = out_n.numpy()[0]
     test.assertGreaterEqual(t, 0.0)
-    test.assertAlmostEqual(float(np.linalg.norm(n)), 1.0, delta=1e-5)
+    # The ray travels in +y and -z, so it enters through the -y or +z face.
+    expected_normals = (np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0]))
+    test.assertTrue(
+        any(np.allclose(n, expected, atol=1e-5) for expected in expected_normals),
+        f"Expected a -y or +z face normal at the box edge, got {n}",
+    )
 
 
 def test_ray_intersect_box(test: TestRaycast, device: str):
