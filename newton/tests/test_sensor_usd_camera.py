@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import math
 import unittest
 
@@ -12,11 +13,12 @@ from newton.sensors import SensorCamera
 from newton.tests.unittest_utils import requires
 
 try:
-    from pxr import Gf, Usd, UsdGeom
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
 except ImportError:
     Gf = None
     Usd = None
     UsdGeom = None
+    UsdPhysics = None
 
 
 def _make_sensor(up_axis: newton.Axis = newton.Axis.Z) -> SensorCamera:
@@ -115,16 +117,25 @@ class TestSensorCameraRays(unittest.TestCase):
 
     @requires("pxr.Usd")
     def test_usd_camera_transform_keeps_view_and_up_under_mirrored_parent(self):
+        """Keep the authored view and up axes under a mirrored parent, both in the camera helper and
+        in ``add_usd`` for world-fixed and body-mounted cameras.
+
+        World-fixed cameras are imported with a non-trivial ``xform``. The mounted body lies far from the
+        origin, where float32 world poses would round away the mount offset."""
         sensor = _make_sensor(up_axis=newton.Axis.Z)
-        for parent_scale in ((-1.0, 1.0, 1.0), (-1.0, -1.0, -1.0), (1.0, 1.0, -1.0)):
-            with self.subTest(parent_scale=parent_scale):
+        for parent_scale, mounted in itertools.product(
+            ((-1.0, 1.0, 1.0), (-1.0, -1.0, -1.0), (1.0, 1.0, -1.0)), (False, True)
+        ):
+            with self.subTest(parent_scale=parent_scale, mounted=mounted):
                 stage = Usd.Stage.CreateInMemory()
                 UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
                 parent = UsdGeom.Xform.Define(stage, "/World/Parent")
-                parent.AddTranslateOp().Set(Gf.Vec3d(0.5, -1.0, 2.0))
+                parent.AddTranslateOp().Set(Gf.Vec3d(1.0e6 if mounted else 0.5, -1.0, 2.0))
                 parent.AddScaleOp().Set(Gf.Vec3d(*parent_scale))
+                if mounted:
+                    UsdPhysics.RigidBodyAPI.Apply(parent.GetPrim())
                 camera = UsdGeom.Camera.Define(stage, "/World/Parent/Camera")
-                camera.AddTranslateOp().Set(Gf.Vec3d(1.0, 2.0, 3.0))
+                camera.AddTranslateOp().Set(Gf.Vec3d(0.03, 2.0, 3.0))
                 camera.AddRotateXYZOp().Set(Gf.Vec3f(20.0, 30.0, 40.0))
 
                 world = camera.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
@@ -135,13 +146,35 @@ class TestSensorCameraRays(unittest.TestCase):
                 expected_up /= np.linalg.norm(expected_up)
                 expected_pos = np.array(world.ExtractTranslation())
 
-                got = sensor.compute_camera_transforms_usd(camera).numpy()[0]
-                q = wp.quat(*got[3:].tolist())
-                view = np.array(wp.quat_rotate(q, wp.vec3(0.0, 0.0, -1.0)))
-                up = np.array(wp.quat_rotate(q, wp.vec3(0.0, 1.0, 0.0)))
-                np.testing.assert_allclose(got[:3], expected_pos, atol=1e-5)
-                np.testing.assert_allclose(view, expected_view, atol=1e-5)
-                np.testing.assert_allclose(up, expected_up, atol=1e-5)
+                # The mounted body keeps an identity import xform so its distant position stays exact in float32.
+                xform = wp.transform_identity()
+                if not mounted:
+                    xform = wp.transform((1.0, -2.0, 0.5), wp.quat_rpy(0.2, -0.3, 0.4))
+                builder = newton.ModelBuilder()
+                builder.add_usd(stage, xform=xform)
+                imported = wp.transform(*builder.camera_transform[0])
+                if mounted:
+                    self.assertEqual(builder.camera_body[0], 0)
+                    # Compose with the body pose in float64 to keep the offset from the distant body.
+                    body = builder.body_q[0]
+                    poses = [
+                        (
+                            np.asarray(body.p, dtype=np.float64) + np.asarray(wp.quat_rotate(body.q, imported.p)),
+                            body.q * imported.q,
+                        )
+                    ]
+                else:
+                    self.assertEqual(builder.camera_body[0], -1)
+                    got = sensor.compute_camera_transforms_usd(camera).numpy()[0]
+                    # Undo the import xform to compare the imported pose in USD world space.
+                    imported = wp.transform_inverse(xform) * imported
+                    poses = [(got[:3], wp.quat(*got[3:].tolist())), (np.asarray(imported.p), imported.q)]
+                for pos, q in poses:
+                    view = np.array(wp.quat_rotate(q, wp.vec3(0.0, 0.0, -1.0)))
+                    up = np.array(wp.quat_rotate(q, wp.vec3(0.0, 1.0, 0.0)))
+                    np.testing.assert_allclose(pos, expected_pos, rtol=0.0, atol=1e-5)
+                    np.testing.assert_allclose(view, expected_view, atol=1e-5)
+                    np.testing.assert_allclose(up, expected_up, atol=1e-5)
 
     def test_opencv_fisheye_zero_distortion(self):
         got = SensorCamera.compute_camera_rays_fisheye_opencv(
