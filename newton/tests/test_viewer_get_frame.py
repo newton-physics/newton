@@ -530,6 +530,14 @@ class TestViewerGLGetFrame(unittest.TestCase):
             self.assertIsNotNone(box._local_size)
             self.assertIsNone(box._host_triangles)
 
+            # Scaling the clipped ground down frees the mesh's host copy.
+            mesh = viewer.objects["/test/quad"]
+            self.assertIsNotNone(mesh._host_triangles)
+            log_ground([(0.0, 0.0, 0.0)], 1.0)
+            render()
+            self.assertFalse(ground._camera_clip.active)
+            self.assertIsNone(mesh._host_triangles)
+
             # A small mesh measured once is not read back again when its points change.
             with mock.patch.object(
                 opengl.MeshGL,

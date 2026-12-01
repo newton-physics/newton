@@ -364,6 +364,9 @@ class _CameraClip:
         if triangles is None:
             if self.active:
                 _bind_vertex_buffers(vao, mesh.vbo, mesh.ebo, mesh.vertex_byte_size)
+                # Free the host copy once this object stops clipping. Another
+                # object that still clips the mesh reads it back once more.
+                mesh.release_host_triangles()
             self.reset()
             return
 
@@ -668,6 +671,11 @@ class MeshGL:
             self._host_triangles = (vertices, triangles.astype(np.int64), self._local_size)
             self._host_triangles_version = self.version
         return self._host_triangles
+
+    def release_host_triangles(self):
+        """Free the host copy of the mesh, keeping only its triangle size."""
+        self._host_triangles = None
+        self._host_triangles_version = -1
 
     def _read_positions_and_triangles(self):
         host = self.vertices[: self.num_points].numpy()
