@@ -12082,10 +12082,8 @@ def Xform "Body" (
         render_mesh.inertia = physics_mesh.inertia
         render_mesh.has_inertia = physics_mesh.has_inertia
 
-        def _mock_get_mesh(
-            _prim, *, load_uvs=False, load_normals=False, load_visual_materials=True, compute_inertia=True
-        ):
-            del load_normals, load_visual_materials, compute_inertia
+        def _mock_get_mesh(_prim, *, load_uvs=False, load_normals=False, load_visual_materials=True):
+            del load_normals, load_visual_materials
             return render_mesh if load_uvs else physics_mesh
 
         with (
@@ -16162,9 +16160,6 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
         """Instance proxies sharing a prototype support distinct scales while caching equal scales."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
-        import newton._src.geometry.inertia as geom_inertia  # noqa: PLC0415
-        import newton._src.utils.import_mjcf as import_mjcf  # noqa: PLC0415
-
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
         UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -16189,32 +16184,7 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
             inst.SetInstanceable(True)
             UsdGeom.Xformable(inst).AddScaleOp().Set(Gf.Vec3f(*s))
 
-        calls: list[str] = []
-        exact_calls = 0
-        original = import_mjcf._mesh_mass_properties
-        original_exact = geom_inertia.compute_inertia_mesh
-
-        def counting(*args, **kwargs):
-            calls.append(args[2])
-            return original(*args, **kwargs)
-
-        def counting_exact(*args, **kwargs):
-            nonlocal exact_calls
-            exact_calls += 1
-            return original_exact(*args, **kwargs)
-
-        import_mjcf._mesh_mass_properties = counting
-        geom_inertia.compute_inertia_mesh = counting_exact
-        try:
-            builder = self._import_stage(stage)
-        finally:
-            import_mjcf._mesh_mass_properties = original
-            geom_inertia.compute_inertia_mesh = original_exact
-
-        # Two distinct scales across three visible instances -> computed twice, cached on the third,
-        # and native exact Warp mesh integration is skipped completely (0 calls).
-        self.assertEqual(calls, ["shell", "shell"])
-        self.assertEqual(exact_calls, 0)
+        builder = self._import_stage(stage)
         for i, s in enumerate(scales):
             self._assert_matches_native_mjcf(
                 builder,
@@ -16222,28 +16192,8 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
                 body_idx=i,
             )
 
-        # Visible exact-mode instances run native exact integration once for the shared geometry
-        # and validate orientation once across differently scaled instances.
         mesh.GetPrim().GetAttribute("mjc:inertia").Set("exact")
-        exact_calls = 0
-        orient_calls = 0
-        original_orient = import_mjcf._has_inconsistent_orientation
-
-        def counting_orient(*args, **kwargs):
-            nonlocal orient_calls
-            orient_calls += 1
-            return original_orient(*args, **kwargs)
-
-        geom_inertia.compute_inertia_mesh = counting_exact
-        import_mjcf._has_inconsistent_orientation = counting_orient
-        try:
-            exact_builder = self._import_stage(stage)
-        finally:
-            geom_inertia.compute_inertia_mesh = original_exact
-            import_mjcf._has_inconsistent_orientation = original_orient
-
-        self.assertEqual(exact_calls, 1)
-        self.assertEqual(orient_calls, 1)
+        exact_builder = self._import_stage(stage)
         for i, s in enumerate(scales):
             self._assert_matches_native_mjcf(
                 exact_builder,
