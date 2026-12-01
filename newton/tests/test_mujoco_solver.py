@@ -4287,7 +4287,9 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
             for local_idx, shape_idx in enumerate(world_shape_indices):
                 initial_solmix[shape_idx] = 0.4 + local_idx * 0.2 + world_idx * 0.05
         model.mujoco.geom_solmix.assign(wp.array(initial_solmix, dtype=wp.float32, device=model.device))
-        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
+        # MuJoCo 4.1 removed per-geom solmix, so non-default values only warn.
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "geom_solmix"):
+            solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
         np.testing.assert_array_equal(model.mujoco.geom_group.numpy(), [1, 3, 1, 3])
         np.testing.assert_array_equal(model.mujoco.geom_priority.numpy(), [1, 0, 1, 0])
         np.testing.assert_array_equal(solver.mjw_model.geom_group.numpy(), [1, 3])
@@ -4315,29 +4317,6 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
                             places=5,
                             msg=f"Initial geom_solimp[{i}] mismatch for shape {shape_idx} in world {world_idx}, geom {geom_idx}",
                         )
-            self.assertGreater(tested_count, 0, "Should have tested at least one shape")
-
-        with self.subTest(property="solmix", phase="conversion"):
-            to_newton_shape_index = solver.mjc_geom_to_newton_shape.numpy()
-            num_geoms = solver.mj_model.ngeom
-            geom_solmix = solver.mjw_model.geom_solmix.numpy()
-            tested_count = 0
-            for world_idx in range(model.world_count):
-                for geom_idx in range(num_geoms):
-                    shape_idx = to_newton_shape_index[world_idx, geom_idx]
-                    if shape_idx < 0:
-                        continue
-
-                    tested_count += 1
-                    expected_solmix = initial_solmix[shape_idx]
-                    actual_solmix = geom_solmix[world_idx, geom_idx]
-
-                    self.assertAlmostEqual(
-                        float(actual_solmix),
-                        expected_solmix,
-                        places=5,
-                        msg=f"Initial geom_solmix mismatch for shape {shape_idx} in world {world_idx}, geom {geom_idx}",
-                    )
             self.assertGreater(tested_count, 0, "Should have tested at least one shape")
 
         with self.subTest(property="solimp", phase="update"):
@@ -4371,31 +4350,6 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
                             places=5,
                             msg=f"Updated geom_solimp[{i}] mismatch for shape {shape_idx} in world {world_idx}",
                         )
-
-        with self.subTest(property="solmix", phase="update"):
-            updated_solmix = np.zeros(model.shape_count, dtype=np.float32)
-            for world_idx in range(model.world_count):
-                world_shape_indices = np.where(shape_world == world_idx)[0]
-                for local_idx, shape_idx in enumerate(world_shape_indices):
-                    updated_solmix[shape_idx] = 0.7 + local_idx * 0.03 + world_idx * 0.06
-            model.mujoco.geom_solmix.assign(wp.array(updated_solmix, dtype=wp.float32, device=model.device))
-            solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
-            updated_geom_solmix = solver.mjw_model.geom_solmix.numpy()
-            for world_idx in range(model.world_count):
-                for geom_idx in range(num_geoms):
-                    shape_idx = to_newton_shape_index[world_idx, geom_idx]
-                    if shape_idx < 0:
-                        continue
-
-                    expected_solmix = updated_solmix[shape_idx]
-                    actual_solmix = updated_geom_solmix[world_idx, geom_idx]
-
-                    self.assertAlmostEqual(
-                        float(actual_solmix),
-                        expected_solmix,
-                        places=5,
-                        msg=f"Updated geom_solmix mismatch for shape {shape_idx} in world {world_idx}",
-                    )
 
     @requires(*MUJOCO_MODULES)
     def test_geom_margin_and_gap_from_shape_properties(self):
@@ -6025,17 +5979,12 @@ class TestMuJoCoSolverContactKf(unittest.TestCase):
     def test_kf_sets_contact_solreffriction(self):
         """Verify positive kf sets the mixed contact solreffriction."""
         model, solver = self._make_sphere_scene(kf_sphere=800.0, kf_plane=200.0)
-        contact_owners = []
-        for solmix in ((1.0, 1.0), (5e-16, 0.0)):
-            with self.subTest(solmix=solmix):
-                solver.mjw_model.geom_solmix.assign(np.array([solmix], dtype=np.float32))
-                nacon, contact_owner, _ = self._step_and_read_solreffriction(model, solver)
-                contact_owners.append(contact_owner)
-                solreffriction = solver.mjw_data.contact.solreffriction.numpy()[:nacon]
-                expected = self._expected_solreffriction(solver, nacon, kf_pair=500.0)
-                for i in range(nacon):
-                    self.assertAlmostEqual(float(solreffriction[i][0]) / expected[i], 1.0, places=5)
-                    self.assertEqual(float(solreffriction[i][1]), 1.0)
+        nacon, _, _ = self._step_and_read_solreffriction(model, solver)
+        solreffriction = solver.mjw_data.contact.solreffriction.numpy()[:nacon]
+        expected = self._expected_solreffriction(solver, nacon, kf_pair=500.0)
+        for i in range(nacon):
+            self.assertAlmostEqual(float(solreffriction[i][0]) / expected[i], 1.0, places=5)
+            self.assertEqual(float(solreffriction[i][1]), 1.0)
 
     def test_kf_zero_mixes_with_positive_value(self):
         """Verify zero kf participates in the usual contact-material mixing."""
@@ -10518,6 +10467,8 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
             "shape_material_kh",
             "shape_material_mu_static",
             "shape_material_restitution",
+            # Deprecated; MuJoCo 4.1 removed per-geom solmix.
+            "mujoco:geom_solmix",
             # Particles, particle-body attachments, and Newton tendons are not converted.
             "particle_mass",
             "particle_inv_mass",
@@ -15602,7 +15553,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
     def test_force_space_contact_solref_heterogeneous_mix(self):
         """Heterogeneous ke/kd: the override must blend per-shape values via ``contact_params`` ``mix``.
 
-        ``mix`` reproduces MuJoCo's solmix/priority weighting, so the
+        ``mix`` reproduces MuJoCo's priority weighting, so the
         force-space override has to reuse it; otherwise heterogeneous
         materials would combine inconsistently with friction/solimp.
         """
@@ -15627,8 +15578,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self._run_to_first_contact(model, solver)
 
         actual_solref = solver.mjw_data.contact.solref.numpy()[0]
-        # Per MuJoCo's solmix rule with equal priority and unit solmix on both
-        # shapes, ``mix == 0.5`` exactly. Recover the mixed ke/kd, then assert
+        # MuJoCo averages the parameters of equal-priority shapes, so
+        # ``mix == 0.5`` exactly. Recover the mixed ke/kd, then assert
         # ``contact.solref`` equals the ``convert_solref`` conversion of the
         # blended pair.
         mix_ke = 0.5 * ke_a + 0.5 * ke_b

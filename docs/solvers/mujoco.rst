@@ -587,8 +587,8 @@ operates at its maximum impedance ``dmax``. Very large ``kf`` saturates at
 MuJoCo's refsafe stability bound, where the reference time constant is clamped
 to twice the timestep.
 
-The two shapes' ``kf`` values combine with the usual priority/``solmix``
-weighting. A resolved ``kf = 0`` makes the contact frictionless
+The two shapes' ``kf`` values combine with the usual priority weighting:
+the higher-priority shape wins, and equal priorities average. A resolved ``kf = 0`` makes the contact frictionless
 (``condim = 1``), removing its sliding, torsional, and rolling friction rows.
 If a positive ``kf`` cannot produce a positive, finite inverse-weight
 denominator, ``solreffriction`` remains unset and MuJoCo inherits the normal

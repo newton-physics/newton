@@ -131,10 +131,8 @@ def write_contact(
 
 @wp.func
 def contact_params(
-    mj_minval: float,
     geom_condim: wp.array[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_friction: wp.array2d[wp.vec3],
@@ -163,12 +161,8 @@ def contact_params(
         condim = condim2
         resolved_friction = geom_friction[worldid, g2]
     else:
-        solmix1 = geom_solmix[worldid, g1]
-        solmix2 = geom_solmix[worldid, g2]
-        mix = safe_div(solmix1, solmix1 + solmix2)
-        mix = wp.where((solmix1 < mj_minval) and (solmix2 < mj_minval), 0.5, mix)
-        mix = wp.where((solmix1 < mj_minval) and (solmix2 >= mj_minval), 0.0, mix)
-        mix = wp.where((solmix1 >= mj_minval) and (solmix2 < mj_minval), 1.0, mix)
+        # MuJoCo 4.1 averages equal-priority parameters (option solmix="average").
+        mix = 0.5
         condim = wp.max(condim1, condim2)
         resolved_friction = wp.max(geom_friction[worldid, g1], geom_friction[worldid, g2])
 
@@ -506,7 +500,6 @@ def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) ->
 # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
 @wp.kernel(module="unique", module_options={"fast_math": True})
 def convert_newton_contacts_to_mjwarp_kernel(
-    mj_minval: float,
     body_q: wp.array[wp.transform],
     shape_body: wp.array[int],
     body_flags: wp.array[int],
@@ -517,7 +510,6 @@ def convert_newton_contacts_to_mjwarp_kernel(
     body_invweight0: wp.array2d[wp.vec2],
     geom_condim: wp.array[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_friction: wp.array2d[wp.vec3],
@@ -688,10 +680,8 @@ def convert_newton_contacts_to_mjwarp_kernel(
             worldid = body_b // bodies_per_world
 
         margin, _gap, condim, friction, solref, solreffriction, solimp, mix = contact_params(
-            mj_minval,
             geom_condim,
             geom_priority,
-            geom_solmix,
             geom_solref,
             geom_solimp,
             geom_friction,
@@ -1565,7 +1555,6 @@ def create_convert_mjw_contacts_to_newton_kernel():
         mj_geom_bodyid: wp.array[int],
         mj_xpos: wp.array2d[wp.vec3],
         mj_xquat: wp.array2d[wp.quatf],
-        njmax: int,
         newton_to_mjw: wp.array[wp.int32],
         mj_xipos: wp.array2d[wp.vec3],
         # outputs
@@ -1645,7 +1634,6 @@ def create_convert_mjw_contacts_to_newton_kernel():
                 mj_contact_efc_address,
                 mj_contact_adhesion,
                 mj_efc_force,
-                njmax,
                 mj_nacon,
                 world,
                 contact_idx,
@@ -2614,7 +2602,6 @@ def update_geom_properties_kernel(
     shape_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     shape_geom_solimp: wp.array[vec5],
-    shape_geom_solmix: wp.array[float],
     shape_mjc_solref: wp.array[wp.vec2f],
     shape_mjc_solref_mode: wp.array[wp.int32],
     shape_margin: wp.array[float],
@@ -2626,7 +2613,6 @@ def update_geom_properties_kernel(
     geom_pos: wp.array2d[wp.vec3f],
     geom_quat: wp.array2d[wp.quatf],
     geom_solimp: wp.array2d[vec5],
-    geom_solmix: wp.array2d[float],
     geom_gap: wp.array2d[float],
     geom_margin: wp.array2d[float],
     geom_aabb: wp.array3d[wp.vec3f],
@@ -2677,10 +2663,6 @@ def update_geom_properties_kernel(
     # update geom_solimp from custom attribute
     if shape_geom_solimp:
         geom_solimp[world, geom_idx] = shape_geom_solimp[shape_idx]
-
-    # update geom_solmix from custom attribute
-    if shape_geom_solmix:
-        geom_solmix[world, geom_idx] = shape_geom_solmix[shape_idx]
 
     geom_gap[world, geom_idx] = shape_gap[shape_idx]
     geom_margin[world, geom_idx] = shape_margin[shape_idx]

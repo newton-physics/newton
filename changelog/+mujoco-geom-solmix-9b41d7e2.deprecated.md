@@ -1,0 +1,1 @@
+Deprecate the `mujoco:geom_solmix` custom attribute. MuJoCo 4.1 removed per-geom `solmix`, so `SolverMuJoCo` now ignores it, warns when a model sets a value other than 1.0, and averages the `solref` and `solimp` of contacts between shapes of equal `mujoco:geom_priority`. To let one shape's contact parameters win, give it a higher `mujoco:geom_priority` instead.
