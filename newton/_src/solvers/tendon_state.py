@@ -322,6 +322,7 @@ class TendonStateMixin:
             self.tendon_segment_attachment_l = None
             self.tendon_segment_attachment_r = None
             self._tendon_extension_start = None
+            self._tendon_other_rates = None
             self.tendon_segment_length = None
             self.tendon_segment_attachment_l_local = None
             self.tendon_segment_attachment_r_local = None
@@ -354,6 +355,7 @@ class TendonStateMixin:
             self.tendon_segment_attachment_l = wp.zeros(model.tendon_segment_count, dtype=wp.vec3)
             self.tendon_segment_attachment_r = wp.zeros(model.tendon_segment_count, dtype=wp.vec3)
             self._tendon_extension_start = wp.zeros(model.tendon_segment_count, dtype=float)
+            self._tendon_other_rates = wp.zeros(model.tendon_segment_count, dtype=wp.vec2)
             self.tendon_segment_length = wp.zeros(model.tendon_segment_count, dtype=float)
             self.tendon_segment_attachment_l_local = wp.zeros(model.tendon_segment_count, dtype=wp.vec3)
             self.tendon_segment_attachment_r_local = wp.zeros(model.tendon_segment_count, dtype=wp.vec3)
@@ -812,6 +814,7 @@ class TendonStateMixin:
                 self.tendon_segment_route_rest_length,
                 self.tendon_segment_stretch,
                 self._tendon_extension_start,
+                self._tendon_other_rates,
                 self.tendon_segment_damping_tension,
                 self.tendon_segment_active,
                 self.tendon_segment_active_guide_l,

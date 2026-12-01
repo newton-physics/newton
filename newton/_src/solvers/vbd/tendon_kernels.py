@@ -6,6 +6,7 @@ import warp as wp
 from ...sim.tendon import TendonGuideType
 from ..tendon_kernels import (
     tendon_body_pose,
+    tendon_damping_bounds,
     tendon_damping_tangent,
     tendon_damping_tension,
     tendon_material_tension,
@@ -94,6 +95,7 @@ def update_tendon_segment_diagnostics(
     seg_active_compliance: wp.array[float],
     seg_active_damping: wp.array[float],
     extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_active: wp.array[int],
     seg_active_guide_l: wp.array[int],
     seg_active_guide_r: wp.array[int],
@@ -130,7 +132,10 @@ def update_tendon_segment_diagnostics(
     seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], compliance)
     damping = seg_active_damping[seg]
     seg_damping_tension[seg] = tendon_damping_tension(
-        length - seg_rest_length[seg], extension_start[seg], damping * length_rate, damping / dt
+        length - seg_rest_length[seg],
+        extension_start[seg],
+        tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
+        damping / dt,
     )
 
 
@@ -151,6 +156,7 @@ def _tendon_span_tension(
     seg_active_compliance: wp.array[float],
     seg_active_damping: wp.array[float],
     extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_active_guide_l: wp.array[int],
     seg_active_guide_r: wp.array[int],
 ) -> float:
@@ -185,7 +191,12 @@ def _tendon_span_tension(
     damping = seg_active_damping[seg]
     return wp.max(
         stiffness * stretch
-        + tendon_damping_tension(stretch, extension_start[seg], damping * length_rate, damping / dt),
+        + tendon_damping_tension(
+            stretch,
+            extension_start[seg],
+            tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
+            damping / dt,
+        ),
         0.0,
     )
 
@@ -209,6 +220,7 @@ def _rolling_spin_axis_component(
     seg_active_compliance: wp.array[float],
     seg_active_damping: wp.array[float],
     extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_active: wp.array[int],
     seg_active_guide_l: wp.array[int],
     seg_active_guide_r: wp.array[int],
@@ -263,6 +275,7 @@ def _rolling_spin_axis_component(
             seg_active_compliance,
             seg_active_damping,
             extension_start,
+            other_rates,
             seg_active_guide_l,
             seg_active_guide_r,
         )
@@ -309,6 +322,7 @@ def evaluate_tendon_force_hessians(
     seg_active_compliance: wp.array[float],
     seg_active_damping: wp.array[float],
     extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_active: wp.array[int],
     seg_active_guide_l: wp.array[int],
     seg_active_guide_r: wp.array[int],
@@ -370,14 +384,19 @@ def evaluate_tendon_force_hessians(
         damping = seg_active_damping[seg]
         stretch = length - rest_length
         tension = stiffness * stretch + tendon_damping_tension(
-            stretch, extension_start[seg], damping * length_rate, damping / dt
+            stretch,
+            extension_start[seg],
+            tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
+            damping / dt,
         )
         tension = wp.max(tension, 0.0)
 
         if tension <= 0.0:
             continue
 
-        tangent_damping = tendon_damping_tangent(stretch, extension_start[seg], length_rate, damping)
+        tangent_damping = tendon_damping_tangent(
+            stretch, extension_start[seg], length_rate, other_rates[seg], dt, damping
+        )
         if body_l == body_r:
             # Both endpoints ride this body: the endpoint forces and their base
             # torques cancel exactly, but the rolling spin corrections are
@@ -401,6 +420,7 @@ def evaluate_tendon_force_hessians(
                 seg_active_compliance,
                 seg_active_damping,
                 extension_start,
+                other_rates,
                 seg_active,
                 seg_active_guide_l,
                 seg_active_guide_r,
@@ -428,6 +448,7 @@ def evaluate_tendon_force_hessians(
                 seg_active_compliance,
                 seg_active_damping,
                 extension_start,
+                other_rates,
                 seg_active,
                 seg_active_guide_l,
                 seg_active_guide_r,
@@ -479,6 +500,7 @@ def evaluate_tendon_force_hessians(
                 seg_active_compliance,
                 seg_active_damping,
                 extension_start,
+                other_rates,
                 seg_active,
                 seg_active_guide_l,
                 seg_active_guide_r,

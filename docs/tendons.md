@@ -169,10 +169,13 @@ The solver-owned arrays `tendon_segment_material_tension` and
 `tendon_segment_damping_tension` report the constitutive and signed damping
 components after a step. The instantaneous unilateral axial tension is
 `max(material_tension + damping_tension, 0)`. A slack segment transmits no force.
-Damping resists the change in positive elongation during the substep, up to
-the rate supplied by the segment's endpoint motion. Motion spent taking up
-slack or feeding cable through a guide does not stretch the segment. Shortening
-a taut segment can reduce its tension to zero.
+Damping resists changes in a segment’s positive elongation. Pulling one end can
+stretch material between two fixed guides as cable slides through them. Identical
+taut segments in series through frictionless guides share the elongation rate
+equally. Translating cable without stretching it adds no damping.
+The solver limits the damping stroke to the lengthening or shortening supplied
+by body motion between successive anchors. With the route held still, material
+redistribution alone adds no damping.
 VBD does not solve XPBD multipliers, so
 `tendon_segment_lambda` is zero on the VBD path.
 

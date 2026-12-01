@@ -13,6 +13,7 @@ import warp as wp
 from ...sim.tendon import TendonGuideType
 from ..tendon_kernels import (
     tendon_body_pose,
+    tendon_damping_bounds,
     tendon_damping_tangent,
     tendon_damping_tension,
     tendon_material_tension,
@@ -35,6 +36,7 @@ def update_tendon_diagnostics(
     seg_compliance: wp.array[float],
     seg_damping: wp.array[float],
     extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_active: wp.array[int],
     seg_active_guide_l: wp.array[int],
     seg_active_guide_r: wp.array[int],
@@ -70,7 +72,10 @@ def update_tendon_diagnostics(
     )
     damping = seg_damping[seg]
     seg_damping_tension[seg] = tendon_damping_tension(
-        length - seg_rest_length[seg], extension_start[seg], damping * length_rate, damping / dt
+        length - seg_rest_length[seg],
+        extension_start[seg],
+        tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
+        damping / dt,
     )
 
 
@@ -92,6 +97,7 @@ def solve_tendon_stretch(
     seg_compliance: wp.array[float],
     seg_damping: wp.array[float],
     extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_lambda: wp.array[float],
     seg_delta_lambda: wp.array[float],
     seg_active: wp.array[int],
@@ -222,8 +228,10 @@ def solve_tendon_stretch(
 
     lambda_prev = seg_lambda[seg]
     alpha = compliance * compliance_lambda_scale
-    gamma = compliance * tendon_damping_tangent(err, extension_start[seg], derr, damping)
-    viscous = tendon_damping_tension(err, extension_start[seg], damping * derr, damping / dt)
+    gamma = compliance * tendon_damping_tangent(err, extension_start[seg], derr, other_rates[seg], dt, damping)
+    viscous = tendon_damping_tension(
+        err, extension_start[seg], tendon_damping_bounds(damping * derr, damping, other_rates[seg]), damping / dt
+    )
     d_lambda = -(err + alpha * lambda_prev + compliance * viscous)
     linear_denom = (dt + gamma) * denom + compliance / dt
     if linear_denom > 0.0:
