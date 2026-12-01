@@ -191,6 +191,9 @@ CAMERA_CLIP_TRIANGLE_SIZE = 1.0e4
 # size of the pieces grows with their distance from the camera.
 CAMERA_CLIP_HALF_SIZE = 256.0
 _CAMERA_CLIP_MAX_HALF_SIZE = 1.0e8
+# The camera may move this far from the center of the boxes before they are
+# rebuilt; a quarter of the innermost half size keeps nearby pieces small.
+_CAMERA_CLIP_RECENTER_DISTANCE = 0.25 * CAMERA_CLIP_HALF_SIZE
 # Rings overlap the next smaller ring by this fraction of its half size, so
 # rounding at the T-junctions where rings meet cannot open hairline cracks.
 _CAMERA_CLIP_RING_OVERLAP = 1.0e-3
@@ -244,6 +247,10 @@ def _clip_polygon(polygon, source_edges, axis, sign, bound):
     """
     distance = sign * (polygon[:, axis] - bound)
     inside = distance <= 0.0
+    # A polygon that lies on a lower face belongs to the neighboring box whose
+    # upper face that is, so a surface on a shared face is kept exactly once.
+    if sign < 0.0 and not distance.any():
+        return polygon[:0], source_edges[:0]
     if inside.all():
         return polygon, source_edges
     if not inside.any():
@@ -381,12 +388,12 @@ class _CameraClip:
 
         camera_pos = np.asarray(camera_pos, dtype=np.float64)
         key = (mesh.version, xform.tobytes(), float(reach), transparent)
-        # While the camera stays within a quarter of the innermost half size of
-        # the center, every ring still keeps the pieces near the camera small.
+        # While the camera stays within the recenter distance of the center, the
+        # pieces near it stay small and the padded boxes still reach the frustum.
         if (
             self.active
             and key == self._key
-            and np.max(np.abs(camera_pos - self._center)) <= 0.25 * CAMERA_CLIP_HALF_SIZE
+            and np.max(np.abs(camera_pos - self._center)) <= _CAMERA_CLIP_RECENTER_DISTANCE
         ):
             return
 
@@ -394,7 +401,11 @@ class _CameraClip:
         self._center = camera_pos
         vertices, indices, _ = triangles
         clipped_vertices, clipped_triangles, clipped_lines = _clip_triangles_to_boxes(
-            vertices, indices, xform, _camera_clip_boxes(camera_pos, reach, overlap=not transparent)
+            vertices,
+            indices,
+            xform,
+            # Pad the reach by the distance the camera may move before the next re-clip.
+            _camera_clip_boxes(camera_pos, reach + _CAMERA_CLIP_RECENTER_DISTANCE, overlap=not transparent),
         )
         # Store the line indices after the triangles so the edge overlay and
         # wireframe mode can draw only the source mesh's edges.

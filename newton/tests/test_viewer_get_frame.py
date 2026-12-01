@@ -69,6 +69,20 @@ def _make_headless_viewer_gl_or_skip(test: unittest.TestCase, *, width: int = 64
         raise
 
 
+def _skip_on_software_renderer(test: unittest.TestCase) -> None:
+    """Skip a pixel comparison on a software OpenGL renderer.
+
+    Apple's software renderer, which hosted macOS CI runners use, drops ground
+    triangles that pass behind the camera, even 32 m quads, so its frames do
+    not show what the viewer draws.
+    """
+    from pyglet import gl
+
+    renderer = ctypes.cast(gl.glGetString(gl.GL_RENDERER), ctypes.c_char_p).value.decode()
+    if "software" in renderer.lower():
+        test.skipTest(f"{renderer} drops triangles that pass behind the camera")
+
+
 def _make_box_model(device: wp.DeviceLike):
     builder = newton.ModelBuilder()
     body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
@@ -246,6 +260,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
         viewer = _make_headless_viewer_gl_or_skip(self, width=400, height=300)
 
         try:
+            _skip_on_software_renderer(self)
             viewer.renderer.draw_sky = False
             viewer.renderer.sky_upper = (0.0, 0.0, 0.0)
             viewer.renderer.sky_lower = (0.0, 0.0, 0.0)
@@ -351,6 +366,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
         viewer = _make_headless_viewer_gl_or_skip(self, width=160, height=120)
 
         try:
+            _skip_on_software_renderer(self)
             device = viewer.device
             renderer = viewer.renderer
             renderer.draw_sky = False
@@ -537,11 +553,14 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 render()
             self.assertTrue(ground._camera_clip.active)
             self.assertFalse(boxes.call_args.kwargs["overlap"])
-            # The boxes reach the far corners of the view frustum.
+            # The boxes reach the far corners of the view frustum, padded by the
+            # distance the camera may move before the next re-clip.
             camera = viewer.camera
             tan_half_fov = np.tan(np.radians(camera.fov) / 2.0)
             corner = camera.far * np.sqrt(1.0 + tan_half_fov**2 * ((camera.width / camera.height) ** 2 + 1.0))
-            self.assertAlmostEqual(boxes.call_args.args[1], corner, delta=1.0e-6 * corner)
+            self.assertAlmostEqual(
+                boxes.call_args.args[1], corner + opengl._CAMERA_CLIP_RECENTER_DISTANCE, delta=1.0e-6 * corner
+            )
 
             # Meshes that never need clipping keep only their triangle size on the host.
             viewer.log_geo("/test/box", newton.GeoType.BOX, (0.5, 0.5, 0.5), 0.0, True)
@@ -1063,17 +1082,19 @@ class TestCameraClip(unittest.TestCase):
     def test_clip_boxes_without_overlap_cover_the_ground_once(self):
         """Tile the ground exactly once for transparent surfaces and with a small overlap otherwise."""
         xform = np.diag([2.0e8, 2.0e8, 1.0, 1.0])
-        areas = {}
-        for overlap in (False, True):
-            boxes = opengl._camera_clip_boxes(np.array((0.0, 0.0, 1.0)), 2000.0, overlap=overlap)
-            vertices, indices, _ = opengl._clip_triangles_to_boxes(self.vertices, self.triangles, xform, boxes)
-            corners = vertices[indices.reshape(-1, 3), :2].astype(np.float64) * 2.0e8
-            edges = corners[:, 1:] - corners[:, :1]
-            cross = edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0]
-            areas[overlap] = 0.5 * np.abs(cross).sum()
+        # At 256 m the ground lies exactly on faces that neighboring boxes share.
+        for height in (1.0, 256.0):
+            areas = {}
+            for overlap in (False, True):
+                boxes = opengl._camera_clip_boxes(np.array((0.0, 0.0, height)), 2000.0, overlap=overlap)
+                vertices, indices, _ = opengl._clip_triangles_to_boxes(self.vertices, self.triangles, xform, boxes)
+                corners = vertices[indices.reshape(-1, 3), :2].astype(np.float64) * 2.0e8
+                edges = corners[:, 1:] - corners[:, :1]
+                cross = edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0]
+                areas[overlap] = 0.5 * np.abs(cross).sum()
 
-        self.assertAlmostEqual(areas[False] / 4096.0**2, 1.0, places=5)
-        self.assertGreater(areas[True] / 4096.0**2, 1.0 + 1.0e-5)
+            self.assertAlmostEqual(areas[False] / 4096.0**2, 1.0, places=5, msg=f"camera at {height} m")
+            self.assertGreater(areas[True] / 4096.0**2, 1.0 + 1.0e-5, msg=f"camera at {height} m")
 
     def test_clip_keeps_only_source_edges(self):
         """Report the source diagonal inside the box but none of the edges that clipping adds."""
