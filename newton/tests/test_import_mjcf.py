@@ -161,7 +161,7 @@ class TestImportMjcfBasic(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_camera_pixel_intrinsics_take_precedence(self):
-        """Use pixel-valued intrinsics over length-valued ones, inline or from a default class, as MuJoCo does."""
+        """Use pixel-valued intrinsics over length-valued or empty ones, inline or from a default class, like MuJoCo."""
         mjcf = """
 <mujoco>
     <default>
@@ -173,6 +173,9 @@ class TestImportMjcfBasic(unittest.TestCase):
                 focalpixel="100 300" principal="0.001 0.002" principalpixel="10 20"/>
         <camera name="inherited" class="length" focalpixel="100 300" principalpixel="10 20"/>
         <camera name="mixed" focal="0.02 0.02" focalpixel="100 0" principal="0.001 0.002"/>
+        <camera name="empty_focal" focal="" focalpixel="100 300"/>
+        <camera name="empty_principal" focal="0.02 0.02" principal="" principalpixel="10 20"/>
+        <camera name="only_empty_principal" focal="0.02 0.02" principal=""/>
     </worldbody>
 </mujoco>
 """

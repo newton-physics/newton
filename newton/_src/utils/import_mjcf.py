@@ -2418,9 +2418,13 @@ def parse_mjcf(
             sensorsize = np.array(camera_attrib.get("sensorsize", "0 0").split(), dtype=float)
             if len(sensorsize) >= 2 and sensorsize[0] > 0.0 and sensorsize[1] > 0.0:
                 pitch = sensorsize[:2] / np.array(resolution, dtype=float) if resolution is not None else None
+                # Missing components, as in an empty attribute, are zero.
+                pairs = {}
+                for attr in ("focal", "focalpixel", "principal", "principalpixel"):
+                    values = np.array(camera_attrib.get(attr, "").split(), dtype=float)[:2]
+                    pairs[attr] = np.pad(values, (0, 2 - len(values)))
                 # MuJoCo takes each pixel-valued component that is nonzero over its length-valued twin.
-                focal = np.array(camera_attrib.get("focal", "0 0").split(), dtype=float)[:2]
-                focal_pixel = np.array(camera_attrib.get("focalpixel", "0 0").split(), dtype=float)[:2]
+                focal, focal_pixel = pairs["focal"], pairs["focalpixel"]
                 if np.any(focal_pixel != 0.0):
                     if pitch is None:
                         logger.warning(
@@ -2428,12 +2432,11 @@ def parse_mjcf(
                         )
                     else:
                         focal = np.where(focal_pixel != 0.0, focal_pixel * pitch, focal)
-                if len(focal) < 2 or focal[0] <= 0.0 or focal[1] <= 0.0:
+                if focal[0] <= 0.0 or focal[1] <= 0.0:
                     fovy = float(camera_attrib.get("fovy", 45.0))
                     fy = 0.5 * sensorsize[1] / np.tan(0.5 * np.radians(fovy))
                     focal = np.array([fy, fy])
-                principal = np.array(camera_attrib.get("principal", "0 0").split(), dtype=float)[:2]
-                principal_pixel = np.array(camera_attrib.get("principalpixel", "0 0").split(), dtype=float)[:2]
+                principal, principal_pixel = pairs["principal"], pairs["principalpixel"]
                 if np.any(principal_pixel != 0.0):
                     if pitch is None:
                         logger.warning(
