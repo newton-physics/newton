@@ -47,7 +47,6 @@ try:
         bench_mujoco,
         bench_quadruped_xpbd,
         bench_selection,
-        bench_sensor_camera,
     )
 
     _DEFERRED_WORKLOAD_MODULES_AFTER_METRIC_IMPORT = {name: name in sys.modules for name in _DEFERRED_WORKLOAD_MODULES}
@@ -669,7 +668,6 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "simulation.bench_mujoco.FastAllegro.track_p95_step_time",
             "simulation.bench_mujoco.FastAllegro.track_simulate",
             "simulation.bench_sensor_camera.FastSensorCamera.track_render_color_depth",
-            "simulation.bench_sensor_camera.FastSensorCamera.track_render_depth_only",
             "simulation.bench_sensor_camera.FastSensorCameraPixel.track_render_color_depth",
             "simulation.bench_inverse_dynamics.FastInverseDynamics.time_eval_inverse_dynamics_force",
         )
@@ -690,9 +688,6 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "setup.bench_model.KpiInitializeSolver.track_initialize_solver",
             "simulation.bench_teleop_mujoco.TeleopMuJoCo.track_frame_overrun_pct",
             "simulation.bench_teleop_mujoco.FastTeleopMuJoCo.track_mean_loop_ms",
-            "simulation.bench_sensor_camera.FastSensorCamera.track_render_color_only",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.track_render_color_only",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.track_render_depth_only",
             "simulation.bench_actuators.ActuatorG1.time_step",
         )
 
@@ -755,63 +750,6 @@ class TestSimulationBenchmarks(unittest.TestCase):
 
         self.assertEqual(pr_config, expected_pr_config)
         self.assertFalse((ROOT / "asv-pr.conf.json").exists())
-
-    def test_pr_camera_warmup_matches_selected_outputs(self):
-        """Limit camera outputs to the PR gate."""
-        prefix = "simulation.bench_sensor_camera.FastSensorCamera"
-        full = {
-            item["name"]: item for item in self._discover_benchmarks(pr_gate=False) if item["name"].startswith(prefix)
-        }
-        gated = {
-            item["name"]: item for item in self._discover_benchmarks(pr_gate=True) if item["name"].startswith(prefix)
-        }
-        self.assertEqual(len(full), 6)
-        self.assertEqual(
-            set(gated),
-            {
-                f"{prefix}.track_render_color_depth",
-                f"{prefix}.track_render_depth_only",
-                f"{prefix}Pixel.track_render_color_depth",
-            },
-        )
-
-        with patch.dict("os.environ", {"NEWTON_ASV_PR_GATE": "1"}):
-            self.assertFalse(bench_sensor_camera._pr_gate_skips_output(True, True, ((True, True),)))
-            self.assertTrue(bench_sensor_camera._pr_gate_skips_output(True, False, ((True, True),)))
-        with patch.dict("os.environ", {}, clear=True):
-            self.assertFalse(bench_sensor_camera._pr_gate_skips_output(True, False, ((True, True),)))
-
-        cases = (
-            (bench_sensor_camera.FastSensorCamera, ((True, True), (False, True))),
-            (bench_sensor_camera.FastSensorCameraPixel, ((True, True),)),
-        )
-        for benchmark_cls, expected_modes in cases:
-            with (
-                self.subTest(benchmark=benchmark_cls.__name__),
-                patch.dict("os.environ", {"NEWTON_ASV_PR_GATE": "1"}),
-                patch.object(bench_sensor_camera, "SceneRig") as rig_cls,
-                patch.object(bench_sensor_camera.wp, "synchronize"),
-            ):
-                rig = rig_cls.return_value
-                benchmark_cls().setup(64, 4096, 50)
-
-            self.assertEqual(
-                tuple((call.kwargs["color"], call.kwargs["depth"]) for call in rig.render.call_args_list),
-                expected_modes,
-            )
-
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            patch.object(bench_sensor_camera, "SceneRig") as rig_cls,
-            patch.object(bench_sensor_camera.wp, "synchronize"),
-        ):
-            rig = rig_cls.return_value
-            bench_sensor_camera.FastSensorCameraPixel().setup(64, 4096, 50)
-
-        self.assertEqual(
-            tuple((call.kwargs["color"], call.kwargs["depth"]) for call in rig.render.call_args_list),
-            ((True, True), (True, False), (False, True)),
-        )
 
     def test_anymal_short_horizon_validation(self):
         """Validate short-horizon ANYmal posture and forward progress."""
