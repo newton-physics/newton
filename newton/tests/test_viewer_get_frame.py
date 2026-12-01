@@ -405,7 +405,14 @@ class TestViewerGLGetFrame(unittest.TestCase):
             )
 
             grounds = ("/test/reference", "/test/huge_instance", "/test/huge_mesh")
-            cameras = (((8.0, -8.0, 6.0), (0.0, 0.0, 0.0)), ((0.0, -12.0, 1.2), (0.0, 10.0, 0.4)))
+            # The last camera stands on the diagonal of the 8 km square that a
+            # single clip box around it would produce; such a square shows
+            # shadow acne there on Apple's OpenGL.
+            cameras = (
+                ((8.0, -8.0, 6.0), (0.0, 0.0, 0.0)),
+                ((0.0, -12.0, 1.2), (0.0, 10.0, 0.4)),
+                ((0.0, 0.0, 2.0), (0.0, 6.0, 0.0)),
+            )
             for camera_pos, target in cameras:
                 frames = {}
                 for ground in grounds:
@@ -515,8 +522,6 @@ class TestViewerGLGetFrame(unittest.TestCase):
             render()
             self.assertTrue(ground._camera_clip.active)
             self.assertGreater(ground._camera_clip.num_indices, 0)
-            # The ground sits at z = 0.5, so the box reaches four times 5999.5 m.
-            self.assertAlmostEqual(ground._camera_clip._half_size, 4.0 * 5999.5)
 
             # Meshes that never need clipping keep only their triangle size on the host.
             viewer.log_geo("/test/box", newton.GeoType.BOX, (0.5, 0.5, 0.5), 0.0, True)
@@ -1003,6 +1008,29 @@ class TestCameraClip(unittest.TestCase):
         # The huge triangles still clip to the box, and only their shared diagonal is a source edge.
         self.assertEqual(len(indices), 3 + 4 * 3)
         self.assertEqual(len(lines), 6 + 2 * 2)
+
+    def test_clip_boxes_cover_the_reach_in_growing_rings(self):
+        """Cover the reach with a small box at the camera and rings of larger boxes around it."""
+        center = np.array((3.0, -2.0, 1.0))
+        boxes = opengl._camera_clip_boxes(center, 2000.0)
+        half_sizes = np.array([np.max(upper - lower) / 2.0 for lower, upper in boxes])
+
+        self.assertEqual(half_sizes[0], opengl.CAMERA_CLIP_HALF_SIZE)
+        self.assertEqual(len(boxes), 1 + 26 * 2)
+        lowers = np.array([lower for lower, _ in boxes])
+        uppers = np.array([upper for _, upper in boxes])
+        # Rings grow from 256 m to 1024 m, and the outermost one stops at 2048 m
+        # instead of overshooting the 2000 m reach to 4096 m.
+        np.testing.assert_allclose(lowers.min(axis=0), center - 2048.0)
+        np.testing.assert_allclose(uppers.max(axis=0), center + 2048.0)
+
+        rng = np.random.default_rng(0)
+        points = center + rng.uniform(-2000.0, 2000.0, size=(2000, 3))
+        covered = np.any(np.all((points[:, None] >= lowers) & (points[:, None] <= uppers), axis=-1), axis=1)
+        self.assertTrue(covered.all(), "some points within the reach are not covered")
+        # Pieces far from the camera may be larger than the pieces near it.
+        distance = np.array([np.max(np.maximum(lower - center, center - upper)) for lower, upper in boxes[1:]])
+        self.assertTrue(np.all(half_sizes[1:] <= 4.0 * np.maximum(distance, opengl.CAMERA_CLIP_HALF_SIZE)))
 
     def test_clip_keeps_only_source_edges(self):
         """Report the source diagonal inside the box but none of the edges that clipping adds."""

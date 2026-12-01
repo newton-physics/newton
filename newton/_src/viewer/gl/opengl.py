@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ctypes
+import itertools
 import logging
 import os
 import sys
@@ -183,13 +184,37 @@ def fill_line_vertex_data(
 # Some drivers (Apple's OpenGL over Metal) lose precision when rasterizing
 # triangles that are much larger than the view frustum: huge ground meshes
 # shadow themselves or drop out of the frame. Triangles larger than this are
-# replaced by their intersection with a box around the camera. Fog hides
-# everything beyond 200 m, so the cut edge is never visible.
+# replaced by their intersections with rings of boxes around the camera.
 CAMERA_CLIP_TRIANGLE_SIZE = 1.0e4
-# Smallest half size of the clip box. The box grows to four times the camera's
-# distance from the ground, so a high camera still sees ground below the horizon.
-CAMERA_CLIP_HALF_SIZE = 4.0e3
+# Half size of the innermost box. Pieces of up to 512 m near the camera render
+# without artifacts. Each ring of boxes around it is four times larger, so the
+# size of the pieces grows with their distance from the camera.
+CAMERA_CLIP_HALF_SIZE = 256.0
 _CAMERA_CLIP_MAX_HALF_SIZE = 1.0e8
+# Rings overlap the next smaller ring by this fraction of its half size, so
+# rounding at the T-junctions where rings meet cannot open hairline cracks.
+_CAMERA_CLIP_RING_OVERLAP = 1.0e-3
+
+
+def _camera_clip_boxes(center, reach):
+    """Return boxes around ``center`` that cover at least ``reach`` along each axis.
+
+    The first box is the innermost one. Each further ring of 26 boxes fills a
+    box four times larger, minus the previous one.
+    """
+    half_size = CAMERA_CLIP_HALF_SIZE
+    reach = min(reach, _CAMERA_CLIP_MAX_HALF_SIZE)
+    boxes = [(center - half_size, center + half_size)]
+    while half_size < reach:
+        inner = half_size * (1.0 - _CAMERA_CLIP_RING_OVERLAP)
+        # Stop the outermost ring at the reach instead of overshooting it.
+        half_size = min(4.0 * half_size, max(reach, 2.0 * half_size))
+        cuts = np.array((-half_size, -inner, inner, half_size))
+        for cell in itertools.product(range(3), repeat=3):
+            if cell != (1, 1, 1):
+                index = np.array(cell)
+                boxes.append((center + cuts[index], center + cuts[index + 1]))
+    return boxes
 
 
 def _bind_vertex_buffers(vao, vbo, ebo, stride):
@@ -231,46 +256,63 @@ def _clip_polygon(polygon, source_edges, axis, sign, bound):
     return np.array(clipped), np.array(clipped_edges)
 
 
-def _clip_triangles_to_box(vertices, triangles, xform, lower, upper):
-    """Clip local-space triangles to a world-space box.
+def _clip_triangles_to_boxes(vertices, triangles, xform, boxes):
+    """Clip local-space triangles to world-space boxes.
 
     Args:
         vertices: Local vertices as ``(n, 8)`` rows of position, normal and UV.
         triangles: Vertex indices with shape ``(m, 3)``.
         xform: Instance matrix in the column-major layout of the instance buffer.
-        lower: Lower world-space corner of the box.
-        upper: Upper world-space corner of the box.
+        boxes: ``(lower, upper)`` world-space corners of each box.
 
     Returns:
         Packed float32 vertices, uint32 triangle indices, and uint32 line
-        indices of the parts of the source edges that lie inside the box.
+        indices of the parts of the source edges that lie inside the boxes.
     """
     world = vertices[:, :3] @ xform[:3, :3] + xform[3, :3]
     corners = world[triangles]
     corner_min = corners.min(axis=1)
     corner_max = corners.max(axis=1)
-    overlapping = np.all(corner_max >= lower, axis=1) & np.all(corner_min <= upper, axis=1)
-    inside = np.all(corner_min >= lower, axis=1) & np.all(corner_max <= upper, axis=1)
-
-    # Copy triangles that lie fully inside the box with all their edges.
-    kept = triangles[inside]
-    out_vertices = [vertices[kept.reshape(-1)]]
-    out_triangles = [np.arange(3 * len(kept))]
-    out_lines = [(3 * np.arange(len(kept))[:, None] + np.array((0, 1, 1, 2, 2, 0))).reshape(-1)]
-    count = 3 * len(kept)
-    for triangle in triangles[overlapping & ~inside]:
-        # Clip in world space and carry the local attributes along.
-        polygon = np.concatenate((world[triangle], vertices[triangle]), axis=1)
-        source_edges = np.ones(3, dtype=bool)
-        for axis in range(3):
-            polygon, source_edges = _clip_polygon(polygon, source_edges, axis, 1.0, upper[axis])
-            polygon, source_edges = _clip_polygon(polygon, source_edges, axis, -1.0, lower[axis])
-        if len(polygon) < 3:
+    out_vertices = []
+    out_triangles = []
+    out_lines = []
+    count = 0
+    # Indices of the triangles that no box has fully contained yet.
+    remaining = np.arange(len(triangles))
+    for lower, upper in boxes:
+        low = corner_min[remaining]
+        high = corner_max[remaining]
+        overlapping = np.all(high >= lower, axis=1) & np.all(low <= upper, axis=1)
+        if not overlapping.any():
             continue
-        out_vertices.append(polygon[:, 3:])
-        out_triangles.append([(count, count + k, count + k + 1) for k in range(1, len(polygon) - 1)])
-        out_lines.append([(count + k, count + (k + 1) % len(polygon)) for k in range(len(polygon)) if source_edges[k]])
-        count += len(polygon)
+        inside = np.all(low >= lower, axis=1) & np.all(high <= upper, axis=1)
+
+        # Copy triangles that lie fully inside the box with all their edges, and
+        # skip them in later boxes.
+        kept = triangles[remaining[inside]]
+        out_vertices.append(vertices[kept.reshape(-1)])
+        out_triangles.append(count + np.arange(3 * len(kept)))
+        out_lines.append((count + 3 * np.arange(len(kept))[:, None] + np.array((0, 1, 1, 2, 2, 0))).reshape(-1))
+        count += 3 * len(kept)
+        crossing = remaining[overlapping & ~inside]
+        remaining = remaining[~inside]
+        for triangle in triangles[crossing]:
+            # Clip in world space and carry the local attributes along.
+            polygon = np.concatenate((world[triangle], vertices[triangle]), axis=1)
+            source_edges = np.ones(3, dtype=bool)
+            for axis in range(3):
+                polygon, source_edges = _clip_polygon(polygon, source_edges, axis, 1.0, upper[axis])
+                polygon, source_edges = _clip_polygon(polygon, source_edges, axis, -1.0, lower[axis])
+            if len(polygon) < 3:
+                continue
+            out_vertices.append(polygon[:, 3:])
+            out_triangles.append([(count, count + k, count + k + 1) for k in range(1, len(polygon) - 1)])
+            out_lines.append(
+                [(count + k, count + (k + 1) % len(polygon)) for k in range(len(polygon)) if source_edges[k]]
+            )
+            count += len(polygon)
+    if not out_vertices:
+        return np.zeros((0, 8), dtype=np.float32), np.zeros(0, dtype=np.uint32), np.zeros(0, dtype=np.uint32)
     return (
         np.ascontiguousarray(np.concatenate(out_vertices), dtype=np.float32),
         np.concatenate([np.asarray(t, dtype=np.uint32).reshape(-1) for t in out_triangles]),
@@ -278,16 +320,9 @@ def _clip_triangles_to_box(vertices, triangles, xform, lower, upper):
     )
 
 
-def _distance_to_triangle_planes(vertices, triangles, xform, point):
-    """Return the distance from ``point`` to the nearest plane through a triangle in world space."""
-    corners = (vertices[:, :3] @ xform[:3, :3] + xform[3, :3])[triangles]
-    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    lengths = np.linalg.norm(normals, axis=1)
-    valid = lengths > 0.0
-    if not valid.any():
-        return 0.0
-    offsets = np.einsum("ij,ij->i", normals[valid], point - corners[valid, 0])
-    return float(np.min(np.abs(offsets) / lengths[valid]))
+def _clip_triangles_to_box(vertices, triangles, xform, lower, upper):
+    """Clip local-space triangles to one world-space box; see :func:`_clip_triangles_to_boxes`."""
+    return _clip_triangles_to_boxes(vertices, triangles, xform, [(lower, upper)])
 
 
 class _CameraClip:
@@ -300,7 +335,6 @@ class _CameraClip:
         self.vbo = None
         self.ebo = None
         self._center = None
-        self._half_size = CAMERA_CLIP_HALF_SIZE
         self._key = None
 
     def destroy(self):
@@ -314,7 +348,7 @@ class _CameraClip:
         self.vbo = None
         self.ebo = None
 
-    def update(self, vao, mesh, xform, camera_pos):
+    def update(self, vao, mesh, xform, camera_pos, reach):
         """Refresh the clipped geometry bound to ``vao``.
 
         Args:
@@ -322,6 +356,7 @@ class _CameraClip:
             mesh: The :class:`MeshGL` whose triangles are clipped.
             xform: Instance matrix, or ``None`` to draw ``mesh`` unclipped.
             camera_pos: World-space camera position.
+            reach: Distance from the camera that the clipped geometry must cover.
         """
         triangles = None
         if xform is not None and mesh.is_huge(xform):
@@ -333,26 +368,22 @@ class _CameraClip:
             return
 
         camera_pos = np.asarray(camera_pos, dtype=np.float64)
-        key = (mesh.version, xform.tobytes())
-        # While the camera stays within a quarter of the half size of the box
-        # center, the box still covers the ground it sees.
-        if self.active and key == self._key and np.max(np.abs(camera_pos - self._center)) <= 0.25 * self._half_size:
+        key = (mesh.version, xform.tobytes(), float(reach))
+        # While the camera stays within a quarter of the innermost half size of
+        # the center, every ring still keeps the pieces near the camera small.
+        if (
+            self.active
+            and key == self._key
+            and np.max(np.abs(camera_pos - self._center)) <= 0.25 * CAMERA_CLIP_HALF_SIZE
+        ):
             return
 
         self._key = key
         self._center = camera_pos
         vertices, indices, _ = triangles
-        half_size = max(CAMERA_CLIP_HALF_SIZE, 4.0 * _distance_to_triangle_planes(vertices, indices, xform, camera_pos))
-        while True:
-            clipped_vertices, clipped_triangles, clipped_lines = _clip_triangles_to_box(
-                vertices, indices, xform, camera_pos - half_size, camera_pos + half_size
-            )
-            # A plane through a distant triangle can pass near the camera; grow
-            # the box until it reaches the mesh.
-            if len(clipped_triangles) > 0 or half_size >= _CAMERA_CLIP_MAX_HALF_SIZE:
-                break
-            half_size *= 4.0
-        self._half_size = half_size
+        clipped_vertices, clipped_triangles, clipped_lines = _clip_triangles_to_boxes(
+            vertices, indices, xform, _camera_clip_boxes(camera_pos, reach)
+        )
         # Store the line indices after the triangles so the edge overlay and
         # wireframe mode can draw only the source mesh's edges.
         clipped_indices = np.concatenate((clipped_triangles, clipped_lines))
@@ -651,10 +682,10 @@ class MeshGL:
             local_size[axis] = (np.maximum(np.maximum(a, b), c) - np.minimum(np.minimum(a, b), c)).max()
         self._local_size = local_size
 
-    def update_camera_clip(self, camera_pos):
-        """Clip huge triangles to a box around ``camera_pos`` before drawing."""
+    def update_camera_clip(self, camera_pos, reach):
+        """Clip huge triangles to boxes that reach ``reach`` around ``camera_pos`` before drawing."""
         xform = None if self.hidden else np.eye(4)
-        self._camera_clip.update(self.vao, self, xform, camera_pos)
+        self._camera_clip.update(self.vao, self, xform, camera_pos, reach)
 
     def recompute_normals(self):
         if self._points is None or self.indices is None:
@@ -1303,10 +1334,10 @@ class MeshInstancerGL:
         else:
             self._clip_xform = None
 
-    def update_camera_clip(self, camera_pos):
-        """Clip huge triangles to a box around ``camera_pos`` before drawing."""
+    def update_camera_clip(self, camera_pos, reach):
+        """Clip huge triangles to boxes that reach ``reach`` around ``camera_pos`` before drawing."""
         xform = None if self.hidden or self.active_instances != 1 else self._clip_xform
-        self._camera_clip.update(self.vao, self.mesh, xform, camera_pos)
+        self._camera_clip.update(self.vao, self.mesh, xform, camera_pos, reach)
 
     def _update_opacity_buffer(self, count: int, opacities: wp.array | None):
         gl = RendererGL.gl
@@ -1719,10 +1750,13 @@ class RendererGL:
             d = _sun_dirs.get(camera.up_axis, _sun_dirs[2])
             self._sun_direction = d / np.linalg.norm(d)
 
+        # Visible points lie within the far distance along the view direction,
+        # so twice that distance covers the frustum corners too.
+        clip_reach = 2.0 * self.camera.far
         for obj in objects.values():
             update_camera_clip = getattr(obj, "update_camera_clip", None)
             if update_camera_clip is not None:
-                update_camera_clip(self.camera.pos)
+                update_camera_clip(self.camera.pos, clip_reach)
 
         # Store matrices for other methods
         self._view_matrix = self.camera.get_view_matrix()
