@@ -3909,7 +3909,8 @@ def _entry_has_kinematic_particles(entry: SolverEntry) -> bool:
     flags = view.particle_flags.numpy()
     owned = np.ones(flags.shape[0], dtype=bool)
     owned[entry.particle_dynamics_disabled_local_indices.numpy()] = False
-    return bool(np.any(flags[owned] & int(ParticleFlags.KINEMATIC)))
+    kinematic = int(ParticleFlags.ACTIVE | ParticleFlags.KINEMATIC)
+    return bool(np.any((flags[owned] & kinematic) == kinematic))
 
 
 def _entry_control(view: ModelView) -> Control:
