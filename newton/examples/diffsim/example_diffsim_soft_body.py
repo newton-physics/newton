@@ -20,6 +20,8 @@ Runs:
 - `python -m newton.examples diffsim_soft_body`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 import warp.optim
@@ -28,6 +30,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -162,7 +166,7 @@ class Example:
         particle_mass = total_mass / num_particles
         particle_density = particle_mass / (cell_size**3)
         if self.verbose:
-            print(f"Particle density: {particle_density}")
+            logger.info("Particle density: %s", particle_density)
 
         # compute Lame parameters
         young_mod = 1.5 * 1e4
@@ -309,18 +313,22 @@ class Example:
         x = self.material_params.numpy().reshape(-1, 2)
         x_grad = self.material_params.grad.numpy().reshape(-1, 2)
 
-        print(f"Train iter: {self.train_iter} Loss: {self.loss.numpy()[0]}")
-
-        print(f"Pos error: {self.pos_error.numpy()[0]}")
-
-        print(
-            f"Max Mu: {np.max(x[:, 0])}, Min Mu: {np.min(x[:, 0])}, "
-            f"Max Lambda: {np.max(x[:, 1])}, Min Lambda: {np.min(x[:, 1])}"
-        )
-
-        print(
-            f"Max Mu Grad: {np.max(x_grad[:, 0])}, Min Mu Grad: {np.min(x_grad[:, 0])}, "
-            f"Max Lambda Grad: {np.max(x_grad[:, 1])}, Min Lambda Grad: {np.min(x_grad[:, 1])}"
+        logger.info(
+            "Train iter: %s Loss: %s\n"
+            "Pos error: %s\n"
+            "Max Mu: %s, Min Mu: %s, Max Lambda: %s, Min Lambda: %s\n"
+            "Max Mu Grad: %s, Min Mu Grad: %s, Max Lambda Grad: %s, Min Lambda Grad: %s",
+            self.train_iter,
+            self.loss.numpy()[0],
+            self.pos_error.numpy()[0],
+            np.max(x[:, 0]),
+            np.min(x[:, 0]),
+            np.max(x[:, 1]),
+            np.min(x[:, 1]),
+            np.max(x_grad[:, 0]),
+            np.min(x_grad[:, 0]),
+            np.max(x_grad[:, 1]),
+            np.min(x_grad[:, 1]),
         )
 
     def test_final(self):

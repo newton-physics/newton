@@ -23,6 +23,8 @@ Runs:
 - `python -m newton.examples sensor_contact`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -30,6 +32,8 @@ import newton
 import newton.examples
 from newton.sensors import SensorContact
 from newton.tests.unittest_utils import find_nonfinite_members
+
+logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -189,7 +193,7 @@ class Example:
             self.plates_touched[i] = True
             plate_label = self.model.shape_label[plate_shape]
             counterpart_label = self.model.shape_label[counterpart_shape]
-            print(f"Plate {plate_label} was touched by counterpart {counterpart_label}")
+            logger.info("Plate %s was touched by counterpart %s", plate_label, counterpart_label)
             self._set_shape_colors({plate_shape: self.shape_colors[counterpart_label]})
 
         self.flap_contact_sensor.update(self.contact_state, self.contacts, observables=self.solver_observables)
@@ -207,7 +211,7 @@ class Example:
         self.plates_touched = 2 * [False]
         self.viewer.log_scalar("Flap Contact Force", 0.0, clear=True)
 
-        print("Resetting")
+        logger.info("Resetting")
         # Restore initial joint positions and velocities in-place.
         self.state_0.joint_q.assign(self.initial_joint_q)
         self.state_0.joint_qd.assign(self.initial_joint_qd)

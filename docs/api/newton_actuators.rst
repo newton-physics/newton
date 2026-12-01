@@ -30,7 +30,6 @@ construction.
    ActuatorParsed
    BatteryBase
    BatteryConstantResistance
-   BatteryParsed
    ClampingBase
    ClampingCurrentDuty
    ClampingDCMotor
@@ -58,7 +57,6 @@ construction.
    :signatures: long
 
    parse_actuator_prim
-   parse_battery_prim
    register_actuator_component
 
 .. rubric:: Deprecated
