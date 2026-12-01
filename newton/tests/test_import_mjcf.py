@@ -166,7 +166,8 @@ class TestImportMjcfBasic(unittest.TestCase):
 <mujoco>
     <default>
         <camera sensorsize="0.04 0.03" resolution="640 480"/>
-        <default class="length"><camera focal="0.02 0.02" principal="0.001 0.002"/></default>
+        <default class="length"><camera focal="0.02 0.03" principal="0.001 0.002"/></default>
+        <default class="pixel"><camera focalpixel="100 300" principalpixel="10 20"/></default>
     </default>
     <worldbody>
         <camera name="both" sensorsize="0.04 0.03" resolution="640 480" focal="0.02 0.02"
@@ -176,6 +177,8 @@ class TestImportMjcfBasic(unittest.TestCase):
         <camera name="empty_focal" focal="" focalpixel="100 300"/>
         <camera name="empty_principal" focal="0.02 0.02" principal="" principalpixel="10 20"/>
         <camera name="only_empty_principal" focal="0.02 0.02" principal=""/>
+        <camera name="empty_keeps_length" class="length" focal="" principal=""/>
+        <camera name="empty_keeps_pixel" class="pixel" focalpixel="" principalpixel=""/>
     </worldbody>
 </mujoco>
 """

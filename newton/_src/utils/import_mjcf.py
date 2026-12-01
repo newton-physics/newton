@@ -86,6 +86,8 @@ _MJCF_PARTIAL_VECTORS = {
     "tendon": _SOLVER_LIMIT_VECTORS,
     "pair": frozenset({"friction", "solref", "solreffriction", "solimp"}),
     "equality": frozenset({"solref", "solimp"}),
+    # An empty value keeps the inherited one, as MuJoCo reads an empty attribute as unset.
+    "camera": frozenset({"focal", "focalpixel", "principal", "principalpixel"}),
     "general": _ACTUATOR_VECTORS | {"dynprm", "gainprm", "biasprm"},
     **dict.fromkeys(
         ("motor", "position", "velocity", "intvelocity", "pid", "damper", "cylinder", "muscle", "dcmotor"),
@@ -2418,7 +2420,7 @@ def parse_mjcf(
             sensorsize = np.array(camera_attrib.get("sensorsize", "0 0").split(), dtype=float)
             if len(sensorsize) >= 2 and sensorsize[0] > 0.0 and sensorsize[1] > 0.0:
                 pitch = sensorsize[:2] / np.array(resolution, dtype=float) if resolution is not None else None
-                # Missing components, as in an empty attribute, are zero.
+                # An attribute that is empty and has no inherited value reads as zero.
                 pairs = {}
                 for attr in ("focal", "focalpixel", "principal", "principalpixel"):
                     values = np.array(camera_attrib.get(attr, "").split(), dtype=float)[:2]
