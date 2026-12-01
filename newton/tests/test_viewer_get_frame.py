@@ -523,6 +523,26 @@ class TestViewerGLGetFrame(unittest.TestCase):
             self.assertTrue(ground._camera_clip.active)
             self.assertGreater(ground._camera_clip.num_indices, 0)
 
+            # A transparent ground is clipped to boxes that do not overlap, so it blends once.
+            with mock.patch.object(opengl, "_camera_clip_boxes", wraps=opengl._camera_clip_boxes) as boxes:
+                viewer.log_instances(
+                    "/test/ground",
+                    "/test/quad",
+                    wp.array([wp.transform((0.0, 0.0, 0.0), wp.quat_identity())], dtype=wp.transform, device=device),
+                    wp.array([(2.0e8, 2.0e8, 1.0)], dtype=wp.vec3, device=device),
+                    wp.array([(0.7, 0.7, 0.7)], dtype=wp.vec3, device=device),
+                    wp.array([(0.5, 0.0, 0.0, 0.0)], dtype=wp.vec4, device=device),
+                    opacities=wp.array([0.5], dtype=wp.float32, device=device),
+                )
+                render()
+            self.assertTrue(ground._camera_clip.active)
+            self.assertFalse(boxes.call_args.kwargs["overlap"])
+            # The boxes reach the far corners of the view frustum.
+            camera = viewer.camera
+            tan_half_fov = np.tan(np.radians(camera.fov) / 2.0)
+            corner = camera.far * np.sqrt(1.0 + tan_half_fov**2 * ((camera.width / camera.height) ** 2 + 1.0))
+            self.assertAlmostEqual(boxes.call_args.args[1], corner, delta=1.0e-6 * corner)
+
             # Meshes that never need clipping keep only their triangle size on the host.
             viewer.log_geo("/test/box", newton.GeoType.BOX, (0.5, 0.5, 0.5), 0.0, True)
             render()
@@ -1039,6 +1059,21 @@ class TestCameraClip(unittest.TestCase):
         # Pieces far from the camera may be larger than the pieces near it.
         distance = np.array([np.max(np.maximum(lower - center, center - upper)) for lower, upper in boxes[1:]])
         self.assertTrue(np.all(half_sizes[1:] <= 4.0 * np.maximum(distance, opengl.CAMERA_CLIP_HALF_SIZE)))
+
+    def test_clip_boxes_without_overlap_cover_the_ground_once(self):
+        """Tile the ground exactly once for transparent surfaces and with a small overlap otherwise."""
+        xform = np.diag([2.0e8, 2.0e8, 1.0, 1.0])
+        areas = {}
+        for overlap in (False, True):
+            boxes = opengl._camera_clip_boxes(np.array((0.0, 0.0, 1.0)), 2000.0, overlap=overlap)
+            vertices, indices, _ = opengl._clip_triangles_to_boxes(self.vertices, self.triangles, xform, boxes)
+            corners = vertices[indices.reshape(-1, 3), :2].astype(np.float64) * 2.0e8
+            edges = corners[:, 1:] - corners[:, :1]
+            cross = edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0]
+            areas[overlap] = 0.5 * np.abs(cross).sum()
+
+        self.assertAlmostEqual(areas[False] / 4096.0**2, 1.0, places=5)
+        self.assertGreater(areas[True] / 4096.0**2, 1.0 + 1.0e-5)
 
     def test_clip_keeps_only_source_edges(self):
         """Report the source diagonal inside the box but none of the edges that clipping adds."""

@@ -196,17 +196,24 @@ _CAMERA_CLIP_MAX_HALF_SIZE = 1.0e8
 _CAMERA_CLIP_RING_OVERLAP = 1.0e-3
 
 
-def _camera_clip_boxes(center, reach):
+def _camera_clip_boxes(center, reach, overlap=True):
     """Return boxes around ``center`` that cover at least ``reach`` along each axis.
 
     The first box is the innermost one. Each further ring of 26 boxes fills a
     box four times larger, minus the previous one.
+
+    Args:
+        center: World-space center of the boxes.
+        reach: Distance from ``center`` the boxes must cover along each axis.
+        overlap: Whether each ring overlaps the next smaller one. Transparent
+            surfaces need rings that do not overlap, so that every point
+            blends once; there, hairline cracks matter less than in opaque ones.
     """
     half_size = CAMERA_CLIP_HALF_SIZE
     reach = min(reach, _CAMERA_CLIP_MAX_HALF_SIZE)
     boxes = [(center - half_size, center + half_size)]
     while half_size < reach:
-        inner = half_size * (1.0 - _CAMERA_CLIP_RING_OVERLAP)
+        inner = half_size * (1.0 - _CAMERA_CLIP_RING_OVERLAP) if overlap else half_size
         # Stop the outermost ring at the reach instead of overshooting it.
         half_size = min(4.0 * half_size, max(reach, 2.0 * half_size))
         cuts = np.array((-half_size, -inner, inner, half_size))
@@ -348,7 +355,7 @@ class _CameraClip:
         self.vbo = None
         self.ebo = None
 
-    def update(self, vao, mesh, xform, camera_pos, reach):
+    def update(self, vao, mesh, xform, camera_pos, reach, transparent=False):
         """Refresh the clipped geometry bound to ``vao``.
 
         Args:
@@ -357,6 +364,8 @@ class _CameraClip:
             xform: Instance matrix, or ``None`` to draw ``mesh`` unclipped.
             camera_pos: World-space camera position.
             reach: Distance from the camera that the clipped geometry must cover.
+            transparent: Whether the geometry is blended, so that its pieces
+                must not overlap.
         """
         triangles = None
         if xform is not None and mesh.is_huge(xform):
@@ -371,7 +380,7 @@ class _CameraClip:
             return
 
         camera_pos = np.asarray(camera_pos, dtype=np.float64)
-        key = (mesh.version, xform.tobytes(), float(reach))
+        key = (mesh.version, xform.tobytes(), float(reach), transparent)
         # While the camera stays within a quarter of the innermost half size of
         # the center, every ring still keeps the pieces near the camera small.
         if (
@@ -385,7 +394,7 @@ class _CameraClip:
         self._center = camera_pos
         vertices, indices, _ = triangles
         clipped_vertices, clipped_triangles, clipped_lines = _clip_triangles_to_boxes(
-            vertices, indices, xform, _camera_clip_boxes(camera_pos, reach)
+            vertices, indices, xform, _camera_clip_boxes(camera_pos, reach, overlap=not transparent)
         )
         # Store the line indices after the triangles so the edge overlay and
         # wireframe mode can draw only the source mesh's edges.
@@ -693,7 +702,7 @@ class MeshGL:
     def update_camera_clip(self, camera_pos, reach):
         """Clip huge triangles to boxes that reach ``reach`` around ``camera_pos`` before drawing."""
         xform = None if self.hidden else np.eye(4)
-        self._camera_clip.update(self.vao, self, xform, camera_pos, reach)
+        self._camera_clip.update(self.vao, self, xform, camera_pos, reach, self.has_transparency())
 
     def recompute_normals(self):
         if self._points is None or self.indices is None:
@@ -1345,7 +1354,7 @@ class MeshInstancerGL:
     def update_camera_clip(self, camera_pos, reach):
         """Clip huge triangles to boxes that reach ``reach`` around ``camera_pos`` before drawing."""
         xform = None if self.hidden or self.active_instances != 1 else self._clip_xform
-        self._camera_clip.update(self.vao, self.mesh, xform, camera_pos, reach)
+        self._camera_clip.update(self.vao, self.mesh, xform, camera_pos, reach, self.has_transparency())
 
     def _update_opacity_buffer(self, count: int, opacities: wp.array | None):
         gl = RendererGL.gl
@@ -1758,9 +1767,10 @@ class RendererGL:
             d = _sun_dirs.get(camera.up_axis, _sun_dirs[2])
             self._sun_direction = d / np.linalg.norm(d)
 
-        # Visible points lie within the far distance along the view direction,
-        # so twice that distance covers the frustum corners too.
-        clip_reach = 2.0 * self.camera.far
+        # The far corners of the view frustum are its farthest visible points.
+        aspect = self.camera.width / self.camera.height if self.camera.height > 0 else 1.0
+        tan_half_fov = np.tan(np.radians(self.camera.fov) / 2.0)
+        clip_reach = self.camera.far * np.sqrt(1.0 + tan_half_fov**2 * (aspect**2 + 1.0))
         for obj in objects.values():
             update_camera_clip = getattr(obj, "update_camera_clip", None)
             if update_camera_clip is not None:
