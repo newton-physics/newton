@@ -61,8 +61,8 @@ class Example:
 
         builder = newton.ModelBuilder()
         builder.rigid_gap = humanoid.rigid_gap
-        builder.replicate(humanoid, args.world_count)
         builder.add_ground_plane()
+        builder.replicate(humanoid, args.world_count)
 
         self.model = builder.finalize()
 

@@ -158,16 +158,18 @@ class _SimulationCopy:
         deterministic: bool,
         color: tuple[float, float, float],
     ):
-        """Build the scene on a ground plane with its shapes tinted ``color`` and create the solver and pipeline."""
+        """Build the scene on a ground plane with its shapes tinted ``color`` and create the solver and pipeline.
+
+        Tints ``scene`` in place.
+        """
         self.layer_id = layer_id
+        scene.shape_color = [color] * scene.shape_count
+        scene.shape_opacity = [COPY_OPACITY] * scene.shape_count
         builder = newton.ModelBuilder()
         # The ground plane takes its gap from this builder.
         builder.rigid_gap = scene.rigid_gap
-        builder.replicate(scene, 1)
-        for shape in range(builder.shape_count):
-            builder.shape_color[shape] = color
-            builder.shape_opacity[shape] = COPY_OPACITY
         builder.add_ground_plane()
+        builder.replicate(scene, 1)
         self.model = builder.finalize()
         self.solver = SolverSteel(
             self.model,

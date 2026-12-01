@@ -265,8 +265,8 @@ class _InitializeModelSensorCamera:
 
     def _replicate(self, world_count):
         builder = newton.ModelBuilder()
-        builder.replicate(self.world, world_count)
         builder.add_ground_plane()
+        builder.replicate(self.world, world_count)
         return builder
 
     def _initialize_model_and_sensor(self, builder):
