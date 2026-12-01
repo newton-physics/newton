@@ -1249,6 +1249,27 @@ produces a fresh entry automatically. ``shape_margin`` is applied at sample time
 not part of the cache key. The on-disk format is internal and may change between Newton
 versions — caches are invalidated and re-cooked transparently.
 
+**Saving and loading an SDF.** To reuse an SDF without rebuilding it, or to attach the SDF
+of a detailed mesh to a simpler collider, save it to a file and load it back. Like building
+a texture SDF, loading one requires a CUDA device; pass ``device`` when the current Warp
+device is not a CUDA device:
+
+.. code-block:: python
+
+    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64)
+    sdf.save("detailed_sdf.npz")
+
+    sdf = newton.SDF.create_from_file("detailed_sdf.npz")  # exactly as saved, nothing rebuilt
+    collider = newton.Mesh(vertices, indices, sdf=sdf)
+
+The loaded SDF samples exactly like the saved one. The file format has its own version,
+independent of the ``cache_dir`` cache, so saved files stay loadable when the cache format
+changes. The collider must use the frame and scale the SDF was built for. Broad-phase bounds
+come from the collider's vertices, so the collider must enclose the SDF surface; contacts on
+parts of the surface outside those bounds can be missed. SDF-based mesh-mesh contacts and
+hydroelastic contacts use the attached SDF; mesh-plane contacts, for example, use the
+collider's own vertices.
+
 .. note::
    **Watertight meshes are preferred.** An SDF works best on a closed
    surface, so meshes whose every edge is shared by exactly two triangles give the most
