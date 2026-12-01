@@ -32,6 +32,7 @@ from ..core.host_transform import (
     join_warp_values,
     pack_transforms,
     pack_warp_values,
+    quat_multiply_rows,
     quat_rotate_rows,
     store_transform_rows,
     transform_inverse,
@@ -88,6 +89,7 @@ from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
+from ..utils.deprecation import warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -220,7 +222,16 @@ _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
-    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; use input_processor_args instead."
+    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; "
+    "use ModelBuilder.add_actuator(input_processors=[(InputProcessorDelay, {'delay_steps': ...})]) instead."
+)
+_ACTUATOR_ENTRY_DEPRECATION_MSG = (
+    "ModelBuilder.ActuatorEntry is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
+)
+_ACTUATOR_ENTRIES_DEPRECATION_MSG = (
+    "ModelBuilder.actuator_entries is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
 )
 _ADD_MUSCLE_DEPRECATION_MSG = (
     "ModelBuilder.add_muscle() is deprecated in Newton 1.9 and will be removed in a future release. "
@@ -993,7 +1004,7 @@ class ModelBuilder:
         )
 
     @dataclass
-    class BatteryEntry:
+    class _BatteryEntry:
         """Stores accumulated specs for the batteries of one battery class."""
 
         battery_class: type  # BatteryBase subclass (e.g. BatteryConstantResistance)
@@ -1002,7 +1013,7 @@ class ModelBuilder:
         world: list[int] = field(default_factory=list)  # Per-battery world
 
     @dataclass(init=False)
-    class ActuatorEntry:
+    class _ActuatorEntry:
         """Stores accumulated specs for one group of compatible composed actuators.
 
         Each element in ``indices`` is a single DOF index.  The entry key is
@@ -1047,6 +1058,7 @@ class ModelBuilder:
             motor_class: type | None = None,
             motor_shared_kwargs: dict | None = None,
             motor_args: list[dict[str, Any]] | None = None,
+            _internal: bool = False,
         ):
             """Initialize an actuator entry.
 
@@ -1059,7 +1071,11 @@ class ModelBuilder:
                     arrays, as returned by :meth:`ModelBuilder.add_actuator`.
                     Entries built by hand without it get no per-actuator
                     arrays.
+                _internal: Whether the builder creates the entry; any
+                    other caller gets a deprecation warning.
             """
+            if not _internal:
+                warn_deprecation(_ACTUATOR_ENTRY_DEPRECATION_MSG)
             self.drive_class = drive_class
             self.clamping_classes = clamping_classes
             self.clamping_shared_kwargs = clamping_shared_kwargs
@@ -1077,7 +1093,7 @@ class ModelBuilder:
             self.motor_args = motor_args if motor_args is not None else []
             if delay_args is _ACTUATOR_ENTRY_DELAY_ARGS_UNSET:
                 return
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             if not delay_args:
                 return
             from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
@@ -1098,7 +1114,7 @@ class ModelBuilder:
             .. deprecated:: 1.9
                 Use :attr:`input_processor_args` instead.
             """
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             slot = self._delay_slot()
             if slot is None:
                 return []
@@ -1108,7 +1124,7 @@ class ModelBuilder:
         def delay_args(self, value: list[dict[str, Any]]) -> None:
             from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
 
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             value = [dict(delay) for delay in value]
             if not self.input_processor_args:
                 self.input_processor_args = [[] for _ in value]
@@ -1135,6 +1151,24 @@ class ModelBuilder:
                 if issubclass(proc_class, InputProcessorDelay):
                     return i
             return None
+
+    ActuatorEntry = _ActuatorEntry
+
+    @property
+    def actuator_entries(self) -> dict[tuple, Any]:
+        """Deprecated actuator entries of the builder.
+
+        .. deprecated:: 1.9
+            Add actuators with :meth:`add_actuator` and read them from
+            :attr:`Model.actuators <newton.Model.actuators>` instead.
+        """
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        return self._actuator_entries
+
+    @actuator_entries.setter
+    def actuator_entries(self, value: dict[tuple, Any]) -> None:
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        self._actuator_entries = value
 
     @dataclass
     class BvhConfig:
@@ -1181,7 +1215,12 @@ class ModelBuilder:
         ke: float = 2.5e3
         """The normal contact stiffness [N/m]."""
         kd: float = 100.0
-        """The normal contact damping coefficient [N·s/m]."""
+        """The normal contact damping coefficient [N·s/m].
+
+        With ``HydroelasticSDF.Config(generate_damping=True)``, hydroelastic
+        contacts use ``kd / ke`` as a shape relaxation time;
+        see :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
+        """
         kf: float = 1000.0
         """The contact friction gain [N·s/m].
 
@@ -1678,7 +1717,7 @@ class ModelBuilder:
 
         Built-in string names are also supported (values are offset by entity count):
             - ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``, ``"joint_coord"``, ``"articulation"``,
-              ``"constraint_mimic"``, ``"particle"``, ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
+              ``"particle"``, ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
               ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``
 
         For experimental deformable object types, use ``Model.AttributeFrequency.CURVE``,
@@ -1698,14 +1737,14 @@ class ModelBuilder:
         default: Any = None
         """Default value for the attribute. If None, the default value is determined based on the dtype."""
 
-        update_flags: int | None = field(default=None, kw_only=True)
+        notify_flags: int | None = field(default=None, kw_only=True)
         """:class:`~newton.ModelFlags` announcing an edit of a model-assigned attribute in a finalized
         :class:`~newton.Model`, to pass to :meth:`~newton.solvers.SolverBase.notify_model_changed`, or
         ``None`` when no flag covers it, for example because solvers read the attribute only at
         construction. :attr:`ModelFlags.NONE <newton.ModelFlags.NONE>` declares that solvers read the
         attribute at every step. Only attributes assigned to :attr:`Model.AttributeAssignment.MODEL`
         declare it. Solvers set it for the custom attributes they register.
-        :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>` returns it.
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns it.
 
         A redeclaration of the attribute without flags, for example from an imported asset, is
         compatible with the declared flags and keeps them; two different non-``None`` flags conflict."""
@@ -1770,8 +1809,8 @@ class ModelBuilder:
           entities. Keys are ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``,
           ``"joint_coord"``, ``"joint_constraint"``, ``"articulation"``, ``"particle"``,
           ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
-          ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``,
-          ``"constraint_mimic"``, and ``"attachment_particle_body"``.
+          ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``, and
+          ``"attachment_particle_body"``.
         - ``"custom_frequency_offsets"`` (``dict[str, int]``): Destination row counts
           before this copy's custom attributes are merged, keyed by full frequency name
           (for example, ``"mujoco:tendon"``). Missing keys have offset zero.
@@ -2794,22 +2833,6 @@ class ModelBuilder:
         self.num_rigid_contacts_per_world: int | None = None
         """Optional per-world rigid-contact allocation budget used to set :attr:`Model.rigid_contact_max`."""
 
-        # deprecated sparse mimic constraints
-        self.constraint_mimic_joint0: list[int] = []
-        """Follower joint indices accumulated for :attr:`Model.constraint_mimic_joint0`."""
-        self.constraint_mimic_joint1: list[int] = []
-        """Leader joint indices accumulated for :attr:`Model.constraint_mimic_joint1`."""
-        self.constraint_mimic_coef0: list[float] = []
-        """Offset coefficients accumulated for :attr:`Model.constraint_mimic_coef0`."""
-        self.constraint_mimic_coef1: list[float] = []
-        """Scale coefficients accumulated for :attr:`Model.constraint_mimic_coef1`."""
-        self.constraint_mimic_enabled: list[bool] = []
-        """Enabled flags accumulated for :attr:`Model.constraint_mimic_enabled`."""
-        self.constraint_mimic_label: list[str] = []
-        """Mimic constraint labels accumulated for :attr:`Model.constraint_mimic_label`."""
-        self.constraint_mimic_world: list[int] = []
-        """World indices accumulated for :attr:`Model.constraint_mimic_world`."""
-
         # per-world entity start indices
         self.particle_world_start: list[int] = []
         """Per-world particle starts accumulated for :attr:`Model.particle_world_start`."""
@@ -2846,12 +2869,12 @@ class ModelBuilder:
         """Running counts for custom string frequencies used to size custom attribute arrays."""
         self._custom_frequency_owner_resolved_counts: dict[str, int] = {}
         """Row counts covered by the latest custom-frequency owner resolution."""
+        self._placement_filled_attribute_keys: set[str] = set()
+        """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
-        # Actuator entries (accumulated during add_actuator calls)
-        # Key is (drive_class, delay is not None, clamping_key, drive_shared_key) to group compatible actuators
-        self.actuator_entries: dict[tuple, ModelBuilder.ActuatorEntry] = {}
+        self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
         """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
-        self.battery_entries: dict[type, ModelBuilder.BatteryEntry] = {}
+        self._battery_entries: dict[type, ModelBuilder._BatteryEntry] = {}
         """Battery entry groups accumulated from :meth:`add_battery`, keyed by battery class."""
 
         # Equality constraints are canonical MuJoCo custom attributes and must be available
@@ -2997,18 +3020,18 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
-            # A declaration without update flags is compatible with any flags.
+            # A declaration without notify flags is compatible with any flags.
             and (
-                existing.update_flags is None
-                or incoming.update_flags is None
-                or existing.update_flags == incoming.update_flags
+                existing.notify_flags is None
+                or incoming.notify_flags is None
+                or existing.notify_flags == incoming.notify_flags
             )
         )
 
-    def _adopt_custom_attribute_update_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
-        """Keep the update flags of a matching redeclaration when ``existing`` declares none."""
-        if existing.update_flags is None and incoming.update_flags is not None:
-            existing.update_flags = incoming.update_flags
+    def _adopt_custom_attribute_notify_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
+        """Keep the notify flags of a matching redeclaration when ``existing`` declares none."""
+        if existing.notify_flags is None and incoming.notify_flags is not None:
+            existing.notify_flags = incoming.notify_flags
             self._custom_schema_epoch += 1
 
     @staticmethod
@@ -3037,7 +3060,7 @@ class ModelBuilder:
             ValueError: If the attribute key already exists with incompatible specification,
                 if the attribute uses a custom string frequency that hasn't been registered,
                 if the attribute uses a contact frequency (reserved for solver observables),
-                if it declares ``update_flags`` without being assigned to the model,
+                if it declares ``notify_flags`` without being assigned to the model,
                 or if ``usd_attribute_name`` is ``"*"`` without a ``usd_value_transformer``.
 
         Example:
@@ -3071,15 +3094,15 @@ class ModelBuilder:
             raise ValueError(
                 "Contact frequencies are only supported by SolverBase.Observables, not builder custom attributes."
             )
-        if attribute.update_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
-            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare update flags")
+        if attribute.notify_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
+            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare notify flags")
         key = attribute.key
 
         existing = self.custom_attributes.get(key)
         if existing:
             if not self._custom_attribute_specs_match(existing, attribute):
                 raise ValueError(f"Custom attribute '{key}' already exists with incompatible spec")
-            self._adopt_custom_attribute_update_flags(existing, attribute)
+            self._adopt_custom_attribute_notify_flags(existing, attribute)
             self._index_custom_world_reference_attribute(existing)
             return
 
@@ -3714,7 +3737,7 @@ class ModelBuilder:
                 take a joint index or a joint label; ``None`` selects the
                 actuated joint.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
-                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "vin": 12.0})``.
+                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
             **kwargs: Per-DOF drive parameters (e.g. ``kp``, ``kd``).
 
         Returns:
@@ -3856,9 +3879,9 @@ class ModelBuilder:
         motor_key = (motor_class, tuple(sorted((k, _make_hashable(v)) for k, v in motor_shared.items())))
         entry_key = (drive_class, input_processor_key, clamping_key, drive_shared_key, motor_key)
 
-        entry = self.actuator_entries.setdefault(
+        entry = self._actuator_entries.setdefault(
             entry_key,
-            ModelBuilder.ActuatorEntry(
+            ModelBuilder._ActuatorEntry(
                 drive_class=drive_class,
                 clamping_classes=clamping_classes,
                 clamping_shared_kwargs=clamping_shared_kwargs,
@@ -3872,6 +3895,7 @@ class ModelBuilder:
                 input_processor_args=[],
                 motor_class=motor_class,
                 motor_shared_kwargs=motor_shared,
+                _internal=True,
             ),
         )
 
@@ -3918,7 +3942,7 @@ class ModelBuilder:
         with_battery = self._actuators_with_battery()
         rows = {
             row: (dof, entry.motor_args[i] if entry.motor_args else {})
-            for entry in self.actuator_entries.values()
+            for entry in self._actuator_entries.values()
             for i, (row, dof) in enumerate(zip(entry.actuator_indices, entry.indices, strict=False))
         }
         for actuator in actuators:
@@ -3936,7 +3960,7 @@ class ModelBuilder:
                 )
             if actuator in with_battery:
                 raise ValueError(f"add_battery: actuator {actuator} already draws from a battery")
-        entry = self.battery_entries.setdefault(battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class))
+        entry = self._battery_entries.setdefault(battery_class, ModelBuilder._BatteryEntry(battery_class=battery_class))
         entry.args.append(args)
         entry.actuators.append(actuators)
         entry.world.append(self.current_world)
@@ -3945,7 +3969,7 @@ class ModelBuilder:
         """Return the actuators that draw from a battery added with :meth:`add_battery`."""
         return {
             actuator
-            for entry in self.battery_entries.values()
+            for entry in self._battery_entries.values()
             for actuators in entry.actuators
             for actuator in actuators
         }
@@ -4802,8 +4826,8 @@ class ModelBuilder:
         self.joint_constraint_count += copy_count * counts["joint_constraint"]
 
         custom_attributes = self._prepare_builder_custom_attributes(builder)
-        has_actuators = bool(builder.actuator_entries)
-        has_batteries = bool(builder.battery_entries)
+        has_actuators = bool(builder._actuator_entries)
+        has_batteries = bool(builder._battery_entries)
         # Transformers can observe actuators and batteries merged by earlier copies.
         needs_ordered_merge = (has_actuators or has_batteries) and any(
             attr.values and attr.reference_value_transformer is not None for attr in custom_attributes.values()
@@ -4846,6 +4870,59 @@ class ModelBuilder:
                     self._merge_builder_batteries(builder, entity_offsets["actuator"], world)
         self.actuator_count += copy_count * counts["actuator"]
 
+        self._placement_filled_attribute_keys |= builder._placement_filled_attribute_keys
+        eq_count = builder._equality_constraint_count
+        if eq_count and len(moved_copies):
+            eq_base = self._equality_constraint_count - copy_count * eq_count
+            self._transform_world_equalities(builder, eq_base + moved_copies * eq_count, moved_xforms)
+
+    def _transform_world_equalities(self, builder: ModelBuilder, starts: np.ndarray, xforms: np.ndarray) -> None:
+        """Place the world-side equality frames of the copies of ``builder`` whose rows begin at ``starts``."""
+        # Import locally to avoid a cycle while the public simulation package initializes.
+        from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
+        from ..solvers.mujoco.equality import MJC_OBJ_BODY, MJC_OBJ_UNKNOWN  # noqa: PLC0415
+
+        def source(name: str) -> list:
+            return builder._eq_list(f"equality_constraint_{name}")
+
+        def destination(name: str, targets: np.ndarray) -> list:
+            attr = self._eq_attr(f"equality_constraint_{name}")
+            if attr.values is None:
+                attr.values = []
+            if targets.max() >= len(attr.values):
+                # Rows past the authored column get values, so one added later without this frame is no missed row.
+                attr.values.extend([None] * (self._equality_constraint_count - len(attr.values)))
+                self._placement_filled_attribute_keys.add(attr.key)
+            return attr.values
+
+        # Rows are selected once in the source; arrays below are shaped (moved copy, row, ...).
+        kind, body1, body2 = (np.asarray(source(name)) for name in ("type", "body1", "body2"))
+        on_bodies = np.isin(source("objtype"), (MJC_OBJ_UNKNOWN, MJC_OBJ_BODY))
+        weld = on_bodies & (kind == EqType.WELD)
+        world_first = np.flatnonzero(weld & (body1 < 0))
+        world_second = np.flatnonzero(weld & (body1 >= 0) & (body2 < 0))
+        anchored = np.concatenate((np.flatnonzero(on_bodies & (kind == EqType.CONNECT) & (body1 < 0)), world_second))
+
+        if len(anchored):
+            anchors = source("anchor")
+            points = pack_warp_values([anchors[row] for row in anchored.tolist()], wp.vec3)
+            points = quat_rotate_rows(xforms[:, None, 3:], points[None]) + xforms[:, None, :3]
+            targets = starts[:, None] + anchored[None]
+            values = destination("anchor", targets)
+            for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
+                values[target] = wp.vec3.from_buffer_copy(point)
+        welded = np.concatenate((world_first, world_second))
+        if len(welded):
+            relposes = source("relpose")
+            poses = pack_transforms([relposes[row] for row in welded.tolist()])
+            first = transform_multiply_rows(xforms[:, None], poses[None, : len(world_first)])
+            # Match collapse_fixed_joints: body2's anchor moves, but relpose.p stays in body1.
+            second = np.tile(poses[len(world_first) :], (len(xforms), 1, 1))
+            second[..., 3:] = quat_multiply_rows(second[..., 3:], transform_inverse_rows(xforms)[:, None, 3:])
+            targets = starts[:, None] + welded[None]
+            placed = np.concatenate((first, second), axis=1)
+            store_transform_rows(destination("relpose", targets), targets.ravel(), placed.reshape(-1, 7))
+
     def _model_value_key(self, attribute: CustomAttribute) -> int:
         """Return the value key of a ``ONCE`` or ``WORLD`` attribute in the current world context.
 
@@ -4881,8 +4958,6 @@ class ModelBuilder:
             count = getattr(builder, count_attr, None)
             if count is not None:
                 counts[key] = count
-            elif frequency == Model.AttributeFrequency.CONSTRAINT_MIMIC:
-                counts[key] = len(builder.constraint_mimic_joint0)
             elif key in cls._BUILDER_GROUP_REFERENCES:
                 counts[key] = len(getattr(builder, f"{key}_label"))
         return counts
@@ -5000,7 +5075,7 @@ class ModelBuilder:
             if merged is not None:
                 if not self._custom_attribute_specs_match(merged, attr):
                     raise ValueError(f"Custom attribute '{full_key}' already exists with incompatible spec")
-                self._adopt_custom_attribute_update_flags(merged, attr)
+                self._adopt_custom_attribute_notify_flags(merged, attr)
                 if not self._custom_attribute_defaults_match(merged.default, attr.default):
                     raise ValueError(
                         f"Custom attribute '{full_key}' default mismatch when merging builders: "
@@ -5545,12 +5620,12 @@ class ModelBuilder:
                 ``hide_collision_shapes=True`` still suppresses the VISIBLE flag for
                 colliders on bodies with visual-only geometry. Default is False.
             parse_mujoco_options: Whether MuJoCo solver options from the PhysicsScene should be parsed. If False, solver options are not loaded and custom attributes retain their default values; the scene's ``mjc:flag:filterparent``, which sets ``collision_filter_parent`` on imported joints that do not author ``physics:collisionEnabled``, is then ignored as well. Default is True.
-            convert_mjc_equality_constraints: Whether MuJoCo equality schemas should be converted to Newton loop
-                joints or mimic constraints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld
-                becomes a FIXED loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds
-                and MuJoCo welds" in the articulation docs). If False, equality constraints are preserved in the
+            convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
+                Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
+                loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
+                welds" in the articulation docs). If False, they are preserved only in the
                 ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-                ``model.mujoco.equality_constraint_*``.
+                ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
             mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
             schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
                 Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -5926,14 +6001,12 @@ class ModelBuilder:
             collapse_massless_fixed_root: If True, collapse only the massless fixed-joint chain below an imported free root body. Ignored when ``collapse_fixed_joints`` is True.
             verbose: If True, log additional information about parsing the MJCF.
             skip_equality_constraints: Whether <equality> tags should be parsed. If True, equality constraints are ignored.
-            convert_mjc_equality_constraints: Whether MuJoCo equality constraints should be converted to Newton loop
-                joints or mimic constraints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld
-                becomes a FIXED loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds
-                and MuJoCo welds" in the articulation docs). If False, equality constraints are preserved in the
+            convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality constraints should be converted to
+                Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
+                loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
+                welds" in the articulation docs). If False, they are preserved only in the
                 ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-                ``model.mujoco.equality_constraint_*``. Joint equalities that omit ``joint2`` or target a multi-DoF
-                joint (such as joints sharing a body) are preserved this way even when True, with a
-                :class:`~newton.NewtonWarning`; only SolverMuJoCo enforces them.
+                ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
             convert_3d_hinge_to_ball_joints: If True, series of three hinge joints are converted to a single ball joint.
                 Nonzero scalar spring rest coordinates cannot be preserved by this conversion; it warns and uses
                 an identity rest orientation. Default is False.
@@ -6610,8 +6683,6 @@ class ModelBuilder:
 
                     if target_kind == 1:
                         return target + entity_offsets["joint"]
-                    if target_kind == 2:
-                        return target + entity_offsets["constraint_mimic"]
                     return value
 
                 def transform_value(
@@ -6781,9 +6852,9 @@ class ModelBuilder:
             self._add_custom_attribute_model_finalizer(key, finalizer)
 
     def _merge_builder_batteries(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
-        for battery_class, sub_entry in builder.battery_entries.items():
-            entry = self.battery_entries.setdefault(
-                battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class)
+        for battery_class, sub_entry in builder._battery_entries.items():
+            entry = self._battery_entries.setdefault(
+                battery_class, ModelBuilder._BatteryEntry(battery_class=battery_class)
             )
             entry.args.extend(sub_entry.args)
             entry.actuators.extend([idx + actuator_offset for idx in actuators] for actuators in sub_entry.actuators)
@@ -6796,10 +6867,10 @@ class ModelBuilder:
         joint_coord_offset: int,
         actuator_offset: int,
     ) -> None:
-        for entry_key, sub_entry in builder.actuator_entries.items():
-            entry = self.actuator_entries.setdefault(
+        for entry_key, sub_entry in builder._actuator_entries.items():
+            entry = self._actuator_entries.setdefault(
                 entry_key,
-                ModelBuilder.ActuatorEntry(
+                ModelBuilder._ActuatorEntry(
                     drive_class=sub_entry.drive_class,
                     clamping_classes=sub_entry.clamping_classes,
                     clamping_shared_kwargs=sub_entry.clamping_shared_kwargs,
@@ -6813,6 +6884,7 @@ class ModelBuilder:
                     input_processor_args=[],
                     motor_class=sub_entry.motor_class,
                     motor_shared_kwargs=sub_entry.motor_shared_kwargs,
+                    _internal=True,
                 ),
             )
             entry.indices.extend(idx + joint_dof_offset for idx in sub_entry.indices)
@@ -6879,7 +6951,10 @@ class ModelBuilder:
             xform: Optional transform that places the copy. It moves the root bodies and
                 root joint frames, static shapes, particles, tetrahedral rest poses, and
                 free-root joint state and targets, and rotates their world-frame velocities.
-                Other world-frame data, such as custom attributes, is copied unchanged.
+                It also moves the world-side ``mujoco:equality_constraint_anchor`` and
+                ``mujoco:equality_constraint_relpose`` frames of ``CONNECT`` and ``WELD``
+                equality constraints between a body and the world. Other world-frame data,
+                such as other custom attributes, is copied unchanged.
             label_prefix: Optional prefix prepended to all entity labels
                 from the source builder. Labels are joined with ``/``
                 (e.g., ``"left/panda/base_link"``).
@@ -7157,7 +7232,7 @@ class ModelBuilder:
             _validate_variant_builder(self, variant)
         variant_set = _snapshot_variants(variants, labels, self._shape_row_attributes())
         rows = _plan_variant_rows(variant_set, initial, self.body_label[body])
-        # Merge the declarations into copies, so the variants' own declarations keep their update flags.
+        # Merge the declarations into copies, so the variants' own declarations keep their notify flags.
         declarations: dict[str, ModelBuilder.CustomAttribute] = {}
         for row in rows:
             for candidate in row.candidates:
@@ -7170,8 +7245,8 @@ class ModelBuilder:
                             f"Variant shape custom attribute '{key}' is declared differently than in this "
                             "builder or another variant."
                         )
-                    if merged.update_flags is None:
-                        merged.update_flags = declaration.update_flags
+                    if merged.notify_flags is None:
+                        merged.notify_flags = declaration.notify_flags
         # Declare every variant's attributes now, so later declarations are checked against them and
         # finalize() declares nothing. This also adopts flags for attributes declared without them.
         for declaration in declarations.values():
@@ -7983,7 +8058,9 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance joints are currently only supported in :class:`newton.solvers.SolverXPBD`.
+        .. note:: Distance limits are currently enforced only by :class:`newton.solvers.SolverXPBD` and,
+            on a joint that roots its articulation with ``enable_joint_limits=True``,
+            :class:`newton.solvers.SolverSteel`.
 
         """
 
@@ -8654,78 +8731,6 @@ class ModelBuilder:
 
         self.joint_mimic_joint[joint] = reference_joint
         self.joint_mimic_coeffs[joint] = (offset, multiplier)
-
-    def add_constraint_mimic(
-        self,
-        joint0: int,
-        joint1: int,
-        coef0: float = 0.0,
-        coef1: float = 1.0,
-        enabled: bool = True,
-        label: str | None = None,
-        custom_attributes: dict[str, Any] | None = None,
-    ) -> int:
-        """Adds a mimic constraint to the model.
-
-        .. deprecated:: 1.7
-            Use :meth:`set_joint_mimic` for joints with matching dimensions.
-            Mimic metadata is now stored per joint rather than as a separate
-            constraint.
-
-        A mimic constraint enforces that ``joint0 = coef0 + coef1 * joint1``,
-        following URDF mimic joint semantics. Both scalar (prismatic, revolute) and
-        multi-DOF joints are supported. For multi-DOF joints, the mimic behavior is
-        applied equally to all degrees of freedom.
-
-        Args:
-            joint0: Index of the follower joint (the one being constrained)
-            joint1: Index of the leader joint (the one being mimicked)
-            coef0: Offset added after scaling
-            coef1: Scale factor applied to joint1's position/angle
-            enabled: Whether constraint is active
-            label: Optional constraint label
-            custom_attributes: Custom attributes to set on the constraint
-
-        Returns:
-            Constraint index
-        """
-        warnings.warn(
-            "ModelBuilder.add_constraint_mimic() is deprecated in Newton 1.7; "
-            "use set_joint_mimic() for joints with matching dimensions instead.",
-            NewtonDeprecationWarning,
-            stacklevel=_external_warning_stacklevel(),
-        )
-        joint_count = self.joint_count
-        if joint0 < 0 or joint0 >= joint_count:
-            raise ValueError(f"Invalid follower joint index {joint0}; expected 0..{joint_count - 1}")
-        if joint1 < 0 or joint1 >= joint_count:
-            raise ValueError(f"Invalid leader joint index {joint1}; expected 0..{joint_count - 1}")
-        if self.joint_world[joint0] != self.current_world or self.joint_world[joint1] != self.current_world:
-            raise ValueError(
-                "Mimic constraint joints must belong to the current world. "
-                f"joint0_world={self.joint_world[joint0]}, joint1_world={self.joint_world[joint1]}, "
-                f"current_world={self.current_world}."
-            )
-
-        self.constraint_mimic_joint0.append(joint0)
-        self.constraint_mimic_joint1.append(joint1)
-        self.constraint_mimic_coef0.append(coef0)
-        self.constraint_mimic_coef1.append(coef1)
-        self.constraint_mimic_enabled.append(enabled)
-        self.constraint_mimic_label.append(label or "")
-        self.constraint_mimic_world.append(self.current_world)
-
-        constraint_idx = len(self.constraint_mimic_joint0) - 1
-
-        # Process custom attributes
-        if custom_attributes:
-            self._process_custom_attributes(
-                entity_index=constraint_idx,
-                custom_attrs=custom_attributes,
-                expected_frequency=Model.AttributeFrequency.CONSTRAINT_MIMIC,
-            )
-
-        return constraint_idx
 
     # endregion
 
@@ -9737,25 +9742,6 @@ class ModelBuilder:
                     enabled_values.append(None)
                 enabled_values[i] = False
 
-        # Remap mimic constraint joint indices
-        for i in range(len(self.constraint_mimic_joint0)):
-            old_joint0 = self.constraint_mimic_joint0[i]
-            old_joint1 = self.constraint_mimic_joint1[i]
-
-            if old_joint0 in joint_remap:
-                self.constraint_mimic_joint0[i] = joint_remap[old_joint0]
-            elif old_joint0 != -1:
-                if verbose:
-                    logger.warning("Mimic constraint references removed joint %s, disabling constraint", old_joint0)
-                self.constraint_mimic_enabled[i] = False
-
-            if old_joint1 in joint_remap:
-                self.constraint_mimic_joint1[i] = joint_remap[old_joint1]
-            elif old_joint1 != -1:
-                if verbose:
-                    logger.warning("Mimic constraint references removed joint %s, disabling constraint", old_joint1)
-                self.constraint_mimic_enabled[i] = False
-
         target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
         target_attr = self.custom_attributes.get("mujoco:equality_constraint_target")
         if target_kind_attr is not None and target_attr is not None and target_attr.values:
@@ -9781,9 +9767,6 @@ class ModelBuilder:
                     else:
                         target_attr.values[eq_idx] = -1
                         target_kind_attr.values[eq_idx] = 0
-                elif target_kind == 2 and old_target >= len(self.constraint_mimic_joint0):
-                    target_attr.values[eq_idx] = -1
-                    target_kind_attr.values[eq_idx] = 0
 
         # Remap particle-body attachments onto the reindexed bodies. When the anchored body was
         # merged into its parent, the local anchor must be re-expressed in the surviving parent's
@@ -10234,11 +10217,12 @@ class ModelBuilder:
             # -(d/||n||) * (n/||n||), so the signed offset along the normalized normal is -d/||n||.
             normal = np.array(plane[:3])
             norm = np.linalg.norm(normal)
-            normal /= norm
+            normal = normal / norm
             d_normalized = plane[3] / norm
             pos = -d_normalized * normal
-            # compute rotation from local +Z axis to plane normal
-            rot = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal))
+            # compute rotation from local +Z axis to plane normal; eps=0 special-cases only an exactly
+            # anti-parallel (-Z) normal, for which wp.quat_between_vectors returns the identity
+            rot = quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal), 0.0)
             xform = wp.transform(pos, rot)
         if cfg is None:
             cfg = self.default_shape_cfg
@@ -14609,7 +14593,6 @@ class ModelBuilder:
                 ("joint_world", self.joint_world),
                 ("articulation_world", self.articulation_world),
                 ("equality_constraint_world", self._eq_list("equality_constraint_world")),
-                ("constraint_mimic_world", self.constraint_mimic_world),
             ]
 
         all_world_indices = set()
@@ -17621,15 +17604,6 @@ class ModelBuilder:
             if not hasattr(m, "mujoco"):
                 m.mujoco = Model.AttributeNamespace("mujoco")
 
-            # deprecated sparse mimic constraints
-            m.constraint_mimic_joint0 = wp.array(self.constraint_mimic_joint0, dtype=wp.int32)
-            m.constraint_mimic_joint1 = wp.array(self.constraint_mimic_joint1, dtype=wp.int32)
-            m.constraint_mimic_coef0 = wp.array(self.constraint_mimic_coef0, dtype=wp.float32)
-            m.constraint_mimic_coef1 = wp.array(self.constraint_mimic_coef1, dtype=wp.float32)
-            m.constraint_mimic_enabled = wp.array(self.constraint_mimic_enabled, dtype=wp.bool)
-            m.constraint_mimic_label = self.constraint_mimic_label
-            m.constraint_mimic_world = wp.array(self.constraint_mimic_world, dtype=wp.int32)
-
             # ---------------------
             # per-world start indices
             m.particle_world_start = wp.array(self.particle_world_start, dtype=wp.int32)
@@ -17663,7 +17637,6 @@ class ModelBuilder:
             m.articulation_count = len(self.articulation_start)
             m.mujoco.equality_constraint_count = self._equality_constraint_count
             m.mujoco.equality_constraint_world_start = wp.array(self._equality_constraint_world_start, dtype=wp.int32)
-            m.constraint_mimic_count = len(self.constraint_mimic_joint0)
             m.actuator_count = self.actuator_count
 
             m._shape_contact_pair_data = _ShapeContactPairs(
@@ -17696,10 +17669,11 @@ class ModelBuilder:
             # Create actuators from accumulated entries
             from ..actuators.actuator import Actuator  # noqa: PLC0415
             from ..actuators.clamping.clamping_current_duty import ClampingCurrentDuty  # noqa: PLC0415
+            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
 
             m.actuators = []
             with_battery = self._actuators_with_battery()
-            for entry in self.actuator_entries.values():
+            for entry in self._actuator_entries.values():
                 indices = self._build_index_array(entry.indices, device)
 
                 pos_indices_arg = None
@@ -17722,10 +17696,15 @@ class ModelBuilder:
                             index_arrays[key] = self._build_index_array(
                                 [args.pop(key) for args in proc_args_per_actuator], device
                             )
+                    proc_kwargs = dict(shared_kw)
+                    if issubclass(proc_class, InputProcessorDelay):
+                        proc_kwargs["max_delay"] = max(
+                            max(args.pop("max_delay", 1), args["delay_steps"]) for args in proc_args_per_actuator
+                        )
                     proc_arrays = self._stack_args_to_arrays(
                         proc_args_per_actuator, device=device, requires_grad=requires_grad, default_dtype=wp.int32
                     )
-                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **shared_kw))
+                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **proc_kwargs))
 
                 motor_obj = None
                 if entry.motor_class is not None:
@@ -17777,7 +17756,7 @@ class ModelBuilder:
                 m.actuators.append(actuator)
 
             m.batteries = []
-            for entry in self.battery_entries.values():
+            for entry in self._battery_entries.values():
                 actuator_counts = [len(actuators) for actuators in entry.actuators]
                 m.batteries.append(
                     entry.battery_class(
@@ -17819,13 +17798,13 @@ class ModelBuilder:
             # Only MODEL attributes are checked here; non-MODEL ones are filled at runtime via
             # _add_custom_attributes. An empty values list opts into defaults and stays silent;
             # partial population (some values, but fewer than the frequency expects) usually
-            # signals a missed row, so it warns.
+            # signals a missed row, so it warns, unless a placed copy extended the column.
             for full_key, custom_attr in self.custom_attributes.items():
                 freq_key = custom_attr.frequency
                 if isinstance(freq_key, str) and custom_attr.assignment == Model.AttributeAssignment.MODEL:
                     attr_count = len(custom_attr.values) if custom_attr.values else 0
                     expected_count = custom_frequency_counts[freq_key]
-                    if 0 < attr_count < expected_count:
+                    if 0 < attr_count < expected_count and full_key not in self._placement_filled_attribute_keys:
                         warnings.warn(
                             f"Custom attribute '{full_key}' has {attr_count} values but frequency '{freq_key}' "
                             f"expects {expected_count}. Missing values will be filled with defaults.",
@@ -17867,8 +17846,8 @@ class ModelBuilder:
             # Also covers attributes finalized by their own callback.
             for key, custom_attr in self.custom_attributes.items():
                 spec = m.attribute_specs.get(key)
-                if spec is not None and custom_attr.update_flags is not None:
-                    m._set_attribute_spec(key, replace(spec, update_flags=custom_attr.update_flags))
+                if spec is not None and custom_attr.notify_flags is not None:
+                    m._set_attribute_spec(key, replace(spec, notify_flags=custom_attr.notify_flags))
 
             self._finalize_custom_frequency_metadata(m, device)
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)
@@ -18216,12 +18195,6 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "joint_limit_kd": wp.float32,
     "joint_world": wp.int32,
     "articulation_world": wp.int32,
-    "constraint_mimic_joint0": wp.int32,
-    "constraint_mimic_joint1": wp.int32,
-    "constraint_mimic_coef0": wp.float32,
-    "constraint_mimic_coef1": wp.float32,
-    "constraint_mimic_enabled": wp.bool,
-    "constraint_mimic_world": wp.int32,
 }
 """Builder attributes retained as NumPy arrays between replication and finalization."""
 # could be replaced by introspection if Model instance attribute annotations were moved to class level

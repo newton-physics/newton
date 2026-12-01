@@ -248,7 +248,7 @@ def test_relaxation_parameters_enable_and_validate(test, device):
     )
     for name in all_attrs:
         test.assertEqual(
-            model.get_attribute_update_flags(f"vbd:{name}"),
+            model.get_attribute_notify_flags(f"vbd:{name}"),
             newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
         )
         array = getattr(model.vbd, name)

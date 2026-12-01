@@ -15,7 +15,7 @@ class ModelFlags(IntEnum):
     :attr:`JOINT_DOF_PROPERTIES` includes force, inertial, and reference-pose
     updates. Testing the broad bit alone does not detect a narrower notification.
 
-    :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>` returns the
+    :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns the
     flags to pass after editing a given model attribute.
     """
 
@@ -41,7 +41,7 @@ class ModelFlags(IntEnum):
     """Indicates model property updates: gravity, particle_mass, particle_radius, particle_flags, and other global parameters."""
 
     CONSTRAINT_PROPERTIES = 1 << 6
-    """Indicates constraint property updates: equality constraints (mujoco.equality_constraint_anchor, mujoco.equality_constraint_relpose, mujoco.equality_constraint_polycoef, mujoco.equality_constraint_torquescale, mujoco.equality_constraint_enabled, mujoco.eq_solref, mujoco.eq_solimp), mimic relationships (joint_mimic_coeffs and the deprecated constraint_mimic_coef0, constraint_mimic_coef1, constraint_mimic_enabled arrays), and particle-body attachments (attachment_particle_body_stiffness, attachment_particle_body_damping, attachment_particle_body_enabled)."""
+    """Indicates constraint property updates: equality constraints (mujoco.equality_constraint_anchor, mujoco.equality_constraint_relpose, mujoco.equality_constraint_polycoef, mujoco.equality_constraint_torquescale, mujoco.equality_constraint_enabled, mujoco.eq_solref, mujoco.eq_solimp), mimic relationships (joint_mimic_coeffs), and particle-body attachments (attachment_particle_body_stiffness, attachment_particle_body_damping, attachment_particle_body_enabled)."""
 
     TENDON_PROPERTIES = 1 << 7
     """Indicates tendon properties: eg tendon_stiffness."""

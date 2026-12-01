@@ -147,13 +147,13 @@ class TestModelAttributeSpecs(unittest.TestCase):
                     f"{attribute_frequency.name} through Model.{count_attribute}.",
                 )
 
-    def test_attribute_update_flags(self):
-        """Report the update flags of built-in, solver-registered, and user custom model attributes."""
+    def test_attribute_notify_flags(self):
+        """Report the notify flags of built-in, solver-registered, and user custom model attributes."""
         flags = newton.ModelFlags
         assignment = newton.Model.AttributeAssignment
         builder = ModelBuilder()
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
-        for name, attribute_assignment, update_flags in (
+        for name, attribute_assignment, notify_flags in (
             ("stiffness", assignment.MODEL, flags.SHAPE_PROPERTIES),
             ("label_id", assignment.MODEL, None),
             ("heat", assignment.STATE, None),
@@ -165,7 +165,7 @@ class TestModelAttributeSpecs(unittest.TestCase):
                     frequency=newton.Model.AttributeFrequency.SHAPE,
                     assignment=attribute_assignment,
                     namespace="user",
-                    update_flags=update_flags,
+                    notify_flags=notify_flags,
                 )
             )
         # A redeclaration must declare the same flags.
@@ -176,10 +176,10 @@ class TestModelAttributeSpecs(unittest.TestCase):
                     dtype=wp.float32,
                     frequency=newton.Model.AttributeFrequency.SHAPE,
                     namespace="user",
-                    update_flags=flags.NONE,
+                    notify_flags=flags.NONE,
                 )
             )
-        # Only model attributes declare update flags.
+        # Only model attributes declare notify flags.
         with self.assertRaisesRegex(ValueError, "only model-assigned"):
             builder.add_custom_attribute(
                 ModelBuilder.CustomAttribute(
@@ -188,7 +188,7 @@ class TestModelAttributeSpecs(unittest.TestCase):
                     frequency=newton.Model.AttributeFrequency.SHAPE,
                     assignment=assignment.STATE,
                     namespace="user",
-                    update_flags=flags.NONE,
+                    notify_flags=flags.NONE,
                 )
             )
         builder.add_shape_sphere(builder.add_body(), radius=0.1)
@@ -211,7 +211,7 @@ class TestModelAttributeSpecs(unittest.TestCase):
             ("user:label_id", None),
         ):
             with self.subTest(attribute=name):
-                result = model.get_attribute_update_flags(name)
+                result = model.get_attribute_notify_flags(name)
                 self.assertEqual(result, expected)
                 if expected is not None:
                     self.assertIs(type(result), type(expected))
@@ -219,22 +219,22 @@ class TestModelAttributeSpecs(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             self.assertEqual(
-                model.get_attribute_update_flags("mujoco:dof_passive_stiffness"), flags.JOINT_DOF_FORCE_PROPERTIES
+                model.get_attribute_notify_flags("mujoco:dof_passive_stiffness"), flags.JOINT_DOF_FORCE_PROPERTIES
             )
         # State, control, and contacts attributes are not covered.
         for name in ("user:missing", "user:heat", "body_qdd", "rigid_contact_normal"):
             with self.subTest(missing=name):
                 with self.assertRaises(KeyError):
-                    model.get_attribute_update_flags(name)
+                    model.get_attribute_notify_flags(name)
 
         # Built-in flags name model attributes.
         blank = newton.Model(device="cpu")
         specs = newton.Model._CORE_ATTRIBUTE_SPECS
         self.assertEqual(
-            [name for name, spec in specs.items() if spec.update_flags is not None and not hasattr(blank, name)], []
+            [name for name, spec in specs.items() if spec.notify_flags is not None and not hasattr(blank, name)], []
         )
 
-    def test_redeclaration_without_update_flags_keeps_declared_flags(self):
+    def test_redeclaration_without_notify_flags_keeps_declared_flags(self):
         """Accept a solver attribute redeclared without flags, in either order, and keep the solver's flags."""
         flags = newton.ModelFlags
 
@@ -249,7 +249,7 @@ class TestModelAttributeSpecs(unittest.TestCase):
 
         def finalized_flags(builder):
             builder.add_body()
-            return builder.finalize(device="cpu").get_attribute_update_flags("mujoco:gravcomp")
+            return builder.finalize(device="cpu").get_attribute_notify_flags("mujoco:gravcomp")
 
         for plain_first in (True, False):
             with self.subTest(plain_first=plain_first):
@@ -276,7 +276,7 @@ class TestModelAttributeSpecs(unittest.TestCase):
         builder = ModelBuilder()
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         conflicting = plain_gravcomp()
-        conflicting.update_flags = flags.SHAPE_PROPERTIES
+        conflicting.notify_flags = flags.SHAPE_PROPERTIES
         with self.assertRaisesRegex(ValueError, "incompatible spec"):
             builder.add_custom_attribute(conflicting)
 
@@ -2689,6 +2689,41 @@ class TestModelMesh(unittest.TestCase):
                 builder._validate_structure()
 
 
+class TestShapePlaneEquation(unittest.TestCase):
+    def _check_plane(self, plane):
+        builder = newton.ModelBuilder()
+        shape = builder.add_shape_plane(plane=plane)
+        xform = builder.shape_transform[shape]
+        normal = np.array(plane[:3], dtype=np.float64)
+        norm = np.linalg.norm(normal)
+        normal /= norm
+        collision_normal = wp.quat_rotate(xform.q, wp.vec3(0.0, 0.0, 1.0))
+        assert_np_equal(np.array(collision_normal), normal, tol=1.0e-5)
+        assert_np_equal(np.array(xform.p), -plane[3] / norm * normal, tol=1.0e-5)
+
+    def test_plane_equation_sets_collision_normal_and_offset(self):
+        """The plane's local +Z is the equation normal and the plane passes through -d/|n| * n/|n|."""
+        cases = [
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, -1.0, 0.0),
+            (0.0, 0.0, -1.0, 2.0),
+            (0.0, 0.0, -3.0, 6.0),
+            (0.0, -1.0, 0.0, 1.0),
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, -0.05, -1.0, 0.0),
+            (1.0e-4, 0.0, 1.0, 0.0),
+        ]
+        for plane in cases:
+            with self.subTest(plane=plane):
+                self._check_plane(plane)
+
+    def test_plane_equation_accepts_integers(self):
+        """A plane equation given as integers is accepted."""
+        for plane in [(0, 0, 1, 0), (0, 0, -1, 2), (0, 1, 0, -1)]:
+            with self.subTest(plane=plane):
+                self._check_plane(plane)
+
+
 class TestShapeConfigValidation(unittest.TestCase):
     def test_shape_config_rejects_invalid_friction_mode(self):
         """Reject friction modes outside ShapeFrictionMode."""
@@ -4112,76 +4147,6 @@ class TestModelJoints(unittest.TestCase):
 
         self.assertIn("DFS topological order", str(cm.warning))
 
-    def test_mimic_constraint_programmatic(self):
-        """Test programmatic creation of mimic constraints."""
-        builder = newton.ModelBuilder()
-
-        # Create three links without implicit FREE joints.
-        b0 = builder.add_link()
-        b1 = builder.add_link()
-        b2 = builder.add_link()
-
-        j1 = builder.add_joint_revolute(
-            parent=-1,
-            child=b0,
-            axis=(0, 0, 1),
-            label="j1",
-        )
-        j2 = builder.add_joint_revolute(
-            parent=-1,
-            child=b1,
-            axis=(0, 0, 1),
-            label="j2",
-        )
-        j3 = builder.add_joint_revolute(
-            parent=-1,
-            child=b2,
-            axis=(0, 0, 1),
-            label="j3",
-        )
-        builder.add_articulation([j1])
-        builder.add_articulation([j2])
-        builder.add_articulation([j3])
-
-        # Add mimic constraints
-        with self.assertWarnsRegex(DeprecationWarning, "set_joint_mimic"):
-            _c1 = builder.add_constraint_mimic(
-                joint0=j2,
-                joint1=j1,
-                coef0=-0.25,
-                coef1=1.5,
-                label="mimic1",
-            )
-        with self.assertWarnsRegex(DeprecationWarning, "set_joint_mimic"):
-            _c2 = builder.add_constraint_mimic(
-                joint0=j3,
-                joint1=j1,
-                coef0=0.0,
-                coef1=-1.0,
-                enabled=False,
-                label="mimic2",
-            )
-
-        model = builder.finalize()
-
-        self.assertEqual(model.constraint_mimic_count, 2)
-
-        # Check first constraint
-        self.assertEqual(model.constraint_mimic_joint0.numpy()[0], j2)
-        self.assertEqual(model.constraint_mimic_joint1.numpy()[0], j1)
-        self.assertAlmostEqual(model.constraint_mimic_coef0.numpy()[0], -0.25)
-        self.assertAlmostEqual(model.constraint_mimic_coef1.numpy()[0], 1.5)
-        self.assertTrue(model.constraint_mimic_enabled.numpy()[0])
-        self.assertEqual(model.constraint_mimic_label[0], "mimic1")
-
-        # Check second constraint
-        self.assertEqual(model.constraint_mimic_joint0.numpy()[1], j3)
-        self.assertEqual(model.constraint_mimic_joint1.numpy()[1], j1)
-        self.assertAlmostEqual(model.constraint_mimic_coef0.numpy()[1], 0.0)
-        self.assertAlmostEqual(model.constraint_mimic_coef1.numpy()[1], -1.0)
-        self.assertFalse(model.constraint_mimic_enabled.numpy()[1])
-        self.assertEqual(model.constraint_mimic_label[1], "mimic2")
-
     def test_joint_mimic_metadata_and_evaluation(self):
         """Verify joint-owned mimic metadata evaluates scalar coordinates."""
         builder = newton.ModelBuilder()
@@ -4204,7 +4169,6 @@ class TestModelJoints(unittest.TestCase):
             model.joint_mimic_coeffs.numpy(),
             [(0.0, 1.0), (0.5, 2.0)],
         )
-        self.assertEqual(model.constraint_mimic_count, 0)
 
         state_in = model.state()
         state_out = model.state()
