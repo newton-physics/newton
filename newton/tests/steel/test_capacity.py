@@ -178,11 +178,14 @@ def test_unchecked_status_snapshot_is_kept_by_reset(test, device):
 
 
 def test_released_snapshot_solver_keeps_another_capture_valid(test, device):
-    """Release a solver that took and read a snapshot while another graph is being captured."""
+    """Release a solver that dropped rows in eager steps and read a snapshot while another graph is being captured."""
     model = _box_on_ground(device)
     solver = SolverSteel(model, free_body_constraint_max=1, warn_constraint_overflow=False)
+    pipeline = newton.CollisionPipeline(model)
+    _step(solver, model, pipeline, pipeline.contacts(), (model.state(), model.state()), steps=2)
     solver.snapshot_constraint_status()
-    solver.check_constraint_capacity(snapshot=True)
+    with test.assertRaisesRegex(RuntimeError, "free_body_constraint_max"):
+        solver.check_constraint_capacity(snapshot=True)
     counter = wp.zeros(1, dtype=int, device=device)
     with wp.ScopedCapture(device) as capture:
         counter.fill_(1)
@@ -528,26 +531,6 @@ def test_default_step_reads_nothing_back(test, device):
         wp.synchronize_device(device)
     solver.check_constraint_capacity()
     test.assertEqual(calls, dict.fromkeys(names, 0))
-
-
-def test_released_solver_keeps_another_capture_valid(test, device):
-    """Release a solver, fresh or after eager steps that dropped rows, while another graph is being captured."""
-    model, pipeline, contacts = _pad_slider(device)
-    states = (model.state(), model.state())
-    for steps in (0, 2):
-        with test.subTest(steps=steps):
-            solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
-            _step(solver, model, pipeline, contacts, states, steps=steps)
-            counter = wp.zeros(1, dtype=int, device=device)
-            with wp.ScopedCapture(device) as capture:
-                counter.fill_(1)
-                reference = weakref.ref(solver)
-                del solver
-                gc.collect()
-                test.assertIsNone(reference())
-                counter.fill_(2)
-            wp.capture_launch(capture.graph)
-            test.assertEqual(int(counter.numpy()[0]), 2)
 
 
 for name, function in (
@@ -1369,14 +1352,6 @@ add_function_test(
     "test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget",
     test_propagation_constraint_max_keeps_contact_rows_with_a_small_free_body_budget,
     devices=get_cuda_test_devices(),
-)
-
-
-add_function_test(
-    TestSteelCapacityStatus,
-    "test_released_solver_keeps_another_capture_valid",
-    test_released_solver_keeps_another_capture_valid,
-    devices=devices,
 )
 
 
