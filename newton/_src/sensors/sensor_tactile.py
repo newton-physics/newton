@@ -18,7 +18,7 @@ import warp as wp
 
 from ..exceptions import NewtonWarning
 from ..geometry.flags import ShapeFlags
-from ..geometry.sdf_hydroelastic import cache_shape_texture_sdf_data_kernel
+from ..geometry.sdf_hydroelastic import HydroelasticSDF, cache_shape_texture_sdf_data_kernel
 from ..geometry.sdf_texture import (
     TextureSDFData,
     texture_sample_sdf,
@@ -27,7 +27,6 @@ from ..geometry.sdf_texture import (
 )
 from ..sim.collide import CollisionPipeline
 from ..sim.model import Model
-from ..sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology, _shape_contact_pairs_for_mask
 from ..sim.state import State
 from ..utils.selection import match_labels
 
@@ -1016,11 +1015,9 @@ class SensorTactile:
         is_sensor[sensors] = True
         explicit = pipeline.broad_phase_mode == "explicit"
         # The same enumeration the pipeline sizes its hydroelastic pair buffer from: its
-        # explicit pair array, or the pairs the NXN and SAP broad phases can emit.
-        if explicit:
-            pairs = _shape_contact_pairs_for_mask(model, is_hydro, shape_pairs=pipeline.shape_pairs_filtered)
-        else:
-            pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydro)
+        # explicit pair array, or the pairs the NXN and SAP broad phases can emit, without
+        # the hydroelastic filter pairs.
+        pairs = HydroelasticSDF._routed_pairs(model, pipeline.shape_pairs_filtered if explicit else None)
         pairs = pairs.astype(np.int64)
         # Shapes on one body, and two static shapes, never collide, so the pipeline never routes them.
         body = model.shape_body.numpy()

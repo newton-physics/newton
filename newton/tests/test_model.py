@@ -2286,13 +2286,16 @@ class TestModelMesh(unittest.TestCase):
         body1 = robot.add_body()
         shape1 = robot.add_shape_box(body=body1, hx=0.5, hy=0.5, hz=0.5)
         robot.shape_collision_filter_pairs.append((shape0, shape1))
+        robot.add_shape_hydroelastic_filter_pair(shape1, shape0)
 
         builder = ModelBuilder()
         ground = builder.add_ground_plane()
         builder.replicate(robot, 2)
         builder.add_shape_collision_filter_pair(ground, 1)
 
-        model = builder.finalize(device="cpu")
+        # The boxes are not hydroelastic, so their pairs are stored without effect.
+        with self.assertWarnsRegex(newton.NewtonWarning, "hydroelastic filter pair"):
+            model = builder.finalize(device="cpu")
         expected_filters = {(1, 2), (3, 4), (ground, 1)}
 
         serialized = cast(Mapping[str, Any], pointer_as_key({"model": model}, format_type="json"))
@@ -2304,6 +2307,8 @@ class TestModelMesh(unittest.TestCase):
         self.assertIsInstance(restored_model.shape_collision_filter_pairs, AbstractSet)
         self.assertNotIsInstance(restored_model.shape_collision_filter_pairs, set)
         self.assertEqual(restored_model.shape_collision_filter_pairs, expected_filters)
+        self.assertEqual(model.shape_hydroelastic_filter_pairs, {(1, 2), (3, 4)})
+        self.assertEqual(restored_model.shape_hydroelastic_filter_pairs, {(1, 2), (3, 4)})
 
     def test_collision_filter_array_queries_match_set(self):
         """Packed-array membership and broad-phase pairs must match the public set."""

@@ -30,7 +30,13 @@ from newton._src.geometry.sdf_hydroelastic import (
 )
 from newton._src.geometry.sdf_mc import get_triangle_fraction
 from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
-from newton.geometry import HydroelasticSDF
+from newton._src.sim.collide import (
+    _CONVEX_PAIR_MAX_CONTACTS,
+    _HYDRO_PAIR_MAX_CONTACTS,
+    _estimate_rigid_contact_details,
+    _estimate_triangle_pair_details,
+)
+from newton.geometry import BroadPhaseExplicit, HydroelasticSDF, NarrowPhase
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -825,6 +831,121 @@ def test_broad_phase_sizing_ignores_authored_pairs(test, device):
     filtered = build_row(filter_last_pair=True)
     filtered.shape_contact_pairs = first_pair
     test.assertEqual(routed_pairs(filtered, "sap", capacity=2), {(0, 1)})
+
+
+def _hydroelastic_box_row(hydroelastic, *, hydroelastic_filter_pairs=(), world_count=1):
+    """Overlapping boxes in a row, one body each; ``hydroelastic`` lists each shape's ``is_hydroelastic``."""
+    scene = newton.ModelBuilder()
+    for i, is_hydroelastic in enumerate(hydroelastic):
+        cfg = scene.ShapeConfig(
+            is_hydroelastic=is_hydroelastic,
+            kh=1e8,
+            gap=0.0,
+            margin=0.0,
+            sdf_target_voxel_size=0.002 if is_hydroelastic else None,
+            sdf_narrow_band_range=(-0.01, 0.01),
+        )
+        body = scene.add_body(xform=wp.transform(wp.vec3(i * 0.015, 0, 0)))
+        scene.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01, cfg=cfg)
+    for shape_a, shape_b in hydroelastic_filter_pairs:
+        scene.add_shape_hydroelastic_filter_pair(shape_a, shape_b)
+    builder = newton.ModelBuilder()
+    builder.replicate(scene, world_count)
+    return builder
+
+
+def _contact_pairs(pipeline, model):
+    """Collide once and return the shape pairs with contacts and those routed to hydroelastic contact."""
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    n = int(contacts.rigid_contact_count.numpy()[0])
+    shapes = np.column_stack((contacts.rigid_contact_shape0.numpy()[:n], contacts.rigid_contact_shape1.numpy()[:n]))
+    count = int(pipeline.narrow_phase.shape_pairs_sdf_sdf_count.numpy()[0])
+    routed = pipeline.narrow_phase.shape_pairs_sdf_sdf.numpy()[:count]
+    return tuple(set(map(tuple, np.sort(pairs, axis=1).tolist())) for pairs in (shapes, routed))
+
+
+def test_hydroelastic_filter_pair_routing(test, device):
+    """Keep filtered pairs of hydroelastic shapes on ordinary contact, in every world.
+
+    Args:
+        test: Unittest-style assertion helper.
+        device: Warp device under test.
+    """
+    # Shapes per world: four hydroelastic and one ordinary. Pairs (2, 3) and (1, 3) are filtered.
+    builder = _hydroelastic_box_row(
+        [True, True, True, True, False], hydroelastic_filter_pairs=[(3, 2), (1, 3)], world_count=2
+    )
+    # One more pair in the second world only, and a repeated pair.
+    builder.add_shape_hydroelastic_filter_pair(6, 5)
+    builder.add_shape_hydroelastic_filter_pair(6, 8)
+    model = builder.finalize(device=device)
+    pairs = [(1, 3), (2, 3), (5, 6), (6, 8), (7, 8)]
+    test.assertEqual(model.shape_hydroelastic_filter_pairs, set(pairs))
+    test.assertEqual(len(model.shape_hydroelastic_filter_pairs), 5)
+    test.assertIn((5, 6), model.shape_hydroelastic_filter_pairs)
+    test.assertNotIn((0, 1), model.shape_hydroelastic_filter_pairs)
+    np.testing.assert_array_equal(model.shape_hydroelastic_filter_pairs_array(), pairs)
+    neighbours = {(i + offset, i + offset + 1) for offset in (0, 5) for i in range(4)}
+    for mode in ("explicit", "nxn", "sap"):
+        with test.subTest(mode=mode):
+            pipeline = newton.CollisionPipeline(model, broad_phase=mode)
+            # The six pairs of hydroelastic shapes of each world without the filtered ones.
+            test.assertEqual(pipeline.hydroelastic_sdf.max_num_shape_pairs, 7)
+            touching, routed = _contact_pairs(pipeline, model)
+            test.assertEqual(touching, neighbours)
+            test.assertEqual(routed, {(0, 1), (1, 2), (6, 7)})
+
+    # Without filter pairs, every pair of hydroelastic shapes is routed.
+    model = _hydroelastic_box_row([True] * 3).finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    test.assertEqual(pipeline.hydroelastic_sdf.max_num_shape_pairs, 3)
+    test.assertEqual(_contact_pairs(pipeline, model)[1], {(0, 1), (1, 2)})
+
+    # Filtered pairs count as ordinary pairs in the contact estimates; only they allow speculative contacts.
+    model = _hydroelastic_box_row([True] * 3, hydroelastic_filter_pairs=[(1, 2)]).finalize(device=device)
+    contacts_per_pair = (2 * _HYDRO_PAIR_MAX_CONTACTS + _CONVEX_PAIR_MAX_CONTACTS) // 3
+    test.assertEqual(_estimate_rigid_contact_details(model).pair_estimate_contacts_per_pair, contacts_per_pair)
+    mesh_like = np.ones(3, dtype=bool)
+    estimate = _estimate_triangle_pair_details(
+        model, model.shape_contact_pairs.numpy(), mesh_like, mesh_like, ~mesh_like, True
+    )
+    test.assertEqual(estimate.mesh_pair_count, 1)
+    with test.assertRaises(NotImplementedError):
+        newton.CollisionPipeline(model, speculative_contact_gap_max=0.01)
+    model = _hydroelastic_box_row([True] * 3, hydroelastic_filter_pairs=[(0, 1), (0, 2), (1, 2)])
+    model = model.finalize(device=device)
+    test.assertEqual(_estimate_rigid_contact_details(model).pair_estimate_contacts_per_pair, _CONVEX_PAIR_MAX_CONTACTS)
+    test.assertIsNone(newton.CollisionPipeline(model, speculative_contact_gap_max=0.01).hydroelastic_sdf)
+
+
+def test_hydroelastic_filter_pair_validation(test, device):
+    """Reject hydroelastic filter pairs that cannot be applied.
+
+    Args:
+        test: Unittest-style assertion helper.
+        device: Warp device under test.
+    """
+    with test.assertRaisesRegex(ValueError, "Invalid hydroelastic filter pair"):
+        _hydroelastic_box_row([True, True], hydroelastic_filter_pairs=[(0, 2)])
+
+    # A pair with a shape that is not hydroelastic is kept, but has no effect.
+    builder = _hydroelastic_box_row([True, False, True], hydroelastic_filter_pairs=[(0, 1), (0, 2)], world_count=2)
+    builder.add_shape_hydroelastic_filter_pair(1, 5)
+    with test.assertWarnsRegex(newton.NewtonWarning, "3 hydroelastic filter pair"):
+        model = builder.finalize(device=device)
+    test.assertEqual(len(model.shape_hydroelastic_filter_pairs), 5)
+
+    # A supplied narrow phase does not know the model's filter pairs.
+    model = _hydroelastic_box_row([True, True], hydroelastic_filter_pairs=[(0, 1)]).finalize(device=device)
+    narrow_phase = NarrowPhase(
+        max_candidate_pairs=8,
+        device=device,
+        shape_aabb_lower=wp.zeros(model.shape_count, dtype=wp.vec3, device=device),
+        shape_aabb_upper=wp.zeros(model.shape_count, dtype=wp.vec3, device=device),
+    )
+    with test.assertRaisesRegex(ValueError, "narrow_phase is provided"):
+        newton.CollisionPipeline(model, broad_phase=BroadPhaseExplicit(), narrow_phase=narrow_phase)
 
 
 def test_buffer_fraction_no_crash(test, device):
@@ -3860,6 +3981,20 @@ add_function_test(
     TestHydroelastic,
     "test_broad_phase_sizing_ignores_authored_pairs",
     test_broad_phase_sizing_ignores_authored_pairs,
+    devices=cuda_devices,
+    check_output=False,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_hydroelastic_filter_pair_routing",
+    test_hydroelastic_filter_pair_routing,
+    devices=cuda_devices,
+    check_output=False,
+)
+add_function_test(
+    TestHydroelastic,
+    "test_hydroelastic_filter_pair_validation",
+    test_hydroelastic_filter_pair_validation,
     devices=cuda_devices,
     check_output=False,
 )

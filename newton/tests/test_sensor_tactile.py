@@ -412,6 +412,23 @@ class TestSensorTactile(unittest.TestCase):
         sensor = SensorTactile(model, pipeline, "pad", self.points, self.normals)
         self.assertEqual(sensor.counterpart_indices, [[1, 2]])
 
+    def test_skips_hydroelastic_filter_pairs(self):
+        """A hydroelastic filter pair uses ordinary contact and gives no reading."""
+        builder = _scene()
+        far = builder.add_body(xform=wp.transform(wp.vec3(0.5, 0.0, 0.0)), label="far_body")
+        builder.add_shape_box(far, hx=0.004, hy=0.004, hz=0.004, cfg=_object_cfg(), label="far")
+        builder.add_shape_hydroelastic_filter_pair(0, 1)
+        model = builder.finalize(device=self.device)
+        state = model.state()
+        _set_object_heights(model, state, [_object_height(0.001, 0.004)])
+        for mode in ("explicit", "nxn", "sap"):
+            with self.subTest(mode=mode):
+                pipeline = newton.CollisionPipeline(model, broad_phase=mode)
+                sensor = SensorTactile(model, pipeline, "pad", self.points, self.normals)
+                self.assertEqual(sensor.counterpart_indices, [[2]])
+                sensor.update(state)
+                np.testing.assert_array_equal(sensor.deformation.numpy(), 0.0)
+
     def test_reads_kinematic_pairs_the_pipeline_drops(self):
         """Pose-driven kinematic pads read objects the pipeline excludes as immovable pairs."""
         builder = newton.ModelBuilder()

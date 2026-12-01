@@ -296,6 +296,134 @@ class _ShapeCollisionFilterPairs(AbstractSet[tuple[int, int]]):
         return self._pairs_array
 
 
+_FILTER_PAIR_CHUNK_SIZE = 1 << 20
+
+
+class _ShapeHydroelasticFilterPairs(_ShapeCollisionFilterPairs):
+    """Read-only set of filter pairs that stores replicated pairs once per source builder.
+
+    A block is one copy of a source builder. Its pairs are stored relative to its
+    first shape, in a table shared by every copy of that builder. ``shape_key``
+    numbers the shapes of a block within the block's table, so a pair of one block
+    is found from its two keys.
+    """
+
+    def __init__(
+        self,
+        shape_count: int = 0,
+        pairs: np.ndarray | None = None,
+        blocks: Iterable[tuple[np.ndarray, int, np.ndarray]] = (),
+    ):
+        """
+        Args:
+            shape_count: Number of shapes in the model.
+            pairs: Sorted unique packed pair codes of the pairs outside of blocks.
+            blocks: For each source builder, its canonical pairs relative to a
+                block's first shape, shape [pair_count, 2], the shape count of a
+                block, and the first shape of each block. Blocks must not overlap.
+        """
+        self.shape_key = np.full(shape_count, -1, dtype=np.int32)
+        """Key of each shape within the table of its block, or -1, shape [shape_count]."""
+        self._blocks: list[tuple[np.ndarray, np.ndarray]] = []
+        self._pairs_array = None
+        self._expanded: np.ndarray | None = None
+        key_codes = []
+        key_start = 0
+        self._count = 0
+        for block_pairs, block_shape_count, block_starts in blocks:
+            local_pairs = np.asarray(block_pairs, dtype=np.int64).reshape((-1, 2))
+            starts = np.asarray(block_starts, dtype=np.int64)
+            if not len(local_pairs) or not len(starts):
+                continue
+            local_pairs = _unpack_shape_pair_codes(
+                np.unique(_pack_shape_pair_codes(local_pairs[:, 0], local_pairs[:, 1]))
+            ).astype(np.int64)
+            keys = np.arange(key_start, key_start + block_shape_count, dtype=np.int32)
+            self.shape_key[starts[:, None] + np.arange(block_shape_count)] = keys
+            # Key ranges grow with each table, so the concatenated codes stay sorted.
+            key_codes.append(_pack_shape_pair_codes(local_pairs[:, 0] + key_start, local_pairs[:, 1] + key_start))
+            self._blocks.append((local_pairs, starts))
+            key_start += block_shape_count
+            self._count += len(local_pairs) * len(starts)
+        self._key_codes = np.concatenate(key_codes) if key_codes else np.empty(0, dtype=np.int64)
+        pairs = np.empty(0, dtype=np.int64) if pairs is None else pairs
+        if len(pairs) and len(self._key_codes):
+            pairs = pairs[~self._mask_block_pairs(pairs >> 32, pairs & 0xFFFFFFFF)]
+        self._pairs = _ShapeCollisionFilterPairs(pairs)
+        self._count += len(pairs)
+
+    @property
+    def _packed(self) -> np.ndarray:
+        """Sorted unique packed codes of every pair, expanded on first use."""
+        if self._expanded is None:
+            chunks = [self._pairs._packed]
+            for local_pairs, starts in self._blocks:
+                pairs = (local_pairs[None, :, :] + starts[:, None, None]).reshape((-1, 2))
+                chunks.append(_pack_shape_pair_codes(pairs[:, 0], pairs[:, 1]))
+            self._expanded = np.sort(np.concatenate(chunks))
+        return self._expanded
+
+    def __bool__(self) -> bool:
+        return self._count > 0
+
+    def __len__(self) -> int:
+        return self._count
+
+    def _mask_block_pairs(self, shape_a: np.ndarray, shape_b: np.ndarray) -> np.ndarray:
+        """Return membership of canonical pairs in the block tables."""
+        last = len(self.shape_key) - 1
+        key_a = self.shape_key[np.minimum(shape_a, last)].astype(np.int64)
+        key_b = self.shape_key[np.minimum(shape_b, last)].astype(np.int64)
+        # Two shapes of one block are equally far from their keys.
+        same_block = (key_a >= 0) & (key_b >= 0) & (shape_b <= last) & (shape_a - key_a == shape_b - key_b)
+        codes = (key_a << 32) | key_b
+        index = np.minimum(np.searchsorted(self._key_codes, codes), len(self._key_codes) - 1)
+        return same_block & (self._key_codes[index] == codes)
+
+    def _contains_code(self, code: int) -> bool:
+        return bool(self.mask_pairs(np.array([[code >> 32, code & 0xFFFFFFFF]], dtype=np.int64))[0])
+
+    def mask_pairs(self, pairs: np.ndarray) -> np.ndarray:
+        """Return a boolean membership mask for shape pairs in any order."""
+        if pairs.shape[0] == 0 or not self._count:
+            return np.zeros(pairs.shape[0], dtype=bool)
+        mask = self._pairs.mask_pairs(pairs)
+        if len(self._key_codes):
+            # Bound the scratch memory independently of the number of pairs.
+            for start in range(0, pairs.shape[0], _FILTER_PAIR_CHUNK_SIZE):
+                chunk = pairs[start : start + _FILTER_PAIR_CHUNK_SIZE]
+                shape_a = np.minimum(chunk[:, 0], chunk[:, 1]).astype(np.int64)
+                shape_b = np.maximum(chunk[:, 0], chunk[:, 1]).astype(np.int64)
+                mask[start : start + _FILTER_PAIR_CHUNK_SIZE] |= self._mask_block_pairs(shape_a, shape_b)
+        return mask
+
+    def count_pairs_outside(self, shape_mask: np.ndarray) -> int:
+        """Return the number of pairs with a shape that is not set in ``shape_mask``."""
+        outside = ~np.asarray(shape_mask, dtype=bool)
+        pairs = self._pairs.pairs_array()
+        count = int(np.count_nonzero(outside[pairs[:, 0]] | outside[pairs[:, 1]]))
+        for local_pairs, starts in self._blocks:
+            block_outside = outside[starts[:, None] + np.arange(int(local_pairs.max()) + 1)]
+            # Only the copies with such a shape are expanded.
+            block_outside = block_outside[block_outside.any(axis=1)]
+            step = max(1, _FILTER_PAIR_CHUNK_SIZE // len(local_pairs))
+            for start in range(0, len(block_outside), step):
+                chunk = block_outside[start : start + step]
+                count += int(np.count_nonzero(chunk[:, local_pairs[:, 0]] | chunk[:, local_pairs[:, 1]]))
+        return count
+
+    def lookup_table(self) -> np.ndarray:
+        """Return the pairs as rows sorted lexicographically, shape [row_count, 2].
+
+        A block pair is stored once as its ``shape_key`` pair. A pair ``(a, b)``
+        outside of blocks is stored as ``(-b - 1, -a - 1)``.
+        """
+        keys = _unpack_shape_pair_codes(self._key_codes)
+        pairs = self._pairs.pairs_array()
+        rows = np.concatenate((np.stack((-pairs[:, 1] - 1, -pairs[:, 0] - 1), axis=1), keys))
+        return rows[np.lexsort((rows[:, 1], rows[:, 0]))]
+
+
 class Model:
     """
     Represents the static (non-time-varying) definition of a simulation model in Newton.
@@ -657,6 +785,10 @@ class Model:
             compaction_policy="world_start",
         ),
         "shape_collision_filter_pairs": AttributeSpec(
+            AttributeFrequency.ONCE,
+            compaction_policy="passthrough",
+        ),
+        "shape_hydroelastic_filter_pairs": AttributeSpec(
             AttributeFrequency.ONCE,
             compaction_policy="passthrough",
         ),
@@ -1152,6 +1284,7 @@ class Model:
         self.shape_collision_group: wp.array[wp.int32] | None = None
         """Collision group of each shape, shape [shape_count], int. Array populated during finalization."""
         self._shape_collision_filter_pairs = _ShapeCollisionFilterPairs(np.empty(0, dtype=np.int64))
+        self._shape_hydroelastic_filter_pairs = _ShapeHydroelasticFilterPairs()
         self.shape_collision_radius: wp.array[wp.float32] | None = None
         """Collision radius [m] for bounding sphere broadphase, shape [shape_count], float. Not supported by :class:`~newton.solvers.SolverMuJoCo`."""
         self._shape_contact_pairs: wp.array[wp.vec2i] | None = None
@@ -1997,18 +2130,22 @@ class Model:
         """Install the canonical filter store: sorted unique packed pair codes."""
         self._shape_collision_filter_pairs = _ShapeCollisionFilterPairs(packed)
 
-    def _set_shape_collision_filter_pairs(self, pairs: Iterable[tuple[int, int]]) -> None:
-        """Install canonical filter pairs from a serialized model."""
+    @staticmethod
+    def _pack_serialized_filter_pairs(pairs: Iterable[tuple[int, int]]) -> np.ndarray:
+        """Return sorted unique packed pair codes for serialized filter pairs."""
         pair_array = np.asarray(tuple(pairs), dtype=np.int64).reshape((-1, 2))
         if pair_array.shape[0] == 0:
-            self._set_shape_collision_filter_packed(np.empty(0, dtype=np.int64))
-            return
+            return np.empty(0, dtype=np.int64)
 
         packed = _pack_shape_pair_codes(pair_array[:, 0], pair_array[:, 1])
         packed.sort()
         if packed.shape[0] > 1:
             packed = packed[np.concatenate(([True], packed[1:] != packed[:-1]))]
-        self._set_shape_collision_filter_packed(packed)
+        return packed
+
+    def _set_shape_collision_filter_pairs(self, pairs: Iterable[tuple[int, int]]) -> None:
+        """Install canonical filter pairs from a serialized model."""
+        self._set_shape_collision_filter_packed(self._pack_serialized_filter_pairs(pairs))
 
     @property
     def shape_collision_filter_pairs(self) -> AbstractSet[tuple[int, int]]:
@@ -2072,6 +2209,37 @@ class Model:
             pairs = pairs.astype(np.int64)
         pairs = pairs.reshape((-1, 2))
         return self._shape_collision_filter_pairs.mask_pairs(pairs)
+
+    def _set_shape_hydroelastic_filter_pairs(self, pairs: Iterable[tuple[int, int]]) -> None:
+        """Install canonical hydroelastic filter pairs from a serialized model."""
+        self._shape_hydroelastic_filter_pairs = _ShapeHydroelasticFilterPairs(
+            pairs=self._pack_serialized_filter_pairs(pairs)
+        )
+
+    @property
+    def shape_hydroelastic_filter_pairs(self) -> AbstractSet[tuple[int, int]]:
+        """Read-only set of canonical shape index pairs that collide with ordinary instead of hydroelastic contact.
+
+        .. experimental::
+
+            ``shape_hydroelastic_filter_pairs`` may change without the normal
+            deprecation period.
+        """
+        return self._shape_hydroelastic_filter_pairs
+
+    def shape_hydroelastic_filter_pairs_array(self) -> np.ndarray:
+        """Return the hydroelastic filter pairs as an array.
+
+        .. experimental::
+
+            ``shape_hydroelastic_filter_pairs_array`` may change without the
+            normal deprecation period.
+
+        Returns:
+            Canonical shape index pairs sorted lexicographically, shape
+            [pair_count, 2].
+        """
+        return self._shape_hydroelastic_filter_pairs.pairs_array()
 
     def _attribute_spec(self, name: str) -> Model.AttributeSpec | None:
         """Return current metadata, including legacy mapping overrides."""

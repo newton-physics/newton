@@ -66,6 +66,7 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_counts,
     _shape_contact_pair_override,
     _shape_contact_pair_sums_per_shape,
+    _shape_contact_pairs_for_mask,
 )
 from ..sim.state import State
 
@@ -962,19 +963,37 @@ def _estimate_rigid_contact_from_pair_caps(
         else np.zeros(shape_count, dtype=bool)
     )
 
+    # Hydroelastic filter pairs use ordinary contact.
+    filtered_pairs = np.empty((0, 2), dtype=np.int32)
+    filter_pairs = getattr(model, "_shape_hydroelastic_filter_pairs", None)
+    if filter_pairs:
+        hydro_pairs = _shape_contact_pairs_for_mask(model, hydro_mask)
+        filtered = filter_pairs.mask_pairs(hydro_pairs)
+        filtered_pairs = hydro_pairs[filtered]
+        # Only shapes with a hydroelastic pair take the hydroelastic cap in the locality budget.
+        hydro_cap_mask = np.zeros(shape_count, dtype=bool)
+        hydro_cap_mask[hydro_pairs[~filtered].ravel()] = True
+    else:
+        hydro_cap_mask = hydro_mask
+
     def count(mask):
         return _shape_contact_pair_count_for_mask(model, mask)
+
+    def count_hydro(mask):
+        """Count the pairs with both shapes in ``mask`` that take the hydroelastic path."""
+        filtered = np.count_nonzero(mask[filtered_pairs[:, 0]] & mask[filtered_pairs[:, 1]])
+        return count(mask & hydro_mask) - int(filtered)
 
     def pair_caps(within):
         """Count the pairs with both shapes in ``within`` and sum their per-pair caps."""
         pairs = count(within)
-        # Pairs of two hydroelastic shapes take the hydroelastic path; other mesh-involved pairs are reduced.
-        hydro = count(within & hydro_mask)
-        mesh = pairs - count(within & ~mesh_mask) - (hydro - count(within & hydro_mask & ~mesh_mask))
+        # Pairs that take the hydroelastic path are not reduced as mesh-involved pairs.
+        hydro = count_hydro(within)
+        mesh = pairs - count(within & ~mesh_mask) - (hydro - count_hydro(within & ~mesh_mask))
         sdf_edge = within & sdf_edge_mask
         sdf_edge_box = sdf_edge & fixed_box_mask
         mesh += count(sdf_edge) - count(sdf_edge_box)
-        mesh -= count(sdf_edge & hydro_mask) - count(sdf_edge_box & hydro_mask)
+        mesh -= count_hydro(sdf_edge) - count_hydro(sdf_edge_box)
         convex = pairs - mesh - hydro
         caps = convex * _CONVEX_PAIR_MAX_CONTACTS + mesh * _MESH_PAIR_MAX_CONTACTS + hydro * _HYDRO_PAIR_MAX_CONTACTS
         return pairs, caps
@@ -991,7 +1010,7 @@ def _estimate_rigid_contact_from_pair_caps(
         active = routed_mask & ~plane_shape
         shape_cap = np.full(int(np.count_nonzero(active)), _CONVEX_PAIR_MAX_CONTACTS, dtype=np.int64)
         shape_cap[(mesh_mask | sdf_edge_mask)[active]] = _MESH_PAIR_MAX_CONTACTS
-        shape_cap[hydro_mask[active]] = _HYDRO_PAIR_MAX_CONTACTS
+        shape_cap[hydro_cap_mask[active]] = _HYDRO_PAIR_MAX_CONTACTS
         nonplane_locality = int(shape_cap.sum()) * _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE // 2
     locality_cap = pair_contacts - nonplane_pair_contacts + nonplane_locality
 
@@ -1242,7 +1261,12 @@ def _count_routed_pairs(
     routed |= planar_sdf_mask[shape_a] & planar_sdf_mask[shape_b] & ~(box[shape_a] & box[shape_b])
     if hydroelastic:
         hydro = (model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0
-        routed &= ~(hydro[shape_a] & hydro[shape_b])
+        hydro_pairs = np.flatnonzero(routed & hydro[shape_a] & hydro[shape_b])
+        # Hydroelastic filter pairs stay on ordinary contact.
+        filtered = model._shape_hydroelastic_filter_pairs.mask_pairs(
+            np.column_stack((shape_a[hydro_pairs], shape_b[hydro_pairs]))
+        )
+        routed[hydro_pairs[~filtered]] = False
     shape_a = shape_a[routed].astype(np.int64)
     shape_b = shape_b[routed].astype(np.int64)
     if len(shape_a) == 0:
@@ -2178,6 +2202,8 @@ class CollisionPipeline:
                 raise ValueError("body_pair_reduction requires the pipeline to build its own narrow phase")
             if sdf_hydroelastic_config is not None:
                 raise ValueError("sdf_hydroelastic_config cannot be used when narrow_phase is provided")
+            if len(model.shape_hydroelastic_filter_pairs):
+                raise ValueError("Hydroelastic filter pairs cannot be used when narrow_phase is provided")
             if contact_reduction_hashtable_size_factor != 0.25:
                 raise ValueError(
                     "contact_reduction_hashtable_size_factor cannot be used when narrow_phase is provided; "
@@ -2288,6 +2314,13 @@ class CollisionPipeline:
                     hydroelastic_pair_count = _shape_contact_pair_count_for_mask(
                         model, is_hydroelastic, shape_pairs=self.shape_pairs_filtered
                     )
+                if (
+                    hydroelastic_pair_count
+                    and len(model.shape_hydroelastic_filter_pairs)
+                    and not len(HydroelasticSDF._routed_pairs(model, self.shape_pairs_filtered))
+                ):
+                    # Every pair of hydroelastic shapes is filtered and uses ordinary contact.
+                    hydroelastic_pair_count = 0
                 if np.count_nonzero(is_hydroelastic) > 1 and hydroelastic_pair_count:
                     raise NotImplementedError(
                         "Speculative contact generation does not yet support hydroelastic SDF contacts"
