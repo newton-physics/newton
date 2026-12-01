@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -151,25 +152,25 @@ class TestBodyVariants(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one variant per body"):
             _select(model, [0])
 
-    def test_variant_attribute_update_flags(self):
-        """Variants' declarations of a shape attribute merge their update flags in any order."""
+    def test_variant_attribute_notify_flags(self):
+        """Variants' declarations of a shape attribute merge their notify flags in any order."""
         shape_properties = newton.ModelFlags.SHAPE_PROPERTIES
 
-        def flagged(update_flags):
+        def flagged(notify_flags):
             variant = _variant("cube")
             tag = variant.custom_attributes["test:tag"]
-            variant.custom_attributes["test:tag"] = replace(tag, update_flags=update_flags)
+            variant.custom_attributes["test:tag"] = replace(tag, notify_flags=notify_flags)
             return variant
 
         for order in ((None, shape_properties), (shape_properties, None)):
             with self.subTest(order=order):
                 builder = newton.ModelBuilder()
-                variants = [flagged(update_flags) for update_flags in order]
+                variants = [flagged(notify_flags) for notify_flags in order]
                 builder.add_body_variants(builder.add_body(), variants)
                 model = builder.finalize(device="cpu")
-                self.assertEqual(model.get_attribute_update_flags("test:tag"), shape_properties)
+                self.assertEqual(model.get_attribute_notify_flags("test:tag"), shape_properties)
                 # The variant without flags keeps its own declaration.
-                self.assertIsNone(variants[order.index(None)].custom_attributes["test:tag"].update_flags)
+                self.assertIsNone(variants[order.index(None)].custom_attributes["test:tag"].notify_flags)
 
         # An undeclared first variant does not hide a conflict between later ones.
         builder = newton.ModelBuilder()
@@ -185,7 +186,7 @@ class TestBodyVariants(unittest.TestCase):
             )
         )
         builder.add_body_variants(builder.add_body(), [flagged(shape_properties)])
-        self.assertEqual(builder.custom_attributes["test:tag"].update_flags, shape_properties)
+        self.assertEqual(builder.custom_attributes["test:tag"].notify_flags, shape_properties)
 
     def test_variant_ids_follow_bodies(self):
         """Variant ids are positions in each body's list, whatever else the scene declares."""
@@ -566,10 +567,13 @@ def test_steel_torsion_covers_variants(test, device):
     # Torsion does not support meshes, even ones that are not selected at construction.
     with test.assertRaisesRegex(ValueError, r"geometry of shapes \[0\]"):
         steel(model(0.01, 0.0, initial=1), **options)
-    # A cube with a torsion radius enables torsion while the mesh is selected.
+    # A cube with a torsion radius enables torsion while the mesh is selected. The object is a free body, so its
+    # free-body spin row covers the mesh without a radius and the radius warning does not apply.
     variants = model(0.0, 0.01, initial=0)
-    with test.assertWarnsRegex(newton.NewtonWarning, "positive steel:min_torsional_patch_radius"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", newton.NewtonWarning)
         solver = steel(variants, **options)
+    test.assertTrue(solver._free_rigid_angular_rows)
     test.assertEqual(solver._device_torsion.supported.numpy().tolist(), [0])
     solver.notify_model_changed(_select(variants, [1]))
     test.assertEqual(solver._device_torsion.supported.numpy().tolist(), [1])

@@ -540,7 +540,8 @@ residual definitions are backend-specific:
   [N·s or N·m·s].
   ``r_d = ||P^-1 D (x - x_prev)||_inf`` is the change of constraint velocity
   between iterates [m/s or rad/s], with ``D`` the preconditioned Delassus
-  matrix. With ``dual_residual_mode="standard"`` or an iterative linear solver,
+  matrix, over all rows except the joint rows dropped as redundant, whose
+  velocity follows from the kept rows. With ``dual_residual_mode="standard"`` or an iterative linear solver,
   it is instead the ADMM dual
   residual ``r_d = ||P^-1 (eta (x - x_prev) + rho_i (y - y_prev))||_inf``, with
   ``rho_i`` the penalty of each row, which is zero on unpenalized bilateral
@@ -605,3 +606,22 @@ or entirely actuated. Different non-passive target modes are allowed within a
 joint, but mixing passive and actuated DoFs within one joint is not yet
 supported. The ``fk_actuation_flag`` model attribute provides an explicit
 joint-level override for this FK partition.
+
+Joint constraint forces
+-----------------------
+
+:meth:`~newton.solvers.SolverKamino.register_custom_attributes` registers
+state attributes that receive the joint constraint forces [N or N·m] of
+each step. Kamino reads them back as the warm start of the next step:
+
+- ``joint_lambdas``: kinematic joint constraints, one entry per joint
+  constraint.
+- ``joint_lambdas_dyn``: implicit joint dynamics (armature, damping, and
+  implicit PD), one entry per joint DoF.
+- ``joint_lambdas_f``: Coulomb joint friction, one entry per joint DoF.
+- ``joint_lambdas_tau``: effort-limited implicit PD, one entry per joint DoF.
+
+A DoF without a constraint of the given kind reads zero. Register the
+attributes before finalizing the model so :meth:`~newton.Model.state`
+allocates them; otherwise the first step or reset allocates them, which is not
+safe during CUDA graph capture.

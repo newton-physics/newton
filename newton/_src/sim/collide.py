@@ -61,6 +61,7 @@ from ..geometry.types import GeoType
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
+    _shape_contact_pair_broad_phase_topology,
     _shape_contact_pair_count_for_mask,
     _shape_contact_pair_counts,
     _shape_contact_pair_override,
@@ -2271,9 +2272,15 @@ class CollisionPipeline:
             if self._speculative_enabled:
                 shape_flags_np = model.shape_flags.numpy()
                 is_hydroelastic = (shape_flags_np & int(ShapeFlags.HYDROELASTIC)) != 0
-                if np.count_nonzero(is_hydroelastic) > 1 and _shape_contact_pair_count_for_mask(
-                    model, is_hydroelastic, shape_pairs=self.shape_pairs_filtered
-                ):
+                if self.shape_pairs_filtered is None:
+                    # NXN and SAP emit pairs from the model topology, not from model.shape_contact_pairs.
+                    topology = _shape_contact_pair_broad_phase_topology(model)
+                    hydroelastic_pair_count = int(topology.count_pairs(is_hydroelastic).sum())
+                else:
+                    hydroelastic_pair_count = _shape_contact_pair_count_for_mask(
+                        model, is_hydroelastic, shape_pairs=self.shape_pairs_filtered
+                    )
+                if np.count_nonzero(is_hydroelastic) > 1 and hydroelastic_pair_count:
                     raise NotImplementedError(
                         "Speculative contact generation does not yet support hydroelastic SDF contacts"
                     )
