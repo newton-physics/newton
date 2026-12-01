@@ -49,36 +49,29 @@ Select determinism at construction, before derived model constants are computed:
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
     )
 
-Newton uses ``mujoco_warp.DeterminismType`` to map
-``NOT_GUARANTEED`` to ``NONE`` and ``RUN_TO_RUN`` to ``ALL`` on
-``solver.mjw_model.opt.deterministic`` immediately after model upload.
-``None`` inherits the Warp global mode at construction. Stronger modes such
-as ``GPU_TO_GPU`` are rejected on this native path. This option controls
-MuJoCo Warp execution, not the ``use_mujoco_cpu=True`` backend.
+``RUN_TO_RUN`` sets MuJoCo Warp's determinism option
+(``solver.mjw_model.opt.deterministic``) to ``DeterminismType.ALL``, and
+``NOT_GUARANTEED`` sets it to ``NONE``. ``None`` uses the Warp global mode
+(``wp.config.deterministic``) at construction. Stronger modes such as
+``GPU_TO_GPU`` are rejected. The option applies to MuJoCo Warp, not to the
+``use_mujoco_cpu=True`` backend.
 
-The native backend selects its supported deterministic reductions and record
-bounds. Newton does not force Warp's global deterministic compilation onto
-every MJWarp kernel: that can fail on kernels that mix direct writes and
-atomic updates. Newton resets only the inherited ``deterministic`` option on
-MJWarp's source modules to ``NOT_GUARANTEED``, preserving backend-owned record
-bounds and other options. Native factories select deterministic reductions
-using the model flags. The temporary global configuration is restored on exit,
-including exceptions. Newton's contact-conversion kernels retain the requested
-Warp mode separately.
+``ALL`` turns on three MuJoCo Warp features:
 
-``ATOMICS`` selects backend-authored reduction paths in
-smooth dynamics (including mass/inertia and force accumulation), supported
-constraint/solver operations, passive forces, derivatives, sleeping, and
-selected sensors. This is per-kernel coverage, not a promise that every
-operation in those stages is deterministic. Newton does not broaden native
-atomic coverage with global compilation.
+* ``ATOMICS``: kernels that add up values from many GPU threads, such as mass
+  matrix and force accumulation, use reductions whose result does not depend
+  on thread order. MuJoCo Warp enables this kernel by kernel, so not every
+  operation is covered.
+* ``CONTACTS``: contacts from MuJoCo Warp's collision detection are sorted
+  into a fixed order by world, geometry, and contact data, instead of the
+  order in which GPU threads happened to write them.
+* ``CONSTRAINT``: constraint rows are sorted the same way. This also orders
+  contacts that Newton passes in with ``use_mujoco_contacts=False``.
 
-``CONTACTS`` sorts the contacts that MuJoCo Warp collision detection writes
-into a canonical order keyed by world, geometry, and contact data instead of
-by allocation slot. ``CONSTRAINT`` sorts the assembled constraint rows the
-same way and remaps the contact, friction, and sparse-Jacobian references to
-them. Constraint sorting ranks contacts by their keys, so it also orders
-contacts that Newton converts with ``use_mujoco_contacts=False``.
+MuJoCo Warp decides which of its kernels use these deterministic code paths.
+Newton does not apply the Warp global deterministic mode to MuJoCo Warp's
+kernels, because some of them fail to compile with it. Newton's own
+contact-conversion kernels use the requested mode.
 
 .. important::
 
