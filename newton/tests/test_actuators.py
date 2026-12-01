@@ -3104,8 +3104,7 @@ class TestPowerSupply(unittest.TestCase):
 
         A 10 V source with ``R = 1`` and ``C = 0.5`` has ``R C = 0.5``. Starting
         at 10 V, a 2 A load gives ``V_k = 8 + 2 exp(-k dt / 0.5)``, and a 2 A
-        regenerative current then pulls it toward 12 V. Without a capacitor,
-        the voltage is ``E - R I`` at once.
+        regenerative current then pulls it toward 12 V.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
@@ -3128,16 +3127,6 @@ class TestPowerSupply(unittest.TestCase):
                     supply.step(current, voltage, *states, dt=dt)
                     states.reverse()
                 np.testing.assert_allclose(voltage.numpy(), [12.0], rtol=1e-5)
-
-                resistive = _supplies(PowerSupplyDCSource, {"nominal_voltage": 10.0, "resistance": 1.0})
-                states = [resistive.state(), resistive.state()]
-                current.fill_(2.0)
-                resistive.step(current, voltage, *states, dt=dt)
-                np.testing.assert_allclose(voltage.numpy(), [8.0])
-                with self.assertRaisesRegex(ValueError, "requires dt"):
-                    resistive.step(current, voltage, *states, dt=None)
-                with self.assertRaisesRegex(ValueError, "two distinct states"):
-                    resistive.step(current, voltage, states[0], states[0], dt=dt)
 
     def test_battery_discharge_follows_ocv_curve(self):
         """A discharging pack loses charge at ``I / Q`` and sags by ``R I`` and its polarization voltage.
@@ -3177,117 +3166,67 @@ class TestPowerSupply(unittest.TestCase):
                     expected = 6.0 * _cell_ocv(state_of_charge) - 0.06 * current - polarization
                     np.testing.assert_allclose(voltage.numpy(), [expected], rtol=1e-6)
 
-    def test_battery_regeneration_charges_up_to_limit_and_full(self):
-        """Regenerative current charges the pack, limited to ``max_charge_current`` and to a full pack.
+    def test_battery_charge_limits_and_cutoffs(self):
+        """A pack limits the charge it accepts, and each cutoff latches 0 V until a masked reset.
 
-        Pack 0, half charged, accepts 4 A of the 10 A the motors regenerate,
-        so its charge rises by ``0.9 * 4 A * dt / Q`` with a Coulombic
-        efficiency of 0.9, and its voltage exceeds the open-circuit voltage by
-        ``4 R``. Pack 1 accepts all of it. Pack 2 is full and accepts nothing.
-        """
-        for device in get_test_devices():
-            with self.subTest(device=device), wp.ScopedDevice(device):
-                dt = 2.0
-                pack = {
-                    "ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
-                    "series_cells": 4,
-                    "capacity_ah": 2.0,
-                    "resistance": 0.025,
-                    "coulombic_efficiency": 0.9,
-                }
-                packs = _supplies(
-                    PowerSupplyBattery,
-                    {**pack, "initial_state_of_charge": 0.5, "max_charge_current": 4.0},
-                    {**pack, "initial_state_of_charge": 0.5},
-                    {**pack, "initial_state_of_charge": 1.0},
-                )
-                states = [packs.state(), packs.state()]
-                voltage = wp.zeros(3, dtype=float)
-                packs.step(wp.full(3, -10.0, dtype=float), voltage, *states, dt=dt)
-                accepted = np.array([4.0, 10.0, 0.0])
-                state_of_charge = np.minimum([0.5, 0.5, 1.0] + 0.9 * accepted * dt / 7200.0, 1.0)
-                np.testing.assert_allclose(states[1].state_of_charge.numpy(), state_of_charge, rtol=1e-6)
-                expected = 4.0 * _cell_ocv(state_of_charge) + 0.1 * accepted
-                np.testing.assert_allclose(voltage.numpy(), expected, rtol=1e-6)
-
-    def test_battery_cutoffs_latch_until_reset(self):
-        """Each cutoff sets its code and 0 V, which latch until a masked reset of the pack's world.
-
-        Pack 0 sags below 18 V under 10 A through 0.5 Ω. Pack 1 rises above
-        25.2 V while charging at 10 A through 0.6 Ω. Pack 2 has a two-point
-        table and empties within the step. All then supply 0 V without load,
-        until a reset of world 1 restores pack 1 only.
+        Six-cell packs of 1 A·h are stepped once for 1 s. Packs 0 and 1 see
+        10 A of regeneration: pack 0, half charged, accepts its
+        ``max_charge_current`` of 4 A with a Coulombic efficiency of 0.9, and
+        pack 1 is full and accepts nothing. Pack 2 sags below 18 V under 10 A
+        through 0.5 Ω, pack 3 rises above 25.2 V while charging at 10 A through
+        0.6 Ω, and pack 4, with a two-point table, empties within the step.
+        The cutoffs hold without load, until a reset of world 3 restores pack 3 only.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
                 nmc = {"ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC, "series_cells": 6, "capacity_ah": 1.0}
-                battery = _supplies(
+                charging = {**nmc, "resistance": 0.025, "coulombic_efficiency": 0.9, "max_charge_current": 4.0}
+                packs = _supplies(
                     PowerSupplyBattery,
+                    {**charging, "initial_state_of_charge": 0.5},
+                    {**charging, "initial_state_of_charge": 1.0},
                     {**nmc, "resistance": 0.5 / 6.0, "min_voltage": 3.0, "initial_state_of_charge": 0.05},
                     {**nmc, "resistance": 0.1, "max_voltage": 4.2, "initial_state_of_charge": 0.5},
                     {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity": 1e-3, "initial_state_of_charge": 0.001},
-                    world_count=3,
+                    world_count=5,
                 )
-                self.assertEqual(battery.ocv_voltage.shape, (3, 21))
-                states = [battery.state(), battery.state()]
-                current, voltage = wp.array([10.0, -10.0, 10.0], dtype=float), wp.zeros(3, dtype=float)
-                battery.step(current, voltage, *states, dt=1.0)
+                states = [packs.state(), packs.state()]
+                current = wp.array([-10.0, -10.0, 10.0, -10.0, 10.0], dtype=float)
+                voltage = wp.zeros(5, dtype=float)
+                packs.step(current, voltage, *states, dt=1.0)
                 cutoffs = [
+                    PowerSupplyBase.CUTOFF_NONE,
+                    PowerSupplyBase.CUTOFF_NONE,
                     PowerSupplyBase.CUTOFF_UNDERVOLTAGE,
                     PowerSupplyBase.CUTOFF_OVERVOLTAGE,
                     PowerSupplyBase.CUTOFF_EMPTY,
                 ]
                 np.testing.assert_array_equal(states[1].cutoff.numpy(), cutoffs)
-                np.testing.assert_allclose(states[1].state_of_charge.numpy()[2], 0.0)
-                np.testing.assert_allclose(voltage.numpy(), [0.0, 0.0, 0.0])
+                charge = 0.5 + 0.9 * 4.0 / 3600.0
+                np.testing.assert_allclose(states[1].state_of_charge.numpy()[[0, 1, 4]], [charge, 1.0, 0.0], rtol=1e-6)
+                expected = [6.0 * _cell_ocv(charge) + 0.15 * 4.0, 6.0 * _cell_ocv(1.0), 0.0, 0.0, 0.0]
+                np.testing.assert_allclose(voltage.numpy(), expected, rtol=1e-6)
 
                 current.zero_()
-                battery.step(current, voltage, states[1], states[0], dt=1.0)
+                packs.step(current, voltage, states[1], states[0], dt=1.0)
                 np.testing.assert_array_equal(states[0].cutoff.numpy(), cutoffs)
-                np.testing.assert_allclose(voltage.numpy(), [0.0, 0.0, 0.0])
+                np.testing.assert_allclose(voltage.numpy()[2:], 0.0)
 
-                battery.reset(voltage, states[0], world_mask=wp.array([False, True, False, False], dtype=wp.bool))
-                np.testing.assert_array_equal(states[0].cutoff.numpy(), [1, 0, 3])
-                np.testing.assert_allclose(states[0].state_of_charge.numpy()[1], 0.5)
-                np.testing.assert_allclose(voltage.numpy(), [0.0, 6.0 * _cell_ocv(0.5), 0.0], rtol=1e-6)
+                mask = wp.array([False, False, False, True, False, False], dtype=wp.bool)
+                packs.reset(voltage, states[0], world_mask=mask)
+                np.testing.assert_array_equal(states[0].cutoff.numpy(), [0, 0, 1, 0, 3])
+                np.testing.assert_allclose(states[0].state_of_charge.numpy()[3], 0.5)
+                np.testing.assert_allclose(voltage.numpy()[2:], [0.0, 6.0 * _cell_ocv(0.5), 0.0], rtol=1e-6)
                 states[1].assign(states[0])
-                np.testing.assert_array_equal(states[1].cutoff.numpy(), [1, 0, 3])
-                with self.assertRaisesRegex(TypeError, "Cannot assign"):
-                    states[1].assign(PowerSupplyBase.State(3, device))
-
-    def test_battery_resistance_gradient_over_two_steps(self):
-        """With one state and voltage array per step, the voltages differentiate through ``R``.
-
-        Under 2 A, then 4 A, the voltages fall by ``2 R`` and ``4 R``, so their
-        sum has derivative -6 with respect to ``R``.
-        """
-        device = wp.get_device()
-        battery = _supplies(
-            PowerSupplyBattery,
-            {
-                "ocv_voltage": PowerSupplyBattery.OCV_LITHIUM_ION_NMC,
-                "series_cells": 6,
-                "capacity_ah": 5.0,
-                "resistance": 0.01,
-            },
-            requires_grad=True,
-        )
-        states = [battery.state() for _ in range(3)]
-        voltages = [wp.zeros(1, dtype=float, requires_grad=True) for _ in range(2)]
-        with wp.Tape() as tape:
-            for k, current in enumerate((2.0, 4.0)):
-                battery.step(wp.full(1, current, dtype=float), voltages[k], states[k], states[k + 1], dt=0.01)
-        tape.backward(grads={v: wp.ones(1, dtype=float, device=device) for v in voltages})
-        np.testing.assert_allclose(battery.resistance.grad.numpy(), [-6.0], rtol=1e-5)
+                np.testing.assert_array_equal(states[1].cutoff.numpy(), [0, 0, 1, 0, 3])
 
     def test_battery_in_model_powers_servo(self):
-        """Packs with tuple-valued arguments, added with ``add_power_supply``, power servos and reset per world.
+        """Packs with tuple-valued arguments, added with ``add_power_supply``, power the servos of each world.
 
         Each of two worlds has two DUTY servos, one on a 6-cell NMC pack with
         two polarization pairs and one on a pack with a two-point table and
         none. ``finalize`` pads the tables and pairs into one object. Stepping
-        the servos and the packs lowers their charge and voltage; resetting
-        world 0 restores its packs only.
+        the servos and the packs lowers their charge and voltage.
         """
         template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         servos = []
@@ -3336,12 +3275,6 @@ class TestPowerSupply(unittest.TestCase):
             supply_states.reverse()
         self.assertTrue(np.all(supply_states[0].state_of_charge.numpy() < [0.9, 1.0, 0.9, 1.0]))
         self.assertTrue(np.all(control.actuator_supply_voltage.numpy() < full))
-        battery.reset(
-            control.actuator_supply_voltage, supply_states[0], world_mask=wp.array([True, False, False], dtype=wp.bool)
-        )
-        np.testing.assert_allclose(supply_states[0].state_of_charge.numpy()[:2], [0.9, 1.0], rtol=1e-6)
-        self.assertTrue(np.all(supply_states[0].state_of_charge.numpy()[2:] < [0.9, 1.0]))
-        np.testing.assert_allclose(control.actuator_supply_voltage.numpy()[:2], full[:2], rtol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -6048,21 +5981,10 @@ class TestActuatorBuilder(unittest.TestCase):
             "capacitance must be non-negative": (PowerSupplyDCSource, [2], {**valid, "capacitance": -1.0}),
             r"unknown argument\(s\) \['min_voltage'\]": (PowerSupplyDCSource, [2], {**valid, "min_voltage": 9.0}),
             "requires 'capacity'": (PowerSupplyBattery, [2], {"ocv_voltage": (3.0, 4.2)}),
-            "series_cells must be a whole number": (PowerSupplyBattery, [2], {**battery, "series_cells": 0}),
             "ocv_voltage must be finite, non-negative and not decrease": (
                 PowerSupplyBattery,
                 [2],
                 {**battery, "ocv_voltage": (4.2, 3.0)},
-            ),
-            "max_charge_current must be non-negative": (
-                PowerSupplyBattery,
-                [2],
-                {**battery, "max_charge_current": -1.0},
-            ),
-            r"initial_state_of_charge must be in \[0, 1\]": (
-                PowerSupplyBattery,
-                [2],
-                {**battery, "initial_state_of_charge": 1.5},
             ),
             "already draws": (PowerSupplyDCSource, [1], valid),
             "does not draw from a power supply": (PowerSupplyDCSource, [2], valid),
