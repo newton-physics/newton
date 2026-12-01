@@ -1843,7 +1843,7 @@ def Xform "Articulation" (
         self.assertEqual(int(model.mujoco.solreflimit_mode.numpy()[dof]), SOLREF_MODE_MJCF_DEFAULT)
 
     @requires("pxr.Usd")
-    def test_physics_scene_declaration_keeps_solver_update_flags(self):
+    def test_physics_scene_declaration_keeps_solver_notify_flags(self):
         """Merge a PhysicsScene declaration of a solver attribute with its registration, in either order."""
         from pxr import Usd
 
@@ -1886,7 +1886,7 @@ def Xform "Body" (
                     SolverMuJoCo.register_custom_attributes(builder)
                 model = builder.finalize(device="cpu")
                 self.assertEqual(
-                    model.get_attribute_update_flags("mujoco:gravcomp"), newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+                    model.get_attribute_notify_flags("mujoco:gravcomp"), newton.ModelFlags.BODY_INERTIAL_PROPERTIES
                 )
 
     @requires("pxr.Usd", *MUJOCO_MODULES)

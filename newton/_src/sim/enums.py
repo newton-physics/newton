@@ -15,7 +15,7 @@ class ModelFlags(IntEnum):
     :attr:`JOINT_DOF_PROPERTIES` includes force, inertial, and reference-pose
     updates. Testing the broad bit alone does not detect a narrower notification.
 
-    :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>` returns the
+    :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns the
     flags to pass after editing a given model attribute.
     """
 
