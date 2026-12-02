@@ -3,6 +3,7 @@
 
 """Tests for Newton actuators."""
 
+import bisect
 import dataclasses
 import json
 import math
@@ -665,6 +666,8 @@ class TestDrivePID(unittest.TestCase):
 
         state_0 = ctrl.state(1, device)
         state_1 = ctrl.state(1, device)
+        self.assertFalse(ctrl._next_integral.requires_grad)
+        self.assertFalse(state_0.integral.requires_grad)
 
         integral = 0.0
         for step_i in range(3):
@@ -716,6 +719,7 @@ class TestDrivePID(unittest.TestCase):
             for t in targets
         ]
         act_states = [actuator.state() for _ in range(4)]
+        self.assertTrue(act_states[0].drive_state.integral.requires_grad)
         with wp.Tape() as tape:
             for k, control in enumerate(controls):
                 actuator.step(sim_state, control, act_states[k], act_states[k + 1], dt=0.1)
@@ -1431,6 +1435,11 @@ class TestDriveNeuralGRU(unittest.TestCase):
         class _RecordingDrive(DrivePD):
             custom_inputs = ("bias_force",)
             seen = None
+            finalize_kwargs = None
+
+            def finalize(self, device, num_actuators, **kwargs):
+                type(self).finalize_kwargs = kwargs
+                super().finalize(device, num_actuators, **kwargs)
 
             def prepare_implicit(self, *args, custom_inputs=None, **kwargs):
                 type(self).seen = custom_inputs
@@ -1455,6 +1464,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         control.joint_f.zero_()
         actuator.step(state, control, dt=0.01)
 
+        self.assertEqual(_RecordingDrive.finalize_kwargs, {"requires_grad": False})
         self.assertIsNotNone(_RecordingDrive.seen)
         self.assertIs(_RecordingDrive.seen["bias_force"], bias)
 
@@ -1468,6 +1478,11 @@ class TestDriveNeuralGRU(unittest.TestCase):
 
         class _LegacyDrive(DrivePD):
             prepared = False
+            finalized = False
+
+            def finalize(self, device, num_actuators):
+                type(self).finalized = True
+                super().finalize(device, num_actuators)
 
             def prepare_implicit(self, *args, inv_mass=None, device=None):
                 type(self).prepared = True
@@ -1489,6 +1504,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         response.refresh(state)
         actuator.step(state, control, dt=0.01)
 
+        self.assertTrue(_LegacyDrive.finalized)
         self.assertTrue(_LegacyDrive.prepared)
 
     def test_custom_input_name_comes_from_metadata(self):
@@ -2650,9 +2666,11 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         return forces.numpy()[0]
 
     def test_pt2_checkpoint(self):
-        """Load LSTM from a pt2 archive; layer config comes from metadata."""
+        """Preserve exported LSTM inference and packed CUDA weights across finalization."""
         metadata = {"effort_scale": 5.0, "num_layers": 2, "hidden_size": 8}
-        path = self._save_pt2(self._make_lstm(hidden=8, layers=2), metadata=metadata)
+        net = self._make_lstm(hidden=8, layers=2)
+        net.lstm.weight_ih_l0.requires_grad_(False)
+        path = self._save_pt2(net, metadata=metadata)
         with self.assertWarnsRegex(NewtonDeprecationWarning, "Torch neural-drive checkpoints") as cm:
             ctrl = DriveNeuralLSTM(model_path=path)
         self.assertEqual(cm.filename, __file__)
@@ -2660,6 +2678,47 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         self.assertEqual(ctrl._num_layers, 2)
         self.assertEqual(ctrl._hidden_size, 8)
         self._run_lstm_compute(ctrl)
+        self.assertFalse(ctrl.network.lstm.weight_ih_l0.requires_grad)
+
+        for as_buffers in (False, True):
+            # Legacy exports can store recurrent weights as buffers instead of parameters.
+            if as_buffers:
+                for name, parameter in list(ctrl.network.named_parameters()):
+                    parent, _, attribute = name.rpartition(".")
+                    owner = ctrl.network.get_submodule(parent)
+                    delattr(owner, attribute)
+                    owner.register_buffer(attribute, parameter.detach())
+            expected_grad_flags = {
+                name: weight.requires_grad for name, weight in ctrl.network.state_dict(keep_vars=True).items()
+            }
+            for device in (self.device, wp.get_device("cpu"), self.device):
+                with self.subTest(buffers=as_buffers, device=str(device)):
+                    ctrl.finalize(device, 2)
+                    self.assertEqual(
+                        {
+                            name: weight.requires_grad
+                            for name, weight in ctrl.network.state_dict(keep_vars=True).items()
+                        },
+                        expected_grad_flags,
+                    )
+                    torch_device = ctrl._torch_device
+                    net.to(torch_device)
+                    x = self.torch.randn(2, 1, 2, device=torch_device)
+                    initial = self.torch.zeros(2, 2, 8, device=torch_device)
+                    state = expected_state = (initial, initial)
+                    with self.torch.inference_mode():
+                        for _ in range(3):
+                            actual, state = ctrl.network(x, state)
+                            expected, expected_state = net(x, expected_state)
+                            self.torch.testing.assert_close((actual, state), (expected, expected_state))
+                    if device.is_cuda and self.torch.backends.cudnn.is_acceptable(x):
+                        weights = list(ctrl.network.lstm.parameters()) + list(ctrl.network.lstm.buffers())
+                        self.assertEqual(len(weights), 8)
+                        self.assertEqual(
+                            len({weight.untyped_storage().data_ptr() for weight in weights}),
+                            1,
+                            "CUDA LSTM weights must remain in one packed allocation after inference",
+                        )
 
     def test_pt2_without_config_metadata_raises(self):
         """A pt2 checkpoint lacking num_layers/hidden_size fails with clear guidance."""
@@ -5581,12 +5640,13 @@ class TestActuatorBuilder(unittest.TestCase):
             # Actuators are added in stage order, so each robot owns the next half of them.
             per_robot = len(actuator_dofs) // 2
             robot_dofs = []
-            for i, label in enumerate(builder.articulation_label):
-                self.assertEqual(label, f"/World/Robot{i}")
+            for i in range(2):
                 dofs = [actuator_dofs[actuator] for actuator in range(i * per_robot, (i + 1) * per_robot)]
-                for dof in dofs:
-                    self.assertIn(dof, range(dof_start[i], dof_start[i + 1]), label)
-                robot_dofs.append([dof - dof_start[i] for dof in dofs])
+                # Older USD keeps the kinematic base out of the articulation, so a robot can own several.
+                articulations = [bisect.bisect_right(dof_start, dof) - 1 for dof in dofs]
+                for articulation in articulations:
+                    self.assertEqual(builder.articulation_label[articulation], f"/World/Robot{i}")
+                robot_dofs.append([dof - dof_start[a] for dof, a in zip(dofs, articulations, strict=True)])
             self.assertEqual(robot_dofs[0], robot_dofs[1])
             builder.finalize()
             return result["actuator_count"], builder.joint_count, robot_dofs
