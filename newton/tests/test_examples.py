@@ -1115,7 +1115,8 @@ add_example_test(
     TestRobotExamples,
     name="robot.example_robot_omniwheel",
     devices=cuda_test_devices,
-    test_options={"requires": MUJOCO_MODULES, "num-frames": 500},
+    # Cover sustained tracking and recovery from pushes in all four directions.
+    test_options={"requires": MUJOCO_MODULES, "num-frames": 2700},
     use_viewer=True,
 )
 add_example_test(
