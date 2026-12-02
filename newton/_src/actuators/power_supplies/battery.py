@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from enum import IntEnum
 from itertools import pairwise
 from typing import Any
 
@@ -12,10 +13,6 @@ import warp as wp
 
 from ...core.types import Devicelike
 from .base import PowerSupplyBase
-
-_CUTOFF_UNDERVOLTAGE = wp.constant(int(PowerSupplyBase.Cutoff.UNDERVOLTAGE))
-_CUTOFF_OVERVOLTAGE = wp.constant(int(PowerSupplyBase.Cutoff.OVERVOLTAGE))
-_CUTOFF_EMPTY = wp.constant(int(PowerSupplyBase.Cutoff.EMPTY))
 
 _TABLE_KEYS = ("ocv_state_of_charge", "ocv_voltage")
 _PAIR_KEYS = ("polarization_resistance", "polarization_time_constant")
@@ -132,15 +129,20 @@ def _battery_advance(
     if connected and cell_current == total_current[b]:
         rg = step_resistance * total_conductance[b]
         settled = (settled + rg * load_voltage[b]) / (1.0 + rg)
-    terminal_voltage[b] = settled
 
+    # A cutoff latches until reset, and the pack supplies 0 V from the step that trips it.
+    cutoff = cutoff_in[b]
     if connected:
         if settled < min_voltage[b]:
-            cutoff_out[b] = _CUTOFF_UNDERVOLTAGE
+            cutoff = PowerSupplyBattery.Cutoff.UNDERVOLTAGE
         elif settled > max_voltage[b]:
-            cutoff_out[b] = _CUTOFF_OVERVOLTAGE
+            cutoff = PowerSupplyBattery.Cutoff.OVERVOLTAGE
         elif s_new <= wp.float64(0.0) and cell_current > 0.0:
-            cutoff_out[b] = _CUTOFF_EMPTY
+            cutoff = PowerSupplyBattery.Cutoff.EMPTY
+    cutoff_out[b] = cutoff
+    if cutoff != 0:
+        settled = 0.0
+    terminal_voltage[b] = settled
 
 
 class PowerSupplyBattery(PowerSupplyBase):
@@ -169,10 +171,22 @@ class PowerSupplyBattery(PowerSupplyBase):
     and nothing while disconnected. The pack disconnects when its voltage falls
     below ``min_voltage`` (``Cutoff.UNDERVOLTAGE``), rises above ``max_voltage``
     (``Cutoff.OVERVOLTAGE``) or runs empty while discharging (``Cutoff.EMPTY``,
-    see :class:`~newton.actuators.PowerSupplyBase.Cutoff`), and supplies 0 V
+    see :class:`~newton.actuators.PowerSupplyBattery.Cutoff`), and supplies 0 V
     until :meth:`reset`. A cutoff trips on the first step whose settled
-    voltage, before the bus lag, crosses a limit: there is no trip delay.
+    voltage crosses a limit: there is no trip delay.
     """
+
+    class Cutoff(IntEnum):
+        """Why a pack disconnected, as stored in :attr:`PowerSupplyBattery.State.cutoff`."""
+
+        NONE = 0
+        """Connected."""
+        UNDERVOLTAGE = 1
+        """The voltage fell below the supply's minimum."""
+        OVERVOLTAGE = 2
+        """The voltage rose above the supply's maximum."""
+        EMPTY = 3
+        """The supply ran empty."""
 
     class State(PowerSupplyBase.State):
         """State of the battery packs of one :class:`PowerSupplyBattery`."""
@@ -189,6 +203,8 @@ class PowerSupplyBattery(PowerSupplyBase):
                 (num_power_supplies, pair_count), dtype=float, device=device, requires_grad=requires_grad
             )
             """Voltage of each polarization pair [V], shape (B, N)."""
+            self.cutoff = wp.zeros(num_power_supplies, dtype=wp.int32, device=device)
+            """Why each pack disconnected, a :class:`~newton.actuators.PowerSupplyBattery.Cutoff` value, shape (B,)."""
 
     @classmethod
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
@@ -211,9 +227,6 @@ class PowerSupplyBattery(PowerSupplyBase):
                   default infinity;
                 * ``max_charge_current`` [A], default infinity;
                 * ``initial_state_of_charge``, in [0, 1], default 1;
-                * ``bus_time_constant`` [s], default 0: lag of the published
-                  voltage only. The charge, the polarization pairs and the
-                  cutoffs follow the load current;
                 * ``series_cells``, default 1: the voltages, resistances and
                   ``polarization_capacitance`` above are those of one cell;
                   voltages and resistances are multiplied by ``series_cells``.
@@ -236,7 +249,6 @@ class PowerSupplyBattery(PowerSupplyBase):
                 "max_voltage",
                 "max_charge_current",
                 "initial_state_of_charge",
-                "bus_time_constant",
                 "series_cells",
             ),
             required=("ocv_voltage",),
@@ -295,7 +307,6 @@ class PowerSupplyBattery(PowerSupplyBase):
             "ocv_voltage": tuple(v * series for v in values),
             "polarization_resistance": tuple(r * series for r in pair_resistance),
             "polarization_time_constant": pair_time_constant,
-            "bus_time_constant": cls._non_negative("bus_time_constant", args.get("bus_time_constant", 0.0)),
         }
 
     @classmethod
@@ -336,7 +347,6 @@ class PowerSupplyBattery(PowerSupplyBase):
         load_start: wp.array[wp.int32],
         loads: wp.array[wp.int32],
         *,
-        bus_time_constant: wp.array[float] | None = None,
         world: wp.array[wp.int32] | None = None,
         world_count: int = 0,
     ):
@@ -356,7 +366,7 @@ class PowerSupplyBattery(PowerSupplyBase):
                 0 for no pair. Shape ``(B, N)``.
             polarization_time_constant: Time constant :math:`\\tau_k` of each pair [s]. Shape ``(B, N)``.
         """
-        super().__init__(load_start, loads, bus_time_constant=bus_time_constant, world=world, world_count=world_count)
+        super().__init__(load_start, loads, world=world, world_count=world_count)
         self.capacity = capacity
         """Capacity [A·s], shape (B,)."""
         self.resistance = resistance
@@ -391,9 +401,7 @@ class PowerSupplyBattery(PowerSupplyBase):
         self._check_shapes(*scalars)
         self._check_shapes(*_TABLE_KEYS, width=ocv_state_of_charge.shape[-1])
         self._check_shapes(*_PAIR_KEYS, width=polarization_resistance.shape[-1])
-        self.requires_grad = self.requires_grad or any(
-            getattr(self, name).requires_grad for name in (*scalars, *_TABLE_KEYS, *_PAIR_KEYS)
-        )
+        self.requires_grad = any(getattr(self, name).requires_grad for name in (*scalars, *_TABLE_KEYS, *_PAIR_KEYS))
 
     def new_state(self, requires_grad: bool) -> PowerSupplyBattery.State:
         return PowerSupplyBattery.State(
@@ -404,6 +412,7 @@ class PowerSupplyBattery(PowerSupplyBase):
         )
 
     def initial_state(self, state: PowerSupplyBattery.State) -> None:
+        state.cutoff.zero_()
         wp.launch(
             _battery_initial,
             dim=self.num_power_supplies,

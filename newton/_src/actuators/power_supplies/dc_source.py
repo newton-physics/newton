@@ -14,16 +14,23 @@ from .base import PowerSupplyBase
 def _dc_source_advance(
     nominal_voltage: wp.array[float],
     resistance: wp.array[float],
+    bus_time_constant: wp.array[float],
+    dt: float,
     total_current: wp.array[float],
     total_conductance: wp.array[float],
     load_voltage: wp.array[float],
+    voltage_in: wp.array[float],
     terminal_voltage: wp.array[float],
 ):
     b = wp.tid()
     r = resistance[b]
     rg = r * total_conductance[b]
-    settled = nominal_voltage[b] - r * total_current[b]
-    terminal_voltage[b] = (settled + rg * load_voltage[b]) / (1.0 + rg)
+    settled = (nominal_voltage[b] - r * total_current[b] + rg * load_voltage[b]) / (1.0 + rg)
+    # The lag runs toward the settled voltage, even a negative one; the bus itself stops at 0 V.
+    tau = bus_time_constant[b]
+    if tau > 0.0:
+        settled += (voltage_in[b] - settled) * wp.exp(-dt / tau)
+    terminal_voltage[b] = settled
 
 
 class PowerSupplyDCSource(PowerSupplyBase):
@@ -32,15 +39,15 @@ class PowerSupplyDCSource(PowerSupplyBase):
     The source of nominal voltage :math:`E` settles at :math:`E - R I` under
     the signed sum :math:`I` of the currents of its loads, as in
     `BAM <https://github.com/Rhoban/bam>`_. A net regenerative current raises
-    the voltage above :math:`E`, and the source never disconnects. A capacitor
-    :math:`C` across the output is the bus lag of :class:`PowerSupplyBase`
-    with time constant :math:`R C`. Without a lag the source keeps no state,
-    and :meth:`step` takes only the control.
+    the voltage above :math:`E`, and the source never disconnects.
 
     The loads read the voltage :math:`V_0` and report the slope :math:`G` of
-    their current over the voltage, so the source publishes
+    their current over the voltage, so the source settles at
     :math:`(E - R I + R G V_0) / (1 + R G)`, where its line and the
-    linearized loads cross.
+    linearized loads cross. A capacitor :math:`C` across the output makes
+    the voltage relax toward it, exactly over each step, with the time
+    constant :attr:`bus_time_constant`, :math:`R C`. Without this lag the
+    source keeps no state, and :meth:`step` takes only the control.
     """
 
     @classmethod
@@ -86,14 +93,22 @@ class PowerSupplyDCSource(PowerSupplyBase):
         Args:
             nominal_voltage: Open-circuit voltage :math:`E` [V]. Shape ``(B,)``.
             resistance: Series resistance :math:`R` [Ω]. Shape ``(B,)``.
+            bus_time_constant: Time constant of the bus lag [s], 0 for none.
+                Shape ``(B,)``. ``None`` is 0 for every source.
         """
-        super().__init__(load_start, loads, bus_time_constant=bus_time_constant, world=world, world_count=world_count)
+        super().__init__(load_start, loads, world=world, world_count=world_count)
         self.nominal_voltage = nominal_voltage
         """Open-circuit voltage [V], shape (B,)."""
         self.resistance = resistance
         """Series resistance [Ω], shape (B,)."""
-        self._check_shapes("nominal_voltage", "resistance")
-        self.requires_grad = self.requires_grad or nominal_voltage.requires_grad or resistance.requires_grad
+        self.bus_time_constant = (
+            bus_time_constant
+            if bus_time_constant is not None
+            else wp.zeros(self.num_power_supplies, dtype=float, device=self.device)
+        )
+        """Time constant of the bus lag [s], shape (B,)."""
+        self._check_shapes("nominal_voltage", "resistance", "bus_time_constant")
+        self.requires_grad = any(a.requires_grad for a in (nominal_voltage, resistance, self.bus_time_constant))
         self._stateful = bool(self.bus_time_constant.numpy().any())
 
     def is_stateful(self) -> bool:
@@ -116,7 +131,16 @@ class PowerSupplyDCSource(PowerSupplyBase):
         wp.launch(
             _dc_source_advance,
             dim=self.num_power_supplies,
-            inputs=[self.nominal_voltage, self.resistance, total_current, total_conductance, load_voltage],
+            inputs=[
+                self.nominal_voltage,
+                self.resistance,
+                self.bus_time_constant,
+                dt,
+                total_current,
+                total_conductance,
+                load_voltage,
+                current_state.voltage,
+            ],
             outputs=[terminal_voltage],
             device=self.device,
         )

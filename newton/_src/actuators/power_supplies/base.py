@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from enum import IntEnum
 from typing import Any
 
 import warp as wp
@@ -32,11 +31,9 @@ def _gather_loads(
     load_current: wp.array[float],
     load_conductance: wp.array[float],
     supply_voltage: wp.array[float],
-    cutoff_in: wp.array[wp.int32],
     total_current: wp.array[float],
     total_conductance: wp.array[float],
     load_voltage: wp.array[float],
-    cutoff_out: wp.array[wp.int32],
 ):
     b = wp.tid()
     start = load_start[b]
@@ -53,31 +50,18 @@ def _gather_loads(
     total_current[b] = current
     total_conductance[b] = conductance
     load_voltage[b] = voltage
-    cutoff_out[b] = cutoff_in[b]
 
 
 @wp.kernel
 def _publish_bus_voltage(
     load_start: wp.array[wp.int32],
     loads: wp.array[wp.int32],
-    bus_time_constant: wp.array[float],
-    cutoff: wp.array[wp.int32],
     terminal_voltage: wp.array[float],
-    voltage_in: wp.array[float],
-    dt: float,
     voltage_out: wp.array[float],
     load_voltage: wp.array[float],
 ):
     b = wp.tid()
-    settled = terminal_voltage[b]
-    tau = bus_time_constant[b]
-    voltage = settled
-    if cutoff[b] != 0:
-        voltage = 0.0
-    elif tau > 0.0:
-        voltage = settled + (voltage_in[b] - settled) * wp.exp(-dt / tau)
-    # The lag runs toward the settled voltage, even a negative one; the bus itself stops at 0 V.
-    voltage = wp.max(voltage, 0.0)
+    voltage = wp.max(terminal_voltage[b], 0.0)
     voltage_out[b] = voltage
     for k in range(load_start[b], load_start[b + 1]):
         load_voltage[loads[k]] = voltage
@@ -137,9 +121,8 @@ class PowerSupplyBase:
 
     One object holds ``B`` supplies of the same type. Each supply sums the
     current of its loads, the motors of actuators (see
-    :class:`~newton.actuators.MotorDC`), and publishes one bus voltage to all
-    of them: 0 V once it has cut off, and otherwise its settled voltage behind
-    a first-order lag of time constant :attr:`bus_time_constant`. A load reads
+    :class:`~newton.actuators.MotorDC`), and publishes one bus voltage, never
+    below 0 V, to all of them. A load reads
     the voltage of the previous step, but it also reports how its current
     varies with the voltage, so the supply settles, to first order, at the
     voltage where its circuit and its loads agree. The loop is then stable
@@ -154,18 +137,6 @@ class PowerSupplyBase:
     arrays, and :meth:`stack` when an argument is not a scalar.
     """
 
-    class Cutoff(IntEnum):
-        """Why a supply disconnected, as stored in :attr:`PowerSupplyBase.State.cutoff`."""
-
-        NONE = 0
-        """Connected."""
-        UNDERVOLTAGE = 1
-        """The voltage fell below the supply's minimum."""
-        OVERVOLTAGE = 2
-        """The voltage rose above the supply's maximum."""
-        EMPTY = 3
-        """The supply ran empty."""
-
     class State:
         """State of the supplies of one object, double-buffered like the state of an :class:`~newton.actuators.Actuator`."""
 
@@ -174,8 +145,6 @@ class PowerSupplyBase:
             """Bus voltage [V], shape (B,)."""
             self.current = wp.zeros(num_power_supplies, dtype=float, device=device, requires_grad=requires_grad)
             """Total current of the step that produced this state [A], shape (B,)."""
-            self.cutoff = wp.zeros(num_power_supplies, dtype=wp.int32, device=device)
-            """Why each supply disconnected, a :class:`~newton.actuators.PowerSupplyBase.Cutoff` value, shape (B,)."""
 
         def assign(self, other: PowerSupplyBase.State) -> None:
             """Copy *other*, a state of the same type, into this one.
@@ -242,7 +211,6 @@ class PowerSupplyBase:
         load_start: wp.array[wp.int32],
         loads: wp.array[wp.int32],
         *,
-        bus_time_constant: wp.array[float] | None = None,
         world: wp.array[wp.int32] | None = None,
         world_count: int = 0,
     ):
@@ -252,8 +220,6 @@ class PowerSupplyBase:
             load_start: Start of each supply's loads in *loads*. Shape ``(B + 1,)``.
             loads: Loads of all supplies, sorted by supply, so that supply ``b``
                 powers ``loads[load_start[b]:load_start[b + 1]]``.
-            bus_time_constant: Time constant of the bus lag [s], 0 for none.
-                Shape ``(B,)``. ``None`` is 0 for every supply.
             world: World of each supply, ``-1`` for none. Shape ``(B,)``.
                 ``None`` places every supply outside any world.
             world_count: Number of worlds.
@@ -266,16 +232,12 @@ class PowerSupplyBase:
         self.loads = loads
         """Loads of all supplies, sorted by supply."""
         count = self.num_power_supplies
-        self.bus_time_constant = (
-            bus_time_constant if bus_time_constant is not None else wp.zeros(count, dtype=float, device=self.device)
-        )
-        """Time constant of the bus lag [s], shape (B,)."""
         self.world = world if world is not None else wp.full(count, -1, dtype=wp.int32, device=self.device)
         """World of each supply, ``-1`` for none, shape (B,)."""
         self.world_count = world_count
         """Number of worlds."""
-        self._check_shapes("bus_time_constant", "world")
-        self.requires_grad = self.bus_time_constant.requires_grad
+        self._check_shapes("world")
+        self.requires_grad = False
         """Whether a parameter array requires gradients, so that :meth:`state` allocates gradients."""
         self._terminal_voltage = wp.zeros(count, dtype=float, device=self.device)
         self._total_conductance = wp.zeros(count, dtype=float, device=self.device)
@@ -378,8 +340,8 @@ class PowerSupplyBase:
         wp.launch(
             _gather_loads,
             dim=self.num_power_supplies,
-            inputs=[self.load_start, self.loads, load_current, load_conductance, supply_voltage, current_state.cutoff],
-            outputs=[next_state.current, total_conductance, load_voltage, next_state.cutoff],
+            inputs=[self.load_start, self.loads, load_current, load_conductance, supply_voltage],
+            outputs=[next_state.current, total_conductance, load_voltage],
             device=self.device,
         )
         self.advance(
@@ -388,15 +350,7 @@ class PowerSupplyBase:
         wp.launch(
             _publish_bus_voltage,
             dim=self.num_power_supplies,
-            inputs=[
-                self.load_start,
-                self.loads,
-                self.bus_time_constant,
-                next_state.cutoff,
-                terminal_voltage,
-                current_state.voltage,
-                float(dt),
-            ],
+            inputs=[self.load_start, self.loads, terminal_voltage],
             outputs=[next_state.voltage, next_voltage],
             device=self.device,
         )
@@ -455,7 +409,6 @@ class PowerSupplyBase:
 
     def _fill_initial_state(self, state: PowerSupplyBase.State) -> None:
         state.current.zero_()
-        state.cutoff.zero_()
         self.initial_state(state)
 
     def new_state(self, requires_grad: bool) -> PowerSupplyBase.State:
@@ -474,7 +427,7 @@ class PowerSupplyBase:
 
         Subclasses write their own state arrays and ``state.voltage``, the
         open-circuit voltage [V]. :meth:`state` and :meth:`reset` call it
-        after clearing ``state.current`` and ``state.cutoff``.
+        after clearing ``state.current``.
 
         Args:
             state: State to fill.
@@ -493,10 +446,9 @@ class PowerSupplyBase:
     ) -> None:
         """Advance the circuit of every supply by one step.
 
-        Subclasses write their own arrays of *next_state*, the settled voltage
-        to *terminal_voltage*, and a :class:`Cutoff` value to
-        ``next_state.cutoff`` where a supply disconnects. :meth:`step` calls
-        it after summing the load currents and before publishing the voltage.
+        Subclasses write their own arrays of *next_state* and the voltage of
+        each supply to *terminal_voltage*. :meth:`step` calls it after summing
+        the load currents and before publishing the voltage, clamped at 0 V.
 
         Near the voltage :math:`V_0` they read (*load_voltage*), the loads
         draw :math:`I + G (V - V_0)` at a voltage :math:`V`, with :math:`I`
@@ -511,11 +463,10 @@ class PowerSupplyBase:
             load_voltage: Voltage the loads of each supply read this step
                 [V], shape (B,).
             current_state: State at the start of the step.
-            next_state: State at the end of the step. Its ``current`` and
-                ``cutoff`` already hold the total current and the cutoff
-                carried over from *current_state*.
-            terminal_voltage: Settled voltage of each supply, before the bus
-                lag [V], shape (B,). Written by this method.
+            next_state: State at the end of the step. Its ``current``
+                already holds the total current.
+            terminal_voltage: Voltage of each supply [V], shape (B,).
+                Written by this method.
             dt: Timestep [s].
         """
         raise NotImplementedError(f"{type(self).__name__} must implement advance")

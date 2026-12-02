@@ -922,17 +922,17 @@ voltage, the supply solves, to first order, for the voltage at which its
 circuit and its loads agree, so the loop settles whatever the resistance of
 the supply.  The solve is approximate while a current limit acts on the duty.
 A supply settles at a voltage that depends on its current, e.g. ``E - R I``
-for a DC source, and reaches it through a first-order lag of time constant
-:attr:`PowerSupplyBase.bus_time_constant`, 0 by default.
+for a DC source.  A DC source reaches it through a first-order lag of time
+constant :attr:`PowerSupplyDCSource.bus_time_constant`, 0 by default.
 
-A supply disconnects when it trips a cutoff, which sets
-:attr:`PowerSupplyBase.State.cutoff` to its reason, a
-:class:`PowerSupplyBase.Cutoff`: ``UNDERVOLTAGE``, ``OVERVOLTAGE`` or
+A battery disconnects when it trips a cutoff, which sets
+:attr:`PowerSupplyBattery.State.cutoff` to its reason, a
+:class:`PowerSupplyBattery.Cutoff`: ``UNDERVOLTAGE``, ``OVERVOLTAGE`` or
 ``EMPTY``.  It then supplies 0 V until
 :meth:`PowerSupplyBase.reset`, and a motor at 0 V draws no current.  A cutoff
 trips on the first step that crosses its limit, without delay, so a transient
-of one step is enough.  A DC source never disconnects, and a battery has by
-default no upper voltage limit and a lower limit of 0 V.
+of one step is enough.  A battery has by default no upper voltage limit and a
+lower limit of 0 V.  A DC source never disconnects.
 
 To set up and run power supplies:
 
@@ -972,13 +972,12 @@ A new supply model subclasses :class:`PowerSupplyBase` and implements
 :meth:`~PowerSupplyBase.resolve_arguments`,
 :meth:`~PowerSupplyBase.initial_state`, which writes its initial condition and
 open-circuit voltage, and :meth:`~PowerSupplyBase.advance`, which advances its
-state, writes its settled voltage, solved with the current and the conductance
-of its loads, and sets ``cutoff`` when it disconnects.  A
-subclass whose :class:`~PowerSupplyBase.State` holds more arrays also
-overrides :meth:`~PowerSupplyBase.new_state`, and one with an argument that is
-not a scalar overrides :meth:`~PowerSupplyBase.stack`.  The base class sums
-the currents and the conductances, applies the lag and the cutoff, publishes
-the voltage, and resets.
+state and writes its voltage, solved with the current and the conductance of
+its loads.  A subclass whose :class:`~PowerSupplyBase.State` holds more arrays
+also overrides :meth:`~PowerSupplyBase.new_state`, and one with an argument
+that is not a scalar overrides :meth:`~PowerSupplyBase.stack`.  The base class
+sums the currents and the conductances, publishes the voltage, never below
+0 V, and resets.
 
 Below, the hip and knee share a six-cell battery and the ankle draws from a
 DC source:
