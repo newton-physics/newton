@@ -551,7 +551,7 @@ class PADMMSolver:
             problem._delassus._solver.atol = self._data.linear_solver_atol
 
         # Initialize the solver status, ALM penalty, and iterative solver tolerance
-        self._initialize(problem)
+        self._initialize()
 
         # Scale the penalty of the bilateral joint rows
         if self._scale_joint_rho:
@@ -646,7 +646,7 @@ class PADMMSolver:
         # Return the validated config
         return config
 
-    def _initialize(self, problem: DualProblem):
+    def _initialize(self):
         """
         Launches a kernel to initialize the internal solver state before starting a new solve.
         The kernel is parallelized over the number of worlds.
@@ -656,11 +656,13 @@ class PADMMSolver:
             kernel=self._initialize_solver_kernel,
             dim=self._size.num_worlds,
             inputs=[
+                self._problem.data.dim,
                 self._data.config,
                 self._data.status,
                 self._data.penalty,
                 self._data.state.sigma,
                 self._data.state.a_p,
+                self._data.state.active_dim,
                 self._data.linear_solver_atol,
             ],
             device=self.device,
@@ -671,10 +673,6 @@ class PADMMSolver:
         # to number of worlds and decremented by each world that
         # converges or reaches the maximum number of iterations
         self._data.state.done.fill_(self._size.num_worlds)
-
-        # Every world starts with its full dimension in the direct linear solves
-        if self._skip_converged_solves:
-            wp.copy(self._data.state.active_dim, problem.delassus.info.dim)
 
     def _update_rho_scale(self, problem: DualProblem):
         """Assign the per-row scale of the ALM penalty from the constraint groups."""

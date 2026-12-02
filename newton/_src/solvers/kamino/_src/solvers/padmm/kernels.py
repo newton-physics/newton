@@ -251,12 +251,14 @@ def make_initialize_solver_kernel(use_acceleration: bool = False):
     @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
     def _initialize_solver(
         # Inputs:
+        problem_dim: wp.array[wp.int32],
         solver_config: wp.array[PADMMConfigStruct],
         # Outputs:
         solver_status: wp.array[PADMMStatus],
         solver_penalty: wp.array[PADMMPenalty],
         solver_state_sigma: wp.array[wp.vec2f],
         solver_state_a_p: wp.array[wp.float32],
+        solver_state_active_dim: wp.array[wp.int32],
         linear_solver_atol: wp.array[wp.float32],
     ):
         # Retrieve the world index as thread index
@@ -310,6 +312,9 @@ def make_initialize_solver_kernel(use_acceleration: bool = False):
             linear_solver_atol[wid] = wp.where(
                 config.linear_solver_tolerance > 0.0, config.linear_solver_tolerance, FLOAT32_EPS
             )
+
+        # Every world starts with its full dimension in the direct linear solves
+        solver_state_active_dim[wid] = problem_dim[wid]
 
     # Return the initialization kernel
     return _initialize_solver
