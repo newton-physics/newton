@@ -3,6 +3,7 @@
 
 """Tests for Newton actuators."""
 
+import bisect
 import dataclasses
 import json
 import math
@@ -666,6 +667,8 @@ class TestDrivePID(unittest.TestCase):
 
         state_0 = ctrl.state(1, device)
         state_1 = ctrl.state(1, device)
+        self.assertFalse(ctrl._next_integral.requires_grad)
+        self.assertFalse(state_0.integral.requires_grad)
 
         integral = 0.0
         for step_i in range(3):
@@ -717,6 +720,7 @@ class TestDrivePID(unittest.TestCase):
             for t in targets
         ]
         act_states = [actuator.state() for _ in range(4)]
+        self.assertTrue(act_states[0].drive_state.integral.requires_grad)
         with wp.Tape() as tape:
             for k, control in enumerate(controls):
                 actuator.step(sim_state, control, act_states[k], act_states[k + 1], dt=0.1)
@@ -1432,6 +1436,11 @@ class TestDriveNeuralGRU(unittest.TestCase):
         class _RecordingDrive(DrivePD):
             custom_inputs = ("bias_force",)
             seen = None
+            finalize_kwargs = None
+
+            def finalize(self, device, num_actuators, **kwargs):
+                type(self).finalize_kwargs = kwargs
+                super().finalize(device, num_actuators, **kwargs)
 
             def prepare_implicit(self, *args, custom_inputs=None, **kwargs):
                 type(self).seen = custom_inputs
@@ -1456,6 +1465,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         control.joint_f.zero_()
         actuator.step(state, control, dt=0.01)
 
+        self.assertEqual(_RecordingDrive.finalize_kwargs, {"requires_grad": False})
         self.assertIsNotNone(_RecordingDrive.seen)
         self.assertIs(_RecordingDrive.seen["bias_force"], bias)
 
@@ -1469,6 +1479,11 @@ class TestDriveNeuralGRU(unittest.TestCase):
 
         class _LegacyDrive(DrivePD):
             prepared = False
+            finalized = False
+
+            def finalize(self, device, num_actuators):
+                type(self).finalized = True
+                super().finalize(device, num_actuators)
 
             def prepare_implicit(self, *args, inv_mass=None, device=None):
                 type(self).prepared = True
@@ -1490,6 +1505,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         response.refresh(state)
         actuator.step(state, control, dt=0.01)
 
+        self.assertTrue(_LegacyDrive.finalized)
         self.assertTrue(_LegacyDrive.prepared)
 
     def test_custom_input_name_comes_from_metadata(self):
@@ -5784,12 +5800,13 @@ class TestActuatorBuilder(unittest.TestCase):
             # Actuators are added in stage order, so each robot owns the next half of them.
             per_robot = len(actuator_dofs) // 2
             robot_dofs = []
-            for i, label in enumerate(builder.articulation_label):
-                self.assertEqual(label, f"/World/Robot{i}")
+            for i in range(2):
                 dofs = [actuator_dofs[actuator] for actuator in range(i * per_robot, (i + 1) * per_robot)]
-                for dof in dofs:
-                    self.assertIn(dof, range(dof_start[i], dof_start[i + 1]), label)
-                robot_dofs.append([dof - dof_start[i] for dof in dofs])
+                # Older USD keeps the kinematic base out of the articulation, so a robot can own several.
+                articulations = [bisect.bisect_right(dof_start, dof) - 1 for dof in dofs]
+                for articulation in articulations:
+                    self.assertEqual(builder.articulation_label[articulation], f"/World/Robot{i}")
+                robot_dofs.append([dof - dof_start[a] for dof, a in zip(dofs, articulations, strict=True)])
             self.assertEqual(robot_dofs[0], robot_dofs[1])
             builder.finalize()
             return result["actuator_count"], builder.joint_count, robot_dofs
