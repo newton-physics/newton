@@ -9,7 +9,7 @@ from ...core.types import MAXVAL
 from ...geometry import ParticleFlags
 from ...math import orthonormal_basis
 from ...sim import BodyFlags, JointType, Model, State
-from ...sim.articulation import transform_2d_rotational_axes
+from ...sim.articulation import eval_angular_coordinates, transform_2d_rotational_axes
 from ..solver import integrate_rigid_body
 
 
@@ -273,8 +273,9 @@ def affine_to_body_kernel(
     body_qd[body] = wp.spatial_vector(linear, angular)
 
 
-# Four pairs cover the supported joints, including prismatic endpoint limits.
-_JOINT_PAIR_CAPACITY = 4
+# A fully limited D6 needs at most six active pairs, including its structural rows.
+# Reference primitives still need only four slots (the prismatic markers).
+_JOINT_PAIR_CAPACITY = 6
 _mat43f = wp.types.matrix((4, 3), wp.float32)
 _mat83f = wp.types.matrix((8, 3), wp.float32)
 _mat243f = wp.types.matrix((24, 3), wp.float32)
@@ -524,6 +525,73 @@ def d6_pair_geometry(
     return marker, origin, u, v, direction_only
 
 
+@wp.func
+def affine_joint_rotation(frame: wp.mat33):
+    """Extract a proper rotation for angular coordinates from the current affine frame."""
+    u, _s, v = wp.svd3(frame)
+    return wp.normalize(wp.quat_from_matrix(u * wp.transpose(v)))
+
+
+@wp.func
+def joint_limit_error(value: float, lower: float, upper: float):
+    """Return signed violation; MAXVAL endpoints denote unlimited coordinates."""
+    error = float(0.0)
+    if lower > -MAXVAL and value < lower:
+        error = value - lower
+    elif upper < MAXVAL and value > upper:
+        error = value - upper
+    return error
+
+
+@wp.func
+def affine_linear_covectors(frame: wp.mat33, axes: wp.array[wp.vec3], start: int, count: int):
+    """Rows of the dual sliding basis, so other free axes have zero limit curvature."""
+    dual = wp.mat33(0.0)
+    if count > 0:
+        u = frame * axes[start]
+        if count == 1 and wp.length_sq(u) > 1.0e-12:
+            dual[0] = u / wp.length_sq(u)
+        elif count >= 2:
+            v = frame * axes[start + 1]
+            normal = wp.cross(u, v)
+            if count == 2 and wp.length_sq(normal) > 1.0e-12 * wp.length_sq(u) * wp.length_sq(v):
+                dual[0] = wp.cross(v, normal) / wp.length_sq(normal)
+                dual[1] = wp.cross(normal, u) / wp.length_sq(normal)
+            elif count == 3:
+                w = frame * axes[start + 2]
+                basis = wp.matrix_from_cols(u, v, w)
+                if wp.abs(wp.determinant(basis)) > 1.0e-8:
+                    dual = wp.inverse(basis)
+    return dual
+
+
+@wp.func
+def affine_angular_coordinates(axes: wp.array[wp.vec3], start: int, count: int, q_p: wp.quat, q_c: wp.quat):
+    """Use Newton's signed twist / intrinsic Euler coordinates and their angular covectors."""
+    angles = wp.vec3(0.0)
+    covectors = wp.mat33(0.0)
+    if count == 1:
+        axis = wp.normalize(axes[start])
+        relative = wp.quat_inverse(q_p) * q_c
+        # SVD may choose either quaternion sign. Limits use the principal signed
+        # angle, independent of that choice (no accumulated multi-turn coordinate).
+        if relative[3] < 0.0:
+            relative = -relative
+        angles[0] = wp.quat_twist_angle_signed(axis, relative)
+        # Derivative of 2 atan2(dot(axis, q.xyz), q.w), including off-axis swing.
+        v = wp.vec3(relative[0], relative[1], relative[2])
+        w = relative[3]
+        t = wp.dot(axis, v)
+        denominator = w * w + t * t
+        gradient = axis
+        if denominator > 1.0e-8:
+            gradient = (w * w * axis + w * wp.cross(v, axis) + t * v) / denominator
+        covectors[0] = wp.quat_rotate(q_p, gradient)
+    elif count >= 2:
+        angles, covectors = eval_angular_coordinates(axes, start, count, q_p, q_c)
+    return angles, covectors
+
+
 @wp.kernel
 def propagate_world_fixed_bodies_kernel(
     joint_world_start: wp.array[int],
@@ -692,11 +760,17 @@ def eval_affine_joints_kernel(
     x: wp.array[wp.vec3],
     x_inertia: wp.array[wp.vec3],
     body_flags: wp.array[int],
+    body_com: wp.array[wp.vec3],
+    body_mass: wp.array[float],
+    body_inertia: wp.array[wp.mat33],
     joint_type: wp.array[int],
     joint_dof_dim: wp.array2d[int],
     joint_qd_start: wp.array[int],
     joint_axis: wp.array[wp.vec3],
     joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_limit_lower: wp.array[float],
+    joint_limit_upper: wp.array[float],
     joint_enabled: wp.array[bool],
     body_fixed: wp.array[bool],
     primitives: wp.array[AffineJointPrimitives],
@@ -711,14 +785,23 @@ def eval_affine_joints_kernel(
     rhs: wp.array[wp.vec3],
     hessian_diag: wp.array[wp.mat33],
 ):
-    """Evaluate all of a joint's primitives, then atomically add each body block once."""
+    """Evaluate structural pairs and violated limits, then atomically add each body block once.
+
+    Limits are frozen active during PCG and reevaluated each nonlinear iteration.
+    Their PSD tangent is rank one along the boundary normal, never k I. Angular
+    limits use a direction pair with a 1 m lever and the coordinate's angular
+    covector; this preserves the other rigid angular DOFs and all translations.
+    As with projected structural pairs, the affine extension is a frozen-geometry
+    approximation, not the exact Hessian away from the rigid constraint manifold.
+    """
     joint = wp.tid()
     previous = tangents[joint]
     tangent = AffineJointTangent()
     tangent.body_a = previous.body_a
     tangent.body_b = previous.body_b
-    tangent.direction_mask = previous.direction_mask
     primitive = primitives[joint]
+    # Only the structural bits survive; active limit slots may change order this iteration.
+    tangent.direction_mask = previous.direction_mask & ((1 << primitive.pair_count) - 1)
     slot_start = joint * _JOINT_PAIR_CAPACITY
     enabled = joint_enabled[joint]
     kind = joint_type[joint]
@@ -728,7 +811,12 @@ def eval_affine_joints_kernel(
     if weld and tangent.body_b >= 0:
         if body_fixed[tangent.body_b]:
             enabled = False
-    if not enabled or primitive.pair_count == 0:
+    limit_count = int(0)
+    if kind == JointType.D6:
+        limit_count = linear_count + angular_count
+    elif kind == JointType.REVOLUTE or kind == JointType.DISTANCE:
+        limit_count = 1
+    if not enabled or (primitive.pair_count == 0 and limit_count == 0):
         # Clear both count and cached Hessians so PCG cannot reuse an inactive joint.
         tangents[joint] = tangent
         for index in range(_JOINT_PAIR_CAPACITY):
@@ -737,46 +825,173 @@ def eval_affine_joints_kernel(
 
     center_a, frame_a = affine_body_frame(tangent.body_a, x, x_inertia, body_flags)
     center_b, frame_b = affine_body_frame(tangent.body_b, x, x_inertia, body_flags)
-    tangent.pair_count = primitive.pair_count
+    # Build geometry from the current nonlinear iterate, including prescribed kinematic poses.
+    origin_a = wp.vec3(0.0)
+    origin_b = wp.vec3(0.0)
+    inv_frame_a = wp.mat33(0.0)
+    inv_frame_b = wp.mat33(0.0)
+    linear_covectors = wp.mat33(0.0)
+    angles = wp.vec3(0.0)
+    angular_covectors = wp.mat33(0.0)
+    mass_body_a = tangent.body_a
+    mass_body_b = tangent.body_b
+    if body_fixed[tangent.body_a]:
+        mass_body_a = -1
+    if tangent.body_b >= 0:
+        if body_fixed[tangent.body_b]:
+            mass_body_b = -1
+    axis_start = joint_qd_start[joint]
+    if limit_count > 0:
+        origin_a = wp.transform_get_translation(joint_X_c[joint]) - body_com[tangent.body_a]
+        origin_b = wp.transform_get_translation(joint_X_p[joint])
+        if tangent.body_b >= 0:
+            origin_b -= body_com[tangent.body_b]
+        # An invalid affine frame has no inverse projection; structural/rigidity
+        # rows must recover it before limits can be evaluated safely.
+        if wp.abs(wp.determinant(frame_a)) < 1.0e-8 or wp.abs(wp.determinant(frame_b)) < 1.0e-8:
+            limit_count = 0
+        else:
+            inv_frame_a = wp.inverse(frame_a)
+            inv_frame_b = wp.inverse(frame_b)
+            if kind == JointType.D6:
+                parent_joint_frame = frame_b * wp.quat_to_matrix(wp.transform_get_rotation(joint_X_p[joint]))
+                linear_covectors = affine_linear_covectors(parent_joint_frame, joint_axis, axis_start, linear_count)
+            has_angular_limit = bool(False)
+            if kind == JointType.D6 or kind == JointType.REVOLUTE:
+                for axis in range(angular_count):
+                    dof = axis_start + linear_count + axis
+                    if joint_limit_lower[dof] > -MAXVAL or joint_limit_upper[dof] < MAXVAL:
+                        has_angular_limit = True
+            if has_angular_limit:
+                q_p = affine_joint_rotation(frame_b) * wp.transform_get_rotation(joint_X_p[joint])
+                q_c = affine_joint_rotation(frame_a) * wp.transform_get_rotation(joint_X_c[joint])
+                angles, angular_covectors = affine_angular_coordinates(
+                    joint_axis, axis_start + linear_count, angular_count, q_p, q_c
+                )
     forces = _mat83f()
     diagonals = _mat243f()
     bodies = wp.vec2i(tangent.body_a, tangent.body_b)
     if bodies[0] == bodies[1]:
         bodies[1] = -1
 
-    for index in range(primitive.pair_count):
-        anchor_a = primitive.anchors_a[index]
-        stiffness = primitive.stiffness_coefficients[index] * stiffness_ratio * inv_dt_sq
+    for index in range(primitive.pair_count + limit_count):
+        anchor_a = wp.vec3(0.0)
+        anchor_b = wp.vec3(0.0)
         translation_weight = float(1.0)
-        if (tangent.direction_mask & (1 << index)) != 0:
-            translation_weight = 0.0
-        u = primitive.tangent_u
-        v = wp.vec3(0.0)
-        limits = primitive.segment_limits
-        project = kind == JointType.PRISMATIC
-        if kind == JointType.D6 and not weld:
-            _marker, _origin, local_u, local_v, _direction_only = d6_pair_geometry(
-                index, linear_count, angular_count, joint_qd_start[joint], joint_axis
+        stiffness = float(0.0)
+        force = wp.vec3(0.0)
+        sliding_direction = wp.vec3(0.0)
+        plane_normal = wp.vec3(0.0)
+        if index < primitive.pair_count:
+            anchor_a = primitive.anchors_a[index]
+            stiffness = primitive.stiffness_coefficients[index] * stiffness_ratio * inv_dt_sq
+            if (tangent.direction_mask & (1 << index)) != 0:
+                translation_weight = 0.0
+            u = primitive.tangent_u
+            v = wp.vec3(0.0)
+            limits = primitive.segment_limits
+            project = kind == JointType.PRISMATIC
+            if kind == JointType.D6 and not weld:
+                _marker, _origin, local_u, local_v, _direction_only = d6_pair_geometry(
+                    index, linear_count, angular_count, axis_start, joint_axis
+                )
+                u = wp.transform_vector(joint_X_p[joint], local_u)
+                v = wp.transform_vector(joint_X_p[joint], local_v)
+                limits = wp.vec2(-wp.inf, wp.inf)
+                project = wp.length_sq(u) > 0.0 or wp.length_sq(v) > 0.0
+            anchor_b, force, hessian, sliding_direction, plane_normal = eval_affine_point_pair(
+                translation_weight * center_a,
+                frame_a,
+                anchor_a,
+                translation_weight * center_b,
+                frame_b,
+                primitive.origins_b[index],
+                u,
+                v,
+                limits,
+                project,
+                stiffness,
+                0.0,
             )
-            u = wp.transform_vector(joint_X_p[joint], local_u)
-            v = wp.transform_vector(joint_X_p[joint], local_v)
-            limits = wp.vec2(-wp.inf, wp.inf)
-            project = wp.length_sq(u) > 0.0 or wp.length_sq(v) > 0.0
-        anchor_b, force, hessian, sliding_direction, plane_normal = eval_affine_point_pair(
-            translation_weight * center_a,
-            frame_a,
-            anchor_a,
-            translation_weight * center_b,
-            frame_b,
-            primitive.origins_b[index],
-            u,
-            v,
-            limits,
-            project,
-            stiffness,
-            0.0,
-        )
-        slot = slot_start + index
+        else:
+            axis = index - primitive.pair_count
+            dof = axis_start + axis
+            lower = joint_limit_lower[dof]
+            upper = joint_limit_upper[dof]
+            if lower <= -MAXVAL and upper >= MAXVAL:
+                continue
+            delta = center_a + frame_a * origin_a - center_b - frame_b * origin_b
+            error = float(0.0)
+            reference_a = origin_a
+            reference_b = origin_b
+            anchor_a = origin_a
+            if kind == JointType.DISTANCE:
+                length = wp.length(delta)
+                if lower >= 0.0 and length < lower:
+                    error = length - lower
+                elif upper >= 0.0 and upper < MAXVAL and length > upper:
+                    error = length - upper
+                if error == 0.0:
+                    continue
+                # At coincidence, choose a stable parent-frame direction to open a minimum distance.
+                plane_normal = wp.normalize(wp.transform_vector(joint_X_p[joint], wp.vec3(1.0, 0.0, 0.0)))
+                plane_normal = wp.normalize(frame_b * plane_normal)
+                if length > 1.0e-8:
+                    plane_normal = delta / length
+                anchor_b = origin_b + inv_frame_b * ((length - error) * plane_normal)
+                reference_b = anchor_b
+            elif axis < linear_count:
+                covector = linear_covectors[axis]
+                scale = wp.length(covector)
+                if scale < 1.0e-8:
+                    continue
+                error = joint_limit_error(wp.dot(covector, delta), lower, upper) / scale
+                if error == 0.0:
+                    continue
+                plane_normal = covector / scale
+                anchor_b = origin_b + inv_frame_b * (delta - error * plane_normal)
+                reference_b = anchor_b
+            else:
+                angular_axis = axis - linear_count
+                covector = angular_covectors[angular_axis]
+                scale = wp.length(covector)
+                if scale < 1.0e-8 or not wp.isfinite(scale):
+                    continue
+                error = joint_limit_error(angles[angular_axis], lower, upper) / scale
+                if error == 0.0:
+                    continue
+                # A pure direction pair makes a force couple with no COM force.
+                # r x n = normalized(covector), so its rigid Jacobian is dq / |covector|.
+                # The linearized boundary target avoids the sin(error) reversal of a
+                # chord spring for large angular violations. Other angular coordinates
+                # remain in the nullspace of the rank-one tangent.
+                lever, _unused = orthonormal_basis(covector / scale)
+                plane_normal = wp.cross(covector / scale, lever)
+                anchor_a = inv_frame_a * lever
+                anchor_b = inv_frame_b * (lever - error * plane_normal)
+                reference_a = anchor_a
+                reference_b = inv_frame_b * lever
+                translation_weight = 0.0
+                tangent.direction_mask = tangent.direction_mask | (1 << tangent.pair_count)
+            # Use the feasible projected anchors for the mass coefficient; ratio/dt^2
+            # is applied here just as for structural rows, independently of joint_limit_ke.
+            stiffness = (
+                affine_point_pair_effective_mass(
+                    mass_body_a,
+                    mass_body_b,
+                    reference_a,
+                    reference_b,
+                    translation_weight,
+                    body_mass,
+                    body_inertia,
+                    body_flags,
+                )
+                * stiffness_ratio
+                * inv_dt_sq
+            )
+            force = -stiffness * error * plane_normal
+        slot = slot_start + tangent.pair_count
+        tangent.pair_count += 1
         pair_anchors_a[slot] = anchor_a
         pair_anchors_b[slot] = anchor_b
         # A zero first component encodes H = v v^T for planes. Otherwise H = k I - v v^T:
@@ -999,11 +1214,17 @@ class AffineBody:
                 x,
                 x_inertia,
                 self.model.body_flags,
+                self.model.body_com,
+                self.model.body_mass,
+                self.model.body_inertia,
                 self.model.joint_type,
                 self.model.joint_dof_dim,
                 self.model.joint_qd_start,
                 self.model.joint_axis,
                 self.model.joint_X_p,
+                self.model.joint_X_c,
+                self.model.joint_limit_lower,
+                self.model.joint_limit_upper,
                 self.model.joint_enabled,
                 self._body_fixed,
                 self._joint_primitives,

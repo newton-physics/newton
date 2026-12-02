@@ -82,7 +82,8 @@ class SolverStyle3D(SolverBase):
     Segment bounds follow the model's prismatic limits, including one-sided and unlimited travel.
     World-fixed chains are inactive; other fixed joints use three non-collinear point pairs.
     D6 joints constrain locked translation and rotation independently; zero-DOF D6 joints
-    behave as fixed joints. D6 limits, angular limits, and joint drives are not yet supported.
+    behave as fixed joints. Revolute and D6 coordinate limits and distance-joint
+    intervals activate normal-only penalties outside their bounds. Joint drives are not yet supported.
     See the :doc:`Style3D solver guide </solvers/style3d>` for joint
     support, setup, rigidity, and contact parameters.
 

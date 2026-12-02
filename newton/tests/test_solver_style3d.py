@@ -1739,6 +1739,224 @@ def test_rigid_contact_sliding_box(test, device):
                 np.testing.assert_array_equal(norms, -1.0)
 
 
+def test_affine_joint_limits(test, device):
+    """Check limit forces and PCG nullspaces in FK coordinates, including changing active sets."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, -1.0)), 0.6)
+    axes = [wp.quat_rotate(rotation, wp.vec3(*axis)) for axis in np.eye(3)]
+    frames = {
+        "parent_xform": wp.transform((0.12, -0.08, 0.04), rotation),
+        "child_xform": wp.transform((-0.03, 0.06, 0.1), wp.quat_inverse(rotation)),
+    }
+    cases = []
+    specs = [(0, 1), (1, 1), (0, 2), (2, 2), (3, 3), (3, 0)]
+    for index, (linear, angular) in enumerate(specs):
+        parent = builder.add_link(
+            xform=wp.transform((0.1, -0.2, 0.4), rotation),
+            mass=2.0,
+            inertia=wp.mat33(np.diag([0.3, 0.4, 0.5])),
+            com=(0.02, -0.01, 0.03),
+            is_kinematic=index % 2 == 1,
+        )
+        child = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.3, 0.4, 0.5])), com=(-0.04, 0.02, 0.01))
+        root = builder.add_joint_free(parent)
+        if index == 0:
+            joint = builder.add_joint_revolute(
+                parent, child, axis=axes[0], limit_lower=-0.2, limit_upper=0.35, **frames
+            )
+        else:
+            # Also exercise a left-handed three-axis angular basis.
+            angular_axes = axes if angular < 3 else [axes[0], axes[2], axes[1]]
+            joint = builder.add_joint_d6(
+                parent,
+                child,
+                linear_axes=[
+                    builder.JointDofConfig(axis=axis, limit_lower=-0.2, limit_upper=0.35) for axis in axes[:linear]
+                ],
+                angular_axes=[
+                    builder.JointDofConfig(axis=axis, limit_lower=-0.2, limit_upper=0.35)
+                    for axis in angular_axes[:angular]
+                ],
+                **frames,
+            )
+        builder.add_articulation([root, joint])
+        if index == 1:
+            # Opposite one-sided limits change which compacted slot is angular.
+            dof = builder.joint_qd_start[joint]
+            builder.joint_limit_lower[dof] = -1.0e10
+            builder.joint_limit_upper[dof + 1] = 1.0e10
+        if index == 5:
+            dof = builder.joint_qd_start[joint]
+            builder.joint_limit_lower[dof + 1] = 0.2
+            builder.joint_limit_upper[dof + 1] = 0.2
+        cases.append((joint, child, linear + angular, False))
+    # DISTANCE uses negative endpoints as disabled bounds, not negative lengths.
+    for lower, upper in ((0.2, 0.6), (-1.0, 0.6), (0.2, -1.0), (-1.0, -1.0), (0.4, 0.4)):
+        child = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([0.3, 0.4, 0.5])))
+        joint = builder.add_joint_distance(-1, child, min_distance=lower, max_distance=upper, **frames)
+        builder.add_articulation([joint])
+        cases.append((joint, child, 1, True))
+    model = builder.finalize(device=device)
+    affine = AffineBody(model)
+    q_ref = model.joint_q.numpy().copy()
+    starts, velocity_starts = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
+    lower, upper = model.joint_limit_lower.numpy().copy(), model.joint_limit_upper.numpy().copy()
+    state = model.state()
+    size = 4 * model.body_count
+    x = wp.zeros(size, dtype=wp.vec3, device=device)
+    predicted = wp.zeros_like(x)
+    rhs = wp.zeros_like(x)
+    diag = wp.zeros(size, dtype=wp.mat33, device=device)
+    probe = wp.zeros_like(x)
+    product = wp.zeros_like(x)
+    mass_off_diag = wp.zeros(model.body_count, dtype=wp.vec3, device=device)
+    capacity = len(affine._joint_pair_hessians) // model.joint_count
+    counts = affine._joint_primitives.numpy()["pair_count"].copy()
+
+    def evaluate(ratio=1.0, dt=1.0):
+        rhs.zero_()
+        diag.zero_()
+        affine.eval_joints(x, predicted, rhs, diag, ratio, dt)
+        affine.off_diag_multiply(probe, mass_off_diag, product)
+        return rhs.numpy().copy(), product.numpy() + np.einsum("ijk,ik->ij", diag.numpy(), probe.numpy())
+
+    for position, distance in ((0.1, 0.45), (0.7, 0.9), (-0.6, 0.1), (0.1, 0.45)):
+        with test.subTest(position=position):
+            q = q_ref.copy()
+            expected_errors = np.zeros((model.body_count, 6))
+            expected_counts = counts.copy()
+            for joint, child, count, is_distance in cases:
+                start, dof = starts[joint], velocity_starts[joint]
+                if is_distance:
+                    q[start : start + 3] = (distance, 0.0, 0.0)
+                    lo, hi = lower[dof], upper[dof]
+                    error = distance - lo if lo >= 0.0 and distance < lo else 0.0
+                    if hi >= 0.0 and distance > hi:
+                        error = distance - hi
+                    expected_errors[child, 0] = error
+                else:
+                    q[start : start + count] = position
+                    expected_errors[child, :count] = position - np.clip(
+                        position, lower[dof : dof + count], upper[dof : dof + count]
+                    )
+                expected_counts[joint] += np.count_nonzero(expected_errors[child])
+            model.joint_q.assign(q)
+            model.joint_qd.zero_()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            affine.to_internal_state(state, x, predicted, 0.01)
+            coordinates = x.numpy().copy().reshape(-1, 4, 3)
+            force, _ = evaluate()
+            tangents = affine._joint_tangents.numpy()
+            np.testing.assert_array_equal(tangents["pair_count"], expected_counts)
+            cached = affine._joint_pair_hessians.numpy().reshape(model.joint_count, capacity, 4)
+            for joint, _child, _count, _distance in cases:
+                # Active limits are rank one. Unused slots must never retain an old limit.
+                np.testing.assert_array_equal(cached[joint, counts[joint] : expected_counts[joint], 0], 0.0)
+                np.testing.assert_array_equal(cached[joint, expected_counts[joint] :], 0.0)
+
+            # Independent FK velocities map the affine operator back to joint coordinates.
+            # Its limit-only subspace must be diagonal, with Q_i = -H_ii * violation_i.
+            motions = []
+            for axis in range(6):
+                qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+                for joint, _child, count, _distance in cases:
+                    if axis < count:
+                        qd[velocity_starts[joint] + axis] = 1.0
+                model.joint_qd.assign(qd)
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                velocity = state.body_qd.numpy()
+                motion = np.zeros_like(coordinates)
+                motion[:, 0] = velocity[:, :3]
+                motion[:, 1:] = np.cross(velocity[:, None, 3:], coordinates[:, 1:])
+                motions.append(motion.reshape(model.body_count, 12))
+            motions = np.stack(motions, axis=2)
+            generalized_force = np.einsum("bij,bi->bj", motions, force.reshape(-1, 12))
+            generalized_matrix = np.zeros((model.body_count, 6, 6))
+            for axis in range(6):
+                probe.assign(motions[:, :, axis].reshape(-1, 3))
+                _, response = evaluate()
+                generalized_matrix[:, :, axis] = np.einsum("bij,bi->bj", motions, response.reshape(-1, 12))
+            for _joint, child, count, _distance in cases:
+                matrix = generalized_matrix[child, :count, :count]
+                diagonal = np.diag(matrix)
+                np.testing.assert_allclose(matrix, np.diag(diagonal), atol=3e-6)
+                errors = expected_errors[child, :count]
+                np.testing.assert_allclose(generalized_force[child, :count], -diagonal * errors, atol=4e-6, rtol=2e-4)
+                test.assertTrue(np.all(diagonal[errors != 0] > 0.0))
+                np.testing.assert_allclose(diagonal[errors == 0], 0.0, atol=3e-6)
+
+            # Check both-body cross blocks against independent dense assembly of cached rows.
+            matrix = np.zeros((3 * size, 3 * size))
+            anchors_a = affine._joint_pair_anchors_a.numpy()
+            anchors_b = affine._joint_pair_anchors_b.numpy()
+            for joint, tangent in enumerate(tangents):
+                for index in range(tangent["pair_count"]):
+                    slot = joint * capacity + index
+                    packed = cached[joint, index]
+                    hessian = packed[0] * np.eye(3) + (1.0 if packed[0] == 0.0 else -1.0) * np.outer(
+                        packed[1:], packed[1:]
+                    )
+                    jacobian = np.zeros((3, 3 * size))
+                    translation = 0.0 if tangent["direction_mask"] & (1 << index) else 1.0
+                    for body, anchor, sign in (
+                        (tangent["body_a"], anchors_a[slot], 1.0),
+                        (tangent["body_b"], anchors_b[slot], -1.0),
+                    ):
+                        if body >= 0:
+                            for block, weight in enumerate(np.r_[translation, anchor]):
+                                col = 3 * (4 * body + block)
+                                jacobian[:, col : col + 3] += sign * weight * np.eye(3)
+                    matrix += jacobian.T @ hessian @ jacobian
+            values = np.random.default_rng(42).normal(size=(size, 3)).astype(np.float32)
+            probe.assign(values)
+            _, response = evaluate()
+            np.testing.assert_allclose(response.ravel(), matrix @ values.ravel(), rtol=3e-5, atol=3e-6)
+            if position == 0.7:
+                force_scaled, response_scaled = evaluate(ratio=2.0, dt=0.5)
+                np.testing.assert_allclose(force_scaled, 8.0 * force, rtol=2e-5, atol=2e-6)
+                np.testing.assert_allclose(response_scaled, 8.0 * response, rtol=3e-5, atol=3e-6)
+                evaluate()
+                model.joint_enabled.fill_(False)
+                disabled_force, disabled_response = evaluate()
+                np.testing.assert_array_equal(disabled_force, 0.0)
+                np.testing.assert_array_equal(disabled_response, 0.0)
+                model.joint_enabled.fill_(True)
+                restored_force, restored_response = evaluate()
+                np.testing.assert_allclose(restored_force, force, atol=2e-6)
+                np.testing.assert_allclose(restored_response, response, atol=2e-6)
+
+    # Large hinge violations must still produce restoring torque, not the sign
+    # reversal of a chord spring. Other bodies stay in the previous feasible pose.
+    joint, child, _count, _distance = cases[0]
+    for angle in (-2.9, 2.9):
+        q = q_ref.copy()
+        q[starts[joint]] = angle
+        model.joint_q.assign(q)
+        qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        qd[velocity_starts[joint]] = 1.0
+        model.joint_qd.assign(qd)
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        affine.to_internal_state(state, x, predicted, 0.01)
+        force, _ = evaluate()
+        frame = x.numpy().reshape(-1, 4, 3)[child]
+        velocity = state.body_qd.numpy()[child]
+        motion = np.vstack((velocity[:3], np.cross(velocity[3:], frame[1:])))
+        torque = np.sum(force.reshape(-1, 4, 3)[child] * motion)
+        test.assertLess(torque * angle, 0.0)
+
+    # A coincident distance pair with a positive minimum has a finite separating
+    # force; the arbitrary fallback direction must not produce NaNs in PCG.
+    model.joint_q.assign(q_ref)
+    model.joint_qd.zero_()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    affine.to_internal_state(state, x, predicted, 0.01)
+    force, response = evaluate()
+    test.assertTrue(np.isfinite(force).all() and np.isfinite(response).all())
+    for _joint, child, _count, is_distance in cases:
+        if is_distance and lower[velocity_starts[_joint]] > 0.0:
+            test.assertGreater(np.linalg.norm(force[4 * child]), 0.0)
+
+
 def test_affine_body_state_conversion(test, device):
     """Recover integrated rigid states and fit deformed affine configurations."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -1894,6 +2112,15 @@ add_function_test(
     TestSolverStyle3D,
     "test_deformable_contact_observables",
     test_deformable_contact_observables,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_joint_limits",
+    test_affine_joint_limits,
     devices=devices,
     check_output=False,
 )
