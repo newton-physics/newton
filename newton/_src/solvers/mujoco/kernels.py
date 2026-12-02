@@ -263,6 +263,20 @@ def _limit_force_space_args(invweight: float, dmax: float) -> wp.vec3:
 
 
 @wp.func
+def _limit_force_space_scales(invweight: float, dmax: float) -> wp.vec2:
+    """Return :func:`_force_space_scales` for a limit row."""
+    args = _limit_force_space_args(invweight, dmax)
+    return _force_space_scales(args[0], args[1], args[2])
+
+
+@wp.func
+def _limit_force_space_solref(ke: float, kd: float, invweight: float, dmax: float, refsafe: bool, dt: float) -> wp.vec2:
+    """Return :func:`_force_space_solref` for a limit row."""
+    args = _limit_force_space_args(invweight, dmax)
+    return _force_space_solref(ke, kd, args[0], args[1], args[2], refsafe, dt)
+
+
+@wp.func
 def quat_wxyz_to_xyzw(q: wp.quat) -> wp.quat:
     """Convert a quaternion from MuJoCo wxyz storage to Warp xyzw format."""
     return wp.quat(q[1], q[2], q[3], q[0])
@@ -2964,8 +2978,8 @@ def update_jnt_solref_from_invweight0_kernel(
         jnt_solref[world, mjc_jnt] = wp.vec2(DEFAULT_LIMIT_SOLREF_TIMECONST, DEFAULT_LIMIT_SOLREF_DAMPRATIO)
         return
 
-    args = _limit_force_space_args(dof_invweight0[world, jnt_dofadr[mjc_jnt]], jnt_solimp[world, mjc_jnt][1])
-    jnt_solref[world, mjc_jnt] = _force_space_solref(ke, kd, args[0], args[1], args[2], refsafe, dt)
+    invw = dof_invweight0[world, jnt_dofadr[mjc_jnt]]
+    jnt_solref[world, mjc_jnt] = _limit_force_space_solref(ke, kd, invw, jnt_solimp[world, mjc_jnt][1], refsafe, dt)
 
 
 @wp.kernel
@@ -3094,8 +3108,9 @@ def update_tendon_limit_gains_kernel(
     if source < 0:
         return
 
-    args = _limit_force_space_args(invweight0[world, tendon], solimp[world, tendon][1])
-    scales = _force_space_scales(args[0], args[1], args[2])
+    invw = invweight0[world, tendon]
+    dmax = solimp[world, tendon][1]
+    scales = _limit_force_space_scales(invw, dmax)
     force_gains[world, tendon] = wp.vec2(0.0, 0.0)
     tendon_range[world, tendon] = authored_range[source]
     solref[world, tendon] = authored_solref[source]
@@ -3122,7 +3137,7 @@ def update_tendon_limit_gains_kernel(
     kd = limit_kd[source]
     if kd > 0.0:
         force_gains[world, tendon] = wp.vec2(ke, kd)
-        solref[world, tendon] = _force_space_solref(ke, kd, args[0], args[1], args[2], refsafe, dt)
+        solref[world, tendon] = _limit_force_space_solref(ke, kd, invw, dmax, refsafe, dt)
     else:
         # The direct convention represents an undamped spring without a default fallback.
         solref[world, tendon] = wp.vec2(-ke * scales[0], 0.0)
@@ -3141,8 +3156,9 @@ def update_tendon_limit_solref_kernel(
     world, tendon = wp.tid()
     gains = force_gains[world, tendon]
     if gains[1] > 0.0:
-        args = _limit_force_space_args(invweight0[world, tendon], solimp[world, tendon][1])
-        solref[world, tendon] = _force_space_solref(gains[0], gains[1], args[0], args[1], args[2], refsafe, dt)
+        solref[world, tendon] = _limit_force_space_solref(
+            gains[0], gains[1], invweight0[world, tendon], solimp[world, tendon][1], refsafe, dt
+        )
 
 
 @wp.kernel(enable_backward=False)

@@ -411,16 +411,16 @@ convention:
       (2 \sqrt{k_\mathrm{stored}})
    \end{aligned}
 
-The natural frequency stays ``sqrt(1 - dmax)`` times lower than that of the
-ideal spring-damper. Within the ``solimplimit`` width the impedance is below
-``dmax``, so the limit is softer and less damped than requested. The positive
-convention lets MuJoCo's ``refsafe`` timestep clamp soften limits that are too
-stiff for the step size. Overdamped limits cap damping at that floor to keep
-stiffness, using the step size of the latest
-:meth:`~newton.solvers.SolverMuJoCo.step` call. This update runs after MuJoCo
-has compiled or refreshed ``dof_invweight0``. If ``joint_limit_ke <= 0`` or
-``joint_limit_kd <= 0``, the solver restores MuJoCo's default ``solreflimit``
-value ``(0.02, 1.0)``.
+The natural frequency stays ``sqrt(1 - dmax)`` times that of the ideal
+spring-damper. Within the ``solimplimit`` width the limit is softer and less
+damped than requested.
+
+MuJoCo's ``refsafe`` clamp softens limits that are too stiff for the step size;
+overdamped limits cap damping at that floor to keep stiffness, as described in
+:ref:`mujoco-contact-solref-conversion`. This update runs after MuJoCo has
+compiled or refreshed ``dof_invweight0``, and again when the step size changes.
+If ``joint_limit_ke <= 0`` or ``joint_limit_kd <= 0``, the solver restores
+MuJoCo's default ``solreflimit`` value ``(0.02, 1.0)``.
 
 MJCF- or USD-authored ``solreflimit`` values are already native MuJoCo
 parameters, so they are preserved verbatim through the
@@ -553,10 +553,10 @@ MuJoCo's `refsafe option
 
 For overdamped force-space Newton contacts and joint and tendon limits, the
 adapter caps damping when the requested time constant falls below this floor.
-It adjusts the damping ratio to preserve stiffness. Underdamped ones keep their
-existing conversion. If the critical-damping time constant is below the floor,
-MuJoCo can still soften the constraint. Use a smaller timestep to retain the
-requested gains.
+It adjusts the damping ratio to preserve stiffness. Underdamped constraints
+keep their existing conversion. If the critical-damping time constant is below
+the floor, MuJoCo can still soften the constraint. Use a smaller timestep to
+retain the requested gains.
 With ``refsafe`` disabled or ``discrete`` integration, the adapter keeps the
 supplied positive damping.
 If you change the timestep, call :meth:`~newton.CollisionPipeline.collide` again

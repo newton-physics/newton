@@ -70,10 +70,7 @@ def _quat_rotate_normalized_kernel(
 def _expected_positive_limit_solref(
     ke: float, kd: float, invweight: float, dmax: float, dt: float | None = None
 ) -> np.ndarray:
-    """MuJoCo's ``dampratio`` is the requested damping ratio; ``1 / (timeconst * dampratio)**2 = ke * invweight * (1 - dmax)``.
-
-    With ``dt``, overdamped limits keep that stiffness at the ``refsafe`` floor ``2 * dt``.
-    """
+    """Return the expected force-space limit ``solref``, ``refsafe``-capped when ``dt`` is given."""
     if invweight <= 0.0 or dmax >= 1.0:
         invweight, dmax = 1.0, 0.0
     dampratio = float(kd) * math.sqrt(invweight / float(ke)) / 2.0
@@ -14277,7 +14274,6 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                 solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu, disable_contacts=True)
 
                 def assert_capped(step_dt, solver=solver):
-                    """Check the joint and tendon ``solref`` sit at the floor with the requested stiffness."""
                     if solver.use_mujoco_cpu:
                         solref = np.array([solver.mj_model.jnt_solref[0], solver.mj_model.tendon_solref_lim[0]])
                     else:
@@ -14455,7 +14451,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
         """``jnt_solref`` must use ``dof_invweight0`` and ``dmax``."""
         ke = 10000.0
         kd = 100.0
-        # Use inertia = 0.5 so ``dof_invweight0 = 1/0.5 = 2`` and factor = 2 * 0.05 = 0.1,
+        # Use inertia = 0.5 so ``dof_invweight0 = 1/0.5 = 2`` and the stiffness scale is 2 * 0.05 = 0.1,
         # which is far enough from 1.0 that the test distinguishes fixed from buggy behavior.
         model = self._build_pendulum_model(mass=2.0, ke=ke, kd=kd, inertia=0.5)
 
@@ -14883,10 +14879,10 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
         independent of the mass matrix — matching Newton's force-space ``ke``.
 
         For this pendulum (inertia=0.5, dof_invweight0=2, dmax=0.95, ke=50000,
-        kd=500) the factor is ``2 * 0.05 = 0.1``. MuJoCo's single-DOF constraint
+        kd=500) the stiffness scale is ``2 * 0.05 = 0.1``. MuJoCo's single-DOF constraint
         solver then yields a one-step response of about ``qd_after ≈ -0.5 rad/s``
         with the fix. Without the fix the stored stiffness is ``ke`` directly,
-        giving ``qd_after ≈ -5 rad/s`` — a 10x increase matching ``1 / factor``.
+        giving ``qd_after ≈ -5 rad/s`` — a 10x increase matching the inverse scale.
         The window below accepts the fix and rejects the 10x-too-stiff bug.
         """
         mass = 1.0
@@ -14914,7 +14910,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
         solver.step(state_0, state_1, control, None, dt)
 
         qd_after = float(state_1.joint_qd.numpy()[0])
-        # With the fix: qd_after ≈ -0.5 rad/s (stored stiffness ke*factor = 5000).
+        # With the fix: qd_after ≈ -0.5 rad/s (stored stiffness 0.1 * ke = 5000).
         # Without the fix: qd_after ≈ -5 rad/s (stored stiffness ke = 50000).
         self.assertLess(qd_after, -0.2)
         self.assertGreater(qd_after, -0.8)
