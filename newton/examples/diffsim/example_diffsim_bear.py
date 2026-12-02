@@ -20,6 +20,7 @@ Runs:
 - `python -m newton.examples diffsim_bear`
 """
 
+import logging
 import math
 import os
 
@@ -31,6 +32,8 @@ from pxr import Usd, UsdGeom
 import newton
 import newton.examples
 from newton.tests.unittest_utils import most
+
+logger = logging.getLogger(__name__)
 
 PHASE_COUNT = 8
 PHASE_STEP = (2.0 * math.pi) / PHASE_COUNT
@@ -105,6 +108,7 @@ class Example:
 
         # setup training parameters
         self.train_iter = 0
+        self.rendered_iter = 0
         self.train_rate = 0.025
 
         # setup rendering
@@ -287,7 +291,8 @@ class Example:
 
         loss = self.loss.numpy()
         if self.verbose:
-            print(f"Iteration {self.train_iter}: {loss}")
+            # Format the loss now: on the CPU it aliases the array that later iterations overwrite.
+            logger.info("Iteration %s: %s", self.train_iter, str(loss))
         self.loss_history.append(loss[0])
         self.viewer.log_scalar("/loss", loss[0])
 
@@ -304,7 +309,11 @@ class Example:
         self.train_iter += 1
 
     def render(self):
-        if self.viewer.is_paused():
+        # A single step while paused trains an iteration that is not shown yet.
+        stepped = self.train_iter != self.rendered_iter
+        self.rendered_iter = self.train_iter
+
+        if self.viewer.is_paused() and not stepped:
             self.viewer.begin_frame(self.viewer.time)
             self.viewer.end_frame()
             return

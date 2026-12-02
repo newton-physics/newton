@@ -1043,8 +1043,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         """Per-world terminal solver status on the simulation device.
 
         The active backend defines the array's Warp struct type. PADMM, SCC, and
-        LOX provide ``converged``, ``iterations``, ``r_p``, ``r_d``, and ``r_c``
-        fields. Backend-specific fields may also be present.
+        LOX provide ``converged``, ``iterations``, ``r_p``, and ``r_d`` fields,
+        and SCC and LOX also provide ``r_c``. Backend-specific fields may also be
+        present.
 
         Residuals are absolute maxima, not relative or dimensionless values.
         For PADMM, ``x`` and ``y`` are the current preconditioned impulse
@@ -1053,8 +1054,12 @@ class SolverKamino(SolverBase, CouplingInterface):
         proximal and penalty parameters. PADMM reports
         ``r_p = ||P (x - y)||_inf`` [N·s or N·m·s],
         ``r_d = ||P^-1 D (x - x_prev)||_inf`` [m/s or rad/s], the change of
-        constraint velocity with the preconditioned Delassus matrix ``D``, and
-        the maximum inequality impulse-velocity inner product ``r_c`` [J].
+        constraint velocity with the preconditioned Delassus matrix ``D``.
+        With a nonzero ``contact_primal_relative_tolerance``, the ``r_p`` entries
+        of contact rows are scaled down by the contact's dual variable, as
+        described in :attr:`PADMMSolverConfig.contact_primal_relative_tolerance`,
+        so that PADMM converges when ``r_p <= primal_tolerance`` and
+        ``r_d <= dual_tolerance``.
         With ``dual_residual_mode="standard"`` or an iterative linear solver,
         ``r_d`` is instead the ADMM residual ``||P^-1 (eta (x - x_prev) + rho_i (y - y_prev))||_inf``, with
         the penalty ``rho_i`` of each row. The ``P`` factors convert the first
@@ -1317,10 +1322,11 @@ class SolverKamino(SolverBase, CouplingInterface):
                     convert_forces=False,
                     friction_mix_mode=self._config.materials.friction_mix_mode,
                     restitution_mix_mode=self._config.materials.restitution_mix_mode,
-                    cull_speculative_contacts=self._solver_kamino.cull_speculative_contacts,
                     kinematic_only_immovable=self._config.dynamics_solver == "lox",
                     contact_dead_zone=self._config.constraints.delta,
                     geom_friction_mode=self._model_kamino.geoms.friction_mode,
+                    cull_unreachable_contacts=self._solver_kamino.cull_unreachable_contacts,
+                    dt=dt,
                 )
         else:
             self._detector = None
@@ -1456,6 +1462,8 @@ class SolverKamino(SolverBase, CouplingInterface):
             # Newton contacts read shape geometry directly, and the Kamino detector rejects models
             # with body variants at construction, so nothing caches what this flag changes.
             | ModelFlags.SHAPE_TYPE_AND_SOURCE
+            # Kamino simulates no particles, so there is no particle data to refresh.
+            | ModelFlags.PARTICLE_PROPERTIES
         )
         unsupported = int(flags) & ~int(handled)
         if unsupported:
@@ -1550,6 +1558,16 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         Register custom attributes for SolverKamino.
 
+        The following :class:`~newton.State` attributes are registered and allocated by
+        :meth:`~newton.Model.state`. They hold the solver's constraint forces [N or N·m],
+        which it uses to warm-start the next step:
+
+        - ``joint_lambdas``: kinematic joint constraint forces, one entry per joint constraint.
+        - ``joint_lambdas_dyn``: forces of the implicit joint dynamics (armature,
+          damping, and implicit PD drives), one entry per joint DoF.
+        - ``joint_lambdas_f``: joint Coulomb friction forces, one entry per joint DoF.
+        - ``joint_lambdas_tau``: effort-limited actuator forces, one entry per joint DoF.
+
         Args:
             builder: The model builder to register the custom attributes to.
             fk_actuation_flags: Optional dictionary of {joint_index: fk_actuation_flag} integer flags,
@@ -1558,6 +1576,8 @@ class SolverKamino(SolverBase, CouplingInterface):
                 Joints not listed or with a flag of -1 use the joint actuation type from the model
                 (treating all actuator types equally, as only passive vs actuated matters in FK).
         """
+        from ._src.core.state import JOINT_MULTIPLIER_ATTRIBUTES  # noqa: PLC0415
+
         # Register State attributes
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -1586,11 +1606,23 @@ class SolverKamino(SolverBase, CouplingInterface):
                 default=0.0,
             )
         )
+        # Joint dynamic, friction, and effort-limit multipliers, one entry per joint DoF.
+        # Values for DoFs for which the specific effect is not active are supposed to be zeroed.
+        for name in JOINT_MULTIPLIER_ATTRIBUTES:
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    assignment=Model.AttributeAssignment.STATE,
+                    frequency=Model.AttributeFrequency.JOINT_DOF,
+                    dtype=wp.float32,
+                    default=0.0,
+                )
+            )
         # Register FK custom actuation types
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="fk_actuation_flag",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 assignment=Model.AttributeAssignment.MODEL,
                 frequency=Model.AttributeFrequency.JOINT,
                 dtype=wp.int32,
