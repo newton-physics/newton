@@ -1508,19 +1508,21 @@ class TestDiffSimPausedStep(unittest.TestCase):
                     viewer._paused = True
                     example = module.Example(viewer, args)
                     example.render()
-                    before = viewer.get_frame().numpy().copy()
+                    # Ball, cloth, and soft body skip drawing the second iteration while running.
+                    for train_iter in (1, 2):
+                        before = viewer.get_frame().numpy().copy()
+                        viewer._step_requested = True
+                        self.assertTrue(viewer.should_step())
+                        example.step()
+                        example.render()
+                        self.assertFalse(
+                            np.array_equal(viewer.get_frame().numpy(), before),
+                            f"image unchanged after training iteration {train_iter}",
+                        )
 
-                    viewer._step_requested = True
-                    self.assertTrue(viewer.should_step())
-                    example.step()
-                    example.render()
-                    self.assertFalse(
-                        np.array_equal(viewer.get_frame().numpy(), before), "image unchanged after the step"
-                    )
-
-                    replayed_frames = example.frame
-                    example.render()
-                    self.assertEqual(example.frame, replayed_frames)
+                        replayed_frames = example.frame
+                        example.render()
+                        self.assertEqual(example.frame, replayed_frames)
                 finally:
                     viewer.close()
 
