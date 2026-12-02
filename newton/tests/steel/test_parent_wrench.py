@@ -23,7 +23,13 @@ from newton.tests.steel._fixtures import (
     set_torsion_radius,
 )
 from newton.tests.steel.test_articulation import _build_world_hinged_swing, _prescribe_carrier
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+    requires,
+)
 
 FLAGS = {SolverBase.ObservableKind.BODY_PARENT_F}
 DT_parent_wrench = 1.0 / 120.0
@@ -761,7 +767,10 @@ def test_parent_wrench_of_a_near_redundant_closure(test, device):
 
 
 def test_parent_wrench_warns_without_preeliminated_closures(test, device):
-    """Pre-eliminated loop closures have no stored impulses, so requesting the wrench warns once."""
+    """Warn once when the wrench is requested while a pre-eliminated loop closure is enabled.
+
+    Pre-eliminated closures have no stored impulses. The enabled state follows eager JOINT_PROPERTIES notifications.
+    """
     model = _build_four_bar().finalize(device=device)
     solver = SolverSteel(model, enable_bilateral_preelimination=True)
     observables = solver.observables(FLAGS)
@@ -773,6 +782,27 @@ def test_parent_wrench_warns_without_preeliminated_closures(test, device):
     with warnings.catch_warnings():
         warnings.simplefilter("error", NewtonWarning)
         sleeping.step(state_0, state_1, None, None, 1.0 / 240.0)
+    # A disabled closure has no reaction to leave out, until a notification enables it again.
+    closure = int(np.flatnonzero(model.joint_articulation.numpy() < 0)[0])
+    enabled = model.joint_enabled.numpy()
+    enabled[closure] = False
+    model.joint_enabled.assign(enabled)
+    solver = SolverSteel(model, enable_bilateral_preelimination=True)
+    observables = solver.observables(FLAGS)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", NewtonWarning)
+        solver.step(state_0, state_1, None, None, 1.0 / 240.0, observables=observables)
+        with wp.ScopedCapture(device) as capture:
+            solver.step(state_0, state_1, None, None, 1.0 / 240.0, observables=observables)
+        wp.capture_launch(capture.graph)
+        # A captured notification keeps the closures as the last eager one saw them.
+        model.joint_enabled.fill_(True)
+        with wp.ScopedCapture(device):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        solver.step(state_0, state_1, None, None, 1.0 / 240.0, observables=observables)
+    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+    with test.assertWarnsRegex(NewtonWarning, "pre-eliminated loop-closure"):
+        solver.step(state_0, state_1, None, None, 1.0 / 240.0, observables=observables)
 
 
 def test_unattached_body_reports_zero(test, device):
@@ -997,6 +1027,7 @@ def test_parent_wrench_of_a_held_kinematic_joint(test, device):
             np.testing.assert_allclose(wrench[0], [0.0, 0.0, 2.0 * 9.81, 0.0, -9.81, 0.0], rtol=1.0e-5, atol=1.0e-4)
 
 
+@requires(*MUJOCO_MODULES)
 def test_parent_wrench_matches_mujoco_with_armature(test, device):
     """Publish the same joint wrenches as SolverMuJoCo on one step of the armature scene, with and without armature."""
     for armature in (0.0, 9.0):

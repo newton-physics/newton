@@ -23,7 +23,6 @@ from ._src.actuators import (
     ActuatorParsed,
     BatteryBase,
     BatteryConstantResistance,
-    BatteryParsed,
     ClampingBase,
     ClampingCurrentDuty,
     ClampingDCMotor,
@@ -44,7 +43,6 @@ from ._src.actuators import (
     MotorDC,
     SchemaNames,
     parse_actuator_prim,
-    parse_battery_prim,
     register_actuator_component,
 )
 from ._src.exceptions import NewtonDeprecationWarning
@@ -54,7 +52,6 @@ __all__ = [
     "ActuatorParsed",
     "BatteryBase",
     "BatteryConstantResistance",
-    "BatteryParsed",
     "ClampingBase",
     "ClampingCurrentDuty",
     "ClampingDCMotor",
@@ -75,7 +72,6 @@ __all__ = [
     "MotorDC",
     "SchemaNames",
     "parse_actuator_prim",
-    "parse_battery_prim",
     "register_actuator_component",
 ]
 

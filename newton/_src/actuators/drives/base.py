@@ -120,7 +120,7 @@ class DriveBase:
         """
         raise NotImplementedError(f"{cls.__name__} must implement resolve_arguments")
 
-    def finalize(self, device: wp.Device, num_actuators: int) -> None:
+    def finalize(self, device: wp.Device, num_actuators: int, requires_grad: bool = False) -> None:
         """Called by :class:`Actuator` after construction to set up device-specific resources.
 
         Override in subclasses that need to place tensors or networks
@@ -129,6 +129,8 @@ class DriveBase:
         Args:
             device: Warp device to use.
             num_actuators: Number of actuators (DOFs) this drive manages.
+            requires_grad: Allocate internal and state arrays with gradient
+                support. Passed only to overrides that accept it.
         """
         pass
 

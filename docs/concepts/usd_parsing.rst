@@ -43,6 +43,15 @@ Revolute ``mjc:ref`` and ``mjc:springref`` instead follow the PhysicsScene's
 ``mjc:compiler:angle`` setting (degrees by default). The importer converts these
 values to radians or radians/s.
 
+**USD visual materials:** Newton imports material appearance from
+`USD Preview Surface <https://openusd.org/release/spec_usdpreviewsurface.html>`__
+shaders and from ``primvars:displayColor`` / ``primvars:displayOpacity``.
+Proprietary shading systems such as MDL and OmniPBR are not supported, so their
+properties may not survive import. A visible shape with no supported material
+or display color is shown in mid-grey, the USD Preview Surface default
+``diffuseColor``. Author materials with USD Preview Surface to import them
+reliably.
+
 **USD joint direction:** Newton imports ``physics:body0`` as the parent body and
 ``physics:body1`` as the child body. UsdPhysics measures the joint position from
 the ``physics:body0`` joint frame to the ``physics:body1`` joint frame. If
@@ -59,8 +68,10 @@ The importer reverses a swapped D6 joint, or single-axis joints merged into one
 D6 joint, the same way when the joint has no rotational axis, or one rotational
 axis with every translational axis parallel to it. Negating three translational
 axes flips their handedness, so a swapped D6 joint with X, Y, and Z translational
-axes gets a left-handed axis set, which :class:`~newton.solvers.SolverKamino`
-rejects. Newton cannot reverse any other swapped D6 or merged joint. It keeps
+axes gets a left-handed axis set. :class:`~newton.solvers.SolverKamino` supports
+this layout with its default ``use_fk_solver=False`` setting; its optional
+forward-kinematics solver requires a right-handed Cartesian axis set.
+Newton cannot reverse any other swapped D6 or merged joint. It keeps
 the authored axes and emits a :class:`~newton.NewtonWarning`, because
 any limits, drives, or initial state may act in the mirrored direction. Author
 the joint with the rigid body as ``physics:body1`` to avoid this. A swapped spherical joint keeps its axes, so its ``joint_q`` holds the
@@ -190,6 +201,9 @@ across three families:
 * **Surface / cloth** -- a ``UsdGeom.Mesh`` with ``PhysicsSurfaceDeformableSimAPI`` becomes
   cloth: particles with triangle elements and bending edges. Polygonal faces (such as quads) are
   fan-triangulated on import as a Newton extension to the proposal's triangle-only input.
+  Display color and opacity come from the bound material, and ``displayColor``/``displayOpacity``
+  fill what it leaves unset. A ``uniform`` primvar with one value per face applies to that face's
+  triangles; other interpolations use the first value for the whole cloth.
 * **Volume** -- a ``UsdGeom.TetMesh`` with ``PhysicsVolumeDeformableSimAPI`` becomes a soft
   body. Under a ``PhysicsDeformableBodyAPI`` ancestor exactly one simulation TetMesh is
   selected; other TetMeshes in that hierarchy are graphics/collision geometry and are not
@@ -204,10 +218,9 @@ That is the full extent of the vendor support -- the resolver does not translate
 OmniPhysics/PhysX applied schemas (such as ``PhysxDeformableSurfaceAPI``), renamed attributes,
 concrete attachment prims, pose purposes, or hierarchy conventions. A native Omni/PhysX
 deformable asset that does not apply the AOUSD simulation APIs is not recognized as a
-deformable and imports as ordinary (static) geometry. One temporary exception: a TetMesh
-material that authors its values only under the vendor namespaces is still read without a
-resolver, with a ``DeprecationWarning``, so existing assets keep their stiffness and density
-during the deprecation window.
+deformable and imports as ordinary (static) geometry. A TetMesh material that authors its
+values only under the vendor namespaces is not read without a resolver; ``add_usd()`` warns
+about it when the material does not apply ``PhysicsVolumeDeformableMaterialAPI``.
 
 Supported subset
 ~~~~~~~~~~~~~~~~
@@ -452,8 +465,10 @@ proposal-marked deformables use the final 1000 kg/m³ fallback rather than
 TetMesh keeps ``ModelBuilder.default_tet_density`` for compatibility. Cable element volumes use
 resolved rest lengths and physical thickness: ``V = L_rest * pi * diameter**2 / 4``.
 Density-derived masses and total-mass weights use these rest volumes, as the proposal requires.
-Explicit segment masses still apply directly. Newton retains its capsule inertia approximation,
-scaled to each resolved segment mass.
+Explicit segment masses still apply directly. Newton computes solid-cylinder inertia from
+each resolved segment mass, radius and rest length, using the same assignment as native
+:meth:`~newton.ModelBuilder.add_rod`. Collision shapes remain capsules;
+``ModelBuilder.default_shape_cfg.is_solid`` does not apply to cables.
 
 Cloth element volumes use rest triangle areas and geometry thickness. Volume deformables use
 rest tetrahedron volumes. Typed mass conversion and total-mass distribution use these same volumes.

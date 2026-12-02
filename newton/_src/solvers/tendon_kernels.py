@@ -9,6 +9,7 @@ import warp as wp
 
 from ..core.reset import reset_world_selected
 from ..math import quat_velocity
+from ..sim.enums import BodyFlags
 from ..sim.tendon import TendonGuideFlags, TendonGuideType
 
 
@@ -38,12 +39,90 @@ def _material_sweep_contact_error(
 
 
 @wp.func
+def _signed_parts(value: float) -> wp.vec2:
+    return wp.vec2(wp.min(value, 0.0), wp.max(value, 0.0))
+
+
+@wp.func
+def tendon_damping_bounds(viscous_force: float, damping: float, other_rates: wp.vec2) -> wp.vec2:
+    return _signed_parts(viscous_force) + damping * other_rates
+
+
+@wp.func
+def tendon_damping_tension(stretch: float, start: float, bounds: wp.vec2, slope: float) -> float:
+    """Damp elastic elongation within the stroke supplied between the material anchors."""
+    if stretch <= 0.0:
+        return 0.0
+    return wp.clamp(slope * (stretch - start), bounds[0], bounds[1])
+
+
+@wp.func
+def tendon_damping_tangent(
+    stretch: float, start: float, rate: float, other_rates: wp.vec2, dt: float, damping: float
+) -> float:
+    if stretch <= 0.0:
+        return 0.0
+    elastic_rate = (stretch - start) / dt
+    bounds = _signed_parts(rate) + other_rates
+    # During a body update the neighboring strokes are fixed. A saturated
+    # bound follows this segment's motion only on its matching sign branch.
+    if (elastic_rate < bounds[0] and rate >= 0.0) or (elastic_rate > bounds[1] and rate <= 0.0):
+        return 0.0
+    return damping
+
+
+@wp.func
+def _material_branch(
+    total: float,
+    ratio: float,
+    compliance: float,
+    start: float,
+    viscous: wp.vec2,
+    slope: float,
+    other_compliance: float,
+    other_start: float,
+    other_viscous: wp.vec2,
+    other_slope: float,
+):
+    """Select the affine branch at T = ratio * T_other without iterating on slip."""
+    if viscous[0] == viscous[1] or slope == 0.0:
+        return compliance, 0.0
+    low = viscous[0]
+    high = viscous[1]
+    # Own tension increases with own stretch; the neighbor's decreases. Test
+    # their difference at the two ends of the unsaturated damping interval.
+    for which in range(2):
+        offset = low if which == 0 else high
+        kink = start + offset / slope
+        other = total - kink
+        other_force = wp.max(
+            other / other_compliance + tendon_damping_tension(other, other_start, other_viscous, other_slope), 0.0
+        )
+        if kink / compliance + offset >= ratio * other_force:
+            if which == 0:
+                return compliance, low
+            return compliance / (1.0 + compliance * slope), -start * slope
+    return compliance, high
+
+
+@wp.func
+def _zero_tension_stretch(compliance: float, start: float, viscous: wp.vec2, slope: float) -> float:
+    # During shortening either the full viscous force or the change in
+    # elongation can unload the spring before it reaches its rest length.
+    return wp.min(-viscous[0] * compliance, start * (compliance * slope / (1.0 + compliance * slope)))
+
+
+@wp.func
 def _material_sweep_guide_converged(
     guide: int,
     stretch: wp.array[float],
     length: wp.array[float],
     compliance: wp.array[float],
+    viscous: wp.array[float],
+    extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     damping: wp.array[float],
+    inv_dt: float,
     ratio: wp.array[float],
     cone_l: wp.array[int],
     cone_r: wp.array[int],
@@ -55,8 +134,26 @@ def _material_sweep_guide_converged(
     """Check an active guide after both adjacent spans have their final sweep values."""
     left = cone_l[guide]
     right = cone_r[guide]
-    damping_l = damping[left] if compliance[left] > 0.0 else 0.0
-    damping_r = damping[right] if compliance[right] > 0.0 else 0.0
+    damping_l = (
+        tendon_damping_tension(
+            stretch[left],
+            extension_start[left],
+            tendon_damping_bounds(viscous[left], damping[left], other_rates[left]),
+            damping[left] * inv_dt,
+        )
+        if compliance[left] > 0.0
+        else 0.0
+    )
+    damping_r = (
+        tendon_damping_tension(
+            stretch[right],
+            extension_start[right],
+            tendon_damping_bounds(viscous[right], damping[right], other_rates[right]),
+            damping[right] * inv_dt,
+        )
+        if compliance[right] > 0.0
+        else 0.0
+    )
     tension_l = wp.max(stretch[left] / wp.max(compliance[left], 1.0e-30) + damping_l, 0.0)
     tension_r = wp.max(stretch[right] / wp.max(compliance[right], 1.0e-30) + damping_r, 0.0)
     # Bounds are applied at stretch scale in the pair update. Any remaining
@@ -95,6 +192,8 @@ def tangent_point_circle(
     orientation: int,
 ) -> wp.vec3:
     """Compute the tangent point on a circle from an external point."""
+    # A float32 body rotation can leave the world-space axis slightly non-unit.
+    plane_normal = wp.normalize(plane_normal)
     d = center - p
     d_proj = d - wp.dot(d, plane_normal) * plane_normal
     dist_in_plane = wp.length(d_proj)
@@ -120,6 +219,72 @@ def tangent_point_circle(
 
 
 @wp.func
+def _position_roundoff(a: wp.vec3, b: wp.vec3) -> float:
+    """Allow float32 transform and subtraction roundoff at the world-coordinate scale."""
+    scale_a = wp.max(wp.abs(a[0]), wp.max(wp.abs(a[1]), wp.abs(a[2])))
+    scale_b = wp.max(wp.abs(b[0]), wp.max(wp.abs(b[1]), wp.abs(b[2])))
+    return 4.0 * 1.1920928955078125e-7 * wp.max(scale_a, scale_b)
+
+
+@wp.func
+def _parallel_circle_tangents(
+    center_l: wp.vec3,
+    center_r: wp.vec3,
+    normal_l: wp.vec3,
+    normal_r: wp.vec3,
+    radius_l: float,
+    radius_r: float,
+    orient_l: int,
+    orient_r: int,
+):
+    """Return parallel-axis tangents, or seeds for tilted axes.
+
+    Status is exact 1, missing parallel tangent -1, or needs iteration 0.
+    """
+    delta = center_r - center_l
+    distance = wp.length(delta)
+    length_l = wp.length(normal_l)
+    length_r = wp.length(normal_r)
+    if (
+        not wp.isfinite(distance)
+        or not wp.isfinite(length_l)
+        or not wp.isfinite(length_r)
+        or length_l <= 1.0e-8
+        or length_r <= 1.0e-8
+    ):
+        return center_l, center_r, int(-1)
+    n_l = normal_l / length_l
+    n_r = normal_r / length_r
+    alignment = wp.dot(n_l, n_r)
+    parallel = wp.length_sq(wp.cross(n_l, n_r)) <= 1.0e-12
+
+    # Axial separation does not affect the projected common tangent.
+    delta = delta - wp.dot(delta, n_l) * n_l
+    distance = wp.length(delta)
+
+    side = float(-1.0)
+    if float(orient_l * orient_r) * alignment > 0.0:
+        side = 1.0
+    radius_delta = radius_l - side * radius_r
+    if distance <= wp.abs(radius_delta):
+        if parallel:
+            return center_l, center_r, int(-1)
+        return center_l, center_r, int(0)
+
+    along = delta / distance
+    h = radius_delta / distance
+    radial = h * along - float(orient_l) * wp.sqrt(wp.max(0.0, 1.0 - h * h)) * wp.cross(n_l, along)
+    radial_r = radial - wp.dot(radial, n_r) * n_r
+    length_r = wp.length(radial_r)
+    if length_r <= 1.0e-8:
+        return center_l, center_r, int(0)
+    status = int(0)
+    if parallel:
+        status = 1
+    return center_l + radius_l * radial, center_r + side * radius_r * radial_r / length_r, status
+
+
+@wp.func
 def signed_arc_length(
     old_pt: wp.vec3,
     new_pt: wp.vec3,
@@ -133,28 +298,28 @@ def signed_arc_length(
     r_new = new_pt - center
     r_old = r_old - wp.dot(r_old, plane_normal) * plane_normal
     r_new = r_new - wp.dot(r_new, plane_normal) * plane_normal
-    len_old = wp.length(r_old)
-    len_new = wp.length(r_new)
-    if len_old < 1.0e-8 or len_new < 1.0e-8 or radius <= 0.0:
+    if wp.length_sq(r_old) < 1.0e-16 or wp.length_sq(r_new) < 1.0e-16 or radius <= 0.0:
         return 0.0
 
-    u_old = r_old / len_old
-    u_new = r_new / len_new
-    cross_val = wp.dot(wp.cross(u_new, u_old), plane_normal)
-    dot_val = wp.dot(u_old, u_new)
+    # The radial lengths cancel in atan2. Using the chord in the cross
+    # product avoids subtracting nearly equal products for small rotations.
+    chord = r_new - r_old
+    cross_val = wp.dot(wp.cross(chord, r_old), plane_normal)
+    dot_val = wp.dot(r_old, r_new)
     angle = wp.atan2(cross_val, dot_val)
     return angle * radius * float(orientation)
 
 
 @wp.func
-def wrapped_arc_length(
+def oriented_wrap_arc_length(
     pt_left: wp.vec3,
     pt_right: wp.vec3,
     center: wp.vec3,
     radius: float,
     plane_normal: wp.vec3,
+    orientation: int,
 ) -> float:
-    """Unsigned arc length between two points on a circular rolling guide."""
+    """Measure the signed wrapped material between a roller's two tangent points."""
     r_left = pt_left - center
     r_right = pt_right - center
     r_left = r_left - wp.dot(r_left, plane_normal) * plane_normal
@@ -166,8 +331,8 @@ def wrapped_arc_length(
 
     u_left = r_left / len_left
     u_right = r_right / len_right
-    theta = wp.abs(wp.atan2(wp.dot(wp.cross(u_left, u_right), plane_normal), wp.dot(u_left, u_right)))
-    return theta * radius
+    theta = wp.atan2(wp.dot(wp.cross(u_left, u_right), plane_normal), wp.dot(u_left, u_right))
+    return theta * float(orientation) * radius
 
 
 @wp.kernel
@@ -330,26 +495,47 @@ def update_tendon_guide_active(
 
         bypass_l = prev_center
         bypass_r = next_center
+        bypass_step = float(0.0)
         if prev_rolling and next_rolling:
             prev_normal = wp.transform_vector(prev_pose, tendon_guide_axis[prev_guide])
             next_normal = wp.transform_vector(next_pose, tendon_guide_axis[next_guide])
-            for _iter in range(10):
-                bypass_r = tangent_point_circle(
-                    bypass_l,
-                    next_center,
-                    tendon_guide_radius[next_guide],
-                    next_normal,
-                    tendon_guide_orientation[next_guide],
-                )
-                bypass_l = tangent_point_circle(
-                    bypass_r,
-                    prev_center,
-                    tendon_guide_radius[prev_guide],
-                    prev_normal,
-                    -tendon_guide_orientation[prev_guide],
-                )
+            bypass_l, bypass_r, tangent_status = _parallel_circle_tangents(
+                prev_center,
+                next_center,
+                prev_normal,
+                next_normal,
+                tendon_guide_radius[prev_guide],
+                tendon_guide_radius[next_guide],
+                tendon_guide_orientation[prev_guide],
+                tendon_guide_orientation[next_guide],
+            )
+            if tangent_status < 0:
+                continue
+            if tangent_status == 0:
+                for _iter in range(10):
+                    previous_l = bypass_l
+                    previous_r = bypass_r
+                    bypass_r = tangent_point_circle(
+                        bypass_l,
+                        next_center,
+                        tendon_guide_radius[next_guide],
+                        next_normal,
+                        tendon_guide_orientation[next_guide],
+                    )
+                    bypass_l = tangent_point_circle(
+                        bypass_r,
+                        prev_center,
+                        tendon_guide_radius[prev_guide],
+                        prev_normal,
+                        -tendon_guide_orientation[prev_guide],
+                    )
+                    bypass_step = wp.length(bypass_l - previous_l) + wp.length(bypass_r - previous_r)
         elif prev_rolling:
             prev_normal = wp.transform_vector(prev_pose, tendon_guide_axis[prev_guide])
+            delta = next_center - prev_center
+            projected = delta - wp.dot(delta, prev_normal) * prev_normal
+            if wp.length(projected) <= tendon_guide_radius[prev_guide]:
+                continue
             bypass_l = tangent_point_circle(
                 next_center,
                 prev_center,
@@ -359,6 +545,10 @@ def update_tendon_guide_active(
             )
         elif next_rolling:
             next_normal = wp.transform_vector(next_pose, tendon_guide_axis[next_guide])
+            delta = prev_center - next_center
+            projected = delta - wp.dot(delta, next_normal) * next_normal
+            if wp.length(projected) <= tendon_guide_radius[next_guide]:
+                continue
             bypass_r = tangent_point_circle(
                 prev_center,
                 next_center,
@@ -372,7 +562,6 @@ def update_tendon_guide_active(
         normal = wp.transform_vector(candidate_pose, tendon_guide_axis[guide_idx])
         normal_length = wp.length(normal)
         if normal_length <= 1.0e-8:
-            tendon_guide_active[guide_idx] = False
             continue
         normal = normal / normal_length
         span = bypass_r - bypass_l
@@ -380,6 +569,18 @@ def update_tendon_guide_active(
         span = span - wp.dot(span, normal) * normal
         candidate_offset = candidate_offset - wp.dot(candidate_offset, normal) * normal
         span_length_sq = wp.dot(span, span)
+        # An undefined or unconverged bypass cannot decide a topology change.
+        if not wp.isfinite(span_length_sq) or span_length_sq <= 1.0e-12:
+            continue
+        bypass_tol = 1.0e-5 * wp.length(next_center - prev_center) + 2.0 * _position_roundoff(bypass_l, bypass_r)
+        if not wp.isfinite(bypass_step) or bypass_step > bypass_tol:
+            wp.printf(
+                "WARNING: Tendon %d dynamic ROLLER guide %d bypass tangent did not converge; "
+                "keeping previous activation state.\n",
+                tendon_id,
+                guide_idx,
+            )
+            continue
         active = False
         if span_length_sq > 1.0e-12:
             alpha = wp.dot(candidate_offset, span) / span_length_sq
@@ -387,6 +588,8 @@ def update_tendon_guide_active(
             span_normal = wp.cross(normal, span) / wp.sqrt(span_length_sq)
             # Orient the signed distance so it is positive on the inactive side.
             distance = wp.dot(candidate_offset - closest_offset, span_normal)
+            if not wp.isfinite(alpha) or not wp.isfinite(distance):
+                continue
             if tendon_guide_orientation[guide_idx] <= 0:
                 distance = -distance
             activation_radius = tendon_guide_radius[guide_idx]
@@ -578,6 +781,7 @@ def prepare_tendon_route(
     tendon_guide_type: wp.array[int],
     tendon_guide_flags: wp.array[int],
     tendon_guide_radius: wp.array[float],
+    tendon_guide_orientation: wp.array[int],
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
     seg_authored_rest_length: wp.array[float],
@@ -630,8 +834,6 @@ def prepare_tendon_route(
             tendon_guide_active_step[guide_idx] = True
         if tendon_guide_type[guide_idx] != int(TendonGuideType.ROLLER):
             continue
-        if tendon_guide_route_rest_length[guide_idx] <= 0.0:
-            continue
         if tendon_guide_active[guide_idx]:
             continue
 
@@ -660,7 +862,14 @@ def prepare_tendon_route(
             merged_rest = (
                 seg_rest_length_step[seg_left]
                 + seg_rest_length_step[seg_right]
-                + wrapped_arc_length(pt_left, pt_right, center, tendon_guide_radius[guide_idx], normal)
+                + oriented_wrap_arc_length(
+                    pt_left,
+                    pt_right,
+                    center,
+                    tendon_guide_radius[guide_idx],
+                    normal,
+                    tendon_guide_orientation[guide_idx],
+                )
             )
         elif initialize != 0:
             merged_rest = seg_rest_length_step[seg_left] + seg_rest_length_step[seg_right]
@@ -697,8 +906,31 @@ def _tendon_segment_attachment_points(
     both_rolling = (type_l == int(TendonGuideType.ROLLER)) and (type_r == int(TendonGuideType.ROLLER))
 
     if both_rolling and radius_l > 0.0 and radius_r > 0.0:
+        tangent_l, tangent_r, tangent_status = _parallel_circle_tangents(
+            center_l, center_r, normal_l, normal_r, radius_l, radius_r, orient_l, orient_r
+        )
+        if tangent_status > 0:
+            return tangent_l, tangent_r
         new_al = seed_al
         new_ar = seed_ar
+        # The parallel solution is a better initial guess than the centers for
+        # nearby tilted circles. Preserve existing attachment history otherwise.
+        if tangent_status == 0 and (wp.length_sq(seed_al - center_l) == 0.0 or wp.length_sq(seed_ar - center_r) == 0.0):
+            new_al = tangent_l
+            new_ar = tangent_r
+        # Keep accepted attachments through a temporarily impossible tangent.
+        # This preserves history, not physical validity; the accepted-pose
+        # diagnostic reports the missing tangent. Center seeds are not history.
+        if tangent_status < 0:
+            radial_l = seed_al - center_l
+            radial_r = seed_ar - center_r
+            if (
+                wp.abs(wp.dot(radial_l, normal_l)) <= 1.0e-3 * radius_l
+                and wp.abs(wp.dot(radial_r, normal_r)) <= 1.0e-3 * radius_r
+                and wp.abs(wp.length(radial_l) - radius_l) <= 1.0e-3 * radius_l
+                and wp.abs(wp.length(radial_r) - radius_r) <= 1.0e-3 * radius_r
+            ):
+                return new_al, new_ar
         for _iter in range(10):
             previous_al = new_al
             previous_ar = new_ar
@@ -715,6 +947,36 @@ def _tendon_segment_attachment_points(
         new_ar = tangent_point_circle(center_l, center_r, radius_r, normal_r, orient_r)
 
     return new_al, new_ar
+
+
+@wp.func
+def _tendon_start_pose(
+    body_q: wp.array[wp.transform],
+    body: int,
+    body_qd: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_flags: wp.array[int],
+    kinematic_dt: float,
+) -> wp.transform:
+    pose = tendon_body_pose(body_q, body)
+    if kinematic_dt == 0.0 or body < 0:
+        return pose
+    if not (body_flags[body] & int(BodyFlags.KINEMATIC)):
+        return pose
+    # XPBD receives the prescribed end pose and world-space COM twist.
+    # Rewind the body before finding tangents so only straight-segment
+    # elongation, rather than a change in the wrap arc, enters damping.
+    twist = body_qd[body]
+    origin = wp.transform_get_translation(pose) - kinematic_dt * wp.spatial_top(twist)
+    rot = wp.transform_get_rotation(pose)
+    omega = wp.spatial_bottom(twist)
+    speed = wp.length(omega)
+    if speed > 0.0:
+        prev_rot = wp.quat_from_axis_angle(omega / speed, -kinematic_dt * speed) * rot
+        com = body_com[body]
+        origin += wp.quat_rotate(rot, com) - wp.quat_rotate(prev_rot, com)
+        rot = prev_rot
+    return wp.transform(origin, rot)
 
 
 @wp.kernel
@@ -737,6 +999,10 @@ def update_tendon_attachments(
     seg_attachment_l_local_step: wp.array[wp.vec3],
     seg_attachment_r_local_step: wp.array[wp.vec3],
     apply_rolling_transfer: int,
+    kinematic_dt: float,
+    body_qd: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_flags: wp.array[int],
     # outputs
     seg_attachment_l: wp.array[wp.vec3],
     seg_attachment_r: wp.array[wp.vec3],
@@ -774,8 +1040,8 @@ def update_tendon_attachments(
     axis_l = tendon_guide_axis[guide_l]
     axis_r = tendon_guide_axis[guide_r]
 
-    pose_l = tendon_body_pose(body_q, body_l)
-    pose_r = tendon_body_pose(body_q, body_r)
+    pose_l = _tendon_start_pose(body_q, body_l, body_qd, body_com, body_flags, kinematic_dt)
+    pose_r = _tendon_start_pose(body_q, body_r, body_qd, body_com, body_flags, kinematic_dt)
     center_l = wp.transform_point(pose_l, offset_l)
     center_r = wp.transform_point(pose_r, offset_r)
     normal_l = wp.transform_vector(pose_l, axis_l)
@@ -1023,6 +1289,36 @@ def update_tendon_cone_rows(
     if seg_left < 0 or seg_right < 0:
         return
 
+    if is_rolling and report_unsupported_wrap != 0:
+        # Each roller owns the diagnostic for its outgoing roller-to-roller span.
+        next_guide = seg_active_guide_r[seg_right]
+        if (
+            tendon_guide_type[next_guide] == int(TendonGuideType.ROLLER)
+            and tendon_guide_radius[guide_idx] > 0.0
+            and tendon_guide_radius[next_guide] > 0.0
+        ):
+            pose_l = tendon_body_pose(body_q, tendon_guide_body[guide_idx])
+            pose_r = tendon_body_pose(body_q, tendon_guide_body[next_guide])
+            _unused_l, _unused_r, tangent_status = _parallel_circle_tangents(
+                wp.transform_point(pose_l, tendon_guide_offset[guide_idx]),
+                wp.transform_point(pose_r, tendon_guide_offset[next_guide]),
+                wp.transform_vector(pose_l, tendon_guide_axis[guide_idx]),
+                wp.transform_vector(pose_r, tendon_guide_axis[next_guide]),
+                tendon_guide_radius[guide_idx],
+                tendon_guide_radius[next_guide],
+                tendon_guide_orientation[guide_idx],
+                tendon_guide_orientation[next_guide],
+            )
+            if tangent_status < 0:
+                wp.printf(
+                    "ERROR: Tendon %d ROLLER guides %d and %d have no nonzero common tangent "
+                    "for the authored winding. Cable rest length and tension may be invalid. "
+                    "Correct the guide orientation or route geometry.\n",
+                    tendon_id,
+                    guide_idx,
+                    next_guide,
+                )
+
     is_dynamic = (tendon_guide_flags[guide_idx] & int(TendonGuideFlags.DYNAMIC)) != 0
     if is_rolling and not is_dynamic and report_unsupported_wrap != 0:
         body = tendon_guide_body[guide_idx]
@@ -1041,7 +1337,10 @@ def update_tendon_cone_rows(
             signed_wrap_angle = wp.atan2(wp.dot(wp.cross(u_left, u_right), normal), wp.dot(u_left, u_right))
             oriented_wrap_angle = signed_wrap_angle * float(tendon_guide_orientation[guide_idx])
             # atan2 may represent the supported pi boundary as either +pi or -pi.
-            wrap_tol = 1.0e-6
+            wrap_tol = 1.0e-6 + (
+                _position_roundoff(center, seg_attachment_r[seg_left])
+                + _position_roundoff(center, seg_attachment_l[seg_right])
+            ) / wp.min(len_r_left, len_r_right)
             if oriented_wrap_angle < -wrap_tol and oriented_wrap_angle > -wp.pi + wrap_tol:
                 wp.printf(
                     "ERROR: Tendon %d ROLLER guide %d crossed the supported wrap range [0, pi] "
@@ -1109,6 +1408,70 @@ def update_tendon_cone_rows(
     tendon_guide_cap_ratio[guide_idx] = wp.max(cap_ratio, 1.0)
 
 
+@wp.func
+def _split_free_material(budget: float, length_l: float, length_r: float, min_rest: float):
+    free = wp.max(budget, 2.0 * min_rest)
+    left = wp.max(min_rest, free * length_l / wp.max(length_l + length_r, 1.0e-8))
+    return left, wp.max(min_rest, free - left)
+
+
+@wp.kernel
+def snapshot_tendon_extension(
+    body_q: wp.array[wp.transform],
+    guide_body: wp.array[int],
+    guide_offset: wp.array[wp.vec3],
+    guide_axis: wp.array[wp.vec3],
+    guide_radius: wp.array[float],
+    guide_orientation: wp.array[int],
+    guide_active: wp.array[bool],
+    guide_active_step: wp.array[bool],
+    active: wp.array[int],
+    guides_l: wp.array[int],
+    guides_r: wp.array[int],
+    rest: wp.array[float],
+    point_l: wp.array[wp.vec3],
+    point_r: wp.array[wp.vec3],
+    length: wp.array[float],
+    kinematic_dt: float,
+    body_qd: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_flags: wp.array[int],
+    guide_flags: wp.array[int],
+    active_damping: wp.array[float],
+    extension: wp.array[float],
+):
+    """Measure positive elongation on this step's route before body motion or slip."""
+    seg = wp.tid()
+    extension[seg] = 0.0
+    if active[seg] == 0 or active_damping[seg] == 0.0:
+        return
+    material = rest[seg]
+    gl = guides_l[seg]
+    gr = guides_r[seg]
+    # A just-engaged roller replaces a bypass with two segments. Neither
+    # slot's old length is a reference for its new segment.
+    split = int(-1)
+    left = seg
+    if (guide_flags[gr] & int(TendonGuideFlags.DYNAMIC)) and guide_active[gr] and not guide_active_step[gr]:
+        split = gr
+    elif (guide_flags[gl] & int(TendonGuideFlags.DYNAMIC)) and guide_active[gl] and not guide_active_step[gl]:
+        split = gl
+        left = seg - 1
+    if split >= 0:
+        pose = _tendon_start_pose(body_q, guide_body[split], body_qd, body_com, body_flags, kinematic_dt)
+        arc = oriented_wrap_arc_length(
+            point_r[left],
+            point_l[left + 1],
+            wp.transform_point(pose, guide_offset[split]),
+            guide_radius[split],
+            wp.transform_vector(pose, guide_axis[split]),
+            guide_orientation[split],
+        )
+        a, b = _split_free_material(rest[left] - arc, length[left], length[left + 1], 1.0e-6)
+        material = a if seg == left else b
+    extension[seg] = wp.max(length[seg] - material, 0.0)
+
+
 @wp.kernel
 def solve_tendon_material(
     body_q: wp.array[wp.transform],
@@ -1119,12 +1482,15 @@ def solve_tendon_material(
     tendon_guide_body: wp.array[int],
     tendon_guide_type: wp.array[int],
     tendon_guide_radius: wp.array[float],
+    tendon_guide_orientation: wp.array[int],
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
     seg_rest_length: wp.array[float],
     seg_rest_length_step: wp.array[float],
     seg_route_rest_length: wp.array[float],
     seg_stretch: wp.array[float],
+    extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_damping_tension: wp.array[float],
     seg_active: wp.array[int],
     seg_active_guide_l: wp.array[int],
@@ -1133,7 +1499,6 @@ def solve_tendon_material(
     seg_active_damping: wp.array[float],
     tendon_guide_active: wp.array[bool],
     tendon_guide_active_step: wp.array[bool],
-    tendon_guide_route_rest_length: wp.array[float],
     seg_attachment_l: wp.array[wp.vec3],
     seg_attachment_r: wp.array[wp.vec3],
     seg_length: wp.array[float],
@@ -1185,8 +1550,12 @@ def solve_tendon_material(
     min_rest = 1.0e-6
     material_added = float(0.0)
 
+    has_damping = int(0)
     for s in range(num_segs):
         seg = seg_offset + s
+        if seg_active[seg] and seg_active_damping[seg] != 0.0:
+            has_damping = 1
+        other_rates[seg] = wp.vec2()
         seg_damping_tension[seg] = 0.0
         seg_rest_length[seg] = seg_route_rest_length[seg]
 
@@ -1195,8 +1564,6 @@ def solve_tendon_material(
         guide_idx = guide_start + i
         guide_material_transfer[guide_idx] = 0.0
         if tendon_guide_type[guide_idx] != int(TendonGuideType.ROLLER):
-            continue
-        if tendon_guide_route_rest_length[guide_idx] <= 0.0:
             continue
         if not tendon_guide_active[guide_idx]:
             continue
@@ -1209,20 +1576,21 @@ def solve_tendon_material(
         pose = tendon_body_pose(body_q, body)
         center = wp.transform_point(pose, tendon_guide_offset[guide_idx])
         normal = wp.transform_vector(pose, tendon_guide_axis[guide_idx])
-        arc_rest = wrapped_arc_length(
-            seg_attachment_r[seg_left], seg_attachment_l[seg_right], center, tendon_guide_radius[guide_idx], normal
+        # Activation uses the accepted step-start pose, but this solve can already
+        # be past zero wrap. Split and merge must use the same signed arc as rolling.
+        arc_rest = oriented_wrap_arc_length(
+            seg_attachment_r[seg_left],
+            seg_attachment_l[seg_right],
+            center,
+            tendon_guide_radius[guide_idx],
+            normal,
+            tendon_guide_orientation[guide_idx],
         )
         raw_free_rest = seg_rest_length_step[seg_left] - arc_rest
-        free_rest = wp.max(raw_free_rest, 2.0 * min_rest)
-
-        len_l = seg_length[seg_left]
-        len_r = seg_length[seg_right]
-        free_len = wp.max(len_l + len_r, 1.0e-8)
-        rest_l = wp.max(min_rest, free_rest * len_l / free_len)
-        rest_r = wp.max(min_rest, free_rest - rest_l)
+        rest_l, rest_r = _split_free_material(raw_free_rest, seg_length[seg_left], seg_length[seg_right], min_rest)
         if report_material_exhaustion != 0:
             # Allow float32 cancellation in the arc subtraction and split.
-            roundoff = 1.0e-6 * wp.max(wp.max(wp.abs(seg_rest_length_step[seg_left]), arc_rest), min_rest)
+            roundoff = 1.0e-6 * wp.max(wp.max(wp.abs(seg_rest_length_step[seg_left]), wp.abs(arc_rest)), min_rest)
             added = rest_l + rest_r - raw_free_rest
             if added > roundoff:
                 material_added = material_added + added
@@ -1230,12 +1598,15 @@ def solve_tendon_material(
         seg_rest_length[seg_right] = rest_r
 
     if apply_rolling_transfer != 0 or apply_pinhole_slip != 0:
+        inv_dt = 1.0 / dt
         # Snapshot the per-segment stretch d = len - rest ONCE, at its own (~1e-7) scale. The
         # capstan sweeps below run on this stored d, not on a fresh len-rest each sweep: for a
         # stiff cable d is a tiny difference of ~1e-3 lengths, so recomputing it every sweep
         # loses the (even tinier) friction transfers to float32 cancellation. len is constant
         # during this call (bodies move only in the stretch solve), so the cancellation is paid
         # once here; the sweeps then accumulate transfers precisely. rest is rebuilt at the end.
+        first = seg_offset
+        rates = wp.vec2()
         for s_snap in range(num_segs):
             seg = seg_offset + s_snap
             if seg_active[seg] != 0:
@@ -1243,9 +1614,9 @@ def solve_tendon_material(
                 # raw (signed) stretch: negative when the span is slack -- preserved so the
                 # rebuild below conserves total cable length (rest = len - stretch).
                 seg_stretch[seg] = len_snap - seg_rest_length[seg]
-                if seg_active_damping[seg] != 0.0:
+                if has_damping != 0:
                     if damping_from_pose_delta != 0:
-                        seg_damping_tension[seg] = seg_active_damping[seg] * tendon_segment_length_rate_from_poses(
+                        rate = tendon_segment_length_rate_from_poses(
                             dt,
                             body_q,
                             body_q_prev,
@@ -1262,7 +1633,7 @@ def solve_tendon_material(
                             seg_attachment_r[seg],
                         )
                     else:
-                        seg_damping_tension[seg] = seg_active_damping[seg] * tendon_segment_length_rate(
+                        rate = tendon_segment_length_rate(
                             body_q,
                             body_qd,
                             body_com,
@@ -1275,6 +1646,19 @@ def solve_tendon_material(
                             seg_attachment_l[seg],
                             seg_attachment_r[seg],
                         )
+
+                    seg_damping_tension[seg] = seg_active_damping[seg] * rate
+                    other_rates[seg] = _signed_parts(rate)
+                    rates += other_rates[seg]
+            if has_damping and (
+                s_snap == num_segs - 1 or tendon_guide_type[guide_start + s_snap + 1] == int(TendonGuideType.ANCHOR)
+            ):
+                # Material can carry elongation across guides, but never across
+                # an anchor. Include motion of undamped neighbors as drive.
+                for k in range(first, seg + 1):
+                    other_rates[k] = rates - other_rates[k]
+                first = seg + 1
+                rates = wp.vec2()
 
         # Rolling supplies the full no-slip trial; friction decides how much
         # can stick. Applying a beta-scaled increment after projection would
@@ -1341,7 +1725,7 @@ def solve_tendon_material(
                 len_l = seg_length[seg_left]
                 len_r = seg_length[seg_right]
                 # Project the same unilateral Kelvin-Voigt tension used by
-                # solve_tendon_stretch, including damping at zero stretch.
+                # solve_tendon_stretch, including partial take-up of slack.
                 # Retract this guide's previous transfer, retaining neighbor
                 # updates. Reprojecting net slip lets a later sweep undo an
                 # excessive earlier transfer rather than stop inside the cone.
@@ -1359,19 +1743,74 @@ def solve_tendon_material(
                 compliance_r = seg_active_compliance[seg_right]
                 comp_l = wp.max(compliance_l, 1.0e-30)
                 comp_r = wp.max(compliance_r, 1.0e-30)
-                damping_tension_l = seg_damping_tension[seg_left] if compliance_l > 0.0 else 0.0
-                damping_tension_r = seg_damping_tension[seg_right] if compliance_r > 0.0 else 0.0
+                bounds_l = (
+                    tendon_damping_bounds(
+                        seg_damping_tension[seg_left], seg_active_damping[seg_left], other_rates[seg_left]
+                    )
+                    if compliance_l > 0.0
+                    else wp.vec2()
+                )
+                bounds_r = (
+                    tendon_damping_bounds(
+                        seg_damping_tension[seg_right], seg_active_damping[seg_right], other_rates[seg_right]
+                    )
+                    if compliance_r > 0.0
+                    else wp.vec2()
+                )
+                start_l = extension_start[seg_left]
+                start_r = extension_start[seg_right]
+                slope_l = seg_active_damping[seg_left] * inv_dt
+                slope_r = seg_active_damping[seg_right] * inv_dt
+                force_l = wp.max(d_l_raw / comp_l + tendon_damping_tension(d_l_raw, start_l, bounds_l, slope_l), 0.0)
+                force_r = wp.max(d_r_raw / comp_r + tendon_damping_tension(d_r_raw, start_r, bounds_r, slope_r), 0.0)
+                # Stop as soon as both sides are slack, even if the affine sliding
+                # solution extrapolated below zero would transfer more material.
+                to_slack_l = d_l_raw - _zero_tension_stretch(comp_l, start_l, bounds_l, slope_l)
+                to_slack_r = d_r_raw - _zero_tension_stretch(comp_r, start_r, bounds_r, slope_r)
+                damping_tension_l = float(0.0)
+                damping_tension_r = float(0.0)
+                if (bounds_l[0] != bounds_l[1] or bounds_r[0] != bounds_r[1]) and (
+                    force_l > force_r * cap_ratio or force_r > force_l * cap_ratio
+                ):
+                    ratio = cap_ratio if force_l > force_r * cap_ratio else 1.0 / cap_ratio
+                    total = current_l + current_r
+                    c_l, d_l = _material_branch(
+                        total,
+                        ratio,
+                        comp_l,
+                        start_l,
+                        bounds_l,
+                        slope_l,
+                        comp_r,
+                        start_r,
+                        bounds_r,
+                        slope_r,
+                    )
+                    c_r, d_r = _material_branch(
+                        total,
+                        1.0 / ratio,
+                        comp_r,
+                        start_r,
+                        bounds_r,
+                        slope_r,
+                        comp_l,
+                        start_l,
+                        bounds_l,
+                        slope_l,
+                    )
+                    comp_l = c_l
+                    comp_r = c_r
+                    damping_tension_l = d_l
+                    damping_tension_r = d_r
                 effective_stretch_l = d_l_raw + comp_l * damping_tension_l
                 effective_stretch_r = d_r_raw + comp_r * damping_tension_r
-                force_l = wp.max(effective_stretch_l / comp_l, 0.0)
-                force_r = wp.max(effective_stretch_r / comp_r, 0.0)
                 delta = float(0.0)
                 max_delta = float(0.0)
 
                 if force_l > force_r * cap_ratio:
                     # rest_right -= delta must keep rest_right >= min_rest.
                     max_delta = wp.max(len_r - d_r_raw - min_rest, 0.0)
-                    max_delta = wp.min(max_delta, effective_stretch_l)
+                    max_delta = wp.min(max_delta, to_slack_l)
                     delta = (comp_r * effective_stretch_l - cap_ratio * comp_l * effective_stretch_r) / (
                         comp_r + cap_ratio * comp_l
                     )
@@ -1379,7 +1818,7 @@ def solve_tendon_material(
                     delta = wp.min(delta, max_delta)
                 elif force_r > force_l * cap_ratio:
                     max_delta = wp.max(len_l - d_l_raw - min_rest, 0.0)
-                    max_delta = wp.min(max_delta, effective_stretch_r)
+                    max_delta = wp.min(max_delta, to_slack_r)
                     delta = (comp_l * effective_stretch_r - cap_ratio * comp_r * effective_stretch_l) / (
                         comp_l + cap_ratio * comp_r
                     )
@@ -1445,6 +1884,10 @@ def solve_tendon_material(
                         seg_length,
                         seg_active_compliance,
                         seg_damping_tension,
+                        extension_start,
+                        other_rates,
+                        seg_active_damping,
+                        inv_dt,
                         tendon_guide_cap_ratio,
                         tendon_guide_cone_seg_l,
                         tendon_guide_cone_seg_r,
@@ -1483,6 +1926,10 @@ def solve_tendon_material(
                         seg_length,
                         seg_active_compliance,
                         seg_damping_tension,
+                        extension_start,
+                        other_rates,
+                        seg_active_damping,
+                        inv_dt,
                         tendon_guide_cap_ratio,
                         tendon_guide_cone_seg_l,
                         tendon_guide_cone_seg_r,
@@ -1510,6 +1957,12 @@ def solve_tendon_material(
                     if added > roundoff:
                         material_added = material_added + added
                 seg_rest_length[seg] = wp.max(raw_rest, min_rest)
+                seg_damping_tension[seg] = tendon_damping_tension(
+                    wp.min(seg_stretch[seg], len_wb - min_rest),
+                    extension_start[seg],
+                    tendon_damping_bounds(seg_damping_tension[seg], seg_active_damping[seg], other_rates[seg]),
+                    seg_active_damping[seg] * inv_dt,
+                )
 
     if report_material_exhaustion != 0 and material_added > 0.0:
         wp.printf(

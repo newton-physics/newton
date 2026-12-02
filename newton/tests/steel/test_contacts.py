@@ -134,8 +134,13 @@ def _launch_contact_allocator(
             _friction_threshold(enable_friction, friction_gap),
             _disabled_patches(device),
             0,
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            0,
+            None,
         ],
         outputs=[
             outputs["world"],
@@ -209,8 +214,13 @@ def _launch_articulation_pair_contact_allocator(
             _friction_threshold(enable_friction, friction_gap),
             _disabled_patches(device),
             0,
+            wp.zeros((1,), dtype=wp.int32, device=device),
+            wp.zeros((1,), dtype=wp.float32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             0,
+            wp.zeros((1,), dtype=wp.float32, device=device),
+            0,
+            None,
         ],
         outputs=[
             wp.full((1,), -9, dtype=wp.int32, device=device),
@@ -281,7 +291,7 @@ def _mf_speculative_rhs(device, scale: float) -> float:
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([0], dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
-            wp.array([float("inf")], dtype=wp.float32, device=device),
+            wp.full((1, 1), wp.inf, dtype=wp.float32, device=device),
             1.0,
             0.2,
             1.0,
@@ -470,6 +480,7 @@ def _launch_dense_contact_builders(
         "phi": wp.full((1, 8), -9.0, dtype=wp.float32, device=device),
         "target_velocity": wp.full((1, 8), -9.0, dtype=wp.float32, device=device),
         "row_rebound_velocity": wp.full((1, 8), -9.0, dtype=wp.float32, device=device),
+        "row_max_depenetration_velocity": wp.full((1, 8), -9.0, dtype=wp.float32, device=device),
     }
     wp.launch(
         prepare_world_contact_rows,
@@ -496,10 +507,13 @@ def _launch_dense_contact_builders(
             wp.zeros((1,), dtype=wp.int32, device=device),
             articulation_origin,
             wp.array([0.6, 0.8], dtype=wp.float32, device=device),
+            None,
             wp.array([0.2, 0.4], dtype=wp.float32, device=device),
             patches,
             *anchors,
             0.5,  # restitution_velocity_threshold
+            None,
+            wp.full((3,), wp.inf, dtype=wp.float32, device=device),
         ],
         outputs=list(metadata.values()),
         device=device,
@@ -866,11 +880,102 @@ def test_disabled_restitution_ignores_threshold_edits(test, device):
     test.assertEqual(solver._rebound_velocity_threshold, float(np.finfo(np.float32).max))
 
 
+def _peak_depenetration_speed(device, scene, bounds, response="immediate"):
+    """Return the peak separation speed of boxes started 50 mm deep with Baumgarte 0.8 and no gravity."""
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    SolverSteel.register_custom_attributes(builder)
+    if scene == "free":
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_ground_plane()
+    elif scene in ("slider", "kinematic"):
+        body = builder.add_link()
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_articulation([builder.add_joint_prismatic(-1, body, axis=newton.Axis.Z)])
+        if scene == "kinematic":
+            # A jointless kinematic box with its top face at z = 0.
+            floor = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity()), is_kinematic=True)
+            builder.add_shape_box(floor, hx=0.1, hy=0.1, hz=0.1)
+        else:
+            builder.add_ground_plane()
+    elif scene == "fixed":
+        # A free box resting 50 mm deep on a zero-DOF link.
+        link = builder.add_link()
+        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_articulation([builder.add_joint_fixed(-1, link)])
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    else:
+        for z in (0.0, 0.15):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    model.steel.rigid_body_max_depenetration_velocity.assign(np.asarray(bounds, dtype=np.float32))
+    solver = SolverSteel(model, baumgarte=0.8, iterations=50, articulated_contact_response=response)
+    state_0, state_1 = model.state(), model.state()
+    if scene in ("slider", "kinematic"):
+        state_0.joint_q.assign(np.array([0.05], dtype=np.float32))
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    peak = 0.0
+    for _ in range(5):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, model.control(), contacts, 1.0 / 240.0)
+        if scene in ("slider", "kinematic"):
+            speed = abs(float(state_1.joint_qd.numpy()[0]))
+        else:
+            body_qd = state_1.body_qd.numpy()
+            speed = abs(float(body_qd[-1][2] - (body_qd[0][2] if scene in ("pair", "fixed") else 0.0)))
+        peak = max(peak, speed)
+        state_0, state_1 = state_1, state_0
+    return peak
+
+
+def test_max_depenetration_velocity_bounds_every_contact_route(test, device):
+    """Bound the Baumgarte speed of free-body and articulated contacts by the smaller positive body bound."""
+    bound = 0.5
+    unbounded = 0.8 * 0.05 * 240.0
+    cases = (
+        ("free", [bound], "immediate"),
+        ("slider", [bound], "immediate"),
+        ("slider", [bound], "propagation"),
+        ("pair", [0.0, bound], "immediate"),
+        ("pair", [bound, 0.0], "immediate"),
+        ("pair", [bound, 2.0], "immediate"),
+        ("pair", [2.0, bound], "immediate"),
+        ("fixed", [bound, 2.0], "propagation"),
+        ("fixed", [2.0, bound], "propagation"),
+        # Bodies without response DOFs still contribute their bound.
+        ("kinematic", [0.0, bound], "immediate"),
+        ("kinematic", [0.0, bound], "propagation"),
+        ("fixed", [bound, 0.0], "immediate"),
+        ("fixed", [0.0, bound], "immediate"),
+        ("fixed", [bound, 0.0], "propagation"),
+    )
+    for scene, bounds, response in cases:
+        with test.subTest(scene=scene, bounds=bounds, response=response):
+            speed = _peak_depenetration_speed(device, scene, bounds, response)
+            test.assertGreater(speed, bound * 0.95)
+            test.assertLessEqual(speed, bound * 1.05)
+    for scene, bounds in (("free", [np.inf]), ("slider", [np.inf]), ("slider", [0.0])):
+        with test.subTest(scene=scene, bounds=bounds):
+            test.assertAlmostEqual(
+                _peak_depenetration_speed(device, scene, bounds), unbounded, delta=1.0e-3 * unbounded
+            )
+
+
 class TestSteelContactControls(unittest.TestCase):
     pass
 
 
 devices = get_cuda_test_devices()
+add_function_test(
+    TestSteelContactControls,
+    "test_max_depenetration_velocity_bounds_every_contact_route",
+    test_max_depenetration_velocity_bounds_every_contact_route,
+    devices=get_test_devices(),
+)
 
 
 for _fn in (
@@ -1333,18 +1438,23 @@ UPPER_MASS = 0.5
 FILL = -7.0
 
 
-def _stacked_boxes(device):
-    """Two free boxes stacked on the ground: ground-box and box-box contacts."""
-    builder = newton.ModelBuilder()
-    builder.add_ground_plane()
+def _stacked_boxes(device, worlds=1, contact_matching="disabled"):
+    """Two free boxes stacked on the ground per world: ground-box and box-box contacts."""
+    template = newton.ModelBuilder()
     for z, half, mass in ((0.1, 0.1, LOWER_MASS), (0.25, 0.05, UPPER_MASS)):
         inertia = wp.mat33(np.eye(3) * mass * (2.0 * half) ** 2 / 6.0)
-        body = builder.add_body(
+        body = template.add_body(
             xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()), mass=mass, inertia=inertia
         )
-        builder.add_shape_box(body, hx=half, hy=half, hz=half, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        template.add_shape_box(body, hx=half, hy=half, hz=half, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+    if worlds == 1:
+        builder = template
+    else:
+        builder = newton.ModelBuilder()
+        builder.replicate(template, worlds, spacing=(1.0, 0.0, 0.0))
+    builder.add_ground_plane()
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64 * worlds, contact_matching=contact_matching)
     return model, pipeline
 
 
@@ -1450,7 +1560,7 @@ def test_contact_f_in_a_captured_graph(test, device):
 
 
 def test_contact_f_of_sleeping_islands(test, device, skip_constraints=True):
-    """Report a sleeping island's contact forces: zero with skipped rows, else the resting force."""
+    """Report a sleeping island's contact forces: zero with skipped rows and no matching, else the resting force."""
     model, pipeline = _stacked_boxes(device)
     solver = SolverSteel(
         model,
@@ -1481,6 +1591,196 @@ def test_contact_f_of_sleeping_islands(test, device, skip_constraints=True):
         weight = np.linalg.norm(model.gravity.numpy()[0])
         np.testing.assert_allclose(net[0, 2], LOWER_MASS * weight, rtol=0.03)
         np.testing.assert_allclose(net[1, 2], UPPER_MASS * weight, rtol=0.03)
+
+
+# The boxes start at rest, so their islands fall asleep after sleep_quiet_time / DT = 6 steps.
+SLEEP_SETTLE_STEPS = 12
+
+
+class _SleepingContactForces:
+    """Stacked boxes in ``worlds`` worlds under a sleeping solver that skips rows, with contact matching."""
+
+    def __init__(self, device, worlds=1, contact_matching="latest", skip_constraints=True):
+        self.model, self.pipeline = _stacked_boxes(device, worlds, contact_matching)
+        self.solver = SolverSteel(
+            self.model,
+            iterations=32,
+            enable_sleeping=True,
+            sleep_quiet_time=0.05,
+            sleep_skip_constraints=skip_constraints,
+            friction_anchor_beta=0.0,
+        )
+        self.contacts = self.pipeline.contacts()
+        kinds = {SolverBase.ObservableKind.CONTACT_F}
+        self.observables = self.solver.observables(kinds, contacts=self.contacts)
+        self.states = [self.model.state(), self.model.state()]
+        self.control = self.model.control()
+        self.weight = np.linalg.norm(self.model.gravity.numpy()[0])
+
+    def step(self, body_f=None, observables=True, collide=True):
+        self.states[0].clear_forces()
+        if body_f is not None:
+            self.states[0].body_f.assign(body_f)
+        if collide:
+            self.pipeline.collide(self.states[0], self.contacts)
+        if observables:
+            self.observables.contact_f.fill_(wp.spatial_vector(FILL, FILL, FILL, FILL, FILL, FILL))
+        self.solver.step(
+            self.states[0],
+            self.states[1],
+            self.control,
+            self.contacts,
+            DT,
+            observables=self.observables if observables else None,
+        )
+        self.states.reverse()
+
+    def settle(self):
+        for _ in range(SLEEP_SETTLE_STEPS):
+            self.step()
+
+    def net(self):
+        contact_f = self.observables.contact_f.numpy()
+        return _net_body_forces(self.model, self.contacts, contact_f)
+
+    def awake(self):
+        return self.solver._sleeping.body_awake.numpy()
+
+    def assert_resting(self, net):
+        weights = np.tile([LOWER_MASS, UPPER_MASS], self.model.body_count // 2) * self.weight
+        np.testing.assert_allclose(net[:, 2], weights, rtol=0.03)
+        np.testing.assert_allclose(net[:, :2], 0.0, atol=0.03 * self.weight)
+
+
+def test_sleeping_contact_f_keeps_the_last_force(test, device):
+    """Report the last solved force of a sleeping island's skipped contacts, as the row-solving solver does."""
+    scene = _SleepingContactForces(device)
+    reference = _SleepingContactForces(device, skip_constraints=False)
+    asleep_steps = 0
+    last_f, last_net = None, None
+    for _ in range(SLEEP_SETTLE_STEPS + 10):
+        scene.step()
+        reference.step()
+        if scene.awake().any():
+            continue
+        asleep_steps += 1
+        # Copy: on the CPU, numpy() aliases the buffer the next step overwrites.
+        contact_f = scene.observables.contact_f.numpy().copy()
+        count = int(scene.contacts.rigid_contact_count.numpy()[0])
+        net = _net_body_forces(scene.model, scene.contacts, contact_f)
+        _check_rows(test, scene.contacts, contact_f)
+        scene.assert_resting(net)
+        np.testing.assert_allclose(net, reference.net(), rtol=0.0, atol=0.01 * scene.weight)
+        # The step an island falls asleep still solves its rows; later steps carry each row's force bit for bit.
+        if asleep_steps == 1:
+            # Loaded rows differ from each other, so a contact matched to the wrong row changes its force.
+            loaded = contact_f[:count][np.any(contact_f[:count, :3] != 0.0, axis=1)]
+            test.assertGreaterEqual(len(loaded), 8)
+            test.assertEqual(len(np.unique(loaded, axis=0)), len(loaded))
+        else:
+            match = scene.contacts.rigid_contact_match_index.numpy()[:count]
+            test.assertTrue((match >= 0).all())
+            np.testing.assert_array_equal(contact_f[:count], last_f[match])
+            np.testing.assert_array_equal(net, last_net)
+        last_f, last_net = contact_f, net
+        if asleep_steps == 10:
+            break
+    test.assertEqual(asleep_steps, 10)
+
+
+def test_sleeping_contact_f_wakes_to_the_solved_force(test, device):
+    """Report the solved force again once a wake event restores the island's rows."""
+    scene = _SleepingContactForces(device)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    scene.assert_resting(scene.net())
+    # Half the upper box's weight pulls it up: a carried force would still report the full weight.
+    body_f = np.zeros((2, 6), dtype=np.float32)
+    body_f[1, 2] = 0.5 * UPPER_MASS * scene.weight
+    scene.step(body_f)
+    np.testing.assert_array_equal(scene.awake(), [1, 1])
+    net = scene.net()
+    np.testing.assert_allclose(net[1, 2], 0.5 * UPPER_MASS * scene.weight, rtol=0.05)
+    np.testing.assert_allclose(net[0, 2], LOWER_MASS * scene.weight, rtol=0.05)
+
+
+def test_sleeping_contact_f_across_reset(test, device):
+    """Keep carried forces in worlds a masked reset leaves asleep and restart them in the woken worlds."""
+    scene = _SleepingContactForces(device, worlds=2)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0, 0, 0])
+    asleep = scene.net()
+    scene.assert_resting(asleep)
+    world_mask = wp.array([True, False, False], dtype=wp.bool, device=device)
+    scene.solver.reset(scene.states[0], world_mask)
+    scene.step()
+    np.testing.assert_array_equal(scene.awake(), [1, 1, 0, 0])
+    net = scene.net()
+    scene.assert_resting(net)
+    np.testing.assert_array_equal(net[2:], asleep[2:])
+    scene.solver.reset(scene.states[0])
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0, 0, 0])
+    scene.assert_resting(scene.net())
+
+
+def test_sleeping_contact_f_needs_every_step(test, device, collide=True):
+    """Report zero for skipped contacts after a step that did not request the force, until the island wakes."""
+    scene = _SleepingContactForces(device)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    carried = scene.net()
+    scene.assert_resting(carried)
+    # A step on the unchanged contact set carries the force without a match.
+    scene.step(collide=False)
+    np.testing.assert_array_equal(scene.net(), carried)
+    scene.step(observables=False, collide=collide)
+    scene.step(collide=collide)
+    np.testing.assert_array_equal(scene.net(), 0.0)
+    scene.step()
+    np.testing.assert_array_equal(scene.net(), 0.0)
+
+
+def test_sleeping_contact_f_needs_the_solved_contact_set(test, device, interruption):
+    """Report zero once the contacts break from the solved set, and the solved force after a wake."""
+    scene = _SleepingContactForces(device)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    scene.assert_resting(scene.net())
+    if interruption == "collision_pass":
+        # The next pass matches to this unsolved set, not to the one the solver last recorded.
+        scene.pipeline.collide(scene.states[0], scene.contacts)
+    else:
+        scene.contacts = scene.pipeline.contacts()
+    scene.step()
+    count = int(scene.contacts.rigid_contact_count.numpy()[0])
+    test.assertTrue((scene.contacts.rigid_contact_match_index.numpy()[:count] >= 0).all())
+    for _ in range(2):
+        np.testing.assert_array_equal(scene.awake(), [0, 0])
+        np.testing.assert_array_equal(scene.net(), 0.0)
+        scene.step()
+    # A wake event restores the rows, and the next sleep carries the solved force again.
+    body_f = np.zeros((2, 6), dtype=np.float32)
+    body_f[1, 2] = 0.5 * UPPER_MASS * scene.weight
+    scene.step(body_f)
+    np.testing.assert_array_equal(scene.awake(), [1, 1])
+    np.testing.assert_allclose(scene.net()[1, 2], 0.5 * UPPER_MASS * scene.weight, rtol=0.05)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    scene.assert_resting(scene.net())
+
+
+def test_sleeping_contact_f_in_a_captured_graph(test, device):
+    """Carry the force through graph replays, which see the generations on the device."""
+    scene = _SleepingContactForces(device)
+    scene.step()
+    with wp.ScopedCapture(device) as recorded:
+        scene.step()
+        scene.step()
+    for _ in range(SLEEP_SETTLE_STEPS // 2):
+        wp.capture_launch(recorded.graph)
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    scene.assert_resting(scene.net())
 
 
 def test_contact_f_of_compliant_hydroelastic_rows(test, device):
@@ -1701,6 +2001,43 @@ add_function_test(
     test_contact_f_of_sleeping_islands,
     devices=cuda_devices,
     skip_constraints=False,
+)
+
+
+for _name in (
+    "test_sleeping_contact_f_keeps_the_last_force",
+    "test_sleeping_contact_f_wakes_to_the_solved_force",
+    "test_sleeping_contact_f_across_reset",
+    "test_sleeping_contact_f_needs_every_step",
+):
+    add_function_test(TestSteelContactObservable, _name, globals()[_name], devices=all_devices)
+
+
+# Without a collision pass the contact generation stays the same, so only the step count can break the chain.
+add_function_test(
+    TestSteelContactObservable,
+    "test_sleeping_contact_f_needs_every_step_on_a_reused_contact_set",
+    test_sleeping_contact_f_needs_every_step,
+    devices=all_devices,
+    collide=False,
+)
+
+
+for _interruption in ("collision_pass", "contacts_buffer"):
+    add_function_test(
+        TestSteelContactObservable,
+        f"test_sleeping_contact_f_needs_the_solved_contact_set_after_a_new_{_interruption}",
+        test_sleeping_contact_f_needs_the_solved_contact_set,
+        devices=all_devices,
+        interruption=_interruption,
+    )
+
+
+add_function_test(
+    TestSteelContactObservable,
+    "test_sleeping_contact_f_in_a_captured_graph",
+    test_sleeping_contact_f_in_a_captured_graph,
+    devices=cuda_devices,
 )
 
 
@@ -3974,8 +4311,6 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize(device="cpu")
         self.assertEqual((model.joint_count, model.articulation_count), (1, 0))
-        with self.assertWarns(DeprecationWarning):
-            model.request_state_attributes("body_parent_f")
         solver = SolverSteel(model)
         pipeline = newton.CollisionPipeline(model)
         contacts = pipeline.contacts()
@@ -3988,7 +4323,6 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         state_in.body_qd.assign(body_qd)
         # Stale nonzero outputs, so a step that skips the parent wrenches would leave them.
         observables.body_parent_f.fill_(wp.spatial_vector(42.0, 42.0, 42.0, 42.0, 42.0, 42.0))
-        state_out.body_parent_f.fill_(wp.spatial_vector(42.0, 42.0, 42.0, 42.0, 42.0, 42.0))
         pipeline.collide(state_in, contacts)
         self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
         solver.step(state_in, state_out, None, contacts, DEFAULT_DT, observables=observables)
@@ -3996,7 +4330,6 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         np.testing.assert_array_equal(state_out.body_qd.numpy(), body_qd)
         np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
         np.testing.assert_array_equal(observables.body_parent_f.numpy(), 0.0)
-        np.testing.assert_array_equal(state_out.body_parent_f.numpy(), 0.0)
 
     def test_model_without_articulations_publishes_its_joint_state(self):
         """Pass a standalone revolute joint's coordinates through a step of a model without articulations."""
@@ -4363,6 +4696,8 @@ class TestSteelPairedResponse(unittest.TestCase):
                     free_body_constraint_max=32,
                 )
             set_torsion_radius(model, 0.0)
+            # The torsion radius raised the friction modes; without it, TORSIONAL would add free-body spin rows.
+            model.shape_material_friction_mode.fill_(int(newton.ShapeFrictionMode.SLIDING))
             point = SolverSteel(
                 model,
                 enable_joint_limits=True,
