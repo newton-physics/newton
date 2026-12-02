@@ -1912,6 +1912,14 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 finally:
                     viewer.close()
 
+    def test_vsync_restore_after_window_close(self):
+        """Restore vsync without raising after the user closed the window."""
+        viewer = _make_headless_viewer_gl_or_skip(self)
+        self.addCleanup(viewer.close)
+        viewer.renderer.window.close()
+        self.assertIsNone(viewer.renderer.window.context)
+        viewer.vsync = True
+
     def test_failed_viewer_setup_closes_its_window(self):
         """Close the window when renderer or viewer setup fails after creating it."""
         _make_headless_viewer_gl_or_skip(self).close()
