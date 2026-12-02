@@ -510,7 +510,7 @@ select. Current limitations:
   ``SolverMuJoCo`` requires ``use_mujoco_contacts=False``, ``SolverKamino`` requires
   ``use_collision_detector=False``, and ``SolverImplicitMPM`` is unsupported. ``SolverMuJoCo``
   compiles one geom layout for all worlds, so construct it before selecting different variants per
-  world. It follows per-world ``solref``, ``solimp``, ``solmix``, and friction after a selection, but
+  world. It follows per-world ``solref``, ``solimp``, and friction after a selection, but
   ``condim`` and ``priority`` stay as compiled, all worlds use world 0's site sizes, spatial tendons
   cannot wrap around variant shapes, and MuJoCo's viewer does not follow selections.
 - Variant shapes cannot be planes, heightfields, Gaussians, or hydroelastic shapes.
