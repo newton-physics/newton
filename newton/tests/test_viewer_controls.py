@@ -2016,7 +2016,7 @@ class TestViewerGLNumFramesValidation(unittest.TestCase):
 class TestViewerProperties(unittest.TestCase):
     def test_selected_articulation_joint_states(self) -> None:
         """Recover every selected articulation's coordinates from maximal or historical poses."""
-        from newton.solvers import SolverFeatherstone, SolverVBD, SolverXPBD  # noqa: PLC0415
+        from newton.solvers import SolverXPBD  # noqa: PLC0415
 
         builder = newton.ModelBuilder()
         for _ in range(2):
@@ -2036,7 +2036,6 @@ class TestViewerProperties(unittest.TestCase):
         viewer.activate("primary")
         viewer.set_model(model)
         viewer._last_state = state
-        viewer.set_solver(SolverXPBD(model))
         ws = ViewerWorkspace.__new__(ViewerWorkspace)
         ws.model, ws.viewer = model, viewer
         ws._bindings = ws._bindings_components = None
@@ -2045,17 +2044,11 @@ class TestViewerProperties(unittest.TestCase):
         ws._cache, ws._live_cache = {}, {}
         ws.selection = {("articulation", 0), ("joint", 1)}
         ws.selected = ("joint", 1)
+        # Stale joint state, as left by maximal-coordinate solvers, is
+        # recognized from the logged poses alone, without a bound solver.
         shown = ws.joint_display_state()
         np.testing.assert_allclose(shown.joint_q.numpy(), expected_q, atol=1e-6)
         np.testing.assert_allclose(shown.joint_qd.numpy(), expected_qd, atol=1e-6)
-        # Stale joint state is recognized from the logged poses alone, so a
-        # custom loop without set_solver() is shown the same coordinates.
-        viewer.set_solver(None)
-        ws._live_cache.clear()
-        shown = ws.joint_display_state()
-        np.testing.assert_allclose(shown.joint_q.numpy(), expected_q, atol=1e-6)
-        np.testing.assert_allclose(shown.joint_qd.numpy(), expected_qd, atol=1e-6)
-        viewer.set_solver(SolverXPBD(model))
 
         # A body can be the active row while joint domains from the other
         # selected items are still displayed by the property inspector.
@@ -2084,26 +2077,20 @@ class TestViewerProperties(unittest.TestCase):
         np.testing.assert_array_equal(state.joint_q.numpy(), 0.0)
         np.testing.assert_array_equal(state.joint_qd.numpy(), 0.0)
 
-        # Historical reduced-coordinate replay (e.g. SolverFeatherstone) must
-        # preserve recorded revolute-joint winding instead of wrapping via eval_ik.
+        # Consistent joint state, as recorded from reduced-coordinate solvers,
+        # keeps its multi-turn revolute winding instead of wrapping via eval_ik.
         multi_turn_q = np.array([4.0 * np.pi + 0.25, -0.65], dtype=np.float32)
         historical.joint_q.assign(multi_turn_q)
         historical.joint_qd.assign(-expected_qd)
         newton.eval_fk(model, historical.joint_q, historical.joint_qd, historical)
-        viewer.set_solver(SolverFeatherstone(model))
-        ws._live_cache.clear()
-        shown = ws.joint_display_state()
-        np.testing.assert_allclose(shown.joint_q.numpy(), multi_turn_q, atol=1e-6)
-        np.testing.assert_allclose(shown.joint_qd.numpy(), -expected_qd, atol=1e-6)
-        viewer.set_solver(None)
         ws._live_cache.clear()
         shown = ws.joint_display_state()
         np.testing.assert_allclose(shown.joint_q.numpy(), multi_turn_q, atol=1e-6)
         np.testing.assert_allclose(shown.joint_qd.numpy(), -expected_qd, atol=1e-6)
         ws.history = None
 
-        # Curve selections and mixed curve/joint selections under a maximal
-        # solver must reconstruct the curve's articulation coordinates as well.
+        # Curve selections and mixed curve/joint selections with stale joint
+        # state must reconstruct the curve's articulation coordinates as well.
         rod_builder = newton.ModelBuilder()
         rod_link = rod_builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
         revolute_joint = rod_builder.add_joint_revolute(-1, rod_link, axis=newton.Axis.Z)
@@ -2112,7 +2099,6 @@ class TestViewerProperties(unittest.TestCase):
             rod=newton.Rod([(0.0, 2.0, 1.0), (0.2, 2.0, 1.0), (0.4, 2.0, 1.0)], radius=0.02),
             label="rod_ik",
         )
-        rod_builder.color()
         rod_model = rod_builder.finalize(device="cpu")
         rod_state = rod_model.state()
         rod_q = rod_state.joint_q.numpy().copy()
@@ -2142,7 +2128,6 @@ class TestViewerProperties(unittest.TestCase):
         rod_viewer.activate("primary")
         rod_viewer.set_model(rod_model)
         rod_viewer._last_state = rod_state
-        rod_viewer.set_solver(SolverVBD(rod_model))
         rod_ws = ViewerWorkspace.__new__(ViewerWorkspace)
         rod_ws.model, rod_ws.viewer = rod_model, rod_viewer
         rod_ws.tree = ModelTree(rod_model)
