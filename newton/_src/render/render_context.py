@@ -911,7 +911,7 @@ class RenderContext:
             return params
         params.seed = (int(params.seed) + 1) & 0xFFFFFFFF
         params.samples = config.path_samples_per_pixel
-        params.max_bounces = config.path_max_bounces
+        params.max_bounces = max(config.path_max_bounces, 1)
         params.max_indirect = config.path_max_indirect
         params.fog_density = config.path_fog_density
         params.fog_anisotropy = config.path_fog_anisotropy

@@ -2552,7 +2552,7 @@ class TestSensorCamera(unittest.TestCase):
         self.assertTrue(np.all(color.numpy()[1] == 0x12345678))
 
     def test_path_trace_fog(self) -> None:
-        """Fog dims a floor 2.9 m away by its transmittance and scatters a light toward the camera."""
+        """Fog dims a floor 2.9 m away by its transmittance and scatters a sun by its phase function."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -3.0), q=wp.quat_identity()))
         builder.add_shape_box(body, hx=4.0, hy=4.0, hz=0.1)
@@ -2560,10 +2560,15 @@ class TestSensorCamera(unittest.TestCase):
         camera = SensorCamera(model)
         camera.set_ambient_light((0.5, 0.5, 0.5))
         hdr = wp.zeros((1, 8, 8), dtype=wp.vec3f, device="cpu")
+        density, g = 0.2, -0.5
+        transmittance = np.exp(-density * 2.9)
 
-        def render(density):
+        def render(fog):
             config = SensorCamera.RenderConfig(
-                render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=256, path_fog_density=density
+                render_mode=SensorCamera.RenderMode.PATH_TRACE,
+                path_samples_per_pixel=256,
+                path_fog_density=fog,
+                path_fog_anisotropy=g,
             )
             camera.update(
                 model.state(), self._identity_transforms(1), self._rays(8, 8), hdr_color_image=hdr, render_config=config
@@ -2571,9 +2576,12 @@ class TestSensorCamera(unittest.TestCase):
             return hdr.numpy()[0, 3:5, 3:5].mean()
 
         # Fog does not scatter ambient light, so it only dims the floor.
-        self.assertAlmostEqual(render(0.2) / render(0.0), np.exp(-0.2 * 2.9), delta=0.03)
-        camera.create_default_light(enable_shadows=True)
-        self.assertGreater(render(0.2), render(0.0) * np.exp(-0.2 * 2.9) * 1.05)
+        self.assertAlmostEqual(render(density) / render(0.0), transmittance, delta=0.03)
+        # A sun straight down, seen straight down: scattered by Henyey-Greenstein at cos = -1.
+        camera.create_default_light(direction=wp.vec3f(0.0, 0.0, -1.0))
+        phase = (1.0 - g * g) / (4.0 * np.pi * (1.0 + g * g + 2.0 * g) ** 1.5)
+        expected = transmittance * render(0.0) + (1.0 - transmittance) * np.pi * phase
+        self.assertAlmostEqual(render(density), expected, delta=0.03 * expected)
 
     def test_path_trace_materials_import_from_usd(self) -> None:
         """The bound UsdPreviewSurface's roughness, metallic and emissive color fill the render attributes."""
