@@ -22,20 +22,27 @@ _PAIR_KEYS = ("polarization_resistance", "polarization_time_constant")
 
 
 @wp.func
+def _ocv_segment(ocv_state_of_charge: wp.array2d[float], b: int, s: float) -> int:
+    # Padding repeats the last point, at a state of charge of 1, so it is never selected.
+    segment = int(0)
+    for j in range(1, ocv_state_of_charge.shape[1] - 1):
+        if s > ocv_state_of_charge[b, j]:
+            segment = j
+    return segment
+
+
+@wp.func
 def _open_circuit_voltage(
     ocv_state_of_charge: wp.array2d[float], ocv_voltage: wp.array2d[float], b: int, state_of_charge: float
 ) -> float:
     s = wp.clamp(state_of_charge, 0.0, 1.0)
-    count = ocv_voltage.shape[1]
-    for j in range(count - 1):
-        upper = ocv_state_of_charge[b, j + 1]
-        if s <= upper:
-            lower = ocv_state_of_charge[b, j]
-            # Padding repeats the last point, which gives segments of zero width.
-            if upper <= lower:
-                return ocv_voltage[b, j + 1]
-            return ocv_voltage[b, j] + (ocv_voltage[b, j + 1] - ocv_voltage[b, j]) * (s - lower) / (upper - lower)
-    return ocv_voltage[b, count - 1]
+    # The search is a function of its own: Warp differentiates neither a return from inside
+    # a loop of runtime length nor an index assigned in one.
+    j = _ocv_segment(ocv_state_of_charge, b, s)
+    lower = ocv_state_of_charge[b, j]
+    return ocv_voltage[b, j] + (ocv_voltage[b, j + 1] - ocv_voltage[b, j]) * (s - lower) / (
+        ocv_state_of_charge[b, j + 1] - lower
+    )
 
 
 @wp.kernel
@@ -151,16 +158,17 @@ class PowerSupplyBattery(PowerSupplyBase):
     below ``min_voltage`` (``Cutoff.UNDERVOLTAGE``), rises above ``max_voltage``
     (``Cutoff.OVERVOLTAGE``) or runs empty while discharging (``Cutoff.EMPTY``,
     see :class:`~newton.actuators.PowerSupplyBase.Cutoff`), and supplies 0 V
-    until :meth:`reset`.
+    until :meth:`reset`. A cutoff trips on the first step whose settled
+    voltage, before the bus lag, crosses a limit: there is no trip delay.
     """
 
     class State(PowerSupplyBase.State):
         """State of the battery packs of one :class:`PowerSupplyBattery`."""
 
         def __init__(
-            self, num_power_supplies: int, device: Devicelike, requires_grad: bool = False, *, pair_count: int = 1
+            self, num_power_supplies: int, device: Devicelike, *, requires_grad: bool = False, pair_count: int = 1
         ):
-            super().__init__(num_power_supplies, device, requires_grad)
+            super().__init__(num_power_supplies, device, requires_grad=requires_grad)
             self.state_of_charge = wp.zeros(
                 num_power_supplies, dtype=wp.float64, device=device, requires_grad=requires_grad
             )
@@ -280,7 +288,7 @@ class PowerSupplyBattery(PowerSupplyBase):
 
     @classmethod
     def stack(
-        cls, resolved: Sequence[Mapping[str, Any]], device: Devicelike = None, requires_grad: bool = False
+        cls, resolved: Sequence[Mapping[str, Any]], *, device: Devicelike = None, requires_grad: bool = False
     ) -> dict[str, wp.array]:
         """Stack the resolved arguments of several packs into the arrays of ``__init__``.
 
@@ -375,15 +383,15 @@ class PowerSupplyBattery(PowerSupplyBase):
             getattr(self, name).requires_grad for name in (*scalars, *_TABLE_KEYS, *_PAIR_KEYS)
         )
 
-    def _new_state(self, requires_grad: bool) -> PowerSupplyBattery.State:
+    def new_state(self, requires_grad: bool) -> PowerSupplyBattery.State:
         return PowerSupplyBattery.State(
             self.num_power_supplies,
             self.device,
-            requires_grad,
+            requires_grad=requires_grad,
             pair_count=self.polarization_resistance.shape[1],
         )
 
-    def _initial_state(self, state: PowerSupplyBattery.State) -> None:
+    def initial_state(self, state: PowerSupplyBattery.State) -> None:
         wp.launch(
             _battery_initial,
             dim=self.num_power_supplies,
@@ -392,7 +400,7 @@ class PowerSupplyBattery(PowerSupplyBase):
             device=self.device,
         )
 
-    def _advance(
+    def advance(
         self,
         total_current: wp.array[float],
         current_state: PowerSupplyBattery.State,

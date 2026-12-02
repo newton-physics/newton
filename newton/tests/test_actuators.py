@@ -3228,16 +3228,18 @@ class TestPowerSupply(unittest.TestCase):
                 states[1].assign(states[0])
                 np.testing.assert_array_equal(states[1].cutoff.numpy(), [0, 0, 1, 0, 3])
 
-                large = {"ocv_voltage": (3.0, 4.2), "capacity_ah": 10.0, "initial_state_of_charge": 0.75}
+                large = {"ocv_voltage": (3.0, 3.9, 4.2), "capacity_ah": 10.0, "initial_state_of_charge": 0.25}
                 large = _supplies(PowerSupplyBattery, large)
+                large.ocv_voltage.requires_grad = True
                 states = [large.state(requires_grad=True), large.state(requires_grad=True)]
                 voltage = wp.zeros(1, dtype=float, requires_grad=True)
                 control = {"actuator_supply_current": wp.ones(1, dtype=float), "actuator_supply_voltage": voltage}
                 with wp.Tape() as tape:
                     large.step(control, *states, dt=1e-3)
                 tape.backward(grads={voltage: wp.ones(1, dtype=float)})
-                np.testing.assert_allclose(0.75 - states[1].state_of_charge.numpy(), [1e-3 / 36000.0], rtol=1e-6)
-                np.testing.assert_allclose(states[0].state_of_charge.grad.numpy(), [1.2], rtol=1e-6)
+                np.testing.assert_allclose(0.25 - states[1].state_of_charge.numpy(), [1e-3 / 36000.0], rtol=1e-6)
+                np.testing.assert_allclose(states[0].state_of_charge.grad.numpy(), [1.8], rtol=1e-6)
+                np.testing.assert_allclose(large.ocv_voltage.grad.numpy(), [[0.5, 0.5, 0.0]], rtol=1e-6)
 
     def test_battery_in_model_powers_servo(self):
         """Two packs with different tables and pair counts, added with ``add_power_supply``, each power one servo."""

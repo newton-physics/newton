@@ -88,10 +88,10 @@ class PowerSupplyDCSource(PowerSupplyBase):
         self._check_shapes("nominal_voltage", "resistance")
         self.requires_grad = self.requires_grad or nominal_voltage.requires_grad or resistance.requires_grad
 
-    def _initial_state(self, state: PowerSupplyBase.State) -> None:
+    def initial_state(self, state: PowerSupplyBase.State) -> None:
         wp.copy(state.voltage, self.nominal_voltage)
 
-    def _advance(
+    def advance(
         self,
         total_current: wp.array[float],
         current_state: PowerSupplyBase.State,

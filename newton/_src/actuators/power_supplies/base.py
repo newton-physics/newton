@@ -128,8 +128,8 @@ class PowerSupplyBase:
     a first-order lag of time constant :attr:`bus_time_constant`. A load reads
     the voltage of the previous step, so the loop is explicit.
 
-    Subclasses implement :meth:`resolve_arguments`, :meth:`_initial_state` and
-    :meth:`_advance`, :meth:`_new_state` when their :class:`State` holds more
+    Subclasses implement :meth:`resolve_arguments`, :meth:`initial_state` and
+    :meth:`advance`, :meth:`new_state` when their :class:`State` holds more
     arrays, and :meth:`stack` when an argument is not a scalar.
     """
 
@@ -148,7 +148,7 @@ class PowerSupplyBase:
     class State:
         """State of the supplies of one object, double-buffered like the state of an :class:`~newton.actuators.Actuator`."""
 
-        def __init__(self, num_power_supplies: int, device: Devicelike, requires_grad: bool = False):
+        def __init__(self, num_power_supplies: int, device: Devicelike, *, requires_grad: bool = False):
             self.voltage = wp.zeros(num_power_supplies, dtype=float, device=device, requires_grad=requires_grad)
             """Bus voltage [V], shape (B,)."""
             self.current = wp.zeros(num_power_supplies, dtype=float, device=device, requires_grad=requires_grad)
@@ -184,7 +184,7 @@ class PowerSupplyBase:
 
     @classmethod
     def stack(
-        cls, resolved: Sequence[Mapping[str, Any]], device: Devicelike = None, requires_grad: bool = False
+        cls, resolved: Sequence[Mapping[str, Any]], *, device: Devicelike = None, requires_grad: bool = False
     ) -> dict[str, wp.array]:
         """Stack the resolved arguments of several supplies into the arrays of ``__init__``.
 
@@ -276,10 +276,10 @@ class PowerSupplyBase:
                 through the load currents or the state when no parameter
                 requires gradients.
         """
-        state = self._new_state(self.requires_grad if requires_grad is None else requires_grad)
+        state = self.new_state(self.requires_grad if requires_grad is None else requires_grad)
         self._fill_initial_state(state)
         if self._reference is None:
-            self._reference = self._new_state(self.requires_grad)
+            self._reference = self.new_state(self.requires_grad)
         return state
 
     def step(
@@ -333,7 +333,7 @@ class PowerSupplyBase:
             outputs=[next_state.current, next_state.cutoff],
             device=self.device,
         )
-        self._advance(next_state.current, current_state, next_state, terminal_voltage, float(dt))
+        self.advance(next_state.current, current_state, next_state, terminal_voltage, float(dt))
         wp.launch(
             _publish_bus_voltage,
             dim=self.num_power_supplies,
@@ -370,7 +370,7 @@ class PowerSupplyBase:
         """
         world_mask = normalize_reset_world_mask(world_mask, world_count=self.world_count, device=self.device)
         if self._reference is None:
-            self._reference = self._new_state(self.requires_grad)
+            self._reference = self.new_state(self.requires_grad)
         self._fill_initial_state(self._reference)
         selection = [self.world, self.world_count, world_mask]
         for name, target in vars(state).items():
@@ -393,17 +393,32 @@ class PowerSupplyBase:
     def _fill_initial_state(self, state: PowerSupplyBase.State) -> None:
         state.current.zero_()
         state.cutoff.zero_()
-        self._initial_state(state)
+        self.initial_state(state)
 
-    def _new_state(self, requires_grad: bool) -> PowerSupplyBase.State:
-        """Allocate a state; override when :class:`State` takes further arguments."""
-        return type(self).State(self.num_power_supplies, self.device, requires_grad)
+    def new_state(self, requires_grad: bool) -> PowerSupplyBase.State:
+        """Allocate a state without filling it.
 
-    def _initial_state(self, state: PowerSupplyBase.State) -> None:
-        """Write the subclass's arrays and ``state.voltage``, the open-circuit voltage, at the initial condition."""
-        raise NotImplementedError(f"{type(self).__name__} must implement _initial_state")
+        :meth:`state` and :meth:`reset` call it. Override it when the
+        :class:`State` of the subclass takes further arguments.
 
-    def _advance(
+        Args:
+            requires_grad: Whether the state arrays require gradients.
+        """
+        return type(self).State(self.num_power_supplies, self.device, requires_grad=requires_grad)
+
+    def initial_state(self, state: PowerSupplyBase.State) -> None:
+        """Write the initial condition of every supply to *state*.
+
+        Subclasses write their own state arrays and ``state.voltage``, the
+        open-circuit voltage [V]. :meth:`state` and :meth:`reset` call it
+        after clearing ``state.current`` and ``state.cutoff``.
+
+        Args:
+            state: State to fill.
+        """
+        raise NotImplementedError(f"{type(self).__name__} must implement initial_state")
+
+    def advance(
         self,
         total_current: wp.array[float],
         current_state: PowerSupplyBase.State,
@@ -411,9 +426,21 @@ class PowerSupplyBase:
         terminal_voltage: wp.array[float],
         dt: float,
     ) -> None:
-        """Advance the supplies by *dt* under *total_current* [A].
+        """Advance the circuit of every supply by one step.
 
-        Writes the subclass's arrays of *next_state*, its ``cutoff`` when a
-        supply disconnects, and the settled voltage [V] to *terminal_voltage*.
+        Subclasses write their own arrays of *next_state*, the settled voltage
+        to *terminal_voltage*, and a :class:`Cutoff` value to
+        ``next_state.cutoff`` where a supply disconnects. :meth:`step` calls
+        it after summing the load currents and before publishing the voltage.
+
+        Args:
+            total_current: Total load current of each supply [A], shape (B,).
+            current_state: State at the start of the step.
+            next_state: State at the end of the step. Its ``current`` and
+                ``cutoff`` already hold the total current and the cutoff
+                carried over from *current_state*.
+            terminal_voltage: Settled voltage of each supply, before the bus
+                lag [V], shape (B,). Written by this method.
+            dt: Timestep [s].
         """
-        raise NotImplementedError(f"{type(self).__name__} must implement _advance")
+        raise NotImplementedError(f"{type(self).__name__} must implement advance")
