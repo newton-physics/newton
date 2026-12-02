@@ -20,7 +20,7 @@ Where the time goes
 -------------------
 
 Newton runs each simulation step as a sequence of Warp kernels on the GPU.
-The CPU only queues these kernels, so a step is fast when the GPU stays busy
+The CPU mostly queues these kernels, so a step is fast when the GPU stays busy
 doing useful work. In this guide, a *frame* is one iteration of the
 application's step loop, which can run several solver substeps. Step time is
 usually lost in one of three ways:
@@ -582,7 +582,7 @@ Scale to multiple worlds
 
 Running many copies of a scene in one model is usually the cheapest way to
 use a large GPU: one set of kernel launches advances every world. It is
-recommended to build one world and copying it with
+recommended to build one world and copy it with
 :meth:`ModelBuilder.replicate`, approximating meshes and building any needed
 SDFs before replication so the copies share the results. Per-world updates
 are cheapest when batched in device kernels, and :ref:`Per-world reset masks`
@@ -634,15 +634,19 @@ state, as described in `Time the workload`_.
 - Warp compiles a backward version of every kernel by default. For your own
   kernels that never need gradients, you can set ``enable_backward=False``
   per kernel or module. This shortens compilation but does not change step
-  time, because backward kernels only run when you compute gradients. Avoid
-  the global ``warp.config.enable_backward``, because some Newton features still require
-  gradients during forward simulation. See Warp's `module settings
+  time, because backward kernels only run when you compute gradients. Leave
+  the global ``warp.config.enable_backward`` enabled, because some Newton features still
+  require gradients during forward simulation. See Warp's `module settings
   <https://nvidia.github.io/warp/stable/user_guide/configuration.html#module-settings>`__.
   Gradient support in the model is different: it adds memory and time to
   every step. Models are built without it by default, so keep
   ``requires_grad=False`` in :meth:`ModelBuilder.finalize` unless the task
   differentiates through the simulation. In that case, see
-  :ref:`Differentiability` and benchmark with gradients enabled.
+  :ref:`Differentiability` and benchmark with gradients enabled. With a
+  :class:`~newton.CollisionPipeline`, soft contacts inherit ``requires_grad`` from
+  the model, while rigid-contact gradients need an explicit
+  :func:`newton.eval_rigid_contact_kinematics` call that belongs in the
+  benchmark. See :ref:`Differentiable Contacts`.
 - Building one world and copying it with :meth:`ModelBuilder.replicate`, with
   meshes approximated and SDFs built before replication, means this work runs
   once rather than once per world. See :ref:`performance-multiple-worlds`.
