@@ -83,6 +83,16 @@ contact-conversion kernels use the requested mode.
    <https://github.com/google-deepmind/mujoco_warp/pull/1422>`_ and `issue
    #1925 <https://github.com/google-deepmind/mujoco_warp/issues/1925>`_.
 
+.. warning::
+
+   Deterministic mode is expensive in MuJoCo Warp 4.1. Its deterministic
+   reductions (``ATOMICS``), not the sorting, dominate the cost, and under CUDA
+   graph replay they process worst-case record buffers sized by ``njmax`` and
+   ``nconmax``. Expect steps several times to over a hundred times slower. For
+   larger models with many worlds, the record buffers can exceed device memory
+   or Warp's 32-bit array size limit. Use the mode for debugging and
+   reproducibility checks, not for training throughput.
+
 Downstream callers must account for the following boundaries:
 
 * With ``use_mujoco_contacts=False``, also construct

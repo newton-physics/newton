@@ -182,8 +182,9 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   the lifetime of a captured graph.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
-  MuJoCo Warp also sorts its contacts and constraint rows itself, which adds
-  to the cost of its deterministic reductions.
+  MuJoCo Warp also sorts its contacts and constraint rows itself, but its
+  deterministic reductions cost far more than that sorting; see
+  :ref:`mujoco-determinism`.
 
 Some combinations currently hit record-buffer limits:
 
@@ -194,6 +195,9 @@ Some combinations currently hit record-buffer limits:
   launches one thread per triangle-particle pair, so for large meshes its
   worst-case record buffer exceeds Warp's 32-bit array limit during graph
   capture. Step eagerly or pass ``enable_tri_contact=False``.
+- :class:`~solvers.SolverMuJoCo` sizes MuJoCo Warp's deterministic record
+  buffers by ``njmax``, ``nconmax``, and the world count, so larger models with
+  many worlds can exceed device memory or Warp's 32-bit array limit.
 
 In practice:
 

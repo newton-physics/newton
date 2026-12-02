@@ -4847,7 +4847,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 :class:`newton.CollisionPipeline`. Neither setting guarantees
                 bitwise equality across devices, batch sizes, or backend versions.
                 Native backends reject modes stronger than ``RUN_TO_RUN``.
-                See :ref:`mujoco-determinism` for downstream limitations.
+                Deterministic stepping is much slower and can exhaust device
+                memory for large models with many worlds; see
+                :ref:`mujoco-determinism` for its cost and downstream limitations.
             strict_capacity: If ``True``, raise a ``RuntimeError`` when the
                 Newton contact pipeline buffer *capacity*
                 (``contacts.rigid_contact_max``) exceeds MuJoCo Warp's buffer
