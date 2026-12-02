@@ -431,11 +431,17 @@ class ViewerWorkspace:
             if collision:
                 self.tree.meta[key]["world"] = self.collision.world_for(key)
             world = self.tree.world_for(key)
-            if not resource and key[0] not in ("actuator_collection", "actuator_group", "battery"):
+            if not resource and key[0] not in ("actuator_collection", "actuator_group", "power_supply"):
                 self.tree.ensure_world(world)
             if key[0] in ("particle", "tri", "edge", "tet"):
                 self.tree.deformables.reveal(self.tree, key)
-            elif key[0] in ("tendon_guide", "tendon_segment", "attachment_particle_body", "actuator_group", "battery"):
+            elif key[0] in (
+                "tendon_guide",
+                "tendon_segment",
+                "attachment_particle_body",
+                "actuator_group",
+                "power_supply",
+            ):
                 self.tree.reveal_aux(key)
             elif self.tree.custom.frequency(key) is not None:
                 self.tree.custom.reveal(self.tree, key)
@@ -1608,7 +1614,7 @@ class ViewerWorkspace:
         ui, widgets, tree = self.gui.ui.imgui, self.widgets, self.tree
         kind, index = key
         resource = tree.resources.handles(key)
-        if kind not in ("root", "group", "actuator_collection", "actuator_group", "battery") and not resource:
+        if kind not in ("root", "group", "actuator_collection", "actuator_group", "power_supply") and not resource:
             tree.ensure_world(tree.world_for(key))
         ui.push_id(f"{kind}:{index}")
         ui.table_next_row()
@@ -1670,7 +1676,7 @@ class ViewerWorkspace:
             "attachment_particle_body": "joint_fixed",
             "actuator_collection": "folder",
             "actuator_group": "custom",
-            "battery": "custom",
+            "power_supply": "custom",
         }.get(kind, kind)
         custom = (
             kind
@@ -1687,7 +1693,7 @@ class ViewerWorkspace:
                 "attachment_particle_body",
                 "actuator_collection",
                 "actuator_group",
-                "battery",
+                "power_supply",
             )
             or kind.startswith("attribute:")
             or tree.custom.frequency(key) is not None
@@ -1839,9 +1845,9 @@ class ViewerWorkspace:
             "attachment_group": "Particle-body attachments",
             "attachment_page": "Particle-body attachments",
             "attachment_particle_body": "Particle-body attachment",
-            "actuator_collection": "Actuators and batteries",
+            "actuator_collection": "Actuators and power supplies",
             "actuator_group": "Actuator group",
-            "battery": "Battery group",
+            "power_supply": "Power supply group",
             "contact": "Rigid contact",
             "soft_contact": "Soft-rigid contact",
             "collision_pair": "Candidate shape pair",

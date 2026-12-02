@@ -496,7 +496,7 @@ class TestViewerUI(unittest.TestCase):
 
     def test_workspace_panels_draw_across_selection_kinds(self) -> None:
         """Render PropertyInspector, ViewportControls, CollisionInspector, and Environment in ImGui without errors."""
-        from newton.actuators import BatteryConstantResistance, DriveOutputSpace, DrivePD, MotorDC  # noqa: PLC0415
+        from newton.actuators import DriveOutputSpace, DrivePD, MotorDC, PowerSupplyDCSource  # noqa: PLC0415
 
         ui = self.ui.imgui
         builder = newton.ModelBuilder()
@@ -563,14 +563,13 @@ class TestViewerUI(unittest.TestCase):
             kp=10.0,
             kd=1.0,
             output_space=DriveOutputSpace.DUTY,
-            motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "supply_from_battery": True}),
+            motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "use_power_supply": True}),
         )
-        builder.add_battery(
-            BatteryConstantResistance,
+        builder.add_power_supply(
+            PowerSupplyDCSource,
             actuators=[act_idx],
             nominal_voltage=24.0,
             resistance=0.1,
-            min_voltage=18.0,
         )
         model = builder.finalize(device="cpu")
         state = model.state()
@@ -637,7 +636,7 @@ class TestViewerUI(unittest.TestCase):
             ("attachment_particle_body", 0),
             ("actuator_collection", 0),
             ("actuator_group", 0),
-            ("battery", 0),
+            ("power_supply", 0),
         )
         for key in selections:
             with self.subTest(selection=key):
