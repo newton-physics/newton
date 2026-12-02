@@ -432,9 +432,9 @@ class PADMMState:
             flag that indicates whether the solver should terminate.
             Its value is initialized to ``num_worlds`` at the beginning of each
             solve, and decremented by one for each world that has converged.
+            Shape of ``(1,)``.
         active_dim: The per-world dimension passed to direct linear solves, zero once the world converged.
             Shape of ``(num_worlds,)``.
-            Shape of ``(1,)``.
         s: The De Saxce correction velocities `s = Gamma(v_plus)`.
             Shape of ``(sum_of_max_total_cts,)``.
         v: The total bias velocity vector serving as the right-hand-side of the PADMM linear system.
