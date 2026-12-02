@@ -209,11 +209,6 @@ def assert_states_close_masked(
     kin_cts_offset = np.array(
         [*model.info.joint_kinematic_cts_offset.numpy(), model.size.sum_of_num_kinematic_joint_cts]
     )
-    dyn_cts_offset = np.array([*model.info.joint_dynamic_cts_offset.numpy(), model.size.sum_of_num_dynamic_joint_cts])
-    friction_cts_offset = np.array(
-        [*model.info.joint_friction_cts_offset.numpy(), model.size.sum_of_num_friction_joint_cts]
-    )
-    effort_cts_offset = np.array([*model.info.joint_effort_cts_offset.numpy(), model.size.sum_of_num_effort_joint_cts])
     world_mask_np = world_mask.numpy()
 
     # List state attributes to compare
@@ -231,14 +226,8 @@ def assert_states_close_masked(
         dof_attributes.append("dq_j")
     if forces:
         body_attributes.extend(["w_i", "w_i_e"])
-        cts_attributes.extend(
-            [
-                ("lambda_kin_j", kin_cts_offset),
-                ("lambda_dyn_j", dyn_cts_offset),
-                ("lambda_f_j", friction_cts_offset),
-                ("lambda_tau_j", effort_cts_offset),
-            ]
-        )
+        dof_attributes.extend(["lambda_dyn_j", "lambda_f_j", "lambda_tau_j"])
+        cts_attributes.append(("lambda_kin_j", kin_cts_offset))
 
     for wid in range(model.size.num_worlds):
         # Select reference state based on world mask

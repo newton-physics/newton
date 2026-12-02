@@ -20,6 +20,7 @@ Runs:
 """
 
 import enum
+import logging
 import time
 
 import numpy as np
@@ -28,6 +29,8 @@ import warp as wp
 import newton
 import newton.examples
 import newton.ik as ik
+
+logger = logging.getLogger(__name__)
 
 
 class TaskType(enum.IntEnum):
@@ -320,9 +323,13 @@ class Example:
 
         tock = time.perf_counter()
         if self.verbose and self.episode_steps > 0:
-            print(f"Step {self.episode_steps} time: {tock - self.start_time:.2f}, sim time: {self.sim_time:.2f}")
-            print(f"RT factor: {self.world_count * self.sim_time / (tock - self.start_time):.2f}")
-            print("_" * 100)
+            logger.info(
+                "Step %s time: %.2f, sim time: %.2f\nRT factor: %.2f",
+                self.episode_steps,
+                tock - self.start_time,
+                self.sim_time,
+                self.world_count * self.sim_time / (tock - self.start_time),
+            )
 
         self.episode_steps += 1
 
@@ -701,7 +708,7 @@ class Example:
         if success_rate < 0.7:
             raise ValueError(f"World success rate is {success_rate}, expected 0.7 or higher")
         else:
-            print(f"World success rate: {success_rate}")
+            logger.info("World success rate: %s", success_rate)
 
     @staticmethod
     def create_parser():

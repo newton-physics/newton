@@ -19,6 +19,8 @@ Runs:
 - `python -m newton.examples diffsim_cloth`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -26,6 +28,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -158,10 +162,17 @@ class Example:
         x = self.states[0].particle_qd
 
         if self.verbose:
-            print(f"Train iter: {self.train_iter} Loss: {self.loss}")
             x_np = x.flatten().numpy()
             x_grad_np = x.grad.flatten().numpy()
-            print(f"    x_min: {x_np.min()} x_max: {x_np.max()} g_min: {x_grad_np.min()} g_max: {x_grad_np.max()}")
+            logger.info(
+                "Train iter: %s Loss: %s\n    x_min: %s x_max: %s g_min: %s g_max: %s",
+                self.train_iter,
+                str(self.loss),  # formatted now: a buffering handler would see a later iteration's loss
+                x_np.min(),
+                x_np.max(),
+                x_grad_np.min(),
+                x_grad_np.max(),
+            )
 
         # gradient descent step
         wp.launch(step_kernel, dim=len(x), inputs=[x, x.grad, self.train_rate])

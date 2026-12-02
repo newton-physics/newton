@@ -300,10 +300,11 @@ assert it, for example with :meth:`~unittest.TestCase.assertWarns`.
 Logging
 -------
 
-Library code reports diagnostics, progress, and results through
+Library code and examples report diagnostics, progress, and results through
 :mod:`logging`, never with ``print()``; Ruff rejects ``print()`` in
-``newton/_src`` except where marked ``# noqa: T201``, such as in Warp kernels.
-Declare one logger per module and use it for every message:
+``newton/_src`` and ``newton/examples`` except where marked ``# noqa: T201``,
+such as in Warp kernels. Declare one logger per module and use it for every
+message:
 
 .. code-block:: python
 
@@ -330,6 +331,10 @@ Until the application configures logging, the ``newton`` logger prints
 for output a user would otherwise miss and use ``DEBUG`` for everything else.
 Once the application installs any handler, such as with
 :func:`logging.basicConfig`, Newton records go only to that handler.
+
+An example run as a script logs through the ``__main__`` logger, which is
+outside the ``newton`` logger tree. ``newton.examples.init()`` prints its
+records the same way, so an example needs no logging setup of its own.
 
 When writing a message:
 
