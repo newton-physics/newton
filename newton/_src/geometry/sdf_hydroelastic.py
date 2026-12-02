@@ -42,7 +42,7 @@ from newton._src.core.types import MAXVAL, Devicelike
 from ..exceptions import NewtonWarning
 from ..sim.builder import ShapeFlags
 from ..sim.model import Model
-from ..sim.shape_contact_pairs import _shape_contact_pairs_for_mask
+from ..sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology, _shape_contact_pairs_for_mask
 from .collision_core import sat_box_intersection
 from .contact_data import ContactData
 from .contact_reduction import get_slot
@@ -819,7 +819,12 @@ class HydroelasticSDF:
         if np.count_nonzero(is_hydroelastic) < 2:
             return None
 
-        hydroelastic_pairs = _shape_contact_pairs_for_mask(model, is_hydroelastic, shape_pairs=shape_pairs_filtered)
+        if shape_pairs_filtered is None:
+            # NXN and SAP do not read model.shape_contact_pairs, so size from the pairs
+            # they can emit. An assigned array must not shrink the buffer.
+            hydroelastic_pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydroelastic)
+        else:
+            hydroelastic_pairs = _shape_contact_pairs_for_mask(model, is_hydroelastic, shape_pairs=shape_pairs_filtered)
         num_hydroelastic_pairs = len(hydroelastic_pairs)
 
         if num_hydroelastic_pairs == 0:
