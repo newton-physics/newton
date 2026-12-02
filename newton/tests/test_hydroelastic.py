@@ -8,6 +8,7 @@ from enum import Enum
 
 import numpy as np
 import warp as wp
+from warp.geometry import IsoSurfaceMarchingCubes
 
 import newton
 from newton._src.geometry.contact_reduction_hydroelastic import (
@@ -27,7 +28,7 @@ from newton._src.geometry.sdf_hydroelastic import (
     unpack_hydro_voxel_coords,
     vec8f,
 )
-from newton._src.geometry.sdf_mc import _get_marching_cubes_class, get_triangle_fraction
+from newton._src.geometry.sdf_mc import get_triangle_fraction
 from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
 from newton.geometry import HydroelasticSDF
 from newton.tests.unittest_utils import (
@@ -228,7 +229,7 @@ def test_mc_corner_offsets_match_canonical(test, device):
     """Verify canonical marching-cubes corner offsets."""
     offsets = wp.empty(8, dtype=wp.vec3i, device=device)
     wp.launch(_test_mc_corner_offsets, dim=8, inputs=[offsets], device=device)
-    expected = np.asarray(_get_marching_cubes_class().CUBE_CORNER_OFFSETS, dtype=np.int32)
+    expected = np.asarray(IsoSurfaceMarchingCubes.CUBE_CORNER_OFFSETS, dtype=np.int32)
     np.testing.assert_array_equal(offsets.numpy(), expected)
 
 
@@ -751,6 +752,79 @@ def test_stacked_primitive_cubes_hydroelastic_no_reduction(test, device, solver_
         position_threshold_factor=0.50,
         substeps=20,
     )
+
+
+def test_broad_phase_sizing_ignores_authored_pairs(test, device):
+    """Size the hydroelastic pair buffer from the pairs the active broad phase emits.
+
+    NXN and SAP do not read ``model.shape_contact_pairs``, so an array assigned after
+    finalize must not shrink their pair buffer. Explicit mode still honors the array.
+
+    Args:
+        test: Unittest-style assertion helper.
+        device: Warp device under test.
+    """
+
+    def build_row(filter_last_pair=False):
+        """Three hydroelastic boxes in a row; neighbours overlap."""
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(
+            is_hydroelastic=True,
+            kh=1e8,
+            gap=0.0,
+            margin=0.0,
+            sdf_target_voxel_size=0.002,
+            sdf_narrow_band_range=(-0.01, 0.01),
+        )
+        for i in range(3):
+            body = builder.add_body(xform=wp.transform(wp.vec3(i * 0.015, 0, 0)))
+            builder.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01, cfg=cfg)
+        if filter_last_pair:
+            builder.add_shape_collision_filter_pair(1, 2)
+        return builder.finalize(device=device)
+
+    def routed_pairs(model, mode, capacity=None):
+        # rigid_contact_max is explicit: its automatic estimate still follows the assigned array.
+        pipeline = newton.CollisionPipeline(model, broad_phase=mode, rigid_contact_max=1000, max_triangle_pairs=100)
+        if capacity is not None:
+            test.assertEqual(pipeline.hydroelastic_sdf.max_num_shape_pairs, capacity)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
+        narrow = pipeline.narrow_phase
+        count = int(narrow.shape_pairs_sdf_sdf_count.numpy()[0])
+        test.assertLessEqual(count, pipeline.hydroelastic_sdf.max_num_shape_pairs)
+        hydro = set(map(tuple, np.sort(narrow.shape_pairs_sdf_sdf.numpy()[:count], axis=1).tolist()))
+        n = int(contacts.rigid_contact_count.numpy()[0])
+        shapes = np.sort(
+            np.column_stack((contacts.rigid_contact_shape0.numpy()[:n], contacts.rigid_contact_shape1.numpy()[:n])),
+            axis=1,
+        )
+        test.assertEqual(set(map(tuple, shapes.tolist())), hydro)
+        return hydro
+
+    neighbours = {(0, 1), (1, 2)}
+    first_pair = wp.array([[0, 1]], dtype=wp.vec2i, device=device)
+
+    # Finalized topology, no array assigned: a slot for each of the three possible pairs.
+    model = build_row()
+    test.assertEqual(routed_pairs(model, "sap", capacity=3), neighbours)
+
+    # Assigned array: the topology is rebuilt from the model for NXN and SAP.
+    model.shape_contact_pairs = first_pair
+    test.assertEqual(routed_pairs(model, "explicit", capacity=1), {(0, 1)})
+    for mode in ("nxn", "sap"):
+        with test.subTest(mode=mode):
+            test.assertEqual(routed_pairs(model, mode, capacity=3), neighbours)
+
+    # The speculative-contact check sees the same pairs.
+    model.shape_contact_pairs = None
+    with test.assertRaises(NotImplementedError):
+        newton.CollisionPipeline(model, broad_phase="nxn", speculative_contact_gap_max=0.01)
+
+    # The rebuilt topology honors collision filter pairs.
+    filtered = build_row(filter_last_pair=True)
+    filtered.shape_contact_pairs = first_pair
+    test.assertEqual(routed_pairs(filtered, "sap", capacity=2), {(0, 1)})
 
 
 def test_buffer_fraction_no_crash(test, device):
@@ -3782,6 +3856,13 @@ def test_hydroelastic_traversal_buffers_have_headroom(test, device):
     test.assertEqual(reducer.contact_nbin_entry.shape[0], 0)
 
 
+add_function_test(
+    TestHydroelastic,
+    "test_broad_phase_sizing_ignores_authored_pairs",
+    test_broad_phase_sizing_ignores_authored_pairs,
+    devices=cuda_devices,
+    check_output=False,
+)
 add_function_test(
     TestHydroelastic,
     "test_hydroelastic_traversal_buffers_have_headroom",

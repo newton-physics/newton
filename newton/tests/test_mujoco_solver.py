@@ -1429,6 +1429,170 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
 
 
 @requires(*MUJOCO_MODULES)
+class TestMuJoCoDegenerateJointLimits(unittest.TestCase):
+    def _make_model(self, *, device="cpu", world_count=1, direct_actuator=False, site_actuator=False, **axis_kwargs):
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(template)
+        body = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        axis = newton.ModelBuilder.JointDofConfig(**axis_kwargs)
+        joint = template.add_joint_d6(-1, body, linear_axes=[axis], angular_axes=[axis], label="d6")
+        template.add_articulation([joint])
+        if direct_actuator:
+            template.add_custom_values(
+                **{
+                    "mujoco:actuator_trnid": wp.vec2i(0, -1),
+                    "mujoco:ctrl_source": int(SolverMuJoCo.CtrlSource.CTRL_DIRECT),
+                }
+            )
+        if site_actuator:
+            site = template.add_site(body, label="tip")
+            template.add_custom_values(
+                **{
+                    "mujoco:actuator_trnid": wp.vec2i(site, -1),
+                    "mujoco:actuator_trntype": int(SolverMuJoCo.TrnType.SITE),
+                    "mujoco:actuator_gear": wp.spatial_vector(1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                }
+            )
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.replicate(template, world_count)
+        return builder.finalize(device=device)
+
+    def _backends(self):
+        yield "cpu", True
+        yield "cuda:0" if wp.is_cuda_available() else "cpu", False
+
+    def test_equal_joint_limits(self):
+        """Restore equal slide and hinge limits and resist forces in both directions."""
+        for device, use_cpu in self._backends():
+            with self.subTest(device=device, use_cpu=use_cpu):
+                model = self._make_model(
+                    device=device, limit_lower=0.25, limit_upper=0.25, limit_ke=1.0e4, limit_kd=200.0
+                )
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu)
+                np.testing.assert_array_equal(model.joint_limit_lower.numpy(), [0.25, 0.25])
+                np.testing.assert_array_equal(model.joint_limit_upper.numpy(), [0.25, 0.25])
+                np.testing.assert_array_equal(solver.mjw_model.jnt_range.numpy()[0], np.full((2, 2), 0.25))
+                np.testing.assert_array_equal(solver.mj_model.jnt_range, np.full((2, 2), 0.25))
+                model.joint_q.fill_(0.25)
+                state, next_state = model.state(), model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                control = model.control()
+                for force in (1.0, -1.0):
+                    control.joint_f.fill_(force)
+                    for _ in range(20):
+                        solver.step(state, next_state, control, None, 0.002)
+                        state, next_state = next_state, state
+                    np.testing.assert_allclose(state.joint_q.numpy(), [0.25, 0.25], atol=1e-3)
+
+    def test_equal_joint_limits_mjcf_export(self):
+        """Export a narrow range around equal limits with a reference offset."""
+        import mujoco
+
+        # MJCF stores six significant digits, so the saved range must stay open above magnitude 1.
+        model = self._make_model(limit_lower=1.0, limit_upper=1.0)
+        model.mujoco.dof_ref.fill_(0.5)
+        with tempfile.TemporaryDirectory() as tmp:
+            filename = os.path.join(tmp, "model.xml")
+            with self.assertWarnsRegex(NewtonWarning, r"d6.*equal.*limits"):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+            np.testing.assert_allclose(solver.mj_model.jnt_range, np.full((2, 2), 1.5), atol=1e-7)
+            saved = mujoco.MjModel.from_xml_path(filename)
+            self.assertTrue(np.all(saved.jnt_range[:, 0] < 1.5))
+            self.assertTrue(np.all(saved.jnt_range[:, 1] > 1.5))
+            np.testing.assert_allclose(saved.jnt_range, np.full((2, 2), 1.5), atol=1e-4)
+
+    def test_zero_drive_force(self):
+        """Suppress both actuators at zero effort and allow runtime effort updates."""
+        for device, use_cpu in self._backends():
+            with self.subTest(device=device, use_cpu=use_cpu):
+                model = self._make_model(
+                    device=device,
+                    effort_limit=0.0,
+                    actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+                    target_ke=100.0,
+                    target_kd=10.0,
+                )
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu)
+                np.testing.assert_array_equal(solver.mj_model.jnt_actfrcrange, np.zeros((2, 2)))
+                state, next_state = model.state(), model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                control = model.control()
+                control.joint_target_q.fill_(1.0)
+                control.joint_target_qd.fill_(1.0)
+                for _ in range(10):
+                    solver.step(state, next_state, control, None, 0.002)
+                    state, next_state = next_state, state
+                np.testing.assert_array_equal(state.joint_q.numpy(), [0.0, 0.0])
+                np.testing.assert_array_equal(state.joint_qd.numpy(), [0.0, 0.0])
+
+                model.joint_effort_limit.fill_(2.0)
+                solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                solver.step(state, next_state, control, None, 0.002)
+                self.assertTrue(np.all(next_state.joint_qd.numpy() > 0.0))
+
+                model.joint_effort_limit.zero_()
+                solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                solver.step(next_state, state, control, None, 0.002)
+                np.testing.assert_allclose(state.joint_qd.numpy(), next_state.joint_qd.numpy(), atol=1e-7)
+
+    def test_zero_drive_force_mjcf_export(self):
+        """Allow passive zero-effort axes in MJCF, but reject zero-force actuators."""
+        import mujoco
+
+        model = self._make_model(effort_limit=0.0)
+        model.joint_target_mode.assign([newton.JointTargetMode.NONE, newton.JointTargetMode.EFFORT])
+        with tempfile.TemporaryDirectory() as tmp:
+            filename = os.path.join(tmp, "model.xml")
+            SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+            saved = mujoco.MjModel.from_xml_path(filename)
+            self.assertEqual(saved.nu, 0)
+            np.testing.assert_array_equal(saved.jnt_actfrclimited, [False, False])
+            os.unlink(filename)
+
+            model.joint_target_mode.fill_(int(newton.JointTargetMode.POSITION_VELOCITY))
+            with self.assertRaisesRegex(ValueError, r"d6.*joint_effort_limit=0.*save_to_mjcf"):
+                SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+            self.assertFalse(os.path.exists(filename))
+
+            for actuator in ("direct_actuator", "site_actuator"):
+                model = self._make_model(effort_limit=0.0, **{actuator: True})
+                model.joint_target_mode.fill_(int(newton.JointTargetMode.NONE))
+                with self.assertRaisesRegex(ValueError, r"d6.*joint_effort_limit=0.*save_to_mjcf"):
+                    SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+                self.assertFalse(os.path.exists(filename))
+
+            # The clamp also limits actuator-side gravity compensation once any actuator exists.
+            model = self._make_model(effort_limit=0.0, direct_actuator=True)
+            model.joint_target_mode.fill_(int(newton.JointTargetMode.NONE))
+            model.mujoco.actuator_trnid.assign([wp.vec2i(1, -1)])
+            model.joint_effort_limit.assign([0.0, 1.0])
+            model.mujoco.gravcomp.fill_(1.0)
+            model.mujoco.jnt_actgravcomp.assign([True, False])
+            with self.assertRaisesRegex(ValueError, r"d6.*axis 0.*joint_effort_limit=0.*save_to_mjcf"):
+                SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=filename)
+            self.assertFalse(os.path.exists(filename))
+
+    def test_invalid_joint_limits_per_world(self):
+        """Identify invalid scalar limits in both template and non-template worlds."""
+        model = self._make_model(world_count=2, limit_lower=-1.0, limit_upper=1.0)
+        model.joint_label[:] = ["first", "second"]
+        for world in range(2):
+            for attribute, axis, value, error in (
+                ("joint_limit_lower", 0, 2.0, "limit_lower.*limit_upper"),
+                ("joint_effort_limit", 1, -1.0, "effort_limit.*-1"),
+            ):
+                with self.subTest(world=world, attribute=attribute):
+                    array = getattr(model, attribute)
+                    original = array.numpy().copy()
+                    invalid = original.copy()
+                    invalid[2 * world + axis] = value
+                    array.assign(invalid)
+                    with self.assertRaisesRegex(ValueError, rf"{model.joint_label[world]}.*axis {axis}.*{error}"):
+                        SolverMuJoCo(model)
+                    array.assign(original)
+
+
+@requires(*MUJOCO_MODULES)
 class TestMuJoCoSolverJointProperties(unittest.TestCase):
     def test_joint_properties_conversion_and_updates(self):
         """Convert joint attributes and update drive properties, limit gains, and ranges."""
@@ -4123,7 +4287,9 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
             for local_idx, shape_idx in enumerate(world_shape_indices):
                 initial_solmix[shape_idx] = 0.4 + local_idx * 0.2 + world_idx * 0.05
         model.mujoco.geom_solmix.assign(wp.array(initial_solmix, dtype=wp.float32, device=model.device))
-        solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
+        # MuJoCo 4.1 removed per-geom solmix, so non-default values only warn.
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "geom_solmix"):
+            solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
         np.testing.assert_array_equal(model.mujoco.geom_group.numpy(), [1, 3, 1, 3])
         np.testing.assert_array_equal(model.mujoco.geom_priority.numpy(), [1, 0, 1, 0])
         np.testing.assert_array_equal(solver.mjw_model.geom_group.numpy(), [1, 3])
@@ -4151,29 +4317,6 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
                             places=5,
                             msg=f"Initial geom_solimp[{i}] mismatch for shape {shape_idx} in world {world_idx}, geom {geom_idx}",
                         )
-            self.assertGreater(tested_count, 0, "Should have tested at least one shape")
-
-        with self.subTest(property="solmix", phase="conversion"):
-            to_newton_shape_index = solver.mjc_geom_to_newton_shape.numpy()
-            num_geoms = solver.mj_model.ngeom
-            geom_solmix = solver.mjw_model.geom_solmix.numpy()
-            tested_count = 0
-            for world_idx in range(model.world_count):
-                for geom_idx in range(num_geoms):
-                    shape_idx = to_newton_shape_index[world_idx, geom_idx]
-                    if shape_idx < 0:
-                        continue
-
-                    tested_count += 1
-                    expected_solmix = initial_solmix[shape_idx]
-                    actual_solmix = geom_solmix[world_idx, geom_idx]
-
-                    self.assertAlmostEqual(
-                        float(actual_solmix),
-                        expected_solmix,
-                        places=5,
-                        msg=f"Initial geom_solmix mismatch for shape {shape_idx} in world {world_idx}, geom {geom_idx}",
-                    )
             self.assertGreater(tested_count, 0, "Should have tested at least one shape")
 
         with self.subTest(property="solimp", phase="update"):
@@ -4207,31 +4350,6 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
                             places=5,
                             msg=f"Updated geom_solimp[{i}] mismatch for shape {shape_idx} in world {world_idx}",
                         )
-
-        with self.subTest(property="solmix", phase="update"):
-            updated_solmix = np.zeros(model.shape_count, dtype=np.float32)
-            for world_idx in range(model.world_count):
-                world_shape_indices = np.where(shape_world == world_idx)[0]
-                for local_idx, shape_idx in enumerate(world_shape_indices):
-                    updated_solmix[shape_idx] = 0.7 + local_idx * 0.03 + world_idx * 0.06
-            model.mujoco.geom_solmix.assign(wp.array(updated_solmix, dtype=wp.float32, device=model.device))
-            solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
-            updated_geom_solmix = solver.mjw_model.geom_solmix.numpy()
-            for world_idx in range(model.world_count):
-                for geom_idx in range(num_geoms):
-                    shape_idx = to_newton_shape_index[world_idx, geom_idx]
-                    if shape_idx < 0:
-                        continue
-
-                    expected_solmix = updated_solmix[shape_idx]
-                    actual_solmix = updated_geom_solmix[world_idx, geom_idx]
-
-                    self.assertAlmostEqual(
-                        float(actual_solmix),
-                        expected_solmix,
-                        places=5,
-                        msg=f"Updated geom_solmix mismatch for shape {shape_idx} in world {world_idx}",
-                    )
 
     @requires(*MUJOCO_MODULES)
     def test_geom_margin_and_gap_from_shape_properties(self):
@@ -5861,17 +5979,12 @@ class TestMuJoCoSolverContactKf(unittest.TestCase):
     def test_kf_sets_contact_solreffriction(self):
         """Verify positive kf sets the mixed contact solreffriction."""
         model, solver = self._make_sphere_scene(kf_sphere=800.0, kf_plane=200.0)
-        contact_owners = []
-        for solmix in ((1.0, 1.0), (5e-16, 0.0)):
-            with self.subTest(solmix=solmix):
-                solver.mjw_model.geom_solmix.assign(np.array([solmix], dtype=np.float32))
-                nacon, contact_owner, _ = self._step_and_read_solreffriction(model, solver)
-                contact_owners.append(contact_owner)
-                solreffriction = solver.mjw_data.contact.solreffriction.numpy()[:nacon]
-                expected = self._expected_solreffriction(solver, nacon, kf_pair=500.0)
-                for i in range(nacon):
-                    self.assertAlmostEqual(float(solreffriction[i][0]) / expected[i], 1.0, places=5)
-                    self.assertEqual(float(solreffriction[i][1]), 1.0)
+        nacon, _, _ = self._step_and_read_solreffriction(model, solver)
+        solreffriction = solver.mjw_data.contact.solreffriction.numpy()[:nacon]
+        expected = self._expected_solreffriction(solver, nacon, kf_pair=500.0)
+        for i in range(nacon):
+            self.assertAlmostEqual(float(solreffriction[i][0]) / expected[i], 1.0, places=5)
+            self.assertEqual(float(solreffriction[i][1]), 1.0)
 
     def test_kf_zero_mixes_with_positive_value(self):
         """Verify zero kf participates in the usual contact-material mixing."""
@@ -7205,6 +7318,41 @@ class TestMuJoCoConversion(unittest.TestCase):
         self.assertEqual(solver.mj_model.geom_type[0], mujoco.mjtGeom.mjGEOM_MESH)
         self.assertEqual(solver.mjw_model.geom_type.numpy()[0], mujoco.mjtGeom.mjGEOM_MESH)
 
+    def test_inertia_rounded_past_triangle_inequality_compiles(self):
+        """Export principal moments that miss A + B >= C by float32 rounding, which Newton accepts."""
+        a, b = np.float32(12.814079), np.float32(32.290901)
+        eps = np.finfo(np.float32).eps
+        # A plate, C = A + B, where float32 rounds C one step up.
+        plate = np.diag([a, b, np.nextafter(a + b, np.float32(np.inf))])
+        # Off-diagonal terms that differ by one float32 step. Newton checks their average and keeps the tensor.
+        # MuJoCo reads only the upper term, so its moments miss A + B >= C.
+        skewed = np.array([[2.0, 1.0 + eps, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.float32)
+        # The plate in random axes, so it exports as fullinertia. A fixed seed keeps the test repeatable.
+        rotation = np.linalg.qr(np.random.default_rng(3).normal(size=(3, 3)))[0]
+        rotated = (rotation @ plate.astype(np.float64) @ rotation.T).astype(np.float32)
+        # A plate tilted about x with exact moments 150 + 196 = 346. numpy finds no excess, but mju_eig3 does.
+        tilted = np.array([[150.0, 0.0, 0.0], [0.0, 292.0, -72.0], [0.0, -72.0, 250.0]], dtype=np.float32)
+        for inertia in (plate, skewed, rotated, tilted):
+            with self.subTest(inertia=inertia.tolist()):
+                builder = newton.ModelBuilder()
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(inertia))
+                builder.add_articulation([builder.add_joint_free(body)])
+
+                solver = SolverMuJoCo(builder.finalize(device="cpu"))
+
+                np.testing.assert_allclose(
+                    np.sort(solver.mj_model.body_inertia[1]),
+                    np.linalg.eigvalsh(inertia.astype(np.float64), UPLO="U"),
+                    rtol=1.0e-6,
+                )
+
+        # A negative moment within the same distance of the boundary still fails to compile.
+        builder = newton.ModelBuilder()
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([1.0, 1.0, -1.0e-9])))
+        builder.add_articulation([builder.add_joint_free(body)])
+        with self.assertRaisesRegex(ValueError, "mjMINVAL"):
+            SolverMuJoCo(builder.finalize(device="cpu", skip_validation_inertia=True))
+
     def test_cone_runtime_resize_is_rejected(self):
         """Reject cone resizing because its MuJoCo mesh is compiled during construction."""
         for use_mujoco_cpu in (False, True):
@@ -7856,11 +8004,12 @@ class TestMuJoCoConversion(unittest.TestCase):
             atol=1.0e-6,
             rtol=0.0,
         )
-        geom_quat_wxyz = solver.mjw_model.geom_quat.numpy()[:, 0]
-        expected_xmat = np.stack(
-            [np.asarray(wp.quat_to_matrix(wp.quat(q[1], q[2], q[3], q[0]))).reshape(3, 3) for q in geom_quat_wxyz]
+        np.testing.assert_allclose(
+            solver.mjw_data.geom_xquat.numpy()[:, 0],
+            solver.mjw_model.geom_quat.numpy()[:, 0],
+            atol=1.0e-6,
+            rtol=0.0,
         )
-        np.testing.assert_allclose(solver.mjw_data.geom_xmat.numpy()[:, 0], expected_xmat, atol=1.0e-6, rtol=0.0)
 
         state_0 = model.state()
         state_1 = model.state()
@@ -10242,8 +10391,8 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                     SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
 
 
-class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
-    """Declared update flags of the model attributes SolverMuJoCo consumes."""
+class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
+    """Declared notify flags of the model attributes SolverMuJoCo consumes."""
 
     MJCF = """<mujoco>
       <worldbody>
@@ -10300,7 +10449,7 @@ class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
       </actuator>
     </mujoco>"""
 
-    # Attributes with update flags that SolverMuJoCo does not read.
+    # Attributes with notify flags that SolverMuJoCo does not read.
     NOT_CONSUMED = frozenset(
         {
             # Derived by MuJoCo from body_mass and body_inertia.
@@ -10318,8 +10467,11 @@ class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
             "shape_material_kh",
             "shape_material_mu_static",
             "shape_material_restitution",
+            # Deprecated; MuJoCo 4.1 removed per-geom solmix.
+            "mujoco:geom_solmix",
             # Particles, particle-body attachments, and Newton tendons are not converted.
             "particle_mass",
+            "particle_inv_mass",
             "particle_radius",
             "particle_flags",
             "attachment_particle_body_stiffness",
@@ -10384,16 +10536,16 @@ class TestMuJoCoSolverUpdateFlags(unittest.TestCase):
         names = [
             name
             for name, spec in model.attribute_specs.items()
-            if spec.update_flags and not spec.deprecated and name not in self.NOT_CONSUMED | self.NOT_PERTURBED
+            if spec.notify_flags and not spec.deprecated and name not in self.NOT_CONSUMED | self.NOT_PERTURBED
         ]
         self.assertGreater(len(names), 60)
         for name in names:
             with self.subTest(attribute=name):
-                flags = model.get_attribute_update_flags(name)
+                flags = model.get_attribute_notify_flags(name)
                 if name in self.MODES:
                     mode_name, mode = self.MODES[name]
                     self._array(model, mode_name).fill_(mode)
-                    solver.notify_model_changed(model.get_attribute_update_flags(mode_name))
+                    solver.notify_model_changed(model.get_attribute_notify_flags(mode_name))
                 array = self._array(model, name)
                 self.assertGreater(array.size, 0, "extend the test model to cover this attribute")
                 # Refresh what earlier edits left stale, so only this edit can change the solver.
@@ -15401,7 +15553,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
     def test_force_space_contact_solref_heterogeneous_mix(self):
         """Heterogeneous ke/kd: the override must blend per-shape values via ``contact_params`` ``mix``.
 
-        ``mix`` reproduces MuJoCo's solmix/priority weighting, so the
+        ``mix`` reproduces MuJoCo's priority weighting, so the
         force-space override has to reuse it; otherwise heterogeneous
         materials would combine inconsistently with friction/solimp.
         """
@@ -15426,8 +15578,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self._run_to_first_contact(model, solver)
 
         actual_solref = solver.mjw_data.contact.solref.numpy()[0]
-        # Per MuJoCo's solmix rule with equal priority and unit solmix on both
-        # shapes, ``mix == 0.5`` exactly. Recover the mixed ke/kd, then assert
+        # MuJoCo averages the parameters of equal-priority shapes, so
+        # ``mix == 0.5`` exactly. Recover the mixed ke/kd, then assert
         # ``contact.solref`` equals the ``convert_solref`` conversion of the
         # blended pair.
         mix_ke = 0.5 * ke_a + 0.5 * ke_b
@@ -15444,6 +15596,28 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         lo, hi = sorted((ref_a, ref_b))
         self.assertGreater(float(actual_solref[0]), lo)
         self.assertLess(float(actual_solref[0]), hi)
+
+    def test_priority_selects_direct_contact_solref(self):
+        """The higher-priority shape's direct-format solref wins, as in MuJoCo Warp.
+
+        Only equal priorities fall back to the component-wise minimum of two
+        direct-format references.
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize()
+        model.mujoco.solref_mode.fill_(SOLREF_MODE_RAW)
+        plane_solref, box_solref = (-1000.0, -10.0), (-5000.0, -50.0)
+        model.mujoco.solref.assign(np.array([plane_solref, box_solref], dtype=np.float32))
+        model.mujoco.geom_priority.assign(np.array([1, 0], dtype=np.int32))
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20)
+        self._run_to_first_contact(model, solver)
+
+        nacon = int(solver.mjw_data.nacon.numpy()[0])
+        np.testing.assert_allclose(solver.mjw_data.contact.solref.numpy()[:nacon], [plane_solref] * nacon)
 
     def test_mjcf_default_mode_preserved(self):
         """Unauthored MJCF geoms stay in ``SOLREF_MODE_MJCF_DEFAULT``.

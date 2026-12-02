@@ -1683,10 +1683,8 @@ def solve_joint_mimics(
     offset = coeffs[0]
     multiplier = coeffs[1]
 
-    for component in range(6):
-        if component >= coordinate_count:
-            continue
-
+    # A dynamic bound keeps Warp from unrolling this large body and its adjoint.
+    for component in range(coordinate_count):
         follower_q, follower_parent_gradient, follower_child_gradient = eval_joint_mimic_coordinate(
             follower,
             component,

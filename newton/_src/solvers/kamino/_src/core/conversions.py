@@ -46,6 +46,7 @@ from .types import mat63f, to_warp_int32_array
 
 if TYPE_CHECKING:
     from ..core.model import ModelKamino, ModelKaminoInfo
+    from .state import StateKamino
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +62,9 @@ __all__ = [
     "convert_model_joint_transforms",
     "convert_model_materials",
     "convert_rigid_bodies",
+    "gather_joint_multipliers",
     "refresh_masked_body_inertia",
+    "scatter_joint_multipliers",
     "validate_model_structural_updates",
 ]
 
@@ -1086,6 +1089,98 @@ def geometry_conversion_kernel(
 def write_coeff_kernel(a: wp.array[wp.int32], idx: int, v: int):
     """Helper kernel writing a single array coefficient"""
     a[idx] = v
+
+
+@wp.func
+def _gather_rows(
+    joint: int,
+    dof_start: int,
+    num_cts: wp.array[wp.int32],
+    cts_offset: wp.array[wp.int32],
+    cts_axis: wp.array[wp.int32],
+    dof_values: wp.array[wp.float32],
+    row_values: wp.array[wp.float32],
+):
+    row_start = cts_offset[joint]
+    for k in range(num_cts[joint]):
+        row = row_start + k
+        row_values[row] = dof_values[dof_start + cts_axis[row]]
+
+
+@wp.func
+def _scatter_rows(
+    joint: int,
+    dof_start: int,
+    num_cts: wp.array[wp.int32],
+    cts_offset: wp.array[wp.int32],
+    cts_axis: wp.array[wp.int32],
+    row_values: wp.array[wp.float32],
+    dof_values: wp.array[wp.float32],
+):
+    row_start = cts_offset[joint]
+    for k in range(num_cts[joint]):
+        row = row_start + k
+        dof_values[dof_start + cts_axis[row]] = row_values[row]
+
+
+@wp.kernel
+def _gather_joint_multipliers_kernel(
+    joint_dofs_offset: wp.array[wp.int32],
+    num_dynamic_cts: wp.array[wp.int32],
+    dynamic_cts_offset: wp.array[wp.int32],
+    dynamic_cts_axis: wp.array[wp.int32],
+    num_friction_cts: wp.array[wp.int32],
+    friction_cts_offset: wp.array[wp.int32],
+    friction_cts_axis: wp.array[wp.int32],
+    num_effort_cts: wp.array[wp.int32],
+    effort_cts_offset: wp.array[wp.int32],
+    effort_cts_axis: wp.array[wp.int32],
+    dof_dyn: wp.array[wp.float32],
+    dof_f: wp.array[wp.float32],
+    dof_tau: wp.array[wp.float32],
+    # Outputs:
+    row_dyn: wp.array[wp.float32],
+    row_f: wp.array[wp.float32],
+    row_tau: wp.array[wp.float32],
+):
+    joint = wp.tid()
+    dof_start = joint_dofs_offset[joint]
+    _gather_rows(joint, dof_start, num_dynamic_cts, dynamic_cts_offset, dynamic_cts_axis, dof_dyn, row_dyn)
+    _gather_rows(joint, dof_start, num_friction_cts, friction_cts_offset, friction_cts_axis, dof_f, row_f)
+    _gather_rows(joint, dof_start, num_effort_cts, effort_cts_offset, effort_cts_axis, dof_tau, row_tau)
+
+
+@wp.kernel
+def _scatter_joint_multipliers_kernel(
+    joint_dofs_offset: wp.array[wp.int32],
+    num_dynamic_cts: wp.array[wp.int32],
+    dynamic_cts_offset: wp.array[wp.int32],
+    dynamic_cts_axis: wp.array[wp.int32],
+    num_friction_cts: wp.array[wp.int32],
+    friction_cts_offset: wp.array[wp.int32],
+    friction_cts_axis: wp.array[wp.int32],
+    num_effort_cts: wp.array[wp.int32],
+    effort_cts_offset: wp.array[wp.int32],
+    effort_cts_axis: wp.array[wp.int32],
+    joint_num_dofs: wp.array[wp.int32],
+    row_dyn: wp.array[wp.float32],
+    row_f: wp.array[wp.float32],
+    row_tau: wp.array[wp.float32],
+    # Outputs:
+    dof_dyn: wp.array[wp.float32],
+    dof_f: wp.array[wp.float32],
+    dof_tau: wp.array[wp.float32],
+):
+    joint = wp.tid()
+    dof_start = joint_dofs_offset[joint]
+    # DoFs without a row of a given kind report zero.
+    for dof in range(dof_start, dof_start + joint_num_dofs[joint]):
+        dof_dyn[dof] = 0.0
+        dof_f[dof] = 0.0
+        dof_tau[dof] = 0.0
+    _scatter_rows(joint, dof_start, num_dynamic_cts, dynamic_cts_offset, dynamic_cts_axis, row_dyn, dof_dyn)
+    _scatter_rows(joint, dof_start, num_friction_cts, friction_cts_offset, friction_cts_axis, row_f, dof_f)
+    _scatter_rows(joint, dof_start, num_effort_cts, effort_cts_offset, effort_cts_axis, row_tau, dof_tau)
 
 
 ###
@@ -2412,4 +2507,75 @@ def convert_geometries(
         mesh_boundary_start=model._shape_mesh_boundary_start,
         voxel_resolution=model._shape_voxel_resolution,
         collision_radius=model.shape_collision_radius,
+    )
+
+
+def gather_joint_multipliers(model: ModelKamino, src: StateKamino, dst) -> None:
+    """Copy per-DoF multipliers into constraint rows.
+
+    Args:
+        model: The Kamino model that defines the constraint rows.
+        src: The state holding the per-DoF multipliers.
+        dst: A container whose ``lambda_dyn_j``, ``lambda_f_j``, and ``lambda_tau_j``
+            arrays are indexed by constraint row, such as :class:`JointsData`.
+    """
+    if model.size.sum_of_num_joints == 0:
+        return
+    wp.launch(
+        _gather_joint_multipliers_kernel,
+        dim=model.size.sum_of_num_joints,
+        inputs=[
+            model.joints.dofs_offset,
+            model.joints.num_dynamic_cts,
+            model.joints.dynamic_cts_offset,
+            model.joints.dynamic_cts_axis,
+            model.joints.num_friction_cts,
+            model.joints.friction_cts_offset,
+            model.joints.friction_cts_axis,
+            model.joints.num_effort_cts,
+            model.joints.effort_cts_offset,
+            model.joints.effort_cts_axis,
+            src.lambda_dyn_j,
+            src.lambda_f_j,
+            src.lambda_tau_j,
+        ],
+        outputs=[dst.lambda_dyn_j, dst.lambda_f_j, dst.lambda_tau_j],
+        device=model.device,
+    )
+
+
+def scatter_joint_multipliers(model: ModelKamino, src, dst: StateKamino) -> None:
+    """Copy constraint-row multipliers into per-DoF arrays.
+
+    Each joint DoF receives the multiplier of its row of each kind, or zero if it has none.
+
+    Args:
+        model: The Kamino model that defines the constraint rows.
+        src: A container whose ``lambda_dyn_j``, ``lambda_f_j``, and ``lambda_tau_j``
+            arrays are indexed by constraint row, such as :class:`JointsData`.
+        dst: The state receiving the per-DoF multipliers.
+    """
+    if model.size.sum_of_num_joints == 0:
+        return
+    wp.launch(
+        _scatter_joint_multipliers_kernel,
+        dim=model.size.sum_of_num_joints,
+        inputs=[
+            model.joints.dofs_offset,
+            model.joints.num_dynamic_cts,
+            model.joints.dynamic_cts_offset,
+            model.joints.dynamic_cts_axis,
+            model.joints.num_friction_cts,
+            model.joints.friction_cts_offset,
+            model.joints.friction_cts_axis,
+            model.joints.num_effort_cts,
+            model.joints.effort_cts_offset,
+            model.joints.effort_cts_axis,
+            model.joints.num_dofs,
+            src.lambda_dyn_j,
+            src.lambda_f_j,
+            src.lambda_tau_j,
+        ],
+        outputs=[dst.lambda_dyn_j, dst.lambda_f_j, dst.lambda_tau_j],
+        device=model.device,
     )

@@ -23,6 +23,7 @@ from ...solver import SolverBase
 from ..solver_kamino import SolverKamino
 from .core.bodies import update_body_inertias, update_body_wrenches
 from .core.control import ControlKamino
+from .core.conversions import gather_joint_multipliers, scatter_joint_multipliers
 from .core.data import DataKamino
 from .core.joints import JointCorrectionMode
 from .core.model import ModelKamino
@@ -461,13 +462,13 @@ class SolverKaminoImpl(SolverBase):
         return self._metrics
 
     @property
-    def cull_speculative_contacts(self) -> bool:
+    def cull_unreachable_contacts(self) -> bool:
         """
-        Returns whether external contacts with a positive gap are culled before the dynamics solve.
+        Returns whether the speculative contacts that cannot close their gap within the step are culled.
 
         LOX keeps them, since its contact law lets a separated contact close its gap within the step.
         """
-        return self._config.dynamics_solver != "lox" and self._config.dynamics.cull_speculative_contacts
+        return self._config.dynamics_solver != "lox" and self._config.dynamics.cull_unreachable_contacts
 
     ###
     # Configurations
@@ -948,9 +949,7 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(self._data.joints.q_j_p, state_in.q_j_p)
         wp.copy(self._data.joints.dq_j, state_in.dq_j)
         wp.copy(self._data.joints.lambda_kin_j, state_in.lambda_kin_j)
-        wp.copy(self._data.joints.lambda_dyn_j, state_in.lambda_dyn_j)
-        wp.copy(self._data.joints.lambda_f_j, state_in.lambda_f_j)
-        wp.copy(self._data.joints.lambda_tau_j, state_in.lambda_tau_j)
+        gather_joint_multipliers(self._model, state_in, self._data.joints)
         # Alias read-only control inputs
         self._data.joints.tau_j = control_in.tau_j
         self._data.joints.q_j_ref = control_in.q_j_ref
@@ -971,9 +970,7 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(state_out.q_j_p, self._data.joints.q_j_p)
         wp.copy(state_out.dq_j, self._data.joints.dq_j)
         wp.copy(state_out.lambda_kin_j, self._data.joints.lambda_kin_j)
-        wp.copy(state_out.lambda_dyn_j, self._data.joints.lambda_dyn_j)
-        wp.copy(state_out.lambda_f_j, self._data.joints.lambda_f_j)
-        wp.copy(state_out.lambda_tau_j, self._data.joints.lambda_tau_j)
+        scatter_joint_multipliers(self._model, self._data.joints, state_out)
 
     ###
     # Internals - Reset Operations
