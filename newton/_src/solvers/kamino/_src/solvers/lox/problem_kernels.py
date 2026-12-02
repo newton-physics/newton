@@ -641,11 +641,11 @@ def _load_dynamic_rows(
     sparse_jacobian_data: wp.array[vec6f],
     sparse_dof_jacobian_data: wp.array[vec6f],
     data_joints_m_j: wp.array[wp.float32],
-    data_joints_dq_b_j: wp.array[wp.float32],
+    data_joints_h_j: wp.array[wp.float32],
     dynamic_effort_index: wp.array[wp.int32],
     effort_value_index: wp.array[wp.int32],
-    data_joints_inv_m_a: wp.array[wp.float32],
-    data_joints_dq_b_a: wp.array[wp.float32],
+    data_joints_m_a: wp.array[wp.float32],
+    data_joints_h_a: wp.array[wp.float32],
     model_joints_a_j: wp.array[wp.float32],
     model_joints_k_p_j: wp.array[wp.float32],
     model_joints_dof_act_types: wp.array[wp.int32],
@@ -674,21 +674,23 @@ def _load_dynamic_rows(
         jacobian_b[row] = _load_sparse_jacobian_row(sparse_b_index[row], sparse_jacobian_data)
     source = value_index[row]
     dof = dof_index[row]
+    # NOTE: Read the inertias and momenta, since the dual problem built for the solution
+    # metrics overwrites the compliances and velocity biases with bounded values
     inertia = wp.float32(0.0)
-    velocity = wp.float32(0.0)
+    momentum = wp.float32(0.0)
     if source >= 0:
         inertia = data_joints_m_j[source]
-        velocity = data_joints_dq_b_j[source]
+        momentum = data_joints_h_j[source]
     bounded = dynamic_effort_index[row]
     if bounded >= 0:
         effort_source = effort_value_index[bounded]
-        actuator_inverse_inertia = data_joints_inv_m_a[effort_source]
-        if actuator_inverse_inertia > 0.0:
-            actuator_inertia = 1.0 / actuator_inverse_inertia
-            velocity = (inertia * velocity + actuator_inertia * data_joints_dq_b_a[effort_source]) / (
-                inertia + actuator_inertia
-            )
+        actuator_inertia = data_joints_m_a[effort_source]
+        if actuator_inertia > 0.0:
+            momentum += data_joints_h_a[effort_source]
             inertia += actuator_inertia
+    velocity = wp.float32(0.0)
+    if inertia > 0.0:
+        velocity = momentum / inertia
     effective_inertia[row] = inertia
     mode = model_joints_dof_act_types[dof]
     free_velocity[row] = velocity
@@ -702,8 +704,9 @@ def _load_dynamic_rows(
             or mode == JointActuationType.POSITION_VELOCITY_FORCE
         ):
             gradient = model_joints_k_d_j[dof] + dt * model_joints_k_p_j[dof]
-        beta = inertia * velocity
-        effort_intercept[bounded] = (beta - model_joints_a_j[dof] * data_joints_dq_j[dof]) / dt - data_joints_tau_j[dof]
+        effort_intercept[bounded] = (momentum - model_joints_a_j[dof] * data_joints_dq_j[dof]) / dt - data_joints_tau_j[
+            dof
+        ]
         effort_slope[bounded] = gradient
         effort_impulse_bound[bounded] = dt * model_joints_tau_j_max[dof]
 
