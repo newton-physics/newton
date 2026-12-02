@@ -515,7 +515,9 @@ class TestViewerGLGetFrame(unittest.TestCase):
         viewer.gui = ViewerGui(viewer, viewer.renderer.window)
         viewer.gui.ui.io.set_ini_filename("")
         viewer.begin_frame(0.0)
-        viewer.log_array("board", np.indices((4, 6)).sum(axis=0) % 2)
+        # 4x7 cells give the heatmap a fractional height.
+        board = np.indices((4, 7)).sum(axis=0) % 2
+        viewer.log_array("board", board)
         viewer.end_frame()
         frame = viewer.get_frame(render_ui=True).numpy()
 
@@ -523,9 +525,12 @@ class TestViewerGLGetFrame(unittest.TestCase):
         low, high = (np.all(frame == color, axis=-1) for color in (colors[0], colors[-1]))
         rows, cols = np.nonzero(high)
         # Bright cells touch all four edges, so their bounding box is the heatmap.
-        cells = (low | high)[rows.min() : rows.max() + 1, cols.min() : cols.max() + 1]
-        self.assertGreater(cells.size, 10000)
-        self.assertTrue(cells.all())
+        box = np.s_[rows.min() : rows.max() + 1, cols.min() : cols.max() + 1]
+        bright = high[box]
+        self.assertGreater(bright.size, 10000)
+        self.assertTrue((low | high)[box].all())
+        centers = [(2 * np.arange(n) + 1) * size // (2 * n) for n, size in zip(board.shape, bright.shape, strict=True)]
+        np.testing.assert_array_equal(bright[np.ix_(*centers)], board)
 
     @requires("imgui_bundle")
     def test_gui_survives_dpi_change_after_first_frame(self):
