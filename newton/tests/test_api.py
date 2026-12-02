@@ -245,6 +245,32 @@ class TestApi(unittest.TestCase):
                 self.assertEqual(opacity.name, "opacity")
                 self.assertEqual(opacity.kind, inspect.Parameter.KEYWORD_ONLY)
 
+    def test_viewer_workspace_icons_exist_in_atlas(self):
+        """Ensure every icon referenced by ViewerWorkspace exists in the viewer atlas."""
+        import newton  # noqa: PLC0415
+        from newton._src.viewer.gui.icons import ICON_NAMES  # noqa: PLC0415
+        from newton._src.viewer.gui.workspace import ViewerWorkspace  # noqa: PLC0415
+
+        valid_icons = set(ICON_NAMES)
+        for geo_id, icon in ViewerWorkspace.SHAPE_ICONS.items():
+            with self.subTest(geo_id=geo_id, icon=icon):
+                self.assertIn(icon, valid_icons, f"SHAPE_ICONS[{geo_id!r}] maps to unknown icon {icon!r}")
+        for joint in newton.JointType:
+            with self.subTest(joint=joint.name):
+                icon = ViewerWorkspace.joint_icon(joint)
+                self.assertIn(icon, valid_icons, f"JointType.{joint.name} maps to unknown icon {icon!r}")
+
+    def test_viewer_attribute_summary_covers_all_core_specs(self):
+        """Ensure attribute_summary formats every core Model AttributeSpec including notify_flags cleanly."""
+        import newton  # noqa: PLC0415
+        from newton._src.viewer.viewer_attributes import Assignment, attribute_summary  # noqa: PLC0415
+
+        for name, spec in newton.Model._CORE_ATTRIBUTE_SPECS.items():
+            summary = attribute_summary(name, spec, None, Assignment.MODEL)
+            self.assertIn(f"Model.{name}", summary)
+            if spec.notify_flags is not None:
+                self.assertIn("Notify flags:", summary)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

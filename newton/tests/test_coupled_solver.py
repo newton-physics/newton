@@ -5262,7 +5262,7 @@ class TestSolverCoupledKinematicParticles(unittest.TestCase):
             SolverCoupled(model, [SolverCoupled.Entry("a", _NoKinematicSolver, particles=[0, 1, 2])])
 
     def test_substepped_entry_rejects_kinematic_particles(self):
-        """Refuse substeps > 1 for an entry owning KINEMATIC particles, since targets are not interpolated."""
+        """Refuse substeps > 1 for an entry owning active KINEMATIC particles, since targets are not interpolated."""
         model = self._model()
         with self.assertRaises(NotImplementedError):
             SolverCoupled(
@@ -5277,6 +5277,17 @@ class TestSolverCoupledKinematicParticles(unittest.TestCase):
             [
                 SolverCoupled.Entry("a", _StepCountingCopySolver, particles=[0, 1], substeps=2),
                 SolverCoupled.Entry("b", _StepCountingCopySolver, particles=[2]),
+            ],
+        )
+        # A KINEMATIC particle without ACTIVE is inactive and does not block substepping.
+        flags = model.particle_flags.numpy()
+        flags[2] = int(ParticleFlags.KINEMATIC)
+        model.particle_flags.assign(flags)
+        SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("a", _StepCountingCopySolver, particles=[0, 1]),
+                SolverCoupled.Entry("b", _StepCountingCopySolver, particles=[2], substeps=2),
             ],
         )
 

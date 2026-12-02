@@ -50,7 +50,8 @@ level name, colored by level when printed to a terminal:
 It also prints the script's own records. Scripts log through the
 ``__main__`` logger, which is outside the ``newton`` logger tree, so their
 ``INFO`` records are otherwise dropped unless logging is configured. Pass
-``rich=False`` to keep the plain format.
+``rich=False`` to keep the plain format. ``newton.examples.init()`` prints the
+script's records too and leaves the format as it is.
 
 Controlling log output
 ----------------------

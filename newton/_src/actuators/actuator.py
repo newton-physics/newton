@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, make_dataclass
@@ -558,7 +559,11 @@ class Actuator:
                 self.num_actuators, dtype=wp.float32, device=self.device, requires_grad=requires_grad
             )
 
-        drive.finalize(self.device, self.num_actuators)
+        finalize_params = inspect.signature(drive.finalize).parameters.values()
+        if any(p.name == "requires_grad" or p.kind is inspect.Parameter.VAR_KEYWORD for p in finalize_params):
+            drive.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
+        else:
+            drive.finalize(self.device, self.num_actuators)
         self._sequential_indices = wp.array(np.arange(self.num_actuators, dtype=np.uint32), device=self.device)
         if interface is not None:
             interface.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
