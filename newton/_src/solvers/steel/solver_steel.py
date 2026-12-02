@@ -720,6 +720,17 @@ def _flag_disabled_tree_joints(
 
 
 @wp.kernel
+def _warn_preeliminated_closure_reactions(connect_slot: wp.array[int], warning_emitted: wp.array[wp.int32]):
+    """Emit one device-side warning the first time a requested wrench leaves out an active closure's reaction."""
+    k = wp.tid()
+    if connect_slot[k] >= 0 and wp.atomic_exch(warning_emitted, 0, 1) == 0:
+        wp.printf(
+            "Warning: Steel BODY_PARENT_F leaves out pre-eliminated loop-closure reactions; "
+            "set enable_bilateral_preelimination=False to include them.\n"
+        )
+
+
+@wp.kernel
 def _warn_constraint_row_overflow(
     dense_raw_counts: wp.array[wp.int32],
     dense_dropped_contact_rows: wp.array[wp.int32],
@@ -1712,12 +1723,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         The accounting has these limits:
 
-        - With ``enable_bilateral_preelimination`` the loop-closure reactions are left out;
-          requesting the wrench warns once while a loop closure is enabled in
-          :attr:`~newton.Model.joint_enabled` as of construction or the last
-          ``JOINT_PROPERTIES`` notification outside graph capture. Editing ``joint_enabled``
-          in place without that notification, or notifying during capture, changes the
-          closure rows but not this warning.
+        - With ``enable_bilateral_preelimination`` the loop-closure reactions are left out.
+          The first step that requests the wrench while a loop-closure row is active prints
+          a device-side warning, also in a CUDA graph replay.
         - A body whose inbound joint is FREE reports the residual of its discrete momentum
           balance, its FREE ``joint_f`` less ``armature * qdd``; with neither, its force part is
           zero up to solver tolerance. The stabilized gyroscopic update of single-body FREE
@@ -3038,7 +3046,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"{self._articulated_contact_response!r}"
             )
         self._build_preelimination_plan(model)
-        self._refresh_preelim_closure_enabled()
         self._setup_passive_joint_forces(model)
         self._compute_world_response_dof_mapping(model)
         self._parallel_tree = bool(parallel_tree)
@@ -3559,9 +3566,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
         Steel spring, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
-        Steel ignores. With ``enable_bilateral_preelimination`` and loop closures, an eager joint notification
-        also reads :attr:`~newton.Model.joint_enabled` on the host to decide whether requesting
-        ``BODY_PARENT_F`` warns. A captured notification skips these host reads. An eager shape notification
+        Steel ignores. A captured notification skips these host reads. An eager shape notification
         reads the scaled friction coefficients on the host and raises :class:`ValueError` when one is not finite
         in float32; a captured one leaves the error to :meth:`check_constraint_capacity`.
 
@@ -3656,8 +3661,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._validate_shape_friction()
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
         if flags & joint_inputs and not (self.model.device.is_cuda and wp.get_stream(self.model.device).is_capturing):
-            if flags & ModelFlags.JOINT_PROPERTIES:
-                self._refresh_preelim_closure_enabled()
             self._warn_ignored_revolute_loop_inputs(stacklevel=3)
             if flags & dof_force:
                 self._warn_ignored_spring_stiffness(stacklevel=3)
@@ -4889,15 +4892,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._preelim_reg_floor = max(self._cfm, 1.0e-7)
         self._preelim_count = n_pe
         self._preelim_active = True
-
-    def _refresh_preelim_closure_enabled(self) -> None:
-        """Record on the host whether :attr:`~newton.Model.joint_enabled` enables a pre-eliminated loop closure."""
-        enabled = self.model.joint_enabled
-        self._preelim_closure_enabled = bool(
-            self._preelim_active
-            and self._connect_count
-            and (enabled is None or np.any(enabled.numpy()[self._connect_joint_np]))
-        )
+        self._preelim_warning_emitted = wp.zeros(1, dtype=wp.int32, device=device)
 
     def _stage4_build_bilateral_rows(self, state_in: State, state_aug: State) -> None:
         """Allocate and fill the mimic and connect rows; they precede the joint-limit rows."""
@@ -6404,7 +6399,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._qd_work = None
             self._v_out_snap = None
             self._parent_wrench_prescale = None
-        self._parent_wrench_preelim_warned = False
 
         if model.body_count:
             self._body_I_m = wp.empty((model.body_count,), dtype=wp.spatial_matrix, device=model.device)
@@ -7659,15 +7653,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
         parent_wrench_prescale = None
         if computed_parent_f is not None:
-            preelim_warning = self._preelim_closure_enabled and body_parent_f is not None
-            if preelim_warning and not self._parent_wrench_preelim_warned:
-                self._parent_wrench_preelim_warned = True
-                warnings.warn(
-                    "BODY_PARENT_F leaves out pre-eliminated loop-closure reactions; "
-                    "set enable_bilateral_preelimination=False to include them.",
-                    NewtonWarning,
-                    stacklevel=3,
-                )
             if stage3_qd is not state_in.joint_qd:
                 # The dynamics start from prescaled velocities; joint_qdd will be measured from the input.
                 wp.launch(
@@ -7760,6 +7745,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
         self._stage4_build_rows(state_in, state_aug, control, contacts, dt)
+        if body_parent_f is not None and self._preelim_active and self._connect_count:
+            wp.launch(
+                _warn_preeliminated_closure_reactions,
+                dim=self._connect_count,
+                inputs=[self._connect_slot, self._preelim_warning_emitted],
+                device=model.device,
+            )
         if self._contact_torsion_enabled:
             prepare_torsion_rows(self, state_in, state_aug, contacts)
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
