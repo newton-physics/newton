@@ -790,7 +790,7 @@ class SCCSolver:
         # The solution is in the variables of the current joint decoupling, which an internal
         # warm-start must know to rebase it, whichever way this solve was started
         if problem.joint_decoupling is not None:
-            problem.joint_decoupling.record_solution_body_share()
+            problem.joint_decoupling.record_solution_coupling_coef()
 
     def _solve_apgd(self, problem: DualProblem) -> None:
         """Replace unilateral PGS phases while retaining the existing bilateral schedule."""
