@@ -14,6 +14,7 @@ from warp_optix import native
 
 from ..utils.color import linear_to_srgb_wp, srgb_to_linear_wp
 from . import tiling
+from .types import WorldRenderFlag
 
 
 @wp.func
@@ -31,6 +32,7 @@ def _prepare_inputs(
     pixels_per_view: wp.int32,
     srgb: wp.bool,
     camera_transforms: wp.array[wp.transformf],
+    world_indices: wp.array[wp.int32],
     hdr_color: wp.array[wp.vec3f],
     color: wp.array[wp.uint32],
     albedo: wp.array[wp.uint32],
@@ -40,6 +42,13 @@ def _prepare_inputs(
     out_normal: wp.array[wp.vec4f],
 ):
     i = wp.tid()
+    if world_indices:
+        if world_indices[i // pixels_per_view] == wp.static(int(WorldRenderFlag.DISABLE_PRESERVE)):
+            # The render left this view untouched; keep its old contents out of the denoiser.
+            out_color[i] = wp.vec4f(0.0)
+            out_albedo[i] = wp.vec4f(0.0)
+            out_normal[i] = wp.vec4f(0.0)
+            return
     radiance = hdr_color[i]
     if radiance[0] == 0.0 and radiance[1] == 0.0 and radiance[2] == 0.0:
         # Misses hold no radiance; show the denoiser the clear color around silhouettes instead.
@@ -58,12 +67,17 @@ def _prepare_inputs(
 
 @wp.kernel(enable_backward=False)
 def _write_outputs(
+    pixels_per_view: wp.int32,
     srgb: wp.bool,
+    world_indices: wp.array[wp.int32],
     denoised: wp.array[wp.vec4f],
     hdr_color: wp.array[wp.vec3f],
     out_color: wp.array[wp.uint32],
 ):
     i = wp.tid()
+    if world_indices:
+        if world_indices[i // pixels_per_view] == wp.static(int(WorldRenderFlag.DISABLE_PRESERVE)):
+            return  # the render left this view untouched
     radiance = hdr_color[i]
     if radiance[0] == 0.0 and radiance[1] == 0.0 and radiance[2] == 0.0:
         return  # a miss keeps its clear color
@@ -144,18 +158,22 @@ class Denoiser:
         self,
         srgb: bool,
         camera_transforms: wp.array,
+        world_indices: wp.array | None,
         hdr_color: wp.array,
         color: wp.array,
         albedo: wp.array,
         normal: wp.array,
         out_color: wp.array | None,
     ) -> None:
-        """Denoise ``hdr_color`` in place and repack it into ``out_color``; misses keep their clear color."""
+        """Denoise ``hdr_color`` in place and repack it into ``out_color``.
+
+        Misses keep their clear color, and views ``world_indices`` preserves keep every pixel.
+        """
         count = self.width * self.height * self.view_count
         wp.launch(
             _prepare_inputs,
             dim=count,
-            inputs=[self.width * self.height, srgb, camera_transforms, hdr_color, color, albedo, normal],
+            inputs=[self.width * self.height, srgb, camera_transforms, world_indices, hdr_color, color, albedo, normal],
             outputs=[self.color, self.albedo, self.normal],
             device=self.device,
         )
@@ -178,7 +196,12 @@ class Denoiser:
                     self._scratch.ptr,
                     self._scratch_size,
                 )
-        wp.launch(_write_outputs, dim=count, inputs=[srgb, self.output, hdr_color, out_color], device=self.device)
+        wp.launch(
+            _write_outputs,
+            dim=count,
+            inputs=[self.width * self.height, srgb, world_indices, self.output, hdr_color, out_color],
+            device=self.device,
+        )
 
     def __del__(self):
         denoiser = getattr(self, "_denoiser", None)

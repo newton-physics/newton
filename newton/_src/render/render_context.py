@@ -809,6 +809,7 @@ class RenderContext:
                 self._get_denoiser(width, height, view_count).apply(
                     config.output_color_space == ColorSpace.SRGB,
                     camera_transforms,
+                    world_indices,
                     hdr_color_image,
                     color_image,
                     albedo_image,
@@ -822,7 +823,7 @@ class RenderContext:
             return image
         buffer = self._denoise_buffers.get(name)
         if buffer is None or buffer.shape != shape:
-            buffer = self._denoise_buffers[name] = wp.empty(shape, dtype=dtype, device=self.device)
+            buffer = self._denoise_buffers[name] = wp.zeros(shape, dtype=dtype, device=self.device)
         return buffer
 
     def _get_denoiser(self, width: int, height: int, view_count: int):

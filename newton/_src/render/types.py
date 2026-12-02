@@ -242,7 +242,10 @@ class RenderConfig:
     """
 
     path_max_bounces: int = 4
-    """Maximum surface interactions of each path with :attr:`RenderMode.PATH_TRACE`."""
+    """Surfaces each path scatters from with :attr:`RenderMode.PATH_TRACE`.
+
+    The ray leaving the last of them still collects the emission or sky it finds. Compiled in.
+    """
 
     gaussians_mode: GaussianRenderMode = GaussianRenderMode.FAST
     """Gaussian splatting render mode (see :class:`GaussianRenderMode`)."""

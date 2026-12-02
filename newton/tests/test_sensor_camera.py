@@ -2567,6 +2567,32 @@ class TestSensorCamera(unittest.TestCase):
         self.assertLess(error(denoised), 0.7 * error(noisy))  # about 0.54 here
         self.assertAlmostEqual(denoised[floor].mean(), reference[floor].mean(), delta=0.05 * reference[floor].mean())
 
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
+    def test_path_trace_denoise_keeps_preserved_views(self) -> None:
+        """Denoising leaves the pixels of a DISABLE_PRESERVE view untouched."""
+        model, camera = self._emitter_scene("cuda:0", "warp")
+        color = wp.zeros((2, 16, 16), dtype=wp.uint32, device="cuda:0")
+        config = SensorCamera.RenderConfig(
+            render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=1, path_denoise=True
+        )
+        # Render both views once, so the denoiser's buffers hold old radiance for the view preserved next.
+        for preserve in (False, True):
+            if preserve:
+                color.fill_(0x12345678)
+            second = int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE) if preserve else 0
+            camera.update(
+                model.state(),
+                self._identity_transforms(2, "cuda:0"),
+                self._rays(16, 16, device="cuda:0"),
+                color_image=color,
+                world_indices=wp.array([0, second], dtype=wp.int32, device="cuda:0"),
+                render_config=config,
+            )
+        image = color.numpy()
+        self.assertTrue(np.all(image[1] == 0x12345678))
+        self.assertFalse(np.all(image[0] == 0x12345678))
+
     def test_render_mode_switches_per_call(self) -> None:
         """Switching to path tracing and back reproduces the ray-traced image exactly."""
         model, camera = self._path_trace_scene("cpu", "warp")

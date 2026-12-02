@@ -349,8 +349,10 @@ def create_path_radiance_function(
         if count == 0:
             return wp.vec3f(0.0)
         si = path_scene.emitter_shapes[start + wp.min(wp.int32(u0 * float(count)), count - 1)]
+        # Sample from where the shadow ray starts, so it ends exactly on the sampled point.
+        origin = point + n * wp.static(_RAY_OFFSET)
         direction, distance, light_pdf = emitter_sample(
-            shape_types[si], shape_sizes[si], shape_transforms[si], point, u1, u2, u3
+            shape_types[si], shape_sizes[si], shape_transforms[si], origin, u1, u2, u3
         )
         if light_pdf <= 0.0:
             return wp.vec3f(0.0)
@@ -376,10 +378,9 @@ def create_path_radiance_function(
             topology_particle_mask,
             triangle_mesh_id,
             triangle_mesh_group_roots,
-            point + n * wp.static(_RAY_OFFSET),
+            origin,
             direction,
-            # Stop 0.1% short: the traversal's intersection of the emitter differs from the analytic one by ~1e-4 of the distance.
-            wp.max(distance * (1.0 - 1.0e-3), 1.0e-4),
+            wp.max(distance * (1.0 - 1.0e-4) - 1.0e-4, 1.0e-4),
         ):
             return wp.vec3f(0.0)
         weight = _power_heuristic(light_pdf, bsdf_pdf) / light_pdf
