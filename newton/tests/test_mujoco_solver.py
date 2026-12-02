@@ -10408,9 +10408,7 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                 builder.replicate(template, world_count)
                 model = builder.finalize()
                 model.joint_target_kd.fill_(10.0)
-                solver = SolverMuJoCo(
-                    model, use_mujoco_cpu=use_mujoco_cpu, separate_worlds=world_count > 1, disable_contacts=True
-                )
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
 
                 def check(model, solver, world_count, use_mujoco_cpu, limits):
                     limits = np.array(limits[:world_count], dtype=np.float32)
@@ -10481,7 +10479,7 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                     builder.add_mjcf(mjcf.format(forcerange='forcerange="-2 2"' if world == authored_world else ""))
                     builder.end_world()
                 model = builder.finalize()
-                solver = SolverMuJoCo(model, separate_worlds=True, disable_contacts=True)
+                solver = SolverMuJoCo(model, disable_contacts=True)
                 model.joint_effort_limit.fill_(5.0)
                 solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
                 forcerange = solver.mjw_model.actuator_forcerange.numpy()
