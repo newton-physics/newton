@@ -17,6 +17,7 @@ CUDA device.
 """
 
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -37,6 +38,7 @@ import warp as wp
 import newton.examples
 import newton.tests.unittest_utils
 from newton.examples.robot.example_robot_cartpole import Example as RobotCartpoleExample
+from newton.tests.test_viewer_get_frame import _make_headless_viewer_gl_or_skip
 from newton.tests.unittest_utils import (
     ASSET_CACHE_REFRESH_OUTPUT_RE,
     INFO_LOG_PREFIX_RE,
@@ -1489,6 +1491,38 @@ add_diffsim_example_test(
     test_options_cpu={"num-frames": 2, "sim-steps": 10},
     use_viewer=True,
 )
+
+
+class TestDiffSimPausedStep(unittest.TestCase):
+    def test_single_step_redraws(self):
+        """Show the iteration trained by a single step in a paused ViewerGL, then idle again."""
+        for name in ("ball", "bear", "cloth", "soft_body", "spring_cage"):
+            with self.subTest(example=name):
+                if name == "bear" and not has_module("pxr.Usd"):
+                    self.skipTest("Requires pxr.Usd")
+                module = importlib.import_module(f"newton.examples.diffsim.example_diffsim_{name}")
+                args = newton.examples.default_args(module.Example.create_parser())
+                args.sim_steps = 10  # read by the bear example only
+                viewer = _make_headless_viewer_gl_or_skip(self, width=320, height=240)
+                try:
+                    viewer._paused = True
+                    example = module.Example(viewer, args)
+                    example.render()
+                    before = viewer.get_frame().numpy().copy()
+
+                    viewer._step_requested = True
+                    self.assertTrue(viewer.should_step())
+                    example.step()
+                    example.render()
+                    self.assertFalse(
+                        np.array_equal(viewer.get_frame().numpy(), before), "image unchanged after the step"
+                    )
+
+                    replayed_frames = example.frame
+                    example.render()
+                    self.assertEqual(example.frame, replayed_frames)
+                finally:
+                    viewer.close()
 
 
 class TestSensorExamples(unittest.TestCase):
