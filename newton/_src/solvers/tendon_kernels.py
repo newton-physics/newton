@@ -949,6 +949,36 @@ def _tendon_segment_attachment_points(
     return new_al, new_ar
 
 
+@wp.func
+def _tendon_start_pose(
+    body_q: wp.array[wp.transform],
+    body: int,
+    body_qd: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_flags: wp.array[int],
+    kinematic_dt: float,
+) -> wp.transform:
+    pose = tendon_body_pose(body_q, body)
+    if kinematic_dt == 0.0 or body < 0:
+        return pose
+    if not (body_flags[body] & int(BodyFlags.KINEMATIC)):
+        return pose
+    # XPBD receives the prescribed end pose and world-space COM twist.
+    # Rewind the body before finding tangents so only straight-segment
+    # elongation, rather than a change in the wrap arc, enters damping.
+    twist = body_qd[body]
+    origin = wp.transform_get_translation(pose) - kinematic_dt * wp.spatial_top(twist)
+    rot = wp.transform_get_rotation(pose)
+    omega = wp.spatial_bottom(twist)
+    speed = wp.length(omega)
+    if speed > 0.0:
+        prev_rot = wp.quat_from_axis_angle(omega / speed, -kinematic_dt * speed) * rot
+        com = body_com[body]
+        origin += wp.quat_rotate(rot, com) - wp.quat_rotate(prev_rot, com)
+        rot = prev_rot
+    return wp.transform(origin, rot)
+
+
 @wp.kernel
 def update_tendon_attachments(
     body_q: wp.array[wp.transform],
@@ -969,6 +999,10 @@ def update_tendon_attachments(
     seg_attachment_l_local_step: wp.array[wp.vec3],
     seg_attachment_r_local_step: wp.array[wp.vec3],
     apply_rolling_transfer: int,
+    kinematic_dt: float,
+    body_qd: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_flags: wp.array[int],
     # outputs
     seg_attachment_l: wp.array[wp.vec3],
     seg_attachment_r: wp.array[wp.vec3],
@@ -1006,8 +1040,8 @@ def update_tendon_attachments(
     axis_l = tendon_guide_axis[guide_l]
     axis_r = tendon_guide_axis[guide_r]
 
-    pose_l = tendon_body_pose(body_q, body_l)
-    pose_r = tendon_body_pose(body_q, body_r)
+    pose_l = _tendon_start_pose(body_q, body_l, body_qd, body_com, body_flags, kinematic_dt)
+    pose_r = _tendon_start_pose(body_q, body_r, body_qd, body_com, body_flags, kinematic_dt)
     center_l = wp.transform_point(pose_l, offset_l)
     center_r = wp.transform_point(pose_r, offset_r)
     normal_l = wp.transform_vector(pose_l, axis_l)
@@ -1402,7 +1436,6 @@ def snapshot_tendon_extension(
     body_qd: wp.array[wp.spatial_vector],
     body_com: wp.array[wp.vec3],
     body_flags: wp.array[int],
-    guide_type: wp.array[int],
     guide_flags: wp.array[int],
     active_damping: wp.array[float],
     extension: wp.array[float],
@@ -1425,7 +1458,7 @@ def snapshot_tendon_extension(
         split = gl
         left = seg - 1
     if split >= 0:
-        pose = tendon_body_pose(body_q, guide_body[split])
+        pose = _tendon_start_pose(body_q, guide_body[split], body_qd, body_com, body_flags, kinematic_dt)
         arc = oriented_wrap_arc_length(
             point_r[left],
             point_l[left + 1],
@@ -1436,35 +1469,7 @@ def snapshot_tendon_extension(
         )
         a, b = _split_free_material(rest[left] - arc, length[left], length[left + 1], 1.0e-6)
         material = a if seg == left else b
-    stroke = float(0.0)
-    if kinematic_dt != 0.0:
-        # XPBD copies prescribed body poses without integrating their twists.
-        # Recover the previous length implied by the supplied kinematic motion.
-        left_body = guide_body[gl]
-        right_body = guide_body[gr]
-        vl = wp.spatial_vector()
-        vr = wp.spatial_vector()
-        if left_body >= 0 and body_flags[left_body] & int(BodyFlags.KINEMATIC):
-            vl = body_qd[left_body]
-        if right_body >= 0 and body_flags[right_body] & int(BodyFlags.KINEMATIC):
-            vr = body_qd[right_body]
-        stroke = kinematic_dt * _tendon_segment_length_rate_from_twists(
-            body_q,
-            body_com,
-            guide_body,
-            guide_type,
-            guide_offset,
-            guide_axis,
-            gl,
-            gr,
-            point_l[seg],
-            point_r[seg],
-            wp.spatial_top(vl),
-            wp.spatial_top(vr),
-            wp.spatial_bottom(vl),
-            wp.spatial_bottom(vr),
-        )
-    extension[seg] = wp.max((length[seg] - material) - stroke, 0.0)
+    extension[seg] = wp.max(length[seg] - material, 0.0)
 
 
 @wp.kernel

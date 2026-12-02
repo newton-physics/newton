@@ -539,7 +539,14 @@ class TendonStateMixin:
             device=model.device,
         )
 
-    def _update_tendon_attachments(self, model: Model, body_q: wp.array[wp.transform], rolling: int) -> None:
+    def _update_tendon_attachments(
+        self,
+        model: Model,
+        body_q: wp.array[wp.transform],
+        rolling: int,
+        body_qd: wp.array[wp.spatial_vector] | None = None,
+        kinematic_dt: float = 0.0,
+    ) -> None:
         wp.launch(
             kernel=update_tendon_attachments,
             dim=model.tendon_segment_count,
@@ -562,6 +569,10 @@ class TendonStateMixin:
                 self.tendon_segment_attachment_l_local_step,
                 self.tendon_segment_attachment_r_local_step,
                 rolling,
+                kinematic_dt,
+                body_qd,
+                model.body_com,
+                model.body_flags,
             ],
             outputs=[
                 self.tendon_segment_attachment_l,
@@ -582,7 +593,7 @@ class TendonStateMixin:
         kinematic_dt: float = 0.0,
     ) -> None:
         model = self.model
-        self._update_tendon_attachments(model, body_q, 0)
+        self._update_tendon_attachments(model, body_q, 0, body_qd, kinematic_dt)
         wp.launch(
             snapshot_tendon_extension,
             dim=model.tendon_segment_count,
@@ -606,7 +617,6 @@ class TendonStateMixin:
                 body_qd,
                 model.body_com,
                 model.body_flags,
-                model.tendon_guide_type,
                 model.tendon_guide_flags,
                 self.tendon_segment_active_damping,
             ],

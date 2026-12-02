@@ -668,8 +668,11 @@ def test_slack_takeup_at_guide(test, device):
             np.testing.assert_allclose(rest.sum(), initial.sum(), atol=2.0e-7, rtol=0)
 
     # The pair translates through the guide without stretching either segment.
-    tension, *_ = solve_material_case(device, [2.0, 0.0], [1.0], length_rates=[1.0, -1.0], start_extension=[0.01, 0.01])
+    tension, rest, initial, _ = solve_material_case(
+        device, [2.0, 0.0], [1.0], length_rates=[1.0, -1.0], start_extension=[0.01, 0.01]
+    )
     np.testing.assert_allclose(tension, 1.0, atol=1.0e-5)
+    np.testing.assert_allclose(rest, initial, atol=1.0e-7, rtol=0)
 
     # Unequal opening speeds cannot drive a transfer when both segments remain slack.
     tension, rest, initial, _ = solve_material_case(device, [1.5, -2.0], [1.0], length_rates=[2.0, 0.0])

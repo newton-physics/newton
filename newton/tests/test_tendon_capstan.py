@@ -3461,6 +3461,74 @@ def test_routed_damping_during_pull_and_slide(test, device):
                             state, result = result, state
 
 
+def _translating_roller_response(device, kinematic, movable_anchor):
+    dt, radius, damping = 1.0 / 240, 0.1, 20.0
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    roller = builder.add_body(
+        xform=wp.transform(p=wp.vec3(0.0, 0.0, 0.0)),
+        mass=1.0e6,
+        inertia=wp.mat33(np.eye(3) * 1.0e6),
+        is_kinematic=kinematic,
+    )
+    top = (0.0, 0.0, 0.5)
+    anchor = (
+        builder.add_body(xform=wp.transform(p=wp.vec3(*top)), mass=1.0, inertia=wp.mat33(np.eye(3)))
+        if movable_anchor
+        else -1
+    )
+    # Both segments start taut; the load can respond to the tendon throughout the test.
+    material = {"rest_length": 0.48, "compliance": 0.001, "damping": damping}
+    builder.add_tendon(
+        [
+            newton.TendonGuide(body=-1, offset=(0, 0, -0.5)),
+            newton.TendonGuide(
+                body=roller,
+                guide_type=TendonGuideType.ROLLER,
+                axis=(0, 1, 0),
+                radius=radius,
+                orientation=-1,
+                mu=0.0,
+                **material,
+            ),
+            newton.TendonGuide(body=anchor, offset=(0, 0, 0) if movable_anchor else top, **material),
+        ]
+    )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverXPBD(model, iterations=8)
+    state, result, control = model.state(), model.state(), model.control()
+    velocities = state.body_qd.numpy()
+    velocities[roller, 0] = 1.0
+    state.body_qd.assign(velocities)
+    extensions = []
+    for step in range(40):
+        if kinematic:
+            _set_body_translation(state, roller, ((step + 1) * dt, 0.0, 0.0))
+        solver.step(state, result, control, None, dt)
+        state, result = result, state
+        if step >= 38:
+            extensions.append(solver.tendon_segment_length.numpy() - solver.tendon_segment_rest_length.numpy())
+    expected = damping * (extensions[1] - extensions[0]) / dt
+    anchor_position = state.body_q.numpy()[anchor, :3] if movable_anchor else None
+    return solver.tendon_segment_damping_tension.numpy(), expected, anchor_position
+
+
+def test_translating_roller_damping(test, device):
+    """Driving the same roller by pose or by velocity should damp the same stretch."""
+    with wp.ScopedDevice(device):
+        for movable_anchor in (False, True):
+            with test.subTest(movable_anchor=movable_anchor):
+                prescribed, expected, anchor = _translating_roller_response(device, True, movable_anchor)
+                dynamic, dynamic_expected, reference = _translating_roller_response(device, False, movable_anchor)
+                if movable_anchor:
+                    np.testing.assert_allclose(anchor, reference, atol=1.0e-5, rtol=0)
+                else:
+                    test.assertGreater(float(expected.min()), 1.0)
+                    # Differencing float32 lengths amplifies their rounding error by damping / dt.
+                    np.testing.assert_allclose(dynamic, dynamic_expected, atol=0.003, rtol=0)
+                    np.testing.assert_allclose(prescribed, expected, atol=0.003, rtol=0)
+                    np.testing.assert_allclose(prescribed, dynamic, atol=0.003, rtol=0)
+
+
 def test_frictionless_pinhole_equalizes_damped_tension(test, device):
     """A frictionless route must balance total tension, including axial damping."""
     with wp.ScopedDevice(device):
@@ -4651,6 +4719,7 @@ add_test(
     test_simple_cable_gravity_tension_independent_of_relaxation,
 )
 add_test(TestTendonCapstan, "routed_damping_during_pull_and_slide", devices, test_routed_damping_during_pull_and_slide)
+add_test(TestTendonCapstan, "translating_roller_damping", devices, test_translating_roller_damping)
 add_test(
     TestTendonCapstan,
     "pretension_during_pinhole_translation",
