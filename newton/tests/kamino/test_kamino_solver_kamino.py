@@ -1035,7 +1035,7 @@ class TestSolverKaminoStatus(NewtonTestCase):
                 self.assertTrue(np.all(residual > 1.0))
 
     def test_deprecated_contact_options_warn(self):
-        """Warn when accessing the removed complementarity tolerance and speculative contact cull options."""
+        """Warn when accessing the deprecated complementarity tolerance and speculative contact cull options."""
         padmm = kamino_config.PADMMSolverConfig()
         with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "compl_tolerance") as warning:
             padmm.compl_tolerance = 1.0e-6
@@ -1043,21 +1043,15 @@ class TestSolverKaminoStatus(NewtonTestCase):
         with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "compl_tolerance"):
             self.assertEqual(padmm.compl_tolerance, float("inf"))
 
-        # The deprecated attribute is ignored with a warning only when authored
+        # The USD complementarity tolerance is ignored without a warning
         authored = SimpleNamespace(
             kamino=SimpleNamespace(
                 padmm_complementarity_tolerance=wp.array([1.0e-4], dtype=wp.float32, device=self.default_device)
             )
         )
-        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "complementarityTolerance") as warning:
-            kamino_config.PADMMSolverConfig.from_model(authored)
-        self.assertEqual(warning.filename, __file__)
-        builder = newton.ModelBuilder()
-        newton.solvers.SolverKamino.register_custom_attributes(builder)
-        model = builder.finalize(device=self.default_device)
         with warnings.catch_warnings():
             warnings.simplefilter("error", newton.NewtonDeprecationWarning)
-            kamino_config.PADMMSolverConfig.from_model(model)
+            kamino_config.PADMMSolverConfig.from_model(authored)
 
         dynamics = kamino_config.ConstrainedDynamicsConfig()
         self.assertTrue(dynamics.cull_unreachable_contacts)

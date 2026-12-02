@@ -1029,14 +1029,14 @@ class PADMMSolverConfig:
                 usd_attribute_name="newton:kamino:padmm:dualTolerance",
             )
         )
-        # Deprecated: a negative value marks the attribute as not authored
+        # Has no effect, since PADMM converges on its primal and dual residuals only
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="padmm_complementarity_tolerance",
                 frequency=Model.AttributeFrequency.ONCE,
                 assignment=Model.AttributeAssignment.MODEL,
                 dtype=wp.float32,
-                default=-1.0,
+                default=1e-6,
                 namespace="kamino",
                 usd_attribute_name="newton:kamino:padmm:complementarityTolerance",
             )
@@ -1088,12 +1088,6 @@ class PADMMSolverConfig:
                 cfg.primal_tolerance = float(kamino_attrs.padmm_primal_tolerance.numpy()[0])
             if hasattr(kamino_attrs, "padmm_dual_tolerance"):
                 cfg.dual_tolerance = float(kamino_attrs.padmm_dual_tolerance.numpy()[0])
-            if hasattr(kamino_attrs, "padmm_complementarity_tolerance"):
-                if kamino_attrs.padmm_complementarity_tolerance.numpy()[0] >= 0.0:
-                    warn_deprecation(
-                        "The newton:kamino:padmm:complementarityTolerance attribute is deprecated in Newton 1.9 "
-                        "and ignored; PADMM converges on its primal and dual residuals only."
-                    )
             if hasattr(kamino_attrs, "padmm_warmstarting"):
                 cfg.warmstart_mode = kamino_attrs.padmm_warmstarting[0]
             if hasattr(kamino_attrs, "padmm_use_acceleration"):
