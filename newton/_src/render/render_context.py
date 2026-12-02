@@ -605,6 +605,7 @@ class RenderContext:
                 color_image = self._denoise_buffer("color", color_image, shape, wp.uint32)
                 albedo_image = self._denoise_buffer("albedo", albedo_image, shape, wp.uint32)
                 normal_image = self._denoise_buffer("normal", normal_image, shape, wp.vec3f)
+                shape_index_image = self._denoise_buffer("shape_index", shape_index_image, shape, wp.uint32)
 
             self._render_state.has_world_indices = world_indices is not None
             self._render_state.render_color = color_image is not None
@@ -810,6 +811,8 @@ class RenderContext:
                     config.output_color_space == ColorSpace.SRGB,
                     camera_transforms,
                     world_indices,
+                    clear_data.clear_shape_index,
+                    shape_index_image,
                     hdr_color_image,
                     color_image,
                     albedo_image,

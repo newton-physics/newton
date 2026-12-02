@@ -33,6 +33,8 @@ def _prepare_inputs(
     srgb: wp.bool,
     camera_transforms: wp.array[wp.transformf],
     world_indices: wp.array[wp.int32],
+    miss_shape_index: wp.uint32,
+    shape_index: wp.array[wp.uint32],
     hdr_color: wp.array[wp.vec3f],
     color: wp.array[wp.uint32],
     albedo: wp.array[wp.uint32],
@@ -50,7 +52,7 @@ def _prepare_inputs(
             out_normal[i] = wp.vec4f(0.0)
             return
     radiance = hdr_color[i]
-    if radiance[0] == 0.0 and radiance[1] == 0.0 and radiance[2] == 0.0:
+    if shape_index[i] == miss_shape_index:
         # Misses hold no radiance; show the denoiser the clear color around silhouettes instead.
         radiance = _unpack_rgb(color[i])
         if srgb:
@@ -70,6 +72,8 @@ def _write_outputs(
     pixels_per_view: wp.int32,
     srgb: wp.bool,
     world_indices: wp.array[wp.int32],
+    miss_shape_index: wp.uint32,
+    shape_index: wp.array[wp.uint32],
     denoised: wp.array[wp.vec4f],
     hdr_color: wp.array[wp.vec3f],
     out_color: wp.array[wp.uint32],
@@ -78,8 +82,7 @@ def _write_outputs(
     if world_indices:
         if world_indices[i // pixels_per_view] == wp.static(int(WorldRenderFlag.DISABLE_PRESERVE)):
             return  # the render left this view untouched
-    radiance = hdr_color[i]
-    if radiance[0] == 0.0 and radiance[1] == 0.0 and radiance[2] == 0.0:
+    if shape_index[i] == miss_shape_index:
         return  # a miss keeps its clear color
     d = denoised[i]
     radiance = wp.vec3f(wp.max(d[0], 0.0), wp.max(d[1], 0.0), wp.max(d[2], 0.0))
@@ -159,6 +162,8 @@ class Denoiser:
         srgb: bool,
         camera_transforms: wp.array,
         world_indices: wp.array | None,
+        miss_shape_index: int,
+        shape_index: wp.array,
         hdr_color: wp.array,
         color: wp.array,
         albedo: wp.array,
@@ -173,7 +178,18 @@ class Denoiser:
         wp.launch(
             _prepare_inputs,
             dim=count,
-            inputs=[self.width * self.height, srgb, camera_transforms, world_indices, hdr_color, color, albedo, normal],
+            inputs=[
+                self.width * self.height,
+                srgb,
+                camera_transforms,
+                world_indices,
+                wp.uint32(miss_shape_index),
+                shape_index,
+                hdr_color,
+                color,
+                albedo,
+                normal,
+            ],
             outputs=[self.color, self.albedo, self.normal],
             device=self.device,
         )
@@ -199,7 +215,16 @@ class Denoiser:
         wp.launch(
             _write_outputs,
             dim=count,
-            inputs=[self.width * self.height, srgb, world_indices, self.output, hdr_color, out_color],
+            inputs=[
+                self.width * self.height,
+                srgb,
+                world_indices,
+                wp.uint32(miss_shape_index),
+                shape_index,
+                self.output,
+                hdr_color,
+                out_color,
+            ],
             device=self.device,
         )
 
