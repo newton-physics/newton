@@ -835,8 +835,9 @@ class SensorTactile:
         self._model = model
         self._device = model.device
 
-        points = np.asarray(taxel_points, dtype=np.float32)
-        normals = np.asarray(taxel_normals, dtype=np.float32)
+        with np.errstate(over="ignore"):
+            points = np.asarray(taxel_points, dtype=np.float32)
+            normals = np.asarray(taxel_normals, dtype=np.float32)
         if points.ndim != 2 or points.shape[1] != 3 or len(points) == 0:
             raise ValueError("taxel_points must have shape (taxel_count, 3) with taxel_count > 0")
         if normals.shape != points.shape:
