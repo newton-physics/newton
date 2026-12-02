@@ -1044,6 +1044,7 @@ def _make_project_dual_convergence_accel_kernel(
         solver_state_z: wp.array[wp.float32],
         solver_state_Dx_p: wp.array[wp.float32],
         solver_state_done: wp.array[wp.int32],
+        solver_state_active_dim: wp.array[wp.int32],
         solver_state_a: wp.array[wp.float32],
         solver_state_a_factor: wp.array[wp.float32],
         solver_status: wp.array[PADMMStatus],
@@ -1251,6 +1252,7 @@ def _make_project_dual_convergence_accel_kernel(
 
             if status.iterations > 1 and r_p_max <= config.primal_tolerance and r_d_max <= config.dual_tolerance:
                 status.converged = 1
+                solver_state_active_dim[wid] = 0
 
             if status.converged or status.iterations >= config.max_iterations:
                 wp.atomic_sub(solver_state_done, 0, 1)
@@ -1375,6 +1377,7 @@ def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int):
         solver_r_d: wp.array[wp.float32],
         # Outputs:
         solver_state_done: wp.array[wp.int32],
+        solver_state_active_dim: wp.array[wp.int32],
         solver_status: wp.array[PADMMStatus],
         solver_penalty: wp.array[PADMMPenalty],
         linear_solver_atol: wp.array[wp.float32],
@@ -1459,6 +1462,7 @@ def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int):
             # Check and store convergence state
             if status.iterations > 1 and r_p_max <= eps_p and r_d_max <= eps_d:
                 status.converged = 1
+                solver_state_active_dim[wid] = 0
 
             # If converged or reached max iterations, decrement the number of active worlds
             if status.converged or status.iterations >= maxiters:

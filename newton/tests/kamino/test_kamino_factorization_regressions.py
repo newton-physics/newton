@@ -11,6 +11,7 @@ import warp as wp
 import newton
 from newton._src.solvers.kamino._src.linalg.blas import zero_dense_blocks
 from newton._src.solvers.kamino._src.linalg.core import DenseLinearOperatorData, DenseSquareMultiLinearInfo
+from newton._src.solvers.kamino._src.linalg.factorize.ldl_sparse import LDLBlockSparseSolver
 from newton._src.solvers.kamino._src.linalg.factorize.llt_blocked_rcm import (
     get_float32_array_offset_ptr,
     get_int32_array_offset_ptr,
@@ -18,6 +19,7 @@ from newton._src.solvers.kamino._src.linalg.factorize.llt_blocked_rcm import (
 )
 from newton._src.solvers.kamino._src.linalg.factorize.llt_blocked_rcm_solver import LLTBlockedRCMSolver
 from newton._src.solvers.kamino._src.linalg.linear import LLTBlockedSolver, LLTSequentialSolver
+from newton._src.solvers.kamino._src.solvers.lox.llt import LLTBlockedRCMTraversalSolver
 from newton._src.solvers.kamino._src.solvers.scc.kernels import (
     _find_bilateral_factor_row_start,
     _find_bilateral_factor_row_start_rcm,
@@ -107,6 +109,37 @@ class TestKaminoFactorAllocation(NewtonTestCase):
                     solution = wp.zeros(2, dtype=wp.float32, device=device)
                     solver.solve(wp.array([1.0, 2.0], dtype=wp.float32, device=device), solution)
                     np.testing.assert_allclose(solution.numpy(), [1.0 / 11.0, 7.0 / 11.0], atol=1.0e-6)
+
+
+class TestKaminoActiveDimSolve(NewtonTestCase):
+    def setUp(self):
+        setup_test_output(self)
+
+    def test_zero_active_dimension_keeps_solution(self):
+        """Solve the blocks with their full active dimension and leave the others untouched."""
+        for device in wp.get_devices():
+            info = DenseSquareMultiLinearInfo()
+            info.finalize(dimensions=[2, 2], dtype=wp.float32, device=device)
+            matrix = wp.array([[4.0, 1.0, 1.0, 3.0], [2.0, 0.0, 0.0, 5.0]], dtype=wp.float32, device=device)
+            rhs = wp.array([1.0, 2.0, 4.0, 10.0], dtype=wp.float32, device=device)
+            solved = np.array([1.0 / 11.0, 7.0 / 11.0, 2.0, 2.0])
+            solver_types = (
+                LLTSequentialSolver,
+                LLTBlockedSolver,
+                LLTBlockedRCMSolver,
+                LLTBlockedRCMTraversalSolver,
+                LDLBlockSparseSolver,
+            )
+            for solver_type in solver_types:
+                solver = solver_type(operator=DenseLinearOperatorData(info=info, mat=matrix), device=device)
+                solver.compute(matrix)
+                for active in ([2, 0], [0, 2], [0, 0], [2, 2]):
+                    with self.subTest(device=device, solver=solver_type.__name__, active=active):
+                        solution = wp.full(4, -7.0, dtype=wp.float32, device=device)
+                        solver.solve(rhs, solution, active_dim=wp.array(active, dtype=wp.int32, device=device))
+                        kept = np.repeat(active, 2) == 0
+                        np.testing.assert_array_equal(solution.numpy()[kept], -7.0)
+                        np.testing.assert_allclose(solution.numpy()[~kept], solved[~kept], atol=1.0e-6)
 
 
 class TestKaminoSymbolicFill(NewtonTestCase):

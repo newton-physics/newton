@@ -432,6 +432,8 @@ class PADMMState:
             flag that indicates whether the solver should terminate.
             Its value is initialized to ``num_worlds`` at the beginning of each
             solve, and decremented by one for each world that has converged.
+        active_dim: The per-world dimension passed to direct linear solves, zero once the world converged.
+            Shape of ``(num_worlds,)``.
             Shape of ``(1,)``.
         s: The De Saxce correction velocities `s = Gamma(v_plus)`.
             Shape of ``(sum_of_max_total_cts,)``.
@@ -479,6 +481,12 @@ class PADMMState:
         Its value is initialized to ``num_worlds`` at the beginning of each
         solve, and decremented by one for each world that has converged.
         Shape of ``(1,)``.
+        """
+
+        self.active_dim: wp.array[wp.int32] | None = None
+        """
+        The per-world dimension passed to direct linear solves, zero once the world converged.
+        Shape of ``(num_worlds,)``.
         """
 
         self.sigma: wp.array[wp.vec2f] | None = None
@@ -605,6 +613,7 @@ class PADMMState:
         """
         # Allocate per-world solver done flags
         self.done = wp.zeros(1, dtype=wp.int32)
+        self.active_dim = wp.zeros(size.num_worlds, dtype=wp.int32)
 
         # Allocate primary state variables
         self.sigma = wp.zeros(size.num_worlds, dtype=wp.vec2f)

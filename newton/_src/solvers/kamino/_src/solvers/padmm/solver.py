@@ -23,7 +23,7 @@ from ...core.size import SizeKamino
 from ...dynamics.dual import DualProblem
 from ...geometry.contacts import ContactsKamino
 from ...kinematics.limits import LimitsKamino
-from ...linalg import IterativeSolver, RedundantRowShift
+from ...linalg import DirectSolver, IterativeSolver, RedundantRowShift
 from ...utils.tile import get_block_dim, get_tile_size
 from .kernels import (
     _apply_dual_preconditioner_to_solution,
@@ -325,6 +325,9 @@ class PADMMSolver:
                 for c in self._config
             ]
 
+        # Direct solvers on the dense Delassus matrix can skip the worlds that converged
+        self._skip_converged_solves = not problem.sparse and isinstance(problem.delassus.solver, DirectSolver)
+
         # Cache high-level solver options shared across all worlds
         self._warmstart = warmstart
         self._use_acceleration = use_acceleration
@@ -548,7 +551,7 @@ class PADMMSolver:
             problem._delassus._solver.atol = self._data.linear_solver_atol
 
         # Initialize the solver status, ALM penalty, and iterative solver tolerance
-        self._initialize()
+        self._initialize(problem)
 
         # Scale the penalty of the bilateral joint rows
         if self._scale_joint_rho:
@@ -643,7 +646,7 @@ class PADMMSolver:
         # Return the validated config
         return config
 
-    def _initialize(self):
+    def _initialize(self, problem: DualProblem):
         """
         Launches a kernel to initialize the internal solver state before starting a new solve.
         The kernel is parallelized over the number of worlds.
@@ -668,6 +671,10 @@ class PADMMSolver:
         # to number of worlds and decremented by each world that
         # converges or reaches the maximum number of iterations
         self._data.state.done.fill_(self._size.num_worlds)
+
+        # Every world starts with its full dimension in the direct linear solves
+        if self._skip_converged_solves:
+            wp.copy(self._data.state.active_dim, problem.delassus.info.dim)
 
     def _update_rho_scale(self, problem: DualProblem):
         """Assign the per-row scale of the ALM penalty from the constraint groups."""
@@ -1246,7 +1253,11 @@ class PADMMSolver:
         # TODO: We should do this in-place
         # wp.copy(self._data.state.x, self._data.state.v)
         # problem._delassus.solve_inplace(x=self._data.state.x)
-        problem._delassus.solve(v=self._data.state.v, x=self._data.state.x)
+        # A converged world keeps its iterates, so a direct solver skips it
+        if self._skip_converged_solves:
+            problem._delassus.solve(v=self._data.state.v, x=self._data.state.x, active_dim=self._data.state.active_dim)
+        else:
+            problem._delassus.solve(v=self._data.state.v, x=self._data.state.x)
 
     def _update_projection_argument(self, problem: DualProblem, z: wp.array[wp.float32]):
         """
@@ -1409,6 +1420,7 @@ class PADMMSolver:
                 self._data.state.z,
                 self._data.state.Dx_p,
                 self._data.state.done,
+                self._data.state.active_dim,
                 self._data.state.a,
                 self._data.state.a_factor,
                 self._data.status,
@@ -1450,6 +1462,7 @@ class PADMMSolver:
                 self._data.residuals.r_dual,
                 # Outputs:
                 self._data.state.done,
+                self._data.state.active_dim,
                 self._data.status,
                 self._data.penalty,
                 self._data.linear_solver_atol,
