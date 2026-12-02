@@ -41,6 +41,7 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_TORSION,
 )
 from newton._src.solvers.steel.solver_steel import (
+    _MFGS_TILE_SHARED_STORAGE_BYTES,
     _get_pgs_solve_mf_gs_kernel,
     _use_mfgs_pair_cache,
     _use_mfgs_torsion_links,
@@ -3870,8 +3871,13 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
             _use_mfgs_torsion_links(8192, 512, 32, device_limit, shared_metadata=False, pair_cache=False, **options)
         )
         self.assertFalse(_use_mfgs_torsion_links(64, 16, 12, 0, shared_metadata=False, pair_cache=False, **options))
-        # 128 + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at rows = 6116.
-        for rows, limit, admitted in ((6116, device_limit, True), (6117, device_limit, False), (6116, 49151, False)):
+        # tile storage + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at 6116 rows with Warp 1.19's 128 B, 6132 without.
+        largest = (48 * 1024 - _MFGS_TILE_SHARED_STORAGE_BYTES - 4 * (16 + 8)) // 8
+        for rows, limit, admitted in (
+            (largest, device_limit, True),
+            (largest + 1, device_limit, False),
+            (largest, 49151, False),
+        ):
             with self.subTest(rows=rows, limit=limit):
                 self.assertEqual(
                     _use_mfgs_torsion_links(rows, 8, 16, limit, shared_metadata=False, pair_cache=False, **options),
@@ -3889,8 +3895,8 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
         self.assertFalse(
             _use_mfgs_torsion_links(2500, 0, 16, device_limit, shared_metadata=False, pair_cache=True, **options)
         )
-        # The lists cut the pair cache's resident blocks per SM from 6 to 4.
-        residency = {"shared_metadata": False, "world_count": 500, "sm_count": 100, **options}
+        # The lists cut the pair cache's resident blocks per SM from 6 to 4, or 5 without Warp 1.19's tile storage.
+        residency = {"shared_metadata": False, "world_count": 600, "sm_count": 100, **options}
         self.assertTrue(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency))
         self.assertFalse(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency, torsion_links=True))
 

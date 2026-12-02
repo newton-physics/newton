@@ -3,6 +3,7 @@
 
 """Experimental rolling and spin friction rows on SolverSteel free-body contacts (``ShapeFrictionMode``)."""
 
+import itertools
 import math
 import unittest
 
@@ -932,13 +933,16 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         SolverSteel(model)
 
     def test_articulated_rolling_warns_whatever_the_free_body_shapes(self):
-        """Warn about rolling friction on an articulated sphere, which keeps three rows, with or without a free sphere.
+        """Warn about rolling friction on an articulated sphere's contact, which keeps three rows, with or without a free sphere.
 
-        A torsional free sphere elsewhere turns the free-body rows on; the articulated sphere's contact stays sliding.
+        Rolling comes from the sphere or from the ground. A torsional free sphere elsewhere turns the free-body rows on;
+        the articulated sphere's contact stays sliding.
         """
-        for free_sphere in (False, True):
+        rolling_cfg = {"mu_rolling": 0.002, "friction_mode": _ROLLING_ONLY}
+        for rolling_shape, free_sphere in itertools.product(("sphere", "ground"), (False, True)):
             builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-            builder.add_ground_plane()
+            ground_cfg = newton.ModelBuilder.ShapeConfig(**rolling_cfg) if rolling_shape == "ground" else None
+            builder.add_ground_plane(cfg=ground_cfg)
             inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
             root = builder.add_link(
                 xform=wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity()),
@@ -959,10 +963,10 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 ),
             ]
             builder.add_articulation(joints)
-            rolling_sphere = builder.add_shape_sphere(
+            articulated_sphere = builder.add_shape_sphere(
                 root,
                 radius=_RADIUS,
-                cfg=newton.ModelBuilder.ShapeConfig(density=0.0, mu_rolling=0.002, friction_mode=_ROLLING_ONLY),
+                cfg=newton.ModelBuilder.ShapeConfig(density=0.0, **(rolling_cfg if rolling_shape == "sphere" else {})),
             )
             if free_sphere:
                 free = builder.add_body(
@@ -977,7 +981,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                     cfg=newton.ModelBuilder.ShapeConfig(density=0.0, mu_torsional=5.0e-4, friction_mode=_TORSIONAL),
                 )
             model = builder.finalize()
-            with self.subTest(free_sphere=free_sphere):
+            with self.subTest(rolling_shape=rolling_shape, free_sphere=free_sphere):
                 with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
                     solver = SolverSteel(model)
                 self.assertEqual(solver._free_rigid_angular_rows, free_sphere)
@@ -987,8 +991,8 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 pipeline.collide(state_0, contacts)
                 solver.step(state_0, state_1, model.control(), contacts, _DT)
                 count = int(contacts.rigid_contact_count.numpy()[0])
-                on_sphere = (contacts.rigid_contact_shape0.numpy()[:count] == rolling_sphere) | (
-                    contacts.rigid_contact_shape1.numpy()[:count] == rolling_sphere
+                on_sphere = (contacts.rigid_contact_shape0.numpy()[:count] == articulated_sphere) | (
+                    contacts.rigid_contact_shape1.numpy()[:count] == articulated_sphere
                 )
                 slots = solver._contact_slots_needed.numpy()[:count]
                 self.assertTrue(np.any(on_sphere))

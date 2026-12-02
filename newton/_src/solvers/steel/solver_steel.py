@@ -248,7 +248,9 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 _SMALL_DOF_THRESHOLD_DEFAULT = 12
 _MFGS_RESIDENT_METADATA_MAX_BYTES = 4096
-_MFGS_TILE_SHARED_STORAGE_BYTES = 128
+# The tile allocator's per-thread offsets in the sweep's 32-thread blocks. Warp before 1.20 declares them in every
+# CUDA kernel; later releases only in kernels that allocate tiles, which the sweep does not.
+_MFGS_TILE_SHARED_STORAGE_BYTES = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
 # Threads per block of the tiled Cholesky, triangular-solve and H^-1 J^T kernels.
 _TILE_THREADS = 64
 # Block size of the serial one-thread-per-articulation kernels.
@@ -1227,21 +1229,26 @@ def _mfgs_block_shared_bytes(
     torsion_links: bool = False,
     stream_mf_lambda: bool = False,
 ) -> int:
-    """Return the static shared memory [B] of one matrix-free Gauss-Seidel kernel block, up to 4-byte alignment.
+    """Return the static shared memory [B] one matrix-free Gauss-Seidel kernel block allocates, at most.
 
-    Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here.
+    Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here, padded to 4-byte alignment.
     """
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
     total = _MFGS_TILE_SHARED_STORAGE_BYTES + 4 * (max_world_dofs + max_constraints + resident_mf_rows)
     if shared_metadata:
         total += _mfgs_metadata_bytes(max_constraints, has_drive_rows, fuse_vel_limits)
     if pair_cache:
-        total += 2 * max_constraints + 4 * 5 * _mfgs_pair_cache_capacity(max_constraints)
+        total += _align_4(2 * max_constraints) + 4 * 5 * _mfgs_pair_cache_capacity(max_constraints)
         if not shared_metadata:
-            total += 3 * max_constraints
+            total += _align_4(max_constraints) + _align_4(2 * max_constraints)
     if torsion_links:
         total += torque_links_shared_bytes(max_constraints)
     return total
+
+
+def _align_4(size: int) -> int:
+    """Pad a shared array [B] to the 4-byte alignment of the next one."""
+    return (size + 3) // 4 * 4
 
 
 def _mfgs_metadata_bytes(max_constraints: int, has_drive_rows: bool, fuse_vel_limits: bool) -> int:
@@ -1602,13 +1609,14 @@ class SolverSteel(SolverBase, CouplingInterface):
       :attr:`constraint_overflow` reports dropped rows. The rows need a CUDA device,
       ``solve_mode="serial"`` with ``articulated_contact_response="immediate"``,
       ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"`` and no contact compliance; otherwise
-      free-body contacts keep sliding friction. Construction warns about rolling friction on shapes that
-      get no rolling pair: all of them under unsupported options, else those on articulated bodies. The
-      solver decides at construction whether to build the rows, so a solver built without them must be
-      rebuilt to gain them. On a solver with the rows, construction and an eager ``SHAPE_PROPERTIES``
-      notification raise :class:`ValueError` for a mode outside :class:`~newton.ShapeFrictionMode`, or for
-      a coefficient that a mode enables if it is negative or non-finite, or not finite in float32 once
-      scaled.
+      free-body contacts keep sliding friction. Construction warns about rolling friction that gets no
+      rolling pair: under unsupported options whenever a shape enables it, else whenever a rolling shape
+      and a shape on an articulated body are both present, since a contact takes rolling friction from
+      either shape. The solver decides at construction whether to build the rows, so a solver built
+      without them must be rebuilt to gain them. On a solver with the rows, construction and an eager
+      ``SHAPE_PROPERTIES`` notification raise :class:`ValueError` for a mode outside
+      :class:`~newton.ShapeFrictionMode`, or for a coefficient that a mode enables if it is negative or
+      non-finite, or not finite in float32 once scaled.
     - Kinematic bodies (:attr:`~newton.BodyFlags.KINEMATIC`) and heterogeneous worlds. A body
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
@@ -3712,7 +3720,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             route = self._free_rigid_route_body.numpy()
             articulated = (shape_body >= 0) & (route[np.maximum(shape_body, 0)] == 0)
             missing &= articulated
-            rolling &= articulated
+            # A contact takes rolling from either shape, so a rolling ground or free shape reaches articulated contacts.
+            rolling &= np.any(articulated)
         limits = []
         if np.any(rolling):
             where = "on articulated contacts" if free_rigid_angular_rows_supported(self) else "in this configuration"
@@ -3723,7 +3732,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "steel:min_torsional_patch_radius"
             )
         if limits:
-            message = f"SolverSteel {' and '.join(limits)}; the other contacts of those shapes use sliding friction."
+            message = f"SolverSteel {' and '.join(limits)}; those contacts use sliding friction."
             warnings.warn(message, NewtonWarning, stacklevel=3)
 
     def _validate_joint_friction(self) -> None:
