@@ -1,1 +1,0 @@
-Keep string per-shape custom attributes, such as the ``mujoco:shape_label`` that :class:`~newton.solvers.SolverMuJoCo` registers, out of the default body-pair contact reduction groups, which they had split into one group per shape.
