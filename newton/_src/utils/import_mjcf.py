@@ -2410,10 +2410,12 @@ def parse_mjcf(
 
             # MuJoCo's resolution defaults to 1 1.
             resolution = (1, 1)
+            resolution_authored = False
             if "resolution" in camera_attrib:
                 res = np.array(camera_attrib["resolution"].split(), dtype=float)
                 if len(res) >= 2 and res[0] > 0 and res[1] > 0:
                     resolution = (int(res[0]), int(res[1]))
+                    resolution_authored = True
 
             # MuJoCo switches to intrinsic parameters when a sensor size is authored; fovy is
             # then ignored. Pixel-valued intrinsics convert through the sensor pixel pitch.
@@ -2446,10 +2448,14 @@ def parse_mjcf(
                     # MuJoCo's principal point moves down the image as y grows; Newton's offset moves up.
                     "vertical_aperture_offset": -float(principal[1]) * scale,
                 }
-                # The aperture spans the resolution exactly, which fixes the pixel shape.
+                # The aperture spans the resolution exactly, which fixes the pixel shape. MuJoCo's
+                # renderer ignores the 1 1 default and fits the frustum to the viewport, so without an
+                # authored resolution take square sensor pixels; renders at the sensor's aspect ratio
+                # then reproduce the authored frustum.
+                pixel_grid = resolution if resolution_authored else sensorsize[:2]
                 intrinsics["pixel_aspect_ratio"] = float(
-                    (intrinsics["horizontal_aperture"] * resolution[1])
-                    / (intrinsics["vertical_aperture"] * resolution[0])
+                    (intrinsics["horizontal_aperture"] * pixel_grid[1])
+                    / (intrinsics["vertical_aperture"] * pixel_grid[0])
                 )
             else:
                 # fovy is in degrees regardless of the compiler angle setting.
