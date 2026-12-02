@@ -1571,6 +1571,15 @@ add_example_test(
     test_suffix="kamino",
 )
 
+# The first 100 of 209 frames: first contact, the grasp and every digit's deepest press.
+add_example_test(
+    TestSensorExamples,
+    name="sensors.example_sensor_tactile",
+    devices=cuda_test_devices,
+    test_options={"requires": ("git", "pxr.Usd", "PIL"), "num-frames": 100},
+    use_viewer=True,
+)
+
 
 class TestMPMExamples(unittest.TestCase):
     pass
