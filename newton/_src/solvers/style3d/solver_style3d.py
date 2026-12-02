@@ -83,7 +83,8 @@ class SolverStyle3D(SolverBase):
     World-fixed chains are inactive; other fixed joints use three non-collinear point pairs.
     D6 joints constrain locked translation and rotation independently; zero-DOF D6 joints
     behave as fixed joints. Revolute and D6 coordinate limits and distance-joint
-    intervals activate normal-only penalties outside their bounds. Joint drives are not yet supported.
+    intervals activate normal-only penalties outside their bounds. Prismatic, revolute, and D6 joints
+    support position, velocity, combined position/velocity, and direct effort drives.
     See the :doc:`Style3D solver guide </solvers/style3d>` for joint
     support, setup, rigidity, and contact parameters.
 
@@ -605,7 +606,7 @@ class SolverStyle3D(SolverBase):
         Args:
             state_in: Input :class:`newton.State`.
             state_out: Output :class:`newton.State` with the final state.
-            control: :class:`newton.Control` input (currently unused).
+            control: Joint drive targets and applied efforts. If None, use model defaults.
             contacts: :class:`newton.Contacts` used for collision response.
             dt: Time step in seconds.
             observables: Optional solver observable arrays allocated by :meth:`observables`.
@@ -692,6 +693,7 @@ class SolverStyle3D(SolverBase):
             affine_rhs = self._rhs[self._particle_count :]
             affine_diag = self._A_diag[self._particle_count :]
             affine_inertia = self._x_inertia[self._particle_count :]
+            affine_prev = self._x_prev[self._particle_count :]
 
         for _iter in range(self.config.iterations):
             wp.launch(
@@ -778,7 +780,14 @@ class SolverStyle3D(SolverBase):
                     affine_x, affine_rhs, affine_diag, self.config.affine_rigidity_ratio, dt
                 )
                 self._affine_body.eval_joints(
-                    affine_x, affine_inertia, affine_rhs, affine_diag, self.config.joint_stiffness_ratio, dt
+                    affine_x,
+                    affine_inertia,
+                    affine_rhs,
+                    affine_diag,
+                    self.config.joint_stiffness_ratio,
+                    dt,
+                    x_prev=affine_prev,
+                    control=control,
                 )
 
             if self._contact is not None:

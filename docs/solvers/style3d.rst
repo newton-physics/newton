@@ -5,10 +5,10 @@ Style3D
 =======
 
 :class:`~newton.solvers.SolverStyle3D` solves cloth with projective dynamics
-and free rigid bodies with affine body dynamics. Cloth and rigid bodies can
+and rigid bodies with affine body dynamics. Cloth and rigid bodies can
 share one implicit solve, including two-way particle-shape contact response.
-The solver runs on CPU and CUDA. Joint constraints and edge or triangle soft
-contacts are not supported.
+The solver runs on CPU and CUDA and supports articulated rigid bodies.
+Edge or triangle soft contacts are not supported.
 
 Selecting dynamics
 ------------------
@@ -25,7 +25,7 @@ Choose which parts of the model to advance when constructing the solver:
      - Advance deformable particles, including cloth. Rigid bodies are
        prescribed colliders and receive no contact response from this solve.
    * - ``AFFINE_BODY``
-     - Advance free rigid bodies, including rigid-rigid contacts.
+     - Advance rigid bodies, including joints and rigid-rigid contacts.
    * - ``ALL``
      - Advance particles and affine bodies together, including two-way
        particle-rigid contact response.
@@ -82,6 +82,60 @@ velocities are copied unchanged from ``state_in`` to ``state_out``, including
 zero-mass kinematic bodies. Other zero-mass body outputs remain caller-owned.
 ``Dynamics.DEFORMABLE`` and ``Dynamics.NONE`` leave all body outputs untouched.
 Changes to model particle and body flags are read at the start of each step.
+
+Joint drives
+------------
+
+With affine body dynamics enabled, PRISMATIC, REVOLUTE, and D6 joints support
+all :class:`~newton.JointTargetMode` values, independently for each DOF:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Mode
+     - Target feedback effort
+   * - ``NONE``
+     - Zero; structural constraints and limits remain active.
+   * - ``POSITION``
+     - :math:`k_p(q_t-q)-k_d\dot q`.
+   * - ``VELOCITY``
+     - :math:`k_d(\dot q_t-\dot q)`.
+   * - ``POSITION_VELOCITY``
+     - :math:`k_p(q_t-q)+k_d(\dot q_t-\dot q)`.
+   * - ``EFFORT``
+     - Zero feedback; supply generalized effort through ``control.joint_f``.
+
+Gains come from ``model.joint_target_ke`` and ``model.joint_target_kd``.
+They retain their physical force/torque units and are independent of
+``Config.joint_stiffness_ratio``, which scales structural and limit penalties.
+Position targets are clamped to the DOF's limits. ``model.joint_effort_limit``
+clips the total target feedback effort symmetrically. ``control.joint_f`` is
+added independently in every mode, including ``NONE`` and ``EFFORT``; this
+externally supplied effort is not clipped again. Separate actuator models
+must write their output to ``joint_f``; the solver does not consume ``joint_act``.
+
+Pass targets through ``control.joint_target_q`` and ``control.joint_target_qd``.
+When no control is supplied, or an individual control array is ``None``, the
+corresponding model array supplies the default. Modes, gains, effort limits,
+and control array contents are read each step, including CUDA graph replay.
+
+Drives are evaluated in each nonlinear iteration. Velocity is the change in
+joint coordinate from the input pose divided by ``dt``. Its implicit tangent
+includes :math:`k_d/dt`. Saturated feedback uses the touching quadratic upper
+bound of its Huber potential: the solve curvature is
+:math:`(k_p+k_d/dt)\min(1, f_{max}/|f_{raw}|)`, while the force remains clipped.
+This avoids full Newton steps alternating between opposite saturation branches
+on low-inertia bodies. It is a majorizer, not the zero second derivative of the
+saturated branch. Each driven axis shares one rank-one tangent with its active
+limit. The tangent constrains only that coordinate, preserving the other free
+directions.
+
+Angular position coordinates use the same principal-angle convention as
+joint limits; cumulative multi-turn position targets are not supported.
+Angular velocity increments are wrapped across the :math:`\pm\pi` branch.
+As with angular limits, the tangent freezes the current geometric Jacobian
+during PCG. BALL and FREE joint drives are not implemented.
 
 .. _style3d-externally-driven-bodies:
 
