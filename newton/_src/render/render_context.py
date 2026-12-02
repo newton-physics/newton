@@ -15,6 +15,7 @@ from ..geometry import GeoType, Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh, DeformableVisuals, _DeformableVisualSkinBatches
 from ..sim import Model, State
 from ..utils import load_texture, normalize_texture
+from ..utils.color import ColorSpace
 from . import path_trace as path_trace_module
 from .render import create_kernel
 from .types import (
@@ -63,6 +64,10 @@ def _render_types(shape_types: np.ndarray) -> np.ndarray:
     """Shape types as rendered: heightfields and convex hulls are triangle meshes."""
     as_mesh = np.isin(shape_types, (int(GeoType.HFIELD), int(GeoType.CONVEX_MESH)))
     return np.where(as_mesh, int(GeoType.MESH), shape_types).astype(np.int32)
+
+
+_NO_PATH_SCENE = path_trace_module.PathScene()
+"""The empty path-tracing inputs of ray-traced renders, made once."""
 
 
 class RenderContext:
@@ -127,7 +132,10 @@ class RenderContext:
         self._empty_triangle_colors: wp.array[wp.vec3f] | None = None
 
         self._mesh_data: wp.array[MeshData] | None = None
-        self._shape_materials: tuple[wp.array, wp.array, wp.array] | None = None
+        self._path_scene: path_trace_module.PathScene | None = None
+        self._path_scene_key: tuple | None = None
+        self._denoiser = None
+        self._denoise_buffers: dict[str, wp.array] = {}
         self._frame_seed = 0
         self._texture_data: wp.array[TextureData] | None = None
         self._texture_data_source: list[TextureData] = []
@@ -584,6 +592,20 @@ class RenderContext:
             if clear_data is None:
                 clear_data = RenderContext.DEFAULT_CLEAR_DATA
 
+            # Denoising renders radiance, albedo and normals, into internal buffers where not requested.
+            denoise = (
+                config.render_mode == RenderMode.PATH_TRACE
+                and config.path_denoise
+                and (color_image is not None or hdr_color_image is not None)
+            )
+            if denoise:
+                shape = (camera_transforms.shape[0], height, width)
+                requested_color = color_image
+                hdr_color_image = self._denoise_buffer("hdr", hdr_color_image, shape, wp.vec3f)
+                color_image = self._denoise_buffer("color", color_image, shape, wp.uint32)
+                albedo_image = self._denoise_buffer("albedo", albedo_image, shape, wp.uint32)
+                normal_image = self._denoise_buffer("normal", normal_image, shape, wp.vec3f)
+
             self._render_state.has_world_indices = world_indices is not None
             self._render_state.render_color = color_image is not None
             self._render_state.render_depth = depth_image is not None
@@ -674,7 +696,9 @@ class RenderContext:
             # snapshots the mutable config so a later mutation cannot alter a stored
             # key (state/clear_data are snapshotted the same way on insert).
             # OptiX pipelines are cached on the shapes they trace, so a rebuild releases them.
-            key_config = replace(config, block_dim=0, path_samples_per_pixel=0)
+            key_config = replace(
+                config, block_dim=0, path_samples_per_pixel=0, path_max_indirect=0.0, path_denoise=False
+            )
             cache = self._kernel_cache if optix is None else optix.pipelines
             render_kernel = cache.get((key_config, self._render_state, clear_data))
             if render_kernel is None:
@@ -737,7 +761,7 @@ class RenderContext:
                     model.shape_source_ptr,
                     self._shape_texture_ids,
                     self._shape_mesh_data_ids,
-                    *self._get_shape_materials(path_trace=config.render_mode == RenderMode.PATH_TRACE),
+                    self._get_path_scene(path_trace=config.render_mode == RenderMode.PATH_TRACE),
                     # Particle BVH
                     particle_count,
                     model.bvh_particles.id if model.bvh_particles is not None else 0,
@@ -769,6 +793,7 @@ class RenderContext:
                     # Path tracing
                     self._next_frame_seed(),
                     int(config.path_samples_per_pixel),
+                    float(config.path_max_indirect),
                     # Outputs
                     color_image,
                     depth_image,
@@ -780,36 +805,102 @@ class RenderContext:
                 ],
                 **launch_options,
             )
+            if denoise:
+                self._get_denoiser(width, height, view_count).apply(
+                    config.output_color_space == ColorSpace.SRGB,
+                    camera_transforms,
+                    hdr_color_image,
+                    color_image,
+                    albedo_image,
+                    normal_image,
+                    color_image if requested_color is not None else None,
+                )
 
-    def _get_shape_materials(self, path_trace: bool) -> tuple:
-        """Per-shape roughness, metallic and linear emissive color for path tracing.
+    def _denoise_buffer(self, name: str, image: wp.array | None, shape: tuple, dtype) -> wp.array:
+        """``image``, or an internal buffer of ``shape`` the denoiser reads in its place."""
+        if image is not None:
+            return image
+        buffer = self._denoise_buffers.get(name)
+        if buffer is None or buffer.shape != shape:
+            buffer = self._denoise_buffers[name] = wp.empty(shape, dtype=dtype, device=self.device)
+        return buffer
 
-        Reads the ``render`` shape attributes when registered with
-        :meth:`~newton.sensors.SensorCamera.register_custom_attributes`; otherwise each mesh's
+    def _get_denoiser(self, width: int, height: int, view_count: int):
+        """The OptiX denoiser for ``view_count`` views of ``width`` by ``height``, created on first use."""
+        if not wp.get_device(self.device).is_cuda:
+            raise ValueError("RenderConfig.path_denoise requires a CUDA device")
+        try:
+            from .denoise import Denoiser  # noqa: PLC0415
+        except ImportError as exc:
+            raise ImportError("RenderConfig.path_denoise requires the newton[optix] extra") from exc
+        denoiser = self._denoiser
+        if denoiser is None or (denoiser.width, denoiser.height, denoiser.view_count) != (width, height, view_count):
+            denoiser = self._denoiser = Denoiser(wp.get_device(self.device), width, height, view_count)
+        return denoiser
+
+    def _get_path_scene(self, path_trace: bool) -> path_trace_module.PathScene:
+        """Per-shape materials and per-world emitters for path tracing.
+
+        Materials come from the ``render`` shape attributes when registered with
+        :meth:`~newton.sensors.SensorCamera.register_custom_attributes`; otherwise from each mesh's
         :attr:`~newton.Mesh.roughness` and :attr:`~newton.Mesh.metallic`, with the
-        ``UsdPreviewSurface`` defaults for other shapes.
+        ``UsdPreviewSurface`` defaults for other shapes. The emitters are the visible spheres and boxes
+        with emission, gathered again whenever the emissive array is replaced.
         """
         if not path_trace:
-            return None, None, None
-        attributes = getattr(self.model, "render", None)
+            return _NO_PATH_SCENE
+        model = self.model
+        attributes = getattr(model, "render", None)
         if attributes is not None and hasattr(attributes, "roughness"):
-            return attributes.roughness, attributes.metallic, attributes.emissive_color
-        if self._shape_materials is None:
-            count = self.model.shape_count
-            roughness = np.full(count, path_trace_module.DEFAULT_ROUGHNESS, dtype=np.float32)
-            metallic = np.full(count, path_trace_module.DEFAULT_METALLIC, dtype=np.float32)
-            for i, source in enumerate(self.model.shape_source):
+            roughness, metallic, emissive = attributes.roughness, attributes.metallic, attributes.emissive_color
+        elif self._path_scene is not None:
+            roughness, metallic, emissive = (
+                self._path_scene.roughness,
+                self._path_scene.metallic,
+                self._path_scene.emissive,
+            )
+        else:
+            count = model.shape_count
+            roughness_np = np.full(count, path_trace_module.DEFAULT_ROUGHNESS, dtype=np.float32)
+            metallic_np = np.full(count, path_trace_module.DEFAULT_METALLIC, dtype=np.float32)
+            for i, source in enumerate(model.shape_source):
                 if isinstance(source, Mesh):
                     if source.roughness is not None:
-                        roughness[i] = source.roughness
+                        roughness_np[i] = source.roughness
                     if source.metallic is not None:
-                        metallic[i] = source.metallic
-            self._shape_materials = (
-                wp.array(roughness, dtype=wp.float32, device=self.device),
-                wp.array(metallic, dtype=wp.float32, device=self.device),
-                wp.zeros(count, dtype=wp.vec3f, device=self.device),
-            )
-        return self._shape_materials
+                        metallic_np[i] = source.metallic
+            roughness = wp.array(roughness_np, dtype=wp.float32, device=self.device)
+            metallic = wp.array(metallic_np, dtype=wp.float32, device=self.device)
+            emissive = wp.zeros(count, dtype=wp.vec3f, device=self.device)
+        key = (id(roughness), id(metallic), id(emissive))
+        if self._path_scene is None or self._path_scene_key != key:
+            scene = path_trace_module.PathScene()
+            scene.roughness, scene.metallic, scene.emissive = roughness, metallic, emissive
+            scene.emitter_offsets, scene.emitter_shapes = self._gather_emitters(emissive)
+            self._path_scene, self._path_scene_key = scene, key
+        return self._path_scene
+
+    def _gather_emitters(self, emissive: wp.array) -> tuple[wp.array, wp.array]:
+        """Per-world lists of the visible emissive shapes that path tracing samples directly."""
+        model = self.model
+        shape_types = model.shape_type.numpy()
+        emitting = (emissive.numpy().max(axis=1) > 0.0) & (
+            (model.shape_flags.numpy() & model._bvh_shape_flags_mask) != 0
+        )
+        emitting &= np.isin(shape_types, [int(t) for t in path_trace_module.SAMPLED_EMITTER_TYPES])
+        shape_world = model.shape_world.numpy()
+        global_emitters = np.flatnonzero(emitting & (shape_world < 0))
+        per_world = [
+            np.concatenate((global_emitters, np.flatnonzero(emitting & (shape_world == w))))
+            for w in range(model.world_count)
+        ]
+        offsets = np.zeros(model.world_count + 1, dtype=np.int32)
+        offsets[1:] = np.cumsum([len(shapes) for shapes in per_world])
+        shapes = np.concatenate([*per_world, np.zeros(1, dtype=np.int64)]).astype(np.int32)  # never empty
+        return (
+            wp.array(offsets, dtype=wp.int32, device=self.device),
+            wp.array(shapes, dtype=wp.int32, device=self.device),
+        )
 
     def _next_frame_seed(self) -> int:
         """A new path tracing seed for every render call, so frames do not repeat their noise."""

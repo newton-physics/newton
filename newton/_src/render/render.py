@@ -356,9 +356,7 @@ def create_kernel(
         shape_source_ptr: wp.array[wp.uint64],
         shape_texture_ids: wp.array[wp.int32],
         shape_mesh_data_ids: wp.array[wp.int32],
-        shape_roughness: wp.array[wp.float32],
-        shape_metallic: wp.array[wp.float32],
-        shape_emissive: wp.array[wp.vec3f],
+        path_scene: path_trace.PathScene,
         bvh_particles_size: wp.int32,
         bvh_particles_id: wp.uint64,
         bvh_particles_group_roots: wp.array[wp.int32],
@@ -438,9 +436,7 @@ def create_kernel(
                     shape_source_ptr,
                     shape_texture_ids,
                     shape_mesh_data_ids,
-                    shape_roughness,
-                    shape_metallic,
-                    shape_emissive,
+                    path_scene,
                     bvh_particles_size,
                     bvh_particles_id,
                     bvh_particles_group_roots,
@@ -534,9 +530,7 @@ def create_kernel(
         shape_source_ptr: wp.array[wp.uint64],
         shape_texture_ids: wp.array[wp.int32],
         shape_mesh_data_ids: wp.array[wp.int32],
-        shape_roughness: wp.array[wp.float32],
-        shape_metallic: wp.array[wp.float32],
-        shape_emissive: wp.array[wp.vec3f],
+        path_scene: path_trace.PathScene,
         bvh_particles_size: wp.int32,
         bvh_particles_id: wp.uint64,
         bvh_particles_group_roots: wp.array[wp.int32],
@@ -631,9 +625,7 @@ def create_kernel(
             shape_source_ptr,
             shape_texture_ids,
             shape_mesh_data_ids,
-            shape_roughness,
-            shape_metallic,
-            shape_emissive,
+            path_scene,
             bvh_particles_size,
             bvh_particles_id,
             bvh_particles_group_roots,
@@ -690,9 +682,7 @@ def create_kernel(
         shape_source_ptr: wp.array[wp.uint64],
         shape_texture_ids: wp.array[wp.int32],
         shape_mesh_data_ids: wp.array[wp.int32],
-        shape_roughness: wp.array[wp.float32],
-        shape_metallic: wp.array[wp.float32],
-        shape_emissive: wp.array[wp.vec3f],
+        path_scene: path_trace.PathScene,
         # Particle BVH
         bvh_particles_size: wp.int32,
         bvh_particles_id: wp.uint64,
@@ -724,6 +714,7 @@ def create_kernel(
         # Path tracing
         frame_seed: wp.uint32,
         path_samples_per_pixel: wp.int32,
+        path_max_indirect: wp.float32,
         # Outputs
         out_color: wp.array[wp.uint32],
         out_depth: wp.array[wp.float32],
@@ -755,6 +746,7 @@ def create_kernel(
         path_sampling = path_trace.PathSampling()
         path_sampling.seed = wp.uint32(out_index) * wp.uint32(sample_count) + frame_seed * wp.uint32(0x9E3779B1)
         path_sampling.sample_count = path_samples_per_pixel
+        path_sampling.max_indirect = path_max_indirect
 
         # With an explicit mapping, a valid entry is a world index in
         # ``[0, world_count)``. ``DISABLE_PRESERVE`` leaves the outputs untouched;
@@ -835,9 +827,7 @@ def create_kernel(
                 shape_source_ptr,
                 shape_texture_ids,
                 shape_mesh_data_ids,
-                shape_roughness,
-                shape_metallic,
-                shape_emissive,
+                path_scene,
                 bvh_particles_size,
                 bvh_particles_id,
                 bvh_particles_group_roots,
@@ -955,9 +945,7 @@ def create_kernel(
                     shape_source_ptr,
                     shape_texture_ids,
                     shape_mesh_data_ids,
-                    shape_roughness,
-                    shape_metallic,
-                    shape_emissive,
+                    path_scene,
                     bvh_particles_size,
                     bvh_particles_id,
                     bvh_particles_group_roots,
@@ -1159,9 +1147,7 @@ def create_kernel(
                             shape_source_ptr,
                             shape_texture_ids,
                             shape_mesh_data_ids,
-                            shape_roughness,
-                            shape_metallic,
-                            shape_emissive,
+                            path_scene,
                             bvh_particles_size,
                             bvh_particles_id,
                             bvh_particles_group_roots,

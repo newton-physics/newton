@@ -213,6 +213,17 @@ Path tracing reads per-shape roughness, metallic and emissive color. Call
 :meth:`~newton.sensors.SensorCamera.register_custom_attributes` on the builder before importing,
 and :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``UsdPreviewSurface``.
 
+Paths sample the lights and the emissive spheres and boxes of their world directly, weighted
+against BSDF sampling with multiple importance sampling; other emissive shapes light the scene
+only when a bounce finds them. Two launch-time settings, which do not recompile, trade bias and
+cost for noise:
+
+- ``path_max_indirect`` (default 10) caps the light a bounce adds, removing the bright speckles
+  of rare paths such as caustics through mirrors at the cost of some energy; 0 disables it.
+- ``path_denoise`` denoises color with the OptiX AI denoiser, guided by the albedo and normals of
+  the first hit. It needs a CUDA device and the ``newton[optix]`` extra, on either backend. Views
+  are denoised in stacks of up to 4096 rows.
+
 Solver Observables
 ------------------
 

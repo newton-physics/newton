@@ -2506,6 +2506,67 @@ class TestSensorCamera(unittest.TestCase):
         self.assertLessEqual(radiance.mean(), 0.5)
         self.assertGreater(radiance.mean(), 0.35)
 
+    @staticmethod
+    def _emitter_scene(device: str, backend: str) -> tuple[newton.Model, SensorCamera]:
+        """A white diffuse floor facing the identity camera, lit only by a black sphere of radiance 10."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SensorCamera.register_custom_attributes(builder)
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -3.0), q=wp.quat_identity()))
+        builder.add_shape_box(
+            body, hx=4.0, hy=4.0, hz=0.1, color=(1.0, 1.0, 1.0), custom_attributes={"render:roughness": 1.0}
+        )
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(1.0, 0.0, -1.4), q=wp.quat_identity()))
+        builder.add_shape_sphere(
+            body, radius=0.4, color=(0.0, 0.0, 0.0), custom_attributes={"render:emissive_color": wp.vec3(10.0)}
+        )
+        model = builder.finalize(device=device)
+        if backend == "optix":
+            model.bvh_build_shapes(model.state(), backend="optix")
+        return model, SensorCamera(model, backend=backend)
+
+    def _render_emitter_scene(self, device: str, backend: str, size: int = 16, **config) -> np.ndarray:
+        model, camera = self._emitter_scene(device, backend)
+        hdr = wp.zeros((1, size, size), dtype=wp.vec3f, device=device)
+        color = camera.allocate_image_color(1, size, size)
+        camera.update(
+            model.state(),
+            self._identity_transforms(1, device),
+            self._rays(size, size, device=device),
+            color_image=color,
+            hdr_color_image=hdr,
+            render_config=SensorCamera.RenderConfig(
+                render_mode=SensorCamera.RenderMode.PATH_TRACE, enable_ambient_lighting=False, **config
+            ),
+        )
+        return hdr.numpy()[0]
+
+    def test_path_trace_samples_emitters(self, device: str = "cpu", backend: str = "warp") -> None:
+        """Light from an emissive sphere matches its analytic irradiance, ``pi * L * sin^2 * cos``."""
+        radiance = self._render_emitter_scene(device, backend, path_samples_per_pixel=256, path_max_bounces=1)
+        to_light = np.array([1.0, 0.0, 1.5])  # floor point under the camera to the sphere center
+        sin2 = 0.4**2 / to_light.dot(to_light)
+        cos_light = to_light[2] / np.linalg.norm(to_light)
+        # Diffuse (1 - 0.04) plus the GGX lobe at roughness 1, seen head-on: F * D * G / (4 cos) * pi.
+        specular = 0.04 * (2.0 * cos_light / (cos_light + 1.0)) / (4.0 * cos_light)
+        expected = 10.0 * sin2 * cos_light * (0.96 + specular)
+        np.testing.assert_allclose(radiance[7:9, 7:9].mean(axis=(0, 1)), [expected] * 3, rtol=0.03)
+
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
+    def test_path_trace_denoise(self) -> None:
+        """The OptiX denoiser smooths a noisy floor without changing its brightness."""
+        reference, noisy, denoised = (
+            self._render_emitter_scene("cuda:0", "warp", size=64, path_samples_per_pixel=spp, path_denoise=denoise)
+            for spp, denoise in ((256, False), (1, False), (1, True))
+        )
+        floor = reference.max(axis=-1) < 1.0  # leave out the emitter itself
+
+        def error(image):
+            return np.sqrt(np.mean((image[floor] - reference[floor]) ** 2))
+
+        self.assertLess(error(denoised), 0.7 * error(noisy))  # about 0.54 here
+        self.assertAlmostEqual(denoised[floor].mean(), reference[floor].mean(), delta=0.05 * reference[floor].mean())
+
     def test_render_mode_switches_per_call(self) -> None:
         """Switching to path tracing and back reproduces the ray-traced image exactly."""
         model, camera = self._path_trace_scene("cpu", "warp")
@@ -2579,6 +2640,7 @@ for _name in (
     "test_camera_inside_box_sees_its_walls",
     "test_path_trace_keeps_first_hit_outputs",
     "test_path_trace_conserves_energy",
+    "test_path_trace_samples_emitters",
 ):
     setattr(TestSensorCamera, f"{_name}_optix", _optix_variant(getattr(TestSensorCamera, _name)))
 

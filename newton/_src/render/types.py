@@ -227,6 +227,20 @@ class RenderConfig:
     Launch-time only, like :attr:`block_dim`: changing it does not recompile the kernel.
     """
 
+    path_max_indirect: float = 10.0
+    """Largest linear radiance a bounce may add to a path with :attr:`RenderMode.PATH_TRACE`, or 0 for no limit.
+
+    Clamping removes the bright speckles of rare paths, such as caustics through mirrors, at the cost of
+    some energy. Launch-time only.
+    """
+
+    path_denoise: bool = False
+    """Denoise color with the OptiX AI denoiser, guided by albedo and normals, with :attr:`RenderMode.PATH_TRACE`.
+
+    Needs a CUDA device and the ``newton[optix]`` extra, on either backend. Views are denoised in stacks of
+    up to 4096 rows, so the top and bottom rows of a view can see a little of its neighbors. Launch-time only.
+    """
+
     path_max_bounces: int = 4
     """Maximum surface interactions of each path with :attr:`RenderMode.PATH_TRACE`."""
 
