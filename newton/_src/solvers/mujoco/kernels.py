@@ -241,7 +241,8 @@ def _force_space_contact_solref(
     dampratio = wp.max(dampratio, FLOAT64_EPS)
     timeconst = critical_timeconst / dampratio
     if refsafe and dampratio > 1.0:
-        # Keep the stiffness; cap overdamped damping at the refsafe floor.
+        # Keep the stiffness; cap damping at the refsafe floor. Checking
+        # MuJoCo's dampratio keeps it from dropping below 1.
         timeconst = wp.min(wp.max(timeconst, 2.0 * dt), critical_timeconst)
         dampratio = critical_timeconst / timeconst
     return wp.vec2(timeconst, dampratio)

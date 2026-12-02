@@ -15166,9 +15166,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
     Tests use ``use_mujoco_contacts=False`` explicitly so the
     Newton-contacts kernel (where the override lives) runs. Physical sphere
     tests check normal penetration and damping. Parameter tests read
-    ``mjw_data.contact.solref`` back directly and compare to the
-    ``convert_solref`` conversion of ``(ke·factor, kd·factor/sqrt(1 - dmax))`` —
-    mirroring the joint-limit suite
+    ``mjw_data.contact.solref`` back directly and compare to
+    :meth:`_expected_force_space_solref` — mirroring the joint-limit suite
     pattern (:meth:`TestMuJoCoSolverInvweightScaledSolref
     .test_joint_limit_solref_uses_dof_invweight0`). ``use_mujoco_contacts
     =True`` and the MuJoCo CPU backend remain unsupported for
@@ -15218,6 +15217,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self.fail("No contacts generated; the box never settled onto the plane.")
 
     def _expected_force_space_solref(self, solver, contact_idx: int, *, ke: float, kd: float):
+        """Box tests use ``mu = 1``, ``condim = 3``, and ``impratio = 1``, so the pyramidal gain is ``1 - dmax``."""
         geom_pair = solver.mjw_data.contact.geom.numpy()[contact_idx]
         geom_a, geom_b = int(geom_pair[0]), int(geom_pair[1])
         geom_bodyid = solver.mjw_model.geom_bodyid.numpy()
@@ -15502,7 +15502,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         actual_solref = solver.mjw_data.contact.solref.numpy()[0]
         rel_tol = 1.0e-4
         self.assertAlmostEqual(float(actual_solref[0]), updated_solref_ref, delta=abs(updated_solref_ref) * rel_tol)
-        # Heavier body → smaller factor → larger solref[0] (2 / (kd * damping_factor)).
+        # Heavier body → smaller factor → larger solref[0].
         self.assertGreater(updated_solref_ref, initial_solref_ref)
 
     def test_force_space_contact_mixed_mode_falls_through_to_geom_solref(self):

@@ -495,12 +495,14 @@ the inverse-weight factor alone. The same mapping applies to positive
 per-contact stiffness and damping overrides; zero per-contact damping retains
 the critical-damping fallback.
 
-MuJoCo's impedance makes the contact respond as if the body were
-``1 / (1 - d_eff)`` times heavier, where ``d_eff = dmax`` for elliptic and
-frictionless contacts and ``1 - d_eff = g / (dmax + g)`` for pyramidal contacts,
-with ``g`` the factor above divided by the inverse weight. Damping gets an extra ``1 / sqrt(1 - d_eff)`` so the
-damping ratio matches ``kd / (2 * sqrt(ke * m))``. The natural frequency stays
-``sqrt(1 - d_eff)`` times lower.
+MuJoCo's impedance makes a contact respond as if the body were
+``1 / (1 - d_eff)`` times heavier, with ``1 - d_eff = g / (dmax + g)`` and ``g``
+the factor above divided by the inverse weight. Damping is scaled by
+``1 / sqrt(1 - d_eff)`` more than stiffness, so a single contact's damping ratio
+matches ``kd / (2 * sqrt(ke * m))``; its natural frequency stays
+``sqrt(1 - d_eff)`` times lower. Each contact is tuned as if it carried the whole
+body, so a body resting on ``N`` contacts gets about ``1 / sqrt(N)`` of the
+damping ratio of ``N`` parallel spring-dampers.
 
 This resting-contact approximation is not the full scalar contact effective mass
 :math:`(J M^{-1} J^T)^{-1}` for arbitrary articulated or off-center contacts.
@@ -554,10 +556,9 @@ MuJoCo's `refsafe option
 
 For overdamped force-space Newton contacts, the adapter caps damping when the
 requested time constant falls below this floor. It adjusts the damping ratio to
-preserve stiffness. Underdamped contacts keep
-their existing conversion. If the critical-damping time constant is below the
-floor, MuJoCo can still soften the contact. Use a smaller timestep to retain
-the requested gains.
+preserve stiffness. Underdamped contacts keep their existing conversion. If the
+critical-damping time constant is below the floor, MuJoCo can still soften the
+contact. Use a smaller timestep to retain the requested gains.
 With ``refsafe`` disabled or ``discrete`` integration, the adapter keeps the
 supplied positive damping.
 If you change the timestep, call :meth:`~newton.CollisionPipeline.collide` again
