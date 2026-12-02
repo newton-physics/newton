@@ -20,6 +20,7 @@ Runs:
 - `python -m newton.examples vbd_soft_rigid_contact`
 """
 
+import logging
 import os
 
 import numpy as np
@@ -29,6 +30,8 @@ from pxr import Usd, UsdGeom
 import newton
 import newton.examples
 from newton import ParticleFlags
+
+logger = logging.getLogger(__name__)
 
 PARAMS = {
     "shape_names": ["mesh", "cone", "sphere", "box", "capsule", "cylinder"],
@@ -370,10 +373,10 @@ class Example:
             z = body_q[bi][2]
             name = shape_names[i]
             if np.isnan(z) or z < elev * 0.5:
-                print(f"  UNSTABLE: {name} (body {bi}) z={z:.4f}")
+                logger.info("  UNSTABLE: %s (body %s) z=%.4f", name, bi, z)
             else:
                 stable += 1
-                print(f"  ok: {name} (body {bi}) z={z:.4f}")
+                logger.info("  ok: %s (body %s) z=%.4f", name, bi, z)
 
         assert stable >= len(body_indices) - 1, f"Only {stable}/{len(body_indices)} rigid bodies remained stable"
 

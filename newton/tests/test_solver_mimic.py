@@ -536,6 +536,24 @@ class TestSolverMimic(unittest.TestCase):
             with self.assertWarnsRegex(UserWarning, "unsupported follower joint indices"):
                 newton.solvers.SolverFeatherstone(model)
 
+    def test_mimic_rejects_d6_with_four_angular_axes(self):
+        """Reject D6 mimic joints whose fourth angular axis has no angular coordinate."""
+        dof = newton.ModelBuilder.JointDofConfig
+        angular_axes = [dof(axis=a) for a in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0.6, 0.8, 0)]]
+        for linear_count in (3, 0):
+            with self.subTest(linear_count=linear_count):
+                builder = newton.ModelBuilder()
+                linear_axes = [dof(axis=a) for a in [(1, 0, 0), (0, 1, 0), (0, 0, 1)][:linear_count]]
+                reference, follower = (
+                    builder.add_joint_d6(-1, builder.add_link(), linear_axes=linear_axes, angular_axes=angular_axes)
+                    for _ in range(2)
+                )
+                with self.assertRaisesRegex(
+                    ValueError, f"follower joint {follower} has 4, reference joint {reference} has 4"
+                ):
+                    builder.set_joint_mimic(follower, reference)
+                self.assertEqual(builder.joint_mimic_joint[follower], -1)
+
 
 devices = get_test_devices()
 add_function_test(TestSolverMimic, "test_eval_mimic_selection", test_eval_mimic_selection, devices=devices)

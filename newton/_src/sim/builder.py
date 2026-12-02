@@ -8664,8 +8664,8 @@ class ModelBuilder:
 
         Raises:
             ValueError: If an index is invalid, either joint type is unsupported,
-                the joint dimensions differ, the
-                joints belong to different worlds or articulations, the
+                a D6 joint has more than three angular axes, the joint dimensions
+                differ, the joints belong to different worlds or articulations, the
                 coefficients are not finite, or the relationship creates a mimic
                 chain.
         """
@@ -8692,6 +8692,15 @@ class ModelBuilder:
                 f"Mimic followers and references only support {supported_types} joints. "
                 f"Follower joint {joint} has type {self.joint_type[joint].name}; "
                 f"reference joint {reference_joint} has type {self.joint_type[reference_joint].name}."
+            )
+
+        follower_angular_count = self.joint_dof_dim[joint][1]
+        reference_angular_count = self.joint_dof_dim[reference_joint][1]
+        if max(follower_angular_count, reference_angular_count) > 3:
+            raise ValueError(
+                "Mimic D6 joints support at most 3 angular axes; "
+                f"follower joint {joint} has {follower_angular_count}, "
+                f"reference joint {reference_joint} has {reference_angular_count}."
             )
 
         follower_dimensions = self.joint_type[joint].dof_count(sum(self.joint_dof_dim[joint]))

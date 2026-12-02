@@ -30,6 +30,52 @@ if typing.TYPE_CHECKING:
     import torch
 
 
+def _flatten_lstm_weights(network: torch.nn.Module) -> None:
+    """Pack constant exported LSTM weights for cuDNN without changing the graph."""
+    import torch
+
+    if not isinstance(network, torch.fx.GraphModule):
+        return
+    for node in network.graph.nodes:
+        if node.op != "call_function" or node.target != torch.ops.aten.lstm.input:
+            continue
+        _, _, references, bias, layers, dropout, _, bidirectional, batch_first = node.args
+        # Leave dynamically computed weights to the exported graph.
+        if not all(isinstance(reference, torch.fx.Node) and reference.op == "get_attr" for reference in references):
+            continue
+        owners = [network.get_submodule(reference.target.rpartition(".")[0]) for reference in references]
+        names = [reference.target.rpartition(".")[2] for reference in references]
+        weights = [getattr(owner, name) for owner, name in zip(owners, names, strict=True)]
+        if not weights or not all(weight.is_cuda for weight in weights):
+            continue
+        hidden_size = weights[1].shape[0] // 4
+        recurrent_size = weights[1].shape[1]
+        # Use the eager LSTM layout without allocating replacement weights.
+        with torch.device("meta"):
+            lstm = torch.nn.LSTM(
+                weights[0].shape[1],
+                hidden_size,
+                num_layers=layers,
+                bias=bias,
+                batch_first=batch_first,
+                dropout=dropout,
+                bidirectional=bidirectional,
+                proj_size=recurrent_size if recurrent_size != hidden_size else 0,
+            )
+        # Assignment can mutate the original Parameters' gradient flags.
+        grad_flags = [weight.requires_grad for weight in weights]
+        lstm.load_state_dict(dict(zip(lstm.state_dict(), weights, strict=True)), assign=True)
+        lstm.flatten_parameters()
+        packed_weights = [weight for layer_weights in lstm.all_weights for weight in layer_weights]
+        for owner, name, original, packed, requires_grad in zip(
+            owners, names, weights, packed_weights, grad_flags, strict=True
+        ):
+            # Preserve registration and keep the packed storage alive.
+            value = packed if isinstance(original, torch.nn.Parameter) else packed.detach()
+            value.requires_grad_(requires_grad)
+            setattr(owner, name, value)
+
+
 @wp.kernel
 def _compute_inputs_kernel(
     target_pos: wp.array[float],
@@ -264,6 +310,8 @@ class DriveNeuralLSTM(DriveBase):
 
             self._torch_device = torch.device(f"cuda:{device.ordinal}" if device.is_cuda else "cpu")
             self.network = self.network.to(self._torch_device)
+            if device.is_cuda:
+                _flatten_lstm_weights(self.network)
             return
 
         runtime, _ = load_checkpoint(
