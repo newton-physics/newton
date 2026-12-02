@@ -102,10 +102,7 @@ class DeformableSurfaceMode(enum.IntEnum):
 
 
 class RenderMode(enum.IntEnum):
-    """How a camera computes the color of the surfaces its rays hit.
-
-    Depth, normal, shape-index and albedo outputs come from the first hit and are the same in
-    every mode, up to floating-point rounding; only color and HDR color differ.
+    """How a camera computes color; depth, normal, shape-index and albedo are the same in every mode.
 
     .. experimental::
 
@@ -113,23 +110,10 @@ class RenderMode(enum.IntEnum):
     """
 
     RAYTRACE = 0
-    """Direct lighting at the first hit: the lights, hard shadows and hemispheric ambient light.
-
-    One ray per pixel plus one shadow ray per light, for high throughput.
-    """
+    """Direct lighting with hard shadows and ambient light at the first hit, for throughput."""
 
     PATH_TRACE = 1
-    """Monte Carlo path tracing with physically based materials, for high fidelity.
-
-    Each pixel averages :attr:`RenderConfig.path_samples_per_pixel` paths of up to
-    :attr:`RenderConfig.path_max_bounces` bounces. Surfaces reflect with a metallic-roughness
-    BRDF (Lambert diffuse plus GGX specular), emit their emissive color, and receive light from
-    the lights and from the ambient sky and ground, which act as an environment light.
-    Lights use physical falloff: spot lights fall off with the inverse square of distance.
-    Materials come from the ``render`` shape attributes registered with
-    :meth:`~newton.sensors.SensorCamera.register_custom_attributes`, falling back to each mesh's
-    :attr:`~newton.Mesh.roughness` and :attr:`~newton.Mesh.metallic`.
-    """
+    """Monte Carlo path tracing with metallic-roughness materials and emitters, for fidelity."""
 
 
 class TextureProjectionMode(enum.IntEnum):
@@ -219,33 +203,25 @@ class RenderConfig:
     """Maximum ray distance [m]."""
 
     render_mode: RenderMode = RenderMode.RAYTRACE
-    """How color is computed (see :class:`RenderMode`); switch it per render call to trade speed for fidelity."""
+    """How color is computed; can change on every render call."""
 
     path_samples_per_pixel: int = 16
-    """Paths averaged per pixel with :attr:`RenderMode.PATH_TRACE`.
-
-    Launch-time only, like :attr:`block_dim`: changing it does not recompile the kernel.
-    """
-
-    path_max_indirect: float = 10.0
-    """Largest linear radiance a bounce may add to a path with :attr:`RenderMode.PATH_TRACE`, or 0 for no limit.
-
-    Clamping removes the bright speckles of rare paths, such as caustics through mirrors, at the cost of
-    some energy. Launch-time only.
-    """
-
-    path_denoise: bool = False
-    """Denoise color with the OptiX AI denoiser, guided by albedo and normals, with :attr:`RenderMode.PATH_TRACE`.
-
-    Needs a CUDA device and the ``newton[optix]`` extra, on either backend. Views are denoised in stacks of
-    up to 4096 rows, so the top and bottom rows of a view can see a little of its neighbors. Launch-time only.
-    """
+    """Paths averaged per pixel; launch-time only, like every ``path_*`` setting but :attr:`path_fog_density` > 0."""
 
     path_max_bounces: int = 4
-    """Surfaces each path scatters from with :attr:`RenderMode.PATH_TRACE`.
+    """Surfaces each path scatters from."""
 
-    The ray leaving the last of them still collects the emission or sky it finds. Compiled in.
-    """
+    path_max_indirect: float = 10.0
+    """Largest radiance a bounce may add, trading a little energy for no fireflies; 0 disables."""
+
+    path_denoise: bool = False
+    """Denoise color with the OptiX AI denoiser; needs CUDA and the ``newton[optix]`` extra."""
+
+    path_fog_density: float = 0.0
+    """Extinction [1/m] of fog along camera rays, which scatters light into god rays; 0 disables."""
+
+    path_fog_anisotropy: float = 0.7
+    """Henyey-Greenstein anisotropy of fog scattering, in (-1, 1); positive scatters forward."""
 
     gaussians_mode: GaussianRenderMode = GaussianRenderMode.FAST
     """Gaussian splatting render mode (see :class:`GaussianRenderMode`)."""

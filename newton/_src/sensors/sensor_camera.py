@@ -220,22 +220,13 @@ class SensorCamera:
 
     @staticmethod
     def register_custom_attributes(builder: ModelBuilder) -> None:
-        """Register the shape material attributes that :attr:`RenderMode.PATH_TRACE` reads.
+        """Register ``render:roughness``, ``render:metallic`` and ``render:emissive_color`` for path tracing.
 
-        Adds the shape attributes ``render:roughness``, ``render:metallic`` and
-        ``render:emissive_color`` (linear radiance), exposed on the finalized model as
-        ``model.render.roughness``, ``model.render.metallic`` and ``model.render.emissive_color``.
-        :meth:`~newton.ModelBuilder.add_usd` fills them from the ``roughness``, ``metallic``
-        and ``emissiveColor`` inputs of the ``UsdPreviewSurface`` bound to each shape's prim;
-        other shapes keep the ``UsdPreviewSurface`` defaults (roughness 0.5, metallic 0, no
-        emission) unless set through ``custom_attributes`` when they are added. Without these
-        attributes, path tracing uses each mesh's :attr:`~newton.Mesh.roughness` and
-        :attr:`~newton.Mesh.metallic`.
+        :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``UsdPreviewSurface``.
 
         .. experimental::
 
-            Path tracing is a prototype; these attributes may change without a formal
-            deprecation cycle.
+            These attributes may change without a formal deprecation cycle.
 
         Args:
             builder: The builder to register the attributes on, before shapes are added.

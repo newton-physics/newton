@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""OptiX AI denoising of path-traced camera images, for :attr:`RenderConfig.path_denoise`.
-
-Importing this module requires the ``newton[optix]`` extra, so import it lazily.
-"""
+"""OptiX AI denoising for :attr:`RenderConfig.path_denoise`; needs the ``newton[optix]`` extra, so import lazily."""
 
 from __future__ import annotations
 
@@ -15,6 +12,9 @@ from warp_optix import native
 from ..utils.color import linear_to_srgb_wp, srgb_to_linear_wp
 from . import tiling
 from .types import WorldRenderFlag
+
+_MAX_ROWS = 4096
+"""Most image rows per denoiser invocation; taller stacks of views are denoised in chunks."""
 
 
 @wp.func
@@ -27,8 +27,17 @@ def _unpack_rgb(packed: wp.uint32) -> wp.vec3f:
     )
 
 
+@wp.func
+def _skipped(world_indices: wp.array[wp.int32], view: wp.int32) -> wp.bool:
+    """Whether the render left ``view`` untouched."""
+    if world_indices:
+        return world_indices[view] == wp.static(int(WorldRenderFlag.DISABLE_PRESERVE))
+    return False
+
+
 @wp.kernel(enable_backward=False)
 def _prepare_inputs(
+    offset: wp.int32,
     pixels_per_view: wp.int32,
     srgb: wp.bool,
     camera_transforms: wp.array[wp.transformf],
@@ -43,32 +52,32 @@ def _prepare_inputs(
     out_albedo: wp.array[wp.vec4f],
     out_normal: wp.array[wp.vec4f],
 ):
-    i = wp.tid()
-    if world_indices:
-        if world_indices[i // pixels_per_view] == wp.static(int(WorldRenderFlag.DISABLE_PRESERVE)):
-            # The render left this view untouched; keep its old contents out of the denoiser.
-            out_color[i] = wp.vec4f(0.0)
-            out_albedo[i] = wp.vec4f(0.0)
-            out_normal[i] = wp.vec4f(0.0)
-            return
+    k = wp.tid()
+    i = offset + k
+    view = i // pixels_per_view
+    if _skipped(world_indices, view):
+        out_color[k] = wp.vec4f(0.0)
+        out_albedo[k] = wp.vec4f(0.0)
+        out_normal[k] = wp.vec4f(0.0)
+        return
     radiance = hdr_color[i]
     if shape_index[i] == miss_shape_index:
-        # Misses hold no radiance; show the denoiser the clear color around silhouettes instead.
+        # Misses hold no radiance; the clear color keeps silhouettes from darkening.
         radiance = _unpack_rgb(color[i])
         if srgb:
             radiance = srgb_to_linear_wp(radiance)
     base = _unpack_rgb(albedo[i])
     if srgb:
         base = srgb_to_linear_wp(base)
-    # The denoiser expects camera-space normals.
-    n = wp.quat_rotate_inv(wp.transform_get_rotation(camera_transforms[i // pixels_per_view]), normal[i])
-    out_color[i] = wp.vec4f(radiance[0], radiance[1], radiance[2], 1.0)
-    out_albedo[i] = wp.vec4f(base[0], base[1], base[2], 1.0)
-    out_normal[i] = wp.vec4f(n[0], n[1], n[2], 0.0)
+    n = wp.quat_rotate_inv(wp.transform_get_rotation(camera_transforms[view]), normal[i])  # camera space
+    out_color[k] = wp.vec4f(radiance[0], radiance[1], radiance[2], 1.0)
+    out_albedo[k] = wp.vec4f(base[0], base[1], base[2], 1.0)
+    out_normal[k] = wp.vec4f(n[0], n[1], n[2], 0.0)
 
 
 @wp.kernel(enable_backward=False)
 def _write_outputs(
+    offset: wp.int32,
     pixels_per_view: wp.int32,
     srgb: wp.bool,
     world_indices: wp.array[wp.int32],
@@ -78,13 +87,11 @@ def _write_outputs(
     hdr_color: wp.array[wp.vec3f],
     out_color: wp.array[wp.uint32],
 ):
-    i = wp.tid()
-    if world_indices:
-        if world_indices[i // pixels_per_view] == wp.static(int(WorldRenderFlag.DISABLE_PRESERVE)):
-            return  # the render left this view untouched
-    if shape_index[i] == miss_shape_index:
-        return  # a miss keeps its clear color
-    d = denoised[i]
+    k = wp.tid()
+    i = offset + k
+    if _skipped(world_indices, i // pixels_per_view) or shape_index[i] == miss_shape_index:
+        return
+    d = denoised[k]
     radiance = wp.vec3f(wp.max(d[0], 0.0), wp.max(d[1], 0.0), wp.max(d[2], 0.0))
     hdr_color[i] = radiance
     if out_color:
@@ -93,65 +100,51 @@ def _write_outputs(
         out_color[i] = tiling.pack_rgba_to_uint32(radiance, 1.0)
 
 
-_MAX_ROWS = 4096
-"""Most image rows one denoiser invocation takes; taller stacks of views are denoised in chunks."""
-
-
 class Denoiser:
-    """The OptiX AOV denoiser for a stack of camera views, guided by albedo and normals.
-
-    The views are denoised as images of a few stacked views, at most :data:`_MAX_ROWS` rows each, so a
-    few pixels at the top and bottom of a view can see its neighbors.
-    """
+    """The OptiX AOV denoiser for stacked camera views, run on chunks of views that divide the stack."""
 
     def __init__(self, device: wp.Device, width: int, height: int, view_count: int):
         self.device = device
         self.width, self.height, self.view_count = width, height, view_count
-        # The largest chunk of views that fits and divides the stack, so every chunk has the set-up size.
-        limit = max(_MAX_ROWS // height, 1)
-        self.chunk_views = max(v for v in range(1, min(limit, view_count) + 1) if view_count % v == 0)
-        self.rows = self.chunk_views * height
+        limit = min(max(_MAX_ROWS // height, 1), view_count)
+        self.chunk_views = max(v for v in range(1, limit + 1) if view_count % v == 0)
+        rows = self.chunk_views * height
         options = native.DenoiserOptions()
         options.guideAlbedo = 1
         options.guideNormal = 1
         with wp.ScopedDevice(device):
             self._denoiser = wo.get_context(device).native.denoiserCreate(native.DENOISER_MODEL_KIND_AOV, options)
-            sizes = self._denoiser.computeMemoryResources(width, self.rows)
+            sizes = self._denoiser.computeMemoryResources(width, rows)
             self._state = wp.empty(max(sizes.stateSizeInBytes, 1), dtype=wp.uint8)
             self._scratch_size = sizes.withoutOverlapScratchSizeInBytes
             self._scratch = wp.empty((self._scratch_size + 7) // 8, dtype=wp.uint64)
             self._average_color = wp.empty(3, dtype=wp.float32)
-            self._params = native.DenoiserParams()
-            self._params.hdrAverageColor = self._average_color.ptr
-            pixels = width * height * view_count
-            self.color, self.albedo, self.normal, self.output = (wp.empty(pixels, dtype=wp.vec4f) for _ in range(4))
+            self.color, self.albedo, self.normal, self.output = (
+                wp.empty(width * rows, dtype=wp.vec4f) for _ in range(4)
+            )
             self._denoiser.setup(
                 wp.get_stream(device).cuda_stream,
                 width,
-                self.rows,
+                rows,
                 self._state.ptr,
                 self._state.size,
                 self._scratch.ptr,
                 self._scratch_size,
             )
-        # One guide and layer binding per chunk, each pointing into the full buffers.
-        self._chunks = []
-        chunk_bytes = 16 * width * self.rows
-        for chunk in range(view_count // self.chunk_views):
-            offset = chunk * chunk_bytes
-            guides = native.DenoiserGuideLayer()
-            guides.albedo = self._image(self.albedo, offset)
-            guides.normal = self._image(self.normal, offset)
-            layer = native.DenoiserLayer()
-            layer.input = self._image(self.color, offset)
-            layer.output = self._image(self.output, offset)
-            self._chunks.append((guides, layer))
+        self._params = native.DenoiserParams()
+        self._params.hdrAverageColor = self._average_color.ptr
+        self._guides = native.DenoiserGuideLayer()
+        self._guides.albedo = self._image(self.albedo, rows)
+        self._guides.normal = self._image(self.normal, rows)
+        self._layer = native.DenoiserLayer()
+        self._layer.input = self._image(self.color, rows)
+        self._layer.output = self._image(self.output, rows)
 
-    def _image(self, array: wp.array, offset: int) -> native.Image2D:
+    def _image(self, array: wp.array, rows: int) -> native.Image2D:
         image = native.Image2D()
-        image.data = array.ptr + offset
+        image.data = array.ptr
         image.width = self.width
-        image.height = self.rows
+        image.height = rows
         image.pixelStrideInBytes = 16
         image.rowStrideInBytes = 16 * self.width
         image.format = native.PIXEL_FORMAT_FLOAT4
@@ -170,63 +163,43 @@ class Denoiser:
         normal: wp.array,
         out_color: wp.array | None,
     ) -> None:
-        """Denoise ``hdr_color`` in place and repack it into ``out_color``.
-
-        Misses keep their clear color, and views ``world_indices`` preserves keep every pixel.
-        """
-        count = self.width * self.height * self.view_count
-        wp.launch(
-            _prepare_inputs,
-            dim=count,
-            inputs=[
-                self.width * self.height,
-                srgb,
-                camera_transforms,
-                world_indices,
-                wp.uint32(miss_shape_index),
-                shape_index,
-                hdr_color,
-                color,
-                albedo,
-                normal,
-            ],
-            outputs=[self.color, self.albedo, self.normal],
-            device=self.device,
-        )
-        with wp.ScopedDevice(self.device):
-            stream = wp.get_stream(self.device).cuda_stream
-            for guides, layer in self._chunks:
+        """Denoise ``hdr_color`` in place and repack it into ``out_color``; misses and preserved views keep theirs."""
+        pixels_per_view = self.width * self.height
+        chunk = self.chunk_views * pixels_per_view
+        miss = wp.uint32(miss_shape_index)
+        stream = wp.get_stream(self.device).cuda_stream
+        for offset in range(0, self.view_count * pixels_per_view, chunk):
+            wp.launch(
+                _prepare_inputs,
+                dim=chunk,
+                inputs=[offset, pixels_per_view, srgb, camera_transforms, world_indices, miss, shape_index],
+                outputs=[hdr_color, color, albedo, normal, self.color, self.albedo, self.normal],
+                device=self.device,
+            )
+            with wp.ScopedDevice(self.device):
                 self._denoiser.computeAverageColor(
-                    stream, layer.input, self._average_color.ptr, self._scratch.ptr, self._scratch_size
+                    stream, self._layer.input, self._average_color.ptr, self._scratch.ptr, self._scratch_size
                 )
                 self._denoiser.invoke(
                     stream,
                     self._params,
                     self._state.ptr,
                     self._state.size,
-                    guides,
-                    layer,
+                    self._guides,
+                    self._layer,
                     1,
                     0,
                     0,
                     self._scratch.ptr,
                     self._scratch_size,
                 )
-        wp.launch(
-            _write_outputs,
-            dim=count,
-            inputs=[
-                self.width * self.height,
-                srgb,
-                world_indices,
-                wp.uint32(miss_shape_index),
-                shape_index,
-                self.output,
-                hdr_color,
-                out_color,
-            ],
-            device=self.device,
-        )
+            wp.launch(
+                _write_outputs,
+                dim=chunk,
+                inputs=[offset, pixels_per_view, srgb, world_indices, miss, shape_index, self.output],
+                outputs=[hdr_color, out_color],
+                device=self.device,
+            )
 
     def __del__(self):
         denoiser = getattr(self, "_denoiser", None)

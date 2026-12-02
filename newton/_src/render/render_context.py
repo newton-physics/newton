@@ -67,7 +67,7 @@ def _render_types(shape_types: np.ndarray) -> np.ndarray:
 
 
 _NO_PATH_SCENE = path_trace_module.PathScene()
-"""The empty path-tracing inputs of ray-traced renders, made once."""
+"""Path tracing inputs of ray-traced renders."""
 
 
 class RenderContext:
@@ -136,7 +136,7 @@ class RenderContext:
         self._path_scene_key: tuple | None = None
         self._denoiser = None
         self._denoise_buffers: dict[str, wp.array] = {}
-        self._frame_seed = 0
+        self._path_params = path_trace_module.PathParams()
         self._texture_data: wp.array[TextureData] | None = None
         self._texture_data_source: list[TextureData] = []
         self._checkerboard_texture_id: int | None = None
@@ -592,7 +592,7 @@ class RenderContext:
             if clear_data is None:
                 clear_data = RenderContext.DEFAULT_CLEAR_DATA
 
-            # Denoising renders radiance, albedo and normals, into internal buffers where not requested.
+            # The denoiser reads radiance, albedo, normals and hits; unrequested ones go to internal buffers.
             denoise = (
                 config.render_mode == RenderMode.PATH_TRACE
                 and config.path_denoise
@@ -698,7 +698,14 @@ class RenderContext:
             # key (state/clear_data are snapshotted the same way on insert).
             # OptiX pipelines are cached on the shapes they trace, so a rebuild releases them.
             key_config = replace(
-                config, block_dim=0, path_samples_per_pixel=0, path_max_indirect=0.0, path_denoise=False
+                config,
+                block_dim=0,
+                path_samples_per_pixel=0,
+                path_max_bounces=0,
+                path_max_indirect=0.0,
+                path_denoise=False,
+                path_fog_density=float(config.path_fog_density > 0.0),  # only fog on or off is compiled in
+                path_fog_anisotropy=0.0,
             )
             cache = self._kernel_cache if optix is None else optix.pipelines
             render_kernel = cache.get((key_config, self._render_state, clear_data))
@@ -792,9 +799,7 @@ class RenderContext:
                     self._lights_color,
                     self._get_ambient_lighting(),
                     # Path tracing
-                    self._next_frame_seed(),
-                    int(config.path_samples_per_pixel),
-                    float(config.path_max_indirect),
+                    self._next_path_params(config),
                     # Outputs
                     color_image,
                     depth_image,
@@ -843,14 +848,7 @@ class RenderContext:
         return denoiser
 
     def _get_path_scene(self, path_trace: bool) -> path_trace_module.PathScene:
-        """Per-shape materials and per-world emitters for path tracing.
-
-        Materials come from the ``render`` shape attributes when registered with
-        :meth:`~newton.sensors.SensorCamera.register_custom_attributes`; otherwise from each mesh's
-        :attr:`~newton.Mesh.roughness` and :attr:`~newton.Mesh.metallic`, with the
-        ``UsdPreviewSurface`` defaults for other shapes. The emitters are the visible spheres and boxes
-        with emission, gathered again whenever the emissive array is replaced.
-        """
+        """Materials from the ``render`` attributes, else mesh values; emitters regathered when the array is replaced."""
         if not path_trace:
             return _NO_PATH_SCENE
         model = self.model
@@ -906,10 +904,16 @@ class RenderContext:
             wp.array(shapes, dtype=wp.int32, device=self.device),
         )
 
-    def _next_frame_seed(self) -> int:
-        """A new path tracing seed for every render call, so frames do not repeat their noise."""
-        self._frame_seed = (self._frame_seed + 1) & 0xFFFFFFFF
-        return self._frame_seed
+    def _next_path_params(self, config: RenderConfig) -> path_trace_module.PathParams:
+        """Launch-time path tracing settings, with a new seed per render."""
+        params = self._path_params
+        params.seed = (int(params.seed) + 1) & 0xFFFFFFFF
+        params.samples = config.path_samples_per_pixel
+        params.max_bounces = config.path_max_bounces
+        params.max_indirect = config.path_max_indirect
+        params.fog_density = config.path_fog_density
+        params.fog_anisotropy = config.path_fog_anisotropy
+        return params
 
     @property
     def light_count(self) -> int:

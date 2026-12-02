@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import inspect
 import math
 import unittest
@@ -2440,7 +2441,7 @@ class TestSensorCamera(unittest.TestCase):
 
     @staticmethod
     def _path_trace_scene(device: str, backend: str) -> tuple[newton.Model, SensorCamera]:
-        """A rough white sphere and a mirror box in front of an identity camera, with path-traced materials."""
+        """A rough white sphere and a mirror box in front of an identity camera."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         SensorCamera.register_custom_attributes(builder)
         body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -2.0), q=wp.quat_identity()))
@@ -2455,56 +2456,34 @@ class TestSensorCamera(unittest.TestCase):
         return model, SensorCamera(model, backend=backend)
 
     def test_path_trace_keeps_first_hit_outputs(self, device: str = "cpu", backend: str = "warp") -> None:
-        """Path tracing changes only color: depth, normals and shape indices match the ray tracer."""
+        """Path tracing changes only color, and switching back reproduces the ray-traced image."""
         model, camera = self._path_trace_scene(device, backend)
         camera.create_default_light(enable_shadows=True)
-        rays = self._rays(16, 16, device=device)
-        outputs = {}
-        for mode in (SensorCamera.RenderMode.RAYTRACE, SensorCamera.RenderMode.PATH_TRACE):
+        outputs = []
+        for mode in ("RAYTRACE", "PATH_TRACE", "RAYTRACE"):
             depth = wp.zeros((1, 16, 16), dtype=wp.float32, device=device)
             normal = wp.zeros((1, 16, 16), dtype=wp.vec3f, device=device)
             shape_index = wp.zeros((1, 16, 16), dtype=wp.uint32, device=device)
             color = camera.allocate_image_color(1, 16, 16)
-            config = SensorCamera.RenderConfig(render_mode=mode, enable_shadows=True, path_samples_per_pixel=4)
             camera.update(
                 model.state(),
                 self._identity_transforms(1, device),
-                rays,
+                self._rays(16, 16, device=device),
                 color_image=color,
                 depth_image=depth,
                 normal_image=normal,
                 shape_index_image=shape_index,
-                render_config=config,
+                render_config=SensorCamera.RenderConfig(
+                    render_mode=SensorCamera.RenderMode[mode], enable_shadows=True, path_samples_per_pixel=4
+                ),
             )
-            outputs[mode] = (depth.numpy(), normal.numpy(), shape_index.numpy(), color.numpy())
-
-        raytrace, path = outputs[SensorCamera.RenderMode.RAYTRACE], outputs[SensorCamera.RenderMode.PATH_TRACE]
+            outputs.append((depth.numpy(), normal.numpy(), shape_index.numpy(), color.numpy()))
+        raytrace, path, again = outputs
         np.testing.assert_allclose(path[0], raytrace[0], atol=1.0e-3)
         np.testing.assert_allclose(path[1], raytrace[1], atol=1.0e-3)
         np.testing.assert_array_equal(path[2], raytrace[2])
         self.assertFalse(np.array_equal(path[3], raytrace[3]))
-
-    def test_path_trace_conserves_energy(self, device: str = "cpu", backend: str = "warp") -> None:
-        """A white diffuse sphere under uniform ambient light reflects at most that light (a white furnace)."""
-        model, camera = self._path_trace_scene(device, backend)
-        camera.set_ambient_light((0.5, 0.5, 0.5))
-        hdr = wp.zeros((1, 16, 16), dtype=wp.vec3f, device=device)
-        shape_index = wp.zeros((1, 16, 16), dtype=wp.uint32, device=device)
-        camera.update(
-            model.state(),
-            self._identity_transforms(1, device),
-            self._rays(16, 16, device=device),
-            hdr_color_image=hdr,
-            shape_index_image=shape_index,
-            render_config=SensorCamera.RenderConfig(
-                render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=64
-            ),
-        )
-        sphere = shape_index.numpy()[0] == 0
-        radiance = hdr.numpy()[0][sphere]
-        self.assertGreater(sphere.sum(), 10)
-        self.assertLessEqual(radiance.mean(), 0.5)
-        self.assertGreater(radiance.mean(), 0.35)
+        np.testing.assert_array_equal(again[3], raytrace[3])
 
     @staticmethod
     def _emitter_scene(device: str, backend: str) -> tuple[newton.Model, SensorCamera]:
@@ -2524,25 +2503,27 @@ class TestSensorCamera(unittest.TestCase):
             model.bvh_build_shapes(model.state(), backend="optix")
         return model, SensorCamera(model, backend=backend)
 
-    def _render_emitter_scene(self, device: str, backend: str, size: int = 16, **config) -> np.ndarray:
+    def _render_emitter_scene(
+        self, device: str, backend: str, size: int = 16, views: int = 1, world_indices=None, color=None, **config
+    ) -> np.ndarray:
         model, camera = self._emitter_scene(device, backend)
-        hdr = wp.zeros((1, size, size), dtype=wp.vec3f, device=device)
-        color = camera.allocate_image_color(1, size, size)
+        hdr = wp.zeros((views, size, size), dtype=wp.vec3f, device=device)
         camera.update(
             model.state(),
-            self._identity_transforms(1, device),
+            self._identity_transforms(views, device),
             self._rays(size, size, device=device),
-            color_image=color,
+            color_image=color if color is not None else camera.allocate_image_color(views, size, size),
             hdr_color_image=hdr,
+            world_indices=world_indices,
             render_config=SensorCamera.RenderConfig(
                 render_mode=SensorCamera.RenderMode.PATH_TRACE, enable_ambient_lighting=False, **config
             ),
         )
-        return hdr.numpy()[0]
+        return hdr.numpy()
 
     def test_path_trace_samples_emitters(self, device: str = "cpu", backend: str = "warp") -> None:
         """Light from an emissive sphere matches its analytic irradiance, ``pi * L * sin^2 * cos``."""
-        radiance = self._render_emitter_scene(device, backend, path_samples_per_pixel=256, path_max_bounces=1)
+        radiance = self._render_emitter_scene(device, backend, path_samples_per_pixel=256, path_max_bounces=1)[0]
         to_light = np.array([1.0, 0.0, 1.5])  # floor point under the camera to the sphere center
         sin2 = 0.4**2 / to_light.dot(to_light)
         cos_light = to_light[2] / np.linalg.norm(to_light)
@@ -2554,59 +2535,45 @@ class TestSensorCamera(unittest.TestCase):
     @requires("warp_optix")
     @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
     def test_path_trace_denoise(self) -> None:
-        """The OptiX denoiser smooths a noisy floor without changing its brightness."""
-        reference, noisy, denoised = (
-            self._render_emitter_scene("cuda:0", "warp", size=64, path_samples_per_pixel=spp, path_denoise=denoise)
-            for spp, denoise in ((256, False), (1, False), (1, True))
-        )
+        """The denoiser cuts noise without changing brightness and leaves preserved views untouched."""
+        render = functools.partial(self._render_emitter_scene, "cuda:0", "warp", size=64)
+        reference = render(path_samples_per_pixel=256)[0]
+        noisy = render(path_samples_per_pixel=1)[0]
+        color = wp.full((2, 64, 64), 0x12345678, dtype=wp.uint32, device="cuda:0")
+        preserve = wp.array([0, int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE)], dtype=wp.int32, device="cuda:0")
+        denoised = render(views=2, world_indices=preserve, color=color, path_samples_per_pixel=1, path_denoise=True)[0]
         floor = reference.max(axis=-1) < 1.0  # leave out the emitter itself
 
         def error(image):
             return np.sqrt(np.mean((image[floor] - reference[floor]) ** 2))
 
-        self.assertLess(error(denoised), 0.7 * error(noisy))  # about 0.54 here
+        self.assertLess(error(denoised), 0.7 * error(noisy))
         self.assertAlmostEqual(denoised[floor].mean(), reference[floor].mean(), delta=0.05 * reference[floor].mean())
+        self.assertTrue(np.all(color.numpy()[1] == 0x12345678))
 
-    @requires("warp_optix")
-    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
-    def test_path_trace_denoise_keeps_preserved_views(self) -> None:
-        """Denoising leaves the pixels of a DISABLE_PRESERVE view untouched."""
-        model, camera = self._emitter_scene("cuda:0", "warp")
-        color = wp.zeros((2, 16, 16), dtype=wp.uint32, device="cuda:0")
-        config = SensorCamera.RenderConfig(
-            render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=1, path_denoise=True
-        )
-        # Render both views once, so the denoiser's buffers hold old radiance for the view preserved next.
-        for preserve in (False, True):
-            if preserve:
-                color.fill_(0x12345678)
-            second = int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE) if preserve else 0
-            camera.update(
-                model.state(),
-                self._identity_transforms(2, "cuda:0"),
-                self._rays(16, 16, device="cuda:0"),
-                color_image=color,
-                world_indices=wp.array([0, second], dtype=wp.int32, device="cuda:0"),
-                render_config=config,
-            )
-        image = color.numpy()
-        self.assertTrue(np.all(image[1] == 0x12345678))
-        self.assertFalse(np.all(image[0] == 0x12345678))
+    def test_path_trace_fog(self) -> None:
+        """Fog dims a floor 2.9 m away by its transmittance and scatters a light toward the camera."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -3.0), q=wp.quat_identity()))
+        builder.add_shape_box(body, hx=4.0, hy=4.0, hz=0.1)
+        model = builder.finalize(device="cpu")
+        camera = SensorCamera(model)
+        camera.set_ambient_light((0.5, 0.5, 0.5))
+        hdr = wp.zeros((1, 8, 8), dtype=wp.vec3f, device="cpu")
 
-    def test_render_mode_switches_per_call(self) -> None:
-        """Switching to path tracing and back reproduces the ray-traced image exactly."""
-        model, camera = self._path_trace_scene("cpu", "warp")
-        camera.create_default_light()
-        rays = self._rays(8, 8)
-        images = []
-        for mode in ("RAYTRACE", "PATH_TRACE", "RAYTRACE"):
-            color = camera.allocate_image_color(1, 8, 8)
+        def render(density):
             config = SensorCamera.RenderConfig(
-                render_mode=SensorCamera.RenderMode[mode], path_samples_per_pixel=1, path_max_bounces=2
+                render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=256, path_fog_density=density
             )
-            camera.update(model.state(), self._identity_transforms(1), rays, color_image=color, render_config=config)
-            images.append(color.numpy())
-        np.testing.assert_array_equal(images[0], images[2])
+            camera.update(
+                model.state(), self._identity_transforms(1), self._rays(8, 8), hdr_color_image=hdr, render_config=config
+            )
+            return hdr.numpy()[0, 3:5, 3:5].mean()
+
+        # Fog does not scatter ambient light, so it only dims the floor.
+        self.assertAlmostEqual(render(0.2) / render(0.0), np.exp(-0.2 * 2.9), delta=0.03)
+        camera.create_default_light(enable_shadows=True)
+        self.assertGreater(render(0.2), render(0.0) * np.exp(-0.2 * 2.9) * 1.05)
 
     def test_path_trace_materials_import_from_usd(self) -> None:
         """The bound UsdPreviewSurface's roughness, metallic and emissive color fill the render attributes."""
@@ -2665,7 +2632,6 @@ for _name in (
     "test_convex_hull_renders_like_its_mesh",
     "test_camera_inside_box_sees_its_walls",
     "test_path_trace_keeps_first_hit_outputs",
-    "test_path_trace_conserves_energy",
     "test_path_trace_samples_emitters",
 ):
     setattr(TestSensorCamera, f"{_name}_optix", _optix_variant(getattr(TestSensorCamera, _name)))

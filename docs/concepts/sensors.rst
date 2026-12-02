@@ -190,22 +190,20 @@ Camera Render Modes
 ``SensorCamera.RenderConfig.render_mode`` selects how color is computed, on either backend:
 
 - ``SensorCamera.RenderMode.RAYTRACE`` (default) shades the first hit with the lights, hard
-  shadows and the hemispheric ambient light, for high throughput.
-- ``SensorCamera.RenderMode.PATH_TRACE`` (experimental) averages
-  ``path_samples_per_pixel`` Monte Carlo paths of up to ``path_max_bounces`` bounces, with a
-  metallic-roughness BRDF, emissive surfaces, and the ambient sky and ground as an environment
-  light, for high fidelity.
+  shadows and the hemispheric ambient light, for throughput.
+- ``SensorCamera.RenderMode.PATH_TRACE`` (experimental) averages Monte Carlo paths with a
+  metallic-roughness BRDF, emissive shapes and the ambient sky as an environment light, for
+  fidelity.
 
-Depth, normal, shape-index and albedo outputs are the same in both modes, up to floating-point
-rounding. Each mode compiles its own kernel once, so a sensor can switch per
-:meth:`~newton.sensors.SensorCamera.update` call, and ``path_samples_per_pixel`` changes without
-recompiling:
+Depth, normal, shape-index and albedo outputs are the same in both modes. Each mode compiles once,
+so a sensor can switch per :meth:`~newton.sensors.SensorCamera.update` call, and the ``path_*``
+settings change without recompiling (only turning fog on or off does):
 
 .. code-block:: python
 
    fast = SensorCamera.RenderConfig()
    fidelity = SensorCamera.RenderConfig(
-       render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=32
+       render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=16, path_denoise=True
    )
    camera.update(state, camera_transforms, camera_rays, color_image=color, render_config=fidelity)
 
@@ -213,16 +211,14 @@ Path tracing reads per-shape roughness, metallic and emissive color. Call
 :meth:`~newton.sensors.SensorCamera.register_custom_attributes` on the builder before importing,
 and :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``UsdPreviewSurface``.
 
-Paths sample the lights and the emissive spheres and boxes of their world directly, weighted
-against BSDF sampling with multiple importance sampling; other emissive shapes light the scene
-only when a bounce finds them. Two launch-time settings, which do not recompile, trade bias and
-cost for noise:
-
-- ``path_max_indirect`` (default 10) caps the light a bounce adds, removing the bright speckles
-  of rare paths such as caustics through mirrors at the cost of some energy; 0 disables it.
-- ``path_denoise`` denoises color with the OptiX AI denoiser, guided by the albedo and normals of
-  the first hit. It needs a CUDA device and the ``newton[optix]`` extra, on either backend. Views
-  are denoised in stacks of up to 4096 rows.
+- **Lights:** paths sample the lights and the emissive spheres and boxes of their world directly,
+  combined with BSDF sampling by multiple importance sampling.
+- ``path_max_indirect`` (default 10) caps the light a bounce adds, trading a little energy for
+  no fireflies; 0 disables it.
+- ``path_denoise`` runs the OptiX AI denoiser, guided by the first hit's albedo and normals. It
+  needs CUDA and the ``newton[optix]`` extra, on either backend.
+- ``path_fog_density`` fills the space in front of the camera with fog that scatters light into
+  god rays. Light reaching the fog is not attenuated, and rays that hit nothing see no fog.
 
 Solver Observables
 ------------------
