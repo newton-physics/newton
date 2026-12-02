@@ -223,6 +223,15 @@ for _dtype in [float, wp.transform, wp.spatial_vector]:
 # Actuator scatter/gather kernels
 
 
+def _check_actuator_parameter_shape(actuator: Any, component: Any, name: str, values: Any) -> None:
+    """Raise ValueError unless *values* is a 1-D array with one entry per actuator."""
+    if values.ndim != 1 or values.shape[0] != actuator.num_actuators:
+        raise ValueError(
+            f"{type(component).__name__}.{name} has shape {values.shape}; only parameters with one entry per "
+            f"actuator ({actuator.num_actuators},) are supported"
+        )
+
+
 @wp.kernel
 def _build_actuator_dof_lookup_kernel(actuator_dofs: wp.array[wp.uint32], lookup: wp.array[int]):
     """Scatter ``lookup[actuator_dofs[i]] = i``, skipping DOFs beyond the lookup range.
@@ -2483,7 +2492,7 @@ class ArticulationView:
         during CUDA graph capture when the device's memory pool is enabled.
 
         Note:
-            Assumes one DOF per actuator.
+            Maps each actuator to the DOF of its first joint.
 
         Returns array of shape (world_count * dofs_per_world,) where each element is:
         - actuator parameter index if that DOF is actuated
@@ -2513,11 +2522,11 @@ class ArticulationView:
         lookup = wp.full(
             dof_layout.max_model_index(self.world_count, self.count_per_world) + 1, -1, dtype=int, device=device
         )
-        if actuator.indices.shape[0] > 0:
+        if actuator.num_actuators > 0:
             wp.launch(
                 _build_actuator_dof_lookup_kernel,
-                dim=actuator.indices.shape[0],
-                inputs=[actuator.indices],
+                dim=actuator.num_actuators,
+                inputs=[actuator._indices[0]],
                 outputs=[lookup],
                 device=device,
             )
@@ -2555,9 +2564,12 @@ class ArticulationView:
         """Read an actuator-component parameter for every DOF in this view.
 
         The returned array covers all DOFs selected by the view (one column
-        per DOF, one row per world).  DOFs that are not driven by
-        *actuator* are left at zero; driven DOFs contain the
-        corresponding value gathered from ``component.<name>``.
+        per DOF, one row per world).  Each actuator maps to the first DOF of
+        its joints, which contains the corresponding value gathered from
+        ``component.<name>``; all other
+        DOFs, including further joints of an actuator with a transmission,
+        are left at zero.  If several actuators of *actuator* share that
+        first DOF, the one with the highest index wins.
 
         The first eager :meth:`get_actuator_parameter` or :meth:`set_actuator_parameter` call for
         an actuator builds the view's DOF mapping for it with device kernels and caches it. A call
@@ -2573,7 +2585,7 @@ class ArticulationView:
                 :class:`~newton.actuators.DriveBase`,
                 :class:`~newton.actuators.ClampingBase`,
                 :class:`~newton.actuators.MotorDC`, or
-                :class:`~newton.actuators.InputProcessorDelay` instance.
+                :class:`~newton.actuators.CommandInterfaceDelay` instance.
             name: Attribute name on *component* (e.g. ``"kp"``, ``"max_effort"``,
                 ``"delay_steps"``).
 
@@ -2581,12 +2593,18 @@ class ArticulationView:
             Parameter values shaped ``(world_count, dofs_per_world)`` where
             ``dofs_per_world`` is the total number of DOFs in the view (not
             just the actuated subset).
+
+        Raises:
+            ValueError: The parameter does not hold one entry per actuator,
+                e.g. the per-joint ``gear`` of a
+                :class:`~newton.actuators.TransmissionFixed`.
         """
         mapping = self._get_actuator_dof_mapping(actuator)
         if len(mapping) == 0:
             return wp.empty((self.world_count, 0), dtype=float, device=self.device)
 
         src = getattr(component, name)
+        _check_actuator_parameter_shape(actuator, component, name, src)
         dofs_per_world = len(mapping) // self.world_count
 
         dst = wp.zeros(len(mapping), dtype=src.dtype, device=self.device)
@@ -2612,6 +2630,9 @@ class ArticulationView:
         *values* must cover all DOFs in the view (one column per DOF, one row
         per world).  Only entries whose DOFs are actually driven by *actuator*
         are written back to ``component.<name>``; the rest are ignored.
+        As in :meth:`get_actuator_parameter`, each actuator maps to the first
+        DOF of its joints, and the actuator with the
+        highest index wins if several share it.
 
         The first eager :meth:`get_actuator_parameter` or :meth:`set_actuator_parameter` call for
         an actuator builds the view's DOF mapping for it with device kernels and caches it. A call
@@ -2626,12 +2647,17 @@ class ArticulationView:
                 :class:`~newton.actuators.DriveBase`,
                 :class:`~newton.actuators.ClampingBase`,
                 :class:`~newton.actuators.MotorDC`, or
-                :class:`~newton.actuators.InputProcessorDelay` instance.
+                :class:`~newton.actuators.CommandInterfaceDelay` instance.
             name: Attribute name on *component* (e.g. ``"kp"``, ``"max_effort"``,
                 ``"delay_steps"``).
             values: New parameter values shaped ``(world_count, dofs_per_world)``
                 where ``dofs_per_world`` is the total number of DOFs in the view.
             mask: Per-world mask ``(world_count,)``. Only masked worlds are updated.
+
+        Raises:
+            ValueError: The parameter does not hold one entry per actuator,
+                e.g. the per-joint ``gear`` of a
+                :class:`~newton.actuators.TransmissionFixed`.
         """
         mask = self._resolve_world_mask(mask)
         mapping = self._get_actuator_dof_mapping(actuator)
@@ -2639,6 +2665,7 @@ class ArticulationView:
             return
 
         dst = getattr(component, name)
+        _check_actuator_parameter_shape(actuator, component, name, dst)
         dofs_per_world = len(mapping) // self.world_count
         expected_shape = (self.world_count, dofs_per_world, *dst.shape[1:])
 

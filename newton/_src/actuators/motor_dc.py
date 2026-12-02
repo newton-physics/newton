@@ -162,7 +162,7 @@ class MotorDC:
 
         Args:
             device: Warp device to use.
-            num_actuators: Number of actuators (DOFs) this motor manages.
+            num_actuators: Number of actuators this motor manages.
             requires_grad: Whether to allocate internal buffers with gradient support.
         """
 
@@ -221,7 +221,9 @@ class MotorDC:
         Args:
             voltage_command: Voltage command [V]. Shape ``(N,)``.
             forces: Motor effort [N or N·m]. Shape ``(N,)``.
-            velocities: Joint velocities [m/s or rad/s].
+            velocities: Actuator velocities [m/s or rad/s] of the simulated
+                joints, see
+                :meth:`TransmissionBase.compute_velocity <newton.actuators.TransmissionBase.compute_velocity>`.
             vel_indices: Indices into *velocities* for each slot.
             supply_voltage: Actual supply voltage of each slot [V], written
                 by :meth:`compute_supply_voltage`. Shape ``(N,)``.

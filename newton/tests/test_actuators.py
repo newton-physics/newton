@@ -4,7 +4,6 @@
 """Tests for Newton actuators."""
 
 import bisect
-import dataclasses
 import json
 import math
 import os
@@ -31,11 +30,13 @@ from newton._src.utils.import_usd import parse_usd
 from newton.actuators import (
     Actuator,
     ActuatorParsed,
+    ActuatorSensorEncoder,
     ClampingBase,
     ClampingCurrentDuty,
     ClampingDCMotor,
     ClampingMaxEffort,
     ClampingPositionBased,
+    CommandInterfaceDelay,
     DriveBase,
     DriveNeuralGRU,
     DriveNeuralLSTM,
@@ -43,13 +44,11 @@ from newton.actuators import (
     DriveOutputSpace,
     DrivePD,
     DrivePID,
-    InputProcessorBase,
-    InputProcessorDelay,
-    InputProcessorEncoder,
     JointSpaceResponse,
     MotorDC,
     PowerSupplyBattery,
     PowerSupplyDCSource,
+    TransmissionFixed,
     parse_actuator_prim,
 )
 from newton.selection import ArticulationView
@@ -317,24 +316,6 @@ def _build_gru_onnx(
 
 # Regularize the fixtures' idealized point masses without changing their
 # effective dynamics from the inertia that validation previously synthesized.
-
-
-def _delay_inputs(target_pos, target_vel, indices, feedforward=None):
-    """Minimal :class:`InputProcessorBase.Inputs` for driving a delay directly."""
-    zeros = wp.zeros(len(indices), dtype=wp.float32, device=target_pos.device)
-    return InputProcessorBase.Inputs(
-        positions=zeros,
-        velocities=zeros,
-        target_pos=target_pos,
-        target_vel=target_vel,
-        feedforward=feedforward,
-        pos_indices=indices,
-        vel_indices=indices,
-        target_pos_indices=indices,
-        target_vel_indices=indices,
-        sim_positions=zeros,
-        sim_velocities=zeros,
-    )
 
 
 _POINT_MASS_INERTIA = wp.mat33(1.0e-6, 0.0, 0.0, 0.0, 1.0e-6, 0.0, 0.0, 0.0, 1.0e-6)
@@ -733,20 +714,19 @@ def _actuator_dofs(model):
     """Return the DOF of each actuator of *model*, indexed like per-actuator arrays."""
     dofs = np.full(model.actuator_count, -1)
     for actuator in model.actuators:
-        dofs[actuator.actuator_indices.numpy()] = actuator.indices.numpy()
+        dofs[actuator.actuator_indices.numpy()] = np.atleast_2d(actuator.indices.numpy())[0]
     return dofs
 
 
 def _delay_of(actuator):
-    """Return the actuator's InputProcessorDelay, or None."""
-    return next((p for p in actuator.input_processors if isinstance(p, InputProcessorDelay)), None)
+    """Return the actuator's CommandInterfaceDelay, or None."""
+    return actuator.command_interface if isinstance(actuator.command_interface, CommandInterfaceDelay) else None
 
 
 def _delay_state_of(actuator_state):
-    """Return the actuator state's InputProcessorDelay.State, or None."""
-    return next(
-        (s for s in actuator_state.input_processor_states or () if isinstance(s, InputProcessorDelay.State)), None
-    )
+    """Return the actuator state's CommandInterfaceDelay.State, or None."""
+    state = actuator_state.command_interface_state
+    return state if isinstance(state, CommandInterfaceDelay.State) else None
 
 
 @requires("onnx", "warp_nn")
@@ -1103,12 +1083,10 @@ class TestDriveNeuralGRU(unittest.TestCase):
             pos_indices=case.actuator.pos_indices,
             target_pos_indices=case.actuator.target_pos_indices,
             drive=DriveNeuralGRU(path),
-            input_processors=[
-                InputProcessorDelay(
-                    delay_steps=wp.full(3, 1, dtype=wp.int32, device=self.device),
-                    max_delay=1,
-                )
-            ],
+            command_interface=CommandInterfaceDelay(
+                delay_steps=wp.full(3, 1, dtype=wp.int32, device=self.device),
+                max_delay=1,
+            ),
         )
         case.state_a = case.actuator.state()
         case.state_b = case.actuator.state()
@@ -3076,7 +3054,7 @@ class TestMotorDC(unittest.TestCase):
     def test_dc_source_supply(self):
         """Each servo reads the voltage its DC source solved for after the previous step.
 
-        Per world, the knee servo, which has an encoder, and an
+        Per world, the knee servo, which has a sensor, and an
         ankle servo share source 0, and a second ankle servo draws from
         source 1. The knee is its own actuator group and the ankle servos
         share one, so a source spans groups and two servos of one group act
@@ -3119,7 +3097,7 @@ class TestMotorDC(unittest.TestCase):
         knee_servo = template.add_actuator(
             DrivePD,
             index=knee,
-            input_processors=[(InputProcessorEncoder, {"output_joint": "backlash"})],
+            sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
             **servo,
         )
         ankle_servos = [template.add_actuator(DrivePD, index=ankle, **servo) for _ in range(2)]
@@ -3376,7 +3354,7 @@ class TestDelay(unittest.TestCase):
         n, max_delay = 2, 5
         device = wp.get_device()
         delays = wp.array([max_delay] * n, dtype=wp.int32, device=device)
-        delay = InputProcessorDelay(delay_steps=delays, max_delay=max_delay)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=max_delay)
         delay.finalize(device, n)
 
         ds = delay.state(n, device)
@@ -3391,7 +3369,7 @@ class TestDelay(unittest.TestCase):
         n, delay_val = 1, 2
         device = wp.get_device()
         delays = wp.array([delay_val], dtype=wp.int32, device=device)
-        delay = InputProcessorDelay(delay_steps=delays, max_delay=delay_val)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=delay_val)
         delay.finalize(device, n)
 
         indices = wp.array([0], dtype=wp.uint32, device=device)
@@ -3406,7 +3384,7 @@ class TestDelay(unittest.TestCase):
 
             out_pos, _out_vel, _out_act = delay.get_delayed_targets(tgt_pos, tgt_vel, None, indices, indices, state_0)
             read_history.append(out_pos.numpy()[0])
-            delay.update_state(_delay_inputs(tgt_pos, tgt_vel, indices), state_0, state_1)
+            delay.update_state(tgt_pos, tgt_vel, None, indices, indices, state_0, state_1)
             state_0, state_1 = state_1, state_0
 
         self.assertAlmostEqual(read_history[0], 10.0, places=4, msg="step 0: empty buffer -> current target")
@@ -3420,7 +3398,7 @@ class TestDelay(unittest.TestCase):
         n = 2
         device = wp.get_device()
         delays = wp.array([0, 1], dtype=wp.int32, device=device)
-        delay = InputProcessorDelay(delay_steps=delays, max_delay=1)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=1)
         delay.finalize(device, n)
 
         indices = wp.array([0, 1], dtype=wp.uint32, device=device)
@@ -3438,7 +3416,7 @@ class TestDelay(unittest.TestCase):
             result = out_pos.numpy()
             history_dof0.append(result[0])
             history_dof1.append(result[1])
-            delay.update_state(_delay_inputs(tgt_pos, tgt_vel, indices), state_0, state_1)
+            delay.update_state(tgt_pos, tgt_vel, None, indices, indices, state_0, state_1)
             state_0, state_1 = state_1, state_0
 
         # DOF 0 (delay=0): always sees current target
@@ -3454,59 +3432,15 @@ class TestDelay(unittest.TestCase):
         self.assertAlmostEqual(history_dof1[3], 30.0, places=4, msg="dof1 step 3: reads step 2 (30)")
 
 
-@wp.kernel
-def _scale_positions_kernel(
-    positions: wp.array[float],
-    pos_indices: wp.array[wp.uint32],
-    scale: wp.array[float],
-    out: wp.array[float],
-):
-    i = wp.tid()
-    out[i] = positions[pos_indices[i]] * scale[i]
-
-
-class _ScalePositions(InputProcessorBase):
-    """Test processor that replaces ``positions`` with one scaled entry per slot."""
-
-    @classmethod
-    def resolve_arguments(cls, args):
-        return {"scale": float(args["scale"])}
-
-    def __init__(self, scale):
-        self.scale = scale
-
-    def finalize(self, device, num_actuators, requires_grad=False):
-        self._out = wp.zeros(num_actuators, dtype=float, device=device)
-        self._slots = wp.array(np.arange(num_actuators, dtype=np.uint32), device=device)
-
-    def process(self, inputs, state, dt):
-        wp.launch(
-            _scale_positions_kernel,
-            dim=len(self._out),
-            inputs=[inputs.positions, inputs.pos_indices, self.scale],
-            outputs=[self._out],
-            device=self._out.device,
-        )
-        return dataclasses.replace(inputs, positions=self._out, pos_indices=self._slots)
-
-
-class _RemapVelocityIndices(InputProcessorBase):
-    """Test processor that breaks the contract by replacing ``vel_indices``."""
-
-    def finalize(self, device, num_actuators, requires_grad=False):
-        self._slots = wp.array(np.arange(num_actuators, dtype=np.uint32), device=device)
-
-    def process(self, inputs, state, dt):
-        return dataclasses.replace(inputs, vel_indices=self._slots)
-
-
-class TestInputProcessors(unittest.TestCase):
-    """Input processors composed through ModelBuilder.add_actuator."""
+class TestAddActuatorChecks(unittest.TestCase):
+    """Input checks of ModelBuilder.add_actuator."""
 
     def test_add_actuator_rejects_invalid_targets(self):
-        """The actuated DOF and a backlash joint must belong to the current world or be global.
+        """Reject actuator DOFs and joints of another world, mismatched joint types and untransmitted joints.
 
-        The backlash joint must also have the type of the actuated joint.
+        The actuated DOF and a backlash joint must belong to the current world
+        or be global, the backlash joint must have the type of the actuated
+        joint, and several driven joints need a transmission.
         """
         template = newton.ModelBuilder()
         link = template.add_link()
@@ -3515,62 +3449,58 @@ class TestInputProcessors(unittest.TestCase):
         builder.add_world(template)
         builder.begin_world()
         builder.add_builder(template)
-        builder.add_actuator(DrivePD, index=1, kp=1.0, input_processors=[(InputProcessorEncoder, {"output_joint": 1})])
+        builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 1}))
 
         with self.assertRaisesRegex(ValueError, "DOF index 0 belongs to world 0"):
             builder.add_actuator(DrivePD, index=0, kp=1.0)
         with self.assertRaisesRegex(ValueError, "joint index 0 belongs to world 0"):
-            builder.add_actuator(
-                DrivePD, index=1, kp=1.0, input_processors=[(InputProcessorEncoder, {"output_joint": 0})]
-            )
+            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 0}))
         slider = builder.add_joint_prismatic(parent=-1, child=builder.add_link(), axis=newton.Axis.Z)
         with self.assertRaisesRegex(ValueError, "must have the type of the actuated joint"):
+            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": slider}))
+        with self.assertRaisesRegex(ValueError, "add a transmission"):
+            builder.add_actuator(DrivePD, index=[1, builder.joint_qd_start[slider]], kp=1.0)
+        with self.assertRaisesRegex(ValueError, "position index 0 belongs to world 0"):
+            builder.add_actuator(DrivePD, index=1, pos_index=0, kp=1.0)
+        with self.assertRaisesRegex(ValueError, "TransmissionFixed got unknown parameter"):
+            builder.add_actuator(DrivePD, index=1, kp=1.0, transmission=(TransmissionFixed, {"ratio": 2.0}))
+        with self.assertRaisesRegex(ValueError, "ActuatorSensorEncoder got unknown parameter"):
             builder.add_actuator(
-                DrivePD, index=1, kp=1.0, input_processors=[(InputProcessorEncoder, {"output_joint": slider})]
+                DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 1, "offset": 0.1})
             )
 
-    def test_processor_must_keep_vel_indices(self):
-        """Actuator.step rejects a processor that replaces ``vel_indices``."""
-        n = 2
-        actuator = Actuator(
-            indices=wp.array([1, 3], dtype=wp.uint32),
-            drive=DrivePD(kp=wp.ones(n, dtype=float), kd=wp.zeros(n, dtype=float)),
-            input_processors=[_RemapVelocityIndices()],
-        )
-        state = types.SimpleNamespace(joint_q=wp.zeros(4, dtype=float), joint_qd=wp.zeros(4, dtype=float))
-        control = types.SimpleNamespace(
-            joint_target_q=wp.zeros(4, dtype=float),
-            joint_target_qd=wp.zeros(4, dtype=float),
-            joint_act=None,
-            joint_f=wp.zeros(4, dtype=float),
-        )
-        with self.assertRaisesRegex(ValueError, "_RemapVelocityIndices.process"):
-            actuator.step(state, control, dt=0.01)
+        out_of_range = newton.ModelBuilder()
+        out_of_range.add_joint_revolute(parent=-1, child=out_of_range.add_link(), axis=newton.Axis.Z)
+        out_of_range.add_actuator(DrivePD, index=5, kp=1.0)
+        with self.assertRaisesRegex(ValueError, "index 5 is out of range"):
+            out_of_range.finalize()
+
+
+class TestSensors(unittest.TestCase):
+    """Sensors measuring the joint positions and velocities before the transmission."""
 
     def test_backlash_drive_reads_link_side_joint(self):
-        """The drive sees actuated + backlash joint position and the actuated velocity, in every replicated world.
+        """The drive sees actuated + backlash joint position and velocity, in every replicated world.
 
-        A processor that replaces ``positions`` runs first, so the backlash
-        joint must be read from the unprocessed simulation arrays.
+        A free base makes the ``joint_q`` and ``joint_qd`` offsets of each
+        world differ. Implicit mode accepts the sensor with a warning.
         """
-        kp, kd, target, scale = 10.0, 2.0, 1.0, 2.0
+        kp, kd, target = 10.0, 2.0, 1.0
         template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        motor = template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
-        output = template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
-        j_motor = template.add_joint_revolute(parent=-1, child=motor, axis=newton.Axis.Z)
+        base, motor, output = (template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA) for _ in range(3))
+        j_base = template.add_joint_free(base)
+        j_motor = template.add_joint_revolute(parent=base, child=motor, axis=newton.Axis.Z)
         j_backlash = template.add_joint_revolute(
             parent=motor, child=output, axis=newton.Axis.Z, limit_lower=-0.05, limit_upper=0.05, label="backlash"
         )
-        template.add_articulation([j_motor, j_backlash])
+        template.add_articulation([j_base, j_motor, j_backlash])
         template.add_actuator(
             DrivePD,
             index=template.joint_qd_start[j_motor],
+            pos_index=template.joint_q_start[j_motor],
             kp=kp,
             kd=kd,
-            input_processors=[
-                (_ScalePositions, {"scale": scale}),
-                (InputProcessorEncoder, {"output_joint": "backlash"}),
-            ],
+            sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
         )
 
         builder = newton.ModelBuilder()
@@ -3578,8 +3508,15 @@ class TestInputProcessors(unittest.TestCase):
         model = builder.finalize()
         state = model.state()
         control = model.control()
-        q = np.array([0.3, 0.04, -0.2, -0.05], dtype=np.float32)
-        qd = np.array([0.5, 0.1, -1.0, 0.2], dtype=np.float32)
+        worlds = np.arange(2)
+        motor_q = worlds * template.joint_coord_count + template.joint_q_start[j_motor]
+        backlash_q = worlds * template.joint_coord_count + template.joint_q_start[j_backlash]
+        motor_qd = worlds * template.joint_dof_count + template.joint_qd_start[j_motor]
+        backlash_qd = worlds * template.joint_dof_count + template.joint_qd_start[j_backlash]
+        q = state.joint_q.numpy()
+        q[motor_q], q[backlash_q] = [0.3, -0.2], [0.04, -0.05]
+        qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        qd[motor_qd], qd[backlash_qd] = [0.5, -1.0], [0.1, 0.2]
         state.joint_q.assign(q)
         state.joint_qd.assign(qd)
         control.joint_target_q.fill_(target)
@@ -3587,9 +3524,191 @@ class TestInputProcessors(unittest.TestCase):
         actuator = model.actuators[0]
         actuator.step(state, control, dt=0.01)
 
-        expected = [kp * (target - (scale * q[w] + q[w + 1])) - kd * qd[w] for w in (0, 2)]
-        np.testing.assert_allclose(control.joint_f.numpy()[[0, 2]], expected, rtol=1e-5)
-        np.testing.assert_array_equal(control.joint_f.numpy()[[1, 3]], [0.0, 0.0])
+        expected = np.zeros(model.joint_dof_count)
+        expected[motor_qd] = kp * (target - (q[motor_q] + q[backlash_q])) - kd * (qd[motor_qd] + qd[backlash_qd])
+        np.testing.assert_allclose(control.joint_f.numpy(), expected, rtol=1e-5, atol=1e-6)
+        with self.assertWarnsRegex(NewtonWarning, "ActuatorSensorEncoder"):
+            actuator.set_effort_mode_implicit(JointSpaceResponse(model))
+
+    def test_gear_reads_measured_position_in_actuator_units(self):
+        """With gears, the drive reads the measured joint positions in actuator units, in every replicated world.
+
+        The actuator drives the motor joint with gear 3 and a second joint
+        with gear -2, and the sensor adds the backlash joint to the motor
+        joint: ``s = 3 (q_motor + q_backlash) - 2 q_other`` and
+        ``ṡ = 3 (q̇_motor + q̇_backlash) - 2 q̇_other``. In world 0, the motor
+        joint at 0.1 rad and 0.5 rad/s and the backlash joint at 0.02 rad and
+        0.1 rad/s give ``s = 0.36`` and ``ṡ = 1.8``; the PD effort
+        10 · (1 - 0.36) - 2 · 1.8 = 2.8 reaches the motor joint as 8.4 N·m
+        and the second joint as -5.6 N·m.
+        """
+        kp, kd = 10.0, 2.0
+        gear = np.array([3.0, -2.0])
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        motor, output, other = (template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA) for _ in range(3))
+        j_motor = template.add_joint_revolute(parent=-1, child=motor, axis=newton.Axis.Z)
+        j_backlash = template.add_joint_revolute(
+            parent=motor, child=output, axis=newton.Axis.Z, limit_lower=-0.05, limit_upper=0.05, label="backlash"
+        )
+        j_other = template.add_joint_revolute(parent=motor, child=other, axis=newton.Axis.Z)
+        template.add_articulation([j_motor, j_backlash, j_other])
+        template.add_actuator(
+            DrivePD,
+            index=[template.joint_qd_start[j_motor], template.joint_qd_start[j_other]],
+            kp=kp,
+            kd=kd,
+            sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
+            transmission=(TransmissionFixed, {"gear": gear.tolist()}),
+        )
+
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize()
+        state, control = model.state(), model.control()
+        q = np.array([[0.1, 0.02, 0.0], [-0.2, -0.03, 0.1]], dtype=np.float32)
+        qd = np.array([[0.5, 0.1, 0.0], [-1.0, 0.3, 0.4]], dtype=np.float32)
+        target = np.array([1.0, 0.5], dtype=np.float32)
+        state.joint_q.assign(q.ravel())
+        state.joint_qd.assign(qd.ravel())
+        control.actuator_target_pos.assign(target)
+
+        model.actuators[0].step(state, control, dt=0.01)
+
+        s = gear[0] * (q[:, 0] + q[:, 1]) + gear[1] * q[:, 2]
+        s_dot = gear[0] * (qd[:, 0] + qd[:, 1]) + gear[1] * qd[:, 2]
+        tau = kp * (target - s) - kd * s_dot
+        expected = np.stack([gear[0] * tau, np.zeros(2), gear[1] * tau], axis=1)
+        np.testing.assert_allclose(tau[0], 2.8, rtol=1e-5)
+        np.testing.assert_allclose(control.joint_f.numpy(), expected.ravel(), rtol=1e-5, atol=1e-6)
+
+        # A ClampingDCMotor reads the simulated velocity, not the measured one: with gear 2, the motor joint
+        # at 1 rad/s and the backlash joint at 3 rad/s, the clamp sees 2 rad/s, not 8, and allows
+        # 10 · (1 - 2 / 10) = 8 N·m, i.e. 16 N·m at the motor joint (4 N·m with the measured velocity).
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        motor, output = (builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA) for _ in range(2))
+        j_motor = builder.add_joint_revolute(parent=-1, child=motor, axis=newton.Axis.Z)
+        j_backlash = builder.add_joint_revolute(
+            parent=motor, child=output, axis=newton.Axis.Z, limit_lower=-0.05, limit_upper=0.05, label="backlash"
+        )
+        builder.add_articulation([j_motor, j_backlash])
+        builder.add_actuator(
+            DrivePD,
+            index=builder.joint_qd_start[j_motor],
+            kp=100.0,
+            clamping=[(ClampingDCMotor, {"saturation_effort": 10.0, "velocity_limit": 10.0, "max_motor_effort": 10.0})],
+            sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
+            transmission=(TransmissionFixed, {"gear": 2.0}),
+        )
+        model = builder.finalize()
+        state, control = model.state(), model.control()
+        state.joint_qd.assign(np.array([1.0, 3.0], dtype=np.float32))
+        control.actuator_target_pos.fill_(10.0)
+        model.actuators[0].step(state, control, dt=0.01)
+        np.testing.assert_allclose(control.joint_f.numpy(), [16.0, 0.0], rtol=1e-5, atol=1e-6)
+
+
+class TestTransmission(unittest.TestCase):
+    """Transmissions mapping actuator effort onto several DOFs."""
+
+    def test_fixed_transmission_fans_effort_out(self):
+        """Fan applied and raw effort out to every driven DOF by its gear and efficiency, and refuse implicit mode.
+
+        The joints at 0.1 and 0.2 give ``s = 3 · 0.1 - 0.5 · 0.2 = 0.2``, unscaled
+        by the efficiency, so the raw effort is 2 · (1 - 0.2) = 1.6 and the
+        applied effort is clamped to 1.
+        """
+        actuator = Actuator(
+            indices=wp.array([[0], [2]], dtype=wp.uint32),
+            drive=DrivePD(kp=wp.full(1, 2.0, dtype=float), kd=wp.zeros(1, dtype=float)),
+            clamping=[ClampingMaxEffort(max_effort=wp.full(1, 1.0, dtype=float))],
+            transmission=TransmissionFixed(
+                gear=wp.array([[3.0], [-0.5]], dtype=float), efficiency=wp.array([[0.5], [0.8]], dtype=float)
+            ),
+            actuator_indices=wp.array([0], dtype=wp.uint32),
+            control_computed_output_attr="raw_effort",
+        )
+        state = types.SimpleNamespace(joint_q=wp.array([0.1, 0.0, 0.2], dtype=float), joint_qd=wp.zeros(3, dtype=float))
+        control = types.SimpleNamespace(
+            actuator_target_pos=wp.full(1, 1.0, dtype=float),
+            actuator_target_vel=wp.zeros(1, dtype=float),
+            actuator_feedforward=None,
+            joint_f=wp.zeros(3, dtype=float),
+            raw_effort=wp.zeros(3, dtype=float),
+        )
+        actuator.step(state, control, dt=0.01)
+
+        np.testing.assert_allclose(control.joint_f.numpy(), [1.5, 0.0, -0.4], rtol=1e-6)
+        np.testing.assert_allclose(control.raw_effort.numpy(), [2.4, 0.0, -0.64], rtol=1e-5)
+        with self.assertRaisesRegex(NotImplementedError, "TransmissionFixed"):
+            actuator.set_effort_mode_implicit(None)
+
+    def test_differential_actuators_share_joints(self):
+        """Drive two joints as a differential with two actuators.
+
+        Actuator "sum" reads and drives ``0.5 (q_L + q_R)`` and actuator
+        "difference" ``0.5 (q_R - q_L)``, each with its own target in
+        ``actuator_target_pos``. With ``kp = 4``, ``q = 0`` and targets 2 and
+        1, the efforts 8 and 4 add up to 0.5 * 8 - 0.5 * 4 = 2 on the left
+        joint and 0.5 * 8 + 0.5 * 4 = 6 on the right one.
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        base = builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
+        joints = [builder.add_joint_free(base)]
+        for _ in range(2):
+            wheel = builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
+            joints.append(builder.add_joint_revolute(parent=base, child=wheel, axis=newton.Axis.Z))
+        builder.add_articulation(joints)
+        dofs = [builder.joint_qd_start[j] for j in joints[1:]]
+        coords = [builder.joint_q_start[j] for j in joints[1:]]
+        for row in ([0.5, 0.5], [-0.5, 0.5]):
+            builder.add_actuator(
+                DrivePD,
+                index=dofs,
+                pos_index=coords,
+                kp=4.0,
+                transmission=(TransmissionFixed, {"gear": row}),
+            )
+        model = builder.finalize()
+        (actuator,) = model.actuators
+
+        state, control = model.state(), model.control()
+        control.actuator_target_pos.assign([2.0, 1.0])
+        actuator.step(state, control, dt=0.01)
+        np.testing.assert_allclose(control.joint_f.numpy()[dofs], [2.0, 6.0], rtol=1e-6)
+
+    def test_add_actuator_builds_transmission_in_every_world(self):
+        """Offset transmission DOFs per world, group by transmission, and apply one efficiency to all joints."""
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        joints = []
+        for _ in range(3):
+            link = template.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
+            joints.append(template.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z))
+        template.add_articulation(joints)
+        template.add_actuator(
+            DrivePD,
+            index=[1, 2],
+            kp=2.0,
+            transmission=(TransmissionFixed, {"gear": [0.5, -1.0], "efficiency": 0.5}),
+        )
+        template.add_actuator(DrivePD, index=0, kp=1.0)
+        with self.assertRaisesRegex(ValueError, "efficiency must be in"):
+            template.add_actuator(DrivePD, index=0, transmission=(TransmissionFixed, {"efficiency": 1.5}))
+
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize()
+        state = model.state()
+        control = model.control()
+        control.joint_target_q.fill_(1.0)
+        control.actuator_target_pos.fill_(1.0)
+        for actuator in model.actuators:
+            actuator.step(state, control, dt=0.01)
+
+        self.assertEqual(len(model.actuators), 2)
+        np.testing.assert_allclose(control.joint_f.numpy(), [1.0, 0.5, -1.0] * 2, rtol=1e-6)
+
+        control.clear()
+        np.testing.assert_array_equal(control.actuator_target_pos.numpy(), np.zeros(model.actuator_count))
 
 
 # ---------------------------------------------------------------------------
@@ -4666,7 +4785,7 @@ class TestActuatorStep(unittest.TestCase):
             index=dof_a,
             kp=kp,
             kd=kd,
-            input_processors=[(InputProcessorDelay, {"delay_steps": delay_a})],
+            command_interface=(CommandInterfaceDelay, {"delay_steps": delay_a}),
             clamping=[(ClampingDCMotor, dc_args)],
         )
         template.add_actuator(
@@ -4674,7 +4793,7 @@ class TestActuatorStep(unittest.TestCase):
             index=dof_b,
             kp=kp,
             kd=kd,
-            input_processors=[(InputProcessorDelay, {"delay_steps": delay_b})],
+            command_interface=(CommandInterfaceDelay, {"delay_steps": delay_b}),
             clamping=[(ClampingDCMotor, dc_args)],
         )
 
@@ -4793,12 +4912,12 @@ class TestActuatorStep(unittest.TestCase):
         * PID with ``ki = 3``, ``dt = 0.1``: ``effort_k = 2 t_k + 0.3 sum_{j<=k} t_j``,
           so ``d loss / d t_j = 2 + 0.3 (5 - j)`` and ``d loss / d q = -10 - 0.3 * 15``.
         * Max effort 50: the last three steps saturate and pass no gradient.
-        * Encoder reading the actuated joint itself: the drive sees ``2 q``,
+        * Sensor reading the actuated joint itself: the drive sees ``2 q``,
           so ``d loss / d q = -2 kp * 5``.
         """
         cases = (
             (
-                (DrivePD, {"input_processors": [(InputProcessorDelay, {"delay_steps": 3})]}),
+                (DrivePD, {"command_interface": (CommandInterfaceDelay, {"delay_steps": 3})}),
                 [20, 20, 20, 20, 40],
                 [8, 2, 0, 0, 0],
                 -10,
@@ -4811,7 +4930,7 @@ class TestActuatorStep(unittest.TestCase):
                 -4,
             ),
             (
-                (DrivePD, {"input_processors": [(InputProcessorEncoder, {"output_joint": 0})]}),
+                (DrivePD, {"sensor": (ActuatorSensorEncoder, {"output_joint": 0})}),
                 [20, 40, 60, 80, 100],
                 [2, 2, 2, 2, 2],
                 -20,
@@ -5939,7 +6058,7 @@ class TestActuatorBuilder(unittest.TestCase):
             ],
         )
         builder.add_actuator(
-            DrivePD, index=dofs[2], kp=150.0, input_processors=[(InputProcessorDelay, {"delay_steps": 4})]
+            DrivePD, index=dofs[2], kp=150.0, command_interface=(CommandInterfaceDelay, {"delay_steps": 4})
         )
 
         model = builder.finalize()
@@ -6004,7 +6123,7 @@ class TestActuatorBuilder(unittest.TestCase):
             kp=100.0,
             kd=10.0,
             pos_index=template.joint_q_start[j1],
-            input_processors=[(InputProcessorDelay, {"delay_steps": 2, "max_delay": 10})],
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 2, "max_delay": 10}),
         )
         template.add_actuator(
             DrivePD,
@@ -6012,7 +6131,7 @@ class TestActuatorBuilder(unittest.TestCase):
             kp=200.0,
             kd=20.0,
             pos_index=template.joint_q_start[j2],
-            input_processors=[(InputProcessorDelay, {"delay_steps": 3})],
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 3}),
         )
 
         builder = newton.ModelBuilder()
@@ -6171,12 +6290,12 @@ def Xform "World"
         self.assertIn("NewtonFooAPI", messages[0])
 
     @requires("pxr.Usd")
-    def test_usd_registered_input_processor_joint_relationship(self):
-        """A registered input processor reads its joint parameter from the USD relationship of the same name."""
+    def test_usd_registered_sensor_joint_relationship(self):
+        """A registered sensor reads its joint parameter from the USD relationship of the same name."""
         from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY  # noqa: PLC0415
 
         newton.actuators.register_actuator_component(
-            "TestEncoderAPI", InputProcessorEncoder, newton.actuators.ComponentKind.INPUT_PROCESSOR
+            "TestEncoderAPI", ActuatorSensorEncoder, newton.actuators.ComponentKind.SENSOR
         )
         self.addCleanup(_SCHEMA_REGISTRY.pop, "TestEncoderAPI")
         asset = os.path.join(os.path.dirname(__file__), "assets", "actuator_test.usda")
@@ -6194,10 +6313,7 @@ def Xform "World"
         builder, result = load("/World/Robot/Joint2")
         model = builder.finalize()
         encoders = [
-            proc
-            for actuator in model.actuators
-            for proc in actuator.input_processors
-            if isinstance(proc, InputProcessorEncoder)
+            actuator.sensor for actuator in model.actuators if isinstance(actuator.sensor, ActuatorSensorEncoder)
         ]
         self.assertEqual(len(encoders), 1)
         joint2 = result["path_joint_map"]["/World/Robot/Joint2"]
@@ -6426,6 +6542,30 @@ class TestActuatorSelectionAPI(unittest.TestCase):
     def test_actuator_selection_two_per_view_with_mask(self):
         self.run_test_actuator_selection(use_mask=True, use_multiple_artics_per_view=True)
 
+    def test_actuator_parameter_of_multi_joint_actuator(self):
+        """Map a multi-joint actuator's parameters to its first joint's DOF, and reject per-joint parameters."""
+        template = newton.ModelBuilder()
+        joints = [
+            template.add_joint_revolute(parent=-1, child=template.add_link(), axis=newton.Axis.Z) for _ in range(2)
+        ]
+        template.add_articulation(joints, label="robot")
+        template.add_actuator(
+            DrivePD,
+            index=[template.joint_qd_start[j] for j in joints],
+            kp=5.0,
+            transmission=(TransmissionFixed, {"gear": [1.0, 2.0]}),
+        )
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize()
+        view = ArticulationView(model, "robot")
+        actuator = model.actuators[0]
+
+        kp = view.get_actuator_parameter(actuator, actuator.drive, "kp")
+        np.testing.assert_allclose(kp.numpy().reshape(view.world_count, -1), [[5.0, 0.0]] * view.world_count)
+        with self.assertRaisesRegex(ValueError, "one entry per actuator"):
+            view.get_actuator_parameter(actuator, actuator.transmission, "gear")
+
     def test_set_actuator_parameter_rejects_invalid_masks_before_launch(self):
         actuator, view = self.build_actuator_view()
         values = wp.ones((view.world_count, 1), dtype=wp.float32, device=view.device)
@@ -6506,7 +6646,7 @@ class TestStateReset(unittest.TestCase):
         n, max_delay = 4, 2
         device = wp.get_device()
         delays = wp.array([max_delay] * n, dtype=wp.int32, device=device)
-        delay = InputProcessorDelay(delay_steps=delays, max_delay=max_delay)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=max_delay)
         delay.finalize(device, n)
 
         state_0 = delay.state(n, device)
@@ -6516,7 +6656,7 @@ class TestStateReset(unittest.TestCase):
         for step in range(3):
             tgt = wp.array([float(step + 1) * 10] * n, dtype=wp.float32, device=device)
             vel = wp.zeros(n, dtype=wp.float32, device=device)
-            delay.update_state(_delay_inputs(tgt, vel, indices), state_0, state_1)
+            delay.update_state(tgt, vel, None, indices, indices, state_0, state_1)
             state_0, state_1 = state_1, state_0
 
         pushes_before = state_0.num_pushes.numpy().copy()
@@ -6542,7 +6682,7 @@ class TestStateReset(unittest.TestCase):
         n, max_delay = 2, 3
         device = wp.get_device()
         delays = wp.array([max_delay] * n, dtype=wp.int32, device=device)
-        delay = InputProcessorDelay(delay_steps=delays, max_delay=max_delay)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=max_delay)
         delay.finalize(device, n)
 
         state = delay.state(n, device)
@@ -6552,7 +6692,7 @@ class TestStateReset(unittest.TestCase):
         for step in range(4):
             tgt = wp.array([float(step + 1)] * n, dtype=wp.float32, device=device)
             vel = wp.zeros(n, dtype=wp.float32, device=device)
-            delay.update_state(_delay_inputs(tgt, vel, indices), state, state_tmp)
+            delay.update_state(tgt, vel, None, indices, indices, state, state_tmp)
             state, state_tmp = state_tmp, state
 
         self.assertTrue(any(p > 0 for p in state.num_pushes.numpy()))
@@ -6650,7 +6790,7 @@ class TestStateReset(unittest.TestCase):
         template.add_articulation([joint])
         dof = template.joint_qd_start[joint]
         template.add_actuator(
-            DrivePID, index=dof, kp=50.0, ki=10.0, kd=5.0, input_processors=[(InputProcessorDelay, {"delay_steps": 2})]
+            DrivePID, index=dof, kp=50.0, ki=10.0, kd=5.0, command_interface=(CommandInterfaceDelay, {"delay_steps": 2})
         )
 
         builder = newton.ModelBuilder()
@@ -6734,7 +6874,7 @@ class TestDelayGraphCapture(unittest.TestCase):
             index=dof,
             kp=200.0,
             kd=10.0,
-            input_processors=[(InputProcessorDelay, {"delay_steps": max_delay})],
+            command_interface=(CommandInterfaceDelay, {"delay_steps": max_delay}),
             clamping=[(ClampingMaxEffort, {"max_effort": 500.0})],
         )
         model = builder.finalize()
@@ -6829,7 +6969,7 @@ class TestActuatorStateAssign(unittest.TestCase):
             kp=0.0,
             ki=1.0,
             kd=0.0,
-            input_processors=[(InputProcessorDelay, {"delay_steps": 2})],
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 2}),
         )
         actuator = builder.finalize(device=device).actuators[0]
         current, advanced = actuator.state(), actuator.state()

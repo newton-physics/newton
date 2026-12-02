@@ -3143,7 +3143,8 @@ def parse_usd(
         builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(coef0, coef1))
 
     # Parse Newton actuator prims from the USD stage.
-    from ..actuators.input_processors.base import InputProcessorBase  # noqa: PLC0415
+    from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
+    from ..actuators.sensors.base import ActuatorSensorBase  # noqa: PLC0415
     from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
 
     actuator_count = 0
@@ -3188,21 +3189,30 @@ def parse_usd(
         coord_index = path_to_coord.get(target_path)
         pos_index = coord_index if coord_index is not None and coord_index != dof_index else None
 
-        input_processor_specs = []
+        command_interface_spec = None
         clamping_specs = []
+        sensor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
-            if issubclass(comp_class, InputProcessorBase):
-                proc_kwargs = dict(comp_kwargs)
+            if issubclass(comp_class, ActuatorSensorBase):
+                sensor_kwargs = dict(comp_kwargs)
                 for name in comp_class.JOINT_PARAMS:
-                    path = proc_kwargs.get(name)
+                    path = sensor_kwargs.get(name)
                     if isinstance(path, str):
                         if path not in path_joint_map:
                             raise ValueError(
                                 f"Actuator prim {prim.GetPath()}: '{name}' references '{path}', "
                                 "which is not a known joint"
                             )
-                        proc_kwargs[name] = path_joint_map[path]
-                input_processor_specs.append((comp_class, proc_kwargs))
+                        sensor_kwargs[name] = path_joint_map[path]
+                resolved_sensor = comp_class.resolve_arguments(sensor_kwargs)
+                sensor_spec = (comp_class, {k: v for k, v in sensor_kwargs.items() if k in resolved_sensor})
+            elif issubclass(comp_class, CommandInterfaceBase):
+                if command_interface_spec is not None:
+                    raise ValueError(
+                        f"Actuator prim {prim.GetPath()} applies more than one command interface schema "
+                        f"({command_interface_spec[0].__name__} and {comp_class.__name__}); an actuator has at most one"
+                    )
+                command_interface_spec = (comp_class, dict(comp_kwargs))
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
@@ -3212,7 +3222,8 @@ def parse_usd(
             index=dof_index,
             clamping=clamping_specs if clamping_specs else None,
             pos_index=pos_index,
-            input_processors=input_processor_specs,
+            command_interface=command_interface_spec,
+            sensor=sensor_spec,
             **drive_kwargs,
         )
         actuator_count += 1
