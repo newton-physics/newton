@@ -76,6 +76,20 @@ def _make_headless_viewer_gl_or_skip(test: unittest.TestCase, *, width: int = 64
         raise
 
 
+def _skip_on_software_renderer(test: unittest.TestCase) -> None:
+    """Skip a pixel comparison on a software OpenGL renderer.
+
+    Apple's software renderer, which hosted macOS CI runners use, drops ground
+    triangles that pass behind the camera, even 32 m quads, so its frames do
+    not show what the viewer draws.
+    """
+    from pyglet import gl
+
+    renderer = ctypes.cast(gl.glGetString(gl.GL_RENDERER), ctypes.c_char_p).value.decode()
+    if "software" in renderer.lower():
+        test.skipTest(f"{renderer} drops triangles that pass behind the camera")
+
+
 def _make_box_model(device: wp.DeviceLike):
     builder = newton.ModelBuilder()
     body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
@@ -1278,6 +1292,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
         viewer = _make_headless_viewer_gl_or_skip(self, width=400, height=300)
 
         try:
+            _skip_on_software_renderer(self)
             viewer.renderer.draw_sky = False
             viewer.renderer.sky_upper = (0.0, 0.0, 0.0)
             viewer.renderer.sky_lower = (0.0, 0.0, 0.0)
@@ -1375,6 +1390,348 @@ class TestViewerGLGetFrame(unittest.TestCase):
             )
             edge_changed_fraction = np.mean(np.any(edge_delta > 2, axis=-1))
             self.assertGreater(edge_changed_fraction, 0.001, "the target boxes have no visible edge overlay")
+        finally:
+            viewer.close()
+
+    def test_huge_ground_renders_like_a_small_ground(self):
+        """Render huge instanced and direct ground meshes like a small ground under shadowing boxes."""
+        viewer = _make_headless_viewer_gl_or_skip(self, width=160, height=120)
+
+        try:
+            _skip_on_software_renderer(self)
+            device = viewer.device
+            renderer = viewer.renderer
+            renderer.draw_sky = False
+            renderer.sky_upper = (0.0, 0.0, 0.0)
+            renderer.sky_lower = (0.0, 0.0, 0.0)
+            renderer.specular_scale = 0.0
+            renderer.spotlight_enabled = False
+            renderer.draw_shadows = True
+
+            quad = [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)]
+            indices = wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32, device=device)
+            normals = wp.array([(0.0, 0.0, 1.0)] * 4, dtype=wp.vec3, device=device)
+            viewer.log_mesh("/test/quad", wp.array(quad, dtype=wp.vec3, device=device), indices, normals, hidden=True)
+            color = wp.array([(0.7, 0.7, 0.7)], dtype=wp.vec3, device=device)
+            material = wp.array([(0.5, 0.0, 0.0, 0.0)], dtype=wp.vec4, device=device)
+            # Offset the huge grounds from the camera like imported USD ground assets.
+            center = (-850000.0, 850000.0, 0.0)
+            for name, size, position in (
+                ("/test/reference", 2.0e3, (0.0, 0.0, 0.0)),
+                ("/test/huge_instance", 2.0e8, center),
+            ):
+                viewer.log_instances(
+                    name,
+                    "/test/quad",
+                    wp.array([wp.transform(position, wp.quat_identity())], dtype=wp.transform, device=device),
+                    wp.array([(size, size, 1.0)], dtype=wp.vec3, device=device),
+                    color,
+                    material,
+                )
+            huge_points = [(x * 2.0e8 + center[0], y * 2.0e8 + center[1], 0.0) for x, y, _ in quad]
+            viewer.log_mesh(
+                "/test/huge_mesh",
+                wp.array(huge_points, dtype=wp.vec3, device=device),
+                indices,
+                normals,
+                color=(0.7, 0.7, 0.7),
+                roughness=0.5,
+                metallic=0.0,
+            )
+            viewer.log_geo("/test/box", newton.GeoType.BOX, (0.6, 0.6, 1.5), 0.0, True, hidden=True)
+            viewer.log_instances(
+                "/test/boxes",
+                "/test/box",
+                wp.array(
+                    [wp.transform((0.0, y, 3.0), wp.quat_identity()) for y in (-1.5, 0.0, 1.5)],
+                    dtype=wp.transform,
+                    device=device,
+                ),
+                wp.array([(1.0, 1.0, 1.0)] * 3, dtype=wp.vec3, device=device),
+                wp.array([(0.9, 0.1, 0.1), (0.1, 0.9, 0.1), (0.1, 0.1, 0.9)], dtype=wp.vec3, device=device),
+                wp.array([(0.5, 0.0, 0.0, 0.0)] * 3, dtype=wp.vec4, device=device),
+            )
+
+            grounds = ("/test/reference", "/test/huge_instance", "/test/huge_mesh")
+            # The last camera stands on the diagonal of the 8 km square that a
+            # single clip box around it would produce; such a square shows
+            # shadow acne there on Apple's OpenGL.
+            cameras = (
+                ((8.0, -8.0, 6.0), (0.0, 0.0, 0.0)),
+                ((0.0, -12.0, 1.2), (0.0, 10.0, 0.4)),
+                ((0.0, 0.0, 2.0), (0.0, 6.0, 0.0)),
+            )
+            for camera_pos, target in cameras:
+                frames = {}
+                for ground in grounds:
+                    for name in grounds:
+                        viewer.objects[name].hidden = name != ground
+                    viewer.set_camera(wp.vec3(*camera_pos), pitch=0.0, yaw=0.0)
+                    viewer.camera.look_at(target)
+                    for _ in range(2):
+                        viewer.begin_frame(0.0)
+                        viewer.end_frame()
+                    frames[ground] = viewer.get_frame().numpy().copy()
+
+                reference = frames["/test/reference"].astype(np.int16)
+                self.assertGreater(np.mean(reference.max(axis=-1) > 10), 0.5, "the reference ground is not visible")
+                for ground in grounds[1:]:
+                    delta = np.abs(frames[ground].astype(np.int16) - reference)
+                    changed_fraction = np.mean(np.any(delta > 2, axis=-1))
+                    self.assertLess(
+                        changed_fraction,
+                        0.01,
+                        f"{ground} differs from a small ground in {changed_fraction:.2%} of the frame "
+                        f"seen from {camera_pos}",
+                    )
+
+            # The source edges of the offset grounds are far away, so the edge
+            # overlay and wireframe mode must not show the edges that clipping adds.
+            viewer.objects["/test/boxes"].hidden = True
+            renderer.draw_shadows = False
+            # Look almost straight down so any diagonal through the clip box center is in view.
+            viewer.set_camera(wp.vec3(1.0, -1.0, 30.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((0.0, 0.0, 0.0))
+            for ground in grounds[1:]:
+                for name in grounds:
+                    viewer.objects[name].hidden = name != ground
+                frames = {}
+                for mode in ("fill", "edges", "wireframe"):
+                    renderer.draw_edges = mode == "edges"
+                    renderer.draw_wireframe = mode == "wireframe"
+                    for _ in range(2):
+                        viewer.begin_frame(0.0)
+                        viewer.end_frame()
+                    frames[mode] = viewer.get_frame().numpy().astype(np.int16)
+                renderer.draw_edges = renderer.draw_wireframe = False
+                edge_fraction = np.mean(np.any(np.abs(frames["edges"] - frames["fill"]) > 2, axis=-1))
+                self.assertLess(edge_fraction, 0.001, f"{ground} shows edges that are not in the source mesh")
+                self.assertLess(
+                    np.mean(frames["wireframe"].max(axis=-1) > 10),
+                    0.001,
+                    f"{ground} wireframe shows edges that are not in the source mesh",
+                )
+        finally:
+            viewer.close()
+
+    def _render_edge_fraction(self, viewer, name, names):
+        """Render ``name`` alone and return the fraction of the frame the edge overlay changes."""
+        for other in names:
+            viewer.objects[other].hidden = other != name
+        frames = []
+        for draw_edges in (False, True):
+            viewer.renderer.draw_edges = draw_edges
+            for _ in range(2):
+                viewer.begin_frame(0.0)
+                viewer.end_frame()
+            frames.append(viewer.get_frame().numpy().astype(np.int16))
+        viewer.renderer.draw_edges = False
+        return np.mean(np.any(np.abs(frames[1] - frames[0]) > 2, axis=-1))
+
+    def test_clipped_mesh_keeps_its_small_triangles_and_their_edges(self):
+        """Clip only the huge triangles of a mesh and keep drawing the others with their edge overlay."""
+        viewer = _make_headless_viewer_gl_or_skip(self, width=200, height=150)
+
+        try:
+            _skip_on_software_renderer(self)
+            device = viewer.device
+            renderer = viewer.renderer
+            renderer.draw_sky = False
+            renderer.sky_upper = renderer.sky_lower = (0.0, 0.0, 0.0)
+            renderer.specular_scale = 0.0
+            renderer.spotlight_enabled = False
+            renderer.draw_shadows = False
+
+            # A 10 x 10 grid of 1 m cells, alone and with one triangle over 10 km behind the camera.
+            n = 11
+            x, y = np.meshgrid(np.arange(n) - 5.0, np.arange(n) - 5.0)
+            grid = np.stack((x.ravel(), y.ravel(), np.zeros(n * n)), axis=1)
+            cell = np.arange(n * n).reshape(n, n)[:-1, :-1].ravel()
+            cells = np.stack((cell, cell + 1, cell + n + 1, cell, cell + n + 1, cell + n), axis=1).reshape(-1, 3)
+            huge = np.array(((-1.0e6, -2.0e6, 0.0), (1.0e6, -2.0e6, 0.0), (0.0, -5.0e5, 0.0)))
+            for name, points, triangles in (
+                ("/test/grid", grid, cells),
+                (
+                    "/test/grid_and_huge",
+                    np.concatenate((grid, huge)),
+                    np.concatenate((cells, [(n * n, n * n + 1, n * n + 2)])),
+                ),
+            ):
+                viewer.log_mesh(
+                    name,
+                    wp.array(points, dtype=wp.vec3, device=device),
+                    wp.array(triangles.reshape(-1), dtype=wp.int32, device=device),
+                    wp.array([(0.0, 0.0, 1.0)] * len(points), dtype=wp.vec3, device=device),
+                    backface_culling=False,
+                )
+            viewer.set_camera(wp.vec3(6.0, -8.0, 7.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((0.0, 0.0, 0.0))
+
+            names = ("/test/grid", "/test/grid_and_huge")
+            fractions = {name: self._render_edge_fraction(viewer, name, names) for name in names}
+            clip = viewer.objects["/test/grid_and_huge"]._camera_clip
+            self.assertTrue(clip.active)
+            self.assertEqual(clip.num_kept_indices, cells.size)
+            # The ring boxes cut the one huge triangle into a few dozen pieces at most.
+            self.assertLess(clip.num_indices, 3 * 200)
+            self.assertGreater(fractions["/test/grid"], 0.05, "the grid shows no edges")
+            self.assertAlmostEqual(
+                fractions["/test/grid_and_huge"],
+                fractions["/test/grid"],
+                delta=0.05 * fractions["/test/grid"],
+                msg="clipping changed the edge overlay of the small triangles",
+            )
+        finally:
+            viewer.close()
+
+    def test_clipped_source_edges_are_drawn_like_small_mesh_edges(self):
+        """Draw a visible source edge of a huge triangle as fully as the same edge of a small mesh."""
+        viewer = _make_headless_viewer_gl_or_skip(self, width=200, height=150)
+
+        try:
+            _skip_on_software_renderer(self)
+            device = viewer.device
+            renderer = viewer.renderer
+            renderer.draw_sky = False
+            renderer.sky_upper = renderer.sky_lower = (0.0, 0.0, 0.0)
+            renderer.specular_scale = 0.0
+            renderer.spotlight_enabled = False
+            renderer.draw_shadows = False
+
+            # The shared diagonal of both quads passes through the view, and their borders lie beyond
+            # the far plane. Only the huge quad is clipped.
+            quad = np.array(((-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)))
+            names = ("/test/small", "/test/huge")
+            for name, size in zip(names, (2.0e3, 2.0e8), strict=True):
+                viewer.log_mesh(
+                    name,
+                    wp.array(quad * size, dtype=wp.vec3, device=device),
+                    wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32, device=device),
+                    wp.array([(0.0, 0.0, 1.0)] * 4, dtype=wp.vec3, device=device),
+                    backface_culling=False,
+                )
+            viewer.set_camera(wp.vec3(-1.0, -6.0, 3.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((0.0, 0.0, 0.0))
+
+            fractions = {name: self._render_edge_fraction(viewer, name, names) for name in names}
+            self.assertTrue(viewer.objects["/test/huge"]._camera_clip.active)
+            self.assertGreater(fractions["/test/small"], 0.002, "the small quad's diagonal is not visible")
+            self.assertGreater(
+                fractions["/test/huge"],
+                0.9 * fractions["/test/small"],
+                "the clipped diagonal is broken up, as when the lines z-fight with the surface",
+            )
+        finally:
+            viewer.close()
+
+    def test_camera_clip_follows_instance_and_mesh_updates(self):
+        """Track instance transforms through ineligible frames and skip read-backs of small animated meshes."""
+        viewer = _make_headless_viewer_gl_or_skip(self, width=64, height=48)
+
+        try:
+            device = viewer.device
+            quad = [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)]
+            indices = wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32, device=device)
+            viewer.log_mesh("/test/quad", wp.array(quad, dtype=wp.vec3, device=device), indices, hidden=True)
+
+            def log_ground(positions, size, hidden=False):
+                count = len(positions)
+                viewer.log_instances(
+                    "/test/ground",
+                    "/test/quad",
+                    wp.array(
+                        [wp.transform(p, wp.quat_identity()) for p in positions], dtype=wp.transform, device=device
+                    ),
+                    wp.array([(size, size, 1.0)] * count, dtype=wp.vec3, device=device),
+                    wp.array([(0.7, 0.7, 0.7)] * count, dtype=wp.vec3, device=device),
+                    wp.array([(0.5, 0.0, 0.0, 0.0)] * count, dtype=wp.vec4, device=device),
+                    hidden=hidden,
+                )
+
+            def render():
+                viewer.begin_frame(0.0)
+                viewer.end_frame()
+
+            viewer.set_camera(wp.vec3(8.0, -8.0, 6.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((0.0, 0.0, 0.0))
+            ground = None
+            # Each ineligible frame must not stop later frames from clipping.
+            for positions, size, hidden in (
+                ([(0.0, 0.0, 0.0), (5.0, 0.0, 0.0)], 2.0e8, False),
+                ([(0.0, 0.0, 0.0)], 1.0, False),
+                ([(0.0, 0.0, 0.0)], 2.0e8, True),
+            ):
+                log_ground(positions, size, hidden)
+                render()
+                ground = viewer.objects["/test/ground"]
+                self.assertFalse(ground._camera_clip.active, f"clipped {len(positions)} instances of size {size}")
+
+            log_ground([(0.0, 0.0, -0.5)], 2.0e8)
+            render()
+            self.assertTrue(ground._camera_clip.active)
+            log_ground([(0.0, 0.0, 0.5)], 2.0e8)
+            render()
+            np.testing.assert_allclose(ground._clip_xform[3, :3], (0.0, 0.0, 0.5))
+
+            # A camera far above the ground still gets the ground below it.
+            viewer.camera.far = 1.0e5
+            viewer.set_camera(wp.vec3(0.0, 0.0, 6000.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((3000.0, 0.0, 0.0))
+            render()
+            self.assertTrue(ground._camera_clip.active)
+            self.assertGreater(ground._camera_clip.num_indices, 0)
+
+            # A transparent ground is clipped to boxes that do not overlap, so it blends once.
+            with mock.patch.object(opengl, "_camera_clip_boxes", wraps=opengl._camera_clip_boxes) as boxes:
+                viewer.log_instances(
+                    "/test/ground",
+                    "/test/quad",
+                    wp.array([wp.transform((0.0, 0.0, 0.0), wp.quat_identity())], dtype=wp.transform, device=device),
+                    wp.array([(2.0e8, 2.0e8, 1.0)], dtype=wp.vec3, device=device),
+                    wp.array([(0.7, 0.7, 0.7)], dtype=wp.vec3, device=device),
+                    wp.array([(0.5, 0.0, 0.0, 0.0)], dtype=wp.vec4, device=device),
+                    opacities=wp.array([0.5], dtype=wp.float32, device=device),
+                )
+                render()
+            self.assertTrue(ground._camera_clip.active)
+            self.assertFalse(boxes.call_args.kwargs["overlap"])
+            # The boxes reach the far corners of the view frustum, padded by the
+            # distance the camera may move before the next re-clip.
+            camera = viewer.camera
+            tan_half_fov = np.tan(np.radians(camera.fov) / 2.0)
+            corner = camera.far * np.sqrt(1.0 + tan_half_fov**2 * ((camera.width / camera.height) ** 2 + 1.0))
+            self.assertAlmostEqual(
+                boxes.call_args.args[1], corner + opengl._CAMERA_CLIP_RECENTER_DISTANCE, delta=1.0e-6 * corner
+            )
+
+            # Meshes that never need clipping keep only their triangle size on the host.
+            viewer.log_geo("/test/box", newton.GeoType.BOX, (0.5, 0.5, 0.5), 0.0, True)
+            render()
+            box = viewer.objects["/test/box"]
+            self.assertIsNotNone(box._local_size)
+            self.assertIsNone(box._host_triangles)
+
+            # Scaling the clipped ground down frees the mesh's host copy.
+            mesh = viewer.objects["/test/quad"]
+            self.assertIsNotNone(mesh._host_triangles)
+            log_ground([(0.0, 0.0, 0.0)], 1.0)
+            render()
+            self.assertFalse(ground._camera_clip.active)
+            self.assertIsNone(mesh._host_triangles)
+
+            # A small mesh measured once is not read back again when its points change.
+            with mock.patch.object(
+                opengl.MeshGL,
+                "_read_positions_and_triangles",
+                autospec=True,
+                side_effect=opengl.MeshGL._read_positions_and_triangles,
+            ) as read_back:
+                for offset in (0.1, 0.2):
+                    points = [(x, y, z + offset) for x, y, z in quad]
+                    viewer.log_mesh("/test/quad", wp.array(points, dtype=wp.vec3, device=device), indices, hidden=True)
+                    log_ground([(0.0, 0.0, 0.0)], 1.0)
+                    render()
+            read_back.assert_not_called()
         finally:
             viewer.close()
 
@@ -1780,6 +2137,106 @@ class TestViewerGLGetFrame(unittest.TestCase):
             self.assertLess(np.abs(actual.astype(np.int16) - expected.astype(np.int16))[visible].mean(), 2.0)
         finally:
             viewer.close()
+
+
+class TestCameraClip(unittest.TestCase):
+    def setUp(self):
+        # A 2e8 m quad with UVs, offset like an imported USD ground.
+        self.vertices = np.array(
+            [
+                (-0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+                (0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+                (0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0),
+                (-0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0),
+            ]
+        )
+        self.triangles = np.array([(0, 1, 2), (0, 2, 3)])
+        # Column-major layout of the instance buffer: row 3 holds the translation.
+        self.xform = np.diag([2.0e8, 2.0e8, 1.0, 1.0])
+        self.xform[3, :3] = (-850000.0, 850000.0, 0.0)
+
+    def test_clip_keeps_the_ground_inside_the_box(self):
+        """Clip huge triangles to the box and keep their attributes consistent."""
+        lower = np.array((-7.0, -12.0, -10.0))
+        upper = np.array((13.0, 8.0, 10.0))
+        vertices, indices, lines = opengl._clip_triangles_to_box(
+            self.vertices, self.triangles, self.xform, lower, upper
+        )
+
+        # The source edges are far from the box, so clipping must not add edges.
+        self.assertEqual(len(lines), 0)
+        local = vertices[:, :3].astype(np.float64)
+        world = local @ self.xform[:3, :3] + self.xform[3, :3]
+        # Float32 local coordinates scaled by 2e8 resolve world positions to about 0.1 m.
+        self.assertTrue(np.all((world > lower - 0.2) & (world < upper + 0.2)), f"clipped vertices {world}")
+        np.testing.assert_allclose(vertices[:, 3:6], np.tile((0.0, 0.0, 1.0), (len(vertices), 1)))
+        np.testing.assert_allclose(vertices[:, 6:], local[:, :2] + 0.5, atol=1.0e-6)
+
+        corners = world[indices.reshape(-1, 3)]
+        area = 0.5 * np.abs(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])[:, 2]).sum()
+        self.assertAlmostEqual(area, 400.0, delta=8.0)
+
+    def test_clip_drops_triangles_outside_the_box(self):
+        """Return no geometry when the box does not reach the ground."""
+        vertices, indices, lines = opengl._clip_triangles_to_box(
+            self.vertices, self.triangles, self.xform, np.array((-10.0, -10.0, 90.0)), np.array((10.0, 10.0, 110.0))
+        )
+        self.assertEqual(vertices.shape, (0, 8))
+        self.assertEqual(len(indices), 0)
+        self.assertEqual(len(lines), 0)
+
+    def test_clip_boxes_cover_the_reach_in_growing_rings(self):
+        """Cover the reach with a small box at the camera and rings of larger boxes around it."""
+        center = np.array((3.0, -2.0, 1.0))
+        boxes = opengl._camera_clip_boxes(center, 2000.0)
+        half_sizes = np.array([np.max(upper - lower) / 2.0 for lower, upper in boxes])
+
+        self.assertEqual(half_sizes[0], opengl.CAMERA_CLIP_HALF_SIZE)
+        self.assertEqual(len(boxes), 1 + 26 * 2)
+        lowers = np.array([lower for lower, _ in boxes])
+        uppers = np.array([upper for _, upper in boxes])
+        # Rings grow from 256 m to 1024 m, and the outermost one stops at 2048 m
+        # instead of overshooting the 2000 m reach to 4096 m.
+        np.testing.assert_allclose(lowers.min(axis=0), center - 2048.0)
+        np.testing.assert_allclose(uppers.max(axis=0), center + 2048.0)
+
+        rng = np.random.default_rng(0)
+        points = center + rng.uniform(-2000.0, 2000.0, size=(2000, 3))
+        covered = np.any(np.all((points[:, None] >= lowers) & (points[:, None] <= uppers), axis=-1), axis=1)
+        self.assertTrue(covered.all(), "some points within the reach are not covered")
+        # Pieces far from the camera may be larger than the pieces near it.
+        distance = np.array([np.max(np.maximum(lower - center, center - upper)) for lower, upper in boxes[1:]])
+        self.assertTrue(np.all(half_sizes[1:] <= 4.0 * np.maximum(distance, opengl.CAMERA_CLIP_HALF_SIZE)))
+
+    def test_clip_boxes_without_overlap_cover_the_ground_once(self):
+        """Tile the ground exactly once for transparent surfaces and with a small overlap otherwise."""
+        xform = np.diag([2.0e8, 2.0e8, 1.0, 1.0])
+        # At 256 m the ground lies exactly on faces that neighboring boxes share.
+        for height in (1.0, 256.0):
+            areas = {}
+            for overlap in (False, True):
+                boxes = opengl._camera_clip_boxes(np.array((0.0, 0.0, height)), 2000.0, overlap=overlap)
+                vertices, indices, _ = opengl._clip_triangles_to_boxes(self.vertices, self.triangles, xform, boxes)
+                corners = vertices[indices.reshape(-1, 3), :2].astype(np.float64) * 2.0e8
+                edges = corners[:, 1:] - corners[:, :1]
+                cross = edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0]
+                areas[overlap] = 0.5 * np.abs(cross).sum()
+
+            self.assertAlmostEqual(areas[False] / 4096.0**2, 1.0, places=5, msg=f"camera at {height} m")
+            self.assertGreater(areas[True] / 4096.0**2, 1.0 + 1.0e-5, msg=f"camera at {height} m")
+
+    def test_clip_keeps_only_source_edges(self):
+        """Report the source diagonal inside the box but none of the edges that clipping adds."""
+        xform = np.diag([2.0e8, 2.0e8, 1.0, 1.0])
+        vertices, _, lines = opengl._clip_triangles_to_box(
+            self.vertices, self.triangles, xform, np.array((-10.0, -10.0, -10.0)), np.array((10.0, 10.0, 10.0))
+        )
+
+        # Both triangles share the diagonal x == y, which crosses the whole box.
+        segments = vertices[lines.reshape(-1, 2), :2].astype(np.float64) * 2.0e8
+        self.assertEqual(len(segments), 2)
+        np.testing.assert_allclose(segments[..., 0], segments[..., 1], atol=0.1)
+        np.testing.assert_allclose(np.sort(np.abs(segments[..., 0]), axis=-1), np.full((2, 2), 10.0), atol=0.1)
 
 
 class TestViewerGLMinimumVersion(unittest.TestCase):
