@@ -406,6 +406,11 @@ class UI:
         self._frame_time = now
 
         self.imgui.set_current_context(self._context)
+        fonts = self.io.fonts
+        if not fonts.fonts:
+            # add_font_default() makes the same choice, but asserts when the DPI changes it within the first frames.
+            scale = self.imgui.get_style().font_scale_dpi * self.io.display_framebuffer_scale.x
+            (fonts.add_font_default_vector if 13.0 * scale >= 15.0 else fonts.add_font_default_bitmap)()
         self.imgui.new_frame()
         self.giz.begin_frame()
 

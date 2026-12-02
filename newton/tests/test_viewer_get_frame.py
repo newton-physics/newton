@@ -527,6 +527,19 @@ class TestViewerGLGetFrame(unittest.TestCase):
         self.assertGreater(cells.size, 10000)
         self.assertTrue(cells.all())
 
+    @requires("imgui_bundle")
+    def test_gui_survives_dpi_change_after_first_frame(self):
+        """Keep drawing the GUI when the DPI scale changes the default font size early on."""
+        with wp.ScopedDevice("cpu"):
+            viewer = _make_headless_viewer_gl_or_skip(self)
+        self.addCleanup(viewer.close)
+        viewer.gui = ViewerGui(viewer, viewer.renderer.window)
+        viewer.gui.ui.io.set_ini_filename("")
+        for _ in range(3):
+            viewer.begin_frame(0.0)
+            viewer.end_frame()
+            viewer.gui.ui.refresh_dpi(1.5)
+
     def test_recreated_viewer_renders_frame(self):
         """Verify a viewer renders after a previous viewer was closed."""
         for cycle in range(2):
