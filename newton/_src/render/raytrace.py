@@ -100,9 +100,16 @@ def get_group_roots(group_roots: wp.array[wp.int32], world_index: wp.int32, want
 
 
 def create_closest_hit_function(
-    config: RenderConfig, state: RenderState, with_normal: bool = True, optix: OptixShapes | None = None
+    config: RenderConfig,
+    state: RenderState,
+    with_normal: bool = True,
+    optix: OptixShapes | None = None,
+    shapes: bool = True,
 ) -> wp.Function:
-    """Closest hit of a camera ray; without ``with_normal``, only the distance, shape and face are found."""
+    """Closest hit of a camera ray; without ``with_normal``, only the distance, shape and face are found.
+
+    Without ``shapes``, only triangle meshes and particles are traced.
+    """
     shade_gaussians = gaussians.create_shade_function(config, state)
 
     @wp.func
@@ -362,28 +369,31 @@ def create_closest_hit_function(
         closest_hit.shape_index = NO_HIT_SHAPE_ID
         closest_hit.color = wp.vec3f(0.0)
 
-        closest_hit = closest_hit_triangle_mesh(
-            closest_hit, triangle_mesh_id, triangle_mesh_group_roots, world_index, ray_origin_world, ray_dir_world
-        )
+        # Static, so scenes without one compile none of the triangle-mesh traversal.
+        if wp.static(state.has_triangle_mesh):
+            closest_hit = closest_hit_triangle_mesh(
+                closest_hit, triangle_mesh_id, triangle_mesh_group_roots, world_index, ray_origin_world, ray_dir_world
+            )
 
-        closest_hit = closest_hit_shape(
-            closest_hit,
-            bvh_shapes_size,
-            bvh_shapes_id,
-            bvh_shapes_group_roots,
-            world_index,
-            shape_enabled,
-            shape_types,
-            shape_sizes,
-            shape_transforms,
-            shape_source_ptr,
-            shape_mesh_data_ids,
-            mesh_data,
-            gaussians_data,
-            ray_origin_world,
-            ray_dir_world,
-            camera_forward,
-        )
+        if wp.static(shapes):
+            closest_hit = closest_hit_shape(
+                closest_hit,
+                bvh_shapes_size,
+                bvh_shapes_id,
+                bvh_shapes_group_roots,
+                world_index,
+                shape_enabled,
+                shape_types,
+                shape_sizes,
+                shape_transforms,
+                shape_source_ptr,
+                shape_mesh_data_ids,
+                mesh_data,
+                gaussians_data,
+                ray_origin_world,
+                ray_dir_world,
+                camera_forward,
+            )
 
         if wp.static(config.enable_particles) and wp.static(state.has_particles):
             closest_hit = closest_hit_particles(
@@ -405,8 +415,9 @@ def create_closest_hit_function(
 
 
 def create_first_hit_function(
-    config: RenderConfig, state: RenderState, optix: OptixShapes | None = None
+    config: RenderConfig, state: RenderState, optix: OptixShapes | None = None, shapes: bool = True
 ) -> wp.Function:
+    """Whether anything blocks a shadow ray; without ``shapes``, only triangle meshes and particles are traced."""
 
     @wp.func
     def first_hit_shape(
@@ -556,12 +567,12 @@ def create_first_hit_function(
         ray_dir_world: wp.vec3f,
         max_distance: wp.float32,
     ) -> wp.bool:
-        if first_hit_triangle_mesh(
+        if wp.static(state.has_triangle_mesh) and first_hit_triangle_mesh(
             triangle_mesh_id, triangle_mesh_group_roots, world_index, ray_origin_world, ray_dir_world, max_distance
         ):
             return True
 
-        if first_hit_shape(
+        if wp.static(shapes) and first_hit_shape(
             bvh_shapes_size,
             bvh_shapes_id,
             bvh_shapes_group_roots,
@@ -595,3 +606,121 @@ def create_first_hit_function(
         return False
 
     return first_hit
+
+
+def create_trace_function(config: RenderConfig, state: RenderState, optix: OptixShapes | None = None) -> wp.Function:
+    """The closest hit of a path ray, or with ``shadow`` only whether anything blocks it (any shape index).
+
+    With OptiX, shapes are traced from a single traversal call site whose ray flags select the query:
+    each extra call site makes OptiX spill the live state around it and serializes divergent lanes.
+    """
+    # With OptiX these trace only the Warp structures: triangle meshes and particles.
+    closest_hit = create_closest_hit_function(config, state, True, None, optix is None)
+    first_hit = create_first_hit_function(config, state, None, optix is None)
+    trace_shapes = None if optix is None else render_optix.create_trace(config, optix)
+    # Whether anything is traced with Warp: with OptiX, only triangle meshes and particles are.
+    warp_structures = optix is None or state.has_triangle_mesh or (config.enable_particles and state.has_particles)
+
+    @wp.func
+    def trace(
+        shadow: wp.bool,
+        bvh_shapes_size: wp.int32,
+        bvh_shapes_id: wp.uint64,
+        bvh_shapes_group_roots: wp.array[wp.int32],
+        bvh_particles_size: wp.int32,
+        bvh_particles_id: wp.uint64,
+        bvh_particles_group_roots: wp.array[wp.int32],
+        world_index: wp.int32,
+        max_distance: wp.float32,
+        shape_enabled: wp.array[wp.uint32],
+        shape_types: wp.array[wp.int32],
+        shape_sizes: wp.array[wp.vec3f],
+        shape_transforms: wp.array[wp.transformf],
+        shape_source_ptr: wp.array[wp.uint64],
+        shape_mesh_data_ids: wp.array[wp.int32],
+        mesh_data: wp.array[MeshData],
+        particles_position: wp.array[wp.vec3f],
+        particles_radius: wp.array[wp.float32],
+        topology_particle_mask: wp.array[wp.bool],
+        triangle_mesh_id: wp.uint64,
+        triangle_mesh_group_roots: wp.array[wp.int32],
+        gaussians_data: wp.array[Gaussian.Data],
+        origin: wp.vec3f,
+        direction: wp.vec3f,
+    ) -> ClosestHit:
+        hit = ClosestHit()
+        hit.distance = max_distance
+        hit.shape_index = NO_HIT_SHAPE_ID
+        if not wp.static(warp_structures):
+            pass
+        elif shadow:
+            if first_hit(
+                bvh_shapes_size,
+                bvh_shapes_id,
+                bvh_shapes_group_roots,
+                bvh_particles_size,
+                bvh_particles_id,
+                bvh_particles_group_roots,
+                world_index,
+                shape_enabled,
+                shape_types,
+                shape_sizes,
+                shape_transforms,
+                shape_source_ptr,
+                particles_position,
+                particles_radius,
+                topology_particle_mask,
+                triangle_mesh_id,
+                triangle_mesh_group_roots,
+                origin,
+                direction,
+                max_distance,
+            ):
+                hit.shape_index = wp.uint32(0)
+        else:
+            hit = closest_hit(
+                bvh_shapes_size,
+                bvh_shapes_id,
+                bvh_shapes_group_roots,
+                bvh_particles_size,
+                bvh_particles_id,
+                bvh_particles_group_roots,
+                world_index,
+                max_distance,
+                shape_enabled,
+                shape_types,
+                shape_sizes,
+                shape_transforms,
+                shape_source_ptr,
+                shape_mesh_data_ids,
+                mesh_data,
+                particles_position,
+                particles_radius,
+                topology_particle_mask,
+                triangle_mesh_id,
+                triangle_mesh_group_roots,
+                gaussians_data,
+                origin,
+                direction,
+                direction,
+            )
+        if wp.static(optix is not None):
+            if not shadow or hit.shape_index == NO_HIT_SHAPE_ID:
+                hit = trace_shapes(
+                    hit,
+                    shadow,
+                    bvh_shapes_id,
+                    bvh_shapes_group_roots,
+                    world_index,
+                    shape_types,
+                    shape_sizes,
+                    shape_transforms,
+                    shape_source_ptr,
+                    shape_mesh_data_ids,
+                    mesh_data,
+                    origin,
+                    direction,
+                )
+        return hit
+
+    return trace

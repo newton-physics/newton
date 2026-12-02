@@ -239,6 +239,7 @@ class RenderState:
 
     num_gaussians: int = 0
     has_particles: bool = False
+    has_triangle_mesh: bool = False
     has_world_indices: bool = False
     has_shape_textures: bool = False
     has_triangle_mesh_textures: bool = False

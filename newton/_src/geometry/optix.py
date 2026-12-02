@@ -24,8 +24,6 @@ if TYPE_CHECKING:
 
 # Raygen register cap: the occupancy gain outweighs the extra spills.
 _MAX_REGISTERS = 80
-# Path tracing carries more state per thread, so its spills outweigh the occupancy gain.
-PATH_TRACE_MAX_REGISTERS = 128
 
 
 class UnsupportedError(RuntimeError):

@@ -306,8 +306,7 @@ def create_path_radiance_function(
     optix: OptixShapes | None = None,
 ) -> wp.Function:
     """Build the function averaging the paths that leave a camera ray's first hit."""
-    closest_hit = raytrace.create_closest_hit_function(config, state, True, optix)
-    first_hit = raytrace.create_first_hit_function(config, state, optix)
+    trace = raytrace.create_trace_function(config, state, optix)
     fog = config.path_fog_density > 0.0
 
     @wp.func
@@ -316,238 +315,6 @@ def create_path_radiance_function(
             si = int(hit.shape_index)
             return path_scene.roughness[si], path_scene.metallic[si], path_scene.emissive[si]
         return wp.float32(DEFAULT_ROUGHNESS), wp.float32(DEFAULT_METALLIC), wp.vec3f(0.0)
-
-    @wp.func
-    def emitter_light(
-        world_index: wp.int32,
-        point: wp.vec3f,
-        n: wp.vec3f,
-        wo: wp.vec3f,
-        albedo: wp.vec3f,
-        roughness: wp.float32,
-        metallic: wp.float32,
-        u0: wp.float32,
-        u1: wp.float32,
-        u2: wp.float32,
-        u3: wp.float32,
-        path_scene: PathScene,
-        bvh_shapes_size: wp.int32,
-        bvh_shapes_id: wp.uint64,
-        bvh_shapes_group_roots: wp.array[wp.int32],
-        shape_enabled: wp.array[wp.uint32],
-        shape_types: wp.array[wp.int32],
-        shape_sizes: wp.array[wp.vec3f],
-        shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
-        bvh_particles_size: wp.int32,
-        bvh_particles_id: wp.uint64,
-        bvh_particles_group_roots: wp.array[wp.int32],
-        particles_position: wp.array[wp.vec3f],
-        particles_radius: wp.array[wp.float32],
-        topology_particle_mask: wp.array[wp.bool],
-        triangle_mesh_id: wp.uint64,
-        triangle_mesh_group_roots: wp.array[wp.int32],
-    ) -> wp.vec3f:
-        """Light from one uniformly chosen emitter of the world, weighted against BSDF sampling."""
-        start = path_scene.emitter_offsets[world_index]
-        count = path_scene.emitter_offsets[world_index + 1] - start
-        if count == 0:
-            return wp.vec3f(0.0)
-        si = path_scene.emitter_shapes[start + wp.min(wp.int32(u0 * float(count)), count - 1)]
-        # Sampling from the shadow ray's origin makes the ray end exactly on the sampled point.
-        origin = point + n * wp.static(_RAY_OFFSET)
-        direction, distance, light_pdf = emitter_sample(
-            shape_types[si], shape_sizes[si], shape_transforms[si], origin, u1, u2, u3
-        )
-        if light_pdf <= 0.0:
-            return wp.vec3f(0.0)
-        light_pdf = light_pdf / float(count)
-        f_cos, bsdf_pdf = bsdf_eval(n, wo, direction, albedo, roughness, metallic)
-        if f_cos[0] + f_cos[1] + f_cos[2] <= 0.0:
-            return wp.vec3f(0.0)
-        if first_hit(
-            bvh_shapes_size,
-            bvh_shapes_id,
-            bvh_shapes_group_roots,
-            bvh_particles_size,
-            bvh_particles_id,
-            bvh_particles_group_roots,
-            world_index,
-            shape_enabled,
-            shape_types,
-            shape_sizes,
-            shape_transforms,
-            shape_source_ptr,
-            particles_position,
-            particles_radius,
-            topology_particle_mask,
-            triangle_mesh_id,
-            triangle_mesh_group_roots,
-            origin,
-            direction,
-            wp.max(distance * (1.0 - 1.0e-4) - 1.0e-4, 1.0e-4),
-        ):
-            return wp.vec3f(0.0)
-        return wp.cw_mul(f_cos, path_scene.emissive[si]) * (_power_heuristic(light_pdf, bsdf_pdf) / light_pdf)
-
-    @wp.func
-    def direct_light(
-        world_index: wp.int32,
-        light_count: wp.int32,
-        point: wp.vec3f,
-        n: wp.vec3f,
-        wo: wp.vec3f,
-        albedo: wp.vec3f,
-        roughness: wp.float32,
-        metallic: wp.float32,
-        bvh_shapes_size: wp.int32,
-        bvh_shapes_id: wp.uint64,
-        bvh_shapes_group_roots: wp.array[wp.int32],
-        shape_enabled: wp.array[wp.uint32],
-        shape_types: wp.array[wp.int32],
-        shape_sizes: wp.array[wp.vec3f],
-        shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
-        bvh_particles_size: wp.int32,
-        bvh_particles_id: wp.uint64,
-        bvh_particles_group_roots: wp.array[wp.int32],
-        particles_position: wp.array[wp.vec3f],
-        particles_radius: wp.array[wp.float32],
-        topology_particle_mask: wp.array[wp.bool],
-        triangle_mesh_id: wp.uint64,
-        triangle_mesh_group_roots: wp.array[wp.int32],
-        light_active: wp.array[wp.bool],
-        light_type: wp.array[wp.int32],
-        light_cast_shadow: wp.array[wp.bool],
-        light_positions: wp.array[wp.vec3f],
-        light_orientations: wp.array[wp.vec3f],
-        light_colors: wp.array[wp.vec3f],
-    ) -> wp.vec3f:
-        """Light reflected toward ``wo`` from every light, with full-visibility shadows."""
-        total = wp.vec3f(0.0)
-        for li in range(light_count):
-            if not light_active[li]:
-                continue
-            to_light, distance, irradiance = light_incidence(
-                light_type[li], light_positions[li], light_orientations[li], light_colors[li], point
-            )
-            f_cos, _pdf = bsdf_eval(n, wo, to_light, albedo, roughness, metallic)
-            if f_cos[0] + f_cos[1] + f_cos[2] <= 0.0:
-                continue
-            if wp.static(config.enable_shadows) and light_cast_shadow[li]:
-                if first_hit(
-                    bvh_shapes_size,
-                    bvh_shapes_id,
-                    bvh_shapes_group_roots,
-                    bvh_particles_size,
-                    bvh_particles_id,
-                    bvh_particles_group_roots,
-                    world_index,
-                    shape_enabled,
-                    shape_types,
-                    shape_sizes,
-                    shape_transforms,
-                    shape_source_ptr,
-                    particles_position,
-                    particles_radius,
-                    topology_particle_mask,
-                    triangle_mesh_id,
-                    triangle_mesh_group_roots,
-                    point + n * wp.static(_RAY_OFFSET),
-                    to_light,
-                    wp.max(distance - 1.0e-3, 1.0e-4),
-                ):
-                    continue
-            total = total + wp.cw_mul(f_cos, irradiance)
-        return total
-
-    @wp.func
-    def fog_light(
-        world_index: wp.int32,
-        light_count: wp.int32,
-        point: wp.vec3f,
-        view: wp.vec3f,
-        g: wp.float32,
-        u0: wp.float32,
-        u1: wp.float32,
-        u2: wp.float32,
-        u3: wp.float32,
-        path_scene: PathScene,
-        bvh_shapes_size: wp.int32,
-        bvh_shapes_id: wp.uint64,
-        bvh_shapes_group_roots: wp.array[wp.int32],
-        shape_enabled: wp.array[wp.uint32],
-        shape_types: wp.array[wp.int32],
-        shape_sizes: wp.array[wp.vec3f],
-        shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
-        bvh_particles_size: wp.int32,
-        bvh_particles_id: wp.uint64,
-        bvh_particles_group_roots: wp.array[wp.int32],
-        particles_position: wp.array[wp.vec3f],
-        particles_radius: wp.array[wp.float32],
-        topology_particle_mask: wp.array[wp.bool],
-        triangle_mesh_id: wp.uint64,
-        triangle_mesh_group_roots: wp.array[wp.int32],
-        light_active: wp.array[wp.bool],
-        light_type: wp.array[wp.int32],
-        light_cast_shadow: wp.array[wp.bool],
-        light_positions: wp.array[wp.vec3f],
-        light_orientations: wp.array[wp.vec3f],
-        light_colors: wp.array[wp.vec3f],
-    ) -> wp.vec3f:
-        """Light the fog at ``point`` scatters along ``-view``, from every light and one emitter."""
-        total = wp.vec3f(0.0)
-        # The lights, then one sampled emitter: one shadow-ray call site for both.
-        start = path_scene.emitter_offsets[world_index]
-        count = path_scene.emitter_offsets[world_index + 1] - start
-        for i in range(light_count + wp.min(count, 1)):
-            radiance = wp.vec3f(0.0)
-            direction = wp.vec3f(0.0)
-            distance = wp.float32(0.0)
-            shadow = wp.bool(True)
-            if i < light_count:
-                if light_active[i]:
-                    direction, distance, radiance = light_incidence(
-                        light_type[i], light_positions[i], light_orientations[i], light_colors[i], point
-                    )
-                    shadow = light_cast_shadow[i]
-            else:
-                si = path_scene.emitter_shapes[start + wp.min(wp.int32(u0 * float(count)), count - 1)]
-                direction, distance, pdf = emitter_sample(
-                    shape_types[si], shape_sizes[si], shape_transforms[si], point, u1, u2, u3
-                )
-                if pdf > 0.0:
-                    radiance = path_scene.emissive[si] * (float(count) / pdf)
-                    distance = distance * (1.0 - 1.0e-4)
-            if radiance[0] + radiance[1] + radiance[2] <= 0.0:
-                continue
-            if wp.static(config.enable_shadows) and shadow:
-                if first_hit(
-                    bvh_shapes_size,
-                    bvh_shapes_id,
-                    bvh_shapes_group_roots,
-                    bvh_particles_size,
-                    bvh_particles_id,
-                    bvh_particles_group_roots,
-                    world_index,
-                    shape_enabled,
-                    shape_types,
-                    shape_sizes,
-                    shape_transforms,
-                    shape_source_ptr,
-                    particles_position,
-                    particles_radius,
-                    topology_particle_mask,
-                    triangle_mesh_id,
-                    triangle_mesh_group_roots,
-                    point,
-                    direction,
-                    wp.max(distance - 1.0e-3, 1.0e-4),
-                ):
-                    continue
-            total = total + radiance * _henyey_greenstein(wp.dot(direction, view), g)
-        return total
 
     @wp.func
     def path_radiance(
@@ -592,218 +359,194 @@ def create_path_radiance_function(
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
     ) -> wp.vec3f:
-        # One loop over every vertex of every sample, so each kind of ray is traced from a single
-        # call site; unrolled bounces made OptiX spill the live state around every trace.
+        # Every ray of every vertex of every sample is traced from the one ``trace`` call below: each
+        # extra call site made OptiX spill the live state around it and serialized divergent lanes.
+        # A vertex steps through its rays: one shadow ray per light, one toward a sampled emitter, then
+        # the bounce. In fog, the camera segment's scattering point is a vertex without a bounce.
         samples = wp.max(params.samples, 1)
+        emitter_start = path_scene.emitter_offsets[world_index]
+        emitter_count = path_scene.emitter_offsets[world_index + 1] - emitter_start
         first_point = ray_origin + ray_direction * first.distance
-        total = wp.vec3f(0.0)
+        first_wo = -wp.normalize(ray_direction)
+        first_n = wp.normalize(first.normal)
+        if wp.dot(first_n, first_wo) < 0.0:
+            first_n = -first_n
+        first_roughness, first_metallic, first_emissive = material(first, path_scene)
+        clear = wp.float32(1.0)  # fog transmittance of the camera segment
+        if wp.static(fog):
+            clear = wp.exp(-params.fog_density * first.distance * wp.length(ray_direction))
+        # Emission the camera sees and analytic lights at the first hit are the same for every sample,
+        # so they are added once for all of them.
+        total = first_emissive * (clear * float(samples))
         sample = wp.int32(0)
         bounce = wp.int32(0)
+        step = wp.int32(0)  # the vertex's next ray: lights, then one emitter, then the bounce
         rng = wp.rand_init(wp.int32(params.seed), 0)
-        hit = first
-        albedo = first_albedo
         point = first_point
-        direction = ray_direction
-        previous_point = ray_origin
-        throughput = wp.vec3f(1.0)
-        bsdf_pdf = wp.float32(0.0)  # pdf of the bounce that found ``hit``; 0 for the camera ray
+        n = first_n
+        wo = first_wo
+        albedo = first_albedo
+        roughness = first_roughness
+        metallic = first_metallic
+        throughput = wp.vec3f(clear)
+        bsdf_pdf = wp.float32(0.0)  # pdf of the bounce that found the vertex; 0 for the camera ray
+        in_fog = wp.bool(wp.static(fog))
+        if wp.static(fog):
+            # Single scattering on the camera segment, at a distance drawn in proportion to transmittance.
+            point = ray_origin - first_wo * (-wp.log(1.0 - wp.randf(rng) * (1.0 - clear)) / params.fog_density)
+            throughput = wp.vec3f(1.0 - clear)
         while sample < samples:
+            origin = point + n * wp.static(_RAY_OFFSET)
             if wp.static(fog):
-                if bounce == 0:
-                    # Single scattering on the camera segment: a distance drawn in proportion to
-                    # transmittance, lit by the lights; light reaching the fog is not attenuated.
-                    length = wp.length(ray_direction)
-                    view = ray_direction / length
-                    clear = wp.exp(-params.fog_density * first.distance * length)
-                    t = -wp.log(1.0 - wp.randf(rng) * (1.0 - clear)) / params.fog_density
-                    scattered = fog_light(
-                        world_index,
-                        light_count,
-                        ray_origin + view * t,
-                        view,
-                        params.fog_anisotropy,
-                        wp.randf(rng),
-                        wp.randf(rng),
-                        wp.randf(rng),
-                        wp.randf(rng),
-                        path_scene,
-                        bvh_shapes_size,
-                        bvh_shapes_id,
-                        bvh_shapes_group_roots,
-                        shape_enabled,
-                        shape_types,
-                        shape_sizes,
-                        shape_transforms,
-                        shape_source_ptr,
-                        bvh_particles_size,
-                        bvh_particles_id,
-                        bvh_particles_group_roots,
-                        particles_position,
-                        particles_radius,
-                        topology_particle_mask,
-                        triangle_mesh_id,
-                        triangle_mesh_group_roots,
-                        light_active,
-                        light_type,
-                        light_cast_shadow,
-                        light_positions,
-                        light_orientations,
-                        light_colors,
-                    )
-                    total = total + scattered * (1.0 - clear)
-                    throughput = wp.vec3f(clear)
-            roughness, metallic, emissive = material(hit, path_scene)
-            wo = -wp.normalize(direction)
-            if emissive[0] + emissive[1] + emissive[2] > 0.0:
-                weight = wp.float32(1.0)
-                si = int(hit.shape_index)
-                count = path_scene.emitter_offsets[world_index + 1] - path_scene.emitter_offsets[world_index]
-                if (
-                    bsdf_pdf > 0.0
-                    and count > 0
-                    and (shape_types[si] == GeoType.SPHERE or shape_types[si] == GeoType.BOX)
-                ):
-                    light_pdf = emitter_pdf(
-                        shape_types[si],
-                        shape_sizes[si],
-                        shape_transforms[si],
-                        previous_point,
-                        direction,
-                        wp.length(point - previous_point),
-                        hit.normal,
-                    )
-                    weight = _power_heuristic(bsdf_pdf, light_pdf / float(count))
-                total = total + _limit(wp.cw_mul(throughput, emissive) * weight, bounce >= 2, params.max_indirect)
-            alive = bounce < params.max_bounces
+                if in_fog:
+                    origin = point
+            direction = wp.vec3f(0.0)
+            max_distance = wp.float32(0.0)
+            pending = wp.vec3f(0.0)  # what the shadow ray adds if nothing blocks it
+            kind = wp.int32(0)  # 0: no ray yet, 1: shadow, 2: bounce
+            while kind == 0 and step <= light_count + 1:
+                if step < light_count:
+                    if (bounce > 0 or sample == 0 or in_fog) and light_active[step]:
+                        to_light, distance, irradiance = light_incidence(
+                            light_type[step], light_positions[step], light_orientations[step], light_colors[step], point
+                        )
+                        light = wp.vec3f(0.0)
+                        if wp.static(fog):
+                            if in_fog:
+                                light = irradiance * _henyey_greenstein(wp.dot(to_light, -wo), params.fog_anisotropy)
+                        if not in_fog:
+                            f_cos, _pdf = bsdf_eval(n, wo, to_light, albedo, roughness, metallic)
+                            light = wp.cw_mul(f_cos, irradiance)
+                            if bounce == 0:
+                                light = light * float(samples)
+                        if light[0] + light[1] + light[2] > 0.0:
+                            light = _limit(wp.cw_mul(throughput, light), bounce >= 1, params.max_indirect)
+                            if wp.static(config.enable_shadows) and light_cast_shadow[step]:
+                                kind = 1
+                                direction = to_light
+                                max_distance = wp.max(distance - 1.0e-3, 1.0e-4)
+                                pending = light
+                            else:
+                                total = total + light
+                elif step == light_count:
+                    if emitter_count > 0:
+                        pick = wp.min(wp.int32(wp.randf(rng) * float(emitter_count)), emitter_count - 1)
+                        si = path_scene.emitter_shapes[emitter_start + pick]
+                        # Sampling from the shadow ray's origin makes the ray end exactly on the sampled point.
+                        to_light, distance, light_pdf = emitter_sample(
+                            shape_types[si],
+                            shape_sizes[si],
+                            shape_transforms[si],
+                            origin,
+                            wp.randf(rng),
+                            wp.randf(rng),
+                            wp.randf(rng),
+                        )
+                        if light_pdf > 0.0:
+                            light_pdf = light_pdf / float(emitter_count)
+                            light = wp.vec3f(0.0)
+                            if wp.static(fog):
+                                if in_fog:
+                                    phase = _henyey_greenstein(wp.dot(to_light, -wo), params.fog_anisotropy)
+                                    light = path_scene.emissive[si] * (phase / light_pdf)
+                            if not in_fog:
+                                f_cos, pdf = bsdf_eval(n, wo, to_light, albedo, roughness, metallic)
+                                light = wp.cw_mul(f_cos, path_scene.emissive[si]) * (
+                                    _power_heuristic(light_pdf, pdf) / light_pdf
+                                )
+                            if light[0] + light[1] + light[2] > 0.0:
+                                kind = 1
+                                direction = to_light
+                                max_distance = wp.max(distance * (1.0 - 1.0e-4) - 1.0e-4, 1.0e-4)
+                                pending = _limit(wp.cw_mul(throughput, light), bounce >= 1, params.max_indirect)
+                elif not in_fog:
+                    wi = bsdf_sample(n, wo, roughness, metallic, wp.randf(rng), wp.randf(rng), wp.randf(rng))
+                    f_cos, pdf = bsdf_eval(n, wo, wi, albedo, roughness, metallic)
+                    if pdf > 1.0e-8:
+                        throughput = wp.cw_mul(throughput, f_cos / pdf)
+                        bsdf_pdf = pdf
+                        keep = wp.float32(1.0)
+                        # Russian roulette from the second bounce keeps dim paths unbiased.
+                        if bounce >= 1:
+                            keep = wp.clamp(wp.max(throughput[0], wp.max(throughput[1], throughput[2])), 0.05, 1.0)
+                            throughput = throughput / keep
+                        if keep >= 1.0 or wp.randf(rng) < keep:
+                            kind = 2
+                            direction = wi
+                            max_distance = wp.static(config.max_distance)
+                step += 1
+            alive = kind != 0
             if alive:
-                n = wp.normalize(hit.normal)
-                if wp.dot(n, wo) < 0.0:
-                    n = -n
-                # Analytic lights are deterministic at the first hit: shade them once for all samples.
-                if bounce > 0 or sample == 0:
-                    light = direct_light(
-                        world_index,
-                        light_count,
-                        point,
-                        n,
-                        wo,
-                        albedo,
-                        roughness,
-                        metallic,
-                        bvh_shapes_size,
-                        bvh_shapes_id,
-                        bvh_shapes_group_roots,
-                        shape_enabled,
-                        shape_types,
-                        shape_sizes,
-                        shape_transforms,
-                        shape_source_ptr,
-                        bvh_particles_size,
-                        bvh_particles_id,
-                        bvh_particles_group_roots,
-                        particles_position,
-                        particles_radius,
-                        topology_particle_mask,
-                        triangle_mesh_id,
-                        triangle_mesh_group_roots,
-                        light_active,
-                        light_type,
-                        light_cast_shadow,
-                        light_positions,
-                        light_orientations,
-                        light_colors,
-                    )
-                    if bounce == 0:
-                        light = light * float(samples)
-                    total = total + _limit(wp.cw_mul(throughput, light), bounce >= 1, params.max_indirect)
-                light = emitter_light(
-                    world_index,
-                    point,
-                    n,
-                    wo,
-                    albedo,
-                    roughness,
-                    metallic,
-                    wp.randf(rng),
-                    wp.randf(rng),
-                    wp.randf(rng),
-                    wp.randf(rng),
-                    path_scene,
+                hit = trace(
+                    kind == 1,
                     bvh_shapes_size,
                     bvh_shapes_id,
                     bvh_shapes_group_roots,
+                    bvh_particles_size,
+                    bvh_particles_id,
+                    bvh_particles_group_roots,
+                    world_index,
+                    max_distance,
                     shape_enabled,
                     shape_types,
                     shape_sizes,
                     shape_transforms,
                     shape_source_ptr,
-                    bvh_particles_size,
-                    bvh_particles_id,
-                    bvh_particles_group_roots,
+                    shape_mesh_data_ids,
+                    mesh_data,
                     particles_position,
                     particles_radius,
                     topology_particle_mask,
                     triangle_mesh_id,
                     triangle_mesh_group_roots,
+                    gaussians_data,
+                    origin,
+                    direction,
                 )
-                total = total + _limit(wp.cw_mul(throughput, light), bounce >= 1, params.max_indirect)
-                u0 = wp.randf(rng)
-                u1 = wp.randf(rng)
-                u2 = wp.randf(rng)
-                wi = bsdf_sample(n, wo, roughness, metallic, u0, u1, u2)
-                f_cos, bsdf_pdf = bsdf_eval(n, wo, wi, albedo, roughness, metallic)
-                alive = bsdf_pdf > 1.0e-8
-                if alive:
-                    throughput = wp.cw_mul(throughput, f_cos / bsdf_pdf)
-                    # Russian roulette from the second bounce keeps dim paths unbiased.
-                    if bounce >= 1:
-                        keep = wp.clamp(wp.max(throughput[0], wp.max(throughput[1], throughput[2])), 0.05, 1.0)
-                        alive = wp.randf(rng) < keep
-                        throughput = throughput / keep
-                if alive:
-                    origin = point + n * wp.static(_RAY_OFFSET)
-                    hit = closest_hit(
-                        bvh_shapes_size,
-                        bvh_shapes_id,
-                        bvh_shapes_group_roots,
-                        bvh_particles_size,
-                        bvh_particles_id,
-                        bvh_particles_group_roots,
-                        world_index,
-                        wp.static(config.max_distance),
-                        shape_enabled,
-                        shape_types,
-                        shape_sizes,
-                        shape_transforms,
-                        shape_source_ptr,
-                        shape_mesh_data_ids,
-                        mesh_data,
-                        particles_position,
-                        particles_radius,
-                        topology_particle_mask,
-                        triangle_mesh_id,
-                        triangle_mesh_group_roots,
-                        gaussians_data,
-                        origin,
-                        wi,
-                        wi,
-                    )
-                    previous_point = point
-                    direction = wi
+                if kind == 1:
+                    if hit.shape_index == raytrace.NO_HIT_SHAPE_ID:
+                        total = total + pending
+                else:
+                    bounce += 1
+                    step = 0
+                    alive = False
                     if hit.shape_index == raytrace.NO_HIT_SHAPE_ID:
                         if wp.static(config.enable_ambient_lighting):
-                            sky = wp.cw_mul(throughput, environment(ambient_lighting, wi))
-                            total = total + _limit(sky, bounce >= 1, params.max_indirect)
-                        alive = False
-                    elif hit.shape_index < raytrace.MAX_SHAPE_ID and shape_types[hit.shape_index] == GeoType.GAUSSIAN:
+                            sky = wp.cw_mul(throughput, environment(ambient_lighting, direction))
+                            total = total + _limit(sky, bounce >= 2, params.max_indirect)
+                    elif (
+                        wp.static(state.num_gaussians > 0)
+                        and hit.shape_index < raytrace.MAX_SHAPE_ID
+                        and shape_types[hit.shape_index] == GeoType.GAUSSIAN
+                    ):
                         # Splats carry their own lit color and end the path.
-                        splat = wp.cw_mul(throughput, hit.color)
-                        total = total + _limit(splat, bounce >= 1, params.max_indirect)
-                        alive = False
+                        total = total + _limit(wp.cw_mul(throughput, hit.color), bounce >= 2, params.max_indirect)
                     else:
-                        point = origin + wi * hit.distance
+                        previous = point
+                        point = origin + direction * hit.distance
+                        wo = -direction
+                        roughness, metallic, emissive = material(hit, path_scene)
+                        if emissive[0] + emissive[1] + emissive[2] > 0.0:
+                            weight = wp.float32(1.0)
+                            si = int(hit.shape_index)
+                            if emitter_count > 0 and (
+                                shape_types[si] == GeoType.SPHERE or shape_types[si] == GeoType.BOX
+                            ):
+                                light_pdf = emitter_pdf(
+                                    shape_types[si],
+                                    shape_sizes[si],
+                                    shape_transforms[si],
+                                    previous,
+                                    direction,
+                                    wp.length(point - previous),
+                                    hit.normal,
+                                )
+                                weight = _power_heuristic(bsdf_pdf, light_pdf / float(emitter_count))
+                            emitted = wp.cw_mul(throughput, emissive) * weight
+                            total = total + _limit(emitted, bounce >= 2, params.max_indirect)
                         # The last vertex only collects emission, so it needs no albedo.
-                        if bounce + 1 < params.max_bounces:
+                        if bounce < params.max_bounces:
+                            alive = True
                             albedo = surface_albedo(
                                 hit,
                                 point,
@@ -820,18 +563,34 @@ def create_path_radiance_function(
                                 mesh_data,
                                 texture_data,
                             )
-            bounce += 1
+                            n = wp.normalize(hit.normal)
+                            if wp.dot(n, wo) < 0.0:
+                                n = -n
+            if wp.static(fog):
+                if in_fog and not alive:
+                    # The scattering vertex is done: continue at the surface, through the fog.
+                    in_fog = False
+                    alive = True
+                    step = 0
+                    point = first_point
+                    throughput = wp.vec3f(clear)
             if not alive:
                 sample += 1
                 bounce = 0
+                step = 0
                 rng = wp.rand_init(wp.int32(params.seed), sample)
-                hit = first
-                albedo = first_albedo
                 point = first_point
-                direction = ray_direction
-                previous_point = ray_origin
-                throughput = wp.vec3f(1.0)
+                n = first_n
+                wo = first_wo
+                albedo = first_albedo
+                roughness = first_roughness
+                metallic = first_metallic
+                throughput = wp.vec3f(clear)
                 bsdf_pdf = 0.0
+                if wp.static(fog):
+                    in_fog = True
+                    point = ray_origin - first_wo * (-wp.log(1.0 - wp.randf(rng) * (1.0 - clear)) / params.fog_density)
+                    throughput = wp.vec3f(1.0 - clear)
         return total / float(samples)
 
     return path_radiance

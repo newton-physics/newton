@@ -607,6 +607,7 @@ class RenderContext:
                 normal_image = self._denoise_buffer("normal", normal_image, shape, wp.vec3f)
                 shape_index_image = self._denoise_buffer("shape_index", shape_index_image, shape, wp.uint32)
 
+            self._render_state.has_triangle_mesh = self._has_triangle_mesh
             self._render_state.has_world_indices = world_indices is not None
             self._render_state.render_color = color_image is not None
             self._render_state.render_depth = depth_image is not None
@@ -713,13 +714,10 @@ class RenderContext:
                 # Copies: the factories capture them in wp.static, and shared modules may recompile.
                 render_kernel = create_kernel(replace(config), replace(self._render_state), replace(clear_data), optix)
                 if optix is not None:
-                    from ..geometry.optix import PATH_TRACE_MAX_REGISTERS, create_pipeline  # noqa: PLC0415
+                    from ..geometry.optix import create_pipeline  # noqa: PLC0415
 
-                    options = {}
-                    if config.render_mode == RenderMode.PATH_TRACE:
-                        options["max_registers"] = PATH_TRACE_MAX_REGISTERS
                     render_kernel = create_pipeline(
-                        optix, render_kernel, enable_backface_culling=config.enable_backface_culling, **options
+                        optix, render_kernel, enable_backface_culling=config.enable_backface_culling
                     )
                 cache[(key_config, replace(self._render_state), replace(clear_data))] = render_kernel
 
