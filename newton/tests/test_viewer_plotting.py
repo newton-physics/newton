@@ -103,6 +103,11 @@ class _ViewerPlottingTests:
         self.gui._render_scalar_plots()
         self.imgui.image.assert_called_once()
         self.gl.glTexSubImage2D.assert_called_once()
+        # One texel per cell, which only nearest sampling displays with sharp edges.
+        self.assertEqual(self.logger._array_textures["observations"]["size"], (3, 2))
+        draws = [name for name, _, _ in self.imgui.mock_calls if name == "image" or "set_sampler" in name]
+        sampler = "get_window_draw_list().set_sampler_"
+        self.assertEqual(draws, [sampler + "nearest", "image", sampler + "linear"])
         texture_id = self.logger._array_textures["observations"]["texture_id"]
         self.gui._render_scalar_plots()
         self.gl.glTexSubImage2D.assert_called_once()
