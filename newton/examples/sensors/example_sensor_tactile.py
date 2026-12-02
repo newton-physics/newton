@@ -16,9 +16,9 @@ that carries the SDF of the detailed fingertip skin, loaded from a file with
 
 The viewer shows the five 240x240 tactile depth maps (thumb to pinky), the pressed
 taxels as points on the fingertips and, in the GL viewer, the recorded contact force
-on each pad. The GL viewer opens the force plots on the right. When there is room below
-the stats, the five maps open beside the plots in a single column. In shorter windows,
-the maps sit beside the stats and the force plots scroll below them. Both windows can be moved and resized.
+on each pad. The GL workspace docks the force plots to the left of the maps when the
+output pane is wide enough, or below them when space is tight. In the legacy GL viewer,
+the maps and plots open in movable windows on the right.
 
 Success criteria:
 - The hand closes on the peg, lifts it and inserts it into the board.
@@ -318,8 +318,12 @@ class Example:
 
         if implot.get_current_context() is None:
             implot.create_context()
-        expanded, _ = imgui.begin("Contact force on each fingertip pad [N], pad frame")
-        if imgui.is_window_appearing():
+        title = "Contact force on each fingertip pad [N], pad frame"
+        workspace = self.viewer.gui.workspace
+        if workspace is not None:
+            workspace.dockspace.set_next_window_by_image(title, "tactile_depth", width=24 * imgui.get_font_size())
+        expanded, _ = imgui.begin(title)
+        if workspace is None and imgui.is_window_appearing():
             # Free callbacks run after the stats overlay and the logged-image window.
             viewport = imgui.get_main_viewport()
             gap = imgui.get_style().window_padding.x

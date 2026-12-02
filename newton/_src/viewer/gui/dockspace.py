@@ -93,6 +93,29 @@ class ViewerDockspace:
         ui.internal.dock_builder_finish(self._root)
         self._placed.add(name)
 
+    def set_next_window_by_image(self, name: str, image: str, *, width: float) -> None:
+        """Dock the next window left of an image at the requested width, or below it in a narrow pane."""
+        ui = self.workspace.gui.ui.imgui
+        ui.set_next_window_class(self._class)
+        if name in self._placed:
+            return
+        target = ui.internal.find_window_by_name(self.image_name(image))
+        if target is None or target.dock_node is None:
+            return
+        # Leave at least a third of the pane for the image in a side-by-side split.
+        node_id = target.dock_id
+        pane_width = target.dock_node.size.x
+        if width <= pane_width * 2 / 3:
+            direction, fraction = ui.Dir.left, width / pane_width
+        else:
+            direction, fraction = ui.Dir.down, 0.5
+        split = ui.internal.dock_builder_split_node(node_id, direction, fraction)
+        ui.internal.dock_builder_dock_window(name, split.id_at_dir)
+        ui.internal.dock_builder_finish(self._root)
+        if node_id == self._output_node:
+            self._output_node = split.id_at_opposite_dir
+        self._placed.add(name)
+
     def draw(self, rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
         """Lay out panels and return the visible viewport rectangle in ImGui pixels.
 
