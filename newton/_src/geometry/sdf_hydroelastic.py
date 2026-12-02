@@ -916,7 +916,10 @@ class HydroelasticSDF:
         filter_pairs = model._shape_hydroelastic_filter_pairs
         if len(filter_pairs):
             hydroelastic_sdf._filter_pairs = wp.array(filter_pairs.lookup_table(), dtype=wp.vec2i, device=model.device)
-            hydroelastic_sdf._filter_shape_key = wp.array(filter_pairs.shape_key, dtype=wp.int32, device=model.device)
+            # Pairs restored from a recording carry no shape keys.
+            shape_key = np.full(model.shape_count, -1, dtype=np.int32)
+            shape_key[: len(filter_pairs.shape_key)] = filter_pairs.shape_key
+            hydroelastic_sdf._filter_shape_key = wp.array(shape_key, dtype=wp.int32, device=model.device)
         return hydroelastic_sdf
 
     def get_contact_surface(self) -> ContactSurfaceData | None:

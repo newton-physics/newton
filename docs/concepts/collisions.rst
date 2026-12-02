@@ -2490,8 +2490,9 @@ detection. A pair that involves a shape without ``is_hydroelastic`` has no
 effect, and :meth:`~ModelBuilder.finalize` warns about it. The automatic
 contact capacity counts a listed pair as an ordinary pair.
 
-The pairs are read when :class:`~newton.CollisionPipeline` is constructed;
-rebuild the pipeline after changing them. A supplied ``narrow_phase`` is not
+Add the pairs to the builder before :meth:`~ModelBuilder.finalize`. The model
+exposes them read-only, so changing them requires a new model and a new
+:class:`~newton.CollisionPipeline`. A supplied ``narrow_phase`` is not
 supported.
 
 .. _Contact Material Properties:

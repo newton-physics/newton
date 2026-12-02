@@ -896,6 +896,10 @@ def test_hydroelastic_filter_pair_routing(test, device):
             test.assertEqual(touching, neighbours)
             test.assertEqual(routed, {(0, 1), (1, 2), (6, 7)})
 
+    # Pairs restored from a recording route the same way.
+    model._set_shape_hydroelastic_filter_pairs(pairs)
+    test.assertEqual(_contact_pairs(newton.CollisionPipeline(model), model)[1], {(0, 1), (1, 2), (6, 7)})
+
     # Without filter pairs, every pair of hydroelastic shapes is routed.
     model = _hydroelastic_box_row([True] * 3).finalize(device=device)
     pipeline = newton.CollisionPipeline(model)

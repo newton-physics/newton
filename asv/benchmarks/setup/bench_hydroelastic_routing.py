@@ -48,8 +48,12 @@ class HydroelasticFilterPairs:
         wp.synchronize_device(self.model.device)
 
     def time_construct(self, object_count, filter_object_pairs):
-        self.pipeline = newton.CollisionPipeline(self.model)
+        self.constructed = newton.CollisionPipeline(self.model)
         wp.synchronize_device(self.model.device)
+
+    def teardown(self, object_count, filter_object_pairs):
+        # Release the timed pipeline outside of the next sample.
+        self.constructed = None
 
     def time_collide(self, object_count, filter_object_pairs):
         self.pipeline.collide(self.state, self.contacts)
