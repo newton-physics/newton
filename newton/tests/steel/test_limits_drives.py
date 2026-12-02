@@ -31,6 +31,7 @@ from newton._src.solvers.steel.kernels import (
 )
 from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel, _use_resident_mfgs_metadata
 from newton.solvers import SolverBase, SolverSteel
+from newton.solvers.experimental.coupled import SolverCoupled
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -3246,6 +3247,110 @@ def test_distance_bounds_hold_a_tree_without_energy_gain(test, device):
     test.assertLess(max(energies), initial_energy * (1.0 + 1.0e-4))
 
 
+def test_coincident_anchors_keep_the_start_direction_in_place(test, device):
+    """Restore a minimum distance along the start-of-step direction, also when the input and output states alias."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    joint = builder.add_joint_distance(-1, body, min_distance=0.0625, max_distance=-1.0)
+    builder.add_articulation([joint])
+    # With no activation gap the row stays off, and one step carries the anchor exactly onto the parent anchor.
+    builder.joint_q[0:3] = [0.0, 0.125, 0.0]
+    builder.joint_qd[0:3] = [0.0, -16.0, 0.0]
+    model = builder.finalize(device=device)
+
+    def steel(view):
+        return SolverSteel(view, enable_joint_limits=True, joint_limit_activation_gap=0.0)
+
+    for layout in ("separate", "aliased", "coupled", "coupled_in_place"):
+        with test.subTest(layout=layout):
+            state_0 = model.state()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            state_1 = state_0 if layout == "aliased" else model.state()
+            if layout.startswith("coupled"):
+                entry = SolverCoupled.Entry(
+                    "steel", steel, bodies=[body], joints=[joint], in_place=layout == "coupled_in_place"
+                )
+                solver = SolverCoupled(model, [entry])
+            else:
+                solver = steel(model)
+            solver.step(state_0, state_1, model.control(), None, 1.0 / 128.0)
+            np.testing.assert_allclose(state_1.joint_q.numpy()[0:3], (0.0, 0.0625, 0.0), atol=1.0e-6)
+
+
+def _distance_root_with_closure(device, *, kinematic_parent, enabled):
+    """A body 20 mm past a 5 mm DISTANCE cap, closed by a BALL joint to the world or a kinematic body."""
+    start = 0.02
+    child_anchor = np.array([0.0, 0.0, -0.2])
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent = -1
+    if kinematic_parent:
+        parent = builder.add_body(is_kinematic=True)
+        builder.add_shape_box(parent, hx=0.03, hy=0.03, hz=0.03)
+    body = builder.add_link(mass=1.0, com=wp.vec3(0.05, 0.0, -0.1), inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    root = builder.add_joint_distance(-1, body, max_distance=0.005)
+    builder.add_articulation([root])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+        closure = builder.add_joint_ball(
+            parent,
+            body,
+            parent_xform=wp.transform(wp.vec3(*(child_anchor + np.array([0.0, start, 0.0]))), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(*child_anchor), wp.quat_identity()),
+            enabled=enabled,
+        )
+    q = builder.joint_q_start[root]
+    builder.joint_q[q : q + 3] = [0.0, start, 0.0]
+    model = builder.finalize(device=device)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    return model, closure, slice(q, q + 3), state_0, state_1
+
+
+def _set_closure_enabled(model, closure, enabled):
+    flags = model.joint_enabled.numpy()
+    flags[closure] = enabled
+    model.joint_enabled.assign(flags)
+
+
+def test_disabled_prescribed_closure_leaves_the_distance_root_projected(test, device):
+    """Project a DISTANCE root onto its cap only while its closure to the world or a kinematic body is disabled."""
+    cap = 0.005
+    for kinematic_parent, enabled_at_build in itertools.product((False, True), (False, True)):
+        with test.subTest(kinematic_parent=kinematic_parent, enabled_at_build=enabled_at_build):
+            model, closure, q, state_0, state_1 = _distance_root_with_closure(
+                device, kinematic_parent=kinematic_parent, enabled=enabled_at_build
+            )
+            solver = SolverSteel(model, enable_joint_limits=True)
+            # Every step starts from the same state, 20 mm out; the rows alone end it 17 mm out.
+            for enabled in (enabled_at_build, not enabled_at_build, enabled_at_build):
+                _set_closure_enabled(model, closure, enabled)
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                solver.step(state_0, state_1, model.control(), None, _TETHER_DT)
+                distance = float(np.linalg.norm(state_1.joint_q.numpy()[q]))
+                if enabled:
+                    test.assertGreater(distance, 0.015)
+                else:
+                    test.assertAlmostEqual(distance, cap, delta=1.0e-6)
+
+
+def test_captured_closure_release_leaves_the_distance_root_projected(test, device):
+    """Follow in-place edits of a closure's enabled flag between replays of one captured step."""
+    model, closure, q, state_0, state_1 = _distance_root_with_closure(device, kinematic_parent=False, enabled=True)
+    solver = SolverSteel(model, enable_joint_limits=True)
+    control = model.control()
+    solver.step(state_0, state_1, control, None, _TETHER_DT)
+    with wp.ScopedCapture(device=device) as capture:
+        solver.step(state_0, state_1, control, None, _TETHER_DT)
+    for enabled in (False, True, False):
+        _set_closure_enabled(model, closure, enabled)
+        wp.capture_launch(capture.graph)
+        distance = float(np.linalg.norm(state_1.joint_q.numpy()[q]))
+        if enabled:
+            test.assertGreater(distance, 0.015)
+        else:
+            test.assertAlmostEqual(distance, 0.005, delta=1.0e-6)
+
+
 def test_kinematic_distance_root_gets_no_limit_rows(test, device):
     """Leave a kinematic DISTANCE root's dynamic child untouched, and bound the root once it turns dynamic."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -3383,17 +3488,27 @@ for _name, _func in (
     ("test_contact_push_holds_max_distance", test_contact_push_holds_max_distance),
     ("test_offset_com_holds_distance_bounds", test_offset_com_holds_distance_bounds),
     ("test_distance_bounds_hold_a_tree_without_energy_gain", test_distance_bounds_hold_a_tree_without_energy_gain),
+    (
+        "test_coincident_anchors_keep_the_start_direction_in_place",
+        test_coincident_anchors_keep_the_start_direction_in_place,
+    ),
+    (
+        "test_disabled_prescribed_closure_leaves_the_distance_root_projected",
+        test_disabled_prescribed_closure_leaves_the_distance_root_projected,
+    ),
     ("test_kinematic_distance_root_gets_no_limit_rows", test_kinematic_distance_root_gets_no_limit_rows),
     ("test_distance_rows_count_toward_the_capacity_warning", test_distance_rows_count_toward_the_capacity_warning),
     ("test_multi_world_distance_limits_match_single_worlds", test_multi_world_distance_limits_match_single_worlds),
 ):
     add_function_test(TestSteelDistanceJointLimits, _name, _func, devices=get_test_devices())
-add_function_test(
-    TestSteelDistanceJointLimits,
-    "test_captured_distance_joint_limit_matches_eager_steps",
-    test_captured_distance_joint_limit_matches_eager_steps,
-    devices=get_cuda_test_devices(),
-)
+for _name, _func in (
+    ("test_captured_distance_joint_limit_matches_eager_steps", test_captured_distance_joint_limit_matches_eager_steps),
+    (
+        "test_captured_closure_release_leaves_the_distance_root_projected",
+        test_captured_closure_release_leaves_the_distance_root_projected,
+    ),
+):
+    add_function_test(TestSteelDistanceJointLimits, _name, _func, devices=get_cuda_test_devices())
 
 
 if __name__ == "__main__":

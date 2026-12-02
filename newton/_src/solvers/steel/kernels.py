@@ -8424,8 +8424,8 @@ def build_distance_limit_rows(
     different directions. With an offset COM or descendant bodies, the impulse also changes the anchor's transverse
     velocity. A zero maximum distance bounds each axis of ``p`` at zero with two opposing rows, which are always active,
     and the minimum is ignored. What the rows leave past a bound (an offset COM, descendant bodies, that crossing step,
-    or a velocity change from contacts in the same step) :func:`project_distance_limits` removes after integration. A
-    kinematic root follows its prescribed motion and gets no rows.
+    or a velocity change from contacts in the same step) :func:`project_distance_limits` moves back onto it after
+    integration. A kinematic root follows its prescribed motion and gets no rows.
     """
     group_idx = wp.tid()
     art = group_to_art[group_idx]
@@ -8522,9 +8522,25 @@ def build_distance_limit_rows(
 
 
 @wp.kernel
+def record_distance_anchors(
+    distance_joint: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_q: wp.array[float],
+    # outputs
+    distance_anchor_start: wp.array[wp.vec3],
+):
+    """Record the start-of-step anchor of each limited root DISTANCE joint before integration can overwrite it."""
+    tid = wp.tid()
+    q = joint_q_start[distance_joint[tid]]
+    distance_anchor_start[tid] = wp.vec3(joint_q[q], joint_q[q + 1], joint_q[q + 2])
+
+
+@wp.kernel
 def project_distance_limits(
     distance_joint: wp.array[int],
-    distance_projected: wp.array[int],
+    distance_closure_start: wp.array[int],
+    distance_closure_joint: wp.array[int],
+    joint_enabled: wp.array[bool],
     joint_articulation: wp.array[int],
     articulation_active: wp.array[int],
     kinematic_joint_mask: wp.array[int],
@@ -8532,23 +8548,23 @@ def project_distance_limits(
     joint_qd_start: wp.array[int],
     joint_limit_lower: wp.array[float],
     joint_limit_upper: wp.array[float],
-    joint_q_prev: wp.array[float],
+    distance_anchor_start: wp.array[wp.vec3],
     # in/out
     joint_q: wp.array[float],
 ):
     """Translate the articulation of a root DISTANCE joint so that its integrated anchor is back on a bound it passed.
 
-    Orientation, joint velocities and descendant coordinates are unchanged, and so is the kinetic energy; the next
-    step's rows remove the rate out of the bound.
+    Orientation, joint velocities and descendant coordinates are unchanged, and so is the kinetic energy. The rate out
+    of the bound is left to the next step's rows, which need not remove it, so the move can recur every step.
     """
     tid = wp.tid()
     joint = distance_joint[tid]
-    if (
-        distance_projected[tid] == 0
-        or articulation_active[joint_articulation[joint]] == 0
-        or kinematic_joint_mask[joint] != 0
-    ):
+    if articulation_active[joint_articulation[joint]] == 0 or kinematic_joint_mask[joint] != 0:
         return
+    for k in range(distance_closure_start[tid], distance_closure_start[tid + 1]):
+        # The move would open an enabled closure to the world or a kinematic body.
+        if joint_enabled[distance_closure_joint[k]]:
+            return
     dof = joint_qd_start[joint]
     lower = joint_limit_lower[dof]
     upper = joint_limit_upper[dof]
@@ -8565,11 +8581,11 @@ def project_distance_limits(
     if target == distance:
         return
     n = wp.vec3(1.0, 0.0, 0.0)
-    p_prev = wp.vec3(joint_q_prev[q], joint_q_prev[q + 1], joint_q_prev[q + 2])
+    p_start = distance_anchor_start[tid]
     if distance > 1.0e-9:
         n = p / distance
-    elif wp.length(p_prev) > 1.0e-9:
-        n = wp.normalize(p_prev)
+    elif wp.length(p_start) > 1.0e-9:
+        n = wp.normalize(p_start)
     p = n * target
     for i in range(3):
         joint_q[q + i] = p[i]
