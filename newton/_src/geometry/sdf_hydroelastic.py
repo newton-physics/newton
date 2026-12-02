@@ -78,7 +78,11 @@ from .sdf_texture import (
     _texture_sample_sdf_scalar,
     _texture_sample_sdf_zfiltered,
 )
-from .utils import _scan_scratch_size, outside_warp_determinism, resolve_deterministic_mode, scan_with_total
+from .utils import WARP_DETERMINISM_OFF, _scan_scratch_size, resolve_deterministic_mode, scan_with_total
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 vec8f = wp.types.vector(length=8, dtype=wp.float32)
 PRE_PRUNE_MAX_PENETRATING = 2
@@ -571,7 +575,6 @@ class HydroelasticSDF:
         max_num_face_contacts: int
         """Maximum number of face contacts (buffer size)."""
 
-    @outside_warp_determinism
     def __init__(
         self,
         num_shape_pairs: int,
@@ -924,7 +927,6 @@ class HydroelasticSDF:
             max_num_face_contacts=self.max_num_face_contacts,
         )
 
-    @outside_warp_determinism
     def launch(
         self,
         texture_sdf_data: wp.array[TextureSDFData],
@@ -1490,7 +1492,7 @@ def create_count_iso_voxels_block_kernel(pressure_func: Any, integer_center: boo
     sample_sdf = _texture_sample_sdf_zfiltered if paired_samples else _texture_sample_sdf_scalar
     sample_sdf_at_voxel = _texture_sample_sdf_at_voxel_paired if paired_samples else _texture_sample_sdf_at_voxel_scalar
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def count_iso_voxels_block(
         grid_size: int,
         in_buffer_collide_count: wp.array[int],
@@ -1608,7 +1610,7 @@ def create_count_iso_voxel_children_kernel(pressure_func: Any, integer_center: b
     sample_sdf = _texture_sample_sdf_zfiltered if paired_samples else _texture_sample_sdf_scalar
     sample_sdf_at_voxel = _texture_sample_sdf_at_voxel_paired if paired_samples else _texture_sample_sdf_at_voxel_scalar
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def count_iso_voxel_children(
         grid_size: int,
         in_buffer_collide_count: wp.array[int],
@@ -1846,7 +1848,7 @@ def get_decode_contacts_kernel(writer_func: Any = None):
         A warp kernel that can be launched to decode all contacts.
     """
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def decode_contacts_kernel(
         grid_size: int,
         contact_count: wp.array[int],
@@ -2013,7 +2015,7 @@ def get_generate_contacts_kernel(
     edge_clamp_min = float(mc_edge_clamp_min)
     edge_clamp_max = float(1.0 - mc_edge_clamp_min)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def generate_contacts_kernel(
         grid_size: int,
         iso_voxel_count: wp.array[wp.int32],

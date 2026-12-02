@@ -98,13 +98,17 @@ from ..geometry.support_function import (
     support_map_lean_accelerated,
 )
 from ..geometry.types import GeoType
-from ..geometry.utils import outside_warp_determinism, resolve_deterministic_mode
+from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..utils.heightfield import (
     HeightfieldData,
     get_triangle_shape_from_heightfield,
     heightfield_vs_convex_midphase,
 )
 from .penetration import create_solve_box_penetration
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 _SPARSE_GJK_PAIR_CAPACITY_THRESHOLD = 1_000_000
 _DENSE_GJK_PAIR_COUNT_THRESHOLD = 1_024
@@ -578,6 +582,8 @@ def create_narrow_phase_primitive_kernel(
                 max_speculative_extension,
             )
         return contact_passes_gap_check(contact_data)
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_primitive_kernel(
@@ -1195,6 +1201,8 @@ def create_narrow_phase_kernel_gjk_mpr(
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_kernel_gjk_mpr(
         candidate_pair: wp.array[wp.vec2i],
@@ -1431,7 +1439,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_mpr_{suffix}")
+    kernel_module = f"narrow_phase_mpr_{suffix}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_mpr_kernel(
         candidate_pair: wp.array[wp.vec2i],
         candidate_pair_count: wp.array[int],
@@ -1571,7 +1582,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     def create_distance_kernel(refine_overlap: bool):
         # Compile refinement separately: its retries and raycast would raise
         # register pressure for every ordinary separated GJK query.
-        @wp.kernel(enable_backward=False, module=f"narrow_phase_gjk_{suffix}_{refine_overlap}")
+        kernel_module = f"narrow_phase_gjk_{suffix}_{refine_overlap}"
+        wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+        @wp.kernel(enable_backward=False, module=kernel_module)
         def narrow_phase_gjk_kernel(
             candidate_pair: wp.array[wp.vec2i],
             shape_types: wp.array[int],
@@ -1748,7 +1762,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     narrow_phase_gjk_kernel = create_distance_kernel(False)
     narrow_phase_refine_kernel = create_distance_kernel(True)
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_manifold_{suffix}")
+    kernel_module = f"narrow_phase_manifold_{suffix}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_manifold_kernel(
         candidate_pair: wp.array[wp.vec2i],
         shape_types: wp.array[int],
@@ -1907,7 +1924,10 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
     ``narrow_ratio`` times as many one-warp blocks runs instead.
     """
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_mesh_overlaps_{narrow_ratio}")
+    kernel_module = f"narrow_phase_mesh_overlaps_{narrow_ratio}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_find_mesh_triangle_overlaps_kernel(
         shape_types: wp.array[int],
         shape_transform: wp.array[wp.transform],
@@ -2055,6 +2075,8 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
         use_precomputed_center=True,
         penetration_refiner=create_triangle_prism_penetration_refiner(support_func),
     )
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_triangle_contacts_kernel(
@@ -2259,6 +2281,8 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     """
     _module = f"narrow_phase_mesh_plane_{writer_func.__name__}_{reduce_contacts}"
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_plane_contacts_kernel(
         shape_data: wp.array[wp.vec4],
@@ -2364,6 +2388,8 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     # Return early if contact reduction is disabled
     if not reduce_contacts:
         return narrow_phase_process_mesh_plane_contacts_kernel
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_plane_contacts_reduce_kernel(
@@ -2659,7 +2685,6 @@ class NarrowPhase:
 
     _tetrahedron_separation = False
 
-    @outside_warp_determinism
     def __init__(
         self,
         *,
@@ -3409,7 +3434,6 @@ class NarrowPhase:
                     record_tape=False,
                 )
 
-    @outside_warp_determinism
     def launch_custom_write(
         self,
         *,
@@ -4337,7 +4361,6 @@ class NarrowPhase:
     _launch_with_prepared_counters = _launch_custom_write
     launch_custom_write = _with_counter_reset(launch_custom_write)
 
-    @outside_warp_determinism
     def launch(
         self,
         *,

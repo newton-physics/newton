@@ -369,6 +369,13 @@ def _check_collision_inherits_global_mode(device):
                 raise AssertionError("scene produced no contacts")
             results.append({"count": np.array(count), **_snapshot(contacts, ("rigid_contact_normal",))})
     _assert_snapshots_equal(*results)
+    # Only the collision kernels opt out; other geometry utilities keep Warp's option.
+    from newton._src.geometry import bvh, inertia, sdf_utils  # noqa: PLC0415
+
+    for module in (bvh, inertia, sdf_utils):
+        mode = wp.get_module_options(module)["deterministic"]
+        if mode != wp.DeterministicMode.RUN_TO_RUN:
+            raise AssertionError(f"{module.__name__} compiles with {mode!r} after collision")
 
 
 def test_collision_inherits_global_mode(test, device):

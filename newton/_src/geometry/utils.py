@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import os
-import sys
 import warnings
 from collections import defaultdict
 from typing import Any, Literal
@@ -1283,6 +1281,10 @@ def scan_with_total(
 
 __all__ = ["compute_shape_radius", "load_mesh", "visualize_meshes"]
 
+# Module options for collision kernels: they select their own deterministic mechanism through the collision
+# pipeline's ``deterministic`` argument, and Warp's deterministic lowering rejects some of them.
+WARP_DETERMINISM_OFF = {"deterministic": wp.DeterministicMode.NOT_GUARANTEED}
+
 
 def resolve_deterministic_mode(deterministic: wp.DeterministicMode | bool | None, owner: str) -> wp.DeterministicMode:
     """Resolve a collision ``deterministic`` argument to ``RUN_TO_RUN`` or ``NOT_GUARANTEED``.
@@ -1300,7 +1302,7 @@ def resolve_deterministic_mode(deterministic: wp.DeterministicMode | bool | None
         )
         return mode
     if deterministic is None:
-        inherited = wp.config.deterministic if _inherited_deterministic is None else _inherited_deterministic
+        inherited = wp.config.deterministic
         if inherited == wp.DeterministicMode.GPU_TO_GPU:
             warnings.warn(
                 f"wp.config.deterministic is GPU_TO_GPU; {owner} supports at most RUN_TO_RUN and runs that mode.",
@@ -1314,42 +1316,3 @@ def resolve_deterministic_mode(deterministic: wp.DeterministicMode | bool | None
     if deterministic == wp.DeterministicMode.GPU_TO_GPU:
         raise ValueError(f"{owner} supports deterministic=RUN_TO_RUN or NOT_GUARANTEED, not GPU_TO_GPU")
     return deterministic
-
-
-# Mode of ``wp.config.deterministic`` outside an ``outside_warp_determinism`` scope.
-_inherited_deterministic: wp.DeterministicMode | None = None
-_COLLISION_MODULE_PREFIXES = ("newton._src.geometry.", "newton._src.sim.collide", "newton._src.sim.contacts")
-
-
-def outside_warp_determinism(method):
-    """Compile the kernels ``method`` builds or launches outside Warp's deterministic lowering.
-
-    Collision detection selects its own deterministic mechanism through its ``deterministic``
-    argument. A process-wide ``wp.config.deterministic`` would also make Warp compile the collision
-    kernels with recorded atomics, which some of them cannot use, so they always opt out of it.
-    """
-
-    @functools.wraps(method)
-    def wrapper(*args, **kwargs):
-        global _inherited_deterministic
-        mode = wp.config.deterministic
-        if method.__name__ == "__init__":
-            # Modules created at import, including those of module-level kernels, keep the mode set at
-            # that time, even after the config changes; constructors reset them in every mode.
-            for name, py_module in list(sys.modules.items()):
-                if not name.startswith(_COLLISION_MODULE_PREFIXES):
-                    continue
-                kernel_modules = [v.module for v in vars(py_module).values() if isinstance(v, wp.Kernel)]
-                for module in (py_module, *kernel_modules):
-                    if wp.get_module_options(module)["deterministic"] != wp.DeterministicMode.NOT_GUARANTEED:
-                        wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, module)
-        if mode == wp.DeterministicMode.NOT_GUARANTEED:
-            return method(*args, **kwargs)
-        # Modules created inside the scope, such as unique kernels, take the config.
-        _inherited_deterministic, wp.config.deterministic = mode, wp.DeterministicMode.NOT_GUARANTEED
-        try:
-            return method(*args, **kwargs)
-        finally:
-            _inherited_deterministic, wp.config.deterministic = None, mode
-
-    return wrapper

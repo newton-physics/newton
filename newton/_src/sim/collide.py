@@ -58,7 +58,7 @@ from ..geometry.support_function import (
 )
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
-from ..geometry.utils import outside_warp_determinism, resolve_deterministic_mode
+from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
@@ -69,6 +69,10 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from ..solvers.coupled.model_view import ModelView
@@ -458,7 +462,10 @@ _TETRAHEDRON_AABB_MIN_SHAPE_COUNT = 128
 def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
     """Specialize tetrahedral bounds without changing other pipelines' kernel body."""
 
-    @wp.kernel(enable_backward=False, module=f"compute_shape_aabbs_{tight_tetrahedra}")
+    kernel_module = f"compute_shape_aabbs_{tight_tetrahedra}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def compute_shape_aabbs(
         body_q: wp.array[wp.transform],
         shape_transform: wp.array[wp.transform],
@@ -1851,7 +1858,6 @@ class CollisionPipeline:
                     )
                 object.__setattr__(self, "material_attributes", tuple(self.material_attributes))
 
-    @outside_warp_determinism
     def __init__(
         self,
         model: Model,
@@ -3267,7 +3273,6 @@ class CollisionPipeline:
             return contacts._mesh_recovery_contacts
         return None
 
-    @outside_warp_determinism
     def collide(
         self,
         state: State,

@@ -28,6 +28,11 @@ from .broad_phase_common import (
     test_world_and_group_pair,
     write_pair,
 )
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 _EXPLICIT_LARGE_PAIR_COUNT_PER_WORLD = 20_000
 _EXPLICIT_LARGE_PAIR_COUNT_TOTAL = 100_000_000
