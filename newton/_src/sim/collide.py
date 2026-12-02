@@ -1826,7 +1826,8 @@ class CollisionPipeline:
         material_attributes: tuple[str, ...] | None = None
         """Per-shape custom attributes, by full name such as ``"steel:min_torsional_patch_radius"``, that
         must also match for shapes on one body to share a group.  ``None`` uses every per-shape custom
-        attribute the model registers."""
+        array attribute the model registers; string attributes, such as ``mujoco:shape_label``, only split
+        groups when named here."""
 
         def __post_init__(self):
             """Validate configuration before any device allocation."""
