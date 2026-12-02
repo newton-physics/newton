@@ -126,8 +126,9 @@ class PowerSupplyBase:
     the voltage of the previous step, but it also reports how its current
     varies with the voltage, so the supply settles, to first order, at the
     voltage where its circuit and its loads agree. The loop is then stable
-    whatever the resistance of the supply, and only approximate while a
-    current limit acts on the duty of a motor.
+    whatever the resistance of the supply, as long as that voltage is
+    positive, and only approximate while a current limit acts on the duty of
+    a motor.
 
     As for an :class:`~newton.actuators.Actuator`, a supply that keeps no
     state between steps (see :meth:`is_stateful`) needs no :class:`State`.
@@ -311,8 +312,11 @@ class PowerSupplyBase:
         load_conductance = _get_attribute(sim_control, "actuator_supply_conductance", None)
         supply_voltage = None if load_conductance is None else _require_array(sim_control, "actuator_supply_voltage")
         next_voltage = _require_array(sim_control if next_control is None else next_control, "actuator_supply_voltage")
+        differentiable = self.requires_grad or any(
+            a is not None and a.requires_grad for a in (load_current, load_conductance, supply_voltage)
+        )
         if current_state is None and next_state is None and not self.is_stateful():
-            current_state, next_state = self._states_of_stateless_step(self.requires_grad or load_current.requires_grad)
+            current_state, next_state = self._states_of_stateless_step(differentiable)
             dt = 0.0 if dt is None else dt
         if dt is None:
             raise ValueError(f"{name}.step() requires dt")
@@ -332,7 +336,7 @@ class PowerSupplyBase:
             self._total_conductance,
             self._load_voltage,
         )
-        if self.requires_grad or load_current.requires_grad or current_state.voltage.requires_grad:
+        if differentiable or current_state.voltage.requires_grad:
             # Fresh arrays per step keep the values recorded on a tape.
             terminal_voltage, total_conductance, load_voltage = (
                 wp.zeros_like(a, requires_grad=True) for a in (terminal_voltage, total_conductance, load_voltage)

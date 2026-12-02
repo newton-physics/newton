@@ -3002,6 +3002,26 @@ class TestMotorDC(unittest.TestCase):
         np.testing.assert_allclose(voltage.numpy(), [8.0])
         np.testing.assert_allclose(current.grad.numpy(), [-1.0])
 
+        # A differentiable conductance or read voltage alone: (10 - 2 + G V0) / (1 + G) at G = 1, V0 = 10.
+        conductance = wp.full(1, 1.0, dtype=float, device=device, requires_grad=True)
+        read = wp.full(1, 10.0, dtype=float, device=device, requires_grad=True)
+        loads = {
+            "actuator_supply_current": wp.full(1, 2.0, dtype=float, device=device),
+            "actuator_supply_conductance": conductance,
+            "actuator_supply_voltage": read,
+        }
+        solved = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+        with wp.Tape() as tape:
+            supply.step(loads, next_control={"actuator_supply_voltage": solved})
+        tape.backward(grads={solved: wp.ones(1, dtype=float, device=device)})
+        np.testing.assert_allclose(solved.numpy(), [9.0])
+        np.testing.assert_allclose([conductance.grad.numpy()[0], read.grad.numpy()[0]], [0.5, 0.5])
+
+        # A lag set after construction on a source built without one has no effect.
+        supply.bus_time_constant.fill_(0.5)
+        supply.step(loads, next_control={"actuator_supply_voltage": solved})
+        np.testing.assert_allclose(solved.numpy(), [9.0])
+
         lagged = _supplies(PowerSupplyDCSource, {**source, "capacitance": 0.5})
         with self.assertRaisesRegex(ValueError, "requires current_state and next_state"):
             lagged.step(control, dt=0.01)

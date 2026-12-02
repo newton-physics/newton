@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import warp as wp
@@ -135,7 +136,8 @@ class PowerSupplyDCSource(PowerSupplyBase):
                 self.nominal_voltage,
                 self.resistance,
                 self.bus_time_constant,
-                dt,
+                # A source built without a lag has no voltage to relax from: an infinite step ignores a lag set later.
+                dt if self._stateful else math.inf,
                 total_current,
                 total_conductance,
                 load_voltage,

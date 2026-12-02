@@ -920,7 +920,8 @@ A motor computes its current from the voltage of the previous step, and
 of the next.  Since the motors also report how their current varies with the
 voltage, the supply solves, to first order, for the voltage at which its
 circuit and its loads agree, so the loop settles whatever the resistance of
-the supply.  The solve is approximate while a current limit acts on the duty.
+the supply, as long as that voltage is positive.  The solve is approximate
+while a current limit acts on the duty.
 A supply settles at a voltage that depends on its current, e.g. ``E - R I``
 for a DC source.  A DC source reaches it through a first-order lag of time
 constant :attr:`PowerSupplyDCSource.bus_time_constant`, 0 by default.
@@ -929,7 +930,8 @@ A battery disconnects when it trips a cutoff, which sets
 :attr:`PowerSupplyBattery.State.cutoff` to its reason, a
 :class:`PowerSupplyBattery.Cutoff`: ``UNDERVOLTAGE``, ``OVERVOLTAGE`` or
 ``EMPTY``.  It then supplies 0 V until
-:meth:`PowerSupplyBase.reset`, and a motor at 0 V draws no current.  A cutoff
+:meth:`PowerSupplyBase.reset`, and a motor at 0 V draws no current from the
+supply, though its windings still brake a moving joint.  A cutoff
 trips on the first step that crosses its limit, without delay, so a transient
 of one step is enough.  A battery has by default no upper voltage limit and a
 lower limit of 0 V.  A DC source never disconnects.
@@ -954,7 +956,9 @@ To set up and run power supplies:
   a DC source without lag, returns ``None`` from
   :meth:`PowerSupplyBase.state` (see :meth:`PowerSupplyBase.is_stateful`), and
   its :meth:`~PowerSupplyBase.step` and :meth:`~PowerSupplyBase.reset` need
-  neither states nor ``dt``.
+  neither states nor ``dt``.  Whether a source has a lag is fixed when it is
+  built: a ``bus_time_constant`` set later on a source built without one has
+  no effect.
 * :meth:`PowerSupplyBase.step` advances the supplies by ``dt`` and writes the
   new supply voltage.  Call it once per step after the actuators.  A change
   of a supply parameter, e.g. a randomized ``nominal_voltage`` after
