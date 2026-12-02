@@ -322,7 +322,6 @@ class UI:
         style.grab_rounding = 0.0
         style.tab_rounding = 0.0
         style.tab_border_size = 0.0
-        # style.tab_min_width_for_close_button = 0.0  # Not available in imgui_bundle
         style.color_button_position = self.imgui.Dir_.right
         style.button_text_align = (0.5, 0.5)
         style.selectable_text_align = (0.0, 0.0)

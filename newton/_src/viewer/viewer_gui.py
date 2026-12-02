@@ -670,10 +670,7 @@ class ViewerGui:
         giz.set_gizmo_size_clip_space(0.07)
         giz.set_axis_limit(0.0)
         giz.set_plane_limit(0.0)
-        try:
-            giz.allow_axis_flip(False)
-        except AttributeError:
-            pass
+        giz.allow_axis_flip(False)
 
         # Camera matrices
         view = viewer.camera.get_view_matrix().reshape(4, 4).transpose()
@@ -1163,18 +1160,7 @@ class ViewerGui:
             | imgui.WindowFlags_.no_move.value
         )
 
-        pushed_window_bg = False
-        try:
-            imgui.set_next_window_bg_alpha(0.7)
-        except AttributeError:
-            try:
-                style = imgui.get_style()
-                bg = style.color_(imgui.Col_.window_bg)
-                r, g, b = bg.x, bg.y, bg.z
-            except Exception:
-                r, g, b = 0.094, 0.094, 0.094
-            imgui.push_style_color(imgui.Col_.window_bg, imgui.ImVec4(r, g, b, 0.7))
-            pushed_window_bg = True
+        imgui.set_next_window_bg_alpha(0.7)
 
         if imgui.begin("Performance Stats", flags=flags):
             imgui.push_style_color(imgui.Col_.text, imgui.ImVec4(*fps_color))
@@ -1208,8 +1194,6 @@ class ViewerGui:
             callback(self.ui.imgui)
 
         imgui.end()
-        if pushed_window_bg:
-            imgui.pop_style_color()
 
     def _render_scalar_plots(self):
         """Render live scalar plots and array heatmaps."""
