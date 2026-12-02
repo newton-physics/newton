@@ -2585,7 +2585,7 @@ class ArticulationView:
                 :class:`~newton.actuators.DriveBase`,
                 :class:`~newton.actuators.ClampingBase`,
                 :class:`~newton.actuators.MotorDC`, or
-                :class:`~newton.actuators.InterfaceDelay` instance.
+                :class:`~newton.actuators.CommandInterfaceDelay` instance.
             name: Attribute name on *component* (e.g. ``"kp"``, ``"max_effort"``,
                 ``"delay_steps"``).
 
@@ -2647,7 +2647,7 @@ class ArticulationView:
                 :class:`~newton.actuators.DriveBase`,
                 :class:`~newton.actuators.ClampingBase`,
                 :class:`~newton.actuators.MotorDC`, or
-                :class:`~newton.actuators.InterfaceDelay` instance.
+                :class:`~newton.actuators.CommandInterfaceDelay` instance.
             name: Attribute name on *component* (e.g. ``"kp"``, ``"max_effort"``,
                 ``"delay_steps"``).
             values: New parameter values shaped ``(world_count, dofs_per_world)``

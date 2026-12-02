@@ -20,6 +20,8 @@ from .clamping import (
     ClampingMaxEffort,
     ClampingPositionBased,
 )
+from .command_interfaces import CommandInterfaceBase
+from .command_interfaces.command_interface_delay import CommandInterfaceDelay
 from .drives import (
     DriveBase,
     DriveNeuralGRU,
@@ -28,13 +30,11 @@ from .drives import (
     DrivePD,
     DrivePID,
 )
-from .interfaces import InterfaceBase
-from .interfaces.interface_delay import InterfaceDelay
 from .sensors import SensorBase
 from .utils import _ALLOW_UNSAFE_TORCH_CHECKPOINTS_DEPRECATION_MSG, _looks_like_torch_checkpoint, load_metadata
 
 _COMPONENT_KIND_DELAY_DEPRECATION_MSG = (
-    "ComponentKind.DELAY is deprecated in Newton 1.9; use ComponentKind.INTERFACE instead."
+    "ComponentKind.DELAY is deprecated in Newton 1.9; use ComponentKind.COMMAND_INTERFACE instead."
 )
 
 
@@ -44,13 +44,13 @@ class _ComponentKindMeta(enum.EnumMeta):
     def __getattr__(cls, name: str):
         if name == "DELAY":
             warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.INTERFACE
+            return cls.COMMAND_INTERFACE
         return super().__getattr__(name)
 
     def __getitem__(cls, name: str):
         if name == "DELAY":
             warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.INTERFACE
+            return cls.COMMAND_INTERFACE
         return super().__getitem__(name)
 
 
@@ -59,14 +59,14 @@ class ComponentKind(enum.Enum, metaclass=_ComponentKindMeta):
 
     DRIVE = "drive"
     CLAMPING = "clamping"
-    INTERFACE = "interface"
+    COMMAND_INTERFACE = "command_interface"
     SENSOR = "sensor"
 
     @classmethod
     def _missing_(cls, value: object):
         if value == "delay":
             warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.INTERFACE
+            return cls.COMMAND_INTERFACE
         return None
 
 
@@ -76,12 +76,12 @@ class ActuatorParsed:
 
     Each detected API schema produces a (class, kwargs) entry.
     The drive is separated out; everything else goes into
-    component_specs (sensor, interface, clamping, etc.).
+    component_specs (sensor, command interface, clamping, etc.).
     """
 
     drive_class: type[DriveBase]
     drive_kwargs: dict[str, Any] = field(default_factory=dict)
-    component_specs: list[tuple[type[ClampingBase | SensorBase | InterfaceBase], dict[str, Any]]] = field(
+    component_specs: list[tuple[type[ClampingBase | SensorBase | CommandInterfaceBase], dict[str, Any]]] = field(
         default_factory=list
     )
     target_path: str = ""
@@ -219,7 +219,7 @@ _SCHEMA_REGISTRY: dict[str, _SchemaEntry] = {
     SchemaNames.MAX_EFFORT_CLAMPING: _SchemaEntry(ClampingMaxEffort, ComponentKind.CLAMPING),
     SchemaNames.DC_MOTOR_CLAMPING: _SchemaEntry(ClampingDCMotor, ComponentKind.CLAMPING),
     SchemaNames.POSITION_BASED_CLAMPING: _SchemaEntry(ClampingPositionBased, ComponentKind.CLAMPING),
-    SchemaNames.DELAY: _SchemaEntry(InterfaceDelay, ComponentKind.INTERFACE),
+    SchemaNames.DELAY: _SchemaEntry(CommandInterfaceDelay, ComponentKind.COMMAND_INTERFACE),
 }
 
 _BASE_SCHEMAS = {
@@ -242,7 +242,7 @@ def register_actuator_component(
             the parsed kwargs dict and returns the concrete class.
             A callable may also validate kwargs and raise
             :class:`ValueError`.
-        kind: Whether this schema is a drive, clamping, interface, sensor, etc.
+        kind: Whether this schema is a drive, clamping, command interface, sensor, etc.
 
     If *schema_name* is already registered, a warning is emitted and the
     existing entry is overwritten.

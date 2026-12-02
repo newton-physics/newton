@@ -680,8 +680,8 @@ class PropertyInspector:
                     w.boolean("Uses battery", bool(act.motor.uses_battery))
                 if act.sensor is not None:
                     w.text_value("Sensor", type(act.sensor).__name__)
-                if act.interface is not None:
-                    w.text_value("Interface", type(act.interface).__name__)
+                if act.command_interface is not None:
+                    w.text_value("Interface", type(act.command_interface).__name__)
                 if act.clamping:
                     w.text_value("Clamping", ", ".join(type(clamp).__name__ for clamp in act.clamping))
         with w.group("Bindings", default_open=False) as opened:

@@ -36,6 +36,7 @@ from newton.actuators import (
     ClampingDCMotor,
     ClampingMaxEffort,
     ClampingPositionBased,
+    CommandInterfaceDelay,
     DriveBase,
     DriveNeuralGRU,
     DriveNeuralLSTM,
@@ -43,7 +44,6 @@ from newton.actuators import (
     DriveOutputSpace,
     DrivePD,
     DrivePID,
-    InterfaceDelay,
     JointSpaceResponse,
     MotorDC,
     SensorEncoder,
@@ -718,14 +718,14 @@ def _actuator_dofs(model):
 
 
 def _delay_of(actuator):
-    """Return the actuator's InterfaceDelay, or None."""
-    return actuator.interface if isinstance(actuator.interface, InterfaceDelay) else None
+    """Return the actuator's CommandInterfaceDelay, or None."""
+    return actuator.command_interface if isinstance(actuator.command_interface, CommandInterfaceDelay) else None
 
 
 def _delay_state_of(actuator_state):
-    """Return the actuator state's InterfaceDelay.State, or None."""
-    state = actuator_state.interface_state
-    return state if isinstance(state, InterfaceDelay.State) else None
+    """Return the actuator state's CommandInterfaceDelay.State, or None."""
+    state = actuator_state.command_interface_state
+    return state if isinstance(state, CommandInterfaceDelay.State) else None
 
 
 @requires("onnx", "warp_nn")
@@ -1082,7 +1082,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
             pos_indices=case.actuator.pos_indices,
             target_pos_indices=case.actuator.target_pos_indices,
             drive=DriveNeuralGRU(path),
-            interface=InterfaceDelay(
+            command_interface=CommandInterfaceDelay(
                 delay_steps=wp.full(3, 1, dtype=wp.int32, device=self.device),
                 max_delay=1,
             ),
@@ -3124,7 +3124,7 @@ class TestDelay(unittest.TestCase):
         n, max_delay = 2, 5
         device = wp.get_device()
         delays = wp.array([max_delay] * n, dtype=wp.int32, device=device)
-        delay = InterfaceDelay(delay_steps=delays, max_delay=max_delay)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=max_delay)
         delay.finalize(device, n)
 
         ds = delay.state(n, device)
@@ -3139,7 +3139,7 @@ class TestDelay(unittest.TestCase):
         n, delay_val = 1, 2
         device = wp.get_device()
         delays = wp.array([delay_val], dtype=wp.int32, device=device)
-        delay = InterfaceDelay(delay_steps=delays, max_delay=delay_val)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=delay_val)
         delay.finalize(device, n)
 
         indices = wp.array([0], dtype=wp.uint32, device=device)
@@ -3168,7 +3168,7 @@ class TestDelay(unittest.TestCase):
         n = 2
         device = wp.get_device()
         delays = wp.array([0, 1], dtype=wp.int32, device=device)
-        delay = InterfaceDelay(delay_steps=delays, max_delay=1)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=1)
         delay.finalize(device, n)
 
         indices = wp.array([0, 1], dtype=wp.uint32, device=device)
@@ -4552,7 +4552,7 @@ class TestActuatorStep(unittest.TestCase):
             index=dof_a,
             kp=kp,
             kd=kd,
-            interface=(InterfaceDelay, {"delay_steps": delay_a}),
+            command_interface=(CommandInterfaceDelay, {"delay_steps": delay_a}),
             clamping=[(ClampingDCMotor, dc_args)],
         )
         template.add_actuator(
@@ -4560,7 +4560,7 @@ class TestActuatorStep(unittest.TestCase):
             index=dof_b,
             kp=kp,
             kd=kd,
-            interface=(InterfaceDelay, {"delay_steps": delay_b}),
+            command_interface=(CommandInterfaceDelay, {"delay_steps": delay_b}),
             clamping=[(ClampingDCMotor, dc_args)],
         )
 
@@ -4684,7 +4684,7 @@ class TestActuatorStep(unittest.TestCase):
         """
         cases = (
             (
-                (DrivePD, {"interface": (InterfaceDelay, {"delay_steps": 3})}),
+                (DrivePD, {"command_interface": (CommandInterfaceDelay, {"delay_steps": 3})}),
                 [20, 20, 20, 20, 40],
                 [8, 2, 0, 0, 0],
                 -10,
@@ -5824,7 +5824,9 @@ class TestActuatorBuilder(unittest.TestCase):
                 (ClampingDCMotor, {"saturation_effort": 80.0, "velocity_limit": 15.0, "max_motor_effort": 200.0})
             ],
         )
-        builder.add_actuator(DrivePD, index=dofs[2], kp=150.0, interface=(InterfaceDelay, {"delay_steps": 4}))
+        builder.add_actuator(
+            DrivePD, index=dofs[2], kp=150.0, command_interface=(CommandInterfaceDelay, {"delay_steps": 4})
+        )
 
         model = builder.finalize()
         self.assertEqual(len(model.actuators), 3)
@@ -5888,7 +5890,7 @@ class TestActuatorBuilder(unittest.TestCase):
             kp=100.0,
             kd=10.0,
             pos_index=template.joint_q_start[j1],
-            interface=(InterfaceDelay, {"delay_steps": 2, "max_delay": 10}),
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 2, "max_delay": 10}),
         )
         template.add_actuator(
             DrivePD,
@@ -5896,7 +5898,7 @@ class TestActuatorBuilder(unittest.TestCase):
             kp=200.0,
             kd=20.0,
             pos_index=template.joint_q_start[j2],
-            interface=(InterfaceDelay, {"delay_steps": 3}),
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 3}),
         )
 
         builder = newton.ModelBuilder()
@@ -6403,7 +6405,7 @@ class TestStateReset(unittest.TestCase):
         n, max_delay = 4, 2
         device = wp.get_device()
         delays = wp.array([max_delay] * n, dtype=wp.int32, device=device)
-        delay = InterfaceDelay(delay_steps=delays, max_delay=max_delay)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=max_delay)
         delay.finalize(device, n)
 
         state_0 = delay.state(n, device)
@@ -6439,7 +6441,7 @@ class TestStateReset(unittest.TestCase):
         n, max_delay = 2, 3
         device = wp.get_device()
         delays = wp.array([max_delay] * n, dtype=wp.int32, device=device)
-        delay = InterfaceDelay(delay_steps=delays, max_delay=max_delay)
+        delay = CommandInterfaceDelay(delay_steps=delays, max_delay=max_delay)
         delay.finalize(device, n)
 
         state = delay.state(n, device)
@@ -6547,7 +6549,7 @@ class TestStateReset(unittest.TestCase):
         template.add_articulation([joint])
         dof = template.joint_qd_start[joint]
         template.add_actuator(
-            DrivePID, index=dof, kp=50.0, ki=10.0, kd=5.0, interface=(InterfaceDelay, {"delay_steps": 2})
+            DrivePID, index=dof, kp=50.0, ki=10.0, kd=5.0, command_interface=(CommandInterfaceDelay, {"delay_steps": 2})
         )
 
         builder = newton.ModelBuilder()
@@ -6631,7 +6633,7 @@ class TestDelayGraphCapture(unittest.TestCase):
             index=dof,
             kp=200.0,
             kd=10.0,
-            interface=(InterfaceDelay, {"delay_steps": max_delay}),
+            command_interface=(CommandInterfaceDelay, {"delay_steps": max_delay}),
             clamping=[(ClampingMaxEffort, {"max_effort": 500.0})],
         )
         model = builder.finalize()
@@ -6726,7 +6728,7 @@ class TestActuatorStateAssign(unittest.TestCase):
             kp=0.0,
             ki=1.0,
             kd=0.0,
-            interface=(InterfaceDelay, {"delay_steps": 2}),
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 2}),
         )
         actuator = builder.finalize(device=device).actuators[0]
         current, advanced = actuator.state(), actuator.state()

@@ -4,7 +4,7 @@
 """GPU-accelerated actuator models for physics simulations.
 
 This module provides a modular library of actuator components — drives,
-clamping, motors, interfaces such as delay, sensors and transmissions — that compute joint effort from
+clamping, motors, command interfaces such as delay, sensors and transmissions — that compute joint effort from
 simulation state and control targets. Components are composed into an :class:`Actuator` instance
 and registered with :meth:`~newton.ModelBuilder.add_actuator` during model
 construction.
@@ -28,6 +28,8 @@ from ._src.actuators import (
     ClampingDCMotor,
     ClampingMaxEffort,
     ClampingPositionBased,
+    CommandInterfaceBase,
+    CommandInterfaceDelay,
     ComponentKind,
     DriveBase,
     DriveNeuralGRU,
@@ -36,8 +38,6 @@ from ._src.actuators import (
     DriveOutputSpace,
     DrivePD,
     DrivePID,
-    InterfaceBase,
-    InterfaceDelay,
     JointSpaceResponse,
     MotorDC,
     SchemaNames,
@@ -61,6 +61,8 @@ __all__ = [
     "ClampingDCMotor",
     "ClampingMaxEffort",
     "ClampingPositionBased",
+    "CommandInterfaceBase",
+    "CommandInterfaceDelay",
     "ComponentKind",
     "DriveBase",
     "DriveNeuralGRU",
@@ -69,8 +71,6 @@ __all__ = [
     "DriveOutputSpace",
     "DrivePD",
     "DrivePID",
-    "InterfaceBase",
-    "InterfaceDelay",
     "JointSpaceResponse",
     "MotorDC",
     "SchemaNames",
@@ -84,14 +84,14 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
-    Delay = InterfaceDelay
+    Delay = CommandInterfaceDelay
 
 _DEPRECATED_SYMBOLS = {
-    "Delay": InterfaceDelay,
+    "Delay": CommandInterfaceDelay,
 }
 
 __deprecated_symbols__ = {
-    "Delay": "Deprecated in 1.9; use InterfaceDelay instead.",
+    "Delay": "Deprecated in 1.9; use CommandInterfaceDelay instead.",
 }
 
 

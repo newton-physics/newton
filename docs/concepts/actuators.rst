@@ -59,8 +59,8 @@ An actuator is composed of six building blocks, applied in this order:
    ├── Transmission  (maps the joints onto one actuator coordinate, and the effort back)
    │   ├── TransmissionDirect      (default: one joint, effort applied without scaling)
    │   └── TransmissionFixed       (constant gear ratio and efficiency per joint)
-   ├── Interface     (optional: transforms the targets and feedforward)
-   │   └── InterfaceDelay          (delays the commands by N actuator timesteps)
+   ├── CommandInterface  (optional: transforms the targets and feedforward)
+   │   └── CommandInterfaceDelay   (delays the commands by N actuator timesteps)
    ├── Drive      (control law that computes raw effort, or the motor command)
    ├── Clamping[]  (optional: bounds the drive output in its declared space)
    │   ├── ClampingMaxEffort       (±max_effort symmetric clamp; EFFORT only)
@@ -90,12 +90,12 @@ An actuator is composed of six building blocks, applied in this order:
    from a single joint and applies the actuator's effort directly to that
    joint, without scaling.
 
-**Interface**
+**Command interface**
    Models how the commands reach the actuator: it transforms the control
    targets (positions, velocities, feedforward effort) before the drive,
    e.g. a command delay.  It does not see the actuator position and
    velocity; those come from the sensor and the transmission.  At most one
-   interface per actuator.
+   command interface per actuator.
 
 **Drive**
    Computes raw actuator effort [N or N·m] or dimensionless duty from the
@@ -179,21 +179,21 @@ The per-step pipeline is:
 
 .. code-block:: text
 
-   Sensor (optional) → Transmission state → Interface (optional) → Supply voltage → Drive → Clamping (optional) → Motor (optional) → Transmission effort → State updates
+   Sensor (optional) → Transmission state → Command interface (optional) → Supply voltage → Drive → Clamping (optional) → Motor (optional) → Transmission effort → State updates
 
-Drives, clamping objects, interfaces, sensors and transmissions are
+Drives, clamping objects, command interfaces, sensors and transmissions are
 pluggable: implement the :class:`DriveBase`, :class:`ClampingBase`,
-:class:`InterfaceBase`, :class:`SensorBase` or
+:class:`CommandInterfaceBase`, :class:`SensorBase` or
 :class:`TransmissionBase` class to add new models.
 
 .. deprecated:: 1.9
 
-   ``Delay`` is renamed :class:`InterfaceDelay`.  The ``delay``
+   ``Delay`` is renamed :class:`CommandInterfaceDelay`.  The ``delay``
    argument of :class:`Actuator`, the ``delay_steps`` argument of
    :meth:`~newton.ModelBuilder.add_actuator`, :attr:`Actuator.delay`,
    :attr:`Actuator.State.delay_state`, ``ModelBuilder.ActuatorEntry.delay_args``
    and ``ComponentKind.DELAY`` are deprecated.  Pass the delay as
-   ``interface`` and read its state from
+   ``command_interface`` and read its state from
    :attr:`Actuator.State.interface_state`.
 
 .. note::
@@ -215,7 +215,7 @@ when the model is finalized:
    import warp as wp
    import newton
    from newton.actuators import (
-       Actuator, ClampingMaxEffort, DrivePD, InterfaceDelay,
+       Actuator, ClampingMaxEffort, DrivePD, CommandInterfaceDelay,
    )
 
    builder = newton.ModelBuilder()
@@ -231,7 +231,7 @@ when the model is finalized:
        index=dof_index,
        kp=100.0,
        kd=10.0,
-       interface=(InterfaceDelay, {"delay_steps": 5}),
+       command_interface=(CommandInterfaceDelay, {"delay_steps": 5}),
        clamping=[(ClampingMaxEffort, {"max_effort": 50.0})],
    )
 
@@ -344,11 +344,11 @@ simulator or test harness:
 Stateful Actuators
 ------------------
 
-An actuator whose drive or interface keeps internal state requires
+An actuator whose drive or command interface keeps internal state requires
 explicit double-buffered state management.  Stateful drives are, e.g.,
 :class:`DrivePID` with an integral accumulator, :class:`DriveNeuralGRU` with
 hidden state, and :class:`DriveNeuralLSTM` with hidden/cell state; a stateful
-interface is, e.g., :class:`InterfaceDelay`.  Create two state
+command interface is, e.g., :class:`CommandInterfaceDelay`.  Create two state
 objects with :meth:`Actuator.state` and swap them after each step:
 
 .. testcode:: actuator-usage
@@ -840,7 +840,7 @@ Differentiability and Graph Capture
 -----------------------------------
 
 Whether an actuator supports differentiability and CUDA graph capture depends on
-its components.  All built-in sensors, interfaces, clamps, motors,
+its components.  All built-in sensors, command interfaces, clamps, motors,
 transmissions and drives are graphable, except neural-network drives with a Torch checkpoint, due to
 framework interop overhead; with an ONNX checkpoint they are graphable.
 Implicit mode is not differentiable.  :meth:`Actuator.is_graphable` returns
@@ -888,10 +888,10 @@ Sensors
   first joint of the actuator, e.g. a backlash joint; measures position and
   velocity (stateless).
 
-Interfaces
-^^^^^^^^^^
+Command interfaces
+^^^^^^^^^^^^^^^^^^
 
-* :class:`InterfaceDelay` — circular-buffer delay for control targets (stateful).
+* :class:`CommandInterfaceDelay` — circular-buffer delay for control targets (stateful).
 
 Drives
 ^^^^^^
@@ -961,7 +961,7 @@ A voltage-controlled servo identified with BAM maps onto these components:
 * :class:`MotorDC` with the fit's ``kt`` and ``R`` as ``kt`` and
   ``resistance``, and the supply voltage of the servo as ``supply_voltage``;
 * the fit's armature as :attr:`~newton.Model.joint_armature`, and its command
-  delay as :class:`InterfaceDelay`.
+  delay as :class:`CommandInterfaceDelay`.
 
 BAM also identifies friction models of a servo, which the actuator does not
 model.  Model Coulomb friction with the joint's
@@ -1080,7 +1080,7 @@ Each applied API schema becomes one component:
      - :class:`ClampingMaxEffort`, :class:`ClampingDCMotor`,
        :class:`ClampingPositionBased`
    * - ``NewtonActuatorDelayAPI``
-     - :class:`InterfaceDelay`
+     - :class:`CommandInterfaceDelay`
 
 Motors, batteries, duty drives and clamps, and encoders have no USD schema
 yet; add them with :meth:`~newton.ModelBuilder.add_actuator` and
@@ -1094,10 +1094,10 @@ Customization
 -------------
 
 Any actuator can be assembled from the existing building blocks — mix and
-match drives, clamping stages, interfaces, motors, sensors and
+match drives, clamping stages, command interfaces, motors, sensors and
 transmissions to fit a specific use case.  When the built-in components are
 not sufficient, implement new ones by subclassing :class:`DriveBase`,
-:class:`ClampingBase`, :class:`InterfaceBase`, :class:`SensorBase` or
+:class:`ClampingBase`, :class:`CommandInterfaceBase`, :class:`SensorBase` or
 :class:`TransmissionBase`.
 
 For example, a custom drive needs to implement

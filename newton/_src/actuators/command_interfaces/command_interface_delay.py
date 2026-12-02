@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from .base import InterfaceBase
+from .base import CommandInterfaceBase
 
 
 @wp.kernel
@@ -123,7 +123,7 @@ def _delay_masked_reset_kernel(
         num_pushes[i] = 0
 
 
-class InterfaceDelay(InterfaceBase):
+class CommandInterfaceDelay(CommandInterfaceBase):
     """Per-actuator command input delay.
 
     Delays command inputs (control targets and feedforward terms) using a
@@ -140,7 +140,7 @@ class InterfaceDelay(InterfaceBase):
     """
 
     @dataclass
-    class State(InterfaceBase.State):
+    class State(CommandInterfaceBase.State):
         """Circular buffer state for delayed targets."""
 
         buffer_pos: wp.array2d[float] | None = None
@@ -195,7 +195,7 @@ class InterfaceDelay(InterfaceBase):
                 ``max(delay_steps, 1)``.
         """
         if "delay_steps" not in args:
-            raise ValueError("InterfaceDelay requires 'delay_steps' argument")
+            raise ValueError("CommandInterfaceDelay requires 'delay_steps' argument")
         delay_steps = args["delay_steps"]
         if delay_steps < 0:
             raise ValueError(f"delay_steps must be >= 0, got {delay_steps}")
@@ -258,7 +258,7 @@ class InterfaceDelay(InterfaceBase):
     def is_stateful(self) -> bool:
         return True
 
-    def state(self, num_actuators: int, device: wp.Device) -> InterfaceDelay.State:
+    def state(self, num_actuators: int, device: wp.Device) -> CommandInterfaceDelay.State:
         """Create a new delay state with zeroed circular buffers.
 
         Args:
@@ -266,11 +266,11 @@ class InterfaceDelay(InterfaceBase):
             device: Warp device for buffer allocation.
 
         Returns:
-            Freshly allocated :class:`InterfaceDelay.State`.
+            Freshly allocated :class:`CommandInterfaceDelay.State`.
         """
         rg = self._requires_grad
         write_idx_arr = wp.full(1, self.buf_depth - 1, dtype=int, device=device)
-        return InterfaceDelay.State(
+        return CommandInterfaceDelay.State(
             buffer_pos=wp.zeros((self.buf_depth, num_actuators), dtype=wp.float32, device=device, requires_grad=rg),
             buffer_vel=wp.zeros((self.buf_depth, num_actuators), dtype=wp.float32, device=device, requires_grad=rg),
             buffer_act=wp.zeros((self.buf_depth, num_actuators), dtype=wp.float32, device=device, requires_grad=rg),
@@ -285,7 +285,7 @@ class InterfaceDelay(InterfaceBase):
         feedforward: wp.array[float] | None,
         pos_indices: wp.array[wp.uint32],
         vel_indices: wp.array[wp.uint32],
-        current_state: InterfaceDelay.State,
+        current_state: CommandInterfaceDelay.State,
     ) -> tuple[wp.array[float], wp.array[float], wp.array[float]]:
         """Read per-actuator delayed command inputs from the circular buffer.
 
@@ -300,7 +300,7 @@ class InterfaceDelay(InterfaceBase):
             feedforward: Feedforward control input [N or N·m] (may be ``None``).
             pos_indices: Index of each actuator into *target_pos*.
             vel_indices: Index of each actuator into *target_vel* and *feedforward*.
-            current_state: InterfaceDelay state to read from.
+            current_state: CommandInterfaceDelay state to read from.
 
         Returns:
             ``(delayed_pos, delayed_vel, delayed_feedforward)``.  When
@@ -338,7 +338,7 @@ class InterfaceDelay(InterfaceBase):
         feedforward: wp.array[float] | None,
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
-        state: InterfaceDelay.State,
+        state: CommandInterfaceDelay.State,
         dt: float | None = None,
     ) -> tuple[wp.array[float], wp.array[float], wp.array[float]]:
         """Return the delayed targets; see :meth:`get_delayed_targets`."""
@@ -353,8 +353,8 @@ class InterfaceDelay(InterfaceBase):
         feedforward: wp.array[float] | None,
         pos_indices: wp.array[wp.uint32],
         vel_indices: wp.array[wp.uint32],
-        current_state: InterfaceDelay.State,
-        next_state: InterfaceDelay.State,
+        current_state: CommandInterfaceDelay.State,
+        next_state: CommandInterfaceDelay.State,
     ) -> None:
         """Push the current command inputs into the buffer and advance the write pointer.
 
@@ -364,8 +364,8 @@ class InterfaceDelay(InterfaceBase):
             feedforward: Current feedforward input [N or N·m] (may be ``None``).
             pos_indices: Index of each actuator into *target_pos*.
             vel_indices: Index of each actuator into *target_vel* and *feedforward*.
-            current_state: InterfaceDelay state to read from.
-            next_state: InterfaceDelay state to write into.
+            current_state: CommandInterfaceDelay state to read from.
+            next_state: CommandInterfaceDelay state to write into.
         """
         if next_state is None:
             return

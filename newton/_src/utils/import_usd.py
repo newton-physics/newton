@@ -3143,7 +3143,7 @@ def parse_usd(
         builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(coef0, coef1))
 
     # Parse Newton actuator prims from the USD stage.
-    from ..actuators.interfaces.base import InterfaceBase  # noqa: PLC0415
+    from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
     from ..actuators.sensors.base import SensorBase  # noqa: PLC0415
     from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
 
@@ -3189,7 +3189,7 @@ def parse_usd(
         coord_index = path_to_coord.get(target_path)
         pos_index = coord_index if coord_index is not None and coord_index != dof_index else None
 
-        interface_spec = None
+        command_interface_spec = None
         clamping_specs = []
         sensor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
@@ -3206,13 +3206,13 @@ def parse_usd(
                         sensor_kwargs[name] = path_joint_map[path]
                 resolved_sensor = comp_class.resolve_arguments(sensor_kwargs)
                 sensor_spec = (comp_class, {k: v for k, v in sensor_kwargs.items() if k in resolved_sensor})
-            elif issubclass(comp_class, InterfaceBase):
-                if interface_spec is not None:
+            elif issubclass(comp_class, CommandInterfaceBase):
+                if command_interface_spec is not None:
                     raise ValueError(
-                        f"Actuator prim {prim.GetPath()} applies more than one interface schema "
-                        f"({interface_spec[0].__name__} and {comp_class.__name__}); an actuator has at most one"
+                        f"Actuator prim {prim.GetPath()} applies more than one command interface schema "
+                        f"({command_interface_spec[0].__name__} and {comp_class.__name__}); an actuator has at most one"
                     )
-                interface_spec = (comp_class, dict(comp_kwargs))
+                command_interface_spec = (comp_class, dict(comp_kwargs))
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
@@ -3222,7 +3222,7 @@ def parse_usd(
             index=dof_index,
             clamping=clamping_specs if clamping_specs else None,
             pos_index=pos_index,
-            interface=interface_spec,
+            command_interface=command_interface_spec,
             sensor=sensor_spec,
             **drive_kwargs,
         )

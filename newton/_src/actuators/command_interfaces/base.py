@@ -9,12 +9,12 @@ from typing import Any, ClassVar
 import warp as wp
 
 
-class InterfaceBase:
-    """Base class for actuator interfaces.
+class CommandInterfaceBase:
+    """Base class for actuator command interfaces.
 
-    An interface models how the commands reach the actuator, e.g. a
+    A command interface models how the commands reach the actuator, e.g. a
     communication delay. An :class:`~newton.actuators.Actuator` has at most
-    one interface.
+    one command interface.
 
     Subclasses must override :meth:`resolve_arguments` and :meth:`compute`.
     Stateful subclasses also override :meth:`is_stateful`, :meth:`state` and
@@ -23,7 +23,7 @@ class InterfaceBase:
 
     @dataclass
     class State:
-        """Base state for interfaces."""
+        """Base state for command interfaces."""
 
         def reset(self, mask: wp.array[wp.bool] | None = None) -> None:
             """Reset state to initial values.
@@ -66,7 +66,7 @@ class InterfaceBase:
         feedforward: wp.array[float] | None,
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
-        state: InterfaceBase.State | None,
+        state: CommandInterfaceBase.State | None,
         dt: float | None = None,
     ) -> tuple[wp.array[float], wp.array[float], wp.array[float]]:
         """Return the transformed targets of each actuator.
@@ -82,7 +82,7 @@ class InterfaceBase:
             target_pos_indices: Index of each actuator into *target_pos*.
             target_vel_indices: Index of each actuator into *target_vel* and
                 *feedforward*.
-            state: Interface state (``None`` if stateless).
+            state: Command interface state (``None`` if stateless).
             dt: Timestep [s].
 
         Returns:
@@ -93,14 +93,14 @@ class InterfaceBase:
         raise NotImplementedError(f"{type(self).__name__} must implement compute")
 
     def is_stateful(self) -> bool:
-        """Return True if this interface maintains internal state."""
+        """Return True if this command interface maintains internal state."""
         return False
 
     def is_graphable(self) -> bool:
         """Return True if :meth:`compute` and :meth:`update_state` can be captured in a CUDA graph."""
         return True
 
-    def state(self, num_actuators: int, device: wp.Device) -> InterfaceBase.State | None:
+    def state(self, num_actuators: int, device: wp.Device) -> CommandInterfaceBase.State | None:
         """Create and return a new state object, or None if stateless."""
         return None
 
@@ -111,8 +111,8 @@ class InterfaceBase:
         feedforward: wp.array[float] | None,
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
-        current_state: InterfaceBase.State | None,
-        next_state: InterfaceBase.State | None,
+        current_state: CommandInterfaceBase.State | None,
+        next_state: CommandInterfaceBase.State | None,
     ) -> None:
         """Advance internal state after the actuator step.
 
@@ -125,6 +125,6 @@ class InterfaceBase:
             target_pos_indices: Index of each actuator into *target_pos*.
             target_vel_indices: Index of each actuator into *target_vel* and
                 *feedforward*.
-            current_state: Current interface state.
-            next_state: Next interface state to write.
+            current_state: Current command interface state.
+            next_state: Next command interface state to write.
         """

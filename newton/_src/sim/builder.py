@@ -124,8 +124,8 @@ if TYPE_CHECKING:
 
     from ..actuators.batteries.base import BatteryBase
     from ..actuators.clamping.base import ClampingBase
+    from ..actuators.command_interfaces.base import CommandInterfaceBase
     from ..actuators.drives.base import DriveBase
-    from ..actuators.interfaces.base import InterfaceBase
     from ..actuators.motor_dc import MotorDC
     from ..actuators.sensors.base import SensorBase
     from ..actuators.transmissions.base import TransmissionBase
@@ -241,12 +241,12 @@ def _broadcast_triangle_opacities(value: Any, triangle_count: int) -> np.ndarray
 
 _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
     "ModelBuilder.add_actuator(delay_steps=...) is deprecated in Newton 1.9; "
-    "use interface=(InterfaceDelay, {'delay_steps': ...}) instead."
+    "use command_interface=(CommandInterfaceDelay, {'delay_steps': ...}) instead."
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
     "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; "
-    "use ModelBuilder.add_actuator(interface=(InterfaceDelay, {'delay_steps': ...})) instead."
+    "use ModelBuilder.add_actuator(command_interface=(CommandInterfaceDelay, {'delay_steps': ...})) instead."
 )
 _ACTUATOR_ENTRY_DEPRECATION_MSG = (
     "ModelBuilder.ActuatorEntry is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
@@ -1084,7 +1084,7 @@ class ModelBuilder:
         Each element in ``indices`` and ``pos_indices`` is
         the DOF index of the actuator's joint, or a tuple holding one DOF index
         per driven joint when the actuator drives several.  The entry key is
-        ``(drive_class, interface_key, clamping_key, drive_shared_key, motor_key,
+        ``(drive_class, command_interface_key, clamping_key, drive_shared_key, motor_key,
         sensor_key, transmission_key, joint_count)``
         where shared params (e.g. ``model_path``, lookup tables) must
         be identical across all actuators in a group.  Per-actuator params
@@ -1099,9 +1099,11 @@ class ModelBuilder:
         pos_indices: list[int | tuple[int, ...]]  # Per-actuator position indices (joint_q layout)
         drive_args: list[dict[str, Any]]  # Per-actuator drive array params
         clamping_args: list[list[dict[str, Any]]]  # Per-actuator per-clamping array params
-        interface_class: type | None = None  # Interface class (e.g. InterfaceDelay), or None
-        interface_shared_kwargs: dict = field(default_factory=dict)  # Shared interface kwargs
-        interface_args: list[dict[str, Any]] = field(default_factory=list)  # Per-actuator interface params
+        command_interface_class: type | None = None  # Command interface class (e.g. CommandInterfaceDelay), or None
+        command_interface_shared_kwargs: dict = field(default_factory=dict)  # Shared command interface kwargs
+        command_interface_args: list[dict[str, Any]] = field(
+            default_factory=list
+        )  # Per-actuator command interface params
         actuator_indices: list[int] = field(default_factory=list)  # Per-actuator rows of per-actuator arrays
         motor_class: type | None = None  # Motor class (e.g. MotorDC), or None
         motor_shared_kwargs: dict = field(default_factory=dict)  # Shared motor kwargs
@@ -1125,9 +1127,9 @@ class ModelBuilder:
             delay_args: list[dict[str, Any]] | object = _ACTUATOR_ENTRY_DELAY_ARGS_UNSET,
             clamping_args: list[list[dict[str, Any]]] | None = None,
             *,
-            interface_class: type | None = None,
-            interface_shared_kwargs: dict | None = None,
-            interface_args: list[dict[str, Any]] | None = None,
+            command_interface_class: type | None = None,
+            command_interface_shared_kwargs: dict | None = None,
+            command_interface_args: list[dict[str, Any]] | None = None,
             actuator_indices: list[int] | None = None,
             motor_class: type | None = None,
             motor_shared_kwargs: dict | None = None,
@@ -1144,9 +1146,9 @@ class ModelBuilder:
 
             Args:
                 delay_args: Deprecated in Newton 1.9; pass
-                    :class:`~newton.actuators.InterfaceDelay` as
-                    *interface_class* and its per-actuator params in
-                    *interface_args* instead.
+                    :class:`~newton.actuators.CommandInterfaceDelay` as
+                    *command_interface_class* and its per-actuator params in
+                    *command_interface_args* instead.
                 actuator_indices: Index of each actuator in per-actuator
                     arrays, as returned by :meth:`ModelBuilder.add_actuator`.
                     Entries built by hand without it get no per-actuator
@@ -1171,9 +1173,11 @@ class ModelBuilder:
             self.pos_indices = [_entry_index(_joint_tuple(i)) for i in pos_indices]
             self.drive_args = drive_args
             self.clamping_args = clamping_args if clamping_args is not None else []
-            self.interface_class = interface_class
-            self.interface_shared_kwargs = interface_shared_kwargs if interface_shared_kwargs is not None else {}
-            self.interface_args = interface_args if interface_args is not None else []
+            self.command_interface_class = command_interface_class
+            self.command_interface_shared_kwargs = (
+                command_interface_shared_kwargs if command_interface_shared_kwargs is not None else {}
+            )
+            self.command_interface_args = command_interface_args if command_interface_args is not None else []
             self.actuator_indices = actuator_indices if actuator_indices is not None else []
             self.motor_class = motor_class
             self.motor_shared_kwargs = motor_shared_kwargs if motor_shared_kwargs is not None else {}
@@ -1191,55 +1195,57 @@ class ModelBuilder:
             warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             if not delay_args:
                 return
-            if interface_class is not None:
-                raise TypeError("Specify only one of 'interface_class' and deprecated 'delay_args'.")
-            from ..actuators.interfaces.interface_delay import InterfaceDelay  # noqa: PLC0415
+            if command_interface_class is not None:
+                raise TypeError("Specify only one of 'command_interface_class' and deprecated 'delay_args'.")
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
-            self.interface_class = InterfaceDelay
-            self.interface_args = [dict(delay) for delay in delay_args]
+            self.command_interface_class = CommandInterfaceDelay
+            self.command_interface_args = [dict(delay) for delay in delay_args]
 
         @property
         def delay_args(self) -> list[dict[str, Any]]:
-            """Deprecated alias for :attr:`interface_args` when the interface is a delay.
+            """Deprecated alias for :attr:`command_interface_args` when the command interface is a delay.
 
-            The returned list is the entry's :attr:`interface_args`; reading
-            it on an entry without an interface makes the interface an
-            :class:`~newton.actuators.InterfaceDelay`, so appending to it adds
+            The returned list is the entry's :attr:`command_interface_args`; reading
+            it on an entry without a command interface makes the command interface an
+            :class:`~newton.actuators.CommandInterfaceDelay`, so appending to it adds
             delays, as in Newton 1.8. A delay without entries means no delay.
             Assign a new list to replace the delay entries, or an empty list
             to remove the delay.
 
             .. deprecated:: 1.9
-                Use :attr:`interface_args` instead.
+                Use :attr:`command_interface_args` instead.
             """
-            from ..actuators.interfaces.interface_delay import InterfaceDelay  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
             warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
-            if self.interface_class is None:
-                self.interface_class = InterfaceDelay
-            elif not issubclass(self.interface_class, InterfaceDelay):
+            if self.command_interface_class is None:
+                self.command_interface_class = CommandInterfaceDelay
+            elif not issubclass(self.command_interface_class, CommandInterfaceDelay):
                 return []
-            return self.interface_args
+            return self.command_interface_args
 
         @delay_args.setter
         def delay_args(self, value: list[dict[str, Any]]) -> None:
-            from ..actuators.interfaces.interface_delay import InterfaceDelay  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
             warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
-            if self.interface_class is not None and not issubclass(self.interface_class, InterfaceDelay):
+            if self.command_interface_class is not None and not issubclass(
+                self.command_interface_class, CommandInterfaceDelay
+            ):
                 raise ValueError(
-                    f"delay_args cannot replace the interface {self.interface_class.__name__} of this entry"
+                    f"delay_args cannot replace the command interface {self.command_interface_class.__name__} of this entry"
                 )
             if not value:
-                self.interface_class = None
-                self.interface_shared_kwargs = {}
-                self.interface_args = []
+                self.command_interface_class = None
+                self.command_interface_shared_kwargs = {}
+                self.command_interface_args = []
                 return
             if self.indices and len(value) != len(self.indices):
                 raise ValueError(f"delay_args has {len(value)} entries for {len(self.indices)} actuators")
-            if self.interface_class is None:
-                self.interface_class = InterfaceDelay
-            self.interface_args = [dict(delay) for delay in value]
+            if self.command_interface_class is None:
+                self.command_interface_class = CommandInterfaceDelay
+            self.command_interface_args = [dict(delay) for delay in value]
 
     ActuatorEntry = _ActuatorEntry
 
@@ -3791,7 +3797,7 @@ class ModelBuilder:
         delay_steps: int | None = None,
         pos_index: int | Sequence[int] | None = None,
         *,
-        interface: tuple[type[InterfaceBase], dict[str, Any]] | None = None,
+        command_interface: tuple[type[CommandInterfaceBase], dict[str, Any]] | None = None,
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
         sensor: tuple[type[SensorBase], dict[str, Any]] | None = None,
         transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
@@ -3800,7 +3806,7 @@ class ModelBuilder:
         """Add an external actuator.
 
         External actuators apply forces computed outside the physics engine.
-        Multiple calls with the same *drive_class*, *clamping*, *interface*,
+        Multiple calls with the same *drive_class*, *clamping*, *command_interface*,
         *motor*, *sensor* and *transmission* types, the same number of driven
         joints, and identical shared parameters are
         accumulated into one
@@ -3821,16 +3827,16 @@ class ModelBuilder:
                 Clamps must accept the drive output space. DUTY clamps run
                 before the motor; EFFORT clamps require an actuator without a motor.
             delay_steps: Deprecated in Newton 1.9; use
-                ``interface=(InterfaceDelay, {"delay_steps": ...})`` instead.
+                ``command_interface=(CommandInterfaceDelay, {"delay_steps": ...})`` instead.
             pos_index: DOF index into ``joint_q``-shaped arrays (positions;
                 also position targets with the default transmission). Defaults
                 to *index*. Differs from
                 *index* for floating-base or ball-joint articulations
                 where ``joint_q`` and ``joint_qd`` have different layouts. Takes
                 one index per driven joint, like *index*.
-            interface: Optional ``(InterfaceClass, kwargs)`` tuple that
+            command_interface: Optional ``(CommandInterfaceClass, kwargs)`` tuple that
                 transforms the targets and feedforward before the drive.
-                E.g. ``(InterfaceDelay, {"delay_steps": 3})``.
+                E.g. ``(CommandInterfaceDelay, {"delay_steps": 3})``.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
                 clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
             sensor: Optional ``(SensorClass, kwargs)`` tuple that measures
@@ -3940,12 +3946,12 @@ class ModelBuilder:
 
         clamping = clamping or []
         if delay_steps is not None:
-            from ..actuators.interfaces.interface_delay import InterfaceDelay  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
-            if interface is not None:
-                raise TypeError("add_actuator: specify only one of 'interface' and deprecated 'delay_steps'")
+            if command_interface is not None:
+                raise TypeError("add_actuator: specify only one of 'command_interface' and deprecated 'delay_steps'")
             warnings.warn(_ACTUATOR_DELAY_STEPS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            interface = (InterfaceDelay, {"delay_steps": delay_steps})
+            command_interface = (CommandInterfaceDelay, {"delay_steps": delay_steps})
 
         # --- Resolve drive kwargs and separate shared from per-DOF ---
         resolved_drive = drive_class.resolve_arguments(kwargs)
@@ -3975,16 +3981,22 @@ class ModelBuilder:
 
         clamping_shared_kwargs = tuple(clamping_shared_list)
 
-        # --- Resolve interface kwargs and separate shared from per-DOF ---
-        interface_class = None
-        interface_shared = {}
-        interface_array_params = {}
-        if interface is not None:
-            interface_class, interface_kwargs = interface
-            resolved_interface = interface_class.resolve_arguments(interface_kwargs)
-            interface_shared_names = getattr(interface_class, "SHARED_PARAMS", set())
-            interface_shared = {k: resolved_interface[k] for k in interface_shared_names if k in resolved_interface}
-            interface_array_params = {k: v for k, v in resolved_interface.items() if k not in interface_shared_names}
+        # --- Resolve command interface kwargs and separate shared from per-DOF ---
+        command_interface_class = None
+        command_interface_shared = {}
+        command_interface_array_params = {}
+        if command_interface is not None:
+            command_interface_class, command_interface_kwargs = command_interface
+            resolved_command_interface = command_interface_class.resolve_arguments(command_interface_kwargs)
+            command_interface_shared_names = getattr(command_interface_class, "SHARED_PARAMS", set())
+            command_interface_shared = {
+                k: resolved_command_interface[k]
+                for k in command_interface_shared_names
+                if k in resolved_command_interface
+            }
+            command_interface_array_params = {
+                k: v for k, v in resolved_command_interface.items() if k not in command_interface_shared_names
+            }
 
         # --- Resolve motor kwargs and separate shared from per-DOF ---
         motor_class = None
@@ -4047,7 +4059,7 @@ class ModelBuilder:
         )
 
         # --- Build entry key: identifies a group of compatible actuators ---
-        # Groups differ when drive class, interface type/shared-params,
+        # Groups differ when drive class, command interface type/shared-params,
         # clamping types/shared-params, drive shared params, motor
         # type/shared-params, sensor type/shared-params, transmission
         # type/shared-params or the number of driven joints differ.
@@ -4061,9 +4073,9 @@ class ModelBuilder:
             (cc, tuple(sorted((k, _make_hashable(v)) for k, v in shared.items())))
             for cc, shared in zip(clamping_classes, clamping_shared_list, strict=True)
         )
-        interface_key = (
-            interface_class,
-            tuple(sorted((k, _make_hashable(v)) for k, v in interface_shared.items())),
+        command_interface_key = (
+            command_interface_class,
+            tuple(sorted((k, _make_hashable(v)) for k, v in command_interface_shared.items())),
         )
         motor_key = (motor_class, tuple(sorted((k, _make_hashable(v)) for k, v in motor_shared.items())))
         sensor_key = (sensor_class, tuple(sorted((k, _make_hashable(v)) for k, v in sensor_shared.items())))
@@ -4073,7 +4085,7 @@ class ModelBuilder:
         )
         entry_key = (
             drive_class,
-            interface_key,
+            command_interface_key,
             clamping_key,
             drive_shared_key,
             motor_key,
@@ -4093,8 +4105,8 @@ class ModelBuilder:
                 pos_indices=[],
                 drive_args=[],
                 clamping_args=[],
-                interface_class=interface_class,
-                interface_shared_kwargs=interface_shared,
+                command_interface_class=command_interface_class,
+                command_interface_shared_kwargs=command_interface_shared,
                 motor_class=motor_class,
                 motor_shared_kwargs=motor_shared,
                 transmission_class=transmission_class,
@@ -4111,8 +4123,8 @@ class ModelBuilder:
         entry.pos_indices.append(_entry_index(input_pos))
         entry.drive_args.append(drive_array_params)
         entry.clamping_args.append(clamping_array_params_list)
-        if interface_class is not None:
-            entry.interface_args.append(interface_array_params)
+        if command_interface_class is not None:
+            entry.command_interface_args.append(command_interface_array_params)
         entry.actuator_indices.append(actuator)
         if motor_class is not None:
             entry.motor_args.append(motor_array_params)
@@ -5729,7 +5741,7 @@ class ModelBuilder:
     ) -> dict[str, Any]:
         """Parses a Universal Scene Description (USD) stage and adds rigid bodies, particles, soft bodies, shapes, and joints to the given ModelBuilder.
 
-        The USD description has to be either a path (file name or URL), or an existing USD stage instance that implements the `Stage <https://openusd.org/dev/api/class_usd_stage.html>`_ interface.
+        The USD description has to be either a path (file name or URL), or an existing USD stage instance that implements the `Stage <https://openusd.org/dev/api/class_usd_stage.html>`_ command interface.
 
         See :ref:`usd_parsing` for more information.
 
@@ -7109,8 +7121,8 @@ class ModelBuilder:
                     pos_indices=[],
                     drive_args=[],
                     clamping_args=[],
-                    interface_class=sub_entry.interface_class,
-                    interface_shared_kwargs=sub_entry.interface_shared_kwargs,
+                    command_interface_class=sub_entry.command_interface_class,
+                    command_interface_shared_kwargs=sub_entry.command_interface_shared_kwargs,
                     motor_class=sub_entry.motor_class,
                     motor_shared_kwargs=sub_entry.motor_shared_kwargs,
                     transmission_class=sub_entry.transmission_class,
@@ -7132,7 +7144,7 @@ class ModelBuilder:
             entry.clamping_args.extend(sub_entry.clamping_args)
             entry.motor_args.extend(sub_entry.motor_args)
             entry.transmission_args.extend(sub_entry.transmission_args)
-            entry.interface_args.extend(dict(sub_args) for sub_args in sub_entry.interface_args)
+            entry.command_interface_args.extend(dict(sub_args) for sub_args in sub_entry.command_interface_args)
             for sub_args in sub_entry.sensor_args:
                 sensor_args = dict(sub_args)
                 for name in sub_entry.sensor_class.JOINT_PARAMS:
@@ -17846,7 +17858,7 @@ class ModelBuilder:
             # Create actuators from accumulated entries
             from ..actuators.actuator import Actuator  # noqa: PLC0415
             from ..actuators.clamping.clamping_current_duty import ClampingCurrentDuty  # noqa: PLC0415
-            from ..actuators.interfaces.interface_delay import InterfaceDelay  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
             m.actuators = []
             with_battery = self._actuators_with_battery()
@@ -17854,7 +17866,7 @@ class ModelBuilder:
                 num_entry_actuators = len(entry.indices)
                 for name, values in (
                     ("pos_indices", entry.pos_indices),
-                    ("interface_args", entry.interface_args),
+                    ("command_interface_args", entry.command_interface_args),
                     ("motor_args", entry.motor_args),
                     ("sensor_args", entry.sensor_args),
                     ("transmission_args", entry.transmission_args),
@@ -17879,26 +17891,28 @@ class ModelBuilder:
                 drive_arrays = self._stack_args_to_arrays(entry.drive_args, device=device, requires_grad=requires_grad)
                 drive = entry.drive_class(**drive_arrays, **entry.drive_shared_kwargs)
 
-                # Build the interface from per-DOF arrays + shared kwargs
-                interface_obj = None
-                if entry.interface_class is not None and not (
-                    not entry.interface_args
-                    and not entry.interface_shared_kwargs
-                    and issubclass(entry.interface_class, InterfaceDelay)
+                # Build the command interface from per-DOF arrays + shared kwargs
+                command_interface_obj = None
+                if entry.command_interface_class is not None and not (
+                    not entry.command_interface_args
+                    and not entry.command_interface_shared_kwargs
+                    and issubclass(entry.command_interface_class, CommandInterfaceDelay)
                 ):
-                    interface_args = [dict(args) for args in entry.interface_args]
-                    interface_kwargs = dict(entry.interface_shared_kwargs)
-                    if issubclass(entry.interface_class, InterfaceDelay) and interface_args:
-                        interface_kwargs["max_delay"] = max(
-                            max(args.pop("max_delay", 1), args["delay_steps"]) for args in interface_args
+                    command_interface_args = [dict(args) for args in entry.command_interface_args]
+                    command_interface_kwargs = dict(entry.command_interface_shared_kwargs)
+                    if issubclass(entry.command_interface_class, CommandInterfaceDelay) and command_interface_args:
+                        command_interface_kwargs["max_delay"] = max(
+                            max(args.pop("max_delay", 1), args["delay_steps"]) for args in command_interface_args
                         )
-                    interface_arrays = self._stack_args_to_arrays(
-                        interface_args,
+                    command_interface_arrays = self._stack_args_to_arrays(
+                        command_interface_args,
                         device=device,
                         requires_grad=requires_grad,
                         default_dtype=wp.int32,
                     )
-                    interface_obj = entry.interface_class(**interface_arrays, **interface_kwargs)
+                    command_interface_obj = entry.command_interface_class(
+                        **command_interface_arrays, **command_interface_kwargs
+                    )
 
                 sensor_obj = None
                 if entry.sensor_class is not None:
@@ -17967,7 +17981,7 @@ class ModelBuilder:
                     clamping=clamping_objs if clamping_objs else None,
                     pos_indices=pos_indices_arg,
                     requires_grad=requires_grad,
-                    interface=interface_obj,
+                    command_interface=command_interface_obj,
                     motor=motor_obj,
                     sensor=sensor_obj,
                     transmission=transmission_obj,

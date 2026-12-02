@@ -10,6 +10,10 @@ from .clamping import (
     ClampingMaxEffort,
     ClampingPositionBased,
 )
+from .command_interfaces import (
+    CommandInterfaceBase,
+    CommandInterfaceDelay,
+)
 from .drives import (
     DriveBase,
     DriveNeuralGRU,
@@ -17,10 +21,6 @@ from .drives import (
     DriveNeuralMLP,
     DrivePD,
     DrivePID,
-)
-from .interfaces import (
-    InterfaceBase,
-    InterfaceDelay,
 )
 from .joint_space_response import JointSpaceResponse
 from .motor_dc import MotorDC
@@ -45,6 +45,8 @@ __all__ = [
     "ClampingDCMotor",
     "ClampingMaxEffort",
     "ClampingPositionBased",
+    "CommandInterfaceBase",
+    "CommandInterfaceDelay",
     "ComponentKind",
     "DriveBase",
     "DriveNeuralGRU",
@@ -53,8 +55,6 @@ __all__ = [
     "DriveOutputSpace",
     "DrivePD",
     "DrivePID",
-    "InterfaceBase",
-    "InterfaceDelay",
     "JointSpaceResponse",
     "MotorDC",
     "SchemaNames",

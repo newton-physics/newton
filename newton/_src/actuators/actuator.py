@@ -17,11 +17,11 @@ from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..utils import is_graph_capture_allocation_enabled
 from .clamping.base import ClampingBase
 from .clamping.clamping_current_duty import ClampingCurrentDuty
+from .command_interfaces.base import CommandInterfaceBase
+from .command_interfaces.command_interface_delay import CommandInterfaceDelay
 from .drives.base import DriveBase
 from .effort_mode_explicit import _EffortModeExplicit
 from .effort_mode_implicit import ImplicitOptions, JointSpaceResponse, _EffortModeImplicit
-from .interfaces.base import InterfaceBase
-from .interfaces.interface_delay import InterfaceDelay
 from .motor_dc import MotorDC
 from .sensors.base import SensorBase
 from .space import _validate_spaces
@@ -33,10 +33,12 @@ if TYPE_CHECKING:
     from ..sim.model import Model
 
 _DELAY_KEYWORD_DEPRECATION_MSG = (
-    "Actuator(delay=...) is deprecated in Newton 1.9; use Actuator(interface=delay) instead."
+    "Actuator(delay=...) is deprecated in Newton 1.9; use Actuator(command_interface=delay) instead."
 )
-_DELAY_ATTRIBUTE_DEPRECATION_MSG = "Actuator.delay is deprecated in Newton 1.9; use Actuator.interface instead."
-_DELAY_STATE_DEPRECATION_MSG = "Actuator.State.delay_state is deprecated in Newton 1.9; use interface_state instead."
+_DELAY_ATTRIBUTE_DEPRECATION_MSG = "Actuator.delay is deprecated in Newton 1.9; use Actuator.command_interface instead."
+_DELAY_STATE_DEPRECATION_MSG = (
+    "Actuator.State.delay_state is deprecated in Newton 1.9; use command_interface_state instead."
+)
 
 
 _ACTUATOR_CONTROL_ATTRS = {
@@ -210,13 +212,13 @@ def _input_container_class(name: str, frequencies: tuple[tuple[str, Model.Attrib
 
 
 class Actuator:
-    """Composed actuator: sensor → transmission → interface → drive → clamping → motor → transmission.
+    """Composed actuator: sensor → transmission → command interface → drive → clamping → motor → transmission.
 
     An actuator reads from simulation state/control arrays, optionally
     measures its joint positions and velocities through a sensor (e.g.
     behind a backlash joint), maps its joints onto one actuator coordinate through a
     transmission (the joint itself by default), transforms the commands with
-    an interface (e.g. a command delay),
+    a command interface (e.g. a command delay),
     computes effort via a drive, applies clamping (effort limits, saturation,
     etc.), optionally turns it into the effort of a motor, and
     **accumulates** the result into the output array (scatter-add) through
@@ -228,7 +230,7 @@ class Actuator:
         actuator = Actuator(
             indices=indices,
             drive=DrivePD(kp=kp, kd=kd),
-            interface=InterfaceDelay(delay_steps=wp.array([5, 5], dtype=wp.int32), max_delay=5),
+            command_interface=CommandInterfaceDelay(delay_steps=wp.array([5, 5], dtype=wp.int32), max_delay=5),
             clamping=[ClampingMaxEffort(max_effort=max_effort)],
         )
 
@@ -243,58 +245,64 @@ class Actuator:
     class State:
         """Composed state for an :class:`Actuator`.
 
-        Holds the interface state and the drive state.
+        Holds the command interface state and the drive state.
         Clamping objects are stateless.
         """
 
-        interface_state: InterfaceBase.State | None = None
-        """Interface state, or ``None`` if there is no interface or it is stateless."""
+        command_interface_state: CommandInterfaceBase.State | None = None
+        """Command interface state, or ``None`` if there is no command interface or it is stateless."""
         drive_state: DriveBase.State | None = None
         """Drive-specific state, or ``None`` if stateless."""
 
         def __init__(
             self,
-            delay_state: InterfaceDelay.State | None = None,
+            delay_state: CommandInterfaceDelay.State | None = None,
             drive_state: DriveBase.State | None = None,
             *,
-            interface_state: InterfaceBase.State | None = None,
+            command_interface_state: CommandInterfaceBase.State | None = None,
         ) -> None:
             """Initialize composed actuator state.
 
             Args:
-                delay_state: Deprecated in Newton 1.9; use ``interface_state``.
+                delay_state: Deprecated in Newton 1.9; use ``command_interface_state``.
                 drive_state: Drive-specific state, or ``None`` if stateless.
-                interface_state: Interface state, or ``None``.
+                command_interface_state: Command interface state, or ``None``.
             """
             if delay_state is not None:
-                if interface_state is not None:
-                    raise TypeError("Specify only one of 'interface_state' and deprecated 'delay_state'.")
+                if command_interface_state is not None:
+                    raise TypeError("Specify only one of 'command_interface_state' and deprecated 'delay_state'.")
                 warnings.warn(_DELAY_STATE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-                interface_state = delay_state
+                command_interface_state = delay_state
 
-            self.interface_state = interface_state
+            self.command_interface_state = command_interface_state
             self.drive_state = drive_state
 
         @property
-        def delay_state(self) -> InterfaceDelay.State | None:
-            """Deprecated alias for :attr:`interface_state` when it is an :class:`InterfaceDelay` state.
+        def delay_state(self) -> CommandInterfaceDelay.State | None:
+            """Deprecated alias for :attr:`command_interface_state` when it is an :class:`CommandInterfaceDelay` state.
 
             .. deprecated:: 1.9
-                Use :attr:`interface_state` instead.
+                Use :attr:`command_interface_state` instead.
             """
             warnings.warn(_DELAY_STATE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return self.interface_state if isinstance(self.interface_state, InterfaceDelay.State) else None
+            return (
+                self.command_interface_state
+                if isinstance(self.command_interface_state, CommandInterfaceDelay.State)
+                else None
+            )
 
         @delay_state.setter
-        def delay_state(self, value: InterfaceDelay.State | None) -> None:
+        def delay_state(self, value: CommandInterfaceDelay.State | None) -> None:
             warnings.warn(_DELAY_STATE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            if self.interface_state is not None and not isinstance(self.interface_state, InterfaceDelay.State):
+            if self.command_interface_state is not None and not isinstance(
+                self.command_interface_state, CommandInterfaceDelay.State
+            ):
                 if value is None:
                     return
                 raise ValueError(
-                    f"delay_state cannot replace the {type(self.interface_state).__qualname__} of this state"
+                    f"delay_state cannot replace the {type(self.command_interface_state).__qualname__} of this state"
                 )
-            self.interface_state = value
+            self.command_interface_state = value
 
         def reset(self, mask: wp.array[wp.bool] | None = None) -> None:
             """Reset composed state.
@@ -303,8 +311,8 @@ class Actuator:
                 mask: Boolean mask of length N. ``True`` entries are reset.
                     ``None`` resets all.
             """
-            if self.interface_state is not None:
-                self.interface_state.reset(mask)
+            if self.command_interface_state is not None:
+                self.command_interface_state.reset(mask)
             if self.drive_state is not None:
                 self.drive_state.reset(mask)
 
@@ -332,14 +340,16 @@ class Actuator:
                 NotImplementedError: A custom state does not implement
                     assignment.
             """
-            _assign_component_state(self.interface_state, other.interface_state, "interface_state")
+            _assign_component_state(
+                self.command_interface_state, other.command_interface_state, "command_interface_state"
+            )
             _assign_component_state(self.drive_state, other.drive_state, "drive_state")
 
     def __init__(
         self,
         indices: wp.array[wp.uint32] | wp.array2d[wp.uint32],
         drive: DriveBase | None = None,
-        delay: InterfaceDelay | None = None,
+        delay: CommandInterfaceDelay | None = None,
         clamping: list[ClampingBase] | None = None,
         pos_indices: wp.array[wp.uint32] | wp.array2d[wp.uint32] | None = None,
         target_pos_indices: wp.array[wp.uint32] | None = None,
@@ -353,7 +363,7 @@ class Actuator:
         control_computed_output_attr: str | None = None,
         requires_grad: bool = False,
         *,
-        interface: InterfaceBase | None = None,
+        command_interface: CommandInterfaceBase | None = None,
         motor: MotorDC | None = None,
         sensor: SensorBase | None = None,
         transmission: TransmissionBase | None = None,
@@ -374,7 +384,7 @@ class Actuator:
                 onto one actuator coordinate.
             drive: Drive that computes effort without a motor, or duty with a motor.
             delay: Deprecated in Newton 1.9; pass the delay as
-                ``interface`` instead.
+                ``command_interface`` instead.
             clamping: Clamps applied in list order. Their input_space must match
                 the drive output: EFFORT without a motor, DUTY with one.
             pos_indices: Indices of the same joints into coordinate-shaped
@@ -413,9 +423,9 @@ class Actuator:
                 limiting and voltage conversion. None to skip writing it.
             requires_grad: Allocate intermediate arrays with gradient support
                 for differentiable simulation.
-            interface: Optional interface that transforms the commands
+            command_interface: Optional command interface that transforms the commands
                 (targets and feedforward) before the drive (e.g.
-                :class:`InterfaceDelay`).
+                :class:`CommandInterfaceDelay`).
             motor: Optional motor, applied after the clamping (e.g.
                 :class:`~newton.actuators.MotorDC`). With a motor, the drive
                 computes signed duty. The actuator converts duty to motor
@@ -444,10 +454,10 @@ class Actuator:
         if drive is None:
             raise TypeError("Actuator() missing required argument: 'drive'")
         if delay is not None:
-            if interface is not None:
-                raise TypeError("Specify only one of 'interface' and deprecated 'delay'.")
+            if command_interface is not None:
+                raise TypeError("Specify only one of 'command_interface' and deprecated 'delay'.")
             warnings.warn(_DELAY_KEYWORD_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            interface = delay
+            command_interface = delay
 
         self.indices = indices
         num_actuators = self._indices.shape[1]
@@ -501,8 +511,8 @@ class Actuator:
                 f"{type(sensor).__name__} gives the drive a measured buffer, so they cannot be combined"
             )
         self.drive = drive
-        self.interface = interface
-        """Interface transforming the commands before the drive, or ``None``."""
+        self.command_interface = command_interface
+        """Command interface transforming the commands before the drive, or ``None``."""
         self.clamping = clamping or []
         _validate_spaces(drive.output_space, (c.input_space for c in self.clamping), motor is not None)
         self.num_actuators = num_actuators
@@ -565,8 +575,8 @@ class Actuator:
         else:
             drive.finalize(self.device, self.num_actuators)
         self._sequential_indices = wp.array(np.arange(self.num_actuators, dtype=np.uint32), device=self.device)
-        if interface is not None:
-            interface.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
+        if command_interface is not None:
+            command_interface.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
         for clamp in self.clamping:
             clamp.finalize(self.device, self.num_actuators)
         if motor is not None:
@@ -706,25 +716,27 @@ class Actuator:
             )
 
     @property
-    def delay(self) -> InterfaceDelay | None:
-        """Deprecated alias for :attr:`interface` when it is an :class:`InterfaceDelay`.
+    def delay(self) -> CommandInterfaceDelay | None:
+        """Deprecated alias for :attr:`interface` when it is an :class:`CommandInterfaceDelay`.
 
         .. deprecated:: 1.9
-            Use :attr:`interface` instead.
+            Use :attr:`command_interface` instead.
         """
         warnings.warn(_DELAY_ATTRIBUTE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        return self.interface if isinstance(self.interface, InterfaceDelay) else None
+        return self.command_interface if isinstance(self.command_interface, CommandInterfaceDelay) else None
 
     @delay.setter
-    def delay(self, value: InterfaceDelay | None) -> None:
+    def delay(self, value: CommandInterfaceDelay | None) -> None:
         warnings.warn(_DELAY_ATTRIBUTE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        if self.interface is not None and not isinstance(self.interface, InterfaceDelay):
+        if self.command_interface is not None and not isinstance(self.command_interface, CommandInterfaceDelay):
             if value is None:
                 return
-            raise ValueError(f"delay cannot replace the interface {type(self.interface).__name__} of this actuator")
+            raise ValueError(
+                f"delay cannot replace the command interface {type(self.command_interface).__name__} of this actuator"
+            )
         if value is not None:
             value.finalize(self.device, self.num_actuators, requires_grad=self.requires_grad)
-        self.interface = value
+        self.command_interface = value
 
     # To achieve public API Actuator.ImplicitOptions.
     # Defining ImplicitOptions inside Actuator would create a circular import issue.
@@ -816,8 +828,8 @@ class Actuator:
         )
 
     def is_stateful(self) -> bool:
-        """Return True if the interface or the drive maintains internal state."""
-        return (self.interface is not None and self.interface.is_stateful()) or self.drive.is_stateful()
+        """Return True if the command interface or the drive maintains internal state."""
+        return (self.command_interface is not None and self.command_interface.is_stateful()) or self.drive.is_stateful()
 
     def is_graphable(self) -> bool:
         """Return True if all components can be captured in a CUDA graph.
@@ -829,7 +841,7 @@ class Actuator:
             return False
         return (
             (self.sensor is None or self.sensor.is_graphable())
-            and (self.interface is None or self.interface.is_graphable())
+            and (self.command_interface is None or self.command_interface.is_graphable())
             and self._effort_mode.is_graphable()
         )
 
@@ -838,9 +850,9 @@ class Actuator:
         if not self.is_stateful():
             return None
         return Actuator.State(
-            interface_state=(
-                self.interface.state(self.num_actuators, self.device)
-                if self.interface is not None and self.interface.is_stateful()
+            command_interface_state=(
+                self.command_interface.state(self.num_actuators, self.device)
+                if self.command_interface is not None and self.command_interface.is_stateful()
                 else None
             ),
             drive_state=(self.drive.state(self.num_actuators, self.device) if self.drive.is_stateful() else None),
@@ -898,7 +910,7 @@ class Actuator:
            transmission maps them onto the actuator position and velocity,
            which the drive reads. In explicit mode, the clamps and motor
            read the actuator velocity of the simulated joints.
-        1. **Interface** — transforms the targets and feedforward, e.g.
+        1. **Command interface** — transforms the targets and feedforward, e.g.
            reads delayed targets from ``current_state``.
         2. **Supply voltage** — the motor selects fixed or battery voltage
            for duty clamping and conversion to motor voltage.
@@ -915,7 +927,7 @@ class Actuator:
            *accumulate* it into the output arrays.  The caller must zero the output
            (e.g. ``control.joint_f.zero_()``) before looping over actuators.
         7. **State updates** — write the drive's ``next_state``, then the
-           interface's (e.g. push the current targets into the delay
+           command interface's (e.g. push the current targets into the delay
            buffer).
 
         Args:
@@ -999,17 +1011,17 @@ class Actuator:
                 positions, velocities, self._pos_indices, self._indices, device=self.device
             )
 
-        # --- 1. Interface (read from current_state) ---
+        # --- 1. Command interface (read from current_state) ---
         orig_target_pos, orig_target_vel, orig_feedforward = target_pos, target_vel, feedforward
         target_pos_indices, target_vel_indices = self.target_pos_indices, self._target_vel_indices
-        if self.interface is not None:
-            target_pos, target_vel, feedforward = self.interface.compute(
+        if self.command_interface is not None:
+            target_pos, target_vel, feedforward = self.command_interface.compute(
                 orig_target_pos,
                 orig_target_vel,
                 orig_feedforward,
                 self.target_pos_indices,
                 self._target_vel_indices,
-                current_act_state.interface_state if current_act_state else None,
+                current_act_state.command_interface_state if current_act_state else None,
                 dt,
             )
             target_pos_indices = target_vel_indices = self._sequential_indices
@@ -1078,13 +1090,13 @@ class Actuator:
                 current_act_state.drive_state,
                 next_act_state.drive_state,
             )
-        if self.interface is not None:
-            self.interface.update_state(
+        if self.command_interface is not None:
+            self.command_interface.update_state(
                 orig_target_pos,
                 orig_target_vel,
                 orig_feedforward,
                 self.target_pos_indices,
                 self._target_vel_indices,
-                current_act_state.interface_state if current_act_state else None,
-                next_act_state.interface_state if next_act_state else None,
+                current_act_state.command_interface_state if current_act_state else None,
+                next_act_state.command_interface_state if next_act_state else None,
             )
