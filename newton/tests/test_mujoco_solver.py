@@ -15180,16 +15180,18 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         mode = np.full(model.shape_count, SOLREF_MODE_FORCE_SPACE, dtype=np.int32)
         model.mujoco.solref_mode.assign(mode)
 
-    def _build_box_on_plane(self, *, mass: float, ke: float, kd: float):
+    def _build_box_on_plane(self, *, mass: float, ke: float, kd: float, mu: float = 1.0):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         SolverMuJoCo.register_custom_attributes(builder)
         builder.default_shape_cfg.ke = ke
         builder.default_shape_cfg.kd = kd
+        builder.default_shape_cfg.mu = mu
         builder.add_ground_plane()
         body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()), label="dyn")
         cfg = newton.ModelBuilder.ShapeConfig()
         cfg.ke = ke
         cfg.kd = kd
+        cfg.mu = mu
         cfg.density = mass / 0.008  # Box half-extents 0.1 → volume 0.008 m³.
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
         model = builder.finalize()
@@ -15246,6 +15248,24 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         rel_tol = 1.0e-4
         self.assertAlmostEqual(float(actual_solref[0]), expected_ref, delta=abs(expected_ref) * rel_tol)
         self.assertAlmostEqual(float(actual_solref[1]), expected_damp, delta=abs(expected_damp) * rel_tol)
+
+    def test_force_space_contact_damping_ignores_zero_stiffness(self):
+        """Zero stiffness must not change the damping time constant."""
+        timeconsts = []
+        for ke in (1.0e-12, 0.0):
+            model, _ = self._build_box_on_plane(mass=5.0, ke=ke, kd=100.0)
+            solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+            self._run_to_first_contact(model, solver)
+            timeconsts.append(float(solver.mjw_data.contact.solref.numpy()[0, 0]))
+        self.assertAlmostEqual(timeconsts[1] / timeconsts[0], 1.0, places=5)
+
+    def test_force_space_contact_timeconst_stays_finite_without_damping(self):
+        """Zero damping with a tiny pyramidal gain must keep ``timeconst**2`` finite in float32."""
+        model, _ = self._build_box_on_plane(mass=5.0, ke=1.0e4, kd=0.0, mu=2.0e-5)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+        self._run_to_first_contact(model, solver)
+        timeconst = solver.mjw_data.contact.solref.numpy()[0, 0]
+        self.assertTrue(np.isfinite(np.float32(timeconst) ** 2))
 
     def test_force_space_contact_caps_overdamped_damping(self):
         """Overdamped shape-material gains keep their stiffness at the refsafe floor."""

@@ -237,9 +237,9 @@ def _force_space_contact_solref(
 ) -> wp.vec2:
     """Match the settled depth ``m * g / ke`` and the damping ratio ``kd / (2 * sqrt(ke * m))``."""
     critical_timeconst = 1.0 / wp.sqrt(wp.max(ke * invweight * gain, FLOAT64_EPS))
-    dampratio = 0.5 * kd * wp.sqrt(invweight * (impedance + gain) / wp.max(ke, FLOAT64_EPS))
-    dampratio = wp.max(dampratio, FLOAT64_EPS)
-    timeconst = critical_timeconst / dampratio
+    scaled_damping = wp.max(kd * invweight * wp.sqrt(gain * (impedance + gain)), FLOAT64_EPS)
+    timeconst = 2.0 / scaled_damping
+    dampratio = critical_timeconst / timeconst
     if refsafe and dampratio > 1.0:
         # Keep the stiffness; cap damping at the refsafe floor. Checking
         # MuJoCo's dampratio keeps it from dropping below 1.
