@@ -31,6 +31,10 @@ _RAY_OFFSET = 1.0e-4
 _MIN_ALPHA = 1.0e-3
 """Smallest GGX alpha, keeping mirrors numerically stable."""
 
+FILTER_MIN_ROUGHNESS = 0.2
+"""Roughness below which :attr:`PathDenoiser.FILTER` leaves a first hit unfiltered: glossy reflections are not
+smooth over albedo."""
+
 
 @wp.struct
 class PathScene:
@@ -305,9 +309,14 @@ def create_path_radiance_function(
     surface_albedo: wp.Function,
     optix: OptixShapes | None = None,
 ) -> wp.Function:
-    """Build the function averaging the paths that leave a camera ray's first hit."""
+    """Build the function averaging the paths that leave a camera ray's first hit.
+
+    It returns that radiance and the part of it from the first hit's emission and analytic lights,
+    which is the same for every sample (zero unless :attr:`RenderState.render_path_light`).
+    """
     trace = raytrace.create_trace_function(config, state, optix)
     fog = config.path_fog_density > 0.0
+    split = state.render_path_light  # also return the first hit's direct light, which has no noise
 
     @wp.func
     def material(hit: raytrace.ClosestHit, path_scene: PathScene):
@@ -358,7 +367,7 @@ def create_path_radiance_function(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
-    ) -> wp.vec3f:
+    ):
         # Every ray of every vertex of every sample is traced from the one ``trace`` call below: each
         # extra call site made OptiX spill the live state around it and serialized divergent lanes.
         # A vertex steps through its rays: one shadow ray per light, one toward a sampled emitter, then
@@ -378,6 +387,9 @@ def create_path_radiance_function(
         # Emission the camera sees and analytic lights at the first hit are the same for every sample,
         # so they are added once for all of them.
         total = first_emissive * (clear * float(samples))
+        direct = wp.vec3f(0.0)
+        if wp.static(split):
+            direct = total
         sample = wp.int32(0)
         bounce = wp.int32(0)
         step = wp.int32(0)  # the vertex's next ray: lights, then one emitter, then the bounce
@@ -428,6 +440,9 @@ def create_path_radiance_function(
                                 pending = light
                             else:
                                 total = total + light
+                                if wp.static(split):
+                                    if bounce == 0 and not in_fog:
+                                        direct = direct + light
                 elif step == light_count:
                     if emitter_count > 0:
                         pick = wp.min(wp.int32(wp.randf(rng) * float(emitter_count)), emitter_count - 1)
@@ -506,6 +521,10 @@ def create_path_radiance_function(
                 if kind == 1:
                     if hit.shape_index == raytrace.NO_HIT_SHAPE_ID:
                         total = total + pending
+                        if wp.static(split):
+                            # The first hit's lights, shaded once for all samples; not its sampled emitter.
+                            if bounce == 0 and not in_fog and step <= light_count:
+                                direct = direct + pending
                 else:
                     bounce += 1
                     step = 0
@@ -591,6 +610,6 @@ def create_path_radiance_function(
                     in_fog = True
                     point = ray_origin - first_wo * (-wp.log(1.0 - wp.randf(rng) * (1.0 - clear)) / params.fog_density)
                     throughput = wp.vec3f(1.0 - clear)
-        return total / float(samples)
+        return total / float(samples), direct / float(samples)
 
     return path_radiance

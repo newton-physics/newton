@@ -116,6 +116,29 @@ class RenderMode(enum.IntEnum):
     """Monte Carlo path tracing with metallic-roughness materials and emitters, for fidelity."""
 
 
+class PathDenoiser(enum.IntEnum):
+    """How :attr:`RenderMode.PATH_TRACE` color is denoised.
+
+    .. experimental::
+
+        Denoising is part of the path-tracing prototype and may change without a formal deprecation cycle.
+    """
+
+    NONE = 0
+    """No denoising."""
+
+    FILTER = 1
+    """Edge-aware filtering of the noisy light, guided by the first hit's normal and distance.
+
+    Direct light from the first hit's analytic lights and emission stays exact; only the remaining,
+    sampled light is divided by albedo, filtered and multiplied back, so textures and shadow edges of
+    those lights stay sharp. Fast enough for many small views; needs :attr:`AntiAliasing.NONE`.
+    """
+
+    OPTIX = 2
+    """The OptiX AI denoiser, guided by albedo and normals; needs CUDA and the ``newton[optix]`` extra."""
+
+
 class TextureProjectionMode(enum.IntEnum):
     """Projection mode for texture-mapped shapes without authored UVs."""
 
@@ -214,8 +237,8 @@ class RenderConfig:
     path_max_indirect: float = 10.0
     """Largest radiance a bounce may add, trading a little energy for no fireflies; 0 disables."""
 
-    path_denoise: bool = False
-    """Denoise color with the OptiX AI denoiser; needs CUDA and the ``newton[optix]`` extra."""
+    path_denoiser: PathDenoiser = PathDenoiser.NONE
+    """How path-traced color is denoised (see :class:`PathDenoiser`)."""
 
     path_fog_density: float = 0.0
     """Extinction [1/m] of fog along camera rays, which scatters light into god rays; 0 disables."""
@@ -250,6 +273,8 @@ class RenderState:
     render_normal: bool = False
     render_albedo: bool = False
     render_hdr_color: bool = False
+    render_path_light: bool = False
+    """Path tracing writes direct light as HDR color and the rest, over albedo, for :attr:`PathDenoiser.FILTER`."""
     has_view_clip: bool = False
 
 

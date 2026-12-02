@@ -564,8 +564,12 @@ class Example:
             if changed:
                 # Launch-time only: no kernel rebuild.
                 render_config.path_samples_per_pixel = value
+            denoisers = [SensorCamera.PathDenoiser.NONE, SensorCamera.PathDenoiser.FILTER]
             if self.model.device.is_cuda and importlib.util.find_spec("warp_optix") is not None:
-                _changed, render_config.path_denoise = ui.checkbox("Denoise (OptiX)", render_config.path_denoise)
+                denoisers.append(SensorCamera.PathDenoiser.OPTIX)
+            for denoiser in denoisers:
+                if ui.radio_button(f"Denoise: {denoiser.name.title()}", render_config.path_denoiser == denoiser):
+                    render_config.path_denoiser = denoiser
 
         if ui.radio_button(
             "Gaussians: Fast",

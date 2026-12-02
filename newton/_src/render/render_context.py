@@ -16,6 +16,7 @@ from ..geometry.deformable_visual import DeformableVisualMesh, DeformableVisuals
 from ..sim import Model, State
 from ..utils import load_texture, normalize_texture
 from ..utils.color import ColorSpace
+from . import denoise_filter
 from . import path_trace as path_trace_module
 from .render import create_kernel
 from .types import (
@@ -24,6 +25,7 @@ from .types import (
     DeformableSurfaceMode,
     LightType,
     MeshData,
+    PathDenoiser,
     RenderConfig,
     RenderMode,
     RenderOrder,
@@ -556,6 +558,13 @@ class RenderContext:
             sample_count = camera_rays.shape[2]
         if sample_count > 1 and anti_aliasing == AntiAliasing.NONE:
             raise ValueError("anti_aliasing must be SSAA or MSAA for camera_rays with more than one sample")
+        path_denoiser = PathDenoiser(config.path_denoiser)
+        if (
+            config.render_mode == RenderMode.PATH_TRACE
+            and path_denoiser == PathDenoiser.FILTER
+            and anti_aliasing != AntiAliasing.NONE
+        ):
+            raise ValueError("PathDenoiser.FILTER needs AntiAliasing.NONE")
 
         if optix is not None:
             has_shapes = optix.has_instances or bool(optix.planes)
@@ -595,9 +604,11 @@ class RenderContext:
             # The denoiser reads radiance, albedo, normals and hits; unrequested ones go to internal buffers.
             denoise = (
                 config.render_mode == RenderMode.PATH_TRACE
-                and config.path_denoise
+                and path_denoiser != PathDenoiser.NONE
                 and (color_image is not None or hdr_color_image is not None)
             )
+            filter_denoise = denoise and path_denoiser == PathDenoiser.FILTER
+            path_light_image = None
             if denoise:
                 shape = (camera_transforms.shape[0], height, width)
                 requested_color = color_image
@@ -605,7 +616,11 @@ class RenderContext:
                 color_image = self._denoise_buffer("color", color_image, shape, wp.uint32)
                 albedo_image = self._denoise_buffer("albedo", albedo_image, shape, wp.uint32)
                 normal_image = self._denoise_buffer("normal", normal_image, shape, wp.vec3f)
-                shape_index_image = self._denoise_buffer("shape_index", shape_index_image, shape, wp.uint32)
+                if filter_denoise:
+                    path_light_image = self._denoise_buffer("path_light", None, shape, wp.vec4h)
+                else:
+                    shape_index_image = self._denoise_buffer("shape_index", shape_index_image, shape, wp.uint32)
+            self._render_state.render_path_light = filter_denoise
 
             self._render_state.has_triangle_mesh = self._has_triangle_mesh
             self._render_state.has_world_indices = world_indices is not None
@@ -704,7 +719,7 @@ class RenderContext:
                 path_samples_per_pixel=0,
                 path_max_bounces=0,
                 path_max_indirect=0.0,
-                path_denoise=False,
+                path_denoiser=PathDenoiser.NONE,  # the render state says whether the filter's outputs are written
                 path_fog_density=float(config.path_fog_density > 0.0),  # only fog on or off is compiled in
                 path_fog_anisotropy=0.0,
             )
@@ -806,10 +821,24 @@ class RenderContext:
                     normal_image,
                     albedo_image,
                     hdr_color_image,
+                    path_light_image.reshape(total_pixels) if filter_denoise else None,
                 ],
                 **launch_options,
             )
-            if denoise:
+            if filter_denoise:
+                denoise_filter.apply(
+                    config.output_color_space == ColorSpace.SRGB,
+                    width,
+                    height,
+                    world_indices,
+                    path_light_image,
+                    hdr_color_image,
+                    albedo_image,
+                    normal_image,
+                    color_image if requested_color is not None else None,
+                    self._denoise_buffer("path_light_swap", None, path_light_image.shape, wp.vec4h),
+                )
+            elif denoise:
                 self._get_denoiser(width, height, view_count).apply(
                     config.output_color_space == ColorSpace.SRGB,
                     camera_transforms,
@@ -835,11 +864,11 @@ class RenderContext:
     def _get_denoiser(self, width: int, height: int, view_count: int):
         """The OptiX denoiser for ``view_count`` views of ``width`` by ``height``, created on first use."""
         if not wp.get_device(self.device).is_cuda:
-            raise ValueError("RenderConfig.path_denoise requires a CUDA device")
+            raise ValueError("PathDenoiser.OPTIX requires a CUDA device")
         try:
             from .denoise import Denoiser  # noqa: PLC0415
         except ImportError as exc:
-            raise ImportError("RenderConfig.path_denoise requires the newton[optix] extra") from exc
+            raise ImportError("PathDenoiser.OPTIX requires the newton[optix] extra") from exc
         denoiser = self._denoiser
         if denoiser is None or (denoiser.width, denoiser.height, denoiser.view_count) != (width, height, view_count):
             denoiser = self._denoiser = Denoiser(wp.get_device(self.device), width, height, view_count)

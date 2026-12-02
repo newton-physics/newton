@@ -41,6 +41,8 @@ class RenderSample:
     normal: wp.vec3f
     albedo: wp.vec3f
     color: wp.vec3f
+    direct: wp.vec3f
+    """The part of ``color`` from the first hit's emission and analytic lights, for :attr:`PathDenoiser.FILTER`."""
 
 
 @wp.struct
@@ -65,6 +67,7 @@ class ShadeResult:
 
     albedo: wp.vec3f
     color: wp.vec3f
+    direct: wp.vec3f
 
 
 def _srgb_packed_rgba_to_linear(packed: int) -> int:
@@ -151,7 +154,10 @@ def create_kernel(
         out_normal: wp.array[wp.vec3f],
         out_albedo: wp.array[wp.uint32],
         out_hdr_color: wp.array[wp.vec3f],
+        out_path_light: wp.array[wp.vec4h],
     ):
+        if wp.static(state.render_path_light):
+            out_path_light[out_index] = wp.vec4h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0), wp.float16(-1.0))
         if wp.static(state.render_color):
             out_color[out_index] = wp.static(wp.uint32(clear_data.clear_color))
         if wp.static(state.render_albedo):
@@ -383,6 +389,7 @@ def create_kernel(
         result = ShadeResult()
         result.albedo = wp.vec3f(0.0)
         result.color = wp.vec3f(0.0)
+        result.direct = wp.vec3f(0.0)
 
         closest_hit = trace.closest_hit
         is_gaussian = wp.bool(False)
@@ -417,7 +424,7 @@ def create_kernel(
 
         if wp.static(config.render_mode == RenderMode.PATH_TRACE):
             if not is_gaussian:
-                result.color = path_radiance(
+                color, direct = path_radiance(
                     closest_hit,
                     albedo_color,
                     trace.ray_origin_world,
@@ -459,6 +466,8 @@ def create_kernel(
                     light_colors,
                     ambient_lighting,
                 )
+                result.color = color
+                result.direct = direct
                 return result
 
         shaded_color = closest_hit.color
@@ -562,6 +571,7 @@ def create_kernel(
         result.normal = wp.vec3f(0.0)
         result.albedo = wp.vec3f(0.0)
         result.color = wp.vec3f(0.0)
+        result.direct = wp.vec3f(0.0)
 
         trace = trace_sample(
             world_index,
@@ -651,6 +661,7 @@ def create_kernel(
         )
         result.albedo = shade.albedo
         result.color = shade.color
+        result.direct = shade.direct
         return result
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": config.enable_fast_math})
@@ -721,6 +732,7 @@ def create_kernel(
         out_normal: wp.array[wp.vec3f],
         out_albedo: wp.array[wp.uint32],
         out_hdr_color: wp.array[wp.vec3f],
+        out_path_light: wp.array[wp.vec4h],
     ):
         tid = wp.tid()
 
@@ -762,6 +774,7 @@ def create_kernel(
                     out_normal,
                     out_albedo,
                     out_hdr_color,
+                    out_path_light,
                 )
                 return
         else:
@@ -854,6 +867,7 @@ def create_kernel(
                     out_normal,
                     out_albedo,
                     out_hdr_color,
+                    out_path_light,
                 )
                 return
 
@@ -867,6 +881,24 @@ def create_kernel(
                 out_shape_index[out_index] = sample.shape_index
             if wp.static(state.render_hdr_color):
                 out_hdr_color[out_index] = sample.color
+            if wp.static(state.render_path_light):
+                # Direct light stays exact; the filter smooths the rest over albedo, within half range.
+                # Glossy reflections are not smooth over albedo: they keep all their light unfiltered,
+                # marked by a negative distance like misses.
+                glossy = sample.shape_index < raytrace.MAX_SHAPE_ID and path_scene.roughness[
+                    int(sample.shape_index)
+                ] < wp.static(path_trace.FILTER_MIN_ROUGHNESS)
+                if glossy:
+                    out_path_light[out_index] = wp.vec4h(
+                        wp.float16(0.0), wp.float16(0.0), wp.float16(0.0), wp.float16(-1.0)
+                    )
+                else:
+                    out_hdr_color[out_index] = sample.direct
+                    rest = wp.cw_div(sample.color - sample.direct, wp.max(sample.albedo, wp.vec3f(0.02)))
+                    rest = wp.min(wp.max(rest, wp.vec3f(0.0)), wp.vec3f(6.0e4))
+                    out_path_light[out_index] = wp.vec4h(
+                        wp.float16(rest[0]), wp.float16(rest[1]), wp.float16(rest[2]), wp.float16(sample.distance)
+                    )
             if wp.static(state.render_albedo):
                 albedo = sample.albedo
                 if wp.static(config.output_color_space == ColorSpace.SRGB):
@@ -996,6 +1028,7 @@ def create_kernel(
                     out_normal,
                     out_albedo,
                     out_hdr_color,
+                    out_path_light,
                 )
                 return
 
@@ -1195,6 +1228,7 @@ def create_kernel(
                     out_normal,
                     out_albedo,
                     out_hdr_color,
+                    out_path_light,
                 )
                 return
 

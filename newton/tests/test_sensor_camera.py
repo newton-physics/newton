@@ -2532,16 +2532,16 @@ class TestSensorCamera(unittest.TestCase):
         expected = 10.0 * sin2 * cos_light * (0.96 + specular)
         np.testing.assert_allclose(radiance[7:9, 7:9].mean(axis=(0, 1)), [expected] * 3, rtol=0.03)
 
-    @requires("warp_optix")
-    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
-    def test_path_trace_denoise(self) -> None:
+    def _check_path_trace_denoise(self, denoiser: SensorCamera.PathDenoiser, device: str) -> None:
         """The denoiser cuts noise without changing brightness and leaves preserved views untouched."""
-        render = functools.partial(self._render_emitter_scene, "cuda:0", "warp", size=64)
+        render = functools.partial(self._render_emitter_scene, device, "warp", size=64)
         reference = render(path_samples_per_pixel=256)[0]
         noisy = render(path_samples_per_pixel=1)[0]
-        color = wp.full((2, 64, 64), 0x12345678, dtype=wp.uint32, device="cuda:0")
-        preserve = wp.array([0, int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE)], dtype=wp.int32, device="cuda:0")
-        denoised = render(views=2, world_indices=preserve, color=color, path_samples_per_pixel=1, path_denoise=True)[0]
+        color = wp.full((2, 64, 64), 0x12345678, dtype=wp.uint32, device=device)
+        preserve = wp.array([0, int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE)], dtype=wp.int32, device=device)
+        denoised = render(
+            views=2, world_indices=preserve, color=color, path_samples_per_pixel=1, path_denoiser=denoiser
+        )[0]
         floor = reference.max(axis=-1) < 1.0  # leave out the emitter itself
 
         def error(image):
@@ -2550,6 +2550,24 @@ class TestSensorCamera(unittest.TestCase):
         self.assertLess(error(denoised), 0.7 * error(noisy))
         self.assertAlmostEqual(denoised[floor].mean(), reference[floor].mean(), delta=0.05 * reference[floor].mean())
         self.assertTrue(np.all(color.numpy()[1] == 0x12345678))
+
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
+    def test_path_trace_denoise_optix(self) -> None:
+        self._check_path_trace_denoise(SensorCamera.PathDenoiser.OPTIX, "cuda:0")
+
+    def test_path_trace_denoise_filter(self) -> None:
+        self._check_path_trace_denoise(SensorCamera.PathDenoiser.FILTER, "cuda:0" if wp.is_cuda_available() else "cpu")
+
+    def test_path_trace_denoise_filter_rejects_multisampling(self) -> None:
+        with self.assertRaisesRegex(ValueError, "AntiAliasing.NONE"):
+            self._render_emitter_scene(
+                "cpu",
+                "warp",
+                size=8,
+                path_denoiser=SensorCamera.PathDenoiser.FILTER,
+                anti_aliasing=SensorCamera.AntiAliasing.SSAA,
+            )
 
     def test_path_trace_fog(self) -> None:
         """Fog dims a floor 2.9 m away by its transmittance and scatters a sun by its phase function."""

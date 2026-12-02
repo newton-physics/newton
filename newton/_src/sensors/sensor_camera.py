@@ -24,6 +24,7 @@ from ..render.types import (
     ClearData,
     DeformableSurfaceMode,
     GaussianRenderMode,
+    PathDenoiser,
     RenderConfig,
     RenderMode,
     RenderOrder,
@@ -211,6 +212,7 @@ class SensorCamera:
     ClearData = ClearData
     DeformableSurfaceMode = DeformableSurfaceMode
     GaussianRenderMode = GaussianRenderMode
+    PathDenoiser = PathDenoiser
     RenderConfig = RenderConfig
     RenderMode = RenderMode
     RenderOrder = RenderOrder

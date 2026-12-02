@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""OptiX AI denoising for :attr:`RenderConfig.path_denoise`; needs the ``newton[optix]`` extra, so import lazily."""
+"""OptiX AI denoising for :attr:`PathDenoiser.OPTIX`; needs the ``newton[optix]`` extra, so import lazily."""
 
 from __future__ import annotations
 

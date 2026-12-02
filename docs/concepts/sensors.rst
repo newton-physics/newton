@@ -203,7 +203,8 @@ settings change without recompiling (only turning fog on or off does):
 
    fast = SensorCamera.RenderConfig()
    fidelity = SensorCamera.RenderConfig(
-       render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=16, path_denoise=True
+       render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=4,
+       path_denoiser=SensorCamera.PathDenoiser.FILTER,
    )
    camera.update(state, camera_transforms, camera_rays, color_image=color, render_config=fidelity)
 
@@ -215,8 +216,11 @@ and :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``Us
   combined with BSDF sampling by multiple importance sampling.
 - ``path_max_indirect`` (default 10) caps the light a bounce adds, trading a little energy for
   no fireflies; 0 disables it.
-- ``path_denoise`` runs the OptiX AI denoiser, guided by the first hit's albedo and normals. It
-  needs CUDA and the ``newton[optix]`` extra, on either backend.
+- ``path_denoiser`` selects a denoiser (see :class:`~newton.sensors.SensorCamera.PathDenoiser`).
+  ``FILTER`` keeps the first hit's direct light exact and smooths the rest of the light over
+  albedo with an edge-aware filter guided by normals and depth, cheap enough for thousands of
+  small views on any device. ``OPTIX`` runs the OptiX AI denoiser, guided by albedo and normals;
+  it needs CUDA and the ``newton[optix]`` extra, on either backend.
 - ``path_fog_density`` fills the space in front of the camera with fog that scatters light into
   god rays. Light reaching the fog is not attenuated, and rays that hit nothing see no fog.
 
