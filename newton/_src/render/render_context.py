@@ -907,6 +907,8 @@ class RenderContext:
     def _next_path_params(self, config: RenderConfig) -> path_trace_module.PathParams:
         """Launch-time path tracing settings, with a new seed per render."""
         params = self._path_params
+        if config.render_mode != RenderMode.PATH_TRACE:
+            return params
         params.seed = (int(params.seed) + 1) & 0xFFFFFFFF
         params.samples = config.path_samples_per_pixel
         params.max_bounces = config.path_max_bounces
