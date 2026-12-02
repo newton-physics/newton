@@ -1365,8 +1365,14 @@ class SolverBase:
           properties have changed.
         * ``ModelFlags.ACTUATOR_PROPERTIES``: Actuator gains, biases, limits,
           or force properties have changed.
+        * ``ModelFlags.PARTICLE_PROPERTIES``: Particle flags, masses, radii, or
+          per-particle solver attributes have changed, for example particles
+          activated or deactivated at runtime. Solvers that read these arrays
+          directly may ignore it; solvers that derive data from them refresh
+          it, on the device where possible, so that this notification can be
+          issued every step and recorded in a CUDA graph.
 
-        :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>`
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>`
         returns the flags that cover an edited attribute, and
         :meth:`is_notify_model_changed_graphable` tells whether a notification
         can be captured in a CUDA graph.
@@ -1430,16 +1436,19 @@ class SolverBase:
         return ~0
 
     def update_contacts(self, contacts: Contacts, state: State | None = None) -> None:
-        """Update a legacy Contacts object with forces from the solver state.
+        """Write contact geometry detected by the solver's own collision backend into ``contacts``.
 
-        .. deprecated:: 1.7
-
-            Request :attr:`ObservableKind.CONTACT_F` using :meth:`observables`
-            and pass the resulting container to :meth:`step` instead.
+        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`
+        and :class:`~newton.solvers.SolverKamino`, implement this method. Request
+        :attr:`ObservableKind.CONTACT_F` using :meth:`observables` and pass the resulting
+        container to :meth:`step` to obtain contact forces.
 
         Args:
             contacts: The object to update from the solver state.
             state: Optional simulation state, used by some solvers.
+
+        Raises:
+            NotImplementedError: If the solver has no native contact detection.
         """
         raise NotImplementedError()
 

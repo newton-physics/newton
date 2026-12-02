@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-import gc
 import itertools
 import math
 import unittest
@@ -72,12 +71,8 @@ from newton.tests.unittest_utils import (
     get_cuda_test_devices,
     get_test_devices,
     requires,
-    warp_version_at_least,
 )
 from newton.tests.utils.soft_contacts import evaluate_soft_contact_force_mask
-
-# Older Warp destroys textures immediately during CUDA capture (NVIDIA/warp#2066).
-_WARP_NEEDS_CAPTURE_GC_GUARD = not warp_version_at_least("1.19.0.dev20261020")
 
 
 class TestLevel(IntFlag):
@@ -203,17 +198,9 @@ class CollisionSetup:
 
     def capture(self):
         if wp.get_device(self._device).is_cuda:
-            # Cyclic GC can destroy an earlier scene's SDF textures, which CUDA forbids during capture.
-            gc_was_enabled = _WARP_NEEDS_CAPTURE_GC_GUARD and gc.isenabled()
-            if gc_was_enabled:
-                gc.disable()
-            try:
-                with wp.ScopedCapture(device=self._device) as capture:
-                    self.simulate()
-                self.graph = capture.graph
-            finally:
-                if gc_was_enabled:
-                    gc.enable()
+            with wp.ScopedCapture(device=self._device) as capture:
+                self.simulate()
+            self.graph = capture.graph
         else:
             self.graph = None
 
@@ -511,12 +498,16 @@ class TestCollisionPipeline(unittest.TestCase):
 
 
 def test_collision_pipeline_first_call_capture(test, device):
+    """Capture the first collision call with kernels shared by equivalent pipelines."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5)))
     builder.add_shape_sphere(body, radius=1.0)
     model = builder.finalize(device=device)
     pipeline = newton.CollisionPipeline(model)
+    equivalent = newton.CollisionPipeline(model)
+    test.assertIs(pipeline.narrow_phase.primitive_kernel, equivalent.narrow_phase.primitive_kernel)
+    test.assertNotEqual(pipeline.narrow_phase.gjk_candidate_pairs.ptr, equivalent.narrow_phase.gjk_candidate_pairs.ptr)
     contacts = pipeline.contacts()
     state = model.state()
 
@@ -1480,6 +1471,35 @@ def test_model_mesh_properties_track_watertight(test, device):
     test.assertEqual(closed_mesh.watertight_query_count, 1)
 
 
+def test_model_mesh_properties_shared_source(test, device):
+    """Verify that shapes sharing one mesh get their properties by shape type, and the shapes between keep theirs."""
+    closed_vertices, closed_faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+    open_vertices, open_faces = _make_open_square()
+    # The box has no duplicate vertices, so its convex hulls collide against this same mesh object.
+    moving_mesh = newton.Mesh(closed_vertices, closed_faces, compute_inertia=False, enable_surface_velocity=True)
+    open_mesh = newton.Mesh(open_vertices, open_faces, compute_inertia=False)
+    visual_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, has_shape_collision=False, has_particle_collision=False)
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    mesh_first = builder.add_shape_mesh(body=-1, mesh=moving_mesh)
+    hull_first = builder.add_shape_convex_hull(body=-1, mesh=moving_mesh)
+    sphere = builder.add_shape_sphere(body=-1, radius=0.1)
+    hull_again = builder.add_shape_convex_hull(body=-1, mesh=moving_mesh)
+    visual_shape = builder.add_shape_mesh(body=-1, mesh=moving_mesh, cfg=visual_cfg)
+    open_shape = builder.add_shape_mesh(body=-1, mesh=open_mesh)
+    mesh_again = builder.add_shape_mesh(body=-1, mesh=moving_mesh)
+    model = builder.finalize(device=device)
+
+    mesh_properties = model._shape_mesh_properties.numpy()
+    test.assertEqual(int(mesh_properties[mesh_first]), MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY)
+    test.assertEqual(int(mesh_properties[hull_first]), MeshProperties.WATERTIGHT)
+    test.assertEqual(int(mesh_properties[sphere]), 0)
+    test.assertEqual(int(mesh_properties[hull_again]), MeshProperties.WATERTIGHT)
+    test.assertEqual(int(mesh_properties[visual_shape]), 0)
+    test.assertEqual(int(mesh_properties[open_shape]), 0)
+    test.assertEqual(int(mesh_properties[mesh_again]), MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY)
+
+
 def test_visual_only_mesh_properties_skip_watertight_query(test, device):
     vertices, faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
 
@@ -1650,6 +1670,13 @@ add_function_test(
     "test_model_mesh_properties_track_watertight",
     test_model_mesh_properties_track_watertight,
     devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestMeshSignQueries,
+    "test_model_mesh_properties_shared_source",
+    test_model_mesh_properties_shared_source,
+    devices=["cpu"],
     check_output=False,
 )
 add_function_test(
@@ -1828,6 +1855,46 @@ add_function_test(
     TestCollisionPipelineFilterPairs,
     "test_explicit_pairs_reach_shapes_without_shape_collision",
     test_explicit_pairs_reach_shapes_without_shape_collision,
+    devices=get_test_devices(),
+)
+
+
+def test_explicit_pairs_limit_shape_updates(test, device):
+    """Update only explicitly listed shapes unless particles can reach the others."""
+
+    def collide(with_particle):
+        builder = newton.ModelBuilder()
+        listed = [
+            builder.add_shape_sphere(builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0))), radius=0.5)
+            for x in (0.0, 0.9)
+        ]
+        cfg = builder.ShapeConfig(has_shape_collision=False)
+        unlisted = builder.add_shape_box(
+            -1, xform=wp.transform(wp.vec3(0.0, 0.0, 5.0)), hx=0.5, hy=0.5, hz=0.5, cfg=cfg
+        )
+        if with_particle:
+            builder.add_particle(pos=(0.0, 0.0, 5.52), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.05)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
+        upper = pipeline.narrow_phase.shape_aabb_upper.numpy()
+        test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        test.assertGreater(upper[listed[1]][0], 1.4)
+        return contacts, upper[unlisted]
+
+    _, unlisted_upper = collide(with_particle=False)
+    np.testing.assert_array_equal(unlisted_upper, 0.0)
+
+    contacts, unlisted_upper = collide(with_particle=True)
+    test.assertGreater(unlisted_upper[2], 5.5)
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 1)
+
+
+add_function_test(
+    TestCollisionPipelineFilterPairs,
+    "test_explicit_pairs_limit_shape_updates",
+    test_explicit_pairs_limit_shape_updates,
     devices=get_test_devices(),
 )
 
@@ -7965,15 +8032,8 @@ def test_plane_convex_support(test, device):
         contacts = pipeline.contacts()
         pipeline.collide(state, contacts)
         if wp.get_device(device).is_cuda:
-            gc_was_enabled = _WARP_NEEDS_CAPTURE_GC_GUARD and gc.isenabled()
-            if gc_was_enabled:
-                gc.disable()
-            try:
-                with wp.ScopedCapture(device=device) as capture:
-                    pipeline.collide(state, contacts)
-            finally:
-                if gc_was_enabled:
-                    gc.enable()
+            with wp.ScopedCapture(device=device) as capture:
+                pipeline.collide(state, contacts)
             wp.capture_launch(capture.graph)
         distance = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
         newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distance)
@@ -8060,8 +8120,9 @@ def test_small_hull_broad_phase_bounds(test, device):
     model = ModelView(parent, "prefix")
     model.body_count = prefix_body_count
     model.shape_count = prefix_shape_count
+    # Only listed shapes get bounds, so list the static pairs too; the broad phase filters them.
     model.shape_contact_pairs = wp.array(
-        [[2 * world, 2 * world + 1] for world in range(64)], dtype=wp.vec2i, device=device
+        [[2 * world, 2 * world + 1] for world in range(66)], dtype=wp.vec2i, device=device
     )
     test.assertGreater(len(model.shape_source), model.shape_count)
     state = model.state()
@@ -8106,15 +8167,8 @@ def test_small_hull_broad_phase_bounds(test, device):
     np.testing.assert_array_equal(contacts.rigid_contact_shape1.numpy()[:count], 1)
     for pose in poses:
         pose[3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.3) * wp.quat(*pose[3:]))
-    gc_was_enabled = _WARP_NEEDS_CAPTURE_GC_GUARD and gc.isenabled()
-    if gc_was_enabled:
-        gc.disable()
-    try:
-        with wp.ScopedCapture(device=device) as capture:
-            pipeline.collide(state, contacts)
-    finally:
-        if gc_was_enabled:
-            gc.enable()
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
     state.body_q.assign(poses)
     wp.capture_launch(capture.graph)
     check_bounds()
@@ -8164,15 +8218,8 @@ def test_tetrahedron_local_bounds_routing(test, device):
     worlds = set((contacts.rigid_contact_shape0.numpy()[:count] // 2).tolist())
     test.assertEqual(worlds, {world for world in range(64) if world % 4 in (1, 2)})
 
-    gc_was_enabled = _WARP_NEEDS_CAPTURE_GC_GUARD and gc.isenabled()
-    if gc_was_enabled:
-        gc.disable()
-    try:
-        with wp.ScopedCapture(device=device) as capture:
-            pipeline.collide(state, contacts)
-    finally:
-        if gc_was_enabled:
-            gc.enable()
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
     poses = state.body_q.numpy()
     poses[1::2, :3] = poses[::2, :3] + np.array([0.96, 0.0, 0.0])
     state.body_q.assign(poses)

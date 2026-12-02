@@ -774,10 +774,18 @@ without enumerating pairs. The explicit pair array,
 :attr:`Model.shape_contact_pairs`, is constructed and cached on first
 access, normally when creating an explicit collision pipeline. SAP and NxN do
 not request this array. Hydroelastic setup uses the pipeline's explicit pairs
-when supplied; otherwise, it constructs only its hydroelastic subset.
+when supplied; otherwise, it constructs only the hydroelastic subset of the
+pairs SAP and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
 editing model arrays does not change them. Assigning ``None`` to
-``model.shape_contact_pairs`` disables the model's shape-contact pairs.
+``model.shape_contact_pairs`` disables the model's shape-contact pairs for
+explicit pipelines.
+
+SAP and NxN pipelines do not read an assigned ``model.shape_contact_pairs``:
+they still generate contacts, including hydroelastic contacts, for every pair
+that collision groups and filter pairs allow. Automatic ``rigid_contact_max``
+estimates do follow the assigned array, so pass ``rigid_contact_max`` explicitly
+when combining an assigned array with SAP or NxN.
 When using the pair array directly in CUDA graph capture, access it once before
 capture to initialize its storage.
 
@@ -1241,6 +1249,27 @@ produces a fresh entry automatically. ``shape_margin`` is applied at sample time
 not part of the cache key. The on-disk format is internal and may change between Newton
 versions — caches are invalidated and re-cooked transparently.
 
+**Saving and loading an SDF.** To reuse an SDF without rebuilding it, or to attach the SDF
+of a detailed mesh to a simpler collider, save it to a file and load it back. Like building
+a texture SDF, loading one requires a CUDA device; pass ``device`` when the current Warp
+device is not a CUDA device:
+
+.. code-block:: python
+
+    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64)
+    sdf.save("detailed_sdf.npz")
+
+    sdf = newton.SDF.create_from_file("detailed_sdf.npz")  # exactly as saved, nothing rebuilt
+    collider = newton.Mesh(vertices, indices, sdf=sdf)
+
+The loaded SDF samples exactly like the saved one. The file format has its own version,
+independent of the ``cache_dir`` cache, so saved files stay loadable when the cache format
+changes. The collider must use the frame and scale the SDF was built for. Broad-phase bounds
+come from the collider's vertices, so the collider must enclose the SDF surface; contacts on
+parts of the surface outside those bounds can be missed. SDF-based mesh-mesh contacts and
+hydroelastic contacts use the attached SDF; mesh-plane contacts, for example, use the
+collider's own vertices.
+
 .. note::
    **Watertight meshes are preferred.** An SDF works best on a closed
    surface, so meshes whose every edge is shared by exactly two triangles give the most
@@ -1375,7 +1404,7 @@ over all its contacts and up to six more over its touching contacts only, so
 speculative contacts cannot displace the support polygon. Mesh and
 heightfield contacts keep their per-shape-pair reduction. Only the kept
 contacts are written, and if a group cannot be registered in the table, the
-frame keeps every primitive and convex contact. It is an
+frame writes its primitive and convex contacts unreduced. It is an
 approximation: support is sampled, not exact, and keeping
 rim points can strengthen torsional friction. Selection is memoryless, so on
 curved or mesh supports the kept set can change between steps.
@@ -1415,8 +1444,14 @@ Body-pair reduction doesn't support ``contact_matching="sticky"`` or
 hydroelastic contacts. Keep it off when it doesn't reduce the end-to-end step time.
 To check, compare the step time and :attr:`~Contacts.rigid_contact_count` with it
 on and off: a count that stays near its unreduced value means little was reduced,
-or the group table was too small and frames kept every contact (raise
-``BodyPairReductionConfig.hashtable_size_factor``).
+or the group table was too small and frames skipped reduction. Such a pass sets
+:attr:`~Contacts.body_pair_reduction_fallback` and prints a warning once; raise
+``BodyPairReductionConfig.hashtable_size_factor`` to fit the table, and read
+:meth:`~CollisionPipeline.body_pair_reduction_stats` for how close it runs to full.
+With automatic coverage the table reserves several entries per body pair (one
+per budgeted normal bin, voxel and depth layer); lower ``hashtable_size_factor``
+when :meth:`~CollisionPipeline.body_pair_reduction_stats` shows a table far
+larger than ``max_hashtable_entries``.
 
 This body-pair reduction API is experimental and may change without prior notice.
 
@@ -2033,6 +2068,20 @@ and is consumed by the solver :meth:`~solvers.SolverBase.step` method for contac
 
 .. note::
 
+   :class:`~solvers.SolverSteel` with sleeping and ``sleep_skip_constraints=True`` skips
+   the rows of sleeping islands and reports each of their contacts' force from the
+   previous solver step. The force carries only on the same contacts buffer, when every
+   solver step requests ``CONTACT_F`` and the contact set is either unchanged since the
+   preceding solver step or comes from one collision pass matched to that step's recorded
+   contact set (``contact_matching="latest"``). Each step records the forces it reports,
+   carried ones included, so the force carries across consecutive sleeping steps. A second
+   collision pass between solver steps or a new contacts buffer drops those contacts to zero
+   until their island wakes. With ``sleep_skip_constraints=False``
+   the rows are solved and the forces are reported directly. See
+   :ref:`steel_sleep_observable`.
+
+.. note::
+
    :class:`~solvers.SolverXPBD` with ``rigid_contact_con_weighting`` enabled
    (the default) does not conserve momentum at contacts.  The per-contact
    forces written to ``SolverBase.Observables.contact_f`` are
@@ -2281,6 +2330,48 @@ needed.
 The ``kh`` parameter on each shape controls area-dependent contact stiffness.
 For a pair, the material slope is the series combination
 ``k_eff = k_a * k_b / (k_a + k_b)``. Tune this for desired penetration behavior.
+
+.. _hydroelastic-contact-damping:
+
+**Hydroelastic damping:**
+
+Hydroelastic contacts generate zero damping by default, preserving each
+solver's fallback. MuJoCo selects damping automatically; SemiImplicit and
+Featherstone use the shape damping. Opt in when constructing the pipeline:
+
+.. code-block:: python
+
+    from newton.geometry import HydroelasticSDF
+
+    pipeline = newton.CollisionPipeline(
+        model,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(generate_damping=True),
+    )
+
+This experimental option applies to all hydroelastic pairs in the pipeline.
+It is a runtime pipeline setting; shape gains can still be authored in USD.
+Rebuild the pipeline to change the option.
+
+When enabled, the pipeline writes damping to :attr:`Contacts.rigid_contact_damping`
+for penetrating hydroelastic contacts. Each shape contributes
+``tau = max(kd, 0) / ke`` when ``ke > 0``, or zero otherwise. The two times add,
+and each contact receives its stiffness times that sum. Separated speculative
+contacts receive zero damping. Ordinary contacts are unaffected.
+
+The default ``ke=2500`` and ``kd=100`` give a pair time of 0.08 s. Tune ``kh``
+for stiffness and ``kd / ke`` for damping. Custom pressure laws and reduced
+contacts use their exported stiffness; this does not establish their solver
+convergence or preserve all damping moments after reduction.
+
+With MuJoCo's Euler, RK4, implicit, or implicitfast integration and ``refsafe``
+enabled, the adapter caps excessive damping to preserve stiffness when the
+timestep can resolve it. Contacts that are too stiff for the timestep can
+still soften. See :ref:`mujoco-contact-solref-conversion` for details.
+
+SemiImplicit and Featherstone apply the generated damping explicitly. Large
+coefficients can cause excessive rebound unless the timestep is reduced.
+Leaving ``generate_damping=False`` preserves their previous shape-damping
+fallback without changing ``kd``. Solver-specific overrides still apply.
 
 **Custom pressure laws:**
 
@@ -2928,6 +3019,9 @@ captured region so it is replayed each frame:
 
         # Each frame:
         wp.capture_launch(graph)
+
+This loop assumes an even ``sim_substeps``. For odd counts, see
+:ref:`performance-odd-substeps`.
 
 .. _Solver Integration:
 

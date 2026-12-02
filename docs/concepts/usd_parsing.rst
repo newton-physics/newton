@@ -43,6 +43,15 @@ Revolute ``mjc:ref`` and ``mjc:springref`` instead follow the PhysicsScene's
 ``mjc:compiler:angle`` setting (degrees by default). The importer converts these
 values to radians or radians/s.
 
+**USD visual materials:** Newton imports material appearance from
+`USD Preview Surface <https://openusd.org/release/spec_usdpreviewsurface.html>`__
+shaders and from ``primvars:displayColor`` / ``primvars:displayOpacity``.
+Proprietary shading systems such as MDL and OmniPBR are not supported, so their
+properties may not survive import. A visible shape with no supported material
+or display color is shown in mid-grey, the USD Preview Surface default
+``diffuseColor``. Author materials with USD Preview Surface to import them
+reliably.
+
 **USD joint direction:** Newton imports ``physics:body0`` as the parent body and
 ``physics:body1`` as the child body. UsdPhysics measures the joint position from
 the ``physics:body0`` joint frame to the ``physics:body1`` joint frame. If
@@ -59,8 +68,10 @@ The importer reverses a swapped D6 joint, or single-axis joints merged into one
 D6 joint, the same way when the joint has no rotational axis, or one rotational
 axis with every translational axis parallel to it. Negating three translational
 axes flips their handedness, so a swapped D6 joint with X, Y, and Z translational
-axes gets a left-handed axis set, which :class:`~newton.solvers.SolverKamino`
-rejects. Newton cannot reverse any other swapped D6 or merged joint. It keeps
+axes gets a left-handed axis set. :class:`~newton.solvers.SolverKamino` supports
+this layout with its default ``use_fk_solver=False`` setting; its optional
+forward-kinematics solver requires a right-handed Cartesian axis set.
+Newton cannot reverse any other swapped D6 or merged joint. It keeps
 the authored axes and emits a :class:`~newton.NewtonWarning`, because
 any limits, drives, or initial state may act in the mirrored direction. Author
 the joint with the rigid body as ``physics:body1`` to avoid this. A swapped spherical joint keeps its axes, so its ``joint_q`` holds the
