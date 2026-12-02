@@ -6049,17 +6049,18 @@ wheels = [
 
 [[package]]
 name = "warp-lang"
-version = "1.20.0.dev20261117"
+version = "1.20.0"
 source = { registry = "https://pypi.nvidia.com/" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or (extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
 ]
 wheels = [
-    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0.dev20261117-py3-none-macosx_11_0_arm64.whl", hash = "sha256:fa53258af11dd4a3abb5aa433fe6e934b6b10359e82c41a40b3444ba1b73dac5" },
-    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0.dev20261117-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:c3ce1eaf6de60cd9f73743fe63abaf41d1b5464e91f3f0eeef464937e9423b2e" },
-    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0.dev20261117-py3-none-manylinux_2_34_aarch64.whl", hash = "sha256:cf019c3ed141d1de40ec72aded3010522951493af362e524dbbcdb5dcb620be6" },
-    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0.dev20261117-py3-none-win_amd64.whl", hash = "sha256:ef2cac7f7354edc4128eeb5130d767a5ba6a42671a5ffc8f325757d71426e4c8" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:6401f923629b5a68fbccb1ef291489aa33ccd69b374efc8f91faf94eadc9a737" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:18ac0c593fbb9f2686639daf7919f5fbbdb267800799193a279b760c3cba2ef0" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-manylinux_2_34_aarch64.whl", hash = "sha256:2bda124b117b4d3757cde20eb02443adc59cc614e1ff44f60c322d14f937442c" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-win_amd64.whl", hash = "sha256:2c4dbffd10bf90e3cfb7e2bf5d32f41447baec97de70d323abb5d8e53f573439" },
+    { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.0-py3-none-win_arm64.whl", hash = "sha256:1739d8b7d347f0328afb06353fd9ff46d4d1c8d1ba1508b7800afe7036e90f72" },
 ]
 
 [[package]]

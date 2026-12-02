@@ -268,6 +268,7 @@ def _get_xform_matrix(
     prim: Usd.Prim,
     local: bool = True,
     xform_cache: UsdGeom.XformCache | None = None,
+    dtype: type = np.float32,
 ) -> np.ndarray:
     """
     Get the transformation matrix for a USD prim.
@@ -276,9 +277,10 @@ def _get_xform_matrix(
         prim: The USD prim to query.
         local: If True, get the local transformation; if False, get the world transformation.
         xform_cache: Optional USD XformCache to reuse when computing world transforms (only used if ``local`` is False).
+        dtype: The numpy dtype of the returned matrix.
 
     Returns:
-        The transformation matrix as a numpy array (float32).
+        The transformation matrix as a numpy array of ``dtype``.
     """
     xform = UsdGeom.Xformable(prim)
     if local:
@@ -292,7 +294,7 @@ def _get_xform_matrix(
             mat = xform.ComputeLocalToWorldTransform(time)
         else:
             mat = xform_cache.GetLocalToWorldTransform(prim)
-    return np.array(mat, dtype=np.float32)
+    return np.array(mat, dtype=dtype)
 
 
 def get_scale(prim: Usd.Prim, local: bool = True, xform_cache: UsdGeom.XformCache | None = None) -> wp.vec3:
@@ -469,40 +471,67 @@ def get_transform(prim: Usd.Prim, local: bool = True, xform_cache: UsdGeom.Xform
     )
 
 
+def _get_gf_frame(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the rotation matrix and translation that :func:`get_transform` extracts from a USD matrix.
+
+    Args:
+        mat: A USD 4x4 matrix (row-vector convention) as a float64 numpy array.
+
+    Returns:
+        A float64 ``(3, 3)`` rotation matrix acting on column vectors and a float64 ``(3,)`` translation.
+    """
+    gf_xform = Gf.Transform(Gf.Matrix4d(*mat.reshape(-1)))
+    # Gf matrices act on row vectors, so the column-vector rotation is the transpose.
+    rotation = np.array(Gf.Matrix3d(gf_xform.GetRotation()), dtype=np.float64).T
+    return rotation, np.array(gf_xform.GetTranslation(), dtype=np.float64)
+
+
 def _get_camera_transform(
-    prim: Usd.Prim, local: bool = True, xform_cache: UsdGeom.XformCache | None = None
+    prim: Usd.Prim,
+    xform_cache: UsdGeom.XformCache | None = None,
+    body_prim: Usd.Prim | None = None,
 ) -> wp.transform:
-    """Return a camera pose that keeps the authored view (local -Z) and up (local +Y) directions.
+    """Return a camera's world pose that keeps the authored view (local -Z) and up (local +Y) directions.
 
     Unlike :func:`get_transform`, this drops any scale, shear or reflection: a mirrored
     camera keeps its view and up directions and its right axis flips.
 
     Args:
         prim: The USD camera prim to query.
-        local: If True, get the local transformation; if False, get the world transformation.
-        xform_cache: Optional USD XformCache to reuse when computing world transforms (only used if ``local`` is False).
+        xform_cache: Optional USD XformCache to reuse when computing world transforms.
+        body_prim: Optional rigid-body prim. If given, return the camera's world pose relative to the
+            world pose that :func:`get_transform` reports for this prim. The relative pose is computed
+            in double precision, so a small mount offset on a body far from the origin is kept.
 
     Returns:
         A Warp transform whose rotation maps local -Z and +Y onto the authored view and up directions.
     """
-    mat = _get_xform_matrix(prim, local=local, xform_cache=xform_cache).astype(np.float64)
+    mat = _get_xform_matrix(prim, local=False, xform_cache=xform_cache, dtype=np.float64)
     # USD matrices act on row vectors: rows 0-2 are the images of the local axes, row 3 the translation.
     back = mat[2, :3]
     up = mat[1, :3]
+    rotation = None
     back_len = np.linalg.norm(back)
-    if back_len < 1e-12:
-        return get_transform(prim, local=local, xform_cache=xform_cache)
-    z_axis = back / back_len
-    up = up - np.dot(up, z_axis) * z_axis
-    up_len = np.linalg.norm(up)
-    if up_len < 1e-12:
-        return get_transform(prim, local=local, xform_cache=xform_cache)
-    y_axis = up / up_len
-    x_axis = np.cross(y_axis, z_axis)
-    rotation = np.column_stack((x_axis, y_axis, z_axis))
-    translation = mat[3, :3]
+    if back_len >= 1e-12:
+        z_axis = back / back_len
+        up = up - np.dot(up, z_axis) * z_axis
+        up_len = np.linalg.norm(up)
+        if up_len >= 1e-12:
+            y_axis = up / up_len
+            rotation = np.column_stack((np.cross(y_axis, z_axis), y_axis, z_axis))
+    if rotation is None:
+        # Degenerate view or up axis: fall back to the get_transform() convention.
+        rotation, translation = _get_gf_frame(mat)
+    else:
+        translation = mat[3, :3]
+    if body_prim is not None:
+        body_rotation, body_translation = _get_gf_frame(
+            _get_xform_matrix(body_prim, local=False, xform_cache=xform_cache, dtype=np.float64)
+        )
+        rotation = body_rotation.T @ rotation
+        translation = body_rotation.T @ (translation - body_translation)
     return wp.transform(
-        wp.vec3(float(translation[0]), float(translation[1]), float(translation[2])),
+        wp.vec3(*translation.tolist()),
         wp.normalize(wp.quat_from_matrix(wp.mat33(*rotation.reshape(-1).tolist()))),
     )
 
