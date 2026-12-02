@@ -25,6 +25,7 @@ from ..render.types import (
     DeformableSurfaceMode,
     GaussianRenderMode,
     RenderConfig,
+    RenderMode,
     RenderOrder,
     TextureProjectionMode,
     WorldRenderFlag,
@@ -33,6 +34,7 @@ from ..sim.camera import CameraLensType
 from ..utils.selection import match_labels
 
 if TYPE_CHECKING:
+    from ..sim.builder import ModelBuilder
     from ..sim.model import Model
     from ..sim.state import State
 
@@ -210,10 +212,54 @@ class SensorCamera:
     DeformableSurfaceMode = DeformableSurfaceMode
     GaussianRenderMode = GaussianRenderMode
     RenderConfig = RenderConfig
+    RenderMode = RenderMode
     RenderOrder = RenderOrder
     TextureProjectionMode = TextureProjectionMode
     Utils = Utils
     WorldRenderFlag = WorldRenderFlag
+
+    @staticmethod
+    def register_custom_attributes(builder: ModelBuilder) -> None:
+        """Register ``render:roughness``, ``render:metallic`` and ``render:emissive_color`` for path tracing.
+
+        :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``UsdPreviewSurface``.
+
+        .. experimental::
+
+            These attributes may change without a formal deprecation cycle.
+
+        Args:
+            builder: The builder to register the attributes on, before shapes are added.
+        """
+        from ..render.path_trace import DEFAULT_METALLIC, DEFAULT_ROUGHNESS  # noqa: PLC0415
+        from ..sim.builder import ModelBuilder  # noqa: PLC0415
+        from ..sim.model import Model  # noqa: PLC0415
+
+        def bound_material(key: str, default: Any, convert: Any):
+            def transform(_value: Any, context: dict[str, Any]) -> Any:
+                from ..usd.utils import resolve_material_properties_for_prim  # noqa: PLC0415
+
+                value = resolve_material_properties_for_prim(context["prim"]).get(key)
+                return convert(default if value is None else value)
+
+            return transform
+
+        for name, dtype, default, key, convert in (
+            ("roughness", wp.float32, DEFAULT_ROUGHNESS, "roughness", float),
+            ("metallic", wp.float32, DEFAULT_METALLIC, "metallic", float),
+            ("emissive_color", wp.vec3, (0.0, 0.0, 0.0), "emissive", lambda v: wp.vec3(*v)),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    dtype=dtype,
+                    frequency=Model.AttributeFrequency.SHAPE,
+                    namespace="render",
+                    default=convert(default),
+                    usd_attribute_name="*",
+                    usd_value_transformer=bound_material(key, default, convert),
+                )
+            )
 
     def __init__(
         self,

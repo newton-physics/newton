@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 # Raygen register cap: the occupancy gain outweighs the extra spills.
 _MAX_REGISTERS = 80
+# Path tracing carries more state per thread, so its spills outweigh the occupancy gain.
+PATH_TRACE_MAX_REGISTERS = 128
 
 
 class UnsupportedError(RuntimeError):
@@ -235,7 +237,13 @@ def compute_optix_shape_instances_launch(model: Model, shapes: OptixShapes) -> N
     )
 
 
-def create_pipeline(shapes: OptixShapes, kernel: wp.Kernel, *, enable_backface_culling: bool = False) -> wo.Pipeline:
+def create_pipeline(
+    shapes: OptixShapes,
+    kernel: wp.Kernel,
+    *,
+    enable_backface_culling: bool = False,
+    max_registers: int = _MAX_REGISTERS,
+) -> wo.Pipeline:
     """Compile ``kernel`` as the ray generation program of a pipeline over ``shapes``."""
 
     @wp.kernel(module="unique", enable_backward=False)
@@ -263,7 +271,7 @@ def create_pipeline(shapes: OptixShapes, kernel: wp.Kernel, *, enable_backface_c
         kernel,
         device=shapes.shape_types.device,
         sbt=wo.SbtLayout(hit_groups={"triangles": wo.HitGroup(), "primitives": wo.HitGroup(intersection=intersect)}),
-        max_registers=_MAX_REGISTERS,
+        max_registers=max_registers,
         module_options={"fast_math": kernel.module.options["fast_math"]},
         graph_flags=wo.TraversableGraphFlags.ALLOW_SINGLE_LEVEL_INSTANCING,
     )

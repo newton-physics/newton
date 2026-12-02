@@ -9,13 +9,14 @@ import warp as wp
 
 from ..geometry import Gaussian, GeoType
 from ..utils.color import ColorSpace, color_srgb_to_linear, linear_to_srgb_wp, srgb_to_linear_wp
-from . import lighting, raytrace, textures, tiling
+from . import lighting, path_trace, raytrace, textures, tiling
 from .camera_utils import pinhole_pixel_ray
 from .types import (
     AntiAliasing,
     ClearData,
     MeshData,
     RenderConfig,
+    RenderMode,
     RenderOrder,
     RenderState,
     TextureData,
@@ -272,6 +273,74 @@ def create_kernel(
         return result
 
     @wp.func
+    def surface_albedo(
+        closest_hit: raytrace.ClosestHit,
+        hit_point: wp.vec3f,
+        shape_types: wp.array[wp.int32],
+        shape_colors: wp.array[wp.vec3f],
+        shape_transforms: wp.array[wp.transformf],
+        shape_source_ptr: wp.array[wp.uint64],
+        shape_texture_ids: wp.array[wp.int32],
+        shape_mesh_data_ids: wp.array[wp.int32],
+        triangle_mesh_id: wp.uint64,
+        triangle_colors: wp.array[wp.vec3f],
+        triangle_mesh_uvs: wp.array[wp.vec2f],
+        triangle_mesh_texture_ids: wp.array[wp.int32],
+        mesh_data: wp.array[MeshData],
+        texture_data: wp.array[TextureData],
+    ) -> wp.vec3f:
+        """Linear albedo of a non-Gaussian hit: its shape or triangle color, times its texture."""
+        albedo_color = wp.vec3f(1.0)
+        if closest_hit.shape_index < raytrace.MAX_SHAPE_ID:
+            albedo_color = srgb_to_linear_wp(shape_colors[closest_hit.shape_index])
+        elif closest_hit.shape_index == raytrace.TRIANGLE_MESH_SHAPE_ID:
+            if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_colors.shape[0]:
+                albedo_color = srgb_to_linear_wp(triangle_colors[closest_hit.face_idx])
+
+        if (
+            wp.static(config.enable_textures and state.has_shape_textures)
+            and closest_hit.shape_index < raytrace.MAX_SHAPE_ID
+        ):
+            texture_index = shape_texture_ids[closest_hit.shape_index]
+            if texture_index > -1:
+                tex_color = sample_texture(
+                    shape_types[closest_hit.shape_index],
+                    shape_transforms[closest_hit.shape_index],
+                    texture_data,
+                    texture_index,
+                    shape_source_ptr[closest_hit.shape_index],
+                    mesh_data,
+                    shape_mesh_data_ids[closest_hit.shape_index],
+                    hit_point,
+                    closest_hit.normal,
+                    closest_hit.bary_u,
+                    closest_hit.bary_v,
+                    closest_hit.face_idx,
+                )
+                albedo_color = wp.cw_mul(albedo_color, srgb_to_linear_wp(tex_color))
+        elif (
+            wp.static(config.enable_textures and state.has_triangle_mesh_textures)
+            and closest_hit.shape_index == raytrace.TRIANGLE_MESH_SHAPE_ID
+        ):
+            if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_mesh_texture_ids.shape[0]:
+                texture_index = triangle_mesh_texture_ids[closest_hit.face_idx]
+                if texture_index >= 0 and texture_index < texture_data.shape[0] and triangle_mesh_uvs.shape[0] > 0:
+                    tex_color = textures.sample_texture_mesh_uvs(
+                        closest_hit.bary_u,
+                        closest_hit.bary_v,
+                        closest_hit.face_idx,
+                        triangle_mesh_id,
+                        triangle_mesh_uvs,
+                        texture_data[texture_index],
+                    )
+                    albedo_color = wp.cw_mul(albedo_color, srgb_to_linear_wp(tex_color))
+        return albedo_color
+
+    path_radiance = None
+    if config.render_mode == RenderMode.PATH_TRACE:
+        path_radiance = path_trace.create_path_radiance_function(config, state, surface_albedo, optix)
+
+    @wp.func
     def shade_trace(
         trace: TraceResult,
         world_index: wp.int32,
@@ -287,6 +356,7 @@ def create_kernel(
         shape_source_ptr: wp.array[wp.uint64],
         shape_texture_ids: wp.array[wp.int32],
         shape_mesh_data_ids: wp.array[wp.int32],
+        path_scene: path_trace.PathScene,
         bvh_particles_size: wp.int32,
         bvh_particles_id: wp.uint64,
         bvh_particles_group_roots: wp.array[wp.int32],
@@ -299,6 +369,7 @@ def create_kernel(
         triangle_mesh_uvs: wp.array[wp.vec2f],
         triangle_mesh_texture_ids: wp.array[wp.int32],
         mesh_data: wp.array[MeshData],
+        gaussians_data: wp.array[Gaussian.Data],
         texture_data: wp.array[TextureData],
         light_active: wp.array[wp.bool],
         light_type: wp.array[wp.int32],
@@ -307,6 +378,7 @@ def create_kernel(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
+        path_params: path_trace.PathParams,
     ) -> ShadeResult:
         result = ShadeResult()
         result.albedo = wp.vec3f(0.0)
@@ -322,54 +394,72 @@ def create_kernel(
         albedo_color = wp.vec3f(0.0)
         hit_point = trace.ray_origin_world + trace.ray_dir_world * closest_hit.distance
         if not is_gaussian:
-            albedo_color = wp.vec3f(1.0)
-            if closest_hit.shape_index < raytrace.MAX_SHAPE_ID:
-                albedo_color = srgb_to_linear_wp(shape_colors[closest_hit.shape_index])
-            elif closest_hit.shape_index == raytrace.TRIANGLE_MESH_SHAPE_ID:
-                if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_colors.shape[0]:
-                    albedo_color = srgb_to_linear_wp(triangle_colors[closest_hit.face_idx])
-
-            if (
-                wp.static(config.enable_textures and state.has_shape_textures)
-                and closest_hit.shape_index < raytrace.MAX_SHAPE_ID
-            ):
-                texture_index = shape_texture_ids[closest_hit.shape_index]
-                if texture_index > -1:
-                    tex_color = sample_texture(
-                        shape_types[closest_hit.shape_index],
-                        shape_transforms[closest_hit.shape_index],
-                        texture_data,
-                        texture_index,
-                        shape_source_ptr[closest_hit.shape_index],
-                        mesh_data,
-                        shape_mesh_data_ids[closest_hit.shape_index],
-                        hit_point,
-                        closest_hit.normal,
-                        closest_hit.bary_u,
-                        closest_hit.bary_v,
-                        closest_hit.face_idx,
-                    )
-                    albedo_color = wp.cw_mul(albedo_color, srgb_to_linear_wp(tex_color))
-            elif (
-                wp.static(config.enable_textures and state.has_triangle_mesh_textures)
-                and closest_hit.shape_index == raytrace.TRIANGLE_MESH_SHAPE_ID
-            ):
-                if closest_hit.face_idx >= 0 and closest_hit.face_idx < triangle_mesh_texture_ids.shape[0]:
-                    texture_index = triangle_mesh_texture_ids[closest_hit.face_idx]
-                    if texture_index >= 0 and texture_index < texture_data.shape[0] and triangle_mesh_uvs.shape[0] > 0:
-                        tex_color = textures.sample_texture_mesh_uvs(
-                            closest_hit.bary_u,
-                            closest_hit.bary_v,
-                            closest_hit.face_idx,
-                            triangle_mesh_id,
-                            triangle_mesh_uvs,
-                            texture_data[texture_index],
-                        )
-                        albedo_color = wp.cw_mul(albedo_color, srgb_to_linear_wp(tex_color))
+            albedo_color = surface_albedo(
+                closest_hit,
+                hit_point,
+                shape_types,
+                shape_colors,
+                shape_transforms,
+                shape_source_ptr,
+                shape_texture_ids,
+                shape_mesh_data_ids,
+                triangle_mesh_id,
+                triangle_colors,
+                triangle_mesh_uvs,
+                triangle_mesh_texture_ids,
+                mesh_data,
+                texture_data,
+            )
 
         result.albedo = albedo_color
         if not wp.static(state.render_color) and not wp.static(state.render_hdr_color):
             return result
+
+        if wp.static(config.render_mode == RenderMode.PATH_TRACE):
+            if not is_gaussian:
+                result.color = path_radiance(
+                    closest_hit,
+                    albedo_color,
+                    trace.ray_origin_world,
+                    trace.ray_dir_world,
+                    path_params,
+                    world_index,
+                    light_count,
+                    bvh_shapes_size,
+                    bvh_shapes_id,
+                    bvh_shapes_group_roots,
+                    shape_enabled,
+                    shape_types,
+                    shape_sizes,
+                    shape_colors,
+                    shape_transforms,
+                    shape_source_ptr,
+                    shape_texture_ids,
+                    shape_mesh_data_ids,
+                    path_scene,
+                    bvh_particles_size,
+                    bvh_particles_id,
+                    bvh_particles_group_roots,
+                    particles_position,
+                    particles_radius,
+                    topology_particle_mask,
+                    triangle_mesh_id,
+                    triangle_mesh_group_roots,
+                    triangle_colors,
+                    triangle_mesh_uvs,
+                    triangle_mesh_texture_ids,
+                    mesh_data,
+                    gaussians_data,
+                    texture_data,
+                    light_active,
+                    light_type,
+                    light_cast_shadow,
+                    light_positions,
+                    light_orientations,
+                    light_colors,
+                    ambient_lighting,
+                )
+                return result
 
         shaded_color = closest_hit.color
         if not is_gaussian:
@@ -440,6 +530,7 @@ def create_kernel(
         shape_source_ptr: wp.array[wp.uint64],
         shape_texture_ids: wp.array[wp.int32],
         shape_mesh_data_ids: wp.array[wp.int32],
+        path_scene: path_trace.PathScene,
         bvh_particles_size: wp.int32,
         bvh_particles_id: wp.uint64,
         bvh_particles_group_roots: wp.array[wp.int32],
@@ -461,6 +552,7 @@ def create_kernel(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
+        path_params: path_trace.PathParams,
     ) -> RenderSample:
         result = RenderSample()
         result.hit = wp.bool(False)
@@ -533,6 +625,7 @@ def create_kernel(
             shape_source_ptr,
             shape_texture_ids,
             shape_mesh_data_ids,
+            path_scene,
             bvh_particles_size,
             bvh_particles_id,
             bvh_particles_group_roots,
@@ -545,6 +638,7 @@ def create_kernel(
             triangle_mesh_uvs,
             triangle_mesh_texture_ids,
             mesh_data,
+            gaussians_data,
             texture_data,
             light_active,
             light_type,
@@ -553,6 +647,7 @@ def create_kernel(
             light_orientations,
             light_colors,
             ambient_lighting,
+            path_params,
         )
         result.albedo = shade.albedo
         result.color = shade.color
@@ -587,6 +682,7 @@ def create_kernel(
         shape_source_ptr: wp.array[wp.uint64],
         shape_texture_ids: wp.array[wp.int32],
         shape_mesh_data_ids: wp.array[wp.int32],
+        path_scene: path_trace.PathScene,
         # Particle BVH
         bvh_particles_size: wp.int32,
         bvh_particles_id: wp.uint64,
@@ -615,6 +711,8 @@ def create_kernel(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
+        # Path tracing
+        path_params: path_trace.PathParams,
         # Outputs
         out_color: wp.array[wp.uint32],
         out_depth: wp.array[wp.float32],
@@ -722,6 +820,7 @@ def create_kernel(
                 shape_source_ptr,
                 shape_texture_ids,
                 shape_mesh_data_ids,
+                path_scene,
                 bvh_particles_size,
                 bvh_particles_id,
                 bvh_particles_group_roots,
@@ -743,6 +842,7 @@ def create_kernel(
                 light_orientations,
                 light_colors,
                 ambient_lighting,
+                path_trace.pixel_params(path_params, out_index),
             )
             if not sample.hit:
                 write_clear_outputs(
@@ -838,6 +938,7 @@ def create_kernel(
                     shape_source_ptr,
                     shape_texture_ids,
                     shape_mesh_data_ids,
+                    path_scene,
                     bvh_particles_size,
                     bvh_particles_id,
                     bvh_particles_group_roots,
@@ -859,6 +960,7 @@ def create_kernel(
                     light_orientations,
                     light_colors,
                     ambient_lighting,
+                    path_trace.pixel_params(path_params, out_index * sample_count + sample_index),
                 )
                 if not sample.hit:
                     if wp.static(state.render_color):
@@ -1038,6 +1140,7 @@ def create_kernel(
                             shape_source_ptr,
                             shape_texture_ids,
                             shape_mesh_data_ids,
+                            path_scene,
                             bvh_particles_size,
                             bvh_particles_id,
                             bvh_particles_group_roots,
@@ -1050,6 +1153,7 @@ def create_kernel(
                             triangle_mesh_uvs,
                             triangle_mesh_texture_ids,
                             mesh_data,
+                            gaussians_data,
                             texture_data,
                             light_active,
                             light_type,
@@ -1058,6 +1162,7 @@ def create_kernel(
                             light_orientations,
                             light_colors,
                             ambient_lighting,
+                            path_trace.pixel_params(path_params, out_index * sample_count + sample_index),
                         )
                         sample_color = shade.color
                         sample_albedo = shade.albedo

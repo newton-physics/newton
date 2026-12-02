@@ -101,6 +101,21 @@ class DeformableSurfaceMode(enum.IntEnum):
     """Render the visual meshes only; every simulation triangle is left out, including surfaces without a visual mesh."""
 
 
+class RenderMode(enum.IntEnum):
+    """How a camera computes color; depth, normal, shape-index and albedo are the same in every mode.
+
+    .. experimental::
+
+        :attr:`PATH_TRACE` is a prototype and may change without a formal deprecation cycle.
+    """
+
+    RAYTRACE = 0
+    """Direct lighting with hard shadows and ambient light at the first hit, for throughput."""
+
+    PATH_TRACE = 1
+    """Monte Carlo path tracing with metallic-roughness materials and emitters, for fidelity."""
+
+
 class TextureProjectionMode(enum.IntEnum):
     """Projection mode for texture-mapped shapes without authored UVs."""
 
@@ -186,6 +201,27 @@ class RenderConfig:
 
     max_distance: float = 1000.0
     """Maximum ray distance [m]."""
+
+    render_mode: RenderMode = RenderMode.RAYTRACE
+    """How color is computed; can change on every render call."""
+
+    path_samples_per_pixel: int = 16
+    """Paths averaged per pixel; launch-time only, like every ``path_*`` setting but :attr:`path_fog_density` > 0."""
+
+    path_max_bounces: int = 4
+    """Surfaces each path scatters from."""
+
+    path_max_indirect: float = 10.0
+    """Largest radiance a bounce may add, trading a little energy for no fireflies; 0 disables."""
+
+    path_denoise: bool = False
+    """Denoise color with the OptiX AI denoiser; needs CUDA and the ``newton[optix]`` extra."""
+
+    path_fog_density: float = 0.0
+    """Extinction [1/m] of fog along camera rays, which scatters light into god rays; 0 disables."""
+
+    path_fog_anisotropy: float = 0.7
+    """Henyey-Greenstein anisotropy of fog scattering, in (-1, 1); positive scatters forward."""
 
     gaussians_mode: GaussianRenderMode = GaussianRenderMode.FAST
     """Gaussian splatting render mode (see :class:`GaussianRenderMode`)."""

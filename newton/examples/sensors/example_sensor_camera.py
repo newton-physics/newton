@@ -14,6 +14,8 @@ Success criteria:
   information.
 - Disable First Row: Clear clears those sensor views; Disable Second Row: Preserve freezes the
   affected views while other worlds continue updating.
+- Path Trace renders the same views with indirect light and reflections, with noise that falls as
+  Samples per Pixel rises, and Denoise (OptiX) smooths it; Ray Trace restores the original output.
 - On GL or RTX, Sensor Color as Main View replaces the main view with sensor color and restores
   normal scene rendering when disabled.
 
@@ -21,6 +23,7 @@ Runs:
 - `python -m newton.examples sensor_camera`
 """
 
+import importlib.util
 import math
 import random
 
@@ -547,6 +550,22 @@ class Example:
             self._world_indices_dirty = True
 
         render_config = self.sensor_camera.default_render_config
+
+        # Both modes stay compiled, so switching back and forth only rebuilds the first time.
+        for label, mode in (
+            ("Ray Trace", SensorCamera.RenderMode.RAYTRACE),
+            ("Path Trace", SensorCamera.RenderMode.PATH_TRACE),
+        ):
+            if ui.radio_button(label, render_config.render_mode == mode) and render_config.render_mode != mode:
+                render_config.render_mode = mode
+                show_compile_kernel_info = True
+        if render_config.render_mode == SensorCamera.RenderMode.PATH_TRACE:
+            changed, value = ui.slider_int("Samples per Pixel", render_config.path_samples_per_pixel, 1, 64, "%d")
+            if changed:
+                # Launch-time only: no kernel rebuild.
+                render_config.path_samples_per_pixel = value
+            if self.model.device.is_cuda and importlib.util.find_spec("warp_optix") is not None:
+                _changed, render_config.path_denoise = ui.checkbox("Denoise (OptiX)", render_config.path_denoise)
 
         if ui.radio_button(
             "Gaussians: Fast",

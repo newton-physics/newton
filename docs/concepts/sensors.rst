@@ -186,6 +186,42 @@ The built-in ray helpers put the pixel-center ray first when ``sample_count`` is
 at least three, with the remaining rays evenly spaced around it. With two samples,
 they use an off-center pair so the sample pattern remains centered on the pixel.
 
+Camera Render Modes
+-------------------
+
+``SensorCamera.RenderConfig.render_mode`` selects how color is computed, on either backend:
+
+- ``SensorCamera.RenderMode.RAYTRACE`` (default) shades the first hit with the lights, hard
+  shadows and the hemispheric ambient light, for throughput.
+- ``SensorCamera.RenderMode.PATH_TRACE`` (experimental) averages Monte Carlo paths with a
+  metallic-roughness BRDF, emissive shapes and the ambient sky as an environment light, for
+  fidelity.
+
+Depth, normal, shape-index and albedo outputs are the same in both modes. Each mode compiles once,
+so a sensor can switch per :meth:`~newton.sensors.SensorCamera.update` call, and the ``path_*``
+settings change without recompiling (only turning fog on or off does):
+
+.. code-block:: python
+
+   fast = SensorCamera.RenderConfig()
+   fidelity = SensorCamera.RenderConfig(
+       render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=16, path_denoise=True
+   )
+   camera.update(state, camera_transforms, camera_rays, color_image=color, render_config=fidelity)
+
+Path tracing reads per-shape roughness, metallic and emissive color. Call
+:meth:`~newton.sensors.SensorCamera.register_custom_attributes` on the builder before importing,
+and :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``UsdPreviewSurface``.
+
+- **Lights:** paths sample the lights and the emissive spheres and boxes of their world directly,
+  combined with BSDF sampling by multiple importance sampling.
+- ``path_max_indirect`` (default 10) caps the light a bounce adds, trading a little energy for
+  no fireflies; 0 disables it.
+- ``path_denoise`` runs the OptiX AI denoiser, guided by the first hit's albedo and normals. It
+  needs CUDA and the ``newton[optix]`` extra, on either backend.
+- ``path_fog_density`` fills the space in front of the camera with fog that scatters light into
+  god rays. Light reaching the fog is not attenuated, and rays that hit nothing see no fog.
+
 Solver Observables
 ------------------
 

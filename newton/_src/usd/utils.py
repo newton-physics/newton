@@ -2177,6 +2177,7 @@ def _empty_material_properties() -> dict[str, Any]:
         "opacity": None,
         "metallic": None,
         "roughness": None,
+        "emissive": None,
         "texture": None,
         "texture_transform": None,
     }
@@ -2509,7 +2510,23 @@ def _extract_preview_surface_properties(shader: UsdShade.Shader | None, prim: Us
         else:
             properties["roughness"] = _coerce_float(roughness_input.Get())
 
+    emissive_input = shader.GetInput("emissiveColor")
+    if emissive_input and not emissive_input.HasConnectedSource():
+        properties["emissive"] = _coerce_emissive(emissive_input.Get(), emissive_input.GetAttr())
+
     return properties
+
+
+def _coerce_emissive(value: Any, attr: Usd.Attribute | None) -> tuple[float, float, float] | None:
+    """Coerce an emissive color to a linear, non-negative RGB radiance tuple, or None if not possible."""
+    if value is None:
+        return None
+    rgb = np.array(value, dtype=np.float64).reshape(-1)
+    if rgb.size < 3 or not np.all(np.isfinite(rgb[:3])):
+        _warn_imported_value(attr, "ignoring invalid imported emissive color %r.", value)
+        return None
+    rgb = np.maximum(rgb[:3], 0.0)
+    return (float(rgb[0]), float(rgb[1]), float(rgb[2]))
 
 
 def _output_channel_count(type_name: Sdf.ValueTypeName) -> int:

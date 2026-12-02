@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import inspect
 import math
 import unittest
@@ -2438,6 +2439,192 @@ class TestSensorCamera(unittest.TestCase):
         self.assertGreater(abs(expected - per_splat_decode), 0.05)
         np.testing.assert_allclose(color, [expected] * 3, atol=1e-4)
 
+    @staticmethod
+    def _path_trace_scene(device: str, backend: str) -> tuple[newton.Model, SensorCamera]:
+        """A rough white sphere and a mirror box in front of an identity camera."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SensorCamera.register_custom_attributes(builder)
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -2.0), q=wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.5, color=(1.0, 1.0, 1.0), custom_attributes={"render:roughness": 1.0})
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.6, 0.0, -2.5), q=wp.quat_identity()))
+        builder.add_shape_box(
+            body, hx=0.3, hy=0.3, hz=0.3, custom_attributes={"render:roughness": 0.0, "render:metallic": 1.0}
+        )
+        model = builder.finalize(device=device)
+        if backend == "optix":
+            model.bvh_build_shapes(model.state(), backend="optix")
+        return model, SensorCamera(model, backend=backend)
+
+    def test_path_trace_keeps_first_hit_outputs(self, device: str = "cpu", backend: str = "warp") -> None:
+        """Path tracing changes only color, and switching back reproduces the ray-traced image."""
+        model, camera = self._path_trace_scene(device, backend)
+        camera.create_default_light(enable_shadows=True)
+        outputs = []
+        for mode in ("RAYTRACE", "PATH_TRACE", "RAYTRACE"):
+            depth = wp.zeros((1, 16, 16), dtype=wp.float32, device=device)
+            normal = wp.zeros((1, 16, 16), dtype=wp.vec3f, device=device)
+            shape_index = wp.zeros((1, 16, 16), dtype=wp.uint32, device=device)
+            color = camera.allocate_image_color(1, 16, 16)
+            camera.update(
+                model.state(),
+                self._identity_transforms(1, device),
+                self._rays(16, 16, device=device),
+                color_image=color,
+                depth_image=depth,
+                normal_image=normal,
+                shape_index_image=shape_index,
+                render_config=SensorCamera.RenderConfig(
+                    render_mode=SensorCamera.RenderMode[mode], enable_shadows=True, path_samples_per_pixel=4
+                ),
+            )
+            outputs.append((depth.numpy(), normal.numpy(), shape_index.numpy(), color.numpy()))
+        raytrace, path, again = outputs
+        np.testing.assert_allclose(path[0], raytrace[0], atol=1.0e-3)
+        np.testing.assert_allclose(path[1], raytrace[1], atol=1.0e-3)
+        np.testing.assert_array_equal(path[2], raytrace[2])
+        self.assertFalse(np.array_equal(path[3], raytrace[3]))
+        np.testing.assert_array_equal(again[3], raytrace[3])
+
+    @staticmethod
+    def _emitter_scene(device: str, backend: str) -> tuple[newton.Model, SensorCamera]:
+        """A white diffuse floor facing the identity camera, lit only by a black sphere of radiance 10."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SensorCamera.register_custom_attributes(builder)
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -3.0), q=wp.quat_identity()))
+        builder.add_shape_box(
+            body, hx=4.0, hy=4.0, hz=0.1, color=(1.0, 1.0, 1.0), custom_attributes={"render:roughness": 1.0}
+        )
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(1.0, 0.0, -1.4), q=wp.quat_identity()))
+        builder.add_shape_sphere(
+            body, radius=0.4, color=(0.0, 0.0, 0.0), custom_attributes={"render:emissive_color": wp.vec3(10.0)}
+        )
+        model = builder.finalize(device=device)
+        if backend == "optix":
+            model.bvh_build_shapes(model.state(), backend="optix")
+        return model, SensorCamera(model, backend=backend)
+
+    def _render_emitter_scene(
+        self, device: str, backend: str, size: int = 16, views: int = 1, world_indices=None, color=None, **config
+    ) -> np.ndarray:
+        model, camera = self._emitter_scene(device, backend)
+        hdr = wp.zeros((views, size, size), dtype=wp.vec3f, device=device)
+        camera.update(
+            model.state(),
+            self._identity_transforms(views, device),
+            self._rays(size, size, device=device),
+            color_image=color if color is not None else camera.allocate_image_color(views, size, size),
+            hdr_color_image=hdr,
+            world_indices=world_indices,
+            render_config=SensorCamera.RenderConfig(
+                render_mode=SensorCamera.RenderMode.PATH_TRACE, enable_ambient_lighting=False, **config
+            ),
+        )
+        return hdr.numpy()
+
+    def test_path_trace_samples_emitters(self, device: str = "cpu", backend: str = "warp") -> None:
+        """Light from an emissive sphere matches its analytic irradiance, ``pi * L * sin^2 * cos``."""
+        radiance = self._render_emitter_scene(device, backend, path_samples_per_pixel=256, path_max_bounces=1)[0]
+        to_light = np.array([1.0, 0.0, 1.5])  # floor point under the camera to the sphere center
+        sin2 = 0.4**2 / to_light.dot(to_light)
+        cos_light = to_light[2] / np.linalg.norm(to_light)
+        # Diffuse (1 - 0.04) plus the GGX lobe at roughness 1, seen head-on: F * D * G / (4 cos) * pi.
+        specular = 0.04 * (2.0 * cos_light / (cos_light + 1.0)) / (4.0 * cos_light)
+        expected = 10.0 * sin2 * cos_light * (0.96 + specular)
+        np.testing.assert_allclose(radiance[7:9, 7:9].mean(axis=(0, 1)), [expected] * 3, rtol=0.03)
+
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
+    def test_path_trace_denoise(self) -> None:
+        """The denoiser cuts noise without changing brightness and leaves preserved views untouched."""
+        render = functools.partial(self._render_emitter_scene, "cuda:0", "warp", size=64)
+        reference = render(path_samples_per_pixel=256)[0]
+        noisy = render(path_samples_per_pixel=1)[0]
+        color = wp.full((2, 64, 64), 0x12345678, dtype=wp.uint32, device="cuda:0")
+        preserve = wp.array([0, int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE)], dtype=wp.int32, device="cuda:0")
+        denoised = render(views=2, world_indices=preserve, color=color, path_samples_per_pixel=1, path_denoise=True)[0]
+        floor = reference.max(axis=-1) < 1.0  # leave out the emitter itself
+
+        def error(image):
+            return np.sqrt(np.mean((image[floor] - reference[floor]) ** 2))
+
+        self.assertLess(error(denoised), 0.7 * error(noisy))
+        self.assertAlmostEqual(denoised[floor].mean(), reference[floor].mean(), delta=0.05 * reference[floor].mean())
+        self.assertTrue(np.all(color.numpy()[1] == 0x12345678))
+
+    def test_path_trace_fog(self) -> None:
+        """Fog dims a floor 2.9 m away by its transmittance and scatters a sun by its phase function."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -3.0), q=wp.quat_identity()))
+        builder.add_shape_box(body, hx=4.0, hy=4.0, hz=0.1)
+        model = builder.finalize(device="cpu")
+        camera = SensorCamera(model)
+        camera.set_ambient_light((0.5, 0.5, 0.5))
+        hdr = wp.zeros((1, 8, 8), dtype=wp.vec3f, device="cpu")
+        density, g = 0.2, -0.5
+        transmittance = np.exp(-density * 2.9)
+
+        def render(fog):
+            config = SensorCamera.RenderConfig(
+                render_mode=SensorCamera.RenderMode.PATH_TRACE,
+                path_samples_per_pixel=256,
+                path_fog_density=fog,
+                path_fog_anisotropy=g,
+            )
+            camera.update(
+                model.state(), self._identity_transforms(1), self._rays(8, 8), hdr_color_image=hdr, render_config=config
+            )
+            return hdr.numpy()[0, 3:5, 3:5].mean()
+
+        # Fog does not scatter ambient light, so it only dims the floor.
+        self.assertAlmostEqual(render(density) / render(0.0), transmittance, delta=0.03)
+        # A sun straight down, seen straight down: scattered by Henyey-Greenstein at cos = -1.
+        camera.create_default_light(direction=wp.vec3f(0.0, 0.0, -1.0))
+        phase = (1.0 - g * g) / (4.0 * np.pi * (1.0 + g * g + 2.0 * g) ** 1.5)
+        expected = transmittance * render(0.0) + (1.0 - transmittance) * np.pi * phase
+        self.assertAlmostEqual(render(density), expected, delta=0.03 * expected)
+
+    def test_path_trace_materials_import_from_usd(self) -> None:
+        """The bound UsdPreviewSurface's roughness, metallic and emissive color fill the render attributes."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+        sphere = UsdGeom.Sphere.Define(stage, "/World/Ball")
+        UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+        plain = UsdGeom.Cube.Define(stage, "/World/Plain")
+        UsdPhysics.CollisionAPI.Apply(plain.GetPrim())
+        material = UsdShade.Material.Define(stage, "/World/Gold")
+        shader = UsdShade.Shader.Define(stage, "/World/Gold/Surface")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.2)
+        shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(1.0)
+        shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(2.0, 1.0, 0.0))
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        UsdShade.MaterialBindingAPI.Apply(sphere.GetPrim()).Bind(material)
+
+        world = newton.ModelBuilder()
+        SensorCamera.register_custom_attributes(world)
+        world.add_usd(stage)
+        builder = newton.ModelBuilder()
+        SensorCamera.register_custom_attributes(builder)
+        builder.replicate(world, 2)
+        model = builder.finalize(device="cpu")
+
+        labels = model.shape_label
+        roughness = model.render.roughness.numpy()
+        metallic = model.render.metallic.numpy()
+        emissive = model.render.emissive_color.numpy()
+        balls = [i for i, label in enumerate(labels) if label.endswith("Ball")]
+        plains = [i for i, label in enumerate(labels) if label.endswith("Plain")]
+        self.assertEqual((len(balls), len(plains)), (2, 2))
+        np.testing.assert_allclose(roughness[balls], 0.2, atol=1.0e-6)
+        np.testing.assert_allclose(metallic[balls], 1.0)
+        np.testing.assert_allclose(emissive[balls], [[2.0, 1.0, 0.0]] * 2)
+        np.testing.assert_allclose(roughness[plains], 0.5)
+        np.testing.assert_allclose(metallic[plains], 0.0)
+        np.testing.assert_allclose(emissive[plains], 0.0)
+
 
 def _optix_variant(test):
     @requires("warp_optix")
@@ -2452,6 +2639,8 @@ for _name in (
     "test_fully_transparent_shape_does_not_occlude",
     "test_convex_hull_renders_like_its_mesh",
     "test_camera_inside_box_sees_its_walls",
+    "test_path_trace_keeps_first_hit_outputs",
+    "test_path_trace_samples_emitters",
 ):
     setattr(TestSensorCamera, f"{_name}_optix", _optix_variant(getattr(TestSensorCamera, _name)))
 
