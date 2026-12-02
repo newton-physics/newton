@@ -23,8 +23,8 @@ coupling between ``q`` and the other two rows. The friction and effort rows then
 bodies with the scaled Jacobian ``s J`` and on the joint dynamics with the compliance ``c^2 r``,
 which sum to ``d r / (d + r)``, the inverse of the combined body and joint inertia of the DoF.
 
-``s`` is always computed directly, since ``1 + c`` cancels when ``c`` tends to ``-1``, whereas
-``c = s - 1`` is exact in floating point.
+Both ``s`` and ``c`` are computed directly, since ``1 + c`` cancels when ``c`` tends to ``-1``
+and ``s - 1`` cancels when ``s`` tends to ``1``.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ __all__ = [
     "DecoupledJointDof",
     "DynamicJointDecoupling",
     "compute_body_share",
+    "compute_coupling_coef",
 ]
 
 
@@ -96,6 +97,17 @@ def compute_body_share(d: wp.float32, inv_m_j: wp.float32) -> wp.float32:
     return inv_m_j / (d + inv_m_j)
 
 
+@wp.func
+def compute_coupling_coef(d: wp.float32, inv_m_j: wp.float32) -> wp.float32:
+    """Coupling coefficient ``c = s - 1 = -d / (d + r)`` of a decoupled DoF.
+
+    Args:
+        d: Body-space Delassus diagonal ``J M^-1 J^T`` of the DoF.
+        inv_m_j: Compliance ``r`` of the joint dynamics row of the DoF.
+    """
+    return -d / (d + inv_m_j)
+
+
 ###
 # Kernels
 ###
@@ -105,14 +117,14 @@ def compute_body_share(d: wp.float32, inv_m_j: wp.float32) -> wp.float32:
 def _decouple_free_velocity(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
-    body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     # Outputs:
     v_f: wp.array[wp.float32],
 ):
     """Apply the change of variables to the free velocity of the friction and effort rows."""
     tid = wp.tid()
     dof = dofs[tid]
-    shift = (body_share[tid] - 1.0) * v_f[dof.dynamic_row]
+    shift = coupling_coef[tid] * v_f[dof.dynamic_row]
     if dof.friction_row >= 0:
         v_f[dof.friction_row] += shift
     if dof.effort_row >= 0:
@@ -160,7 +172,7 @@ def _decouple_warmstart_row(
 def _decouple_warmstart(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
-    body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     P: wp.array[wp.float32],
     # Outputs:
     x: wp.array[wp.float32],
@@ -170,7 +182,7 @@ def _decouple_warmstart(
     """Apply the change of variables to the preconditioned warm-start iterates of each DoF."""
     tid = wp.tid()
     dof = dofs[tid]
-    c = body_share[tid] - 1.0
+    c = coupling_coef[tid]
     _decouple_warmstart_row(dof.friction_row, dof.dynamic_row, c, P, x, y, z)
     _decouple_warmstart_row(dof.effort_row, dof.dynamic_row, c, P, x, y, z)
 
@@ -179,7 +191,7 @@ def _decouple_warmstart(
 def _decouple_solution(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
-    body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     P: wp.array[wp.float32],
     # Outputs:
     lambdas: wp.array[wp.float32],
@@ -188,7 +200,7 @@ def _decouple_solution(
     """Apply the change of variables to a preconditioned solution of the original rows of each DoF."""
     tid = wp.tid()
     dof = dofs[tid]
-    c = body_share[tid] - 1.0
+    c = coupling_coef[tid]
     _decouple_solution_row(dof.friction_row, dof.dynamic_row, c, P, lambdas, v_plus)
     _decouple_solution_row(dof.effort_row, dof.dynamic_row, c, P, lambdas, v_plus)
 
@@ -197,13 +209,13 @@ def _decouple_solution(
 def _rebase_solution(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
-    body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     # Inputs and outputs:
-    solution_body_share: wp.array[wp.float32],
+    solution_coupling_coef: wp.array[wp.float32],
     lambdas: wp.array[wp.float32],
     v_plus: wp.array[wp.float32],
 ):
-    """Express a solution in the variables of the current body share instead of those it was computed with.
+    """Express a solution in the variables of the current coupling coefficient instead of those it was computed with.
 
     The original impulses ``lambda_q = lambda_q' + c lambda_f`` and velocities ``v_f = v_f' - c v_q``
     are unchanged, so ``lambda_q'`` changes by ``(c_old - c_new) lambda_f`` and ``v_f'`` by
@@ -211,9 +223,9 @@ def _rebase_solution(
     """
     tid = wp.tid()
     dof = dofs[tid]
-    s_new = body_share[tid]
-    dc = solution_body_share[tid] - s_new  # c_old - c_new
-    solution_body_share[tid] = s_new
+    c_new = coupling_coef[tid]
+    dc = solution_coupling_coef[tid] - c_new
+    solution_coupling_coef[tid] = c_new
     lambda_sum = wp.float32(0.0)
     v_shift = -dc * v_plus[dof.dynamic_row]
     if dof.friction_row >= 0:
@@ -230,6 +242,7 @@ def _recouple_impulses(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
     body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     lambdas: wp.array[wp.float32],
     # Outputs:
     body_lambdas: wp.array[wp.float32],
@@ -248,7 +261,7 @@ def _recouple_impulses(
         lambda_e = lambdas[dof.effort_row]
         body_lambdas[dof.effort_row] = s * lambda_e
         lambda_sum += lambda_e
-    joint_lambdas[dof.dynamic_row] = lambdas[dof.dynamic_row] + (s - 1.0) * lambda_sum
+    joint_lambdas[dof.dynamic_row] = lambdas[dof.dynamic_row] + coupling_coef[tid] * lambda_sum
 
 
 @wp.kernel
@@ -261,8 +274,9 @@ def _compute_body_share_dense(
     D: wp.array2d[wp.float32],
     # Outputs:
     body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
 ):
-    """Compute the body share of each DoF from the dense body-space Delassus matrix."""
+    """Compute the body share and coupling coefficient of each DoF from the dense body-space Delassus matrix."""
     tid = wp.tid()
     dof = dofs[tid]
     ncts = dim[dof.wid]
@@ -271,7 +285,9 @@ def _compute_body_share_dense(
     # regularized, so it is the body-space term ``d`` of the DoF
     row = wp.where(dof.friction_row >= 0, dof.friction_row, dof.effort_row)
     d = D[dof.wid, ncts * (dof.dynamic_row - vio_w) + row - vio_w]
-    body_share[tid] = compute_body_share(d, inv_m_j[dof.dynamic_cts])
+    r = inv_m_j[dof.dynamic_cts]
+    body_share[tid] = compute_body_share(d, r)
+    coupling_coef[tid] = compute_coupling_coef(d, r)
 
 
 @wp.func
@@ -327,6 +343,7 @@ def _add_joint_terms_dense(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
     body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     inv_m_j: wp.array[wp.float32],
     inv_m_a: wp.array[wp.float32],
     dim: wp.array[wp.int32],
@@ -343,7 +360,7 @@ def _add_joint_terms_dense(
     row_f = dof.friction_row - vio_w
     row_e = dof.effort_row - vio_w
     s = body_share[tid]
-    c = s - 1.0
+    c = coupling_coef[tid]
     compliance = c * c * inv_m_j[dof.dynamic_cts]
     # The change of variables decouples the rows, so set the cancelling terms to exact zeros
     if dof.friction_row >= 0:
@@ -351,8 +368,9 @@ def _add_joint_terms_dense(
         D[dof.wid, ncts * row_q + row_f] = 0.0
         D[dof.wid, ncts * row_f + row_q] = 0.0
     if dof.effort_row >= 0:
-        # Undo the row scaling of the effort compliance, which the change of variables leaves unchanged
-        D[dof.wid, ncts * row_e + row_e] += compliance + (1.0 - s * s) * inv_m_a[dof.effort_cts]
+        # Undo the row scaling of the effort compliance, which the change of variables leaves unchanged,
+        # with ``1 - s^2 = -c (1 + s)``
+        D[dof.wid, ncts * row_e + row_e] += compliance - c * (1.0 + s) * inv_m_a[dof.effort_cts]
         D[dof.wid, ncts * row_q + row_e] = 0.0
         D[dof.wid, ncts * row_e + row_q] = 0.0
         if dof.friction_row >= 0:
@@ -369,7 +387,7 @@ class DynamicJointDecoupling:
     """
     Decouples joint friction and effort-limit rows from the joint dynamics rows of the same DoFs.
 
-    Holds the table of the decoupled DoFs and their body share ``s``, and applies the change
+    Holds the table of the decoupled DoFs, their body share ``s`` and coupling coefficient ``c``, and applies the change
     of variables described in the module docstring to the vectors of the dual problem. The
     Delassus operators apply it to their matrix or matrix-free products.
 
@@ -395,8 +413,12 @@ class DynamicJointDecoupling:
         self.body_share: wp.array[wp.float32] | None = None
         """Body share ``s`` of each decoupled DoF, updated whenever the dual problem is built."""
 
-        self.solution_body_share: wp.array[wp.float32] | None = None
-        """Body share of each decoupled DoF with which the solver's stored solution was computed,
+        self.coupling_coef: wp.array[wp.float32] | None = None
+        """Coupling coefficient ``c = s - 1`` of each decoupled DoF, computed as ``-d / (d + r)`` to keep
+        its precision when ``s`` is close to one, and updated with :attr:`body_share`."""
+
+        self.solution_coupling_coef: wp.array[wp.float32] | None = None
+        """Coupling coefficient of each decoupled DoF with which the solver's stored solution was computed,
         updated by :meth:`rebase_solution`."""
 
         # If a model is provided, finalize the allocations
@@ -419,7 +441,8 @@ class DynamicJointDecoupling:
         self._device = device if device is not None else model.device
         self.dofs = None
         self.body_share = None
-        self.solution_body_share = None
+        self.coupling_coef = None
+        self.solution_coupling_coef = None
 
         table = self._build_dof_table(model)
         if table is None:
@@ -428,7 +451,8 @@ class DynamicJointDecoupling:
         with wp.ScopedDevice(self._device):
             self.dofs = wp.array(table, dtype=DecoupledJointDof)
             self.body_share = wp.zeros(table.size, dtype=wp.float32)
-            self.solution_body_share = wp.zeros(table.size, dtype=wp.float32)
+            self.coupling_coef = wp.zeros(table.size, dtype=wp.float32)
+            self.solution_coupling_coef = wp.zeros(table.size, dtype=wp.float32)
 
     @staticmethod
     def _build_dof_table(model: ModelKamino) -> np.ndarray | None:
@@ -496,7 +520,7 @@ class DynamicJointDecoupling:
 
     def compute_body_share_dense(self, inv_m_j: wp.array, dim: wp.array, vio: wp.array, D: wp.array2d[wp.float32]):
         """
-        Updates the body share from a dense body-space Delassus matrix.
+        Updates the body share and coupling coefficient from a dense body-space Delassus matrix.
 
         Args:
             inv_m_j: Compliance of the joint dynamics rows.
@@ -507,7 +531,7 @@ class DynamicJointDecoupling:
             _compute_body_share_dense,
             dim=self.num_dofs,
             inputs=[self.dofs, inv_m_j, dim, vio, D],
-            outputs=[self.body_share],
+            outputs=[self.body_share, self.coupling_coef],
             device=self.device,
         )
 
@@ -554,7 +578,7 @@ class DynamicJointDecoupling:
         wp.launch(
             _add_joint_terms_dense,
             dim=self.num_dofs,
-            inputs=[self.dofs, self.body_share, inv_m_j, inv_m_a, dim, vio],
+            inputs=[self.dofs, self.body_share, self.coupling_coef, inv_m_j, inv_m_a, dim, vio],
             outputs=[D],
             device=self.device,
         )
@@ -569,7 +593,7 @@ class DynamicJointDecoupling:
         wp.launch(
             _decouple_free_velocity,
             dim=self.num_dofs,
-            inputs=[self.dofs, self.body_share],
+            inputs=[self.dofs, self.coupling_coef],
             outputs=[v_f],
             device=self.device,
         )
@@ -589,7 +613,7 @@ class DynamicJointDecoupling:
         wp.launch(
             _decouple_warmstart,
             dim=self.num_dofs,
-            inputs=[self.dofs, self.body_share, P],
+            inputs=[self.dofs, self.coupling_coef, P],
             outputs=[x, y, z],
             device=self.device,
         )
@@ -607,19 +631,19 @@ class DynamicJointDecoupling:
         wp.launch(
             _decouple_solution,
             dim=self.num_dofs,
-            inputs=[self.dofs, self.body_share, P],
+            inputs=[self.dofs, self.coupling_coef, P],
             outputs=[lambdas, v_plus],
             device=self.device,
         )
 
     def rebase_solution(self, lambdas: wp.array[wp.float32], v_plus: wp.array[wp.float32]):
         """
-        Expresses a stored solution in the variables of the current body share, e.g. to warm-start from it.
+        Expresses a stored solution in the variables of the current coupling coefficient, e.g. to warm-start from it.
 
-        The body share changes with the Jacobian, the body inertias and the joint compliance, and the
-        solution is in the variables of the body share it was computed with, which
-        :attr:`solution_body_share` records, see :meth:`record_solution_body_share`. Rebasing records
-        the current body share, so a second call has no effect.
+        The coupling coefficient changes with the Jacobian, the body inertias and the joint compliance, and
+        the solution is in the variables of the coupling coefficient it was computed with, which
+        :attr:`solution_coupling_coef` records, see :meth:`record_solution_coupling_coef`. Rebasing records
+        the current coupling coefficient, so a second call has no effect.
 
         Args:
             lambdas: Unpreconditioned constraint impulses of the solution, modified in place.
@@ -628,14 +652,14 @@ class DynamicJointDecoupling:
         wp.launch(
             _rebase_solution,
             dim=self.num_dofs,
-            inputs=[self.dofs, self.body_share],
-            outputs=[self.solution_body_share, lambdas, v_plus],
+            inputs=[self.dofs, self.coupling_coef],
+            outputs=[self.solution_coupling_coef, lambdas, v_plus],
             device=self.device,
         )
 
-    def record_solution_body_share(self):
-        """Records the current body share as the one of a solution that was just computed in its variables."""
-        wp.copy(self.solution_body_share, self.body_share)
+    def record_solution_coupling_coef(self):
+        """Records the current coupling coefficient as the one of a solution that was just computed in its variables."""
+        wp.copy(self.solution_coupling_coef, self.coupling_coef)
 
     def recouple_impulses(
         self,
@@ -661,7 +685,7 @@ class DynamicJointDecoupling:
         wp.launch(
             _recouple_impulses,
             dim=self.num_dofs,
-            inputs=[self.dofs, self.body_share, lambdas],
+            inputs=[self.dofs, self.body_share, self.coupling_coef, lambdas],
             outputs=[body_lambdas, joint_lambdas],
             device=self.device,
         )
