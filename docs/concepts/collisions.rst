@@ -1421,9 +1421,10 @@ distribution. An explicit ``cell_size`` selects the previous projected grid
 without the automatic depth-variation safeguard.
 
 Shapes on one body share a group only when their ``shape_material_*`` values
-and their per-shape custom attributes match;
-``BodyPairReductionConfig.material_attributes`` narrows
-the attributes that count. Call
+and their per-shape custom array attributes match. String attributes, such as
+``mujoco:shape_label``, split groups only when
+``BodyPairReductionConfig.material_attributes`` names them; a tuple there
+replaces the default with exactly the attributes it names. Call
 :meth:`~CollisionPipeline.refresh_body_pair_reduction_groups` after changing
 them or the local collider transforms or margins at runtime; this also refreshes
 the fixed coverage bounds, including shape margins.

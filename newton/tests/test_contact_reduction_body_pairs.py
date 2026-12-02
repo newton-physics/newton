@@ -1521,8 +1521,8 @@ class TestBodyPairReductionGrouping(unittest.TestCase):
     def test_material_attributes_select_the_split(self):
         """Split groups on exactly the per-shape attributes the config names.
 
-        ``None`` uses every per-shape custom attribute the model registers, so
-        the Steel torsion pad stays separate; an empty tuple merges it back into
+        ``None`` uses every per-shape custom array attribute the model registers,
+        so the Steel torsion pad stays separate; an empty tuple merges it back into
         the body's group; an unknown name is rejected.
         """
         model, state, pad = self._torsion_pad_model(0.05)
