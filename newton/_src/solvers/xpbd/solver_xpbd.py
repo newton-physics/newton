@@ -12,7 +12,7 @@ from ...sim.joint_mimic import has_supported_joint_mimics
 from ..contact_gather import sort_contact_sides_by_body
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
-from ..tendon_kernels import solve_tendon_material, update_tendon_attachments
+from ..tendon_kernels import solve_tendon_material
 from ..tendon_state import TendonStateMixin
 from . import kernels, restitution_kernels, tendon_kernels
 from .kernels import (
@@ -669,6 +669,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._update_tendon_guide_active(model, state_in.body_q)
                 self._prepare_tendon_route(model, state_in.body_q)
                 self._rebaseline_tendon_geometry(state_in.body_q)
+                self._snapshot_tendon_extension(state_in.body_q, state_in.body_qd, dt)
                 self.tendon_segment_lambda.zero_()
                 self._tendon_guide_spin_impulse.zero_()
                 self.tendon_segment_material_tension.zero_()
@@ -1016,40 +1017,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         body_q, body_qd = self._apply_body_deltas(model, state_in, state_out, body_deltas, dt)
 
                     if model.tendon_segment_count > 0:
-                        wp.launch(
-                            kernel=update_tendon_attachments,
-                            dim=model.tendon_segment_count,
-                            inputs=[
-                                body_q,
-                                model.tendon_start,
-                                self.tendon_guide_tendon,
-                                model.tendon_guide_body,
-                                model.tendon_guide_type,
-                                model.tendon_guide_flags,
-                                model.tendon_guide_radius,
-                                model.tendon_guide_orientation,
-                                model.tendon_guide_offset,
-                                model.tendon_guide_axis,
-                                self.tendon_segment_active,
-                                self.tendon_segment_active_guide_l,
-                                self.tendon_segment_active_guide_r,
-                                self.tendon_guide_active,
-                                self.tendon_guide_active_step,
-                                self.tendon_segment_attachment_l_local_step,
-                                self.tendon_segment_attachment_r_local_step,
-                                1,
-                            ],
-                            outputs=[
-                                self.tendon_segment_attachment_l,
-                                self.tendon_segment_attachment_r,
-                                self.tendon_segment_attachment_l_local,
-                                self.tendon_segment_attachment_r_local,
-                                self.tendon_segment_rolling_delta_l,
-                                self.tendon_segment_rolling_delta_r,
-                                self.tendon_segment_length,
-                            ],
-                            device=model.device,
-                        )
+                        self._update_tendon_attachments(model, body_q, 1)
 
                         self._update_tendon_cone_rows(model, body_q, False)
 
@@ -1072,6 +1040,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 self.tendon_segment_rest_length_step,
                                 self.tendon_segment_route_rest_length,
                                 self.tendon_segment_stretch,
+                                self._tendon_extension_start,
+                                self._tendon_other_rates,
                                 self.tendon_segment_damping_tension,
                                 self.tendon_segment_active,
                                 self.tendon_segment_active_guide_l,
@@ -1130,6 +1100,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 self.tendon_segment_attachment_r,
                                 self.tendon_segment_active_compliance,
                                 self.tendon_segment_active_damping,
+                                self._tendon_extension_start,
+                                self._tendon_other_rates,
                                 self.tendon_segment_lambda,
                                 self.tendon_segment_delta_lambda,
                                 self.tendon_segment_active,
@@ -1183,40 +1155,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             if model.tendon_segment_count > 0:
                 # The final tendon correction changes the accepted route after
                 # the last in-iteration geometry and tension evaluation.
-                wp.launch(
-                    kernel=update_tendon_attachments,
-                    dim=model.tendon_segment_count,
-                    inputs=[
-                        body_q,
-                        model.tendon_start,
-                        self.tendon_guide_tendon,
-                        model.tendon_guide_body,
-                        model.tendon_guide_type,
-                        model.tendon_guide_flags,
-                        model.tendon_guide_radius,
-                        model.tendon_guide_orientation,
-                        model.tendon_guide_offset,
-                        model.tendon_guide_axis,
-                        self.tendon_segment_active,
-                        self.tendon_segment_active_guide_l,
-                        self.tendon_segment_active_guide_r,
-                        self.tendon_guide_active,
-                        self.tendon_guide_active_step,
-                        self.tendon_segment_attachment_l_local_step,
-                        self.tendon_segment_attachment_r_local_step,
-                        1,
-                    ],
-                    outputs=[
-                        self.tendon_segment_attachment_l,
-                        self.tendon_segment_attachment_r,
-                        self.tendon_segment_attachment_l_local,
-                        self.tendon_segment_attachment_r_local,
-                        self.tendon_segment_rolling_delta_l,
-                        self.tendon_segment_rolling_delta_r,
-                        self.tendon_segment_length,
-                    ],
-                    device=model.device,
-                )
+                self._update_tendon_attachments(model, body_q, 1)
                 self._update_tendon_cone_rows(model, body_q, True)
                 wp.launch(
                     kernel=solve_tendon_material,
@@ -1237,6 +1176,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.tendon_segment_rest_length_step,
                         self.tendon_segment_route_rest_length,
                         self.tendon_segment_stretch,
+                        self._tendon_extension_start,
+                        self._tendon_other_rates,
                         self.tendon_segment_damping_tension,
                         self.tendon_segment_active,
                         self.tendon_segment_active_guide_l,
@@ -1285,9 +1226,12 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.tendon_segment_attachment_r,
                         self.tendon_segment_active_compliance,
                         self.tendon_segment_active_damping,
+                        self._tendon_extension_start,
+                        self._tendon_other_rates,
                         self.tendon_segment_active,
                         self.tendon_segment_active_guide_l,
                         self.tendon_segment_active_guide_r,
+                        dt,
                     ],
                     outputs=[self.tendon_segment_material_tension, self.tendon_segment_damping_tension],
                     device=model.device,

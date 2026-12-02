@@ -462,7 +462,6 @@ _MJW_BATCHED_MODEL_FIELDS = (
     "dof_solimp",
     "dof_solref",
     # "geom_matid",
-    "geom_solmix",
     "geom_solref",
     "geom_solimp",
     "geom_size",
@@ -527,6 +526,24 @@ _UPDATE_DATA_INTERVAL_DEPRECATION_MSG = (
     "Remove its use to adopt that behavior now."
 )
 
+
+def _max_contact_row_dofs(mj_model) -> int:
+    """Return an upper bound on the DOFs a contact between any two bodies involves."""
+    if mj_model.nv == 0:
+        return 0
+    chain_dofs = np.zeros(mj_model.nbody, dtype=np.int64)
+    # MuJoCo orders parents before children.
+    for body in range(1, mj_model.nbody):
+        chain_dofs[body] = chain_dofs[mj_model.body_parentid[body]] + mj_model.body_dofnum[body]
+    longest = np.sort(chain_dofs)[-2:].sum()
+    return int(min(longest, mj_model.nv))
+
+
+_GEOM_SOLMIX_DEPRECATION_MSG = (
+    "The mujoco:geom_solmix custom attribute is deprecated in Newton 1.9 and will be removed; "
+    "MuJoCo 4.1 removed per-geom solmix, so SolverMuJoCo ignores it and weights both geoms of an "
+    "equal-priority contact equally. Use mujoco:geom_priority to let one geom's parameters win."
+)
 _SEPARATE_WORLDS_DEPRECATION_MSG = (
     "SolverMuJoCo separate_worlds is deprecated in Newton 1.9 and will be removed; "
     "multi-world models always map each world to its own MuJoCo world. Remove its use. "
@@ -672,8 +689,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Per-world capacity-overflow bitmask of :class:`SolverMuJoCo.OverflowBits` for the latest step, shape ``(world_count + 1,)``.
 
         Entries follow the Newton world whose options each MuJoCo world uses. A single
-        MuJoCo world reports in entry ``0`` when world ``0`` owns bodies, also if it
-        simulates global bodies too, and otherwise in the final entry, for global world
+        MuJoCo world reports in entry ``0`` when world ``0`` owns bodies or flex particles,
+        also if it simulates global entities too, and otherwise in the final entry, for global world
         ``-1``, as in models built without :meth:`~newton.ModelBuilder.begin_world`.
         Separate MuJoCo worlds leave the final entry zero.
         """
@@ -4824,13 +4841,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 flags map ``RUN_TO_RUN`` to ``DeterminismType.ALL`` before
                 model-constant initialization. This requests the backend's
                 available deterministic operations, not an end-to-end guarantee.
-                MuJoCo Warp's contact and constraint sorting are still
-                unimplemented hooks; enabling their flags does not sort rows.
+                ``ALL`` includes MuJoCo Warp's canonical contact and constraint
+                row ordering, which also orders contacts converted from Newton.
                 With Newton contacts, separately enable deterministic ordering on
                 :class:`newton.CollisionPipeline`. Neither setting guarantees
                 bitwise equality across devices, batch sizes, or backend versions.
                 Native backends reject modes stronger than ``RUN_TO_RUN``.
-                See :ref:`mujoco-determinism` for downstream limitations.
+                Deterministic stepping is much slower and can exhaust device
+                memory for large models with many worlds; see
+                :ref:`mujoco-determinism` for its cost and downstream limitations.
             strict_capacity: If ``True``, raise a ``RuntimeError`` when the
                 Newton contact pipeline buffer *capacity*
                 (``contacts.rigid_contact_max``) exceeds MuJoCo Warp's buffer
@@ -6045,7 +6064,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             convert_newton_contacts_to_mjwarp_kernel,
             dim=(launch_dim,),
             inputs=[
-                self._mujoco.mjMINVAL,
                 state_in.body_q,
                 model.shape_body,
                 model.body_flags,
@@ -6055,7 +6073,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.body_invweight0,
                 self.mjw_model.geom_condim,
                 self.mjw_model.geom_priority,
-                self.mjw_model.geom_solmix,
                 self.mjw_model.geom_solref,
                 self.mjw_model.geom_solimp,
                 self.mjw_model.geom_friction,
@@ -6424,7 +6441,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             outputs=[
                 self.mjw_data.geom_xpos,
-                self.mjw_data.geom_xmat,
+                self.mjw_data.geom_xquat,
             ],
             device=self.model.device,
         )
@@ -6445,7 +6462,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             outputs=[
                 self.mjw_data.site_xpos,
-                self.mjw_data.site_xmat,
+                self.mjw_data.site_xquat,
             ],
             device=self.model.device,
         )
@@ -7259,7 +7276,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self.mjw_model.geom_bodyid,
                     mj_data.xpos,
                     mj_data.xquat,
-                    mj_data.njmax,
                     self._contact_tid_to_cid if preserve_geometry else None,
                     mj_data.xipos,
                 ],
@@ -7437,17 +7453,33 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 f"separate_worlds=False is only supported for single-world models; got world_count={model.world_count}."
             )
 
-        self._option_world = self._resolve_option_world(model, separate_worlds)
-
-        if not separate_worlds and self._option_world == 0:
-            # The single MuJoCo world uses world 0's gravity, which kinematic bodies ignore.
-            kinematic = (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) != 0
+        # Separate MuJoCo worlds map to Newton worlds by index. A single MuJoCo world simulates world 0 and
+        # global world -1, and uses world 0's options when that world owns entities.
+        self._option_world = 0
+        if not separate_worlds:
+            flex_particles = np.flatnonzero(self._flex_particles)
+            entity_world = np.concatenate((model.body_world.numpy(), particle_world[flex_particles]))
+            # Kinematic bodies and massless or inactive flex particles become static MuJoCo bodies.
+            entity_dynamic = np.concatenate(
+                (
+                    (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) == 0,
+                    (model.particle_mass.numpy()[flex_particles] > 0.0)
+                    & (model.particle_flags.numpy()[flex_particles] & int(ParticleFlags.ACTIVE) != 0),
+                )
+            )
+            self._option_world = 0 if np.any(entity_world == 0) else -1
             gravity = model.gravity.numpy()
-            if np.any((model.body_world.numpy() == -1) & ~kinematic) and not np.array_equal(gravity[0], gravity[-1]):
+            # A MuJoCo world has one gravity, so dynamic global entities must have world 0's.
+            if (
+                self._option_world == 0
+                and np.any(entity_world[entity_dynamic] == -1)
+                and not np.array_equal(gravity[0], gravity[-1])
+            ):
                 raise ValueError(
-                    "SolverMuJoCo simulates the bodies of global world -1 and world 0 in one MuJoCo world, which "
-                    f"has one gravity, but got {gravity[-1]} for global world -1 and {gravity[0]} for world 0. "
-                    "Set both to the same value, or move the dynamic global bodies into world 0."
+                    "SolverMuJoCo simulates the bodies and flex particles of global world -1 and world 0 in one "
+                    f"MuJoCo world, which has one gravity, but got {gravity[-1]} for global world -1 and "
+                    f"{gravity[0]} for world 0. Set both to the same value, or move the dynamic global bodies and "
+                    "flex particles into world 0."
                 )
 
         # Validate model compatibility with separate_worlds mode
@@ -7737,6 +7769,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         shape_priority = get_custom_attribute("geom_priority")
         shape_geom_solimp = get_custom_attribute("geom_solimp")
         shape_geom_solmix = get_custom_attribute("geom_solmix")
+        if shape_geom_solmix is not None and np.any(shape_geom_solmix != 1.0):
+            warnings.warn(_GEOM_SOLMIX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=3)
         shape_mjc_solref = get_custom_attribute("solref")
         shape_mjc_solref_mode = get_custom_attribute("solref_mode")
         joint_dof_limit_margin = get_custom_attribute("limit_margin")
@@ -8533,8 +8567,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     geom_params["priority"] = shape_priority[shape]
                 if shape_geom_solimp is not None:
                     geom_params["solimp"] = shape_geom_solimp[shape]
-                if shape_geom_solmix is not None:
-                    geom_params["solmix"] = shape_geom_solmix[shape]
                 geom_params["gap"] = float(shape_gap[shape])
                 geom_params["margin"] = float(shape_margin[shape])
 
@@ -9755,6 +9787,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.opt.deterministic = (
                     flags.NONE if self._deterministic == wp.DeterministicMode.NOT_GUARANTEED else flags.ALL
                 )
+                if not self._use_mujoco_contacts:
+                    # MuJoCo Warp bounds constraint rows by the geom pairs its own
+                    # filter allows and sizes deterministic buffers from that bound.
+                    # Newton contacts can join any two bodies.
+                    self.mjw_model.max_efc_J_rownnz = max(
+                        int(self.mjw_model.max_efc_J_rownnz), _max_contact_row_dofs(self.mj_model)
+                    )
             finally:
                 # MuJoCo Warp consumes only the compiled runtime policy. Keep
                 # the authoring policy on the CPU model for inspection and MJCF export.
@@ -10119,19 +10158,30 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         f"{initial_required_nnz} nonzeros."
                     )
             elif njmax_nnz is None and self.mjw_model.is_sparse:
-                from mujoco_warp._src.io import _default_nconmax, _default_njmax, _default_njmax_nnz
+                from mujoco_warp._src.io import (
+                    _calculate_max_contact_nnz,
+                    _default_nconmax,
+                    _default_njmax,
+                    _default_njmax_nnz,
+                )
 
+                default_njmax = njmax if njmax is not None else _default_njmax(self.mj_model, self.mj_data)
                 # MJWarp only counts friction that is nonzero at construction, but
                 # notify_model_changed() can enable it on any DOF or tendon later.
                 njmax_nnz = (
                     _default_njmax_nnz(
                         self.mj_model,
                         nconmax if nconmax is not None else _default_nconmax(self.mj_model, self.mj_data),
-                        njmax if njmax is not None else _default_njmax(self.mj_model, self.mj_data),
+                        default_njmax,
                     )
                     + self.mj_model.nv
                     + int(self.mj_model.ten_J_rownnz.sum())
                 )
+                if not self._use_mujoco_contacts:
+                    # MJWarp sizes contact rows for the geom pairs its own filter
+                    # allows; Newton contacts can join any two bodies.
+                    wider_rows = _max_contact_row_dofs(self.mj_model) - _calculate_max_contact_nnz(self.mj_model)
+                    njmax_nnz += default_njmax * max(0, wider_rows)
 
             if nvmax is not None:
                 if nvmax > self.mj_model.nv:
@@ -11319,10 +11369,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         world_count = self.mjc_geom_to_newton_shape.shape[0]
 
-        # Get custom attribute for geom_solimp and geom_solmix
+        # Get custom attribute for geom_solimp
         mujoco_attrs = getattr(self.model, "mujoco", None)
         shape_geom_solimp = getattr(mujoco_attrs, "geom_solimp", None) if mujoco_attrs is not None else None
-        shape_geom_solmix = getattr(mujoco_attrs, "geom_solmix", None) if mujoco_attrs is not None else None
         shape_mjc_solref = getattr(mujoco_attrs, "solref", None) if mujoco_attrs is not None else None
         shape_mjc_solref_mode = getattr(mujoco_attrs, "solref_mode", None) if mujoco_attrs is not None else None
 
@@ -11359,7 +11408,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.shape_material_mu_rolling,
                 self.model.shape_material_friction_mode,
                 shape_geom_solimp,
-                shape_geom_solmix,
                 shape_mjc_solref,
                 shape_mjc_solref_mode,
                 self.model.shape_margin,
@@ -11372,7 +11420,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.geom_pos,
                 self.mjw_model.geom_quat,
                 self.mjw_model.geom_solimp,
-                self.mjw_model.geom_solmix,
                 self.mjw_model.geom_gap,
                 self.mjw_model.geom_margin,
                 self.mjw_model.geom_aabb,
@@ -12134,19 +12181,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[self._actuator_dampratio],
                 device=self.model.device,
             )
-
-    @staticmethod
-    def _resolve_option_world(model: Model, separate_worlds: bool) -> int:
-        """Return the Newton world whose ``WORLD``-frequency options configure MuJoCo world 0.
-
-        Separate MuJoCo worlds map to Newton worlds by index. A single MuJoCo world
-        simulates world ``0`` and global entities, so it uses world ``0`` when that
-        world owns bodies and global world ``-1`` otherwise, such as in models built
-        without :meth:`~newton.ModelBuilder.begin_world`.
-        """
-        if separate_worlds or model.body_count == 0:
-            return 0
-        return 0 if bool(np.any(model.body_world.numpy() == 0)) else -1
 
     def _option_worlds(self, model: Model, separate_worlds: bool) -> np.ndarray:
         """Return the ``WORLD``-frequency entries MuJoCo reads, one per MuJoCo world."""

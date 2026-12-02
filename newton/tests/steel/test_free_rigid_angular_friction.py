@@ -1023,6 +1023,7 @@ def test_linear_row_builder_leaves_the_angular_rows(test, device):
         floats(sentinel, (1, 6)),
         floats(sentinel, (1, 6)),
         floats(sentinel, (1, 6)),
+        floats(sentinel, (1, 6)),
     ]
     wp.launch(
         build_mf_contact_rows,
@@ -1060,6 +1061,7 @@ def test_linear_row_builder_leaves_the_angular_rows(test, device):
             0,
             0.0,
             None,
+            floats(float("inf")),
         ],
         outputs=outputs,
         device=device,
