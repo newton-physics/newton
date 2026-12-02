@@ -91,6 +91,59 @@ def volume_roots(s: wp.vec3, multiplier: float, small_root: bool):
 
 
 @wp.func
+def _volume_multiplier_bracket(s: wp.vec3, product: float, small: bool):
+    """Bound the multiplier for the selected root of the smallest stretch."""
+    lower = float(0.0)
+    upper = float(0.0)
+    active = bool(False)
+    if product <= 1.0 and not small:
+        # At this upper bound every positive root is at least one.
+        upper = wp.max(1.0, 1.0 - s[2])
+        if s[1] > 0.0:
+            # r * (r - s[2]) is the multiplier for the smallest stretch r.
+            # Holding the two larger stretches fixed gives an upper bound on r.
+            target_min = 1.0 / (s[0] * s[1])
+            upper = wp.min(upper, target_min * wp.max(0.0, target_min - s[2]))
+        active = True
+    elif product > 1.0:
+        lower = -0.25 * s[2] * s[2]
+        end = volume_roots(s, lower, False)
+        end_product = end[0] * end[1] * end[2]
+        active = (not small and end_product <= 1.0) or (small and end_product >= 1.0)
+    return lower, upper, active
+
+
+@wp.func
+def _solve_volume_stretches(s: wp.vec3, lower: float, upper: float, small: bool):
+    """Solve the unit-product constraint with bracketed Newton iterations."""
+    roots = wp.vec3(0.0)
+    multiplier = 0.5 * (lower + upper)
+    for _iteration in range(12):
+        roots = volume_roots(s, multiplier, small)
+        volume_ratio = roots[0] * roots[1] * roots[2]
+        if wp.abs(volume_ratio - 1.0) <= 1.0e-7:
+            break
+        below = volume_ratio < 1.0
+        if below != small:
+            lower = multiplier
+        else:
+            upper = multiplier
+
+        # Solve log(det(diag(roots))) = 0 with a bracketed Newton step.
+        derivative = float(0.0)
+        for i in range(3):
+            derivative += 1.0 / (roots[i] * (2.0 * roots[i] - s[i]))
+        candidate_multiplier = multiplier - wp.log(volume_ratio) / derivative
+        if not wp.isfinite(candidate_multiplier) or candidate_multiplier <= lower or candidate_multiplier >= upper:
+            candidate_multiplier = 0.5 * (lower + upper)
+        if candidate_multiplier == multiplier:
+            break
+        multiplier = candidate_multiplier
+    roots[2] = 1.0 / (roots[0] * roots[1])
+    return roots
+
+
+@wp.func
 def project_tet_volume(F: wp.mat33, previous: wp.mat33):
     """Return the proper rotation and a feasible SL(3) target from the same SVD.
 
@@ -122,38 +175,10 @@ def project_tet_volume(F: wp.mat33, previous: wp.mat33):
             Q = candidate
             best = wp.ddot(residual, residual)
     for branch in range(2):
-        lower = float(0.0)
-        upper = float(0.0)
-        active = bool(False)
         small = branch == 1
-        if product <= 1.0 and branch == 0:
-            # At this upper bound every positive root is at least one.
-            upper = wp.max(1.0, 1.0 - s[2])
-            if s[1] > 0.0:
-                # r * (r - s[2]) is the multiplier for the smallest stretch r.
-                # Holding the two larger stretches fixed gives an upper bound on r.
-                target_min = 1.0 / (s[0] * s[1])
-                upper = wp.min(upper, target_min * wp.max(0.0, target_min - s[2]))
-            active = True
-        elif product > 1.0:
-            lower = -0.25 * s[2] * s[2]
-            end = volume_roots(s, lower, False)
-            end_product = end[0] * end[1] * end[2]
-            active = (branch == 0 and end_product <= 1.0) or (branch == 1 and end_product >= 1.0)
+        lower, upper, active = _volume_multiplier_bracket(s, product, small)
         if active:
-            roots = wp.vec3(0.0)
-            for _iteration in range(64):
-                middle = 0.5 * (lower + upper)
-                roots = volume_roots(s, middle, small)
-                volume_ratio = roots[0] * roots[1] * roots[2]
-                if wp.abs(volume_ratio - 1.0) <= 1.0e-7 or middle == lower or middle == upper:
-                    break
-                below = volume_ratio < 1.0
-                if below != small:
-                    lower = middle
-                else:
-                    upper = middle
-            roots[2] = 1.0 / (roots[0] * roots[1])
+            roots = _solve_volume_stretches(s, lower, upper, small)
             if product > 0.0 and product <= 1.0:
                 # Apply the increment to preserve large, nearly unchanged components.
                 candidate = F + U * wp.diag(roots - s) * wp.transpose(V)
