@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .actuator import Actuator
-from .batteries import BatteryBase, BatteryConstantResistance
 from .clamping import (
     ClampingBase,
     ClampingCurrentDuty,
@@ -25,6 +24,7 @@ from .input_processors import (
 )
 from .joint_space_response import JointSpaceResponse
 from .motor_dc import MotorDC
+from .power_supplies import PowerSupplyBase, PowerSupplyBattery, PowerSupplyDCSource
 from .space import DriveOutputSpace
 from .usd_parser import (
     ActuatorParsed,
@@ -37,8 +37,6 @@ from .usd_parser import (
 __all__ = [
     "Actuator",
     "ActuatorParsed",
-    "BatteryBase",
-    "BatteryConstantResistance",
     "ClampingBase",
     "ClampingCurrentDuty",
     "ClampingDCMotor",
@@ -57,6 +55,9 @@ __all__ = [
     "InputProcessorEncoder",
     "JointSpaceResponse",
     "MotorDC",
+    "PowerSupplyBase",
+    "PowerSupplyBattery",
+    "PowerSupplyDCSource",
     "SchemaNames",
     "parse_actuator_prim",
     "register_actuator_component",

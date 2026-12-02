@@ -28,8 +28,6 @@ construction.
 
    Actuator
    ActuatorParsed
-   BatteryBase
-   BatteryConstantResistance
    ClampingBase
    ClampingCurrentDuty
    ClampingDCMotor
@@ -48,6 +46,9 @@ construction.
    InputProcessorEncoder
    JointSpaceResponse
    MotorDC
+   PowerSupplyBase
+   PowerSupplyBattery
+   PowerSupplyDCSource
    SchemaNames
 
 .. rubric:: Functions
