@@ -714,7 +714,7 @@ class DriveNeuralGRU(DriveBase):
         self._grad_seed: wp.array2d[float] | None = None
         self._lin_params: wp.array2d[float] | None = None
 
-    def finalize(self, device: wp.Device, num_actuators: int) -> None:
+    def finalize(self, device: wp.Device, num_actuators: int, requires_grad: bool = False) -> None:
         """Create the Warp-NN layers and inference buffers once.
 
         Args:
