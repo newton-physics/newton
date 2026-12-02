@@ -141,6 +141,8 @@ class Example:
         self.cable_colors = wp.full(count, wp.vec3(CABLE_COLOR), dtype=wp.vec3)
 
         self.viewer.set_model(self.model)
+        # replicate() already spaces the worlds apart; a viewer offset would move only the rigid shapes.
+        self.viewer.set_world_offsets((0.0, 0.0, 0.0))
         self.viewer.set_camera(pos=wp.vec3(1.0, -1.0, 0.7), pitch=-25.0, yaw=135.0)
 
         self.graph = None
@@ -192,6 +194,8 @@ class Example:
         cable = slice(cloth * cloth, cloth * cloth + CABLE_SEGMENTS + 1)
         segment = np.linalg.norm(np.diff(q[:, cable], axis=1), axis=-1)
         np.testing.assert_allclose(segment, CABLE_LENGTH / CABLE_SEGMENTS, rtol=0.1)
+        # The viewer draws rigid shapes without an extra offset, aligned with the particles.
+        assert not np.any(self.viewer.world_offsets.numpy()), self.viewer.world_offsets
 
     @staticmethod
     def create_parser():
