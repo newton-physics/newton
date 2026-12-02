@@ -1514,6 +1514,116 @@ class TestViewerGLGetFrame(unittest.TestCase):
         finally:
             viewer.close()
 
+    def _render_edge_fraction(self, viewer, name, names):
+        """Render ``name`` alone and return the fraction of the frame the edge overlay changes."""
+        for other in names:
+            viewer.objects[other].hidden = other != name
+        frames = []
+        for draw_edges in (False, True):
+            viewer.renderer.draw_edges = draw_edges
+            for _ in range(2):
+                viewer.begin_frame(0.0)
+                viewer.end_frame()
+            frames.append(viewer.get_frame().numpy().astype(np.int16))
+        viewer.renderer.draw_edges = False
+        return np.mean(np.any(np.abs(frames[1] - frames[0]) > 2, axis=-1))
+
+    def test_clipped_mesh_keeps_its_small_triangles_and_their_edges(self):
+        """Clip only the huge triangles of a mesh and keep drawing the others with their edge overlay."""
+        viewer = _make_headless_viewer_gl_or_skip(self, width=200, height=150)
+
+        try:
+            _skip_on_software_renderer(self)
+            device = viewer.device
+            renderer = viewer.renderer
+            renderer.draw_sky = False
+            renderer.sky_upper = renderer.sky_lower = (0.0, 0.0, 0.0)
+            renderer.specular_scale = 0.0
+            renderer.spotlight_enabled = False
+            renderer.draw_shadows = False
+
+            # A 10 x 10 grid of 1 m cells, alone and with one triangle over 10 km behind the camera.
+            n = 11
+            x, y = np.meshgrid(np.arange(n) - 5.0, np.arange(n) - 5.0)
+            grid = np.stack((x.ravel(), y.ravel(), np.zeros(n * n)), axis=1)
+            cell = np.arange(n * n).reshape(n, n)[:-1, :-1].ravel()
+            cells = np.stack((cell, cell + 1, cell + n + 1, cell, cell + n + 1, cell + n), axis=1).reshape(-1, 3)
+            huge = np.array(((-1.0e6, -2.0e6, 0.0), (1.0e6, -2.0e6, 0.0), (0.0, -5.0e5, 0.0)))
+            for name, points, triangles in (
+                ("/test/grid", grid, cells),
+                (
+                    "/test/grid_and_huge",
+                    np.concatenate((grid, huge)),
+                    np.concatenate((cells, [(n * n, n * n + 1, n * n + 2)])),
+                ),
+            ):
+                viewer.log_mesh(
+                    name,
+                    wp.array(points, dtype=wp.vec3, device=device),
+                    wp.array(triangles.reshape(-1), dtype=wp.int32, device=device),
+                    wp.array([(0.0, 0.0, 1.0)] * len(points), dtype=wp.vec3, device=device),
+                    backface_culling=False,
+                )
+            viewer.set_camera(wp.vec3(6.0, -8.0, 7.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((0.0, 0.0, 0.0))
+
+            names = ("/test/grid", "/test/grid_and_huge")
+            fractions = {name: self._render_edge_fraction(viewer, name, names) for name in names}
+            clip = viewer.objects["/test/grid_and_huge"]._camera_clip
+            self.assertTrue(clip.active)
+            self.assertEqual(clip.num_kept_indices, cells.size)
+            # The ring boxes cut the one huge triangle into a few dozen pieces at most.
+            self.assertLess(clip.num_indices, 3 * 200)
+            self.assertGreater(fractions["/test/grid"], 0.05, "the grid shows no edges")
+            self.assertAlmostEqual(
+                fractions["/test/grid_and_huge"],
+                fractions["/test/grid"],
+                delta=0.05 * fractions["/test/grid"],
+                msg="clipping changed the edge overlay of the small triangles",
+            )
+        finally:
+            viewer.close()
+
+    def test_clipped_source_edges_are_drawn_like_small_mesh_edges(self):
+        """Draw a visible source edge of a huge triangle as fully as the same edge of a small mesh."""
+        viewer = _make_headless_viewer_gl_or_skip(self, width=200, height=150)
+
+        try:
+            _skip_on_software_renderer(self)
+            device = viewer.device
+            renderer = viewer.renderer
+            renderer.draw_sky = False
+            renderer.sky_upper = renderer.sky_lower = (0.0, 0.0, 0.0)
+            renderer.specular_scale = 0.0
+            renderer.spotlight_enabled = False
+            renderer.draw_shadows = False
+
+            # The shared diagonal of both quads passes through the view, and their borders lie beyond
+            # the far plane. Only the huge quad is clipped.
+            quad = np.array(((-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)))
+            names = ("/test/small", "/test/huge")
+            for name, size in zip(names, (2.0e3, 2.0e8), strict=True):
+                viewer.log_mesh(
+                    name,
+                    wp.array(quad * size, dtype=wp.vec3, device=device),
+                    wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32, device=device),
+                    wp.array([(0.0, 0.0, 1.0)] * 4, dtype=wp.vec3, device=device),
+                    backface_culling=False,
+                )
+            viewer.set_camera(wp.vec3(-1.0, -6.0, 3.0), pitch=0.0, yaw=0.0)
+            viewer.camera.look_at((0.0, 0.0, 0.0))
+
+            fractions = {name: self._render_edge_fraction(viewer, name, names) for name in names}
+            self.assertTrue(viewer.objects["/test/huge"]._camera_clip.active)
+            self.assertGreater(fractions["/test/small"], 0.002, "the small quad's diagonal is not visible")
+            self.assertGreater(
+                fractions["/test/huge"],
+                0.9 * fractions["/test/small"],
+                "the clipped diagonal is broken up, as when the lines z-fight with the surface",
+            )
+        finally:
+            viewer.close()
+
     def test_camera_clip_follows_instance_and_mesh_updates(self):
         """Track instance transforms through ineligible frames and skip read-backs of small animated meshes."""
         viewer = _make_headless_viewer_gl_or_skip(self, width=64, height=48)
@@ -2066,28 +2176,6 @@ class TestCameraClip(unittest.TestCase):
         self.assertEqual(vertices.shape, (0, 8))
         self.assertEqual(len(indices), 0)
         self.assertEqual(len(lines), 0)
-
-    def test_clip_copies_triangles_inside_the_box(self):
-        """Copy triangles inside the box unchanged with all their edges, next to clipped ones."""
-        small = np.array(
-            [
-                (1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.2, 0.3),
-                (2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.4, 0.3),
-                (1.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.2, 0.5),
-            ]
-        )
-        vertices = np.concatenate((self.vertices * (2.0e8, 2.0e8, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0), small))
-        triangles = np.concatenate((self.triangles, [(4, 5, 6)]))
-        clipped, indices, lines = opengl._clip_triangles_to_box(
-            vertices, triangles, np.eye(4), np.array((-10.0, -10.0, -10.0)), np.array((10.0, 10.0, 10.0))
-        )
-
-        np.testing.assert_allclose(clipped[:3], small)
-        np.testing.assert_array_equal(indices[:3], (0, 1, 2))
-        np.testing.assert_array_equal(lines[:6], (0, 1, 1, 2, 2, 0))
-        # The huge triangles still clip to the box, and only their shared diagonal is a source edge.
-        self.assertEqual(len(indices), 3 + 4 * 3)
-        self.assertEqual(len(lines), 6 + 2 * 2)
 
     def test_clip_boxes_cover_the_reach_in_growing_rings(self):
         """Cover the reach with a small box at the camera and rings of larger boxes around it."""
