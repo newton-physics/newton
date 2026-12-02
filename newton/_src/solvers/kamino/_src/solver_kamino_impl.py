@@ -23,6 +23,7 @@ from ...solver import SolverBase
 from ..solver_kamino import SolverKamino
 from .core.bodies import update_body_inertias, update_body_wrenches
 from .core.control import ControlKamino
+from .core.conversions import gather_joint_multipliers, scatter_joint_multipliers
 from .core.data import DataKamino
 from .core.joints import JointCorrectionMode
 from .core.model import ModelKamino
@@ -289,7 +290,7 @@ class SolverKaminoImpl(SolverBase):
                 solver=None if uses_lox or uses_dense_scc else linear_solver_type,
                 solver_kwargs=None if uses_lox or uses_dense_scc else linear_solver_kwargs,
                 sparse=self._config.sparse_dynamics,
-                decouple_joint_dynamics=self._config.dynamics_solver == "padmm",
+                decouple_joint_dynamics=self._config.dynamics_solver in ("padmm", "scc"),
             )
 
         # Allocate the impulses that act on the bodies, and the impulses of the original rows,
@@ -932,9 +933,7 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(self._data.joints.q_j_p, state_in.q_j_p)
         wp.copy(self._data.joints.dq_j, state_in.dq_j)
         wp.copy(self._data.joints.lambda_kin_j, state_in.lambda_kin_j)
-        wp.copy(self._data.joints.lambda_dyn_j, state_in.lambda_dyn_j)
-        wp.copy(self._data.joints.lambda_f_j, state_in.lambda_f_j)
-        wp.copy(self._data.joints.lambda_tau_j, state_in.lambda_tau_j)
+        gather_joint_multipliers(self._model, state_in, self._data.joints)
         # Alias read-only control inputs
         self._data.joints.tau_j = control_in.tau_j
         self._data.joints.q_j_ref = control_in.q_j_ref
@@ -955,9 +954,7 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(state_out.q_j_p, self._data.joints.q_j_p)
         wp.copy(state_out.dq_j, self._data.joints.dq_j)
         wp.copy(state_out.lambda_kin_j, self._data.joints.lambda_kin_j)
-        wp.copy(state_out.lambda_dyn_j, self._data.joints.lambda_dyn_j)
-        wp.copy(state_out.lambda_f_j, self._data.joints.lambda_f_j)
-        wp.copy(state_out.lambda_tau_j, self._data.joints.lambda_tau_j)
+        scatter_joint_multipliers(self._model, self._data.joints, state_out)
 
     ###
     # Internals - Reset Operations

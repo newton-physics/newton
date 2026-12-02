@@ -383,6 +383,14 @@ collision pipeline (see `Collision pipeline`_ below).
 Joint-limit stiffness and damping
 ---------------------------------
 
+Revolute, prismatic, and D6 axes use MuJoCo's soft joint-limit constraints.
+Equal finite lower and upper limits constrain the coordinate to the specified
+value with the stiffness and damping described below. Newton temporarily
+widens the range for compilation and restores the exact authored limits for
+simulation. At construction, reversed limits in any world raise a
+``ValueError`` identifying the Newton joint, axis, and limit values. Loop
+joints are excluded because MuJoCo does not use their limits.
+
 :attr:`~newton.Model.joint_limit_ke` and
 :attr:`~newton.Model.joint_limit_kd` are force-space gains (for example,
 ``N·m/rad`` and ``N·m·s/rad`` for revolute joints). MuJoCo converts
@@ -455,12 +463,12 @@ values. The MuJoCo CPU backend keeps the host arrays synchronized.
 
 .. note::
 
-   ``SolverMuJoCo(..., save_to_mjcf=path)`` is not a fully semantic
-   round-trip for ``SOLREF_MODE_FORCE_SPACE`` joints. MJCF only stores
-   ``solreflimit``; it has no field for "use Newton force-space
-   scaling with these gains". The exporter therefore only writes
-   ``solreflimit`` for ``SOLREF_MODE_RAW`` joints (where the authored
-   value carries the full intent). ``joint_limit_ke`` /
+   ``SolverMuJoCo(..., save_to_mjcf=path)`` warns and retains a narrow range for
+   equal joint limits. For ``SOLREF_MODE_FORCE_SPACE`` joints, it is not a
+   fully semantic round-trip: MJCF only stores ``solreflimit``; it has no
+   field for "use Newton force-space scaling with these gains". The exporter
+   therefore only writes ``solreflimit`` for ``SOLREF_MODE_RAW`` joints
+   (where the authored value carries the full intent). ``joint_limit_ke`` /
    ``joint_limit_kd`` from the original ``SOLREF_MODE_FORCE_SPACE`` /
    ``SOLREF_MODE_MJCF_DEFAULT`` joints will not be preserved; reapply
    them on the rebuilt model if you need those force-space gains.
@@ -615,8 +623,19 @@ Newton's per-DOF :attr:`~newton.Model.joint_target_mode` creates MuJoCo general 
        :attr:`~newton.JointTargetMode.EFFORT`
      - No MuJoCo actuator created.
 
-:attr:`~newton.Model.joint_effort_limit` is forwarded as ``actfrcrange`` on the joint
-(prismatic, revolute, and D6) or as ``forcerange`` on the actuator (ball).
+:attr:`~newton.Model.joint_effort_limit` clamps the total actuator force via
+``actfrcrange`` on prismatic, revolute, and D6 joints. A zero limit suppresses
+actuator force; at construction, negative limits on non-loop joints in any
+world raise a ``ValueError`` naming the joint and value. Actuators are retained
+so that changing the effort limit and calling
+:meth:`~newton.solvers.SolverMuJoCo.notify_model_changed`
+with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES` can enable them again.
+MJCF cannot represent a zero joint actuator-force range, so ``save_to_mjcf``
+raises an actionable error when such a joint has an actuator; omit that option
+to simulate it. Joints without actuators can be exported with the unused clamp
+disabled. :attr:`~newton.Control.joint_f` bypasses the actuator force clamp.
+
+For ball joints, effort limits are forwarded as ``forcerange`` on each actuator.
 
 For MJCF position-only drives with ``dampratio`` and the default joint-target
 control mapping, solver construction resolves damping using each world's
@@ -1294,11 +1313,12 @@ MuJoCo solver parameters follow a three-level resolution priority:
 Per-world options use the ``WORLD`` layout, shape ``(world_count + 1,)``,
 whose final entry belongs to global world ``-1`` (see :ref:`Per-world attributes`).
 Separate MuJoCo worlds read the entry of their Newton world. A single MuJoCo world
-reads world ``0`` when that world owns bodies and the global entry otherwise, as in
-models built without :meth:`~newton.ModelBuilder.begin_world`, where importers store
-options in the global entry. :attr:`~newton.Model.gravity` follows the same rule;
-a MuJoCo world has one gravity, so dynamic global bodies that share it with world ``0``
-bodies must have the same gravity, or construction raises :class:`ValueError`.
+reads world ``0`` when that world owns bodies or flex particles and the global entry
+otherwise, as in models built without :meth:`~newton.ModelBuilder.begin_world`, where
+importers store options in the global entry. :attr:`~newton.Model.gravity` follows the same rule;
+a MuJoCo world has one gravity, so dynamic global bodies and flex particles that share it
+with world ``0`` bodies or flex particles must have the same gravity, or construction raises
+:class:`ValueError`.
 Later changes to either gravity entry or to a body's kinematic flag are not checked;
 such a MuJoCo world follows world ``0``.
 
@@ -1479,7 +1499,10 @@ is the body of
 :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`
 itself.
 See :doc:`/concepts/custom_attributes` for how Newton's
-custom-attribute system works in general.
+custom-attribute system works in general. Source body and shape provenance
+is also recorded in ``model.mujoco.body_label`` and ``model.mujoco.shape_label``
+(unsanitized MJCF ``name`` attributes for bodies, geoms, and sites, or ``""``
+when unnamed; USD prim paths for USD imports).
 
 **Direct mapping to Newton built-ins.** Some MuJoCo-specific
 attributes are mapped onto Newton's built-in properties during import

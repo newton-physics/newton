@@ -89,6 +89,7 @@ from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
+from ..utils.deprecation import warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -174,6 +175,27 @@ def _as_quat(value: Quat) -> wp.quat:
     return value if isinstance(value, wp.quat) else wp.quat(*value)
 
 
+def _group_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Group the rows that hold equal values in every column.
+
+    Args:
+        *columns: One-dimensional arrays of equal length, one entry per row.
+
+    Returns:
+        The index of the first row of each group, shape [group_count], and the
+        group of each row, shape [row_count].
+    """
+    order = np.lexsort(columns)
+    starts_group = np.zeros(len(order), dtype=bool)
+    starts_group[:1] = True
+    for column in columns:
+        sorted_column = column[order]
+        starts_group[1:] |= sorted_column[1:] != sorted_column[:-1]
+    groups = np.empty(len(order), dtype=np.intp)
+    groups[order] = np.cumsum(starts_group) - 1
+    return order[starts_group], groups
+
+
 def _validate_opacity(value: Any, value_name: str) -> float:
     """Return a finite display opacity in [0, 1]."""
     opacity = float(value)
@@ -231,7 +253,16 @@ _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
-    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; use input_processor_args instead."
+    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; "
+    "use ModelBuilder.add_actuator(input_processors=[(InputProcessorDelay, {'delay_steps': ...})]) instead."
+)
+_ACTUATOR_ENTRY_DEPRECATION_MSG = (
+    "ModelBuilder.ActuatorEntry is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
+)
+_ACTUATOR_ENTRIES_DEPRECATION_MSG = (
+    "ModelBuilder.actuator_entries is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
 )
 _ADD_MUSCLE_DEPRECATION_MSG = (
     "ModelBuilder.add_muscle() is deprecated in Newton 1.9 and will be removed in a future release. "
@@ -1004,7 +1035,7 @@ class ModelBuilder:
         )
 
     @dataclass
-    class BatteryEntry:
+    class _BatteryEntry:
         """Stores accumulated specs for the batteries of one battery class."""
 
         battery_class: type  # BatteryBase subclass (e.g. BatteryConstantResistance)
@@ -1013,7 +1044,7 @@ class ModelBuilder:
         world: list[int] = field(default_factory=list)  # Per-battery world
 
     @dataclass(init=False)
-    class ActuatorEntry:
+    class _ActuatorEntry:
         """Stores accumulated specs for one group of compatible composed actuators.
 
         Each element in ``indices`` is a single DOF index.  The entry key is
@@ -1058,6 +1089,7 @@ class ModelBuilder:
             motor_class: type | None = None,
             motor_shared_kwargs: dict | None = None,
             motor_args: list[dict[str, Any]] | None = None,
+            _internal: bool = False,
         ):
             """Initialize an actuator entry.
 
@@ -1070,7 +1102,11 @@ class ModelBuilder:
                     arrays, as returned by :meth:`ModelBuilder.add_actuator`.
                     Entries built by hand without it get no per-actuator
                     arrays.
+                _internal: Whether the builder creates the entry; any
+                    other caller gets a deprecation warning.
             """
+            if not _internal:
+                warn_deprecation(_ACTUATOR_ENTRY_DEPRECATION_MSG)
             self.drive_class = drive_class
             self.clamping_classes = clamping_classes
             self.clamping_shared_kwargs = clamping_shared_kwargs
@@ -1088,7 +1124,7 @@ class ModelBuilder:
             self.motor_args = motor_args if motor_args is not None else []
             if delay_args is _ACTUATOR_ENTRY_DELAY_ARGS_UNSET:
                 return
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             if not delay_args:
                 return
             from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
@@ -1109,7 +1145,7 @@ class ModelBuilder:
             .. deprecated:: 1.9
                 Use :attr:`input_processor_args` instead.
             """
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             slot = self._delay_slot()
             if slot is None:
                 return []
@@ -1119,7 +1155,7 @@ class ModelBuilder:
         def delay_args(self, value: list[dict[str, Any]]) -> None:
             from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
 
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             value = [dict(delay) for delay in value]
             if not self.input_processor_args:
                 self.input_processor_args = [[] for _ in value]
@@ -1146,6 +1182,24 @@ class ModelBuilder:
                 if issubclass(proc_class, InputProcessorDelay):
                     return i
             return None
+
+    ActuatorEntry = _ActuatorEntry
+
+    @property
+    def actuator_entries(self) -> dict[tuple, Any]:
+        """Deprecated actuator entries of the builder.
+
+        .. deprecated:: 1.9
+            Add actuators with :meth:`add_actuator` and read them from
+            :attr:`Model.actuators <newton.Model.actuators>` instead.
+        """
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        return self._actuator_entries
+
+    @actuator_entries.setter
+    def actuator_entries(self, value: dict[tuple, Any]) -> None:
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        self._actuator_entries = value
 
     @dataclass
     class BvhConfig:
@@ -1714,14 +1768,14 @@ class ModelBuilder:
         default: Any = None
         """Default value for the attribute. If None, the default value is determined based on the dtype."""
 
-        update_flags: int | None = field(default=None, kw_only=True)
+        notify_flags: int | None = field(default=None, kw_only=True)
         """:class:`~newton.ModelFlags` announcing an edit of a model-assigned attribute in a finalized
         :class:`~newton.Model`, to pass to :meth:`~newton.solvers.SolverBase.notify_model_changed`, or
         ``None`` when no flag covers it, for example because solvers read the attribute only at
         construction. :attr:`ModelFlags.NONE <newton.ModelFlags.NONE>` declares that solvers read the
         attribute at every step. Only attributes assigned to :attr:`Model.AttributeAssignment.MODEL`
         declare it. Solvers set it for the custom attributes they register.
-        :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>` returns it.
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns it.
 
         A redeclaration of the attribute without flags, for example from an imported asset, is
         compatible with the declared flags and keeps them; two different non-``None`` flags conflict."""
@@ -2849,11 +2903,9 @@ class ModelBuilder:
         self._placement_filled_attribute_keys: set[str] = set()
         """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
-        # Actuator entries (accumulated during add_actuator calls)
-        # Key is (drive_class, delay is not None, clamping_key, drive_shared_key) to group compatible actuators
-        self.actuator_entries: dict[tuple, ModelBuilder.ActuatorEntry] = {}
+        self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
         """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
-        self.battery_entries: dict[type, ModelBuilder.BatteryEntry] = {}
+        self._battery_entries: dict[type, ModelBuilder._BatteryEntry] = {}
         """Battery entry groups accumulated from :meth:`add_battery`, keyed by battery class."""
 
         # Equality constraints are canonical MuJoCo custom attributes and must be available
@@ -2999,18 +3051,18 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
-            # A declaration without update flags is compatible with any flags.
+            # A declaration without notify flags is compatible with any flags.
             and (
-                existing.update_flags is None
-                or incoming.update_flags is None
-                or existing.update_flags == incoming.update_flags
+                existing.notify_flags is None
+                or incoming.notify_flags is None
+                or existing.notify_flags == incoming.notify_flags
             )
         )
 
-    def _adopt_custom_attribute_update_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
-        """Keep the update flags of a matching redeclaration when ``existing`` declares none."""
-        if existing.update_flags is None and incoming.update_flags is not None:
-            existing.update_flags = incoming.update_flags
+    def _adopt_custom_attribute_notify_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
+        """Keep the notify flags of a matching redeclaration when ``existing`` declares none."""
+        if existing.notify_flags is None and incoming.notify_flags is not None:
+            existing.notify_flags = incoming.notify_flags
             self._custom_schema_epoch += 1
 
     @staticmethod
@@ -3039,7 +3091,7 @@ class ModelBuilder:
             ValueError: If the attribute key already exists with incompatible specification,
                 if the attribute uses a custom string frequency that hasn't been registered,
                 if the attribute uses a contact frequency (reserved for solver observables),
-                if it declares ``update_flags`` without being assigned to the model,
+                if it declares ``notify_flags`` without being assigned to the model,
                 or if ``usd_attribute_name`` is ``"*"`` without a ``usd_value_transformer``.
 
         Example:
@@ -3073,15 +3125,15 @@ class ModelBuilder:
             raise ValueError(
                 "Contact frequencies are only supported by SolverBase.Observables, not builder custom attributes."
             )
-        if attribute.update_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
-            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare update flags")
+        if attribute.notify_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
+            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare notify flags")
         key = attribute.key
 
         existing = self.custom_attributes.get(key)
         if existing:
             if not self._custom_attribute_specs_match(existing, attribute):
                 raise ValueError(f"Custom attribute '{key}' already exists with incompatible spec")
-            self._adopt_custom_attribute_update_flags(existing, attribute)
+            self._adopt_custom_attribute_notify_flags(existing, attribute)
             self._index_custom_world_reference_attribute(existing)
             return
 
@@ -3716,7 +3768,7 @@ class ModelBuilder:
                 take a joint index or a joint label; ``None`` selects the
                 actuated joint.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
-                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "vin": 12.0})``.
+                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
             **kwargs: Per-DOF drive parameters (e.g. ``kp``, ``kd``).
 
         Returns:
@@ -3858,9 +3910,9 @@ class ModelBuilder:
         motor_key = (motor_class, tuple(sorted((k, _make_hashable(v)) for k, v in motor_shared.items())))
         entry_key = (drive_class, input_processor_key, clamping_key, drive_shared_key, motor_key)
 
-        entry = self.actuator_entries.setdefault(
+        entry = self._actuator_entries.setdefault(
             entry_key,
-            ModelBuilder.ActuatorEntry(
+            ModelBuilder._ActuatorEntry(
                 drive_class=drive_class,
                 clamping_classes=clamping_classes,
                 clamping_shared_kwargs=clamping_shared_kwargs,
@@ -3874,6 +3926,7 @@ class ModelBuilder:
                 input_processor_args=[],
                 motor_class=motor_class,
                 motor_shared_kwargs=motor_shared,
+                _internal=True,
             ),
         )
 
@@ -3920,7 +3973,7 @@ class ModelBuilder:
         with_battery = self._actuators_with_battery()
         rows = {
             row: (dof, entry.motor_args[i] if entry.motor_args else {})
-            for entry in self.actuator_entries.values()
+            for entry in self._actuator_entries.values()
             for i, (row, dof) in enumerate(zip(entry.actuator_indices, entry.indices, strict=False))
         }
         for actuator in actuators:
@@ -3938,7 +3991,7 @@ class ModelBuilder:
                 )
             if actuator in with_battery:
                 raise ValueError(f"add_battery: actuator {actuator} already draws from a battery")
-        entry = self.battery_entries.setdefault(battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class))
+        entry = self._battery_entries.setdefault(battery_class, ModelBuilder._BatteryEntry(battery_class=battery_class))
         entry.args.append(args)
         entry.actuators.append(actuators)
         entry.world.append(self.current_world)
@@ -3947,7 +4000,7 @@ class ModelBuilder:
         """Return the actuators that draw from a battery added with :meth:`add_battery`."""
         return {
             actuator
-            for entry in self.battery_entries.values()
+            for entry in self._battery_entries.values()
             for actuators in entry.actuators
             for actuator in actuators
         }
@@ -4804,8 +4857,8 @@ class ModelBuilder:
         self.joint_constraint_count += copy_count * counts["joint_constraint"]
 
         custom_attributes = self._prepare_builder_custom_attributes(builder)
-        has_actuators = bool(builder.actuator_entries)
-        has_batteries = bool(builder.battery_entries)
+        has_actuators = bool(builder._actuator_entries)
+        has_batteries = bool(builder._battery_entries)
         # Transformers can observe actuators and batteries merged by earlier copies.
         needs_ordered_merge = (has_actuators or has_batteries) and any(
             attr.values and attr.reference_value_transformer is not None for attr in custom_attributes.values()
@@ -5053,7 +5106,7 @@ class ModelBuilder:
             if merged is not None:
                 if not self._custom_attribute_specs_match(merged, attr):
                     raise ValueError(f"Custom attribute '{full_key}' already exists with incompatible spec")
-                self._adopt_custom_attribute_update_flags(merged, attr)
+                self._adopt_custom_attribute_notify_flags(merged, attr)
                 if not self._custom_attribute_defaults_match(merged.default, attr.default):
                     raise ValueError(
                         f"Custom attribute '{full_key}' default mismatch when merging builders: "
@@ -6830,9 +6883,9 @@ class ModelBuilder:
             self._add_custom_attribute_model_finalizer(key, finalizer)
 
     def _merge_builder_batteries(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
-        for battery_class, sub_entry in builder.battery_entries.items():
-            entry = self.battery_entries.setdefault(
-                battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class)
+        for battery_class, sub_entry in builder._battery_entries.items():
+            entry = self._battery_entries.setdefault(
+                battery_class, ModelBuilder._BatteryEntry(battery_class=battery_class)
             )
             entry.args.extend(sub_entry.args)
             entry.actuators.extend([idx + actuator_offset for idx in actuators] for actuators in sub_entry.actuators)
@@ -6845,10 +6898,10 @@ class ModelBuilder:
         joint_coord_offset: int,
         actuator_offset: int,
     ) -> None:
-        for entry_key, sub_entry in builder.actuator_entries.items():
-            entry = self.actuator_entries.setdefault(
+        for entry_key, sub_entry in builder._actuator_entries.items():
+            entry = self._actuator_entries.setdefault(
                 entry_key,
-                ModelBuilder.ActuatorEntry(
+                ModelBuilder._ActuatorEntry(
                     drive_class=sub_entry.drive_class,
                     clamping_classes=sub_entry.clamping_classes,
                     clamping_shared_kwargs=sub_entry.clamping_shared_kwargs,
@@ -6862,6 +6915,7 @@ class ModelBuilder:
                     input_processor_args=[],
                     motor_class=sub_entry.motor_class,
                     motor_shared_kwargs=sub_entry.motor_shared_kwargs,
+                    _internal=True,
                 ),
             )
             entry.indices.extend(idx + joint_dof_offset for idx in sub_entry.indices)
@@ -7209,7 +7263,7 @@ class ModelBuilder:
             _validate_variant_builder(self, variant)
         variant_set = _snapshot_variants(variants, labels, self._shape_row_attributes())
         rows = _plan_variant_rows(variant_set, initial, self.body_label[body])
-        # Merge the declarations into copies, so the variants' own declarations keep their update flags.
+        # Merge the declarations into copies, so the variants' own declarations keep their notify flags.
         declarations: dict[str, ModelBuilder.CustomAttribute] = {}
         for row in rows:
             for candidate in row.candidates:
@@ -7222,8 +7276,8 @@ class ModelBuilder:
                             f"Variant shape custom attribute '{key}' is declared differently than in this "
                             "builder or another variant."
                         )
-                    if merged.update_flags is None:
-                        merged.update_flags = declaration.update_flags
+                    if merged.notify_flags is None:
+                        merged.notify_flags = declaration.notify_flags
         # Declare every variant's attributes now, so later declarations are checked against them and
         # finalize() declares nothing. This also adopts flags for attributes declared without them.
         for declaration in declarations.values():
@@ -8035,7 +8089,9 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance joints are currently only supported in :class:`newton.solvers.SolverXPBD`.
+        .. note:: Distance limits are currently enforced only by :class:`newton.solvers.SolverXPBD` and,
+            on a joint that roots its articulation with ``enable_joint_limits=True``,
+            :class:`newton.solvers.SolverSteel`.
 
         """
 
@@ -8632,8 +8688,8 @@ class ModelBuilder:
 
         Raises:
             ValueError: If an index is invalid, either joint type is unsupported,
-                the joint dimensions differ, the
-                joints belong to different worlds or articulations, the
+                a D6 joint has more than three angular axes, the joint dimensions
+                differ, the joints belong to different worlds or articulations, the
                 coefficients are not finite, or the relationship creates a mimic
                 chain.
         """
@@ -8660,6 +8716,15 @@ class ModelBuilder:
                 f"Mimic followers and references only support {supported_types} joints. "
                 f"Follower joint {joint} has type {self.joint_type[joint].name}; "
                 f"reference joint {reference_joint} has type {self.joint_type[reference_joint].name}."
+            )
+
+        follower_angular_count = self.joint_dof_dim[joint][1]
+        reference_angular_count = self.joint_dof_dim[reference_joint][1]
+        if max(follower_angular_count, reference_angular_count) > 3:
+            raise ValueError(
+                "Mimic D6 joints support at most 3 angular axes; "
+                f"follower joint {joint} has {follower_angular_count}, "
+                f"reference joint {reference_joint} has {reference_angular_count}."
             )
 
         follower_dimensions = self.joint_type[joint].dof_count(sum(self.joint_dof_dim[joint]))
@@ -10192,11 +10257,12 @@ class ModelBuilder:
             # -(d/||n||) * (n/||n||), so the signed offset along the normalized normal is -d/||n||.
             normal = np.array(plane[:3])
             norm = np.linalg.norm(normal)
-            normal /= norm
+            normal = normal / norm
             d_normalized = plane[3] / norm
             pos = -d_normalized * normal
-            # compute rotation from local +Z axis to plane normal
-            rot = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal))
+            # compute rotation from local +Z axis to plane normal; eps=0 special-cases only an exactly
+            # anti-parallel (-Z) normal, for which wp.quat_between_vectors returns the identity
+            rot = quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal), 0.0)
             xform = wp.transform(pos, rot)
         if cfg is None:
             cfg = self.default_shape_cfg
@@ -15456,34 +15522,9 @@ class ModelBuilder:
                     f"expected {self.joint_count}, found {len(joint_space_start)}."
                 )
 
-            # Initialize world_space_start with zeros
-            world_space_start.clear()
-            world_space_start.extend([0] * (self.world_count + 2))
-
-            # Extend joint_space_start with total count to enable computing per-world counts
-            joint_space_start_ext = copy.copy(joint_space_start)
-            joint_space_start_ext.append(space_count)
-
-            # Count global entities at the front of the entity_world array
-            front_global_space_count = 0
-            for j, w in enumerate(self.joint_world):
-                if w == -1:
-                    front_global_space_count += joint_space_start_ext[j + 1] - joint_space_start_ext[j]
-                else:
-                    break
-
-            # Compute per-world cumulative joint space counts to initialize world_space_start
-            for j, w in enumerate(self.joint_world):
-                if w >= 0:
-                    world_space_start[w + 1] += joint_space_start_ext[j + 1] - joint_space_start_ext[j]
-
-            # Convert per-world counts to cumulative start indices
-            world_space_start[0] += front_global_space_count
-            for w in range(self.world_count):
-                world_space_start[w + 1] += world_space_start[w]
-
-            # Add total (i.e. final) entity counts to the per-world start indices
-            world_space_start[-1] = space_count
+            # Joints are ordered by world, so the coordinates of a world start at its first joint
+            joint_space_start_ext = np.array([*joint_space_start, space_count], dtype=np.int64)
+            world_space_start[:] = joint_space_start_ext[self.joint_world_start].tolist()
 
         # Check that all world offset indices are cumulative and match counts
         for world_start_array, space_start_array, total_count, name in world_joint_space_start_arrays:
@@ -16424,17 +16465,31 @@ class ModelBuilder:
                 ((shape_type_arr == GeoType.MESH) | (shape_type_arr == GeoType.CONVEX_MESH))
                 & ((shape_flags_arr & (ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)) != 0)
             )
-            for shape_idx in collidable_mesh_indices.tolist():
-                geo = generated_shape_sources[shape_idx]
-                if isinstance(geo, Mesh):
-                    geo_hash = hash(geo)
-                    mesh_properties = mesh_properties_by_geo_hash.get(geo_hash)
-                    if mesh_properties is None:
-                        mesh_properties = int(MeshProperties.WATERTIGHT) if geo.is_watertight else 0
-                        mesh_properties_by_geo_hash[geo_hash] = mesh_properties
-                    if shape_type_arr[shape_idx] == GeoType.MESH and geo.enable_surface_velocity:
-                        mesh_properties |= int(MeshProperties.SURFACE_VELOCITY)
-                    shape_mesh_properties[shape_idx] = mesh_properties
+            if len(collidable_mesh_indices) > 0:
+                # Shapes with the same source and type have the same properties, so resolve them
+                # once per such group. A mesh without duplicate vertices is also the source of its
+                # convex hulls, which never take the surface velocity bit.
+                group_first, shape_group = _group_rows(
+                    np.fromiter(
+                        map(id, map(generated_shape_sources.__getitem__, collidable_mesh_indices.tolist())),
+                        dtype=np.uintp,
+                        count=len(collidable_mesh_indices),
+                    ),
+                    shape_type_arr[collidable_mesh_indices],
+                )
+                group_mesh_properties = np.zeros(len(group_first), dtype=np.int32)
+                for group, shape_idx in enumerate(collidable_mesh_indices[group_first].tolist()):
+                    geo = generated_shape_sources[shape_idx]
+                    if isinstance(geo, Mesh):
+                        geo_hash = hash(geo)
+                        mesh_properties = mesh_properties_by_geo_hash.get(geo_hash)
+                        if mesh_properties is None:
+                            mesh_properties = int(MeshProperties.WATERTIGHT) if geo.is_watertight else 0
+                            mesh_properties_by_geo_hash[geo_hash] = mesh_properties
+                        if shape_type_arr[shape_idx] == GeoType.MESH and geo.enable_surface_velocity:
+                            mesh_properties |= int(MeshProperties.SURFACE_VELOCITY)
+                        group_mesh_properties[group] = mesh_properties
+                shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
             m.shape_source_ptr = wp.array(geo_sources, dtype=wp.uint64)
@@ -16578,9 +16633,6 @@ class ModelBuilder:
 
             voxel_budget = NUM_VOXEL_DEPTH_SLOTS
 
-            # Cache per unique (shape_type, id(shape_src), scale) for source-dependent shapes
-            shape_aabb_cache = {}
-
             if n_shapes == 0:
                 local_aabb_lower = np.empty((0, 3), dtype=np.float32)
                 local_aabb_upper = np.empty((0, 3), dtype=np.float32)
@@ -16588,128 +16640,72 @@ class ModelBuilder:
                 voxel_resolution = np.empty((0, 3), dtype=np.int32)
             else:
                 scale_clean = np.ascontiguousarray(shape_scale_arr, dtype=np.float32) + np.float32(0.0)
-                src_dependent_mask = (
-                    (shape_type_arr == GeoType.MESH)
-                    | (shape_type_arr == GeoType.CONVEX_MESH)
-                    | (shape_type_arr == GeoType.HFIELD)
+                # Shapes with the same type, source, and scale have the same bounds, so compute
+                # them once per such group. Compare scales by their bits, so that the grouping is exact.
+                scale_bits = scale_clean.view(np.uint32)
+                group_first, shape_group = _group_rows(
+                    shape_type_arr,
+                    np.fromiter(map(id, self.shape_source), dtype=np.uintp, count=n_shapes),
+                    scale_bits[:, 0],
+                    scale_bits[:, 1],
+                    scale_bits[:, 2],
                 )
-                primitive_indices = np.flatnonzero(~src_dependent_mask)
-                local_interior_point = np.zeros((n_shapes, 3), dtype=np.float32)
-
-                if len(primitive_indices) > 0:
-                    prim_types = (
-                        shape_type_arr if len(primitive_indices) == n_shapes else shape_type_arr[primitive_indices]
-                    )
-                    prim_scales = scale_clean if len(primitive_indices) == n_shapes else scale_clean[primitive_indices]
-                    key_buf = np.empty((len(primitive_indices), 4), dtype=np.uint32)
-                    key_buf[:, 0] = prim_types.view(np.uint32)
-                    key_buf[:, 1:] = prim_scales.view(np.uint32)
-                    key_16 = key_buf.view(np.dtype((np.void, 16))).ravel()
-                    _, first_idx, inv_idx = np.unique(key_16, return_index=True, return_inverse=True)
-                    n_uniq = len(first_idx)
-                    uniq_lo = np.empty((n_uniq, 3), dtype=np.float32)
-                    uniq_hi = np.empty((n_uniq, 3), dtype=np.float32)
-                    uniq_vox = np.ones((n_uniq, 3), dtype=np.int32)
-                    for u_i, p_idx in enumerate(first_idx.tolist()):
-                        st = int(prim_types[p_idx])
-                        sx = float(prim_scales[p_idx, 0])
-                        sy = float(prim_scales[p_idx, 1])
-                        sz = float(prim_scales[p_idx, 2])
-                        if st in (GeoType.ELLIPSOID, GeoType.BOX):
-                            lo64 = np.array([-sx, -sy, -sz])
-                            hi64 = np.array([sx, sy, sz])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.SPHERE:
-                            lo64 = np.array([-sx, -sx, -sx])
-                            hi64 = np.array([sx, sx, sx])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CAPSULE:
-                            lo64 = np.array([-sx, -sx, -sy - sx])
-                            hi64 = np.array([sx, sx, sy + sx])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CYLINDER:
-                            radial_extent = sx
-                            if sz > 0.0:
-                                radial_extent += (sy * sy) / (sz + np.sqrt(sz * sz - sy * sy))
-                            lo64 = np.array([-radial_extent, -radial_extent, -sy])
-                            hi64 = np.array([radial_extent, radial_extent, sy])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CONE:
-                            lo64 = np.array([-sx, -sx, -sy])
-                            hi64 = np.array([sx, sx, sy])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        else:
-                            lo64 = np.array([-1.0, -1.0, -1.0])
-                            hi64 = np.array([1.0, 1.0, 1.0])
-                            nx, ny, nz = 1, 1, 1
-                        uniq_lo[u_i] = lo64
-                        uniq_hi[u_i] = hi64
-                        uniq_vox[u_i] = (nx, ny, nz)
-
-                    if len(primitive_indices) == n_shapes:
-                        local_aabb_lower = uniq_lo[inv_idx]
-                        local_aabb_upper = uniq_hi[inv_idx]
-                        voxel_resolution = uniq_vox[inv_idx]
-                    else:
-                        local_aabb_lower = np.full((n_shapes, 3), -1.0, dtype=np.float32)
-                        local_aabb_upper = np.ones((n_shapes, 3), dtype=np.float32)
-                        voxel_resolution = np.ones((n_shapes, 3), dtype=np.int32)
-                        local_aabb_lower[primitive_indices] = uniq_lo[inv_idx]
-                        local_aabb_upper[primitive_indices] = uniq_hi[inv_idx]
-                        voxel_resolution[primitive_indices] = uniq_vox[inv_idx]
-                else:
-                    local_aabb_lower = np.full((n_shapes, 3), -1.0, dtype=np.float32)
-                    local_aabb_upper = np.ones((n_shapes, 3), dtype=np.float32)
-                    voxel_resolution = np.ones((n_shapes, 3), dtype=np.int32)
-
-                src_dependent_indices = np.flatnonzero(src_dependent_mask)
-                for s_idx in src_dependent_indices.tolist():
-                    shape_src = self.shape_source[s_idx]
-                    if shape_src is None:
-                        continue
+                # Groups of any other type, and of shapes without a source, keep these defaults.
+                group_aabb_lower = np.full((len(group_first), 3), -1.0, dtype=np.float32)
+                group_aabb_upper = np.ones((len(group_first), 3), dtype=np.float32)
+                group_interior_point = np.zeros((len(group_first), 3), dtype=np.float32)
+                group_voxel_resolution = np.ones((len(group_first), 3), dtype=np.int32)
+                for group, s_idx in enumerate(group_first.tolist()):
                     st = int(shape_type_arr[s_idx])
-                    sc_tuple = (
-                        float(scale_clean[s_idx, 0]),
-                        float(scale_clean[s_idx, 1]),
-                        float(scale_clean[s_idx, 2]),
-                    )
-                    cache_key = (st, id(shape_src), sc_tuple)
-                    cached_aabb = shape_aabb_cache.get(cache_key)
-                    if cached_aabb is None:
-                        interior_pt = np.zeros(3, dtype=np.float32)
-                        sc_np = np.array(sc_tuple)
-                        if st == GeoType.MESH:
-                            vertices = shape_src.vertices
-                            lo64 = vertices.min(axis=0) * sc_np
-                            hi64 = vertices.max(axis=0) * sc_np
-                            aabb_lo = np.minimum(lo64, hi64)
-                            aabb_hi = np.maximum(lo64, hi64)
-                        elif st == GeoType.CONVEX_MESH:
-                            lo64 = shape_src.vertices.min(axis=0) * sc_np
-                            hi64 = shape_src.vertices.max(axis=0) * sc_np
-                            centroid = _convex_hull_interior_point(shape_src.vertices, shape_src.indices)
-                            interior_pt = (centroid * sc_np).astype(np.float32)
-                            aabb_lo = np.minimum(lo64, hi64)
-                            aabb_hi = np.maximum(lo64, hi64)
-                        else:
-                            hx = abs(shape_src.hx * sc_tuple[0])
-                            hy = abs(shape_src.hy * sc_tuple[1])
-                            z_lo = shape_src.min_z * sc_tuple[2]
-                            z_hi = shape_src.max_z * sc_tuple[2]
+                    shape_src = self.shape_source[s_idx]
+                    sx = float(scale_clean[s_idx, 0])
+                    sy = float(scale_clean[s_idx, 1])
+                    sz = float(scale_clean[s_idx, 2])
+                    if st in (GeoType.ELLIPSOID, GeoType.BOX):
+                        aabb_hi = np.array([sx, sy, sz])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.SPHERE:
+                        aabb_hi = np.array([sx, sx, sx])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CAPSULE:
+                        aabb_hi = np.array([sx, sx, sy + sx])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CYLINDER:
+                        radial_extent = sx
+                        if sz > 0.0:
+                            radial_extent += (sy * sy) / (sz + np.sqrt(sz * sz - sy * sy))
+                        aabb_hi = np.array([radial_extent, radial_extent, sy])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CONE:
+                        aabb_hi = np.array([sx, sx, sy])
+                        aabb_lo = -aabb_hi
+                    elif st in (GeoType.MESH, GeoType.CONVEX_MESH, GeoType.HFIELD) and shape_src is not None:
+                        if st == GeoType.HFIELD:
+                            hx = abs(shape_src.hx * sx)
+                            hy = abs(shape_src.hy * sy)
+                            z_lo = shape_src.min_z * sz
+                            z_hi = shape_src.max_z * sz
                             aabb_lo = np.array([-hx, -hy, min(z_lo, z_hi)])
                             aabb_hi = np.array([hx, hy, max(z_lo, z_hi)])
-                        nx, ny, nz = compute_voxel_resolution_from_aabb(aabb_lo, aabb_hi, voxel_budget)
-                        cached_aabb = (
-                            aabb_lo.astype(np.float32),
-                            aabb_hi.astype(np.float32),
-                            interior_pt,
-                            (nx, ny, nz),
-                        )
-                        shape_aabb_cache[cache_key] = cached_aabb
-                    local_aabb_lower[s_idx] = cached_aabb[0]
-                    local_aabb_upper[s_idx] = cached_aabb[1]
-                    local_interior_point[s_idx] = cached_aabb[2]
-                    voxel_resolution[s_idx] = cached_aabb[3]
+                        else:
+                            sc_np = np.array([sx, sy, sz])
+                            vertex_lo, vertex_hi = shape_src._get_local_bounds()
+                            lo64 = vertex_lo * sc_np
+                            hi64 = vertex_hi * sc_np
+                            aabb_lo = np.minimum(lo64, hi64)
+                            aabb_hi = np.maximum(lo64, hi64)
+                            if st == GeoType.CONVEX_MESH:
+                                centroid = _convex_hull_interior_point(shape_src.vertices, shape_src.indices)
+                                group_interior_point[group] = centroid * sc_np
+                    else:
+                        continue
+                    group_aabb_lower[group] = aabb_lo
+                    group_aabb_upper[group] = aabb_hi
+                    group_voxel_resolution[group] = compute_voxel_resolution_from_aabb(aabb_lo, aabb_hi, voxel_budget)
+                local_aabb_lower = group_aabb_lower[shape_group]
+                local_aabb_upper = group_aabb_upper[shape_group]
+                local_interior_point = group_interior_point[shape_group]
+                voxel_resolution = group_voxel_resolution[shape_group]
 
             m.shape_collision_aabb_lower = wp.array(local_aabb_lower, dtype=wp.vec3, device=device)
             m.shape_collision_aabb_upper = wp.array(local_aabb_upper, dtype=wp.vec3, device=device)
@@ -17646,10 +17642,11 @@ class ModelBuilder:
             # Create actuators from accumulated entries
             from ..actuators.actuator import Actuator  # noqa: PLC0415
             from ..actuators.clamping.clamping_current_duty import ClampingCurrentDuty  # noqa: PLC0415
+            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
 
             m.actuators = []
             with_battery = self._actuators_with_battery()
-            for entry in self.actuator_entries.values():
+            for entry in self._actuator_entries.values():
                 indices = self._build_index_array(entry.indices, device)
 
                 pos_indices_arg = None
@@ -17672,10 +17669,15 @@ class ModelBuilder:
                             index_arrays[key] = self._build_index_array(
                                 [args.pop(key) for args in proc_args_per_actuator], device
                             )
+                    proc_kwargs = dict(shared_kw)
+                    if issubclass(proc_class, InputProcessorDelay):
+                        proc_kwargs["max_delay"] = max(
+                            max(args.pop("max_delay", 1), args["delay_steps"]) for args in proc_args_per_actuator
+                        )
                     proc_arrays = self._stack_args_to_arrays(
                         proc_args_per_actuator, device=device, requires_grad=requires_grad, default_dtype=wp.int32
                     )
-                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **shared_kw))
+                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **proc_kwargs))
 
                 motor_obj = None
                 if entry.motor_class is not None:
@@ -17727,7 +17729,7 @@ class ModelBuilder:
                 m.actuators.append(actuator)
 
             m.batteries = []
-            for entry in self.battery_entries.values():
+            for entry in self._battery_entries.values():
                 actuator_counts = [len(actuators) for actuators in entry.actuators]
                 m.batteries.append(
                     entry.battery_class(
@@ -17817,8 +17819,8 @@ class ModelBuilder:
             # Also covers attributes finalized by their own callback.
             for key, custom_attr in self.custom_attributes.items():
                 spec = m.attribute_specs.get(key)
-                if spec is not None and custom_attr.update_flags is not None:
-                    m._set_attribute_spec(key, replace(spec, update_flags=custom_attr.update_flags))
+                if spec is not None and custom_attr.notify_flags is not None:
+                    m._set_attribute_spec(key, replace(spec, notify_flags=custom_attr.notify_flags))
 
             self._finalize_custom_frequency_metadata(m, device)
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)

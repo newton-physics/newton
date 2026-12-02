@@ -961,6 +961,158 @@ def _trilinear(corners: vec8f, tx: float, ty: float, tz: float) -> float:
 
 
 @wp.func
+def texture_sdf_segment_bounds(sdf: TextureSDFData, a: wp.vec3, b: wp.vec3, constant_axes: wp.vec3) -> wp.vec3:
+    """Enclose the software-interpolated SDF over the segment ``[a, b]``.
+
+    A trilinear field attains its extrema over an axis-aligned box at the box
+    corners. The segment's bounding box is intersected with every fine cell it
+    touches (at most two per axis), and each cell is evaluated with its own
+    interpolation, including coarse fallback and quantization. Values are never
+    interpolated across sparse-grid seams.
+
+    For quantized textures the enclosure bounds the interpolation of decoded
+    texels, while :func:`texture_sample_sdf` decodes the interpolated texel.
+    The two can differ by float32 rounding of the decode, a few ulps of the
+    texture's value range, so a sampled value can lie that far outside the
+    enclosure.
+
+    Args:
+        sdf: Texture SDF data.
+        a: Segment start in the SDF's local frame [m].
+        b: Segment end in the SDF's local frame [m].
+        constant_axes: Nonzero entries mark coordinates that are exactly equal
+            along the segment, so their cell-boundary guard can be omitted.
+
+    Returns:
+        ``(lower, upper, state)``. ``state`` is 1 for a valid enclosure, 0 when
+        the segment leaves the SDF domain or reads a non-finite value, and 2
+        when the segment spans too many cells and must be subdivided.
+    """
+    # Check the endpoints themselves: min and max drop a NaN coordinate.
+    if not wp.isfinite(a) or not wp.isfinite(b):
+        return wp.vec3(0.0, 0.0, 0.0)
+    lower = wp.min(a, b)
+    upper = wp.max(a, b)
+    if wp.min(lower - sdf.sdf_box_lower) < 0.0 or wp.min(sdf.sdf_box_upper - upper) < 0.0:
+        return wp.vec3(0.0, 0.0, 0.0)
+    fl = wp.cw_mul(lower - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    fu = wp.cw_mul(upper - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    # Include both sides of cell boundaries, including float32 coordinate rounding.
+    guard_size = 4.0e-7 * wp.max(1.0, wp.max(wp.max(wp.abs(fl)), wp.max(wp.abs(fu))))
+    guard = wp.vec3(guard_size)
+    for axis in range(3):
+        if constant_axes[axis] != 0.0:
+            guard[axis] = 0.0
+    il = wp.vec3i(
+        int(wp.floor(fl[0] - guard[0])),
+        int(wp.floor(fl[1] - guard[1])),
+        int(wp.floor(fl[2] - guard[2])),
+    )
+    iu = wp.vec3i(
+        int(wp.floor(fu[0] + guard[0])),
+        int(wp.floor(fu[1] + guard[1])),
+        int(wp.floor(fu[2] + guard[2])),
+    )
+    if iu[0] - il[0] > 1 or iu[1] - il[1] > 1 or iu[2] - il[2] > 1:
+        return wp.vec3(0.0, 0.0, 2.0)
+    low = float(1.0e30)
+    high = float(-1.0e30)
+    magnitude = float(0.0)
+    for z in range(il[2], iu[2] + 1):
+        for y in range(il[1], iu[1] + 1):
+            for x in range(il[0], iu[0] + 1):
+                center = wp.vec3(float(x) + 0.5, float(y) + 0.5, float(z) + 0.5)
+                loc = _locate_cell(sdf, center)
+                corners, tx, ty, tz, scale = _read_cell_corners(sdf, center)
+                # The lookup clamps cells at the texture domain endpoints.
+                center = wp.vec3(float(loc.ix) + loc.tx, float(loc.iy) + loc.ty, float(loc.iz) + loc.tz)
+                cell = wp.vec3(float(loc.ix), float(loc.iy), float(loc.iz))
+                left = wp.max(fl - guard, cell)
+                right = wp.min(fu + guard, cell + wp.vec3(1.0))
+                left = wp.min(wp.max(left, cell), cell + wp.vec3(1.0))
+                right = wp.min(wp.max(right, cell), cell + wp.vec3(1.0))
+                for j in range(8):
+                    q = wp.vec3(left[0], left[1], left[2])
+                    if j & 1:
+                        q[0] = right[0]
+                    if j & 2:
+                        q[1] = right[1]
+                    if j & 4:
+                        q[2] = right[2]
+                    weights = wp.vec3(tx, ty, tz) + (q - center) * scale
+                    value = _trilinear(corners, weights[0], weights[1], weights[2])
+                    if not wp.isfinite(value) or not wp.isfinite(corners[j]):
+                        return wp.vec3(0.0, 0.0, 0.0)
+                    low = wp.min(low, value)
+                    high = wp.max(high, value)
+                    magnitude = wp.max(magnitude, wp.abs(corners[j]))
+    # Float32 software interpolation is not directed interval arithmetic, so
+    # widen the enclosure to cover its rounding.
+    padding = magnitude * 2.0e-6 + 1.0e-12
+    return wp.vec3(low - padding, high + padding, 1.0)
+
+
+@wp.func
+def texture_sdf_segment_monotonicity(sdf: TextureSDFData, a: wp.vec3, b: wp.vec3) -> int:
+    """Prove the sign of the SDF's derivative along ``[a, b]`` inside one cell.
+
+    The directional derivative of a trilinear field is multi-affine, so its
+    extrema over a box occur at the box corners. The proof never extends across
+    a sparse-grid seam.
+
+    Args:
+        sdf: Texture SDF data.
+        a: Segment start in the SDF's local frame [m].
+        b: Segment end in the SDF's local frame [m].
+
+    Returns:
+        1 if the SDF strictly increases from ``a`` to ``b``, -1 if it strictly
+        decreases, and 0 if the sign is unknown or the segment spans more than
+        one cell.
+    """
+    fa = wp.cw_mul(a - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    fb = wp.cw_mul(b - sdf.sdf_box_lower, sdf.inv_sdf_dx)
+    lower = wp.min(fa, fb)
+    upper = wp.max(fa, fb)
+    guard = 4.0e-7 * wp.max(1.0, wp.max(wp.max(wp.abs(fa)), wp.max(wp.abs(fb))))
+    cell = wp.vec3(wp.floor(lower[0] - guard), wp.floor(lower[1] - guard), wp.floor(lower[2] - guard))
+    if wp.max(upper + wp.vec3(guard) - cell) >= 1.0:
+        return 0
+    center = cell + wp.vec3(0.5)
+    corners, tx, ty, tz, scale = _read_cell_corners(sdf, center)
+    base = wp.vec3(tx, ty, tz)
+    lo = base + (lower - wp.vec3(guard) - center) * scale
+    hi = base + (upper + wp.vec3(guard) - center) * scale
+    direction = wp.cw_mul(b - a, sdf.inv_sdf_dx) * scale
+    low = float(1.0e30)
+    high = float(-1.0e30)
+    magnitude = float(0.0)
+    for j in range(8):
+        q = lo
+        if j & 1:
+            q[0] = hi[0]
+        if j & 2:
+            q[1] = hi[1]
+        if j & 4:
+            q[2] = hi[2]
+        gradient = wp.vec3(
+            _trilinear(corners, 1.0, q[1], q[2]) - _trilinear(corners, 0.0, q[1], q[2]),
+            _trilinear(corners, q[0], 1.0, q[2]) - _trilinear(corners, q[0], 0.0, q[2]),
+            _trilinear(corners, q[0], q[1], 1.0) - _trilinear(corners, q[0], q[1], 0.0),
+        )
+        derivative = wp.dot(gradient, direction)
+        low = wp.min(low, derivative)
+        high = wp.max(high, derivative)
+        magnitude = wp.max(magnitude, wp.abs(corners[j]))
+    padding = magnitude * 8.0e-6 * (wp.abs(direction[0]) + wp.abs(direction[1]) + wp.abs(direction[2]))
+    if low > padding:
+        return 1
+    if high < -padding:
+        return -1
+    return 0
+
+
+@wp.func
 def _texture_sample_sdf_at_voxel_variant(
     sdf: TextureSDFData,
     ix: int,

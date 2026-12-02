@@ -61,9 +61,11 @@ from ..geometry.types import GeoType
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
+    _shape_contact_pair_broad_phase_topology,
     _shape_contact_pair_count_for_mask,
     _shape_contact_pair_counts,
     _shape_contact_pair_override,
+    _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
 
@@ -438,6 +440,13 @@ def _record_reduction_overflow(
     """Raise the contact stream's overflow flag if the reducer lost contacts; the pass start clears it."""
     if insert_failures[0] > 0 or buffer_overflows[0] > 0:
         overflow[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _record_body_pair_fallback(group_fallback: wp.array[wp.int32], fallback: wp.array[wp.int32]):
+    """Raise the contact stream's fallback flag if body-pair reduction fell back this pass."""
+    if group_fallback[0] != 0:
+        fallback[0] = 1
 
 
 _EMPTY_AABB_EXTENT = wp.constant(1.0e30)
@@ -1060,15 +1069,42 @@ def _estimate_rigid_contact_max_per_world(model: Model | ModelView, rigid_contac
     """
     if rigid_contact_max <= 0 or model.shape_contact_pair_count == 0:
         return 0
+    contacts = _estimate_rigid_contacts_per_pair_world(model)
+    return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
 
-    counts = _shape_contact_pair_counts(model)
+
+def _estimate_rigid_contacts_per_pair_world(
+    model: Model | ModelView, shape_mask: np.ndarray | None = None
+) -> np.ndarray:
+    """Estimate the contacts of the shape pairs of each world, global pairs (slot zero) first.
+
+    A pair belongs to the world of its local shape. ``shape_mask`` keeps only the pairs whose two shapes are selected.
+    """
     is_mesh = _shape_may_be_mesh(model, model.shape_type.numpy(), _variant_options(model))
-    primitive_counts = _shape_contact_pair_counts(model, shape_mask=~is_mesh) if is_mesh.any() else counts
-    contacts = (
+    counts = _shape_contact_pair_counts(model, shape_mask=shape_mask)
+    primitive = ~is_mesh if shape_mask is None else np.asarray(shape_mask, dtype=bool) & ~is_mesh
+    primitive_counts = _shape_contact_pair_counts(model, shape_mask=primitive) if is_mesh.any() else counts
+    return (
         primitive_counts * _RIGID_CONTACTS_PER_PRIMITIVE_PAIR
         + (counts - primitive_counts) * _RIGID_CONTACTS_PER_MESH_PAIR
     )
-    return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
+
+
+def _estimate_rigid_contacts_per_shape(
+    model: Model | ModelView, shapes: np.ndarray, partner_mask: np.ndarray | None = None, *, keys=None
+) -> np.ndarray:
+    """Estimate the contacts of each listed shape's pairs with the shapes ``partner_mask`` selects, of equal ``keys``."""
+    is_mesh = _shape_may_be_mesh(model, model.shape_type.numpy(), _variant_options(model))
+    weights = np.array(
+        [
+            [_RIGID_CONTACTS_PER_PRIMITIVE_PAIR, _RIGID_CONTACTS_PER_MESH_PAIR],
+            [_RIGID_CONTACTS_PER_MESH_PAIR, _RIGID_CONTACTS_PER_MESH_PAIR],
+        ],
+        dtype=np.int64,
+    )
+    return _shape_contact_pair_sums_per_shape(
+        model, shapes, partner_mask, keys=keys, categories=is_mesh.astype(np.int64), weights=weights
+    )
 
 
 # Mesh-like pairs (mesh, heightfield, planar SDF) feed the triangle-pair buffer and the
@@ -1784,8 +1820,9 @@ class CollisionPipeline:
         """
         hashtable_size_factor: float = 1.0
         """Multiplier on the group-table capacity, which is derived from the model's contact-pair topology
-        rather than from ``max_triangle_pairs``.  If the table is too small, the affected frames keep every
-        primitive and convex contact, so ``rigid_contact_count`` stays near its unreduced value."""
+        rather than from ``max_triangle_pairs``.  If the table is too small, the affected frames write their
+        primitive and convex contacts unreduced, so ``rigid_contact_count`` stays near its unreduced value; such a
+        frame sets :attr:`newton.Contacts.body_pair_reduction_fallback` and prints a warning once."""
         material_attributes: tuple[str, ...] | None = None
         """Per-shape custom attributes, by full name such as ``"steel:min_torsional_patch_radius"``, that
         must also match for shapes on one body to share a group.  ``None`` uses every per-shape custom
@@ -2243,9 +2280,15 @@ class CollisionPipeline:
             if self._speculative_enabled:
                 shape_flags_np = model.shape_flags.numpy()
                 is_hydroelastic = (shape_flags_np & int(ShapeFlags.HYDROELASTIC)) != 0
-                if np.count_nonzero(is_hydroelastic) > 1 and _shape_contact_pair_count_for_mask(
-                    model, is_hydroelastic, shape_pairs=self.shape_pairs_filtered
-                ):
+                if self.shape_pairs_filtered is None:
+                    # NXN and SAP emit pairs from the model topology, not from model.shape_contact_pairs.
+                    topology = _shape_contact_pair_broad_phase_topology(model)
+                    hydroelastic_pair_count = int(topology.count_pairs(is_hydroelastic).sum())
+                else:
+                    hydroelastic_pair_count = _shape_contact_pair_count_for_mask(
+                        model, is_hydroelastic, shape_pairs=self.shape_pairs_filtered
+                    )
+                if np.count_nonzero(is_hydroelastic) > 1 and hydroelastic_pair_count:
                     raise NotImplementedError(
                         "Speculative contact generation does not yet support hydroelastic SDF contacts"
                     )
@@ -2836,6 +2879,44 @@ class CollisionPipeline:
         .. experimental::
         """
         return self._body_pair_reduction
+
+    def body_pair_reduction_stats(self) -> dict | None:
+        """Whole-run body-pair reduction telemetry, or ``None`` when body-pair reduction is disabled.
+
+        Forces a device sync; call it outside CUDA graph capture. Counters accumulate over every collision
+        pass of this pipeline.
+
+        Returns:
+            A dict with the keys below. Every value is an int except ``hashtable_load``, a float.
+
+            - ``total_frames``: collision passes that ran body-pair reduction.
+            - ``fallback_frames``: passes that skipped reduction because the group table saturated. Such a
+              pass writes its staged contacts unreduced, still bounded by the staging and
+              ``rigid_contact_max`` capacities.
+            - ``probe_failures``: group-table insertions that ran out of probes; any one makes its pass a
+              fallback frame.
+            - ``max_hashtable_entries``: peak distinct (group pair, normal bin, cell) entries in one pass.
+            - ``hashtable_capacity``: group-table capacity.
+            - ``hashtable_load``: ``max_hashtable_entries / hashtable_capacity``, the peak load, not the
+              current one.
+            - ``max_contacts_in``, ``max_contacts_kept``: peak contacts staged for and kept by one pass.
+              ``max_contacts_in`` is bounded by the staging capacity, so after a staging overflow it
+              does not measure the capacity the scene needs.
+            - ``sum_contacts_in``, ``sum_contacts_kept``: whole-run totals;
+              ``sum_contacts_kept / sum_contacts_in`` is the achieved reduction ratio.
+            - ``input_overflow_frames``: passes whose contacts overflowed the staging buffer; the excess
+              contacts are dropped.
+            - ``coverage_fallback_contacts``: automatic-coverage contacts kept because their cell holds
+              materially different separations (includes slot winners).
+            - ``cell_clamp_events``: contacts whose spatial cell hit the packed +/-31 range.
+            - ``invariant_violations``: discarded contacts that out-rank a kept one; counted only in
+              verify mode, used by tests.
+
+        .. experimental::
+        """
+        if self._body_pair_reducer is None:
+            return None
+        return self._body_pair_reducer.stats()
 
     def refresh_body_pair_reduction_groups(self):
         """Rebuild body-pair material groups and fixed local coverage bounds.
@@ -3506,6 +3587,14 @@ class CollisionPipeline:
                     device=self.device,
                     record_tape=False,
                 )
+        if self.narrow_phase.group_contact_reducer is not None:
+            wp.launch(
+                _record_body_pair_fallback,
+                dim=1,
+                inputs=[self.narrow_phase.group_contact_reducer.group_fallback, contacts._body_pair_reduction_fallback],
+                device=self.device,
+                record_tape=False,
+            )
 
         if self._contact_matcher is not None and contacts.rigid_contact_match_index is None:
             raise ValueError(

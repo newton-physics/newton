@@ -21,6 +21,8 @@ Runs:
 - `python -m newton.examples diffsim_ball`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -28,6 +30,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import assert_np_equal
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -155,8 +159,10 @@ class Example:
         x = self.states[0].particle_qd
 
         if self.verbose:
-            print(f"Train iter: {self.train_iter} Loss: {self.loss}")
-            print(f"    x: {x} g: {x.grad}")
+            # Format the arrays now: they are updated in place before a buffering handler formats the record.
+            logger.info(
+                "Train iter: %s Loss: %s\n    x: %s g: %s", self.train_iter, str(self.loss), str(x), str(x.grad)
+            )
 
         # gradient descent step
         wp.launch(step_kernel, dim=len(x), inputs=[x, x.grad, self.train_rate])
@@ -251,8 +257,7 @@ class Example:
 
         x_grad_analytic = param.grad.numpy()[0].copy()
 
-        print(f"numeric grad: {x_grad_numeric}")
-        print(f"analytic grad: {x_grad_analytic}")
+        logger.info("numeric grad: %s\nanalytic grad: %s", x_grad_numeric, x_grad_analytic)
 
         tape.zero()
 
