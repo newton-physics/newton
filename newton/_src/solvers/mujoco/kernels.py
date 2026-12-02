@@ -232,13 +232,19 @@ def _normal_contact_gain(
 
 
 @wp.func
-def _force_space_contact_solref(
+def _force_space_scales(invweight: float, impedance: float, gain: float) -> wp.vec2:
+    """Return the factors that map force-space ``ke`` and ``kd`` to MuJoCo's ``d * k`` and ``d * b``."""
+    return wp.vec2(invweight * gain, invweight * wp.sqrt(gain * (impedance + gain)))
+
+
+@wp.func
+def _force_space_solref(
     ke: float, kd: float, invweight: float, impedance: float, gain: float, refsafe: bool, dt: float
 ) -> wp.vec2:
-    """Match the settled depth ``m * g / ke`` and the damping ratio ``kd / (2 * sqrt(ke * m))``."""
-    critical_timeconst = 1.0 / wp.sqrt(wp.max(ke * invweight * gain, FLOAT64_EPS))
-    scaled_damping = wp.max(kd * invweight * wp.sqrt(gain * (impedance + gain)), FLOAT64_EPS)
-    timeconst = 2.0 / scaled_damping
+    """Match the static stiffness ``ke`` and the damping ratio ``kd / (2 * sqrt(ke * m))``."""
+    scales = _force_space_scales(invweight, impedance, gain)
+    critical_timeconst = 1.0 / wp.sqrt(wp.max(ke * scales[0], FLOAT64_EPS))
+    timeconst = 2.0 / wp.max(kd * scales[1], FLOAT64_EPS)
     dampratio = critical_timeconst / timeconst
     if refsafe and dampratio > 1.0:
         # Keep the stiffness; cap damping at the refsafe floor. Checking
@@ -246,6 +252,14 @@ def _force_space_contact_solref(
         timeconst = wp.min(wp.max(timeconst, 2.0 * dt), critical_timeconst)
         dampratio = critical_timeconst / timeconst
     return wp.vec2(timeconst, dampratio)
+
+
+@wp.func
+def _limit_force_space_args(invweight: float, dmax: float) -> wp.vec3:
+    """Return ``(invweight, impedance, gain)`` for a limit row; degenerate rows keep unscaled gains."""
+    if invweight > 0.0 and dmax < 1.0:
+        return wp.vec3(invweight, dmax, 1.0 - dmax)
+    return wp.vec3(1.0, 0.0, 1.0)
 
 
 @wp.func
@@ -788,7 +802,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
                         is_elliptic,
                     )
                     dt = world_timestep[worldid % world_timestep.shape[0]]
-                    solref = _force_space_contact_solref(ke, kd, m_inv, dmax, gain, refsafe, dt)
+                    solref = _force_space_solref(ke, kd, m_inv, dmax, gain, refsafe, dt)
 
         # Convert Newton per-contact stiffness/damping to MuJoCo solref
         # (timeconst, dampratio). Per-contact overrides take precedence over
@@ -812,7 +826,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
                 kd = rigid_contact_damping[tid]
                 if kd > 0.0:
                     dt = world_timestep[worldid % world_timestep.shape[0]]
-                    solref = _force_space_contact_solref(contact_ke, kd, invweight, imp, gain, refsafe, dt)
+                    solref = _force_space_solref(contact_ke, kd, invweight, imp, gain, refsafe, dt)
                 else:
                     solref = wp.vec2(1.0 / wp.sqrt(wp.max(contact_ke * invweight * gain, FLOAT64_EPS)), 1.0)
 
@@ -2857,22 +2871,22 @@ def update_jnt_solref_from_invweight0_kernel(
     jnt_dofadr: wp.array[wp.int32],
     dof_invweight0: wp.array2d[float],
     jnt_solimp: wp.array2d[vec5],
+    dt: float,
+    refsafe: bool,
     # outputs
     jnt_solref: wp.array2d[wp.vec2],
 ):
-    """Scale joint-limit ``jnt_solref`` so MuJoCo's ``k_eff`` matches Newton's ``limit_ke``/``limit_kd``.
+    """Convert Newton's ``limit_ke``/``limit_kd`` to joint-limit ``jnt_solref``.
 
     Newton's ``joint_limit_ke``/``joint_limit_kd`` are force-space
-    stiffness and damping (N·m/rad, N·m·s/rad for revolute joints). MuJoCo's
-    limit constraint uses ``k_eff = k / (invweight * (1 - dmax))`` where
-    ``invweight = dof_invweight0`` for the DOF that owns this joint. Pre-scaling
-    ``solref`` by ``dof_invweight0 * (1 - dmax)`` cancels that scaling so the
-    simulated restoring torque matches the user-specified ``limit_ke`` /
-    ``limit_kd``.
+    stiffness and damping (N·m/rad, N·m·s/rad for revolute joints). The
+    conversion uses the owning DOF's ``dof_invweight0`` and ``dmax`` to match
+    the static stiffness ``ke`` and the damping ratio
+    ``kd / (2 * sqrt(ke / dof_invweight0))``.
 
-    The force-space path converts the scaled direct stiffness/damping pair to
-    MuJoCo's positive ``(timeconst, dampratio)`` convention. This lets MuJoCo's
-    ``refsafe`` clamp soften constraints that are too stiff for the timestep.
+    The result uses MuJoCo's positive ``(timeconst, dampratio)`` convention,
+    so MuJoCo's ``refsafe`` clamp can soften limits that are too stiff for the
+    timestep. Overdamped limits cap damping at that floor to keep stiffness.
     When ``ke <= 0`` or ``kd <= 0``, Newton restores MuJoCo's default
     ``(0.02, 1.0)`` pair so runtime disablement matches a fresh model compiled
     without ``solreflimit``. MJCF-imported raw ``solreflimit`` values are
@@ -2904,6 +2918,8 @@ def update_jnt_solref_from_invweight0_kernel(
             shape ``[world, dof]``; valid only after ``mj_setConst``.
         jnt_solimp: MuJoCo limit ``solimp`` per joint, shape ``[world, mjc_jnt]``
             with component ``[..., 1]`` carrying ``dmax``.
+        dt: Simulation timestep [s] for the ``refsafe`` damping cap.
+        refsafe: Whether MuJoCo applies its ``refsafe`` timestep floor.
         jnt_solref: Output ``solref`` per joint, shape ``[world, mjc_jnt]``,
             written in MuJoCo's positive ``(timeconst, dampratio)`` convention.
     """
@@ -2948,17 +2964,8 @@ def update_jnt_solref_from_invweight0_kernel(
         jnt_solref[world, mjc_jnt] = wp.vec2(DEFAULT_LIMIT_SOLREF_TIMECONST, DEFAULT_LIMIT_SOLREF_DAMPRATIO)
         return
 
-    dof_idx = jnt_dofadr[mjc_jnt]
-    invw = dof_invweight0[world, dof_idx]
-    dmax = jnt_solimp[world, mjc_jnt][1]
-
-    factor = float(1.0)
-    if invw > 0.0 and dmax < 1.0:
-        factor = invw * (1.0 - dmax)
-
-    direct_stiffness = wp.max(ke * factor, FLOAT64_EPS)
-    direct_damping = wp.max(kd * factor, FLOAT64_EPS)
-    jnt_solref[world, mjc_jnt] = convert_solref(direct_stiffness, direct_damping, 1.0, 1.0)
+    args = _limit_force_space_args(dof_invweight0[world, jnt_dofadr[mjc_jnt]], jnt_solimp[world, mjc_jnt][1])
+    jnt_solref[world, mjc_jnt] = _force_space_solref(ke, kd, args[0], args[1], args[2], refsafe, dt)
 
 
 @wp.kernel
@@ -3072,20 +3079,24 @@ def update_tendon_limit_gains_kernel(
     authored_range: wp.array[wp.vec2],
     invweight0: wp.array2d[float],
     solimp: wp.array2d[vec5],
+    dt: float,
+    refsafe: bool,
     solref: wp.array2d[wp.vec2],
     tendon_range: wp.array2d[wp.vec2],
+    force_gains: wp.array2d[wp.vec2],
 ):
-    """Convert tendon force gains after MuJoCo recomputes inverse inertia."""
+    """Convert tendon force gains after MuJoCo recomputes inverse inertia.
+
+    ``force_gains`` keeps the published damped force-space gains for timestep refreshes.
+    """
     world, tendon = wp.tid()
     source = tendon_mapping[world, tendon]
     if source < 0:
         return
 
-    invw = invweight0[world, tendon]
-    dmax = solimp[world, tendon][1]
-    factor = float(1.0)
-    if invw > 0.0 and dmax < 1.0:
-        factor = invw * (1.0 - dmax)
+    args = _limit_force_space_args(invweight0[world, tendon], solimp[world, tendon][1])
+    scales = _force_space_scales(args[0], args[1], args[2])
+    force_gains[world, tendon] = wp.vec2(0.0, 0.0)
     tendon_range[world, tendon] = authored_range[source]
     solref[world, tendon] = authored_solref[source]
     mode = solref_mode[source]
@@ -3099,9 +3110,8 @@ def update_tendon_limit_gains_kernel(
         if raw[0] > 0.0 and raw[1] > 0.0:
             stiffness = 1.0 / (raw[0] * raw[0] * raw[1] * raw[1])
             damping = 2.0 / raw[0]
-        if factor > 0.0:
-            limit_ke[source] = stiffness / factor
-            limit_kd[source] = damping / factor
+        limit_ke[source] = stiffness / scales[0]
+        limit_kd[source] = damping / scales[1]
         return
     ke = limit_ke[source]
     if ke == 0.0:
@@ -3109,13 +3119,30 @@ def update_tendon_limit_gains_kernel(
         tendon_range[world, tendon] = wp.vec2(-wp.inf, wp.inf)
         return
 
-    stiffness = ke * factor
-    damping = limit_kd[source] * factor
-    if damping > 0.0:
-        solref[world, tendon] = convert_solref(stiffness, damping, 1.0, 1.0)
+    kd = limit_kd[source]
+    if kd > 0.0:
+        force_gains[world, tendon] = wp.vec2(ke, kd)
+        solref[world, tendon] = _force_space_solref(ke, kd, args[0], args[1], args[2], refsafe, dt)
     else:
         # The direct convention represents an undamped spring without a default fallback.
-        solref[world, tendon] = wp.vec2(-stiffness, 0.0)
+        solref[world, tendon] = wp.vec2(-ke * scales[0], 0.0)
+
+
+@wp.kernel(enable_backward=False)
+def update_tendon_limit_solref_kernel(
+    force_gains: wp.array2d[wp.vec2],
+    invweight0: wp.array2d[float],
+    solimp: wp.array2d[vec5],
+    dt: float,
+    refsafe: bool,
+    solref: wp.array2d[wp.vec2],
+):
+    """Recompute damped force-space tendon-limit ``solref`` for a new timestep."""
+    world, tendon = wp.tid()
+    gains = force_gains[world, tendon]
+    if gains[1] > 0.0:
+        args = _limit_force_space_args(invweight0[world, tendon], solimp[world, tendon][1])
+        solref[world, tendon] = _force_space_solref(gains[0], gains[1], args[0], args[1], args[2], refsafe, dt)
 
 
 @wp.kernel(enable_backward=False)

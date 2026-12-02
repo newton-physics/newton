@@ -393,37 +393,34 @@ joints are excluded because MuJoCo does not use their limits.
 
 :attr:`~newton.Model.joint_limit_ke` and
 :attr:`~newton.Model.joint_limit_kd` are force-space gains (for example,
-``N·m/rad`` and ``N·m·s/rad`` for revolute joints). MuJoCo converts
-``solreflimit`` to an effective limit response using the owning DOF's
-``dof_invweight0`` and the limit impedance parameter
-``dmax = solimplimit[1]``:
-
-.. math::
-
-   k_\mathrm{eff} = k_\mathrm{stored} /
-   (\mathrm{dof\_invweight0} \cdot (1 - dmax))
-
-To keep Newton's force-space meaning,
-:class:`~newton.solvers.SolverMuJoCo` first scales the direct
-stiffness/damping pair by ``factor = dof_invweight0 * (1 - dmax)`` and then
-converts that pair to MuJoCo's positive ``(timeconst, dampratio)`` convention:
+``N·m/rad`` and ``N·m·s/rad`` for revolute joints). MuJoCo's limit impedance
+``dmax = solimplimit[1]`` makes a limit respond like a spring-damper on an
+inertia ``1 / (1 - dmax)`` times ``m = 1 / dof_invweight0`` of the owning DOF.
+To keep Newton's force-space meaning, :class:`~newton.solvers.SolverMuJoCo`
+matches the static stiffness ``ke`` and the damping ratio
+``kd / (2 * sqrt(ke * m))`` in MuJoCo's positive ``(timeconst, dampratio)``
+convention:
 
 .. math::
 
    \begin{aligned}
-   k_\mathrm{stored} &= ke \cdot factor \\
-   b_\mathrm{stored} &= kd \cdot factor \\
+   k_\mathrm{stored} &= ke \cdot \mathrm{dof\_invweight0} \cdot (1 - dmax) \\
+   b_\mathrm{stored} &= kd \cdot \mathrm{dof\_invweight0} \cdot \sqrt{1 - dmax} \\
    \mathrm{timeconst} &= 2 / b_\mathrm{stored} \\
    \mathrm{dampratio} &= b_\mathrm{stored} /
       (2 \sqrt{k_\mathrm{stored}})
    \end{aligned}
 
-The positive convention preserves the same unclamped force-space response as
-the equivalent direct stiffness/damping pair while allowing MuJoCo's
-``refsafe`` timestep clamp to soften limits that are too stiff for the step
-size. This update runs after MuJoCo has compiled or refreshed
-``dof_invweight0``. If ``joint_limit_ke <= 0`` or ``joint_limit_kd <= 0``, the
-solver restores MuJoCo's default ``solreflimit`` value ``(0.02, 1.0)``.
+The natural frequency stays ``sqrt(1 - dmax)`` times lower than that of the
+ideal spring-damper. Within the ``solimplimit`` width the impedance is below
+``dmax``, so the limit is softer and less damped than requested. The positive
+convention lets MuJoCo's ``refsafe`` timestep clamp soften limits that are too
+stiff for the step size. Overdamped limits cap damping at that floor to keep
+stiffness, using the step size of the latest
+:meth:`~newton.solvers.SolverMuJoCo.step` call. This update runs after MuJoCo
+has compiled or refreshed ``dof_invweight0``. If ``joint_limit_ke <= 0`` or
+``joint_limit_kd <= 0``, the solver restores MuJoCo's default ``solreflimit``
+value ``(0.02, 1.0)``.
 
 MJCF- or USD-authored ``solreflimit`` values are already native MuJoCo
 parameters, so they are preserved verbatim through the
@@ -554,11 +551,12 @@ reduce the step passed to :meth:`~newton.solvers.SolverMuJoCo.step` instead. See
 MuJoCo's `refsafe option
 <https://mujoco.readthedocs.io/en/stable/XMLreference.html#option-flag-refsafe>`__.
 
-For overdamped force-space Newton contacts, the adapter caps damping when the
-requested time constant falls below this floor. It adjusts the damping ratio to
-preserve stiffness. Underdamped contacts keep their existing conversion. If the
-critical-damping time constant is below the floor, MuJoCo can still soften the
-contact. Use a smaller timestep to retain the requested gains.
+For overdamped force-space Newton contacts and joint and tendon limits, the
+adapter caps damping when the requested time constant falls below this floor.
+It adjusts the damping ratio to preserve stiffness. Underdamped ones keep their
+existing conversion. If the critical-damping time constant is below the floor,
+MuJoCo can still soften the constraint. Use a smaller timestep to retain the
+requested gains.
 With ``refsafe`` disabled or ``discrete`` integration, the adapter keeps the
 supplied positive damping.
 If you change the timestep, call :meth:`~newton.CollisionPipeline.collide` again
@@ -882,7 +880,8 @@ with ``tendon_solref_limit_mode = 0``, then notify
 :attr:`~newton.ModelFlags.TENDON_PROPERTIES`. For angular tendon coordinates,
 the corresponding units are [N m/rad] and [N m s/rad]. The solver converts
 these gains to ``solreflimit`` using tendon inverse inertia and impedance,
-and refreshes the conversion after inertia changes, as it does for joint limits.
+as described for :ref:`joint limits <joint-limit-stiffness-and-damping>`,
+and refreshes the conversion after inertia changes.
 MuJoCo impedance and timestep clamping still affect transient response.
 
 ``tendon_solref_limit_mode`` follows the joint-limit authoring convention:
