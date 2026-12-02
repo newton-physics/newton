@@ -184,6 +184,33 @@ The built-in ray helpers put the pixel-center ray first when ``sample_count`` is
 at least three, with the remaining rays evenly spaced around it. With two samples,
 they use an off-center pair so the sample pattern remains centered on the pixel.
 
+Camera Render Modes
+-------------------
+
+``SensorCamera.RenderConfig.render_mode`` selects how color is computed, on either backend:
+
+- ``SensorCamera.RenderMode.RAYTRACE`` (default) shades the first hit with the lights, hard
+  shadows and the hemispheric ambient light, for high throughput.
+- ``SensorCamera.RenderMode.PATH_TRACE`` (experimental) averages
+  ``path_samples_per_pixel`` Monte Carlo paths of up to ``path_max_bounces`` bounces, with a
+  metallic-roughness BRDF, emissive surfaces, and the ambient sky and ground as an environment
+  light, for high fidelity.
+
+Depth, normal, shape-index and albedo outputs are the same in both modes. Each mode compiles its
+own kernel once, so a sensor can switch per :meth:`~newton.sensors.SensorCamera.update` call:
+
+.. code-block:: python
+
+   fast = SensorCamera.RenderConfig()
+   fidelity = SensorCamera.RenderConfig(
+       render_mode=SensorCamera.RenderMode.PATH_TRACE, path_samples_per_pixel=32
+   )
+   camera.update(state, camera_transforms, camera_rays, color_image=color, render_config=fidelity)
+
+Path tracing reads per-shape roughness, metallic and emissive color. Call
+:meth:`~newton.sensors.SensorCamera.register_custom_attributes` on the builder before importing,
+and :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``UsdPreviewSurface``.
+
 Solver Observables
 ------------------
 

@@ -101,6 +101,37 @@ class DeformableSurfaceMode(enum.IntEnum):
     """Render the visual meshes only; every simulation triangle is left out, including surfaces without a visual mesh."""
 
 
+class RenderMode(enum.IntEnum):
+    """How a camera computes the color of the surfaces its rays hit.
+
+    Depth, normal, shape-index and albedo outputs come from the first hit and are the same in
+    every mode; only color and HDR color differ.
+
+    .. experimental::
+
+        :attr:`PATH_TRACE` is a prototype and may change without a formal deprecation cycle.
+    """
+
+    RAYTRACE = 0
+    """Direct lighting at the first hit: the lights, hard shadows and hemispheric ambient light.
+
+    One ray per pixel plus one shadow ray per light, for high throughput.
+    """
+
+    PATH_TRACE = 1
+    """Monte Carlo path tracing with physically based materials, for high fidelity.
+
+    Each pixel averages :attr:`RenderConfig.path_samples_per_pixel` paths of up to
+    :attr:`RenderConfig.path_max_bounces` bounces. Surfaces reflect with a metallic-roughness
+    BRDF (Lambert diffuse plus GGX specular), emit their emissive color, and receive light from
+    the lights and from the ambient sky and ground, which act as an environment light.
+    Lights use physical falloff: spot lights fall off with the inverse square of distance.
+    Materials come from the ``render`` shape attributes registered with
+    :meth:`~newton.sensors.SensorCamera.register_custom_attributes`, falling back to each mesh's
+    :attr:`~newton.Mesh.roughness` and :attr:`~newton.Mesh.metallic`.
+    """
+
+
 class TextureProjectionMode(enum.IntEnum):
     """Projection mode for texture-mapped shapes without authored UVs."""
 
@@ -186,6 +217,15 @@ class RenderConfig:
 
     max_distance: float = 1000.0
     """Maximum ray distance [m]."""
+
+    render_mode: RenderMode = RenderMode.RAYTRACE
+    """How color is computed (see :class:`RenderMode`); switch it per render call to trade speed for fidelity."""
+
+    path_samples_per_pixel: int = 16
+    """Paths averaged per pixel with :attr:`RenderMode.PATH_TRACE`."""
+
+    path_max_bounces: int = 4
+    """Maximum surface interactions of each path with :attr:`RenderMode.PATH_TRACE`."""
 
     gaussians_mode: GaussianRenderMode = GaussianRenderMode.FAST
     """Gaussian splatting render mode (see :class:`GaussianRenderMode`)."""

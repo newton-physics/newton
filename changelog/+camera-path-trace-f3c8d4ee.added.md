@@ -1,0 +1,1 @@
+Add an experimental path-tracing render mode to `SensorCamera`: set `SensorCamera.RenderConfig.render_mode` to `SensorCamera.RenderMode.PATH_TRACE` for multi-bounce, physically based color on the Warp and OptiX backends, and call `SensorCamera.register_custom_attributes()` to import roughness, metallic and emissive color from USD materials.

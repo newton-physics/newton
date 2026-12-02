@@ -15,6 +15,7 @@ from ..geometry import GeoType, Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh, DeformableVisuals, _DeformableVisualSkinBatches
 from ..sim import Model, State
 from ..utils import load_texture, normalize_texture
+from . import path_trace as path_trace_module
 from .render import create_kernel
 from .types import (
     AntiAliasing,
@@ -23,6 +24,7 @@ from .types import (
     LightType,
     MeshData,
     RenderConfig,
+    RenderMode,
     RenderOrder,
     RenderState,
     TextureData,
@@ -125,6 +127,8 @@ class RenderContext:
         self._empty_triangle_colors: wp.array[wp.vec3f] | None = None
 
         self._mesh_data: wp.array[MeshData] | None = None
+        self._shape_materials: tuple[wp.array, wp.array, wp.array] | None = None
+        self._frame_seed = 0
         self._texture_data: wp.array[TextureData] | None = None
         self._texture_data_source: list[TextureData] = []
         self._checkerboard_texture_id: int | None = None
@@ -677,10 +681,13 @@ class RenderContext:
                 # Copies: the factories capture them in wp.static, and shared modules may recompile.
                 render_kernel = create_kernel(replace(config), replace(self._render_state), replace(clear_data), optix)
                 if optix is not None:
-                    from ..geometry.optix import create_pipeline  # noqa: PLC0415
+                    from ..geometry.optix import PATH_TRACE_MAX_REGISTERS, create_pipeline  # noqa: PLC0415
 
+                    options = {}
+                    if config.render_mode == RenderMode.PATH_TRACE:
+                        options["max_registers"] = PATH_TRACE_MAX_REGISTERS
                     render_kernel = create_pipeline(
-                        optix, render_kernel, enable_backface_culling=config.enable_backface_culling
+                        optix, render_kernel, enable_backface_culling=config.enable_backface_culling, **options
                     )
                 cache[(key_config, replace(self._render_state), replace(clear_data))] = render_kernel
 
@@ -730,6 +737,7 @@ class RenderContext:
                     model.shape_source_ptr,
                     self._shape_texture_ids,
                     self._shape_mesh_data_ids,
+                    *self._get_shape_materials(path_trace=config.render_mode == RenderMode.PATH_TRACE),
                     # Particle BVH
                     particle_count,
                     model.bvh_particles.id if model.bvh_particles is not None else 0,
@@ -758,6 +766,8 @@ class RenderContext:
                     self._lights_orientation,
                     self._lights_color,
                     self._get_ambient_lighting(),
+                    # Path tracing
+                    self._next_frame_seed(),
                     # Outputs
                     color_image,
                     depth_image,
@@ -769,6 +779,41 @@ class RenderContext:
                 ],
                 **launch_options,
             )
+
+    def _get_shape_materials(self, path_trace: bool) -> tuple:
+        """Per-shape roughness, metallic and linear emissive color for path tracing.
+
+        Reads the ``render`` shape attributes when registered with
+        :meth:`~newton.sensors.SensorCamera.register_custom_attributes`; otherwise each mesh's
+        :attr:`~newton.Mesh.roughness` and :attr:`~newton.Mesh.metallic`, with the
+        ``UsdPreviewSurface`` defaults for other shapes.
+        """
+        if not path_trace:
+            return None, None, None
+        attributes = getattr(self.model, "render", None)
+        if attributes is not None and hasattr(attributes, "roughness"):
+            return attributes.roughness, attributes.metallic, attributes.emissive_color
+        if self._shape_materials is None:
+            count = self.model.shape_count
+            roughness = np.full(count, path_trace_module.DEFAULT_ROUGHNESS, dtype=np.float32)
+            metallic = np.full(count, path_trace_module.DEFAULT_METALLIC, dtype=np.float32)
+            for i, source in enumerate(self.model.shape_source):
+                if isinstance(source, Mesh):
+                    if source.roughness is not None:
+                        roughness[i] = source.roughness
+                    if source.metallic is not None:
+                        metallic[i] = source.metallic
+            self._shape_materials = (
+                wp.array(roughness, dtype=wp.float32, device=self.device),
+                wp.array(metallic, dtype=wp.float32, device=self.device),
+                wp.zeros(count, dtype=wp.vec3f, device=self.device),
+            )
+        return self._shape_materials
+
+    def _next_frame_seed(self) -> int:
+        """A new path tracing seed for every render call, so frames do not repeat their noise."""
+        self._frame_seed = (self._frame_seed + 1) & 0xFFFFFFFF
+        return self._frame_seed
 
     @property
     def light_count(self) -> int:
