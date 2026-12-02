@@ -55,7 +55,7 @@ An actuator is composed of six building blocks, applied in this order:
 
    Actuator
    ├── Sensor        (optional: measures the joint positions and velocities, e.g. behind a backlash joint)
-   │   └── SensorEncoder           (encoder behind a passive output joint)
+   │   └── ActuatorSensorEncoder           (encoder behind a passive output joint)
    ├── Transmission  (maps the joints onto one actuator coordinate, and the effort back)
    │   ├── TransmissionDirect      (default: one joint, effort applied without scaling)
    │   └── TransmissionFixed       (constant gear ratio and efficiency per joint)
@@ -169,7 +169,7 @@ Typical transmissions:
   ``gear=[1, -1]``, and their efforts add up at the joints.
 
 Backlash is not a transmission: the actuator drives the actuated joint, and
-a :class:`SensorEncoder` adds the passive backlash joint to the
+a :class:`ActuatorSensorEncoder` adds the passive backlash joint to the
 measured position and velocity, ``q_actuated + q_backlash`` and
 ``q̇_actuated + q̇_backlash``.  The sensor runs before the transmission, so
 with a gear the drive reads ``gear · (q_actuated + q_backlash)``, in actuator
@@ -183,7 +183,7 @@ The per-step pipeline is:
 
 Drives, clamping objects, command interfaces, sensors and transmissions are
 pluggable: implement the :class:`DriveBase`, :class:`ClampingBase`,
-:class:`CommandInterfaceBase`, :class:`SensorBase` or
+:class:`CommandInterfaceBase`, :class:`ActuatorSensorBase` or
 :class:`TransmissionBase` class to add new models.
 
 .. deprecated:: 1.9
@@ -831,7 +831,7 @@ Limitations of the implicit mode.  In the cases marked *error*,
   drive reads the measured position and velocity, while the solve predicts
   the end-of-step state from the response of the actuated joint alone.
   Unlike in explicit mode, the clamps also read the measured velocity.  With
-  :class:`~newton.actuators.SensorEncoder`, the drive reads the encoder
+  :class:`~newton.actuators.ActuatorSensorEncoder`, the drive reads the encoder
   behind the output joint.  While the output joint is not at its limit, the
   motor's effort does not reach the link, yet the solve assumes it does, so it
   applies less effort than needed to bring the output joint to its limit.
@@ -884,7 +884,7 @@ Available Components
 Sensors
 ^^^^^^^
 
-* :class:`SensorEncoder` — encoder behind a passive output joint of the
+* :class:`ActuatorSensorEncoder` — encoder behind a passive output joint of the
   first joint of the actuator, e.g. a backlash joint; measures position and
   velocity (stateless).
 
@@ -1097,7 +1097,7 @@ Any actuator can be assembled from the existing building blocks — mix and
 match drives, clamping stages, command interfaces, motors, sensors and
 transmissions to fit a specific use case.  When the built-in components are
 not sufficient, implement new ones by subclassing :class:`DriveBase`,
-:class:`ClampingBase`, :class:`CommandInterfaceBase`, :class:`SensorBase` or
+:class:`ClampingBase`, :class:`CommandInterfaceBase`, :class:`ActuatorSensorBase` or
 :class:`TransmissionBase`.
 
 For example, a custom drive needs to implement

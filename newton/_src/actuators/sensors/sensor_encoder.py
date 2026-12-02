@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 import numpy as np
 import warp as wp
 
-from .base import SensorBase
+from .base import ActuatorSensorBase
 
 
 @wp.kernel
@@ -33,7 +33,7 @@ def _sensor_encoder_kernel(
     out_vel[slot] = qd
 
 
-class SensorEncoder(SensorBase):
+class ActuatorSensorEncoder(ActuatorSensorBase):
     """Encoder behind a passive output joint.
 
     The encoder measures after a passive joint between the first joint of
@@ -65,7 +65,7 @@ class SensorEncoder(SensorBase):
             ``{"output_joint": ...}``.
         """
         if args.get("output_joint") is None:
-            raise ValueError("SensorEncoder requires 'output_joint' argument")
+            raise ValueError("ActuatorSensorEncoder requires 'output_joint' argument")
         return {"output_joint": args["output_joint"]}
 
     def __init__(

@@ -23,7 +23,7 @@ from .drives.base import DriveBase
 from .effort_mode_explicit import _EffortModeExplicit
 from .effort_mode_implicit import ImplicitOptions, JointSpaceResponse, _EffortModeImplicit
 from .motor_dc import MotorDC
-from .sensors.base import SensorBase
+from .sensors.base import ActuatorSensorBase
 from .space import _validate_spaces
 from .transmissions.base import TransmissionBase, _row0
 from .transmissions.transmission_direct import TransmissionDirect
@@ -365,7 +365,7 @@ class Actuator:
         *,
         command_interface: CommandInterfaceBase | None = None,
         motor: MotorDC | None = None,
-        sensor: SensorBase | None = None,
+        sensor: ActuatorSensorBase | None = None,
         transmission: TransmissionBase | None = None,
         actuator_indices: wp.array[wp.uint32] | None = None,
         control_supply_voltage_attr: str = "actuator_supply_voltage",
@@ -432,7 +432,7 @@ class Actuator:
                 voltage using the actual supply voltage.
             sensor: Optional sensor that measures the joint positions and
                 velocities the *transmission* maps for the drive, e.g. behind
-                a backlash joint (:class:`~newton.actuators.SensorEncoder`).
+                a backlash joint (:class:`~newton.actuators.ActuatorSensorEncoder`).
                 ``None`` reads the joint positions and velocities directly.
             transmission: Optional transmission that maps the joints in
                 *indices* onto one actuator position and velocity, which the
@@ -772,7 +772,7 @@ class Actuator:
                 reads the measured state, while the solve uses the response
                 of the actuated joint only, so the result is approximate.
                 Unlike in explicit mode, the clamps read the measured
-                velocity. With :class:`~newton.actuators.SensorEncoder`, it is
+                velocity. With :class:`~newton.actuators.ActuatorSensorEncoder`, it is
                 inaccurate while the output joint is not at its limit.
         """
         if self.requires_grad:

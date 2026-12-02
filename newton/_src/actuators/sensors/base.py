@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 import warp as wp
 
 
-class SensorBase:
+class ActuatorSensorBase:
     """Maps the joint positions and velocities of each actuator onto the ones its sensor measures.
 
     A sensor models what the actuator measures, e.g. an encoder behind a

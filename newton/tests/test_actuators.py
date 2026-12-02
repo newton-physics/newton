@@ -30,6 +30,7 @@ from newton._src.utils.import_usd import parse_usd
 from newton.actuators import (
     Actuator,
     ActuatorParsed,
+    ActuatorSensorEncoder,
     BatteryConstantResistance,
     ClampingBase,
     ClampingCurrentDuty,
@@ -46,7 +47,6 @@ from newton.actuators import (
     DrivePID,
     JointSpaceResponse,
     MotorDC,
-    SensorEncoder,
     TransmissionFixed,
     parse_actuator_prim,
 )
@@ -3048,7 +3048,7 @@ class TestMotorDC(unittest.TestCase):
         knee_servo = template.add_actuator(
             DrivePD,
             index=knee,
-            sensor=(SensorEncoder, {"output_joint": "backlash"}),
+            sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
             **servo,
         )
         ankle_servos = [template.add_actuator(DrivePD, index=ankle, **servo) for _ in range(2)]
@@ -3219,23 +3219,25 @@ class TestAddActuatorChecks(unittest.TestCase):
         builder.add_world(template)
         builder.begin_world()
         builder.add_builder(template)
-        builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(SensorEncoder, {"output_joint": 1}))
+        builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 1}))
 
         with self.assertRaisesRegex(ValueError, "DOF index 0 belongs to world 0"):
             builder.add_actuator(DrivePD, index=0, kp=1.0)
         with self.assertRaisesRegex(ValueError, "joint index 0 belongs to world 0"):
-            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(SensorEncoder, {"output_joint": 0}))
+            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 0}))
         slider = builder.add_joint_prismatic(parent=-1, child=builder.add_link(), axis=newton.Axis.Z)
         with self.assertRaisesRegex(ValueError, "must have the type of the actuated joint"):
-            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(SensorEncoder, {"output_joint": slider}))
+            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": slider}))
         with self.assertRaisesRegex(ValueError, "add a transmission"):
             builder.add_actuator(DrivePD, index=[1, builder.joint_qd_start[slider]], kp=1.0)
         with self.assertRaisesRegex(ValueError, "position index 0 belongs to world 0"):
             builder.add_actuator(DrivePD, index=1, pos_index=0, kp=1.0)
         with self.assertRaisesRegex(ValueError, "TransmissionFixed got unknown parameter"):
             builder.add_actuator(DrivePD, index=1, kp=1.0, transmission=(TransmissionFixed, {"ratio": 2.0}))
-        with self.assertRaisesRegex(ValueError, "SensorEncoder got unknown parameter"):
-            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(SensorEncoder, {"output_joint": 1, "offset": 0.1}))
+        with self.assertRaisesRegex(ValueError, "ActuatorSensorEncoder got unknown parameter"):
+            builder.add_actuator(
+                DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 1, "offset": 0.1})
+            )
 
         out_of_range = newton.ModelBuilder()
         out_of_range.add_joint_revolute(parent=-1, child=out_of_range.add_link(), axis=newton.Axis.Z)
@@ -3268,7 +3270,7 @@ class TestSensors(unittest.TestCase):
             pos_index=template.joint_q_start[j_motor],
             kp=kp,
             kd=kd,
-            sensor=(SensorEncoder, {"output_joint": "backlash"}),
+            sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
         )
 
         builder = newton.ModelBuilder()
@@ -3295,7 +3297,7 @@ class TestSensors(unittest.TestCase):
         expected = np.zeros(model.joint_dof_count)
         expected[motor_qd] = kp * (target - (q[motor_q] + q[backlash_q])) - kd * (qd[motor_qd] + qd[backlash_qd])
         np.testing.assert_allclose(control.joint_f.numpy(), expected, rtol=1e-5, atol=1e-6)
-        with self.assertWarnsRegex(NewtonWarning, "SensorEncoder"):
+        with self.assertWarnsRegex(NewtonWarning, "ActuatorSensorEncoder"):
             actuator.set_effort_mode_implicit(JointSpaceResponse(model))
 
     def test_gear_reads_measured_position_in_actuator_units(self):
@@ -3325,7 +3327,7 @@ class TestSensors(unittest.TestCase):
             index=[template.joint_qd_start[j_motor], template.joint_qd_start[j_other]],
             kp=kp,
             kd=kd,
-            sensor=(SensorEncoder, {"output_joint": "backlash"}),
+            sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
             transmission=(TransmissionFixed, {"gear": gear.tolist()}),
         )
 
@@ -3364,7 +3366,7 @@ class TestSensors(unittest.TestCase):
             index=builder.joint_qd_start[j_motor],
             kp=100.0,
             clamping=[(ClampingDCMotor, {"saturation_effort": 10.0, "velocity_limit": 10.0, "max_motor_effort": 10.0})],
-            sensor=(SensorEncoder, {"output_joint": "backlash"}),
+            sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
             transmission=(TransmissionFixed, {"gear": 2.0}),
         )
         model = builder.finalize()
@@ -4697,7 +4699,7 @@ class TestActuatorStep(unittest.TestCase):
                 -4,
             ),
             (
-                (DrivePD, {"sensor": (SensorEncoder, {"output_joint": 0})}),
+                (DrivePD, {"sensor": (ActuatorSensorEncoder, {"output_joint": 0})}),
                 [20, 40, 60, 80, 100],
                 [2, 2, 2, 2, 2],
                 -20,
@@ -6056,7 +6058,7 @@ def Xform "World"
         from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY  # noqa: PLC0415
 
         newton.actuators.register_actuator_component(
-            "TestEncoderAPI", SensorEncoder, newton.actuators.ComponentKind.SENSOR
+            "TestEncoderAPI", ActuatorSensorEncoder, newton.actuators.ComponentKind.SENSOR
         )
         self.addCleanup(_SCHEMA_REGISTRY.pop, "TestEncoderAPI")
         asset = os.path.join(os.path.dirname(__file__), "assets", "actuator_test.usda")
@@ -6073,7 +6075,9 @@ def Xform "World"
 
         builder, result = load("/World/Robot/Joint2")
         model = builder.finalize()
-        encoders = [actuator.sensor for actuator in model.actuators if isinstance(actuator.sensor, SensorEncoder)]
+        encoders = [
+            actuator.sensor for actuator in model.actuators if isinstance(actuator.sensor, ActuatorSensorEncoder)
+        ]
         self.assertEqual(len(encoders), 1)
         joint2 = result["path_joint_map"]["/World/Robot/Joint2"]
         np.testing.assert_array_equal(encoders[0].output_joint_indices.numpy(), [builder.joint_qd_start[joint2]])

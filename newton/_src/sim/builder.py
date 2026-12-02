@@ -127,7 +127,7 @@ if TYPE_CHECKING:
     from ..actuators.command_interfaces.base import CommandInterfaceBase
     from ..actuators.drives.base import DriveBase
     from ..actuators.motor_dc import MotorDC
-    from ..actuators.sensors.base import SensorBase
+    from ..actuators.sensors.base import ActuatorSensorBase
     from ..actuators.transmissions.base import TransmissionBase
     from ..geometry.types import TetMesh
 
@@ -1108,7 +1108,7 @@ class ModelBuilder:
         motor_class: type | None = None  # Motor class (e.g. MotorDC), or None
         motor_shared_kwargs: dict = field(default_factory=dict)  # Shared motor kwargs
         motor_args: list[dict[str, Any]] = field(default_factory=list)  # Per-actuator motor array params
-        sensor_class: type | None = None  # Sensor class (e.g. SensorEncoder), or None
+        sensor_class: type | None = None  # Sensor class (e.g. ActuatorSensorEncoder), or None
         sensor_shared_kwargs: dict = field(default_factory=dict)  # Shared sensor kwargs
         sensor_args: list[dict[str, Any]] = field(default_factory=list)  # Per-actuator sensor params
         transmission_class: type | None = None  # Transmission class (e.g. TransmissionFixed), or None
@@ -3799,7 +3799,7 @@ class ModelBuilder:
         *,
         command_interface: tuple[type[CommandInterfaceBase], dict[str, Any]] | None = None,
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
-        sensor: tuple[type[SensorBase], dict[str, Any]] | None = None,
+        sensor: tuple[type[ActuatorSensorBase], dict[str, Any]] | None = None,
         transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> int:
@@ -3839,11 +3839,11 @@ class ModelBuilder:
                 E.g. ``(CommandInterfaceDelay, {"delay_steps": 3})``.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
                 clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
-            sensor: Optional ``(SensorClass, kwargs)`` tuple that measures
+            sensor: Optional ``(ActuatorSensorClass, kwargs)`` tuple that measures
                 the joint positions before the *transmission* maps them, e.g.
-                ``(SensorEncoder, {"output_joint": "backlash"})`` behind a
+                ``(ActuatorSensorEncoder, {"output_joint": "backlash"})`` behind a
                 backlash joint. Parameters listed in the class's
-                :attr:`~newton.actuators.SensorBase.JOINT_PARAMS` take a joint
+                :attr:`~newton.actuators.ActuatorSensorBase.JOINT_PARAMS` take a joint
                 index or a joint label.
             transmission: Optional ``(TransmissionClass, kwargs)`` tuple that
                 maps the joints of *index* onto one actuator coordinate, and

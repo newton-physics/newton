@@ -24,7 +24,7 @@ from .drives import (
 )
 from .joint_space_response import JointSpaceResponse
 from .motor_dc import MotorDC
-from .sensors import SensorBase, SensorEncoder
+from .sensors import ActuatorSensorBase, ActuatorSensorEncoder
 from .space import DriveOutputSpace
 from .transmissions import TransmissionBase, TransmissionDirect, TransmissionFixed
 from .usd_parser import (
@@ -38,6 +38,8 @@ from .usd_parser import (
 __all__ = [
     "Actuator",
     "ActuatorParsed",
+    "ActuatorSensorBase",
+    "ActuatorSensorEncoder",
     "BatteryBase",
     "BatteryConstantResistance",
     "ClampingBase",
@@ -58,8 +60,6 @@ __all__ = [
     "JointSpaceResponse",
     "MotorDC",
     "SchemaNames",
-    "SensorBase",
-    "SensorEncoder",
     "TransmissionBase",
     "TransmissionDirect",
     "TransmissionFixed",

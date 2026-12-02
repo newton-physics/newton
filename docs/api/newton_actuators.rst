@@ -28,6 +28,8 @@ construction.
 
    Actuator
    ActuatorParsed
+   ActuatorSensorBase
+   ActuatorSensorEncoder
    BatteryBase
    BatteryConstantResistance
    ClampingBase
@@ -48,8 +50,6 @@ construction.
    JointSpaceResponse
    MotorDC
    SchemaNames
-   SensorBase
-   SensorEncoder
    TransmissionBase
    TransmissionDirect
    TransmissionFixed

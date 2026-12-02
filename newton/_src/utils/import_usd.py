@@ -3144,7 +3144,7 @@ def parse_usd(
 
     # Parse Newton actuator prims from the USD stage.
     from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
-    from ..actuators.sensors.base import SensorBase  # noqa: PLC0415
+    from ..actuators.sensors.base import ActuatorSensorBase  # noqa: PLC0415
     from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
 
     actuator_count = 0
@@ -3193,7 +3193,7 @@ def parse_usd(
         clamping_specs = []
         sensor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
-            if issubclass(comp_class, SensorBase):
+            if issubclass(comp_class, ActuatorSensorBase):
                 sensor_kwargs = dict(comp_kwargs)
                 for name in comp_class.JOINT_PARAMS:
                     path = sensor_kwargs.get(name)

@@ -30,7 +30,7 @@ from .drives import (
     DrivePD,
     DrivePID,
 )
-from .sensors import SensorBase
+from .sensors import ActuatorSensorBase
 from .utils import _ALLOW_UNSAFE_TORCH_CHECKPOINTS_DEPRECATION_MSG, _looks_like_torch_checkpoint, load_metadata
 
 _COMPONENT_KIND_DELAY_DEPRECATION_MSG = (
@@ -81,8 +81,8 @@ class ActuatorParsed:
 
     drive_class: type[DriveBase]
     drive_kwargs: dict[str, Any] = field(default_factory=dict)
-    component_specs: list[tuple[type[ClampingBase | SensorBase | CommandInterfaceBase], dict[str, Any]]] = field(
-        default_factory=list
+    component_specs: list[tuple[type[ClampingBase | ActuatorSensorBase | CommandInterfaceBase], dict[str, Any]]] = (
+        field(default_factory=list)
     )
     target_path: str = ""
     """Joint target path (USD prim path of the driven joint)."""
@@ -264,7 +264,7 @@ def parse_actuator_prim(prim, *, allow_unsafe_torch_checkpoints: bool = False) -
 
     Each detected schema directly maps to a component class with its
     extracted params. A joint parameter of a sensor (see
-    :attr:`~newton.actuators.SensorBase.JOINT_PARAMS`) is read from
+    :attr:`~newton.actuators.ActuatorSensorBase.JOINT_PARAMS`) is read from
     the relationship of the same name, e.g. ``newton:outputJoint`` for
     ``output_joint``. Returns ``None`` if the prim is not a ``NewtonActuator``.
 
