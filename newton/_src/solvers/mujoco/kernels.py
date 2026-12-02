@@ -215,21 +215,36 @@ def convert_solref(ke: float, kd: float, d_width: float, d_r: float) -> wp.vec2:
 
 
 @wp.func
-def _normal_contact_gain_factor(
-    invweight: float,
+def _normal_contact_gain(
     impedance: float,
     friction: float,
     condim: int,
     impratio_invsqrt: float,
     is_elliptic: bool,
 ) -> float:
-    """Scale normal force gains for MuJoCo's resting-contact regularization."""
-    factor = invweight * (1.0 - impedance)
+    """Return the normal stiffness gain per unit ``invweight`` for MuJoCo's contact regularization."""
+    gain = 1.0 - impedance
     if not is_elliptic and condim > 1:
         # Sum 2 * (condim - 1) pyramid edges, each with the same regularizer.
         mu2 = friction * friction
-        factor *= mu2 * (1.0 + mu2) * impratio_invsqrt * impratio_invsqrt / float(condim - 1)
-    return factor
+        gain *= mu2 * (1.0 + mu2) * impratio_invsqrt * impratio_invsqrt / float(condim - 1)
+    return gain
+
+
+@wp.func
+def _force_space_contact_solref(
+    ke: float, kd: float, invweight: float, impedance: float, gain: float, refsafe: bool, dt: float
+) -> wp.vec2:
+    """Match the settled depth ``m * g / ke`` and the damping ratio ``kd / (2 * sqrt(ke * m))``."""
+    critical_timeconst = 1.0 / wp.sqrt(wp.max(ke * invweight * gain, FLOAT64_EPS))
+    dampratio = 0.5 * kd * wp.sqrt(invweight * (impedance + gain) / wp.max(ke, FLOAT64_EPS))
+    dampratio = wp.max(dampratio, FLOAT64_EPS)
+    timeconst = critical_timeconst / dampratio
+    if refsafe and dampratio > 1.0:
+        # Keep the stiffness; cap overdamped damping at the refsafe floor.
+        timeconst = wp.min(wp.max(timeconst, 2.0 * dt), critical_timeconst)
+        dampratio = critical_timeconst / timeconst
+    return wp.vec2(timeconst, dampratio)
 
 
 @wp.func
@@ -764,20 +779,15 @@ def convert_newton_contacts_to_mjwarp_kernel(
                 m_inv = invw_a + invw_b
                 dmax = solimp[1]
                 if m_inv > 0.0 and dmax < 1.0:
-                    factor = _normal_contact_gain_factor(
-                        m_inv,
+                    gain = _normal_contact_gain(
                         dmax,
                         friction[0],
                         condim,
                         opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]],
                         is_elliptic,
                     )
-                    solref = convert_solref(
-                        wp.max(ke * factor, FLOAT64_EPS),
-                        wp.max(kd * factor, FLOAT64_EPS),
-                        1.0,
-                        1.0,
-                    )
+                    dt = world_timestep[worldid % world_timestep.shape[0]]
+                    solref = _force_space_contact_solref(ke, kd, m_inv, dmax, gain, refsafe, dt)
 
         # Convert Newton per-contact stiffness/damping to MuJoCo solref
         # (timeconst, dampratio). Per-contact overrides take precedence over
@@ -790,8 +800,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
             invweight = body_invweight0[worldid, mj_body_a][0] + body_invweight0[worldid, mj_body_b][0]
             if contact_ke > 0.0 and invweight > 0.0 and solimp[1] < 1.0:
                 imp = solimp[1]
-                factor = _normal_contact_gain_factor(
-                    invweight,
+                gain = _normal_contact_gain(
                     imp,
                     friction[0],
                     condim,
@@ -799,18 +808,12 @@ def convert_newton_contacts_to_mjwarp_kernel(
                     is_elliptic,
                 )
                 solimp = vec5(imp, imp, 0.001, 1.0, 0.5)
-                contact_ke = wp.max(contact_ke * factor, FLOAT64_EPS)
                 kd = rigid_contact_damping[tid]
-                critical_timeconst = wp.sqrt(1.0 / contact_ke)
-                timeconst = critical_timeconst
                 if kd > 0.0:
-                    timeconst = 2.0 / wp.max(kd * factor, FLOAT64_EPS)
-                    if refsafe and timeconst < critical_timeconst:
-                        # Keep the stiffness; cap overdamped damping at the refsafe floor.
-                        dt = world_timestep[worldid % world_timestep.shape[0]]
-                        timeconst = wp.min(wp.max(timeconst, 2.0 * dt), critical_timeconst)
-                dampratio = critical_timeconst / timeconst
-                solref = wp.vec2(timeconst, dampratio)
+                    dt = world_timestep[worldid % world_timestep.shape[0]]
+                    solref = _force_space_contact_solref(contact_ke, kd, invweight, imp, gain, refsafe, dt)
+                else:
+                    solref = wp.vec2(1.0 / wp.sqrt(wp.max(contact_ke * invweight * gain, FLOAT64_EPS)), 1.0)
 
         if recovery_slot >= 0 and dist < margin:
             dt = world_timestep[worldid % world_timestep.shape[0]]
