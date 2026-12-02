@@ -128,6 +128,9 @@ class PowerSupplyBase:
     a first-order lag of time constant :attr:`bus_time_constant`. A load reads
     the voltage of the previous step, so the loop is explicit.
 
+    As for an :class:`~newton.actuators.Actuator`, a supply that keeps no
+    state between steps (see :meth:`is_stateful`) needs no :class:`State`.
+
     Subclasses implement :meth:`resolve_arguments`, :meth:`initial_state` and
     :meth:`advance`, :meth:`new_state` when their :class:`State` holds more
     arrays, and :meth:`stack` when an argument is not a scalar.
@@ -258,6 +261,7 @@ class PowerSupplyBase:
         """Whether a parameter array requires gradients, so that :meth:`state` allocates gradients."""
         self._terminal_voltage = wp.zeros(count, dtype=float, device=self.device)
         self._reference: PowerSupplyBase.State | None = None
+        self._stateless_states: tuple[PowerSupplyBase.State, PowerSupplyBase.State] | None = None
 
     def _check_shapes(self, *names: str, width: int | None = None) -> None:
         """Raise ``ValueError`` unless each named array has shape ``(B,)``, or ``(B, width)``."""
@@ -267,8 +271,16 @@ class PowerSupplyBase:
             if shape != expected:
                 raise ValueError(f"{name} shape {shape} must be {expected}")
 
-    def state(self, requires_grad: bool | None = None) -> PowerSupplyBase.State:
-        """Return a new state at the initial condition of every supply.
+    def is_stateful(self) -> bool:
+        """Return True if the supplies keep a state between steps.
+
+        A stateless supply needs no :class:`State`: :meth:`state` returns
+        ``None``, and :meth:`step` and :meth:`reset` take none.
+        """
+        return True
+
+    def state(self, requires_grad: bool | None = None) -> PowerSupplyBase.State | None:
+        """Return a new state at the initial condition of every supply, or None if stateless.
 
         Args:
             requires_grad: Whether the state arrays require gradients. ``None``
@@ -276,6 +288,8 @@ class PowerSupplyBase:
                 through the load currents or the state when no parameter
                 requires gradients.
         """
+        if not self.is_stateful():
+            return None
         state = self.new_state(self.requires_grad if requires_grad is None else requires_grad)
         self._fill_initial_state(state)
         if self._reference is None:
@@ -285,9 +299,9 @@ class PowerSupplyBase:
     def step(
         self,
         sim_control: Any,
-        current_state: PowerSupplyBase.State,
-        next_state: PowerSupplyBase.State,
-        dt: float,
+        current_state: PowerSupplyBase.State | None = None,
+        next_state: PowerSupplyBase.State | None = None,
+        dt: float | None = None,
         *,
         next_control: Any | None = None,
     ) -> None:
@@ -300,21 +314,26 @@ class PowerSupplyBase:
         Args:
             sim_control: Object carrying ``actuator_supply_current``, e.g.
                 :class:`~newton.Control`.
-            current_state: State at the start of the step.
-            next_state: State to write; must not be *current_state*.
-            dt: Timestep [s].
+            current_state: State at the start of the step. ``None`` for a
+                stateless supply.
+            next_state: State to write; must not be *current_state*. ``None``
+                for a stateless supply.
+            dt: Timestep [s]. Required unless the supply is stateless.
             next_control: Object carrying ``actuator_supply_voltage`` for the
                 next step. ``None`` writes it to *sim_control*.
         """
         name = type(self).__name__
+        load_current = _require_array(sim_control, "actuator_supply_current")
+        load_voltage = _require_array(sim_control if next_control is None else next_control, "actuator_supply_voltage")
+        if current_state is None and next_state is None and not self.is_stateful():
+            current_state, next_state = self._states_of_stateless_step(self.requires_grad or load_current.requires_grad)
+            dt = 0.0 if dt is None else dt
         if dt is None:
             raise ValueError(f"{name}.step() requires dt")
         if current_state is None or next_state is None:
             raise ValueError(f"{name}.step() requires current_state and next_state; create them with state()")
         if next_state is current_state:
             raise ValueError(f"{name}.step() requires two distinct states")
-        load_current = _require_array(sim_control, "actuator_supply_current")
-        load_voltage = _require_array(sim_control if next_control is None else next_control, "actuator_supply_voltage")
         if load_current.requires_grad and not (
             current_state.current.requires_grad and next_state.current.requires_grad
         ):
@@ -353,7 +372,7 @@ class PowerSupplyBase:
     def reset(
         self,
         sim_control: Any,
-        state: PowerSupplyBase.State,
+        state: PowerSupplyBase.State | None = None,
         *,
         world_mask: wp.array[wp.bool] | None = None,
     ) -> None:
@@ -362,18 +381,21 @@ class PowerSupplyBase:
         Args:
             sim_control: Object carrying ``actuator_supply_voltage``, written
                 for the loads of the selected supplies, e.g. :class:`~newton.Control`.
-            state: State to reset, i.e. the *current_state* of the next :meth:`step`.
+            state: State to reset, i.e. the *current_state* of the next
+                :meth:`step`. ``None`` for a stateless supply.
             world_mask: Optional boolean mask of shape ``(world_count + 1,)``
                 specifying which worlds to reset. Entries before the last select
                 local worlds by index, and the final entry selects supplies
                 whose world is ``-1``. If ``None``, all supplies are reset.
         """
+        if state is None and self.is_stateful():
+            raise ValueError(f"{type(self).__name__}.reset() requires state")
         world_mask = normalize_reset_world_mask(world_mask, world_count=self.world_count, device=self.device)
         if self._reference is None:
             self._reference = self.new_state(self.requires_grad)
         self._fill_initial_state(self._reference)
         selection = [self.world, self.world_count, world_mask]
-        for name, target in vars(state).items():
+        for name, target in vars(state).items() if state is not None else ():
             if isinstance(target, wp.array):
                 wp.launch(
                     _reset_rows_1d if target.ndim == 1 else _reset_rows_2d,
@@ -385,10 +407,19 @@ class PowerSupplyBase:
         wp.launch(
             _reset_load_voltage,
             dim=self.num_power_supplies,
-            inputs=[*selection, self.load_start, self.loads, state.voltage],
+            inputs=[*selection, self.load_start, self.loads, self._reference.voltage],
             outputs=[_require_array(sim_control, "actuator_supply_voltage")],
             device=self.device,
         )
+
+    def _states_of_stateless_step(self, requires_grad: bool) -> tuple[PowerSupplyBase.State, PowerSupplyBase.State]:
+        """Return the buffers a stateless supply steps with: an unused current state and a next state."""
+        if self._stateless_states is None:
+            self._stateless_states = (self.new_state(False), self.new_state(False))
+        if requires_grad:
+            # Fresh arrays per step keep the values recorded on a tape.
+            return self.new_state(True), self.new_state(True)
+        return self._stateless_states
 
     def _fill_initial_state(self, state: PowerSupplyBase.State) -> None:
         state.current.zero_()

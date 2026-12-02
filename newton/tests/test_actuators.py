@@ -2947,15 +2947,13 @@ class TestMotorDC(unittest.TestCase):
                 model = builder.finalize(device=device, requires_grad=True)
                 actuator, state, supply = model.actuators[0], model.state(), model.power_supplies[0]
                 controls = tuple(model.control() for _ in range(4))
-                supply_states = [supply.state() for _ in range(4)]
+                self.assertIsNone(supply.state())
                 for control in controls:
                     control.joint_target_q.fill_(0.5)
                 with wp.Tape() as tape:
                     for k in range(3):
                         actuator.step(state, controls[k], dt=0.01)
-                        supply.step(
-                            controls[k], supply_states[k], supply_states[k + 1], dt=0.01, next_control=controls[k + 1]
-                        )
+                        supply.step(controls[k], next_control=controls[k + 1])
                 tape.backward(grads={controls[2].joint_f: wp.ones_like(controls[2].joint_f)})
                 np.testing.assert_allclose(controls[2].joint_f.numpy(), [4.0625], rtol=1e-6)
                 np.testing.assert_allclose(actuator.drive.kp.grad.numpy(), [2.8125], rtol=1e-6)
@@ -2974,7 +2972,6 @@ class TestMotorDC(unittest.TestCase):
             load_start=wp.array([0, 1], dtype=wp.int32, device=device),
             loads=wp.array([0], dtype=wp.int32, device=device),
         )
-        states = [supply.state() for _ in range(3)]
         controls = [
             {
                 "actuator_supply_current": wp.full(1, current, dtype=float, device=device),
@@ -2984,26 +2981,31 @@ class TestMotorDC(unittest.TestCase):
         ]
         with wp.Tape() as tape:
             for k in range(2):
-                supply.step(controls[k], states[k], states[k + 1], dt=0.01, next_control=controls[k + 1])
+                supply.step(controls[k], next_control=controls[k + 1])
         voltages = [c["actuator_supply_voltage"] for c in controls[1:]]
         tape.backward(grads={v: wp.ones(1, dtype=float, device=device) for v in voltages})
         np.testing.assert_allclose([v.numpy()[0] for v in voltages], [8.0, 6.0])
         np.testing.assert_allclose(supply.resistance.grad.numpy(), [-6.0], rtol=1e-6)
 
     def test_dc_source_load_current_gradient_with_fixed_parameters(self):
-        """A differentiable load current needs states with gradients: ``V = E - R I`` has derivative ``-R``."""
+        """``V = E - R I`` has derivative ``-R`` over the load current; a source with a lag needs states with gradients."""
         device = wp.get_device()
-        supply = _supplies(PowerSupplyDCSource, {"nominal_voltage": 10.0, "resistance": 1.0})
+        source = {"nominal_voltage": 10.0, "resistance": 1.0}
+        supply = _supplies(PowerSupplyDCSource, source)
         current = wp.full(1, 2.0, dtype=float, device=device, requires_grad=True)
         voltage = wp.zeros(1, dtype=float, device=device, requires_grad=True)
         control = {"actuator_supply_current": current, "actuator_supply_voltage": voltage}
-        with self.assertRaisesRegex(ValueError, "states without gradients"):
-            supply.step(control, supply.state(), supply.state(), dt=0.01)
         with wp.Tape() as tape:
-            supply.step(control, supply.state(requires_grad=True), supply.state(requires_grad=True), dt=0.01)
+            supply.step(control)
         tape.backward(grads={voltage: wp.ones(1, dtype=float, device=device)})
         np.testing.assert_allclose(voltage.numpy(), [8.0])
         np.testing.assert_allclose(current.grad.numpy(), [-1.0])
+
+        lagged = _supplies(PowerSupplyDCSource, {**source, "capacitance": 0.5})
+        with self.assertRaisesRegex(ValueError, "requires current_state and next_state"):
+            lagged.step(control, dt=0.01)
+        with self.assertRaisesRegex(ValueError, "states without gradients"):
+            lagged.step(control, lagged.state(), lagged.state(), dt=0.01)
 
     def test_compute(self):
         """Construct the motor directly and call compute() from a voltage command.
@@ -3104,7 +3106,6 @@ class TestMotorDC(unittest.TestCase):
         (sources,) = model.power_supplies
         np.testing.assert_array_equal(sources.load_start.numpy(), [0, 2, 3, 5, 6])
         np.testing.assert_array_equal(sources.loads.numpy(), np.arange(6))
-        supply_states = [sources.state(), sources.state()]
 
         q = np.array([0.3, 0.015, -0.1, -0.2, -0.017, 0.4], dtype=np.float32)
         qd = np.array([0.0, 0.0, 6.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -3133,16 +3134,13 @@ class TestMotorDC(unittest.TestCase):
             applied = np.zeros(model.joint_dof_count)
             np.add.at(applied, dof, kt * current)
             np.testing.assert_allclose(control.joint_f.numpy(), applied, rtol=1e-4)
-            sources.step(control, *supply_states, dt=dt)
-            supply_states.reverse()
+            sources.step(control)
             drawn = np.bincount(source, duty * current, minlength=4)
-            np.testing.assert_allclose(supply_states[0].current.numpy(), drawn, rtol=1e-4, atol=1e-6)
             if step == 0:
                 self.assertTrue(0.0 < drawn[0] < duty[0] * current[0] and drawn[1] < 0.0)
 
-        sources.reset(control, supply_states[0], world_mask=wp.array([True, False, False], dtype=wp.bool))
+        sources.reset(control, world_mask=wp.array([True, False, False], dtype=wp.bool))
         expected = np.where(np.arange(4) < 2, nominal, nominal - source_resistance * drawn)
-        np.testing.assert_allclose(supply_states[0].voltage.numpy(), expected, rtol=1e-5)
         np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), expected[source], rtol=1e-5)
 
 

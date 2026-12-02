@@ -29,7 +29,8 @@ class PowerSupplyDCSource(PowerSupplyBase):
     `BAM <https://github.com/Rhoban/bam>`_. A net regenerative current raises
     the voltage above :math:`E`, and the source never disconnects. A capacitor
     :math:`C` across the output is the bus lag of :class:`PowerSupplyBase`
-    with time constant :math:`R C`.
+    with time constant :math:`R C`. Without a lag the source keeps no state,
+    and :meth:`step` takes only the control.
 
     With :class:`~newton.actuators.MotorDC` loads of conductance
     :math:`G = \\sum d_{\\max}^2 / R_{\\text{motor}}` and no active current
@@ -87,6 +88,11 @@ class PowerSupplyDCSource(PowerSupplyBase):
         """Series resistance [Ω], shape (B,)."""
         self._check_shapes("nominal_voltage", "resistance")
         self.requires_grad = self.requires_grad or nominal_voltage.requires_grad or resistance.requires_grad
+        self._stateful = bool(self.bus_time_constant.numpy().any())
+
+    def is_stateful(self) -> bool:
+        """Return True if a source had a bus lag at construction; without one, a source keeps no state."""
+        return self._stateful
 
     def initial_state(self, state: PowerSupplyBase.State) -> None:
         wp.copy(state.voltage, self.nominal_voltage)

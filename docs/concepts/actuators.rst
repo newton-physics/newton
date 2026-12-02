@@ -942,10 +942,14 @@ To set up and run power supplies:
   maps each supply to its world, e.g. to randomize the parameters per world.
   :attr:`PowerSupplyBase.loads` and :attr:`PowerSupplyBase.load_start` give
   the actuators of each supply.
-* Every supply keeps its state, e.g. its bus voltage and the charge of a
-  battery, in two :class:`PowerSupplyBase.State` objects from
-  :meth:`PowerSupplyBase.state`, swapped after each step like the state of a
-  :ref:`stateful actuator <stateful-actuators>`.
+* A supply with state, e.g. the charge of a battery or the bus voltage of a
+  source with a lag, keeps it in two :class:`PowerSupplyBase.State` objects
+  from :meth:`PowerSupplyBase.state`, swapped after each step like the state
+  of a :ref:`stateful actuator <stateful-actuators>`.  A supply without, e.g.
+  a DC source without lag, returns ``None`` from
+  :meth:`PowerSupplyBase.state` (see :meth:`PowerSupplyBase.is_stateful`), and
+  its :meth:`~PowerSupplyBase.step` and :meth:`~PowerSupplyBase.reset` need
+  neither states nor ``dt``.
 * :meth:`PowerSupplyBase.step` advances the supplies by ``dt`` and writes the
   new supply voltage.  Call it once per step after the actuators.  A change
   of a supply parameter, e.g. a randomized ``nominal_voltage`` after
