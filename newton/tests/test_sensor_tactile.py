@@ -5,6 +5,7 @@
 
 import math
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -491,7 +492,8 @@ class TestSensorTactile(unittest.TestCase):
                 SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals, **kwargs)
         with self.assertRaisesRegex(ValueError, "tolerance must be finite and positive"):
             SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals, tolerance=1.0e-320)
-        with self.assertRaisesRegex(ValueError, "finite length"):
+        with warnings.catch_warnings(), self.assertRaisesRegex(ValueError, "finite length"):
+            warnings.simplefilter("error")
             SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals * 1.0e20)
         with self.assertRaisesRegex(ValueError, "taxel_normals"):
             SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals[:-1])

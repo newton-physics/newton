@@ -843,7 +843,8 @@ class SensorTactile:
             raise ValueError("taxel_normals must have the same shape as taxel_points")
         if not np.isfinite(points).all() or not np.isfinite(normals).all():
             raise ValueError("taxel_points and taxel_normals must be finite")
-        normal_lengths = np.linalg.norm(normals, axis=1)
+        with np.errstate(over="ignore"):
+            normal_lengths = np.linalg.norm(normals, axis=1)
         if not np.isfinite(normal_lengths).all() or np.any(normal_lengths < 1.0e-8):
             raise ValueError("taxel_normals must be nonzero and of finite length")
         lengths = {"tolerance": tolerance, "reference_search": reference_search}
