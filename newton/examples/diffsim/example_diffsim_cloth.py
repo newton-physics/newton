@@ -70,6 +70,7 @@ class Example:
 
         # setup training parameters
         self.train_iter = 0
+        self.rendered_iter = 0
         self.train_rate = 5.0
         self.target = (0.0, 8.0, 0.0)
         self.com = wp.zeros(1, dtype=wp.vec3, requires_grad=True)
@@ -188,12 +189,16 @@ class Example:
         assert most(np.diff(self.loss_history[:-1]) < -1.0)
 
     def render(self):
-        if self.viewer.is_paused():
-            self.viewer.begin_frame(self.viewer.time)
-            self.viewer.end_frame()
-            return
+        # A single step while paused trains an iteration that is not shown yet.
+        stepped = self.train_iter != self.rendered_iter
+        self.rendered_iter = self.train_iter
 
-        if self.frame > 0 and self.train_iter % 4 != 0:
+        if self.viewer.is_paused():
+            if not stepped:
+                self.viewer.begin_frame(self.viewer.time)
+                self.viewer.end_frame()
+                return
+        elif self.frame > 0 and self.train_iter % 4 != 0:
             return
 
         # draw trajectory
