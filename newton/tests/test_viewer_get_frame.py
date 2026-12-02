@@ -16,6 +16,7 @@ from newton._src.viewer import viewer_gl
 from newton._src.viewer.gl import opengl
 from newton._src.viewer.gl.opengl import RendererGL
 from newton._src.viewer.viewer_gl import ViewerGL
+from newton._src.viewer.viewer_gui import ViewerGui
 from newton.tests.unittest_utils import import_pyglet_window, requires
 
 
@@ -503,6 +504,28 @@ class TestViewerGLGetFrame(unittest.TestCase):
             np.testing.assert_array_equal(viewer.get_frame().numpy(), image)
         finally:
             viewer.close()
+
+    @requires("imgui_bundle")
+    def test_heatmap_cells_are_sharp(self):
+        """Draw each heatmap cell in one color, without blending its neighbors."""
+        with wp.ScopedDevice("cpu"):
+            viewer = _make_headless_viewer_gl_or_skip(self, width=640, height=480)
+        self.addCleanup(viewer.close)
+        # Headless viewers have no GUI of their own.
+        viewer.gui = ViewerGui(viewer, viewer.renderer.window)
+        viewer.gui.ui.io.set_ini_filename("")
+        viewer.begin_frame(0.0)
+        viewer.log_array("board", np.indices((4, 6)).sum(axis=0) % 2)
+        viewer.end_frame()
+        frame = viewer.get_frame(render_ui=True).numpy()
+
+        colors = viewer._plot_logger._heatmap_color_lut[:, :3]
+        low, high = (np.all(frame == color, axis=-1) for color in (colors[0], colors[-1]))
+        rows, cols = np.nonzero(high)
+        # Bright cells touch all four edges, so their bounding box is the heatmap.
+        cells = (low | high)[rows.min() : rows.max() + 1, cols.min() : cols.max() + 1]
+        self.assertGreater(cells.size, 10000)
+        self.assertTrue(cells.all())
 
     def test_recreated_viewer_renders_frame(self):
         """Verify a viewer renders after a previous viewer was closed."""
