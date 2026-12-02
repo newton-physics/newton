@@ -196,8 +196,10 @@ Camera Render Modes
   metallic-roughness BRDF, emissive surfaces, and the ambient sky and ground as an environment
   light, for high fidelity.
 
-Depth, normal, shape-index and albedo outputs are the same in both modes. Each mode compiles its
-own kernel once, so a sensor can switch per :meth:`~newton.sensors.SensorCamera.update` call:
+Depth, normal, shape-index and albedo outputs are the same in both modes, up to floating-point
+rounding. Each mode compiles its own kernel once, so a sensor can switch per
+:meth:`~newton.sensors.SensorCamera.update` call, and ``path_samples_per_pixel`` changes without
+recompiling:
 
 .. code-block:: python
 

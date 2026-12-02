@@ -380,7 +380,7 @@ def create_kernel(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
-        seed: wp.uint32,
+        path_sampling: path_trace.PathSampling,
     ) -> ShadeResult:
         result = ShadeResult()
         result.albedo = wp.vec3f(0.0)
@@ -424,7 +424,7 @@ def create_kernel(
                     albedo_color,
                     trace.ray_origin_world,
                     trace.ray_dir_world,
-                    seed,
+                    path_sampling,
                     world_index,
                     light_count,
                     bvh_shapes_size,
@@ -558,7 +558,7 @@ def create_kernel(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
-        seed: wp.uint32,
+        path_sampling: path_trace.PathSampling,
     ) -> RenderSample:
         result = RenderSample()
         result.hit = wp.bool(False)
@@ -655,7 +655,7 @@ def create_kernel(
             light_orientations,
             light_colors,
             ambient_lighting,
-            seed,
+            path_sampling,
         )
         result.albedo = shade.albedo
         result.color = shade.color
@@ -723,6 +723,7 @@ def create_kernel(
         ambient_lighting: wp.array[wp.vec3f],
         # Path tracing
         frame_seed: wp.uint32,
+        path_samples_per_pixel: wp.int32,
         # Outputs
         out_color: wp.array[wp.uint32],
         out_depth: wp.array[wp.float32],
@@ -751,7 +752,9 @@ def create_kernel(
         pixels_per_view = img_width * img_height
         out_index = view_index * pixels_per_view + py * img_width + px
         # Path tracing seeds: distinct per pixel, sample and frame.
-        seed = wp.uint32(out_index) * wp.uint32(sample_count) + frame_seed * wp.uint32(0x9E3779B1)
+        path_sampling = path_trace.PathSampling()
+        path_sampling.seed = wp.uint32(out_index) * wp.uint32(sample_count) + frame_seed * wp.uint32(0x9E3779B1)
+        path_sampling.sample_count = path_samples_per_pixel
 
         # With an explicit mapping, a valid entry is a world index in
         # ``[0, world_count)``. ``DISABLE_PRESERVE`` leaves the outputs untouched;
@@ -856,7 +859,7 @@ def create_kernel(
                 light_orientations,
                 light_colors,
                 ambient_lighting,
-                seed,
+                path_sampling,
             )
             if not sample.hit:
                 write_clear_outputs(
@@ -976,7 +979,7 @@ def create_kernel(
                     light_orientations,
                     light_colors,
                     ambient_lighting,
-                    seed + wp.uint32(sample_index),
+                    path_trace.offset_seed(path_sampling, sample_index),
                 )
                 if not sample.hit:
                     if wp.static(state.render_color):
@@ -1180,7 +1183,7 @@ def create_kernel(
                             light_orientations,
                             light_colors,
                             ambient_lighting,
-                            seed + wp.uint32(sample_index),
+                            path_trace.offset_seed(path_sampling, sample_index),
                         )
                         sample_color = shade.color
                         sample_albedo = shade.albedo

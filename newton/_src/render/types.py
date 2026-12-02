@@ -105,7 +105,7 @@ class RenderMode(enum.IntEnum):
     """How a camera computes the color of the surfaces its rays hit.
 
     Depth, normal, shape-index and albedo outputs come from the first hit and are the same in
-    every mode; only color and HDR color differ.
+    every mode, up to floating-point rounding; only color and HDR color differ.
 
     .. experimental::
 
@@ -222,7 +222,10 @@ class RenderConfig:
     """How color is computed (see :class:`RenderMode`); switch it per render call to trade speed for fidelity."""
 
     path_samples_per_pixel: int = 16
-    """Paths averaged per pixel with :attr:`RenderMode.PATH_TRACE`."""
+    """Paths averaged per pixel with :attr:`RenderMode.PATH_TRACE`.
+
+    Launch-time only, like :attr:`block_dim`: changing it does not recompile the kernel.
+    """
 
     path_max_bounces: int = 4
     """Maximum surface interactions of each path with :attr:`RenderMode.PATH_TRACE`."""

@@ -561,8 +561,8 @@ class Example:
         if render_config.render_mode == SensorCamera.RenderMode.PATH_TRACE:
             changed, value = ui.slider_int("Samples per Pixel", render_config.path_samples_per_pixel, 1, 64, "%d")
             if changed:
+                # Launch-time only: no kernel rebuild.
                 render_config.path_samples_per_pixel = value
-                show_compile_kernel_info = True
 
         if ui.radio_button(
             "Gaussians: Fast",

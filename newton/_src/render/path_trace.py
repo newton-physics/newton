@@ -34,6 +34,25 @@ _MIN_ALPHA = 1.0e-3
 """Smallest GGX alpha, keeping near-mirror surfaces numerically stable."""
 
 
+@wp.struct
+class PathSampling:
+    """Per-pixel path sampling inputs, passed at launch so changing them does not recompile."""
+
+    seed: wp.uint32
+    """Random seed, distinct per pixel, sample and render call."""
+    sample_count: wp.int32
+    """Paths averaged per pixel."""
+
+
+@wp.func
+def offset_seed(sampling: PathSampling, offset: wp.int32) -> PathSampling:
+    """``sampling`` with its seed offset, for the subsample rays of anti-aliased pixels."""
+    result = PathSampling()
+    result.seed = sampling.seed + wp.uint32(offset)
+    result.sample_count = sampling.sample_count
+    return result
+
+
 @wp.func
 def _luminance(c: wp.vec3f) -> wp.float32:
     return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
@@ -131,8 +150,7 @@ def create_path_radiance_function(
     """Build the function returning the mean radiance of the paths leaving a camera ray's first hit.
 
     Args:
-        config: Render settings; :attr:`RenderConfig.path_samples_per_pixel` and
-            :attr:`RenderConfig.path_max_bounces` are compiled in.
+        config: Render settings; :attr:`RenderConfig.path_max_bounces` is compiled in.
         state: Active render outputs and scene contents.
         surface_albedo: Linear albedo of a hit, including textures, as the ray tracer shades it.
         optix: OptiX shapes to traverse instead of the Warp BVH.
@@ -140,7 +158,6 @@ def create_path_radiance_function(
     closest_hit = raytrace.create_closest_hit_function(config, state, True, optix)
     first_hit = raytrace.create_first_hit_function(config, state, optix)
     max_bounces = max(int(config.path_max_bounces), 1)
-    samples = max(int(config.path_samples_per_pixel), 1)
     light_scale = math.pi
 
     @wp.func
@@ -246,7 +263,7 @@ def create_path_radiance_function(
         first_albedo: wp.vec3f,
         ray_origin: wp.vec3f,
         ray_direction: wp.vec3f,
-        seed: wp.uint32,
+        sampling: PathSampling,
         world_index: wp.int32,
         light_count: wp.int32,
         bvh_shapes_size: wp.int32,
@@ -286,10 +303,10 @@ def create_path_radiance_function(
         ambient_lighting: wp.array[wp.vec3f],
     ) -> wp.vec3f:
         total = wp.vec3f(0.0)
-        # A runtime bound keeps the sample loop rolled; the bounce loop is unrolled.
-        sample_count = wp.int32(wp.static(samples))
+        # The bounce loop is unrolled; the sample loop stays rolled, with its count given at launch.
+        sample_count = wp.max(sampling.sample_count, 1)
         for sample in range(sample_count):
-            rng = wp.rand_init(wp.int32(seed), sample)
+            rng = wp.rand_init(wp.int32(sampling.seed), sample)
             hit = first
             albedo = first_albedo
             direction = ray_direction

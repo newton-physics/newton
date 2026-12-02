@@ -674,7 +674,7 @@ class RenderContext:
             # snapshots the mutable config so a later mutation cannot alter a stored
             # key (state/clear_data are snapshotted the same way on insert).
             # OptiX pipelines are cached on the shapes they trace, so a rebuild releases them.
-            key_config = replace(config, block_dim=0)
+            key_config = replace(config, block_dim=0, path_samples_per_pixel=0)
             cache = self._kernel_cache if optix is None else optix.pipelines
             render_kernel = cache.get((key_config, self._render_state, clear_data))
             if render_kernel is None:
@@ -768,6 +768,7 @@ class RenderContext:
                     self._get_ambient_lighting(),
                     # Path tracing
                     self._next_frame_seed(),
+                    int(config.path_samples_per_pixel),
                     # Outputs
                     color_image,
                     depth_image,
