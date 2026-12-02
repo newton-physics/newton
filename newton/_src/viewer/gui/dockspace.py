@@ -99,12 +99,19 @@ class ViewerDockspace:
         ui.set_next_window_class(self._class)
         if name in self._placed:
             return
-        target = ui.internal.find_window_by_name(self.image_name(image))
-        if target is None or target.dock_node is None:
+        image_name = self.image_name(image)
+        target = ui.internal.find_window_by_name(image_name)
+        if target is None:
+            return
+        # A closed image skips placement during a reset. Reserve its pane for when it reopens.
+        if not self._open.get(image_name, True):
+            self._place_output(ui, image_name)
+        node = ui.internal.dock_builder_get_node(target.dock_id)
+        if node is None:
             return
         # Leave at least a third of the pane for the image in a side-by-side split.
-        node_id = target.dock_id
-        pane_width = target.dock_node.size.x
+        node_id = node.id_
+        pane_width = node.size.x
         if width <= pane_width * 2 / 3:
             direction, fraction = ui.Dir.left, width / pane_width
         else:

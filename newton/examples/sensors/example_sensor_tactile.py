@@ -248,6 +248,7 @@ class Example:
         self.viewer.set_camera(pos=wp.vec3(1.0, -0.55, 0.66), pitch=-25.0, yaw=127.0)
         # The force window draws with ImPlot, which needs the GL viewer's full ImGui context.
         if isinstance(self.viewer, newton.viewer.ViewerGL):
+            self._legacy_layout_placed = False
             self.viewer.register_ui_callback(self.force_window, position="free")
         self.read_tactile()
 
@@ -323,7 +324,7 @@ class Example:
         if workspace is not None:
             workspace.dockspace.set_next_window_by_image(title, "tactile_depth", width=24 * imgui.get_font_size())
         expanded, _ = imgui.begin(title)
-        if workspace is None and imgui.is_window_appearing():
+        if workspace is None and not self._legacy_layout_placed:
             # Free callbacks run after the stats overlay and the logged-image window.
             viewport = imgui.get_main_viewport()
             gap = imgui.get_style().window_padding.x
@@ -355,6 +356,7 @@ class Example:
             plot_right = map_right if compact else right - max(stats_width, map_width) - gap
             imgui.set_window_pos((plot_right - plot_width, plot_top))
             imgui.set_window_size((plot_width, min(panel_height, bottom - plot_top - gap)))
+            self._legacy_layout_placed = True
         if expanded:
             # share_items: one legend for all five plots, Fx/Fy/Fz keep the same colors.
             flags = implot.SubplotFlags_.share_items
