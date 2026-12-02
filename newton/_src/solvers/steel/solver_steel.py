@@ -203,7 +203,6 @@ from .kernels import (
     project_distance_limits,
     propagate_tree_impulses_for_size,
     publish_fk_id_source,
-    record_distance_anchors,
     refine_same_articulation_propagation_rows,
     refresh_masked_body_inertia,
     refresh_propagation_free_body_qd_from_vout,
@@ -4610,9 +4609,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._distance_limit_closure_joint = wp.array(
             np.concatenate(closures).astype(np.int32), dtype=wp.int32, device=model.device
         )
-        self._distance_limit_anchor_start = wp.zeros(self._distance_limit_count, dtype=wp.vec3, device=model.device)
+        self._distance_limit_joint_q_prev = wp.zeros(model.joint_coord_count, dtype=float, device=model.device)
 
-    def _project_distance_limits(self, state_out: State) -> None:
+    def _project_distance_limits(self, joint_q_prev: wp.array, state_out: State) -> None:
         """Hold the integrated anchors of the limited root DISTANCE joints on their bounds."""
         model = self.model
         active = self._constraint_art_active
@@ -4633,7 +4632,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.joint_qd_start,
                 model.joint_limit_lower,
                 model.joint_limit_upper,
-                self._distance_limit_anchor_start,
+                joint_q_prev,
             ],
             outputs=[state_out.joint_q],
             device=model.device,
@@ -7637,15 +7636,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._select_double_buffer()
         state_aug = self._prepare_augmented_state(state_in)
         self._begin_dense_rows()
-        if self._distance_limit_count:
-            # Aliased input and output states lose the start-of-step anchors at integration.
-            wp.launch(
-                record_distance_anchors,
-                dim=self._distance_limit_count,
-                inputs=[self._distance_limit_joint, model.joint_q_start, state_in.joint_q],
-                outputs=[self._distance_limit_anchor_start],
-                device=model.device,
-            )
+        distance_limit_joint_q_prev = state_in.joint_q
+        if self._distance_limit_count and state_in.joint_q.ptr == state_out.joint_q.ptr:
+            # Integration overwrites aliased start-of-step coordinates, which the DISTANCE projection reads.
+            distance_limit_joint_q_prev = self._distance_limit_joint_q_prev
+            wp.copy(distance_limit_joint_q_prev, state_in.joint_q)
 
         # Stage 1: forward kinematics, inverse dynamics with implicit drives, and CRBA.
         self._profile_stage("fk_id_crba")
@@ -7831,7 +7826,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 state_in, state_aug, contacts, dt, computed_parent_f, parent_wrench_prescale, articulation_active
             )
         if self._distance_limit_count:
-            self._project_distance_limits(state_out)
+            self._project_distance_limits(distance_limit_joint_q_prev, state_out)
         self._stage7_update_kinematics(state_out)
         if self._sleeping is not None:
             self._sleeping.finish(state_in, state_out, state_aug, dt)

@@ -8522,20 +8522,6 @@ def build_distance_limit_rows(
 
 
 @wp.kernel
-def record_distance_anchors(
-    distance_joint: wp.array[int],
-    joint_q_start: wp.array[int],
-    joint_q: wp.array[float],
-    # outputs
-    distance_anchor_start: wp.array[wp.vec3],
-):
-    """Record the start-of-step anchor of each limited root DISTANCE joint before integration can overwrite it."""
-    tid = wp.tid()
-    q = joint_q_start[distance_joint[tid]]
-    distance_anchor_start[tid] = wp.vec3(joint_q[q], joint_q[q + 1], joint_q[q + 2])
-
-
-@wp.kernel
 def project_distance_limits(
     distance_joint: wp.array[int],
     distance_closure_start: wp.array[int],
@@ -8548,7 +8534,7 @@ def project_distance_limits(
     joint_qd_start: wp.array[int],
     joint_limit_lower: wp.array[float],
     joint_limit_upper: wp.array[float],
-    distance_anchor_start: wp.array[wp.vec3],
+    joint_q_prev: wp.array[float],
     # in/out
     joint_q: wp.array[float],
 ):
@@ -8581,11 +8567,11 @@ def project_distance_limits(
     if target == distance:
         return
     n = wp.vec3(1.0, 0.0, 0.0)
-    p_start = distance_anchor_start[tid]
+    p_prev = wp.vec3(joint_q_prev[q], joint_q_prev[q + 1], joint_q_prev[q + 2])
     if distance > 1.0e-9:
         n = p / distance
-    elif wp.length(p_start) > 1.0e-9:
-        n = wp.normalize(p_start)
+    elif wp.length(p_prev) > 1.0e-9:
+        n = wp.normalize(p_prev)
     p = n * target
     for i in range(3):
         joint_q[q + i] = p[i]
