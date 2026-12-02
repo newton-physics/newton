@@ -194,7 +194,7 @@ pluggable: implement the :class:`DriveBase`, :class:`ClampingBase`,
    :attr:`Actuator.State.delay_state`, ``ModelBuilder.ActuatorEntry.delay_args``
    and ``ComponentKind.DELAY`` are deprecated.  Pass the delay as
    ``command_interface`` and read its state from
-   :attr:`Actuator.State.interface_state`.
+   :attr:`Actuator.State.command_interface_state`.
 
 .. note::
 
