@@ -16,6 +16,7 @@ import warp as wp
 import newton
 import newton.examples
 from newton._src.geometry.types import GeoType
+from newton._src.render.camera_utils import model_camera_pinhole
 from newton._src.sim.builder import ShapeFlags
 from newton._src.solvers.mujoco.constants import (
     SOLREF_MODE_FORCE_SPACE,
@@ -80,6 +81,21 @@ def _native_view_frustum(mj_model, mj_data, camera_id):
     center = np.array([gl.frustum_center, 0.5 * (gl.frustum_top + gl.frustum_bottom)]) / gl.frustum_near
     extent = np.array([2.0 * gl.frustum_width, gl.frustum_top - gl.frustum_bottom]) / gl.frustum_near
     return center, extent
+
+
+@wp.kernel(enable_backward=False)
+def _model_camera_pinhole_kernel(
+    focal_length: wp.array[wp.float32],
+    aperture: wp.array[wp.vec2f],
+    aperture_offset: wp.array[wp.vec2f],
+    pixel_aspect_ratio: wp.array[wp.float32],
+    image_aspect: wp.float32,
+    out_pinhole: wp.array[wp.vec4f],
+):
+    camera = wp.tid()
+    out_pinhole[camera] = model_camera_pinhole(
+        focal_length[camera], aperture[camera], aperture_offset[camera], pixel_aspect_ratio[camera], image_aspect
+    )
 
 
 class TestImportMjcfBasic(unittest.TestCase):
@@ -239,8 +255,12 @@ class TestImportMjcfBasic(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(builder.camera_aperture[0]) / focal, extent, rtol=1e-6)
 
     @requires(*MUJOCO_MODULES)
-    def test_camera_omitted_resolution_matches_unit_resolution(self):
-        """Import an omitted camera resolution exactly like resolution="1 1", which MuJoCo takes as its default."""
+    def test_camera_omitted_resolution_renders_authored_frustum(self):
+        """Render an omitted camera resolution with MuJoCo's frustum at the sensor's aspect ratio.
+
+        Pixel-valued intrinsics still convert through MuJoCo's default resolution of 1 1, but
+        MuJoCo's renderer ignores that default, so it must not stretch Newton's pixels.
+        """
         mjcf = """
 <mujoco>
     <worldbody>
@@ -250,6 +270,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         <camera name="length" sensorsize="0.04 0.03" focal="0.02 0.03" principal="0.001 0.002"/>
         <camera name="length_unit" sensorsize="0.04 0.03" focal="0.02 0.03" principal="0.001 0.002"
                 resolution="1 1"/>
+        <camera name="isotropic" sensorsize="0.04 0.03" focal="0.02 0.02"/>
     </worldbody>
 </mujoco>
 """
@@ -261,29 +282,42 @@ class TestImportMjcfBasic(unittest.TestCase):
         builder.add_mjcf(mjcf)
         cameras = {label.rsplit("/", 1)[-1]: index for index, label in enumerate(builder.camera_label)}
 
-        def intrinsics(name):
+        def projection(name):
             index = cameras[name]
             return (
                 builder.camera_focal_length[index],
                 tuple(builder.camera_aperture[index]),
                 tuple(builder.camera_aperture_offset[index]),
-                builder.camera_pixel_aspect_ratio[index],
             )
 
-        for name in ("pixel", "length"):
+        # A 640 x 480 image matches the 0.04 x 0.03 sensor's aspect ratio.
+        pinhole = wp.empty(len(cameras), dtype=wp.vec4f, device="cpu")
+        wp.launch(
+            _model_camera_pinhole_kernel,
+            dim=len(cameras),
+            inputs=[
+                wp.array(builder.camera_focal_length, dtype=wp.float32, device="cpu"),
+                wp.array(builder.camera_aperture, dtype=wp.vec2f, device="cpu"),
+                wp.array(builder.camera_aperture_offset, dtype=wp.vec2f, device="cpu"),
+                wp.array(builder.camera_pixel_aspect_ratio, dtype=wp.float32, device="cpu"),
+                640.0 / 480.0,
+            ],
+            outputs=[pinhole],
+            device="cpu",
+        )
+        pinhole = pinhole.numpy()
+
+        self.assertEqual(builder.camera_pixel_aspect_ratio[cameras["isotropic"]], 1.0)
+        for name in ("pixel", "length", "isotropic"):
             with self.subTest(intrinsics=name):
-                self.assertEqual(intrinsics(name), intrinsics(f"{name}_unit"))
-                for camera in (name, f"{name}_unit"):
-                    camera_id = native.camera(camera).id
-                    np.testing.assert_array_equal(native.cam_resolution[camera_id], (1, 1))
-                    focal, aperture, offset, pixel_aspect_ratio = intrinsics(camera)
-                    center, extent = _native_view_frustum(native, data, camera_id)
-                    np.testing.assert_allclose(np.asarray(offset) / focal, center, atol=1e-6)
-                    np.testing.assert_allclose(np.asarray(aperture) / focal, extent, rtol=1e-6)
-                    # Pixel width over height in the image plane at the native resolution.
-                    image_extent = native.cam_sensorsize[camera_id] / native.cam_intrinsic[camera_id, :2]
-                    pixel = image_extent / native.cam_resolution[camera_id]
-                    self.assertAlmostEqual(pixel_aspect_ratio, pixel[0] / pixel[1], places=6)
+                camera_id = native.camera(name).id
+                np.testing.assert_array_equal(native.cam_resolution[camera_id], (1, 1))
+                center, extent = _native_view_frustum(native, data, camera_id)
+                np.testing.assert_allclose(pinhole[cameras[name]][:2], extent, rtol=1e-6)
+                np.testing.assert_allclose(pinhole[cameras[name]][2:], center, atol=1e-6)
+                if name != "isotropic":
+                    # The default resolution still sets the pixel pitch of pixel-valued intrinsics.
+                    self.assertEqual(projection(name), projection(f"{name}_unit"))
 
     @requires(*MUJOCO_MODULES)
     def test_orthographic_camera_is_skipped(self):
