@@ -301,7 +301,7 @@ class DriveNeuralLSTM(DriveBase):
         self._next_cell: wp.array3d[float] | None = None
         self._grad_seed: wp.array2d[float] | None = None
 
-    def finalize(self, device: wp.Device, num_actuators: int) -> None:
+    def finalize(self, device: wp.Device, num_actuators: int, requires_grad: bool = False) -> None:
         self._device = device
         self._num_actuators = num_actuators
 
