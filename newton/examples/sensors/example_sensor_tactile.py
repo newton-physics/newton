@@ -17,8 +17,8 @@ that carries the SDF of the detailed fingertip skin, loaded from a file with
 The viewer shows the five 240x240 tactile depth maps (thumb to pinky), the pressed
 taxels as points on the fingertips and, in the GL viewer, the recorded contact force
 on each pad. The GL viewer opens the force plots on the right. When there is room below
-the stats, the five maps open beside the plots in a single column. Smaller layouts use
-the image viewer's default grid. Both windows can be moved and resized.
+the stats, the five maps open beside the plots in a single column. In shorter windows,
+the maps sit beside the stats and the force plots scroll below them. Both windows can be moved and resized.
 
 Success criteria:
 - The hand closes on the peg, lifts it and inserts it into the board.
@@ -327,27 +327,35 @@ class Example:
             top = viewport.work_pos.y + gap
             right -= gap
             stats = imgui.internal.find_window_by_name("Performance Stats")
-            column_width, stats_height = imgui.internal.calc_window_next_auto_fit_size(stats) if stats else (0.0, 0.0)
+            stats_width, stats_height = imgui.internal.calc_window_next_auto_fit_size(stats) if stats else (0.0, 0.0)
 
             font = imgui.get_font_size()
             panel_height = min(55 * font, max(font, bottom - top - gap))
+            map_right = right
             map_top = top + stats_height + gap
             map_height = min(panel_height, bottom - map_top - gap)
-            tile_size = (map_height - imgui.get_frame_height() - 2 * gap) / len(DIGITS)
-            # Keep the image viewer's grid if a column would make the fingertip labels too small.
-            if tile_size >= 5 * font:
-                map_width = tile_size + 2 * gap
-                imgui.set_window_pos("tactile_depth", (right - map_width, map_top))
-                imgui.set_window_size("tactile_depth", (map_width, map_height))
-                column_width = max(column_width, map_width)
+            padding = imgui.get_frame_height() + 2 * gap
+            compact = map_height < padding + len(DIGITS) * (MAP_SIZE / 4)
+            if compact:
+                # Beside tall stats, leave the lower part of the column for the force plots.
+                map_right -= stats_width + gap
+                map_top = top
+                map_height = 0.6 * panel_height
+
+            map_width = max(font, (map_height - padding) / len(DIGITS)) + 2 * gap
+            imgui.set_window_pos("tactile_depth", (map_right - map_width, map_top))
+            imgui.set_window_size("tactile_depth", (map_width, map_height))
 
             plot_width = min(35 * font, viewport.work_size.x / 4)
-            imgui.set_window_pos((right - column_width - gap - plot_width, top))
-            imgui.set_window_size((plot_width, panel_height))
+            plot_top = top + map_height + gap if compact else top
+            plot_right = map_right if compact else right - max(stats_width, map_width) - gap
+            imgui.set_window_pos((plot_right - plot_width, plot_top))
+            imgui.set_window_size((plot_width, min(panel_height, bottom - plot_top - gap)))
         if expanded:
             # share_items: one legend for all five plots, Fx/Fy/Fz keep the same colors.
             flags = implot.SubplotFlags_.share_items
-            if implot.begin_subplots("##pad forces", len(DIGITS), 1, imgui.ImVec2(-1, -1), flags):
+            plot_height = max(imgui.get_content_region_avail().y, 6 * imgui.get_font_size() * len(DIGITS))
+            if implot.begin_subplots("##pad forces", len(DIGITS), 1, imgui.ImVec2(-1, plot_height), flags):
                 now = np.array([self.frame * self.frame_dt], np.float64)
                 end = float(self.plot_time[-1])
                 for digit, name in enumerate(DIGITS):
