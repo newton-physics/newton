@@ -16,7 +16,8 @@ that carries the SDF of the detailed fingertip skin, loaded from a file with
 
 The viewer shows the five 240x240 tactile depth maps (thumb to pinky), the pressed
 taxels as points on the fingertips and, in the GL viewer, the recorded contact force
-on each pad.
+on each pad. The GL viewer opens the maps in a column below the stats, with the force
+plots immediately to their left. Both windows can be moved and resized.
 
 Success criteria:
 - The hand closes on the peg, lifts it and inserts it into the board.
@@ -307,7 +308,6 @@ class Example:
         image = depth_colors(self.depth_mm)
         image[~self.on_skin] = OFF_SKIN_GRAY
         image[self.labels] = 1.0
-        # A batch of five labeled tiles; widen the window to see them in one row.
         self.viewer.log_image("tactile_depth", image)
         self.viewer.end_frame()
 
@@ -317,8 +317,29 @@ class Example:
 
         if implot.get_current_context() is None:
             implot.create_context()
-        imgui.set_next_window_size(imgui.ImVec2(460, 720), imgui.Cond_.first_use_ever)
         expanded, _ = imgui.begin("Contact force on each fingertip pad [N], pad frame")
+        if imgui.is_window_appearing():
+            # Free callbacks run after the stats overlay and the logged-image window.
+            viewport = imgui.get_main_viewport()
+            gap = imgui.get_style().window_padding.x
+            right, bottom = viewport.work_pos + viewport.work_size
+            top = viewport.work_pos.y + gap
+            right -= gap
+            stats = imgui.internal.find_window_by_name("Performance Stats")
+            stats_width, stats_height = imgui.internal.calc_window_next_auto_fit_size(stats) if stats else (0.0, 0.0)
+
+            # Give the image logger a tall window so its automatic grid fits one square map per row.
+            font = imgui.get_font_size()
+            panel_height = min(55 * font, max(font, bottom - top - gap))
+            map_top = top + stats_height + gap
+            map_height = min(panel_height, max(font, bottom - map_top - gap))
+            map_width = (map_height - font) / len(DIGITS) + 2 * gap
+            imgui.set_window_pos("tactile_depth", (right - map_width, map_top))
+            imgui.set_window_size("tactile_depth", (map_width, map_height))
+
+            plot_width = min(35 * font, viewport.work_size.x / 4)
+            imgui.set_window_pos((right - max(stats_width, map_width) - gap - plot_width, top))
+            imgui.set_window_size((plot_width, panel_height))
         if expanded:
             # share_items: one legend for all five plots, Fx/Fy/Fz keep the same colors.
             flags = implot.SubplotFlags_.share_items
