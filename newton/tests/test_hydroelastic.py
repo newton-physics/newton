@@ -886,6 +886,8 @@ def test_hydroelastic_filter_pair_routing(test, device):
     test.assertIn((5, 6), model.shape_hydroelastic_filter_pairs)
     test.assertNotIn((0, 1), model.shape_hydroelastic_filter_pairs)
     np.testing.assert_array_equal(model.shape_hydroelastic_filter_pairs_array(), pairs)
+    # The two replicated pairs are stored once, not once per world.
+    test.assertEqual(len(model._shape_hydroelastic_filter_pairs.lookup_table()), 3)
     neighbours = {(i + offset, i + offset + 1) for offset in (0, 5) for i in range(4)}
     for mode in ("explicit", "nxn", "sap"):
         with test.subTest(mode=mode):
@@ -899,6 +901,19 @@ def test_hydroelastic_filter_pair_routing(test, device):
     # Pairs restored from a recording route the same way.
     model._set_shape_hydroelastic_filter_pairs(pairs)
     test.assertEqual(_contact_pairs(newton.CollisionPipeline(model), model)[1], {(0, 1), (1, 2), (6, 7)})
+
+    # Body variants add no shapes to the model that a filter pair could name.
+    builder = _hydroelastic_box_row([True] * 3, hydroelastic_filter_pairs=[(0, 1)])
+    variant = newton.ModelBuilder()
+    variant.add_shape_sphere(variant.add_body(), radius=0.01)
+    builder.add_body_variants(builder.add_body(), [variant])
+    model = builder.finalize(device=device)
+    test.assertEqual(len(model._shape_hydroelastic_filter_pairs.shape_key), model.shape_count)
+    for mode in ("explicit", "nxn", "sap"):
+        with test.subTest(mode=mode, variants=True):
+            touching, routed = _contact_pairs(newton.CollisionPipeline(model, broad_phase=mode), model)
+            test.assertIn((0, 1), touching)
+            test.assertEqual(routed, {(1, 2)})
 
     # Without filter pairs, every pair of hydroelastic shapes is routed.
     model = _hydroelastic_box_row([True] * 3).finalize(device=device)

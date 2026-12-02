@@ -18153,7 +18153,8 @@ class ModelBuilder:
         of one entry per copy.
         """
         filter_pairs = self._shape_hydroelastic_filter_pairs
-        shape_count = len(self.shape_type)
+        # The variant shape rows that follow the shapes during finalize() are not shapes of the model.
+        shape_count = self._variant_shape_rows.start
         blocks = filter_pairs.blocks
         self._validate_compact_shape_collision_filter_blocks(blocks)
         starts = np.array([block.shape_start for block in blocks], dtype=np.int64)
