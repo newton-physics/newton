@@ -363,6 +363,7 @@ class Actuator:
         actuator_indices: wp.array[wp.uint32] | None = None,
         control_supply_voltage_attr: str = "actuator_supply_voltage",
         control_supply_current_attr: str = "actuator_supply_current",
+        control_supply_conductance_attr: str = "actuator_supply_conductance",
     ):
         """Initialize actuator.
 
@@ -411,6 +412,8 @@ class Actuator:
                 per-actuator supply voltage the motor reads from its power supply.
             control_supply_current_attr: Attribute on sim_control for the
                 per-actuator current the motor draws from its power supply.
+            control_supply_conductance_attr: Attribute on sim_control for the
+                per-actuator slope of that current over the supply voltage.
         """
         if drive is None:
             raise TypeError("Actuator() missing required argument: 'drive'")
@@ -464,6 +467,7 @@ class Actuator:
                 clamp._use_motor_parameters(motor)
         self.control_supply_voltage_attr = control_supply_voltage_attr
         self.control_supply_current_attr = control_supply_current_attr
+        self.control_supply_conductance_attr = control_supply_conductance_attr
         self._uses_power_supply = motor is not None and motor.uses_power_supply
         if self._uses_power_supply and actuator_indices is None:
             raise ValueError(f"{type(motor).__name__} draws from a power supply, which requires actuator_indices")
@@ -546,8 +550,9 @@ class Actuator:
         finalizing its actuators. Every input declared by the drive is
         registered as a ``wp.float32`` joint-DOF array on
         :class:`~newton.Control`. When the motor draws from a power supply,
-        :attr:`control_supply_voltage_attr` and
-        :attr:`control_supply_current_attr` are registered as per-actuator
+        :attr:`control_supply_voltage_attr`,
+        :attr:`control_supply_current_attr` and
+        :attr:`control_supply_conductance_attr` are registered as per-actuator
         arrays (:attr:`~newton.Model.AttributeFrequency.ACTUATOR` frequency).
         Registration allocates the arrays but does not populate or clear them;
         the caller must update the declared inputs before each actuator
@@ -566,6 +571,7 @@ class Actuator:
         if self._uses_power_supply:
             frequencies[self.control_supply_voltage_attr] = Model.AttributeFrequency.ACTUATOR
             frequencies[self.control_supply_current_attr] = Model.AttributeFrequency.ACTUATOR
+            frequencies[self.control_supply_conductance_attr] = Model.AttributeFrequency.ACTUATOR
         for name, frequency in frequencies.items():
             builder.add_custom_attribute(
                 builder.CustomAttribute(
@@ -709,6 +715,7 @@ class Actuator:
             [
                 (self.control_supply_voltage_attr, frequency.ACTUATOR),
                 (self.control_supply_current_attr, frequency.ACTUATOR),
+                (self.control_supply_conductance_attr, frequency.ACTUATOR),
             ]
             if self._uses_power_supply
             else []
@@ -844,10 +851,11 @@ class Actuator:
             inputs = processed
 
         # --- 2. Supply voltage from the motor ---
-        power_supply_voltage = supply_current = None
+        power_supply_voltage = supply_current = supply_conductance = None
         if self._uses_power_supply:
             power_supply_voltage = _require_array(sim_control, self.control_supply_voltage_attr)
             supply_current = _require_array(sim_control, self.control_supply_current_attr)
+            supply_conductance = _require_array(sim_control, self.control_supply_conductance_attr)
         if self.motor is not None:
             self.motor.compute_supply_voltage(
                 power_supply_voltage, self.actuator_indices, supply_voltage, device=self.device
@@ -876,6 +884,7 @@ class Actuator:
             supply_voltage,
             supply_current,
             self.actuator_indices,
+            supply_conductance=supply_conductance,
         )
 
         # --- 6. Scatter-add to output ---

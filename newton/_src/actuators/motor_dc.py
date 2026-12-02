@@ -34,17 +34,21 @@ def _motor_dc_kernel(
     voltage_command: wp.array[float],
     forces: wp.array[float],
     supply_current: wp.array[float],
+    supply_conductance: wp.array[float],
 ):
     i = wp.tid()
     limit = wp.max(supply_voltage[i], 0.0)
     voltage = wp.clamp(voltage_command[i], -limit, limit)
     current = (voltage - kt[i] * velocities[vel_indices[i]]) / resistance[i]
     forces[i] = kt[i] * current
+    duty = float(0.0)
+    if supply_voltage[i] > 0.0:
+        duty = voltage / supply_voltage[i]
     if supply_current:
-        duty = float(0.0)
-        if supply_voltage[i] > 0.0:
-            duty = voltage / supply_voltage[i]
         supply_current[actuator_indices[i]] = duty * current
+    if supply_conductance:
+        # At a fixed duty, the supply current duty * (duty * V - kt * qd) / R has the slope duty^2 / R.
+        supply_conductance[actuator_indices[i]] = duty * duty / resistance[i]
 
 
 class MotorDC:
@@ -65,7 +69,9 @@ class MotorDC:
     Standalone calls accept average terminal voltage. In an actuator, the
     actuator bounds signed duty to [-1, 1] and multiplies it by the actual
     fixed or power-supply voltage. The motor reports source current d * I,
-    where d = u / V for positive V, and zero at zero supply voltage.
+    where d = u / V for positive V, and zero at zero supply voltage, and the
+    slope d^2 / R of that current over V at a fixed duty, with which the
+    power supply solves for its voltage.
     Effort clamps cannot be combined with this motor.
 
     .. note::
@@ -207,6 +213,8 @@ class MotorDC:
         actuator_indices: wp.array[wp.uint32] | None,
         supply_current: wp.array[float] | None,
         device: wp.Device | None = None,
+        *,
+        supply_conductance: wp.array[float] | None = None,
     ) -> None:
         """Read the voltage command from *voltage_command*, write the motor effort to *forces*.
 
@@ -225,6 +233,9 @@ class MotorDC:
                 :meth:`PowerSupplyBase.step <newton.actuators.PowerSupplyBase.step>`,
                 or ``None`` to skip.
             device: Warp device for kernel launches.
+            supply_conductance: Slope of *supply_current* over the supply
+                voltage at a fixed duty [S], indexed like *supply_current*
+                (``actuator_supply_conductance``), or ``None`` to skip.
         """
         wp.launch(
             kernel=_motor_dc_kernel,
@@ -238,6 +249,6 @@ class MotorDC:
                 self.resistance,
                 voltage_command,
             ],
-            outputs=[forces, supply_current],
+            outputs=[forces, supply_current, supply_conductance],
             device=device,
         )

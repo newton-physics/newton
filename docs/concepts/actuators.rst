@@ -902,22 +902,27 @@ models subclass :class:`PowerSupplyBase`:
 
 See the class documentation for the model equations.
 
-A power supply reads one array of ``Control`` and writes another, each with
+A power supply reads arrays of ``Control`` and writes one, each with
 one entry per actuator of the model
 (:attr:`Model.AttributeFrequency.ACTUATOR <newton.Model.AttributeFrequency.ACTUATOR>`):
 
 * input ``control.actuator_supply_current``: the current each motor draws
   from its supply, written by the motor in :meth:`Actuator.step`.  It is
   negative while the motor regenerates;
+* input ``control.actuator_supply_conductance``: how fast that current
+  grows with the supply voltage [S], also written by the motor;
 * output ``control.actuator_supply_voltage``: the supply voltage of each
   motor, read by the motor in the next :meth:`Actuator.step`.  With one
   ``Control`` per step, pass the next step's as ``next_control``.
 
-The motors and the supplies form an explicit loop: a motor computes its current
-from the voltage of the previous step, and :meth:`PowerSupplyBase.step` turns
-the currents of this step into the voltage of the next.  A supply settles at a
-voltage that depends on its current, e.g. ``E - R I`` for a DC source, and
-reaches it through a first-order lag of time constant
+A motor computes its current from the voltage of the previous step, and
+:meth:`PowerSupplyBase.step` turns the currents of this step into the voltage
+of the next.  Since the motors also report how their current varies with the
+voltage, the supply solves, to first order, for the voltage at which its
+circuit and its loads agree, so the loop settles whatever the resistance of
+the supply.  The solve is approximate while a current limit acts on the duty.
+A supply settles at a voltage that depends on its current, e.g. ``E - R I``
+for a DC source, and reaches it through a first-order lag of time constant
 :attr:`PowerSupplyBase.bus_time_constant`, 0 by default.
 
 A supply disconnects when it trips a cutoff, which sets
@@ -967,12 +972,13 @@ A new supply model subclasses :class:`PowerSupplyBase` and implements
 :meth:`~PowerSupplyBase.resolve_arguments`,
 :meth:`~PowerSupplyBase.initial_state`, which writes its initial condition and
 open-circuit voltage, and :meth:`~PowerSupplyBase.advance`, which advances its
-state, writes its settled voltage and sets ``cutoff`` when it disconnects.  A
+state, writes its settled voltage, solved with the current and the conductance
+of its loads, and sets ``cutoff`` when it disconnects.  A
 subclass whose :class:`~PowerSupplyBase.State` holds more arrays also
 overrides :meth:`~PowerSupplyBase.new_state`, and one with an argument that is
 not a scalar overrides :meth:`~PowerSupplyBase.stack`.  The base class sums
-the currents, applies the lag and the cutoff, publishes the voltage, and
-resets.
+the currents and the conductances, applies the lag and the cutoff, publishes
+the voltage, and resets.
 
 Below, the hip and knee share a six-cell battery and the ankle draws from a
 DC source:

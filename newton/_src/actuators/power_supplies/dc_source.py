@@ -15,10 +15,15 @@ def _dc_source_advance(
     nominal_voltage: wp.array[float],
     resistance: wp.array[float],
     total_current: wp.array[float],
+    total_conductance: wp.array[float],
+    load_voltage: wp.array[float],
     terminal_voltage: wp.array[float],
 ):
     b = wp.tid()
-    terminal_voltage[b] = nominal_voltage[b] - resistance[b] * total_current[b]
+    r = resistance[b]
+    rg = r * total_conductance[b]
+    settled = nominal_voltage[b] - r * total_current[b]
+    terminal_voltage[b] = (settled + rg * load_voltage[b]) / (1.0 + rg)
 
 
 class PowerSupplyDCSource(PowerSupplyBase):
@@ -32,9 +37,10 @@ class PowerSupplyDCSource(PowerSupplyBase):
     with time constant :math:`R C`. Without a lag the source keeps no state,
     and :meth:`step` takes only the control.
 
-    With :class:`~newton.actuators.MotorDC` loads of conductance
-    :math:`G = \\sum d_{\\max}^2 / R_{\\text{motor}}` and no active current
-    limit, the loop settles while :math:`R G < 1` without the capacitor.
+    The loads read the voltage :math:`V_0` and report the slope :math:`G` of
+    their current over the voltage, so the source publishes
+    :math:`(E - R I + R G V_0) / (1 + R G)`, where its line and the
+    linearized loads cross.
     """
 
     @classmethod
@@ -100,6 +106,8 @@ class PowerSupplyDCSource(PowerSupplyBase):
     def advance(
         self,
         total_current: wp.array[float],
+        total_conductance: wp.array[float],
+        load_voltage: wp.array[float],
         current_state: PowerSupplyBase.State,
         next_state: PowerSupplyBase.State,
         terminal_voltage: wp.array[float],
@@ -108,7 +116,7 @@ class PowerSupplyDCSource(PowerSupplyBase):
         wp.launch(
             _dc_source_advance,
             dim=self.num_power_supplies,
-            inputs=[self.nominal_voltage, self.resistance, total_current],
+            inputs=[self.nominal_voltage, self.resistance, total_current, total_conductance, load_voltage],
             outputs=[terminal_voltage],
             device=self.device,
         )

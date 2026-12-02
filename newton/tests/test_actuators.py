@@ -2922,14 +2922,15 @@ class TestMotorDC(unittest.TestCase):
         """Differentiate three actuator steps on one tape through the DC source voltage.
 
         The motor has ``kt = 1`` and 1 Ω and the joint does not move, so with
-        duty ``d = 0.5 * kp`` and supply ``V`` the effort is ``d V`` and the
-        supply current ``d^2 V``. A 10 V source with resistance ``R = 1`` gives
-        the voltages 10, ``V_2 = 10 - 10 R d^2`` and ``V_3 = 10 - R d^2 V_2``.
-        The third effort ``d V_3 = 10 d - 10 d^3 + 10 d^5`` is 4.0625; its
-        derivative at ``kp = 1`` is 2.8125, and with respect to ``R`` it is
-        ``-d^3 V_2 + R d^5 * 10 = -0.625``. As in ``example_diffsim_drone``,
-        each step gets its own ``Control``, and the source writes the next
-        voltage into the next one.
+        duty ``d = 0.5 * kp`` and supply ``V`` the effort is ``d V``, the
+        supply current ``d^2 V`` and its conductance ``d^2``. A 10 V source
+        with resistance ``R = 1`` publishes ``(10 - R d^2 V + R d^2 V) / (1 + R d^2)``,
+        so the voltage is 10, then ``10 / (1 + R d^2)``. The third effort
+        ``10 d / (1 + R d^2)`` is 4.0; its derivative at ``kp = 1`` is
+        ``0.5 * 10 (1 - R d^2) / (1 + R d^2)^2 = 2.4``, and with respect to
+        ``R`` it is ``-10 d^3 / (1 + R d^2)^2 = -0.8``. As in
+        ``example_diffsim_drone``, each step gets its own ``Control``, and the
+        source writes the next voltage into the next one.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
@@ -2955,9 +2956,9 @@ class TestMotorDC(unittest.TestCase):
                         actuator.step(state, controls[k], dt=0.01)
                         supply.step(controls[k], next_control=controls[k + 1])
                 tape.backward(grads={controls[2].joint_f: wp.ones_like(controls[2].joint_f)})
-                np.testing.assert_allclose(controls[2].joint_f.numpy(), [4.0625], rtol=1e-6)
-                np.testing.assert_allclose(actuator.drive.kp.grad.numpy(), [2.8125], rtol=1e-6)
-                np.testing.assert_allclose(model.power_supplies[0].resistance.grad.numpy(), [-0.625], rtol=1e-6)
+                np.testing.assert_allclose(controls[2].joint_f.numpy(), [4.0], rtol=1e-6)
+                np.testing.assert_allclose(actuator.drive.kp.grad.numpy(), [2.4], rtol=1e-6)
+                np.testing.assert_allclose(model.power_supplies[0].resistance.grad.numpy(), [-0.8], rtol=1e-6)
 
     def test_dc_source_resistance_gradient_with_fixed_nominal_voltage(self):
         """A differentiable resistance alone keeps each step's current for the backward pass.
@@ -3047,18 +3048,20 @@ class TestMotorDC(unittest.TestCase):
         np.testing.assert_allclose(supply_current.numpy(), (np.array(commanded) / supply * current)[::-1], rtol=1e-5)
 
     def test_dc_source_supply(self):
-        """Each servo reads the voltage its DC source dropped to under the previous step's current.
+        """Each servo reads the voltage its DC source solved for after the previous step.
 
         Per world, the knee servo, which has an encoder, and an
         ankle servo share source 0, and a second ankle servo draws from
         source 1. The knee is its own actuator group and the ankle servos
         share one, so a source spans groups and two servos of one group act
         on one DOF. Each servo computes the duty cycle ``kp * error`` of a
-        BAM servo, and draws ``duty * current`` from its source. In
-        world 0 the ankle regenerates: it offsets the knee's current on
-        source 0. The sources have no capacitance, so the voltage is
-        ``E - R I``. ``replicate`` gives each world its own sources, and a
-        masked reset restores the nominal voltage of world 0 only.
+        BAM servo, and draws ``duty * current`` from its source, with the
+        conductance ``duty^2 / resistance``. In world 0 the ankle
+        regenerates: it offsets the knee's current on source 0. The sources
+        have no capacitance, so a source whose loads read ``V`` and draw
+        ``I`` with conductance ``G`` publishes ``(E - R I + R G V) / (1 + R G)``.
+        ``replicate`` gives each world its own sources, and a masked reset
+        restores the nominal voltage of world 0 only.
         """
         kp, kt, resistance, fixed_voltage, max_duty, target, dt = 0.5, 0.6, 2.0, 6.0, 0.9, 1.0, 0.01
         nominal_voltage, source_resistance = np.array([6.0, 4.0]), 1.0
@@ -3121,26 +3124,29 @@ class TestMotorDC(unittest.TestCase):
         duty = np.clip(kp * (target - measured), -max_duty, max_duty)
         nominal = np.tile(nominal_voltage, 2)
 
-        drawn = np.zeros(4)
+        supply_voltage = nominal
         for step in range(2):
             control.joint_f.zero_()
             for actuator in model.actuators:
                 actuator.step(state, control, dt=dt)
 
-            voltage = (nominal - source_resistance * drawn)[source]
+            voltage = supply_voltage[source]
             np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), voltage, rtol=1e-5)
             current = (voltage * duty - kt * qd[dof]) / resistance
             np.testing.assert_allclose(control.actuator_supply_current.numpy(), duty * current, rtol=1e-4)
+            np.testing.assert_allclose(control.actuator_supply_conductance.numpy(), duty**2 / resistance, rtol=1e-5)
             applied = np.zeros(model.joint_dof_count)
             np.add.at(applied, dof, kt * current)
             np.testing.assert_allclose(control.joint_f.numpy(), applied, rtol=1e-4)
             sources.step(control)
             drawn = np.bincount(source, duty * current, minlength=4)
+            rg = source_resistance * np.bincount(source, duty**2 / resistance, minlength=4)
+            supply_voltage = (nominal - source_resistance * drawn + rg * supply_voltage) / (1.0 + rg)
             if step == 0:
                 self.assertTrue(0.0 < drawn[0] < duty[0] * current[0] and drawn[1] < 0.0)
 
         sources.reset(control, world_mask=wp.array([True, False, False], dtype=wp.bool))
-        expected = np.where(np.arange(4) < 2, nominal, nominal - source_resistance * drawn)
+        expected = np.where(np.arange(4) < 2, nominal, supply_voltage)
         np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), expected[source], rtol=1e-5)
 
 
@@ -3171,6 +3177,11 @@ class TestPowerSupply(unittest.TestCase):
         """A 10 V source with ``R = 1`` and ``C = 0.5`` under 2 A gives ``V_k = 8 + 2 exp(-k dt / 0.5)``.
 
         Under 20 A it then decays toward its settled voltage of -10 V.
+
+        Last, a 12 V source with ``R = 0.2`` feeds loads that read 12 V and
+        draw ``I = 6 V - 5``, so ``R G = 1.2``. It publishes the equilibrium
+        ``(12 + 0.2 * 5) / (1 + 0.2 * 6)``, where an explicit step would
+        publish ``12 - 0.2 * 67 < 0``.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
@@ -3189,6 +3200,16 @@ class TestPowerSupply(unittest.TestCase):
                 supply.step(control, *states, dt=0.1)
                 overloaded = -10.0 + (18.0 + 2.0 * math.exp(-0.6)) * math.exp(-0.2)
                 np.testing.assert_allclose(voltage.numpy(), [overloaded], rtol=1e-6)
+
+                source = _supplies(PowerSupplyDCSource, {"nominal_voltage": 12.0, "resistance": 0.2})
+                voltage = wp.full(1, 12.0, dtype=float)
+                control = {
+                    "actuator_supply_current": wp.full(1, 67.0, dtype=float),
+                    "actuator_supply_conductance": wp.full(1, 6.0, dtype=float),
+                    "actuator_supply_voltage": voltage,
+                }
+                source.step(control)
+                np.testing.assert_allclose(voltage.numpy(), [13.0 / 2.2], rtol=1e-6)
 
     def test_battery_discharge_charge_and_cutoffs(self):
         """Six-cell packs of 1 A·h are stepped once for 1 s, then held without load and reset.
@@ -3254,6 +3275,21 @@ class TestPowerSupply(unittest.TestCase):
                 np.testing.assert_allclose(0.25 - states[1].state_of_charge.numpy(), [1e-3 / 36000.0], rtol=1e-6)
                 np.testing.assert_allclose(states[0].state_of_charge.grad.numpy(), [1.8], rtol=1e-6)
                 np.testing.assert_allclose(large.ocv_voltage.grad.numpy(), [[0.5, 0.5, 0.0]], rtol=1e-6)
+
+                # Loads that read 12 V and draw I = 6 V - 5 from a 12 V pack with R = 0.2: an explicit
+                # step would settle below 0 V and trip the cutoff; the solve gives the equilibrium.
+                stiff = {"ocv_voltage": (12.0, 12.0), "capacity_ah": 10.0, "resistance": 0.2, "min_voltage": 3.0}
+                stiff = _supplies(PowerSupplyBattery, stiff)
+                states = [stiff.state(), stiff.state()]
+                voltage = wp.full(1, 12.0, dtype=float)
+                control = {
+                    "actuator_supply_current": wp.full(1, 67.0, dtype=float),
+                    "actuator_supply_conductance": wp.full(1, 6.0, dtype=float),
+                    "actuator_supply_voltage": voltage,
+                }
+                stiff.step(control, *states, dt=1e-3)
+                np.testing.assert_allclose(voltage.numpy(), [13.0 / 2.2], rtol=1e-6)
+                np.testing.assert_array_equal(states[1].cutoff.numpy(), [0])
 
     def test_battery_in_model_powers_servo(self):
         """Two packs with different tables and pair counts, added with ``add_power_supply``, each power one servo."""
@@ -3609,6 +3645,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
                     control.joint_f = wp.zeros(5, dtype=float, requires_grad=True)
                     control.actuator_supply_voltage = supply
                     control.actuator_supply_current = wp.zeros(5, dtype=float, requires_grad=True)
+                    control.actuator_supply_conductance = wp.zeros(5, dtype=float, requires_grad=True)
                     nominal = mode is source.NOMINAL
                     with wp.Tape() as tape:
                         actuator.step(state, control, dt=0.01)
@@ -6050,6 +6087,7 @@ class TestActuatorBuilder(unittest.TestCase):
         np.testing.assert_array_equal(supplies.world.numpy(), [0, 1, 2])
         for name, frequency in {
             "actuator_supply_current": actuator,
+            "actuator_supply_conductance": actuator,
             "actuator_supply_voltage": actuator,
             "joint_target_q": newton.Model.AttributeFrequency.JOINT_COORD,
         }.items():
@@ -6061,6 +6099,7 @@ class TestActuatorBuilder(unittest.TestCase):
             (sim_control, "joint_f", newton.Model.AttributeFrequency.JOINT_DOF),
             (sim_control, "actuator_supply_voltage", actuator),
             (sim_control, "actuator_supply_current", actuator),
+            (sim_control, "actuator_supply_conductance", actuator),
         ):
             self.assertEqual(source.get_attribute_frequency(name), frequency)
         for source, name in ((control, "kp"), (sim_control, "kp")):

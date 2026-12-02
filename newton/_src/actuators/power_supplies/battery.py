@@ -76,6 +76,8 @@ def _battery_advance(
     polarization_time_constant: wp.array2d[float],
     dt: float,
     total_current: wp.array[float],
+    total_conductance: wp.array[float],
+    load_voltage: wp.array[float],
     state_of_charge_in: wp.array[wp.float64],
     polarization_voltage_in: wp.array2d[float],
     cutoff_in: wp.array[wp.int32],
@@ -99,7 +101,9 @@ def _battery_advance(
                 cell_current = 0.0
 
     # Exact update of each polarization pair; a pair of zero resistance is absent.
+    # Over the step, the pack's voltage falls by step_resistance per ampere.
     drop = float(0.0)
+    step_resistance = resistance[b]
     for k in range(polarization_voltage_out.shape[1]):
         pair_resistance = polarization_resistance[b, k]
         v = float(0.0)
@@ -109,6 +113,7 @@ def _battery_advance(
             if tau > 0.0:
                 decay = wp.exp(-dt / tau)
             v = decay * polarization_voltage_in[b, k] + pair_resistance * cell_current * (1.0 - decay)
+            step_resistance += pair_resistance * (1.0 - decay)
         polarization_voltage_out[b, k] = v
         drop += v
 
@@ -122,6 +127,11 @@ def _battery_advance(
 
     open_circuit = _open_circuit_voltage(ocv_state_of_charge, ocv_voltage, b, wp.float32(s_new))
     settled = open_circuit - resistance[b] * cell_current - drop
+    # Solve with the linearized loads while the pack carries their full current.
+    # The charge and the pairs keep the current the loads drew.
+    if connected and cell_current == total_current[b]:
+        rg = step_resistance * total_conductance[b]
+        settled = (settled + rg * load_voltage[b]) / (1.0 + rg)
     terminal_voltage[b] = settled
 
     if connected:
@@ -150,7 +160,9 @@ class PowerSupplyBattery(PowerSupplyBase):
     model, one the Thevenin model, two the dual-polarization model.
     :math:`U_{\\text{oc}}` interpolates a per-pack table over the state of
     charge. :meth:`step` updates the pairs
-    and the charge exactly for a current held over the step.
+    and the charge exactly for a current held over the step. While the pack
+    carries the full current of its loads, its settled voltage is solved
+    with them as described in :class:`PowerSupplyBase`.
 
     The cell current is the total current of the loads, except that the pack
     accepts at most ``max_charge_current`` while charging, nothing once full,
@@ -403,6 +415,8 @@ class PowerSupplyBattery(PowerSupplyBase):
     def advance(
         self,
         total_current: wp.array[float],
+        total_conductance: wp.array[float],
+        load_voltage: wp.array[float],
         current_state: PowerSupplyBattery.State,
         next_state: PowerSupplyBattery.State,
         terminal_voltage: wp.array[float],
@@ -424,6 +438,8 @@ class PowerSupplyBattery(PowerSupplyBase):
                 self.polarization_time_constant,
                 dt,
                 total_current,
+                total_conductance,
+                load_voltage,
                 current_state.state_of_charge,
                 current_state.polarization_voltage,
                 current_state.cutoff,
