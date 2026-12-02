@@ -33,8 +33,8 @@ Newton supports two actuation paths:
   with :meth:`~newton.ModelBuilder.add_actuator` or imported from USD
   ``NewtonActuator`` prims. The caller must call ``actuator.step()`` before
   ``solver.step()``. Finalization creates ``model.actuators`` but the solver
-  does not step them automatically. Batteries in ``model.batteries`` also
-  require an explicit ``battery.step(control)`` after the actuators.
+  does not step them automatically. Power supplies in ``model.power_supplies``
+  also require an explicit :meth:`PowerSupplyBase.step` after the actuators.
 
 The rest of this page describes external Newton actuators.
 
@@ -68,7 +68,7 @@ An actuator is composed of six building blocks, applied in this order:
    │   ├── ClampingDCMotor         (velocity-dependent saturation; EFFORT only)
    │   └── ClampingPositionBased   (position-dependent lookup table; EFFORT only)
    ├── Motor       (optional: converts motor voltage into actuator effort)
-   │   └── MotorDC                 (DC motor, optionally on a battery)
+   │   └── MotorDC                 (DC motor, optionally on a power supply)
    └── Transmission  (maps the actuator effort back onto the joints; the same object as above)
 
 **Sensor**
@@ -120,11 +120,11 @@ An actuator is composed of six building blocks, applied in this order:
    Provides the supply voltage, and turns the motor voltage into the effort a
    motor produces at the actuator velocity (e.g. the motor speed behind a
    gear), e.g. with back-EMF.  A motor may draw
-   from a battery (see :ref:`actuator-battery`).  At most one motor per
+   from a power supply (see :ref:`actuator-power-supply`).  At most one motor per
    actuator.
 
    Before the motor runs, the actuator bounds duty to ``[-1, 1]`` even without
-   a clamp, then multiplies it by the actual fixed or battery supply voltage.
+   a clamp, then multiplies it by the actual fixed or power-supply voltage.
 
 An actuator drives one or more joints (:attr:`Actuator.indices`, shape
 ``(N,)`` with one joint per actuator, ``(joints, N)`` otherwise) and works
@@ -241,7 +241,7 @@ Step the external actuators separately from the physics solver, once per
 simulation substep. Actuators accumulate effort, so clear ``control.joint_f``
 before the actuator loop (and add any other applied joint effort afterwards).
 This loop also applies when :meth:`~newton.ModelBuilder.add_usd` populated
-``model.actuators`` and ``model.batteries``:
+``model.actuators`` and ``model.power_supplies``:
 
 .. testcode:: actuator-usage
 
@@ -250,6 +250,8 @@ This loop also applies when :meth:`~newton.ModelBuilder.add_usd` populated
    control = model.control()
    act_states = [actuator.state() for actuator in model.actuators]
    next_act_states = [actuator.state() for actuator in model.actuators]
+   supply_states = [supply.state() for supply in model.power_supplies]
+   next_supply_states = [supply.state() for supply in model.power_supplies]
    control.joint_target_q.fill_(0.5)
    dt = 0.001
 
@@ -259,8 +261,9 @@ This loop also applies when :meth:`~newton.ModelBuilder.add_usd` populated
        for actuator, act_state, next_act_state in zip(model.actuators, act_states, next_act_states):
            actuator.step(state_0, control, act_state, next_act_state, dt=dt)
        act_states, next_act_states = next_act_states, act_states
-       for battery in model.batteries:
-           battery.step(control)
+       for supply, supply_state, next_supply_state in zip(model.power_supplies, supply_states, next_supply_states):
+           supply.step(control, supply_state, next_supply_state, dt)
+       supply_states, next_supply_states = next_supply_states, supply_states
        # Apply the computed effort and advance physics.
        solver.step(state_0, state_1, control, None, dt)
        state_0, state_1 = state_1, state_0
@@ -860,12 +863,13 @@ pass.  Neural-network drives support one step per tape.
    states = [model.state() for _ in range(num_steps + 1)]
    controls = [model.control() for _ in range(num_steps + 1)]
    act_states = [[actuator.state() for actuator in model.actuators] for _ in range(num_steps + 1)]
+   supply_states = [[supply.state() for supply in model.power_supplies] for _ in range(num_steps + 1)]
    with wp.Tape() as tape:
        for k in range(num_steps):
            for i, actuator in enumerate(model.actuators):
                actuator.step(states[k], controls[k], act_states[k][i], act_states[k + 1][i], dt=dt)
-           for battery in model.batteries:
-               battery.step(controls[k], controls[k + 1])
+           for i, supply in enumerate(model.power_supplies):
+               supply.step(controls[k], supply_states[k][i], supply_states[k + 1][i], dt, next_control=controls[k + 1])
            solver.step(states[k], states[k + 1], controls[k], None, dt)
 
 Each step then allocates fresh intermediate buffers, so capturing such steps in
@@ -926,7 +930,7 @@ its drive's output space.
 ``ClampingCurrentDuty.voltage_source`` selects ``VoltageSource.INPUT`` (the
 supplied voltage, by default) or ``NOMINAL`` (requiring ``nominal_voltage``).
 The nominal estimate is independent of actual motor voltage, including when
-using a battery. See :class:`ClampingCurrentDuty` for the limiting equations
+using a power supply. See :class:`ClampingCurrentDuty` for the limiting equations
 and voltage threshold.
 
 Transmissions
@@ -949,7 +953,7 @@ Motors
 * :class:`MotorDC` — DC motor driven by the average terminal voltage
   ``duty * V``, as in `BAM (Better Actuator Models)
   <https://github.com/Rhoban/bam>`__: models the back-EMF, optionally on a
-  battery.  It models the back-EMF itself, so it cannot be combined with
+  power supply.  It models the back-EMF itself, so it cannot be combined with
   :class:`ClampingDCMotor`.
 
 A voltage-controlled servo identified with BAM maps onto these components:
@@ -971,54 +975,126 @@ model.  Model Coulomb friction with the joint's
 and quadratic friction are not supported yet (see
 `newton#5220 <https://github.com/newton-physics/newton/issues/5220>`__).
 
-.. _actuator-battery:
+.. _actuator-power-supply:
 
-Battery
--------
+Power Supplies
+--------------
 
-A battery powers the motors of one or more actuators.  Battery models subclass
-:class:`BatteryBase`.  See the individual battery class documentation for the
-model equations.
+A power supply powers the motors of one or more actuators: it sums the
+current they draw and publishes one supply voltage to all of them.  It never
+limits a motor; a motor derates from the voltage it reads.  Power supply
+models subclass :class:`PowerSupplyBase`:
 
-A battery reads one array and writes one array on ``control``, each with one
-entry per actuator of the model
+* :class:`PowerSupplyDCSource` — a linear DC source: an ideal voltage source
+  behind a series resistance, e.g. a bench supply or a tether, optionally with
+  a capacitor across its output.  Without capacitance it is the
+  constant-resistance supply of BAM.
+* :class:`PowerSupplyBattery` — an equivalent-circuit battery pack: an
+  open-circuit voltage table over the state of charge, a series resistance
+  and any number of polarization pairs.  It tracks its
+  state of charge and is recharged by regenerating motors up to a
+  charge-current limit.
+
+See the class documentation for the model equations.
+
+A power supply reads arrays of ``Control`` and writes one, each with
+one entry per actuator of the model
 (:attr:`Model.AttributeFrequency.ACTUATOR <newton.Model.AttributeFrequency.ACTUATOR>`):
 
 * input ``control.actuator_supply_current``: the current each motor draws
-  from its battery, written by the motor in :meth:`Actuator.step`;
+  from its supply, written by the motor in :meth:`Actuator.step`.  It is
+  negative while the motor regenerates;
+* input ``control.actuator_supply_conductance``: how fast that current
+  grows with the supply voltage [S], also written by the motor;
 * output ``control.actuator_supply_voltage``: the supply voltage of each
   motor, read by the motor in the next :meth:`Actuator.step`.  With one
-  ``Control`` per step, :meth:`BatteryBase.step` writes it to the next one.
+  ``Control`` per step, pass the next step's as ``next_control``.
 
-To set up and run batteries:
+A motor computes its current from the voltage of the previous step, and
+:meth:`PowerSupplyBase.step` turns the currents of this step into the voltage
+of the next.  Since the motors also report how their current varies with the
+voltage, the supply solves, to first order, for the voltage at which its
+circuit and its loads agree, so the loop settles whatever the resistance of
+the supply, as long as that voltage is positive.  The solve is approximate
+while a current limit acts on the duty.
+A supply settles at a voltage that depends on its current, e.g. ``E - R I``
+for a DC source.  A DC source with a capacitor across its output reaches it
+through a first-order lag.  :attr:`PowerSupplyDCSource.bus_time_constant` is
+its time constant without load, ``R C`` and 0 by default; loads of
+conductance ``G`` in parallel shorten it to ``R C / (1 + R G)``.
+
+A battery disconnects when it trips a cutoff, which sets
+:attr:`PowerSupplyBattery.State.cutoff` to its reason, a
+:class:`PowerSupplyBattery.Cutoff`: ``UNDERVOLTAGE``, ``OVERVOLTAGE`` or
+``EMPTY``.  It then supplies 0 V until
+:meth:`PowerSupplyBase.reset`, and a motor at 0 V draws no current from the
+supply, though its windings still brake a moving joint.  A cutoff
+trips on the first step that crosses its limit, without delay, so a transient
+of one step is enough.  A battery has by default no upper voltage limit and a
+lower limit of 0 V.  A DC source never disconnects.
+
+To set up and run power supplies:
 
 * :meth:`~newton.ModelBuilder.add_actuator` returns the index of the actuator
-  in per-actuator arrays.  :meth:`~newton.ModelBuilder.add_battery` takes a
-  battery class, these indices and the battery parameters, and adds a battery
-  for those actuators in the current world.
-  :meth:`~newton.ModelBuilder.replicate` copies the batteries into every
-  world.  :meth:`~newton.ModelBuilder.finalize` creates one object per battery
-  class in ``model.batteries``, holding all batteries of that class.  Its
-  parameter arrays have one entry per battery, and :attr:`BatteryBase.world`
-  maps each battery to its world, e.g. to randomize the parameters per world.
-  :attr:`BatteryBase.actuators` and :attr:`BatteryBase.actuator_start` give
-  the actuators of each battery.
-* :meth:`BatteryBase.step` updates the supply voltage from the current.  Call
-  it once per step after the actuators.  The motors read the supply voltage in
-  the next :meth:`Actuator.step`, so a change of a battery parameter, e.g. a
-  randomized ``nominal_voltage`` after :meth:`BatteryBase.reset`, reaches the
-  motors one step later, after the next :meth:`BatteryBase.step`.
-* :meth:`BatteryBase.reset` resets all batteries or the batteries in the worlds
-  of a mask.  Call it after resetting worlds.  As in :meth:`SolverBase.reset() <newton.solvers.SolverBase.reset>`,
-  the mask has ``world_count + 1`` entries, and the last one selects batteries
-  outside any world.
+  in per-actuator arrays.  :meth:`~newton.ModelBuilder.add_power_supply` takes a
+  power supply class, these indices and the supply parameters, and adds a
+  supply for those actuators in the current world.
+  :meth:`~newton.ModelBuilder.replicate` copies the supplies into every
+  world.  :meth:`~newton.ModelBuilder.finalize` creates one object per supply
+  class in ``model.power_supplies``, holding all supplies of that class.  Its
+  parameter arrays have one row per supply, and :attr:`PowerSupplyBase.world`
+  maps each supply to its world, e.g. to randomize the parameters per world.
+  :attr:`PowerSupplyBase.loads` and :attr:`PowerSupplyBase.load_start` give
+  the actuators of each supply.
+* A supply with state, e.g. the charge of a battery or the bus voltage of a
+  source with a lag, keeps it in two :class:`PowerSupplyBase.State` objects
+  from :meth:`PowerSupplyBase.state`, swapped after each step like the state
+  of a :ref:`stateful actuator <stateful-actuators>`.  A supply without, e.g.
+  a DC source without lag, returns ``None`` from
+  :meth:`PowerSupplyBase.state` (see :meth:`PowerSupplyBase.is_stateful`), and
+  its :meth:`~PowerSupplyBase.step` and :meth:`~PowerSupplyBase.reset` need
+  neither states nor ``dt``.  Whether a source has a lag is fixed when it is
+  built: a ``bus_time_constant`` set later on a source built without one has
+  no effect.
+* :meth:`PowerSupplyBase.step` advances the supplies by ``dt`` and writes the
+  new supply voltage.  Call it once per step after the actuators.  A change
+  of a supply parameter, e.g. a randomized ``nominal_voltage`` after
+  :meth:`PowerSupplyBase.reset`, reaches the motors after the next
+  :meth:`PowerSupplyBase.step`.
+* :meth:`PowerSupplyBase.reset` restores the initial condition of all supplies
+  or of the supplies in the worlds of a mask, in the state passed to it, and
+  writes their open-circuit voltage to their motors, e.g. recharging and
+  reconnecting a battery.  Call it after resetting worlds.  As in
+  :meth:`SolverBase.reset() <newton.solvers.SolverBase.reset>`, the mask has
+  ``world_count + 1`` entries, and the last one selects supplies outside any
+  world.
 
-Below, the hip and knee share one battery and the ankle draws from another:
+A new supply model subclasses :class:`PowerSupplyBase` and implements
+:meth:`~PowerSupplyBase.resolve_arguments`,
+:meth:`~PowerSupplyBase.initial_state`, which writes its initial condition and
+open-circuit voltage, and :meth:`~PowerSupplyBase.advance`, which advances its
+state and writes its voltage, solved with the current and the conductance of
+its loads.  A subclass whose :class:`~PowerSupplyBase.State` holds more arrays
+also overrides :meth:`~PowerSupplyBase.new_state`, and one with an argument
+that is not a scalar overrides :meth:`~PowerSupplyBase.stack`.  The base class
+sums the currents and the conductances, publishes the voltage, never below
+0 V, and resets the state arrays, which must be one- or two-dimensional
+``float32``, ``float64`` or ``int32`` arrays with one row per supply.
 
-.. testcode:: actuator-battery
+Below, the hip and knee share a six-cell battery and the ankle draws from a
+DC source:
+
+.. testcode:: actuator-power-supply
 
    import newton
-   from newton.actuators import DriveOutputSpace, BatteryConstantResistance, ClampingCurrentDuty, DrivePD, MotorDC
+   from newton.actuators import (
+       ClampingCurrentDuty,
+       DriveOutputSpace,
+       DrivePD,
+       MotorDC,
+       PowerSupplyBattery,
+       PowerSupplyDCSource,
+   )
 
    builder = newton.ModelBuilder()
    actuators = []
@@ -1033,27 +1109,49 @@ Below, the hip and knee share one battery and the ankle draws from another:
            index=builder.joint_qd_start[joint],
            kp=0.5,
            clamping=[(ClampingCurrentDuty, {"max_current": 2.0})],
-           motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "supply_voltage": 12.0, "supply_from_battery": True}),
+           motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "use_power_supply": True}),
        )
        actuators.append(actuator)
-   builder.add_battery(BatteryConstantResistance, actuators[:2], nominal_voltage=12.0, resistance=0.2, min_voltage=9.0)
-   builder.add_battery(BatteryConstantResistance, actuators[2:], nominal_voltage=12.0, resistance=0.2, min_voltage=9.0)
+   builder.add_power_supply(
+       PowerSupplyBattery,
+       actuators[:2],
+       ocv_voltage=(3.0, 3.6, 3.75, 3.93, 4.2),  # of one cell, from empty to full
+       series_cells=6,
+       capacity_ah=5.0,
+       resistance=0.008,
+       polarization_resistance=(0.005,),
+       polarization_time_constant=(30.0,),
+       min_voltage=3.0,
+       max_charge_current=10.0,
+   )
+   builder.add_power_supply(PowerSupplyDCSource, actuators[2:], nominal_voltage=24.0, resistance=0.2, capacitance=1e-3)
    model = builder.finalize()
 
    solver = newton.solvers.SolverFeatherstone(model)
    state_0, state_1 = model.state(), model.state()
    control = model.control()
    control.joint_target_q.fill_(1.0)
+   supply_states = [supply.state() for supply in model.power_supplies]
+   next_supply_states = [supply.state() for supply in model.power_supplies]
    dt = 0.01
 
    for _ in range(10):
        control.joint_f.zero_()
        for actuator in model.actuators:
            actuator.step(state_0, control, dt=dt)
-       for battery in model.batteries:
-           battery.step(control)
+       for supply, supply_state, next_supply_state in zip(model.power_supplies, supply_states, next_supply_states):
+           supply.step(control, supply_state, next_supply_state, dt)
+       supply_states, next_supply_states = next_supply_states, supply_states
        solver.step(state_0, state_1, control, None, dt)
        state_0, state_1 = state_1, state_0
+
+   battery = next(s for s in model.power_supplies if isinstance(s, PowerSupplyBattery))
+   battery_state = supply_states[model.power_supplies.index(battery)]
+   print(f"state of charge below full: {battery_state.state_of_charge.numpy()[0] < 1.0}")
+
+.. testoutput:: actuator-power-supply
+
+   state of charge below full: True
 
 
 USD
@@ -1082,9 +1180,9 @@ Each applied API schema becomes one component:
    * - ``NewtonActuatorDelayAPI``
      - :class:`CommandInterfaceDelay`
 
-Motors, batteries, duty drives and clamps, and encoders have no USD schema
+Motors, power supplies, duty drives and clamps, and encoders have no USD schema
 yet; add them with :meth:`~newton.ModelBuilder.add_actuator` and
-:meth:`~newton.ModelBuilder.add_battery`.
+:meth:`~newton.ModelBuilder.add_power_supply`.
 
 :func:`parse_actuator_prim` returns the parsed classes and arguments without
 building a model.  Register further schemas

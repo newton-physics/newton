@@ -308,7 +308,7 @@ class PropertyInspector:
         summary_only = (
             len(ws.selection) == 1
             and ws.selected is not None
-            and ws.selected[0] in ("deformable_visual_mesh", "actuator_collection", "actuator_group", "battery")
+            and ws.selected[0] in ("deformable_visual_mesh", "actuator_collection", "actuator_group", "power_supply")
         )
         available = [
             component
@@ -499,15 +499,15 @@ class PropertyInspector:
             elif single[0] == "deformable_visual_mesh":
                 ws.tree.deformables.visual_mesh_summary(ws, single[1])
             elif single[0] == "actuator_collection":
-                with w.group("Actuators & Batteries") as opened:
+                with w.group("Actuators & Power Supplies") as opened:
                     if opened:
                         w.number("Actuator groups", len(ws.model.actuators), integer=True)
                         w.number("Actuator count", ws.model.actuator_count, integer=True)
-                        w.number("Battery groups", len(ws.model.batteries), integer=True)
+                        w.number("Power supply groups", len(ws.model.power_supplies), integer=True)
             elif single[0] == "actuator_group":
                 self._actuator_summary(single[1])
-            elif single[0] == "battery":
-                self._battery_summary(single[1])
+            elif single[0] == "power_supply":
+                self._power_supply_summary(single[1])
         if component == Assignment.CONTROL:
             editable = ws.can_edit_control()
             if w.icon_button(
@@ -677,7 +677,7 @@ class PropertyInspector:
                 w.number("Actuators", act.num_actuators, integer=True)
                 if act.motor is not None:
                     w.text_value("Motor", type(act.motor).__name__)
-                    w.boolean("Uses battery", bool(act.motor.uses_battery))
+                    w.boolean("Uses power supply", bool(act.motor.uses_power_supply))
                 if act.sensor is not None:
                     w.text_value("Sensor", type(act.sensor).__name__)
                 if act.command_interface is not None:
@@ -699,25 +699,25 @@ class PropertyInspector:
                     if value is not None:
                         w.text_value(label, str(value))
 
-    def _battery_summary(self, index: int) -> None:
-        """Draw read-only parameters for one Model Battery group."""
+    def _power_supply_summary(self, index: int) -> None:
+        """Draw read-only parameters for one Model power supply group."""
         ws, w = self.workspace, self.workspace.widgets
-        batteries = ws.model.batteries
-        if not (0 <= index < len(batteries)):
+        supplies = ws.model.power_supplies
+        if not (0 <= index < len(supplies)):
             return
-        bat = batteries[index]
-        with w.group("Battery") as opened:
+        supply = supplies[index]
+        with w.group("Power Supply") as opened:
             if opened:
-                w.text_value("Type", type(bat).__name__)
-                w.number("Batteries", bat.num_batteries, integer=True)
+                w.text_value("Type", type(supply).__name__)
+                w.number("Power supplies", supply.num_power_supplies, integer=True)
                 for attr, label, unit in (
                     ("nominal_voltage", "Nominal voltage", "V"),
                     ("resistance", "Internal resistance", "Ohm"),
                     ("min_voltage", "Min voltage", "V"),
                 ):
-                    array = getattr(bat, attr, None)
+                    array = getattr(supply, attr, None)
                     if isinstance(array, wp.array) and len(array):
-                        values = ws.read(bat, attr, 0, min(len(array), 16))
+                        values = ws.read(supply, attr, 0, min(len(array), 16))
                         if len(values) == 1:
                             w.number(label, float(values[0]), unit=unit)
                         else:

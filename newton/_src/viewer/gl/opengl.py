@@ -1797,6 +1797,9 @@ class RendererGL:
         Args:
             enabled: If True, enable vsync; if False, disable vsync.
         """
+        # A closed pyglet window has no GL context to apply the swap interval to.
+        if self.window.context is None:
+            return
         self.window.set_vsync(enabled)
 
     def get_vsync(self) -> bool:

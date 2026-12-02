@@ -486,6 +486,9 @@ class _ExampleBrowser:
         logger.info("Loading example %s", module_path.rsplit(".", 1)[-1])
         try:
             self._show_splash(f"Loading {module_path.rsplit('.', 1)[-1].removeprefix('example_')}...")
+            if not self.viewer.is_running():
+                # The splash frames processed a window close; skip the load.
+                return None, example_class
             try:
                 with self.viewer._preserve_display_options(switching=True):
                     self._clear_viewer_scene()
@@ -515,6 +518,9 @@ class _ExampleBrowser:
         logger.info("Resetting example %s", module_path.rsplit(".", 1)[-1])
         try:
             self._show_splash(f"Resetting {module_path.rsplit('.', 1)[-1].removeprefix('example_')}...")
+            if not self.viewer.is_running():
+                # The splash frames processed a window close; skip the reset.
+                return None
             try:
                 with self.viewer._preserve_display_options():
                     self._clear_viewer_scene()

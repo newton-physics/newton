@@ -1486,6 +1486,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         )
         if self._has_d6_joints:
             flags |= ModelFlags.JOINT_PROPERTIES
+        if self._solver_kamino._detects_redundant_kinematics_once():
+            # Detecting the redundant kinematic joint constraints again allocates and reads results on the host.
+            flags |= self._solver_kamino.REDETECTION_FLAGS
         if self._collision_detector_kamino is not None:
             # Material updates check for conflicting shared materials on the host.
             flags |= ModelFlags.SHAPE_PROPERTIES

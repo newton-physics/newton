@@ -30,8 +30,6 @@ construction.
    ActuatorParsed
    ActuatorSensorBase
    ActuatorSensorEncoder
-   BatteryBase
-   BatteryConstantResistance
    ClampingBase
    ClampingCurrentDuty
    ClampingDCMotor
@@ -49,6 +47,9 @@ construction.
    DrivePID
    JointSpaceResponse
    MotorDC
+   PowerSupplyBase
+   PowerSupplyBattery
+   PowerSupplyDCSource
    SchemaNames
    TransmissionBase
    TransmissionDirect

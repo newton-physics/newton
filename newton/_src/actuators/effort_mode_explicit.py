@@ -67,14 +67,16 @@ class _EffortModeExplicit:
         actuator_indices: wp.array[wp.uint32] | None = None,
         motor_velocities: wp.array[float] | None = None,
         motor_vel_indices: wp.array[wp.uint32] | None = None,
+        supply_conductance: wp.array[float] | None = None,
     ) -> wp.array[float]:
         """Compute raw effort into *computed_forces*, clamp into *applied_forces*.
 
         With a motor, the drive writes the motor command into the
         *drive_output* buffer. Duty clamps write into *applied_forces*, then
         bounded duty is converted to voltage using the actual supply. The
-        motor writes its effort into *computed_forces* and its current into
-        *supply_current*.
+        motor writes its effort into *computed_forces*, its current into
+        *supply_current* and the slope of that current over the supply
+        voltage into *supply_conductance*.
 
         Clamps read the drive's *positions* and the actuator velocity
         *motor_velocities* at *motor_vel_indices*, the velocity of the
@@ -140,6 +142,7 @@ class _EffortModeExplicit:
                 actuator_indices,
                 supply_current,
                 device=self._device,
+                supply_conductance=supply_conductance,
             )
             forces = computed_forces
         return forces

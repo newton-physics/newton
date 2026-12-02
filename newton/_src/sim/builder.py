@@ -89,7 +89,7 @@ from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
-from ..utils.deprecation import warn_deprecation
+from ..utils.deprecation import deprecate_nonkeyword_arguments, warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -122,11 +122,11 @@ from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
 if TYPE_CHECKING:
     from pxr import Usd
 
-    from ..actuators.batteries.base import BatteryBase
     from ..actuators.clamping.base import ClampingBase
     from ..actuators.command_interfaces.base import CommandInterfaceBase
     from ..actuators.drives.base import DriveBase
     from ..actuators.motor_dc import MotorDC
+    from ..actuators.power_supplies.base import PowerSupplyBase
     from ..actuators.sensors.base import ActuatorSensorBase
     from ..actuators.transmissions.base import TransmissionBase
     from ..geometry.types import TetMesh
@@ -973,6 +973,10 @@ class ModelBuilder:
             "tet_start": Model.AttributeFrequency.TETRAHEDRON,
             "tet_end": Model.AttributeFrequency.TETRAHEDRON,
         },
+        "point_set": {
+            "particle_start": Model.AttributeFrequency.PARTICLE,
+            "particle_end": Model.AttributeFrequency.PARTICLE,
+        },
     }
 
     # Lazy snapshots of a plain ModelBuilder's attribute names; see _base_builder_attributes().
@@ -1069,13 +1073,13 @@ class ModelBuilder:
         )
 
     @dataclass
-    class _BatteryEntry:
-        """Stores accumulated specs for the batteries of one battery class."""
+    class _PowerSupplyEntry:
+        """Stores accumulated specs for the power supplies of one power supply class."""
 
-        battery_class: type  # BatteryBase subclass (e.g. BatteryConstantResistance)
-        args: list[dict[str, Any]] = field(default_factory=list)  # Per-battery array params
-        actuators: list[list[int]] = field(default_factory=list)  # Per-battery actuators
-        world: list[int] = field(default_factory=list)  # Per-battery world
+        power_supply_class: type  # PowerSupplyBase subclass (e.g. PowerSupplyDCSource)
+        args: list[dict[str, Any]] = field(default_factory=list)  # Per-supply array params
+        actuators: list[list[int]] = field(default_factory=list)  # Per-supply actuators
+        world: list[int] = field(default_factory=list)  # Per-supply world
 
     @dataclass(init=False)
     class _ActuatorEntry:
@@ -1816,8 +1820,9 @@ class ModelBuilder:
               ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``
 
         For experimental deformable object types, use ``Model.AttributeFrequency.CURVE``,
-        ``SURFACE``, or ``VOLUME``. The strings ``"curve"``, ``"surface"``, and ``"volume"``
-        refer to custom frequencies, regardless of registration order.
+        ``SURFACE``, ``VOLUME``, or ``POINT_SET``. The strings ``"curve"``, ``"surface"``,
+        ``"volume"``, and ``"point_set"`` refer to custom frequencies, regardless of
+        registration order.
         Registration preserves the supplied value of this field.
 
         Special handling:
@@ -2798,7 +2803,8 @@ class ModelBuilder:
         # Applications may edit labels; the builder assigns worlds during construction
         # and cloning. Private [start, end) ranges locate simulation data in builder
         # arrays: rod-backed curves use bodies/joints, triangle surfaces use
-        # particles/triangles/edges, and tetrahedral volumes use particles/tets.
+        # particles/triangles/edges, tetrahedral volumes use particles/tets, and
+        # point sets use particles only.
         self.curve_label: list[str] = []
         """Labels of rod-backed deformable objects, aligned with :attr:`curve_world`.
 
@@ -2897,6 +2903,33 @@ class ModelBuilder:
         self._volume_tet_end: list[int] = []
         """Exclusive tetrahedron-range end of each deformable volume."""
 
+        self.point_set_label: list[str] = []
+        """Labels of particle-only deformable objects, aligned with :attr:`point_set_world`.
+
+        :meth:`add_particle_grid` records one point set per call, and
+        :meth:`add_particles` records one when it receives a ``label``.
+        USD imports record one entry per simulation ``Points`` prim.
+        See :ref:`deformable-objects` for builder-time identity updates.
+
+        .. experimental::
+
+           Builder-time deformable object identities may change without notice.
+        """
+        self.point_set_world: list[int] = []
+        """World index corresponding to each entry in :attr:`point_set_label`.
+
+        Assigned by the builder during construction and cloning. Do not edit this list;
+        use the world-assignment methods described in :ref:`deformable-objects`.
+
+        .. experimental::
+
+           Builder-time deformable object identities may change without notice.
+        """
+        self._point_set_particle_start: list[int] = []
+        """Inclusive particle-range start of each deformable point set."""
+        self._point_set_particle_end: list[int] = []
+        """Exclusive particle-range end of each deformable point set."""
+
         self.joint_dof_count: int = 0
         """Total joint DoF count propagated to :attr:`Model.joint_dof_count`."""
         self.joint_coord_count: int = 0
@@ -2969,8 +3002,8 @@ class ModelBuilder:
 
         self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
         """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
-        self._battery_entries: dict[type, ModelBuilder._BatteryEntry] = {}
-        """Battery entry groups accumulated from :meth:`add_battery`, keyed by battery class."""
+        self._power_supply_entries: dict[type, ModelBuilder._PowerSupplyEntry] = {}
+        """Power supply entry groups accumulated from :meth:`add_power_supply`, keyed by power supply class."""
 
         # Equality constraints are canonical MuJoCo custom attributes and must be available
         # independently of SolverMuJoCo. Lazy import avoids a module-level solver dependency.
@@ -3862,7 +3895,7 @@ class ModelBuilder:
 
         Returns:
             The index of the actuator in per-actuator arrays, e.g. for
-            :meth:`add_battery`.
+            :meth:`add_power_supply`.
 
         Raises:
             ValueError: *index* is empty; a DOF of *index*, or a coordinate of *pos_index*, belongs to another world than
@@ -4134,35 +4167,40 @@ class ModelBuilder:
             entry.transmission_args.append(transmission_joint_params)
         return actuator
 
-    def add_battery(self, battery_class: type[BatteryBase], actuators: Sequence[int], **kwargs: Any) -> None:
-        """Add a battery shared by several actuators of the current world.
+    def add_power_supply(
+        self, power_supply_class: type[PowerSupplyBase], actuators: Sequence[int], **kwargs: Any
+    ) -> None:
+        """Add a power supply shared by several actuators of the current world.
 
-        Multiple calls with the same *battery_class* are accumulated into one
-        :class:`~newton.actuators.BatteryBase` instance during
-        :meth:`finalize <ModelBuilder.finalize>`.  Per-battery parameters,
+        Multiple calls with the same *power_supply_class* are accumulated into one
+        :class:`~newton.actuators.PowerSupplyBase` instance during
+        :meth:`finalize <ModelBuilder.finalize>`.  Per-supply parameters,
         such as the nominal voltage, may differ within the same group.
+        :meth:`finalize <ModelBuilder.finalize>` stacks the parameters of the
+        group with the class's
+        :meth:`~newton.actuators.PowerSupplyBase.stack` class method.
 
         Args:
-            battery_class: Battery class (e.g. :class:`~newton.actuators.BatteryConstantResistance`).
+            power_supply_class: Power supply class (e.g. :class:`~newton.actuators.PowerSupplyDCSource`).
             actuators: Actuator indices returned by :meth:`add_actuator`. At
                 least one is required, and each must belong to the current
-                world and have a motor that draws from a battery (e.g.
-                :class:`~newton.actuators.MotorDC` with ``supply_from_battery=True``).
-            **kwargs: Per-battery parameters (e.g. ``nominal_voltage``, ``resistance``).
+                world and have a motor that draws from a power supply (e.g.
+                :class:`~newton.actuators.MotorDC` with ``use_power_supply=True``).
+            **kwargs: Per-supply parameters (e.g. ``nominal_voltage``, ``resistance``).
 
         Raises:
             ValueError: *actuators* is empty or lists an actuator twice, an
                 actuator does not exist, belongs to another world, does not
-                draw from a battery or already has a battery, or a battery
+                draw from a power supply or already has a power supply, or a power supply
                 parameter is invalid.
         """
-        args = battery_class.resolve_arguments(kwargs)
+        args = power_supply_class.resolve_arguments(kwargs)
         actuators = [int(actuator) for actuator in actuators]
         if not actuators:
-            raise ValueError("add_battery: at least one actuator is required")
+            raise ValueError("add_power_supply: at least one actuator is required")
         if len(set(actuators)) != len(actuators):
-            raise ValueError("add_battery: an actuator is listed more than once")
-        with_battery = self._actuators_with_battery()
+            raise ValueError("add_power_supply: an actuator is listed more than once")
+        with_power_supply = self._actuators_with_power_supply()
         rows = {
             row: (dof, entry.motor_args[i] if entry.motor_args else {})
             for entry in self._actuator_entries.values()
@@ -4172,29 +4210,31 @@ class ModelBuilder:
         }
         for actuator in actuators:
             if not 0 <= actuator < self.actuator_count:
-                raise ValueError(f"add_battery: actuator {actuator} does not exist")
+                raise ValueError(f"add_power_supply: actuator {actuator} does not exist")
             dof, motor_args = rows.get(actuator, (None, {}))
             if dof is not None:
                 world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
                 if world != self.current_world:
-                    raise ValueError(f"add_battery: actuator {actuator} belongs to world {world}")
-            if not motor_args.get("supply_from_battery"):
+                    raise ValueError(f"add_power_supply: actuator {actuator} belongs to world {world}")
+            if not motor_args.get("use_power_supply"):
                 raise ValueError(
-                    f"add_battery: actuator {actuator} does not draw from a battery; "
-                    "add it with a motor with supply_from_battery=True"
+                    f"add_power_supply: actuator {actuator} does not draw from a power supply; "
+                    "add it with a motor with use_power_supply=True"
                 )
-            if actuator in with_battery:
-                raise ValueError(f"add_battery: actuator {actuator} already draws from a battery")
-        entry = self._battery_entries.setdefault(battery_class, ModelBuilder._BatteryEntry(battery_class=battery_class))
+            if actuator in with_power_supply:
+                raise ValueError(f"add_power_supply: actuator {actuator} already draws from a power supply")
+        entry = self._power_supply_entries.setdefault(
+            power_supply_class, ModelBuilder._PowerSupplyEntry(power_supply_class=power_supply_class)
+        )
         entry.args.append(args)
         entry.actuators.append(actuators)
         entry.world.append(self.current_world)
 
-    def _actuators_with_battery(self) -> set[int]:
-        """Return the actuators that draw from a battery added with :meth:`add_battery`."""
+    def _actuators_with_power_supply(self) -> set[int]:
+        """Return the actuators that draw from a power supply added with :meth:`add_power_supply`."""
         return {
             actuator
-            for entry in self._battery_entries.values()
+            for entry in self._power_supply_entries.values()
             for actuators in entry.actuators
             for actuator in actuators
         }
@@ -5069,16 +5109,16 @@ class ModelBuilder:
 
         custom_attributes = self._prepare_builder_custom_attributes(builder)
         has_actuators = bool(builder._actuator_entries)
-        has_batteries = bool(builder._battery_entries)
-        # Transformers can observe actuators and batteries merged by earlier copies.
-        needs_ordered_merge = (has_actuators or has_batteries) and any(
+        has_power_supplies = bool(builder._power_supply_entries)
+        # Transformers can observe actuators and power supplies merged by earlier copies.
+        needs_ordered_merge = (has_actuators or has_power_supplies) and any(
             attr.values and attr.reference_value_transformer is not None for attr in custom_attributes.values()
         )
         if copy_count > 1 and not needs_ordered_merge:
             self._merge_builder_custom_attributes_copies(
                 builder, counts, starts, worlds, label_prefixes, custom_attributes
             )
-            if has_actuators or has_batteries:
+            if has_actuators or has_power_supplies:
                 actuator_starts = starts("actuator").tolist()
                 joint_dof_starts_list = joint_dof_starts.tolist()
                 joint_coord_starts_list = joint_coord_starts.tolist()
@@ -5091,8 +5131,8 @@ class ModelBuilder:
                             joint_coord_starts_list[copy_index],
                             act_offset,
                         )
-                    if has_batteries:
-                        self._merge_builder_batteries(builder, act_offset, world)
+                    if has_power_supplies:
+                        self._merge_builder_power_supplies(builder, act_offset, world)
         else:
             kinds = tuple(counts)
             offset_rows = np.stack([starts(kind) for kind in kinds], axis=1).tolist()
@@ -5108,8 +5148,8 @@ class ModelBuilder:
                         int(joint_coord_starts[copy_index]),
                         entity_offsets["actuator"],
                     )
-                if has_batteries:
-                    self._merge_builder_batteries(builder, entity_offsets["actuator"], world)
+                if has_power_supplies:
+                    self._merge_builder_power_supplies(builder, entity_offsets["actuator"], world)
         self.actuator_count += copy_count * counts["actuator"]
 
         self._placement_filled_attribute_keys |= builder._placement_filled_attribute_keys
@@ -5537,6 +5577,14 @@ class ModelBuilder:
         self._volume_particle_end.append(particle_range[1])
         self._volume_tet_start.append(tet_range[0])
         self._volume_tet_end.append(tet_range[1])
+
+    def _record_point_set_deformable_object(self, label: str | None, particle_range: tuple[int, int]) -> None:
+        """Register a point set as an addressable, world-tagged deformable object."""
+        label = label or f"point_set_{len(self.point_set_label)}"
+        self.point_set_label.append(label)
+        self.point_set_world.append(self.current_world)
+        self._point_set_particle_start.append(particle_range[0])
+        self._point_set_particle_end.append(particle_range[1])
 
     # region importers
     def add_urdf(
@@ -7093,10 +7141,10 @@ class ModelBuilder:
         for key, finalizer in builder._custom_attribute_model_finalizers.items():
             self._add_custom_attribute_model_finalizer(key, finalizer)
 
-    def _merge_builder_batteries(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
-        for battery_class, sub_entry in builder._battery_entries.items():
-            entry = self._battery_entries.setdefault(
-                battery_class, ModelBuilder._BatteryEntry(battery_class=battery_class)
+    def _merge_builder_power_supplies(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
+        for power_supply_class, sub_entry in builder._power_supply_entries.items():
+            entry = self._power_supply_entries.setdefault(
+                power_supply_class, ModelBuilder._PowerSupplyEntry(power_supply_class=power_supply_class)
             )
             entry.args.extend(sub_entry.args)
             entry.actuators.extend([idx + actuator_offset for idx in actuators] for actuators in sub_entry.actuators)
@@ -12755,11 +12803,13 @@ class ModelBuilder:
     # endregion
 
     # particles
+    @deprecate_nonkeyword_arguments
     def add_particle(
         self,
         pos: Vec3,
         vel: Vec3,
         mass: float,
+        *,
         radius: float | None = None,
         flags: int = ParticleFlags.ACTIVE,
         custom_attributes: dict[str, Any] | None = None,
@@ -12803,14 +12853,17 @@ class ModelBuilder:
 
         return particle_id
 
+    @deprecate_nonkeyword_arguments
     def add_particles(
         self,
         pos: list[Vec3],
         vel: list[Vec3],
         mass: list[float],
+        *,
         radius: list[float] | None = None,
         flags: list[int] | None = None,
         custom_attributes: dict[str, Any] | None = None,
+        label: str | None = None,
     ):
         """Adds a group of particles to the model.
 
@@ -12821,6 +12874,14 @@ class ModelBuilder:
             radius: The radius of the particles used in collision handling. If None, the radius is set to the default value (:attr:`default_particle_radius`).
             flags: The flags that control the dynamical behavior of the particles, see :class:`newton.ParticleFlags`.
             custom_attributes: Dictionary of custom attribute names to lists of values (one value for each particle).
+            label: Optional name that records the added particles as one point set in
+                :attr:`point_set_label`. If None, no point set is recorded, so other
+                constructors can add particles without creating one.
+                See :ref:`deformable-objects`.
+
+                .. experimental::
+
+                   Point-set recording may change without notice.
 
         Note:
             Set the mass equal to zero to create a fixed particle that is not subject to dynamics.
@@ -12873,6 +12934,9 @@ class ModelBuilder:
                 custom_attrs=custom_attributes,
                 expected_frequency=Model.AttributeFrequency.PARTICLE,
             )
+
+        if label is not None:
+            self._record_point_set_deformable_object(label, (particle_start, self.particle_count))
 
     def add_attachment_particle_body(
         self,
@@ -12959,6 +13023,7 @@ class ModelBuilder:
             )
         return attachment
 
+    @deprecate_nonkeyword_arguments
     def add_spring(
         self,
         i: int,
@@ -12966,6 +13031,7 @@ class ModelBuilder:
         ke: float,
         kd: float,
         control: float,
+        *,
         custom_attributes: dict[str, Any] | None = None,
     ):
         """Adds a spring between two particles in the system
@@ -13220,12 +13286,14 @@ class ModelBuilder:
             )
         return areas_list
 
+    @deprecate_nonkeyword_arguments
     def add_tetrahedron(
         self,
         i: int,
         j: int,
         k: int,
         l: int,
+        *,
         k_mu: float = 1.0e3,
         k_lambda: float = 1.0e3,
         k_damp: float = 0.0,
@@ -13808,6 +13876,7 @@ class ModelBuilder:
         radius_std: float = 0.0,
         flags: list[int] | int | None = None,
         custom_attributes: dict[str, Any] | None = None,
+        label: str | None = None,
     ):
         """
         Adds a regular 3D grid of particles to the model.
@@ -13832,6 +13901,12 @@ class ModelBuilder:
             radius_std: Standard deviation for particle radii. If > 0, radii are sampled from a normal distribution.
             flags: Flags to assign to each particle. If None, uses the builder's default.
             custom_attributes: Dictionary of custom attribute names to values for the particles.
+            label: Optional name appended to :attr:`point_set_label` for this grid; if None,
+                a generated ``point_set_N`` label is used. See :ref:`deformable-objects`.
+
+                .. experimental::
+
+                   Point-set recording may change without notice.
 
         Returns:
             Nothing. The builder is updated in place.
@@ -13884,6 +13959,7 @@ class ModelBuilder:
                     # Scalar value - broadcast to all particles
                     broadcast_custom_attrs[key] = [value] * num_particles
 
+        particle_start = self.particle_count
         self.add_particles(
             pos=points.tolist(),
             vel=velocity.tolist(),
@@ -13892,6 +13968,7 @@ class ModelBuilder:
             flags=flags,
             custom_attributes=broadcast_custom_attrs,
         )
+        self._record_point_set_deformable_object(label, (particle_start, self.particle_count))
 
     def add_soft_grid(
         self,
@@ -14002,7 +14079,7 @@ class ModelBuilder:
 
                     p = wp.quat_rotate(rot, v) + pos
 
-                    self.add_particle(p, vel, m, particle_radius)
+                    self.add_particle(p, vel, m, radius=particle_radius)
 
         # dict of open faces
         faces = {}
@@ -14016,7 +14093,7 @@ class ModelBuilder:
                 del faces[key]
 
         def add_tet(i: int, j: int, k: int, l: int):
-            self.add_tetrahedron(i, j, k, l, k_mu, k_lambda, k_damp)
+            self.add_tetrahedron(i, j, k, l, k_mu=k_mu, k_lambda=k_lambda, k_damp=k_damp)
 
             add_face(i, k, j)
             add_face(j, k, l)
@@ -14248,7 +14325,7 @@ class ModelBuilder:
             p = wp.quat_rotate(rot, wp.vec3(v[0], v[1], v[2]) * scale) + pos
 
             p_custom = {k: arr[vi] for k, arr in particle_custom.items()} if particle_custom else None
-            self.add_particle(p, vel, 0.0, particle_radius, custom_attributes=p_custom)
+            self.add_particle(p, vel, 0.0, radius=particle_radius, custom_attributes=p_custom)
 
         # add tetrahedra
         for t in range(num_tets):
@@ -14263,9 +14340,9 @@ class ModelBuilder:
                 v1,
                 v2,
                 v3,
-                float(k_mu_arr[t]),
-                float(k_lambda_arr[t]),
-                float(k_damp_arr[t]),
+                k_mu=float(k_mu_arr[t]),
+                k_lambda=float(k_lambda_arr[t]),
+                k_damp=float(k_damp_arr[t]),
                 custom_attributes=t_custom,
             )
 
@@ -17861,7 +17938,7 @@ class ModelBuilder:
             from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
             m.actuators = []
-            with_battery = self._actuators_with_battery()
+            with_power_supply = self._actuators_with_power_supply()
             for entry in self._actuator_entries.values():
                 num_entry_actuators = len(entry.indices)
                 for name, values in (
@@ -17937,12 +18014,12 @@ class ModelBuilder:
                     missing = [
                         row
                         for row, args in zip(entry.actuator_indices, entry.motor_args, strict=False)
-                        if args.get("supply_from_battery") and row not in with_battery
+                        if args.get("use_power_supply") and row not in with_power_supply
                     ]
                     if missing:
                         warnings.warn(
-                            f"{entry.motor_class.__name__} draws from a battery, but actuator(s) {missing} "
-                            "have no battery; their supply voltage stays 0 V",
+                            f"{entry.motor_class.__name__} draws from a power supply, but actuator(s) {missing} "
+                            "have no power supply; their supply voltage stays 0 V",
                             NewtonWarning,
                             stacklevel=2,
                         )
@@ -17991,16 +18068,16 @@ class ModelBuilder:
                 actuator.register_custom_attributes(self)
                 m.actuators.append(actuator)
 
-            m.batteries = []
-            for entry in self._battery_entries.values():
+            m.power_supplies = []
+            for entry in self._power_supply_entries.values():
                 actuator_counts = [len(actuators) for actuators in entry.actuators]
-                m.batteries.append(
-                    entry.battery_class(
-                        **self._stack_args_to_arrays(entry.args, device=device, requires_grad=requires_grad),
-                        actuator_start=wp.array(
+                m.power_supplies.append(
+                    entry.power_supply_class(
+                        **entry.power_supply_class.stack(entry.args, device=device, requires_grad=requires_grad),
+                        load_start=wp.array(
                             np.concatenate(([0], np.cumsum(actuator_counts))), dtype=wp.int32, device=device
                         ),
-                        actuators=wp.array(
+                        loads=wp.array(
                             [actuator for actuators in entry.actuators for actuator in actuators],
                             dtype=wp.int32,
                             device=device,
@@ -18088,8 +18165,8 @@ class ModelBuilder:
             self._finalize_custom_frequency_metadata(m, device)
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)
 
-            for battery in m.batteries:
-                battery.reset(m)
+            for supply in m.power_supplies:
+                supply.reset(m, supply.state())
 
             m.bvh_build_shapes(
                 m,

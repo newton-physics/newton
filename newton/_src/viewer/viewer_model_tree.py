@@ -174,24 +174,24 @@ class ModelTree:
         )
 
     def _attach_actuators(self) -> None:
-        """Attach a top-level Actuators/Batteries collection when the model owns any."""
+        """Attach a top-level Actuators/Power Supplies collection when the model owns any."""
         act_count = len(self.model.actuators)
-        bat_count = len(self.model.batteries)
-        if not (act_count or bat_count):
+        supply_count = len(self.model.power_supplies)
+        if not (act_count or supply_count):
             return
         root = ("actuator_collection", 0)
-        if act_count and bat_count:
-            label = f"Actuators · {act_count:,} & Batteries · {bat_count:,}"
+        if act_count and supply_count:
+            label = f"Actuators · {act_count:,} & Power Supplies · {supply_count:,}"
         elif act_count:
             label = f"Actuators · {act_count:,}"
         else:
-            label = f"Batteries · {bat_count:,}"
+            label = f"Power Supplies · {supply_count:,}"
         self.roots.append(root)
         self.labels[root] = label
         self.meta[root] = {"world": -1}
 
     def _expand_aux(self, key: TreeKey) -> None:
-        """Lazily populate tendon children, attachment pages, and actuator/battery collections."""
+        """Lazily populate tendon children, attachment pages, and actuator/power supply collections."""
         kind, index = key
         if self.children.get(key):
             return
@@ -244,15 +244,15 @@ class ModelTree:
                 self.meta[child] = {"world": -1}
                 self.parents[child] = key
                 self.children[key].append(child)
-            for i, battery in enumerate(self.model.batteries):
-                child = ("battery", i)
-                self.labels[child] = f"Battery {i} · {type(battery).__name__} ({battery.num_batteries:,})"
+            for i, supply in enumerate(self.model.power_supplies):
+                child = ("power_supply", i)
+                self.labels[child] = f"Power Supply {i} · {type(supply).__name__} ({supply.num_power_supplies:,})"
                 self.meta[child] = {"world": -1}
                 self.parents[child] = key
                 self.children[key].append(child)
 
     def reveal_aux(self, key: TreeKey) -> None:
-        """Materialize ancestor nodes for a tendon element, attachment, or actuator/battery key."""
+        """Materialize ancestor nodes for a tendon element, attachment, or actuator/power supply key."""
         kind, index = key
         if kind in ("tendon_guide", "tendon_segment"):
             tendon = self.tendon_for_element(kind, index)
@@ -268,7 +268,7 @@ class ModelTree:
                 if child[0] == "attachment_page" and index in self.meta[child].get("indices", ()):
                     self._expand_aux(child)
                     break
-        elif kind in ("actuator_group", "battery"):
+        elif kind in ("actuator_group", "power_supply"):
             self._expand_aux(("actuator_collection", 0))
 
     def ranges(self, kind: str, world: int) -> list[tuple[int, int]]:
@@ -288,7 +288,7 @@ class ModelTree:
             return index[0]
         if kind == "group":
             return index // 4
-        if kind in ("actuator_collection", "actuator_group", "battery"):
+        if kind in ("actuator_collection", "actuator_group", "power_supply"):
             return -1
         if kind == "curve":
             return self.deformables.curve_world(index)

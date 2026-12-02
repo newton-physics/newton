@@ -870,6 +870,8 @@ benchmark code from the ``asv/benchmarks`` directory against the code state of t
 the benchmark definitions themselves are not checked out from different branches—only the code being
 benchmarked is.
 
+.. _simulation-benchmark-metrics:
+
 Simulation benchmark metrics
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
