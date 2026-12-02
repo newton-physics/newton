@@ -334,7 +334,9 @@ class Example:
     def simulate(self):
         dz = 0.0
         if self.frame > self.params["settle_frames"]:
-            dz = self.params["lift_speed"] * (self.frame - self.params["settle_frames"]) * self.frame_dt
+            # Hold the bag at its endpoint once the lift sequence completes.
+            lift_frame = min(self.frame, self.total_frames) - self.params["settle_frames"]
+            dz = self.params["lift_speed"] * lift_frame * self.frame_dt
 
         for _ in range(self.sim_substeps):
             wp.launch(
