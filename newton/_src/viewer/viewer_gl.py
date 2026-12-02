@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import ctypes
 import enum
-import re
 import time
 from collections.abc import Callable, Sequence
-from importlib import metadata
 from typing import Any, Literal
 
 import numpy as np
@@ -29,22 +27,6 @@ from .viewer import _DEFAULT_LAYER_ID, ViewerBase
 from .viewer_gui import ViewerGui
 from .wind import Wind
 
-
-def _parse_version_tuple(version: str) -> tuple[int, ...]:
-    parts = re.findall(r"\d+", version)
-    return tuple(int(part) for part in parts[:3])
-
-
-def _imgui_uses_imvec4_color_edit3() -> bool:
-    """Return True when installed imgui_bundle expects ImVec4 in color_edit3."""
-    try:
-        version = metadata.version("imgui_bundle")
-    except metadata.PackageNotFoundError:
-        return False
-    return _parse_version_tuple(version) >= (1, 92, 6)
-
-
-_IMGUI_BUNDLE_IMVEC4_COLOR_EDIT3 = _imgui_uses_imvec4_color_edit3()
 _TRANSPARENT_INSTANCER_SUFFIX = "/__transparent__"
 
 
@@ -2524,13 +2506,8 @@ class ViewerGL(ViewerBase):
         self._edit_display_option(self.renderer, "draw_wireframe", imgui.checkbox, "Wireframe")
 
         def _edit_color3(label: str, color: tuple[float, float, float]) -> tuple[bool, tuple[float, float, float]]:
-            """Normalize color_edit3 input/output across imgui_bundle versions."""
-            if _IMGUI_BUNDLE_IMVEC4_COLOR_EDIT3:
-                changed, updated_color = imgui.color_edit3(label, imgui.ImVec4(*color, 1.0))
-                return changed, (updated_color.x, updated_color.y, updated_color.z)
-
-            changed, updated_color = imgui.color_edit3(label, color)
-            return changed, (updated_color[0], updated_color[1], updated_color[2])
+            changed, updated_color = imgui.color_edit3(label, imgui.ImVec4(*color, 1.0))
+            return changed, (updated_color.x, updated_color.y, updated_color.z)
 
         # Light color
         self._edit_display_option(self.renderer, "_light_color", _edit_color3, "Light Color")
