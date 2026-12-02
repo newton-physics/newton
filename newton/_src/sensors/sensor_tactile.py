@@ -17,6 +17,7 @@ import numpy as np
 import warp as wp
 
 from ..exceptions import NewtonWarning
+from ..geometry.broad_phase_common import check_aabb_overlap
 from ..geometry.flags import ShapeFlags
 from ..geometry.sdf_hydroelastic import cache_shape_texture_sdf_data_kernel
 from ..geometry.sdf_texture import (
@@ -491,15 +492,10 @@ def _counterpart_frames_kernel(
         bmin = wp.min(bmin, p)
         bmax = wp.max(bmax, p)
     sdf = sdfs[counterpart]
-    lo = sdf.sdf_box_lower - wp.vec3(margin)
-    hi = sdf.sdf_box_upper + wp.vec3(margin)
-    separated = (
-        bmax[0] < lo[0] or bmin[0] > hi[0] or bmax[1] < lo[1] or bmin[1] > hi[1] or bmax[2] < lo[2] or bmin[2] > hi[2]
-    )
-    if separated:
-        out_active[sensor, k] = 0
-    else:
+    if check_aabb_overlap(bmin, bmax, 0.0, sdf.sdf_box_lower, sdf.sdf_box_upper, margin):
         out_active[sensor, k] = 1
+    else:
+        out_active[sensor, k] = 0
 
 
 @functools.cache
@@ -1063,21 +1059,18 @@ class SensorTactile:
         flags = model.shape_flags.numpy()
         sdf_index = model._shape_sdf_index.numpy()
         required = int(ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES)
-        bad = [int(s) for s in used if (int(flags[s]) & required) != required or sdf_index[s] < 0]
+        bad = [int(s) for s in used if (int(flags[s]) & required) != required]
         if bad:
-            raise ValueError(f"Shapes {bad} must be collidable, hydroelastic and have a texture SDF")
+            raise ValueError(f"Shapes {bad} must be collidable and hydroelastic")
         # The reference surface and overlap gate use the raw SDF zero set; a
         # nonzero margin shifts the pipeline's pressure interface away from it.
         margins = model.shape_margin.numpy()[used]
         if not np.all(margins == 0.0):
             raise ValueError("SensorTactile requires zero shape margin on sensors and the objects they read")
-        # The pipeline samples in shape-local metric coordinates.
+        # HydroelasticSDF already rejects a missing texture SDF and an unbaked non-unit scale.
         descriptors = model._texture_sdf_data.numpy()
-        scales = model.shape_scale.numpy()
         for shape in used:
             sdf = descriptors[sdf_index[shape]]
-            if not sdf["scale_baked"] and not np.allclose(scales[shape], 1.0):
-                raise ValueError(f"Shape {int(shape)} has a non-unit scale that is not baked into its SDF")
             lower, upper = np.asarray(sdf["sdf_box_lower"]), np.asarray(sdf["sdf_box_upper"])
             if not (np.isfinite(lower).all() and np.isfinite(upper).all() and np.all(lower < upper)):
                 raise ValueError(f"Shape {int(shape)} has an empty or non-finite SDF domain")
