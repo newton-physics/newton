@@ -13,9 +13,9 @@ import warp as wp
 from ...core.types import Devicelike
 from .base import PowerSupplyBase
 
-_CUTOFF_UNDERVOLTAGE = wp.constant(PowerSupplyBase.CUTOFF_UNDERVOLTAGE)
-_CUTOFF_OVERVOLTAGE = wp.constant(PowerSupplyBase.CUTOFF_OVERVOLTAGE)
-_CUTOFF_EMPTY = wp.constant(PowerSupplyBase.CUTOFF_EMPTY)
+_CUTOFF_UNDERVOLTAGE = wp.constant(int(PowerSupplyBase.Cutoff.UNDERVOLTAGE))
+_CUTOFF_OVERVOLTAGE = wp.constant(int(PowerSupplyBase.Cutoff.OVERVOLTAGE))
+_CUTOFF_EMPTY = wp.constant(int(PowerSupplyBase.Cutoff.EMPTY))
 
 _TABLE_KEYS = ("ocv_state_of_charge", "ocv_voltage")
 _PAIR_KEYS = ("polarization_resistance", "polarization_time_constant")
@@ -43,13 +43,13 @@ def _battery_initial(
     initial_state_of_charge: wp.array[float],
     ocv_state_of_charge: wp.array2d[float],
     ocv_voltage: wp.array2d[float],
-    state_of_charge: wp.array[float],
+    state_of_charge: wp.array[wp.float64],
     polarization_voltage: wp.array2d[float],
     voltage: wp.array[float],
 ):
     b = wp.tid()
     s = initial_state_of_charge[b]
-    state_of_charge[b] = s
+    state_of_charge[b] = wp.float64(s)
     for k in range(polarization_voltage.shape[1]):
         polarization_voltage[b, k] = 0.0
     voltage[b] = _open_circuit_voltage(ocv_state_of_charge, ocv_voltage, b, s)
@@ -69,10 +69,10 @@ def _battery_advance(
     polarization_time_constant: wp.array2d[float],
     dt: float,
     total_current: wp.array[float],
-    state_of_charge_in: wp.array[float],
+    state_of_charge_in: wp.array[wp.float64],
     polarization_voltage_in: wp.array2d[float],
     cutoff_in: wp.array[wp.int32],
-    state_of_charge_out: wp.array[float],
+    state_of_charge_out: wp.array[wp.float64],
     polarization_voltage_out: wp.array2d[float],
     cutoff_out: wp.array[wp.int32],
     terminal_voltage: wp.array[float],
@@ -88,7 +88,7 @@ def _battery_advance(
         cell_current = total_current[b]
         if cell_current < 0.0:
             cell_current = wp.max(cell_current, -max_charge_current[b])
-            if s >= 1.0:
+            if s >= wp.float64(1.0):
                 cell_current = 0.0
 
     # Exact update of each polarization pair; a pair of zero resistance is absent.
@@ -108,10 +108,13 @@ def _battery_advance(
     efficiency = float(1.0)
     if cell_current < 0.0:
         efficiency = coulombic_efficiency[b]
-    s_new = wp.clamp(s - efficiency * cell_current * dt / capacity[b], 0.0, 1.0)
+    # In double precision: float32 rounds the charge of a short step away near a full pack.
+    used = wp.float64(efficiency * cell_current * dt / capacity[b])
+    s_new = wp.clamp(s - used, wp.float64(0.0), wp.float64(1.0))
     state_of_charge_out[b] = s_new
 
-    settled = _open_circuit_voltage(ocv_state_of_charge, ocv_voltage, b, s_new) - resistance[b] * cell_current - drop
+    open_circuit = _open_circuit_voltage(ocv_state_of_charge, ocv_voltage, b, wp.float32(s_new))
+    settled = open_circuit - resistance[b] * cell_current - drop
     terminal_voltage[b] = settled
 
     if connected:
@@ -119,7 +122,7 @@ def _battery_advance(
             cutoff_out[b] = _CUTOFF_UNDERVOLTAGE
         elif settled > max_voltage[b]:
             cutoff_out[b] = _CUTOFF_OVERVOLTAGE
-        elif s_new <= 0.0 and cell_current > 0.0:
+        elif s_new <= wp.float64(0.0) and cell_current > 0.0:
             cutoff_out[b] = _CUTOFF_EMPTY
 
 
@@ -145,11 +148,10 @@ class PowerSupplyBattery(PowerSupplyBase):
     The cell current is the total current of the loads, except that the pack
     accepts at most ``max_charge_current`` while charging, nothing once full,
     and nothing while disconnected. The pack disconnects when its voltage falls
-    below ``min_voltage``
-    (:attr:`~newton.actuators.PowerSupplyBase.CUTOFF_UNDERVOLTAGE`), rises
-    above ``max_voltage`` (:attr:`~newton.actuators.PowerSupplyBase.CUTOFF_OVERVOLTAGE`)
-    or runs empty while discharging (:attr:`~newton.actuators.PowerSupplyBase.CUTOFF_EMPTY`),
-    and supplies 0 V until :meth:`reset`.
+    below ``min_voltage`` (``Cutoff.UNDERVOLTAGE``), rises above ``max_voltage``
+    (``Cutoff.OVERVOLTAGE``) or runs empty while discharging (``Cutoff.EMPTY``,
+    see :class:`~newton.actuators.PowerSupplyBase.Cutoff`), and supplies 0 V
+    until :meth:`reset`.
     """
 
     class State(PowerSupplyBase.State):
@@ -159,8 +161,10 @@ class PowerSupplyBattery(PowerSupplyBase):
             self, num_power_supplies: int, device: Devicelike, requires_grad: bool = False, *, pair_count: int = 1
         ):
             super().__init__(num_power_supplies, device, requires_grad)
-            self.state_of_charge = wp.zeros(num_power_supplies, dtype=float, device=device, requires_grad=requires_grad)
-            """State of charge, from 0 (empty) to 1 (full), shape (B,)."""
+            self.state_of_charge = wp.zeros(
+                num_power_supplies, dtype=wp.float64, device=device, requires_grad=requires_grad
+            )
+            """State of charge, from 0 (empty) to 1 (full), shape (B,), in double precision."""
             self.polarization_voltage = wp.zeros(
                 (num_power_supplies, pair_count), dtype=float, device=device, requires_grad=requires_grad
             )
@@ -187,9 +191,9 @@ class PowerSupplyBattery(PowerSupplyBase):
                   default infinity;
                 * ``max_charge_current`` [A], default infinity;
                 * ``initial_state_of_charge``, in [0, 1], default 1;
-                * ``bus_time_constant`` [s], default 0, or ``capacitance`` [F],
-                  a capacitor across the pack, for the pack's series
-                  resistance times ``capacitance``;
+                * ``bus_time_constant`` [s], default 0: lag of the published
+                  voltage only. The charge, the polarization pairs and the
+                  cutoffs follow the load current;
                 * ``series_cells``, default 1: the voltages, resistances and
                   ``polarization_capacitance`` above are those of one cell;
                   voltages and resistances are multiplied by ``series_cells``.
@@ -213,7 +217,6 @@ class PowerSupplyBattery(PowerSupplyBase):
                 "max_charge_current",
                 "initial_state_of_charge",
                 "bus_time_constant",
-                "capacitance",
                 "series_cells",
             ),
             required=("ocv_voltage",),
@@ -272,7 +275,7 @@ class PowerSupplyBattery(PowerSupplyBase):
             "ocv_voltage": tuple(v * series for v in values),
             "polarization_resistance": tuple(r * series for r in pair_resistance),
             "polarization_time_constant": pair_time_constant,
-            "bus_time_constant": cls._resolve_bus_time_constant(args, resistance * series),
+            "bus_time_constant": cls._non_negative("bus_time_constant", args.get("bus_time_constant", 0.0)),
         }
 
     @classmethod

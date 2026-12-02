@@ -3154,7 +3154,10 @@ class TestPowerSupply(unittest.TestCase):
     """DC sources and batteries driven directly by the current of their loads."""
 
     def test_dc_source_bus_lag(self):
-        """A 10 V source with ``R = 1`` and ``C = 0.5`` under 2 A gives ``V_k = 8 + 2 exp(-k dt / 0.5)``."""
+        """A 10 V source with ``R = 1`` and ``C = 0.5`` under 2 A gives ``V_k = 8 + 2 exp(-k dt / 0.5)``.
+
+        Under 20 A it then decays toward its settled voltage of -10 V.
+        """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
                 source = {"nominal_voltage": 10.0, "resistance": 1.0, "capacitance": 0.5}
@@ -3168,6 +3171,10 @@ class TestPowerSupply(unittest.TestCase):
                     supply.step(control, *states, dt=0.1)
                     states.reverse()
                     np.testing.assert_allclose(voltage.numpy(), [8.0 + 2.0 * math.exp(-k * 0.1 / 0.5)], rtol=1e-6)
+                control["actuator_supply_current"].fill_(20.0)
+                supply.step(control, *states, dt=0.1)
+                overloaded = -10.0 + (18.0 + 2.0 * math.exp(-0.6)) * math.exp(-0.2)
+                np.testing.assert_allclose(voltage.numpy(), [overloaded], rtol=1e-6)
 
     def test_battery_discharge_charge_and_cutoffs(self):
         """Six-cell packs of 1 A·h are stepped once for 1 s, then held without load and reset.
@@ -3177,13 +3184,17 @@ class TestPowerSupply(unittest.TestCase):
         accepts its ``max_charge_current`` of 4 A at an efficiency of 0.9.
         Pack 2 sags below 18 V, pack 3 rises above 25.2 V and pack 4, with a
         two-point table, runs empty: each cutoff latches 0 V until its world is reset.
+
+        Last, a 10 A·h pack at 1 A loses ``1e-3 / 36000`` of its charge in
+        1 ms, which float32 would round away, and its voltage has the slope
+        of its table, 1.2 V, over its initial charge.
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
                 cells = {"ocv_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 1.0}
                 pair = {"polarization_resistance": (0.004,), "polarization_time_constant": (20.0,)}
                 charging = {"resistance": 0.025, "coulombic_efficiency": 0.9, "max_charge_current": 4.0}
-                sagging = {"resistance": 0.5 / 6.0, "capacitance": 1.0, "min_voltage": 3.0}
+                sagging = {"resistance": 0.5 / 6.0, "min_voltage": 3.0}
                 packs = _supplies(
                     PowerSupplyBattery,
                     {**cells, **pair, "resistance": 0.01, "initial_state_of_charge": 0.8},
@@ -3193,13 +3204,12 @@ class TestPowerSupply(unittest.TestCase):
                     {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity": 1e-3, "initial_state_of_charge": 0.001},
                     world_count=5,
                 )
-                np.testing.assert_allclose(packs.bus_time_constant.numpy()[2], 0.5)  # the capacitor is across the pack
                 states = [packs.state(), packs.state()]
                 current = wp.array([3.6, -10.0, 10.0, -10.0, 10.0], dtype=float)
                 voltage = wp.zeros(5, dtype=float)
                 control = {"actuator_supply_current": current, "actuator_supply_voltage": voltage}
                 packs.step(control, *states, dt=1.0)
-                cutoffs = [0, 0, packs.CUTOFF_UNDERVOLTAGE, packs.CUTOFF_OVERVOLTAGE, packs.CUTOFF_EMPTY]
+                cutoffs = [0, 0, packs.Cutoff.UNDERVOLTAGE, packs.Cutoff.OVERVOLTAGE, packs.Cutoff.EMPTY]
                 np.testing.assert_array_equal(states[1].cutoff.numpy(), cutoffs)
                 charge = np.array([0.8 - 3.6 / 3600.0, 0.5 + 0.9 * 4.0 / 3600.0])
                 polarization = 0.024 * 3.6 * (1.0 - math.exp(-1.0 / 20.0))
@@ -3217,6 +3227,17 @@ class TestPowerSupply(unittest.TestCase):
                 np.testing.assert_allclose(voltage.numpy()[2:], [0.0, 6.0 * _cell_ocv(0.5), 0.0], rtol=1e-6)
                 states[1].assign(states[0])
                 np.testing.assert_array_equal(states[1].cutoff.numpy(), [0, 0, 1, 0, 3])
+
+                large = {"ocv_voltage": (3.0, 4.2), "capacity_ah": 10.0, "initial_state_of_charge": 0.75}
+                large = _supplies(PowerSupplyBattery, large)
+                states = [large.state(requires_grad=True), large.state(requires_grad=True)]
+                voltage = wp.zeros(1, dtype=float, requires_grad=True)
+                control = {"actuator_supply_current": wp.ones(1, dtype=float), "actuator_supply_voltage": voltage}
+                with wp.Tape() as tape:
+                    large.step(control, *states, dt=1e-3)
+                tape.backward(grads={voltage: wp.ones(1, dtype=float)})
+                np.testing.assert_allclose(0.75 - states[1].state_of_charge.numpy(), [1e-3 / 36000.0], rtol=1e-6)
+                np.testing.assert_allclose(states[0].state_of_charge.grad.numpy(), [1.2], rtol=1e-6)
 
     def test_battery_in_model_powers_servo(self):
         """Two packs with different tables and pair counts, added with ``add_power_supply``, each power one servo."""

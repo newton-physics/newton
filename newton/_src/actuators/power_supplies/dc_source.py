@@ -50,11 +50,17 @@ class PowerSupplyDCSource(PowerSupplyBase):
             known=("nominal_voltage", "resistance", "bus_time_constant", "capacitance"),
             required=("nominal_voltage",),
         )
+        if "bus_time_constant" in args and "capacitance" in args:
+            raise ValueError(f"{cls.__name__} takes bus_time_constant or capacitance, not both")
         resistance = cls._non_negative("resistance", args.get("resistance", 0.0))
+        if "capacitance" in args:
+            bus_time_constant = resistance * cls._non_negative("capacitance", args["capacitance"])
+        else:
+            bus_time_constant = cls._non_negative("bus_time_constant", args.get("bus_time_constant", 0.0))
         return {
             "nominal_voltage": cls._non_negative("nominal_voltage", args["nominal_voltage"]),
             "resistance": resistance,
-            "bus_time_constant": cls._resolve_bus_time_constant(args, resistance),
+            "bus_time_constant": bus_time_constant,
         }
 
     def __init__(

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from enum import IntEnum
 from typing import Any
 
 import warp as wp
@@ -54,13 +55,15 @@ def _publish_bus_voltage(
     load_voltage: wp.array[float],
 ):
     b = wp.tid()
-    target = wp.max(terminal_voltage[b], 0.0)
+    settled = terminal_voltage[b]
     tau = bus_time_constant[b]
-    voltage = target
+    voltage = settled
     if cutoff[b] != 0:
         voltage = 0.0
     elif tau > 0.0:
-        voltage = target + (voltage_in[b] - target) * wp.exp(-dt / tau)
+        voltage = settled + (voltage_in[b] - settled) * wp.exp(-dt / tau)
+    # The lag runs toward the settled voltage, even a negative one; the bus itself stops at 0 V.
+    voltage = wp.max(voltage, 0.0)
     voltage_out[b] = voltage
     for k in range(load_start[b], load_start[b + 1]):
         load_voltage[loads[k]] = voltage
@@ -93,7 +96,7 @@ def _reset_rows_2d(
 
 
 # Built with the module rather than at a first launch, which may fall inside a captured graph.
-for _dtype in (wp.float32, wp.int32):
+for _dtype in (wp.float32, wp.float64, wp.int32):
     wp.overload(_reset_rows_1d, {"source": wp.array[_dtype], "target": wp.array[_dtype]})
     wp.overload(_reset_rows_2d, {"source": wp.array2d[_dtype], "target": wp.array2d[_dtype]})
 del _dtype
@@ -130,14 +133,17 @@ class PowerSupplyBase:
     arrays, and :meth:`stack` when an argument is not a scalar.
     """
 
-    CUTOFF_NONE = 0
-    """Connected."""
-    CUTOFF_UNDERVOLTAGE = 1
-    """Disconnected because the voltage fell below the supply's minimum."""
-    CUTOFF_OVERVOLTAGE = 2
-    """Disconnected because the voltage rose above the supply's maximum."""
-    CUTOFF_EMPTY = 3
-    """Disconnected because the supply ran empty."""
+    class Cutoff(IntEnum):
+        """Why a supply disconnected, as stored in :attr:`PowerSupplyBase.State.cutoff`."""
+
+        NONE = 0
+        """Connected."""
+        UNDERVOLTAGE = 1
+        """The voltage fell below the supply's minimum."""
+        OVERVOLTAGE = 2
+        """The voltage rose above the supply's maximum."""
+        EMPTY = 3
+        """The supply ran empty."""
 
     class State:
         """State of the supplies of one object, double-buffered like the state of an :class:`~newton.actuators.Actuator`."""
@@ -148,7 +154,7 @@ class PowerSupplyBase:
             self.current = wp.zeros(num_power_supplies, dtype=float, device=device, requires_grad=requires_grad)
             """Total current of the step that produced this state [A], shape (B,)."""
             self.cutoff = wp.zeros(num_power_supplies, dtype=wp.int32, device=device)
-            """``CUTOFF_NONE``, or the reason the supply disconnected, shape (B,)."""
+            """Why each supply disconnected, a :class:`~newton.actuators.PowerSupplyBase.Cutoff` value, shape (B,)."""
 
         def assign(self, other: PowerSupplyBase.State) -> None:
             """Copy *other*, a state of the same type, into this one.
@@ -210,15 +216,6 @@ class PowerSupplyBase:
             raise ValueError(f"{name} must be non-negative, got {value!r}")
         return number
 
-    @classmethod
-    def _resolve_bus_time_constant(cls, args: dict[str, Any], resistance: float) -> float:
-        """Return ``bus_time_constant`` [s], or ``resistance * capacitance`` when ``capacitance`` [F] is given."""
-        if "bus_time_constant" in args and "capacitance" in args:
-            raise ValueError(f"{cls.__name__} takes bus_time_constant or capacitance, not both")
-        if "capacitance" in args:
-            return resistance * cls._non_negative("capacitance", args["capacitance"])
-        return cls._non_negative("bus_time_constant", args.get("bus_time_constant", 0.0))
-
     def __init__(
         self,
         load_start: wp.array[wp.int32],
@@ -276,7 +273,8 @@ class PowerSupplyBase:
         Args:
             requires_grad: Whether the state arrays require gradients. ``None``
                 uses :attr:`requires_grad`. Pass ``True`` to differentiate
-                through the load currents when no parameter requires gradients.
+                through the load currents or the state when no parameter
+                requires gradients.
         """
         state = self._new_state(self.requires_grad if requires_grad is None else requires_grad)
         self._fill_initial_state(state)
@@ -325,7 +323,7 @@ class PowerSupplyBase:
                 "create them with state(requires_grad=True)"
             )
         terminal_voltage = self._terminal_voltage
-        if self.requires_grad or load_current.requires_grad:
+        if self.requires_grad or load_current.requires_grad or current_state.voltage.requires_grad:
             # A fresh array per step keeps the values recorded on a tape.
             terminal_voltage = wp.zeros_like(terminal_voltage, requires_grad=True)
         wp.launch(

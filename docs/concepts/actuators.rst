@@ -921,10 +921,9 @@ reaches it through a first-order lag of time constant
 :attr:`PowerSupplyBase.bus_time_constant`, 0 by default.
 
 A supply disconnects when it trips a cutoff, which sets
-:attr:`PowerSupplyBase.State.cutoff` to its reason:
-:attr:`PowerSupplyBase.CUTOFF_UNDERVOLTAGE`,
-:attr:`PowerSupplyBase.CUTOFF_OVERVOLTAGE` or
-:attr:`PowerSupplyBase.CUTOFF_EMPTY`.  It then supplies 0 V until
+:attr:`PowerSupplyBase.State.cutoff` to its reason, a
+:class:`PowerSupplyBase.Cutoff`: ``UNDERVOLTAGE``, ``OVERVOLTAGE`` or
+``EMPTY``.  It then supplies 0 V until
 :meth:`PowerSupplyBase.reset`, and a motor at 0 V draws no current.  A DC
 source never disconnects.
 
