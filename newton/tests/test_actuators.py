@@ -3017,10 +3017,16 @@ class TestMotorDC(unittest.TestCase):
         np.testing.assert_allclose(solved.numpy(), [9.0])
         np.testing.assert_allclose([conductance.grad.numpy()[0], read.grad.numpy()[0]], [0.5, 0.5])
 
-        # A lag set after construction on a source built without one has no effect.
-        supply.bus_time_constant.fill_(0.5)
-        supply.step(loads, next_control={"actuator_supply_voltage": solved})
+        # A lag set after construction on a source built without one has no effect, on the
+        # voltage or on the gradients.
+        late = _supplies(PowerSupplyDCSource, source, requires_grad=True)
+        late.bus_time_constant.fill_(0.5)
+        with wp.Tape() as tape:
+            late.step(loads, next_control={"actuator_supply_voltage": solved})
+        tape.backward(grads={solved: wp.ones(1, dtype=float, device=device)})
         np.testing.assert_allclose(solved.numpy(), [9.0])
+        np.testing.assert_array_equal(late.bus_time_constant.grad.numpy(), [0.0])
+        np.testing.assert_allclose(late.nominal_voltage.grad.numpy(), [0.5])
 
         lagged = _supplies(PowerSupplyDCSource, {**source, "capacitance": 0.5})
         with self.assertRaisesRegex(ValueError, "requires current_state and next_state"):
@@ -3170,11 +3176,11 @@ class TestMotorDC(unittest.TestCase):
         np.testing.assert_allclose(control.actuator_supply_voltage.numpy(), expected[source], rtol=1e-5)
 
 
-def _supplies(supply_class: type, *args: dict[str, Any], world_count: int = 0):
+def _supplies(supply_class: type, *args: dict[str, Any], world_count: int = 0, requires_grad: bool = False):
     """Construct one supply of *supply_class* per dictionary of *args*, each powering one load in world ``b``."""
     count = len(args)
     return supply_class(
-        **supply_class.stack([supply_class.resolve_arguments(a) for a in args]),
+        **supply_class.stack([supply_class.resolve_arguments(a) for a in args], requires_grad=requires_grad),
         load_start=wp.array(np.arange(count + 1), dtype=wp.int32),
         loads=wp.array(np.arange(count), dtype=wp.int32),
         world=wp.array(np.arange(count), dtype=wp.int32) if world_count else None,
@@ -3196,7 +3202,9 @@ class TestPowerSupply(unittest.TestCase):
     def test_dc_source_bus_lag(self):
         """A 10 V source with ``R = 1`` and ``C = 0.5`` under 2 A gives ``V_k = 8 + 2 exp(-k dt / 0.5)``.
 
-        Under 20 A it then decays toward its settled voltage of -10 V.
+        Under 20 A it then decays toward its settled voltage of -10 V. After a
+        reset, a 1 S resistive load in parallel with the capacitor shortens the
+        time constant to ``R C / (1 + R G) = 0.25 s``, toward 5 V.
 
         Last, a 12 V source with ``R = 0.2`` feeds loads that read 12 V and
         draw ``I = 6 V - 5``, so ``R G = 1.2``. It publishes the equilibrium
@@ -3220,6 +3228,14 @@ class TestPowerSupply(unittest.TestCase):
                 supply.step(control, *states, dt=0.1)
                 overloaded = -10.0 + (18.0 + 2.0 * math.exp(-0.6)) * math.exp(-0.2)
                 np.testing.assert_allclose(voltage.numpy(), [overloaded], rtol=1e-6)
+
+                supply.reset(control, states[0])
+                control["actuator_supply_conductance"] = wp.ones(1, dtype=float)
+                for k in range(1, 4):
+                    control["actuator_supply_current"].assign(voltage.numpy())
+                    supply.step(control, *states, dt=0.1)
+                    states.reverse()
+                    np.testing.assert_allclose(voltage.numpy(), [5.0 + 5.0 * math.exp(-k * 0.1 / 0.25)], rtol=1e-6)
 
                 source = _supplies(PowerSupplyDCSource, {"nominal_voltage": 12.0, "resistance": 0.2})
                 voltage = wp.full(1, 12.0, dtype=float)

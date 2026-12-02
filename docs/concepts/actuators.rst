@@ -923,8 +923,10 @@ circuit and its loads agree, so the loop settles whatever the resistance of
 the supply, as long as that voltage is positive.  The solve is approximate
 while a current limit acts on the duty.
 A supply settles at a voltage that depends on its current, e.g. ``E - R I``
-for a DC source.  A DC source reaches it through a first-order lag of time
-constant :attr:`PowerSupplyDCSource.bus_time_constant`, 0 by default.
+for a DC source.  A DC source with a capacitor across its output reaches it
+through a first-order lag.  :attr:`PowerSupplyDCSource.bus_time_constant` is
+its time constant without load, ``R C`` and 0 by default; loads of
+conductance ``G`` in parallel shorten it to ``R C / (1 + R G)``.
 
 A battery disconnects when it trips a cutoff, which sets
 :attr:`PowerSupplyBattery.State.cutoff` to its reason, a
@@ -981,7 +983,8 @@ its loads.  A subclass whose :class:`~PowerSupplyBase.State` holds more arrays
 also overrides :meth:`~PowerSupplyBase.new_state`, and one with an argument
 that is not a scalar overrides :meth:`~PowerSupplyBase.stack`.  The base class
 sums the currents and the conductances, publishes the voltage, never below
-0 V, and resets.
+0 V, and resets the state arrays, which must be one- or two-dimensional
+``float32``, ``float64`` or ``int32`` arrays with one row per supply.
 
 Below, the hip and knee share a six-cell battery and the ankle draws from a
 DC source:

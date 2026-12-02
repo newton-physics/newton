@@ -419,7 +419,9 @@ class PowerSupplyBase:
         """Allocate a state without filling it.
 
         :meth:`state` and :meth:`reset` call it. Override it when the
-        :class:`State` of the subclass takes further arguments.
+        :class:`State` of the subclass takes further arguments. :meth:`reset`
+        supports one- or two-dimensional ``float32``, ``float64`` and
+        ``int32`` state arrays with one row per supply.
 
         Args:
             requires_grad: Whether the state arrays require gradients.

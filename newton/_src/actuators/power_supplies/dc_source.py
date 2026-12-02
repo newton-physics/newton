@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import warp as wp
@@ -17,6 +16,7 @@ def _dc_source_advance(
     resistance: wp.array[float],
     bus_time_constant: wp.array[float],
     dt: float,
+    lagged: wp.bool,
     total_current: wp.array[float],
     total_conductance: wp.array[float],
     load_voltage: wp.array[float],
@@ -28,9 +28,10 @@ def _dc_source_advance(
     rg = r * total_conductance[b]
     settled = (nominal_voltage[b] - r * total_current[b] + rg * load_voltage[b]) / (1.0 + rg)
     # The lag runs toward the settled voltage, even a negative one; the bus itself stops at 0 V.
+    # The capacitor sees R in parallel with the loads, 1 / G: its time constant is R C / (1 + R G).
     tau = bus_time_constant[b]
-    if tau > 0.0:
-        settled += (voltage_in[b] - settled) * wp.exp(-dt / tau)
+    if lagged and tau > 0.0:
+        settled += (voltage_in[b] - settled) * wp.exp(-dt * (1.0 + rg) / tau)
     terminal_voltage[b] = settled
 
 
@@ -46,9 +47,11 @@ class PowerSupplyDCSource(PowerSupplyBase):
     their current over the voltage, so the source settles at
     :math:`(E - R I + R G V_0) / (1 + R G)`, where its line and the
     linearized loads cross. A capacitor :math:`C` across the output makes
-    the voltage relax toward it, exactly over each step, with the time
-    constant :attr:`bus_time_constant`, :math:`R C`. Without this lag the
-    source keeps no state, and :meth:`step` takes only the control.
+    the voltage relax toward it, exactly over each step for loads that are
+    affine in the voltage. Its time constant is that of :math:`C` across
+    :math:`R` in parallel with the loads, :math:`R C / (1 + R G)`, where
+    :attr:`bus_time_constant` is :math:`R C`. Without this lag the source
+    keeps no state, and :meth:`step` takes only the control.
     """
 
     @classmethod
@@ -94,8 +97,9 @@ class PowerSupplyDCSource(PowerSupplyBase):
         Args:
             nominal_voltage: Open-circuit voltage :math:`E` [V]. Shape ``(B,)``.
             resistance: Series resistance :math:`R` [Ω]. Shape ``(B,)``.
-            bus_time_constant: Time constant of the bus lag [s], 0 for none.
-                Shape ``(B,)``. ``None`` is 0 for every source.
+            bus_time_constant: Time constant :math:`R C` of the bus lag
+                without load [s], 0 for none. Shape ``(B,)``. ``None`` is 0
+                for every source.
         """
         super().__init__(load_start, loads, world=world, world_count=world_count)
         self.nominal_voltage = nominal_voltage
@@ -107,7 +111,7 @@ class PowerSupplyDCSource(PowerSupplyBase):
             if bus_time_constant is not None
             else wp.zeros(self.num_power_supplies, dtype=float, device=self.device)
         )
-        """Time constant of the bus lag [s], shape (B,)."""
+        """Time constant :math:`R C` of the bus lag without load [s], shape (B,)."""
         self._check_shapes("nominal_voltage", "resistance", "bus_time_constant")
         self.requires_grad = any(a.requires_grad for a in (nominal_voltage, resistance, self.bus_time_constant))
         self._stateful = bool(self.bus_time_constant.numpy().any())
@@ -136,8 +140,9 @@ class PowerSupplyDCSource(PowerSupplyBase):
                 self.nominal_voltage,
                 self.resistance,
                 self.bus_time_constant,
-                # A source built without a lag has no voltage to relax from: an infinite step ignores a lag set later.
-                dt if self._stateful else math.inf,
+                dt,
+                # A source built without a lag has no voltage to relax from, so it ignores a lag set later.
+                self._stateful,
                 total_current,
                 total_conductance,
                 load_voltage,
