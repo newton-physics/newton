@@ -357,12 +357,9 @@ class PlotLogger:
         draw_list = imgui.get_window_draw_list()
         origin = imgui.get_cursor_screen_pos()
         # Dear ImGui samples images linearly by default, which would blur the cell edges.
-        nearest = hasattr(draw_list, "set_sampler_nearest")  # missing below the imgui_bundle minimum
-        if nearest:
-            draw_list.set_sampler_nearest()
+        draw_list.set_sampler_nearest()
         imgui.image(imgui.ImTextureRef(texture_state["texture_id"]), imgui.ImVec2(heatmap_width, heatmap_height))
-        if nearest:
-            draw_list.set_sampler_linear()
+        draw_list.set_sampler_linear()
 
         border_color = imgui.color_convert_float4_to_u32(imgui.ImVec4(1.0, 1.0, 1.0, 0.25))
         draw_list.add_rect(
