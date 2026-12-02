@@ -70,9 +70,10 @@ def eval_body_contact_kernel(
     contact_body_vel: wp.array[wp.vec3],
     contact_normal: wp.array[wp.vec3],
     shape_margin: wp.array[float],
-    # outputs: particle force and hessian
+    # Optional outputs: particle forces, Hessians, and shape-side wrenches.
     forces: wp.array[wp.vec3],
     hessians: wp.array[wp.mat33],
+    contact_f: wp.array[wp.spatial_vector],
 ):
     t_id = wp.tid()
 
@@ -106,8 +107,20 @@ def eval_body_contact_kernel(
             shape_margin,
             dt,
         )
-        wp.atomic_add(forces, particle_idx, body_contact_force)
-        wp.atomic_add(hessians, particle_idx, body_contact_hessian)
+        if forces:
+            wp.atomic_add(forces, particle_idx, body_contact_force)
+        if hessians:
+            wp.atomic_add(hessians, particle_idx, body_contact_hessian)
+        if contact_f:
+            body = shape_body[contact_shape[t_id]]
+            pose = wp.transform_identity()
+            center = wp.vec3(0.0)
+            if body >= 0:
+                pose = body_q[body]
+                center = wp.transform_point(pose, body_com[body])
+            point = wp.transform_point(pose, contact_body_pos[t_id])
+            force = -body_contact_force
+            contact_f[t_id] = wp.spatial_vector(force, wp.cross(point - center, force))
 
 
 @wp.kernel

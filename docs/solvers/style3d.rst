@@ -193,6 +193,54 @@ accepts the correction when it reduces the preconditioned residual norm.
 Finite contact stiffness permits penetration. Tune the contact material
 separately from ``affine_rigidity_ratio``.
 
+.. _style3d-contact-forces:
+
+Contact force observables
+-------------------------
+
+Request ``CONTACT_F`` to export contact wrenches into the standard
+:doc:`solver observables </concepts/solver_observables>` container:
+
+.. code-block:: python
+
+   observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+   collision.collide(state_in, contacts)
+   solver.step(state_in, state_out, control, contacts, dt, observables=observables)
+   contact_f = observables.contact_f
+
+Each row contains world-frame force [N] followed by torque [N·m]. Rigid rows
+``[0, contacts.rigid_contact_max)`` report the force on body 0 by body 1 and
+its torque about body 0's center of mass. Soft rows start at
+``contacts.rigid_contact_max`` and report the force on the contacted shape's
+body by the particle, with torque about that body's center of mass. For a
+world-attached shape the torque reference is the world origin.
+
+``Dynamics.AFFINE_BODY`` exports rigid rows, ``Dynamics.DEFORMABLE`` exports
+soft rows, and ``Dynamics.ALL`` exports both. In deformable-only mode the
+reported reaction is not applied to the prescribed body. ``Dynamics.NONE``,
+empty solves, unsolved segments, and inactive contact slots report zero.
+Only particle-shape soft contacts are supported; cloth self-contact forces
+are not exported. :class:`~newton.sensors.SensorContact` consumes only rigid
+rows, so read the soft segment directly for cloth contact loads.
+
+Forces are evaluated once at the final internal configuration, using the
+same force law, material mixing, prescribed motion, and step-start history
+as the solve. They are not time-step averages or sums over nonlinear
+iterations. With affine bodies enabled, this configuration precedes the
+projection to rigid poses. Normal and friction forces use their respective
+skeleton and offset surface anchors when calculating torque. Dynamic-body
+torques refer to the final COM; prescribed-body torques refer to the input
+COM, even when their contact positions use predicted motion. In deformable-only
+mode the reference follows the prescribed body pose used by the contact solve.
+Thus positions reconstructed by a sensor or viewer from rigid poses may differ
+from the internal affine or predicted contact positions.
+
+Export does not change the simulation or its contact caches. Omit the
+observable, or exclude it with ``select()``, to skip export and preserve its
+previous values. Allocate observables before CUDA graph capture; the solver's
+usual contact-buffer warmup still applies. These are runtime diagnostics and
+require no additional USD-authored attributes.
+
 Examples
 --------
 

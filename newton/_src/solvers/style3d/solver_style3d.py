@@ -160,6 +160,8 @@ class SolverStyle3D(SolverBase):
 
     """
 
+    SUPPORTED_OBSERVABLES = frozenset({SolverBase.ObservableKind.CONTACT_F})
+
     class Dynamics(IntFlag):
         """Select dynamics to advance, combining flags with bitwise OR (``|``)."""
 
@@ -597,8 +599,8 @@ class SolverStyle3D(SolverBase):
             contacts: :class:`newton.Contacts` used for collision response.
             dt: Time step in seconds.
             observables: Optional solver observable arrays allocated by :meth:`observables`.
-                This solver declares no supported observables, so only an empty
-                container is accepted.
+                ``CONTACT_F`` reports contact wrenches evaluated at the final internal
+                configuration. See :ref:`style3d-contact-forces` for conventions and supported rows.
 
         Raises:
             ValueError: If :attr:`Config.iterations` is less than 1. Neither
@@ -607,11 +609,9 @@ class SolverStyle3D(SolverBase):
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
 
-        if self.config.iterations < 1:
-            raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
-        if self.dynamics == SolverStyle3D.Dynamics.NONE:
-            return
-        if self._dof_block_count == 0:
+        if self.dynamics == SolverStyle3D.Dynamics.NONE or self._dof_block_count == 0:
+            if observables is not None and observables.is_requested(self.ObservableKind.CONTACT_F):
+                observables.contact_f.zero_()
             return
 
         self._to_internal_state(state_in, dt)
@@ -815,6 +815,34 @@ class SolverStyle3D(SolverBase):
                 outputs=[self._x, self._dx],
                 device=self.device,
             )
+
+        if observables is not None and observables.is_requested(self.ObservableKind.CONTACT_F):
+            contact_f = observables.contact_f
+            contact_f.zero_()
+            if self._contact is not None:
+                self._contact.eval_contacts(
+                    contacts,
+                    self._x,
+                    self._x_prev,
+                    self._x_inertia,
+                    self._particle_flags,
+                    None,
+                    None,
+                    dt,
+                    contact_f=contact_f,
+                )
+            elif self.collision is not None:
+                self.collision.eval_body_contacts(
+                    dt,
+                    contacts,
+                    state_in.body_q,
+                    state_out.body_q,
+                    particle_q,
+                    self._x_prev[: self._particle_count],
+                    None,
+                    None,
+                    contact_f=contact_f[contacts.rigid_contact_max :],
+                )
 
         wp.launch(
             kernel=update_velocity_kernel,
