@@ -4,8 +4,8 @@
 """GPU-accelerated actuator models for physics simulations.
 
 This module provides a modular library of actuator components — drives,
-clamping, motors, and input processors such as delay — that compute joint effort from simulation state and
-control targets. Components are composed into an :class:`Actuator` instance
+clamping, motors, command interfaces such as delay, sensors and transmissions — that compute joint effort from
+simulation state and control targets. Components are composed into an :class:`Actuator` instance
 and registered with :meth:`~newton.ModelBuilder.add_actuator` during model
 construction.
 
@@ -21,14 +21,15 @@ from typing import TYPE_CHECKING
 from ._src.actuators import (
     Actuator,
     ActuatorParsed,
-    BatteryBase,
-    BatteryConstantResistance,
-    BatteryParsed,
+    ActuatorSensorBase,
+    ActuatorSensorEncoder,
     ClampingBase,
     ClampingCurrentDuty,
     ClampingDCMotor,
     ClampingMaxEffort,
     ClampingPositionBased,
+    CommandInterfaceBase,
+    CommandInterfaceDelay,
     ComponentKind,
     DriveBase,
     DriveNeuralGRU,
@@ -37,14 +38,16 @@ from ._src.actuators import (
     DriveOutputSpace,
     DrivePD,
     DrivePID,
-    InputProcessorBase,
-    InputProcessorDelay,
-    InputProcessorEncoder,
     JointSpaceResponse,
     MotorDC,
+    PowerSupplyBase,
+    PowerSupplyBattery,
+    PowerSupplyDCSource,
     SchemaNames,
+    TransmissionBase,
+    TransmissionDirect,
+    TransmissionFixed,
     parse_actuator_prim,
-    parse_battery_prim,
     register_actuator_component,
 )
 from ._src.actuators.usd_parser import get_actuator_schemas
@@ -53,14 +56,15 @@ from ._src.exceptions import NewtonDeprecationWarning
 __all__ = [
     "Actuator",
     "ActuatorParsed",
-    "BatteryBase",
-    "BatteryConstantResistance",
-    "BatteryParsed",
+    "ActuatorSensorBase",
+    "ActuatorSensorEncoder",
     "ClampingBase",
     "ClampingCurrentDuty",
     "ClampingDCMotor",
     "ClampingMaxEffort",
     "ClampingPositionBased",
+    "CommandInterfaceBase",
+    "CommandInterfaceDelay",
     "ComponentKind",
     "DriveBase",
     "DriveNeuralGRU",
@@ -69,27 +73,29 @@ __all__ = [
     "DriveOutputSpace",
     "DrivePD",
     "DrivePID",
-    "InputProcessorBase",
-    "InputProcessorDelay",
-    "InputProcessorEncoder",
     "JointSpaceResponse",
     "MotorDC",
+    "PowerSupplyBase",
+    "PowerSupplyBattery",
+    "PowerSupplyDCSource",
     "SchemaNames",
+    "TransmissionBase",
+    "TransmissionDirect",
+    "TransmissionFixed",
     "get_actuator_schemas",
     "parse_actuator_prim",
-    "parse_battery_prim",
     "register_actuator_component",
 ]
 
 if TYPE_CHECKING:
-    Delay = InputProcessorDelay
+    Delay = CommandInterfaceDelay
 
 _DEPRECATED_SYMBOLS = {
-    "Delay": InputProcessorDelay,
+    "Delay": CommandInterfaceDelay,
 }
 
 __deprecated_symbols__ = {
-    "Delay": "Deprecated in 1.9; use InputProcessorDelay instead.",
+    "Delay": "Deprecated in 1.9; use CommandInterfaceDelay instead.",
 }
 
 

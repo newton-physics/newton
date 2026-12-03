@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-import gc
 import itertools
 import math
 import unittest
@@ -23,6 +22,7 @@ from newton._src.geometry.kernels import (
     mesh_sdf,
     resolve_mesh_sign_method,
 )
+from newton._src.geometry.narrow_phase import _PipelineNarrowPhase
 from newton._src.geometry.sdf_contact import (
     compute_mesh_boundary_flags,
     sample_sdf_grad_using_mesh,
@@ -71,12 +71,8 @@ from newton.tests.unittest_utils import (
     get_cuda_test_devices,
     get_test_devices,
     requires,
-    warp_version_at_least,
 )
 from newton.tests.utils.soft_contacts import evaluate_soft_contact_force_mask
-
-# Older Warp destroys textures immediately during CUDA capture (NVIDIA/warp#2066).
-_WARP_NEEDS_CAPTURE_GC_GUARD = not warp_version_at_least("1.19.0.dev20261020")
 
 
 class TestLevel(IntFlag):
@@ -202,17 +198,9 @@ class CollisionSetup:
 
     def capture(self):
         if wp.get_device(self._device).is_cuda:
-            # Cyclic GC can destroy an earlier scene's SDF textures, which CUDA forbids during capture.
-            gc_was_enabled = _WARP_NEEDS_CAPTURE_GC_GUARD and gc.isenabled()
-            if gc_was_enabled:
-                gc.disable()
-            try:
-                with wp.ScopedCapture(device=self._device) as capture:
-                    self.simulate()
-                self.graph = capture.graph
-            finally:
-                if gc_was_enabled:
-                    gc.enable()
+            with wp.ScopedCapture(device=self._device) as capture:
+                self.simulate()
+            self.graph = capture.graph
         else:
             self.graph = None
 
@@ -450,7 +438,9 @@ class TestCollisionPipeline(unittest.TestCase):
                 self.__dict__ = wrapped.__dict__
 
             def launch_custom_write(self, **kwargs):
+                np.testing.assert_array_equal(self._counter_array.numpy(), 0)
                 new_parameters = {
+                    "_counters_prepared",
                     "collision_update_dt",
                     "hydroelastic_shape_sdf_data_prepared",
                     "max_speculative_extension",
@@ -475,39 +465,12 @@ class TestCollisionPipeline(unittest.TestCase):
         pipeline.narrow_phase = LegacyNarrowPhase(pipeline.narrow_phase)
         contacts = pipeline.contacts()
 
+        # The bounds pass must clear routed work before dispatching an expert
+        # narrow phase, including one that retains the legacy call signature.
+        pipeline.narrow_phase._counter_array.fill_(37)
         pipeline.collide(model.state(), contacts)
 
         self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
-
-    def test_model_collision_helpers_deprecated(self):
-        builder = newton.ModelBuilder()
-        builder.add_ground_plane()
-        model = builder.finalize(device="cpu")
-        state = model.state()
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            contacts = model.contacts(collision_pipeline=pipeline)
-            returned_contacts = model.collide(state, contacts, collision_pipeline=pipeline)
-
-        self.assertIs(returned_contacts, contacts)
-        self.assertIs(model._collision_pipeline, pipeline)
-        self.assertEqual(len(caught), 2)
-        self.assertTrue(all(item.category is newton.NewtonDeprecationWarning for item in caught))
-        self.assertTrue(all(item.filename == __file__ for item in caught))
-        self.assertIn("pipeline.contacts()", str(caught[0].message))
-        self.assertIn("pipeline.collide(state, contacts)", str(caught[1].message))
-
-    def test_deprecated_model_collide_allocates_contacts(self):
-        builder = newton.ModelBuilder()
-        builder.add_ground_plane()
-        model = builder.finalize(device="cpu")
-
-        with self.assertWarnsRegex(DeprecationWarning, r"pipeline\.collide"):
-            contacts = model.collide(model.state())
-
-        self.assertIsInstance(contacts, newton.Contacts)
 
     def test_soft_contact_max_zero_disables_soft_contact_generation(self):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -533,14 +496,88 @@ class TestCollisionPipeline(unittest.TestCase):
         self.assertEqual(disabled_contacts.soft_contact_max, 0)
         self.assertEqual(int(disabled_contacts.soft_contact_count.numpy()[0]), 0)
 
+    def test_deterministic_option_follows_the_warp_mode(self):
+        """Inherit ``wp.config.deterministic``, fall back from inherited GPU_TO_GPU and reject explicit GPU_TO_GPU."""
+        mode = wp.DeterministicMode
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.5)
+        model = builder.finalize(device="cpu")
+
+        def pipeline_mode(**kwargs):
+            pipeline = newton.CollisionPipeline(model, broad_phase="nxn", **kwargs)
+            self.assertEqual(pipeline.narrow_phase.deterministic, pipeline.deterministic)
+            self.assertEqual(pipeline._sort_key_array.shape[0] > 0, pipeline.deterministic == mode.RUN_TO_RUN)
+            return pipeline.deterministic
+
+        saved = wp.config.deterministic
+        try:
+            wp.config.deterministic = mode.NOT_GUARANTEED
+            self.assertEqual(pipeline_mode(), mode.NOT_GUARANTEED)
+            self.assertEqual(pipeline_mode(deterministic=mode.RUN_TO_RUN), mode.RUN_TO_RUN)
+            self.assertEqual(pipeline_mode(contact_matching="latest"), mode.RUN_TO_RUN)
+            self.assertEqual(
+                pipeline_mode(deterministic=mode.NOT_GUARANTEED, contact_matching="latest"), mode.RUN_TO_RUN
+            )
+            wp.config.deterministic = mode.RUN_TO_RUN
+            self.assertEqual(pipeline_mode(), mode.RUN_TO_RUN)
+            self.assertEqual(pipeline_mode(deterministic=mode.NOT_GUARANTEED), mode.NOT_GUARANTEED)
+            wp.config.deterministic = mode.GPU_TO_GPU
+            with self.assertWarnsRegex(
+                newton.NewtonWarning, "is GPU_TO_GPU; CollisionPipeline supports at most"
+            ) as caught:
+                self.assertEqual(pipeline_mode(), mode.RUN_TO_RUN)
+            self.assertEqual(caught.filename, __file__)
+            with self.assertWarnsRegex(newton.NewtonWarning, "is GPU_TO_GPU; NarrowPhase supports at most"):
+                self.assertEqual(
+                    NarrowPhase(max_candidate_pairs=1, device="cpu", has_meshes=False).deterministic, mode.RUN_TO_RUN
+                )
+        finally:
+            wp.config.deterministic = saved
+        with self.assertRaisesRegex(ValueError, "GPU_TO_GPU"):
+            newton.CollisionPipeline(model, deterministic=mode.GPU_TO_GPU)
+        with self.assertRaisesRegex(ValueError, "GPU_TO_GPU"):
+            NarrowPhase(max_candidate_pairs=1, device="cpu", has_meshes=False, deterministic=mode.GPU_TO_GPU)
+        with self.assertRaises(TypeError):
+            newton.CollisionPipeline(model, deterministic=1)
+
+    def test_deterministic_bool_is_deprecated(self):
+        """Map a ``bool`` ``deterministic`` to the matching mode with a deprecation warning."""
+        mode = wp.DeterministicMode
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        model = builder.finalize(device="cpu")
+        for value, expected in ((True, mode.RUN_TO_RUN), (False, mode.NOT_GUARANTEED)):
+            with self.subTest(deterministic=value):
+                with self.assertWarnsRegex(
+                    newton.NewtonDeprecationWarning,
+                    rf"CollisionPipeline\(deterministic={value}\) is deprecated.*{expected.name}",
+                ) as caught:
+                    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=value)
+                self.assertEqual(caught.filename, __file__)
+                self.assertEqual(len(caught.warnings), 1)
+                self.assertIs(type(pipeline.deterministic), mode)
+                self.assertEqual(pipeline.deterministic, expected)
+                self.assertEqual(pipeline.narrow_phase.deterministic, expected)
+                with self.assertWarnsRegex(newton.NewtonDeprecationWarning, r"NarrowPhase\(deterministic="):
+                    narrow_phase = NarrowPhase(
+                        max_candidate_pairs=1, device="cpu", has_meshes=False, deterministic=value
+                    )
+                self.assertEqual(narrow_phase.deterministic, expected)
+
 
 def test_collision_pipeline_first_call_capture(test, device):
+    """Capture the first collision call with kernels shared by equivalent pipelines."""
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5)))
     builder.add_shape_sphere(body, radius=1.0)
     model = builder.finalize(device=device)
     pipeline = newton.CollisionPipeline(model)
+    equivalent = newton.CollisionPipeline(model)
+    test.assertIs(pipeline.narrow_phase.primitive_kernel, equivalent.narrow_phase.primitive_kernel)
+    test.assertNotEqual(pipeline.narrow_phase.gjk_candidate_pairs.ptr, equivalent.narrow_phase.gjk_candidate_pairs.ptr)
     contacts = pipeline.contacts()
     state = model.state()
 
@@ -829,7 +866,7 @@ def test_mesh_sdf_voxel_tolerance_preserves_inner_contact_coverage(test, device)
     pipeline = newton.CollisionPipeline(
         model,
         broad_phase="nxn",
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         rigid_contact_max=128,
         max_triangle_pairs=128,
     )
@@ -1504,6 +1541,35 @@ def test_model_mesh_properties_track_watertight(test, device):
     test.assertEqual(closed_mesh.watertight_query_count, 1)
 
 
+def test_model_mesh_properties_shared_source(test, device):
+    """Verify that shapes sharing one mesh get their properties by shape type, and the shapes between keep theirs."""
+    closed_vertices, closed_faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+    open_vertices, open_faces = _make_open_square()
+    # The box has no duplicate vertices, so its convex hulls collide against this same mesh object.
+    moving_mesh = newton.Mesh(closed_vertices, closed_faces, compute_inertia=False, enable_surface_velocity=True)
+    open_mesh = newton.Mesh(open_vertices, open_faces, compute_inertia=False)
+    visual_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, has_shape_collision=False, has_particle_collision=False)
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    mesh_first = builder.add_shape_mesh(body=-1, mesh=moving_mesh)
+    hull_first = builder.add_shape_convex_hull(body=-1, mesh=moving_mesh)
+    sphere = builder.add_shape_sphere(body=-1, radius=0.1)
+    hull_again = builder.add_shape_convex_hull(body=-1, mesh=moving_mesh)
+    visual_shape = builder.add_shape_mesh(body=-1, mesh=moving_mesh, cfg=visual_cfg)
+    open_shape = builder.add_shape_mesh(body=-1, mesh=open_mesh)
+    mesh_again = builder.add_shape_mesh(body=-1, mesh=moving_mesh)
+    model = builder.finalize(device=device)
+
+    mesh_properties = model._shape_mesh_properties.numpy()
+    test.assertEqual(int(mesh_properties[mesh_first]), MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY)
+    test.assertEqual(int(mesh_properties[hull_first]), MeshProperties.WATERTIGHT)
+    test.assertEqual(int(mesh_properties[sphere]), 0)
+    test.assertEqual(int(mesh_properties[hull_again]), MeshProperties.WATERTIGHT)
+    test.assertEqual(int(mesh_properties[visual_shape]), 0)
+    test.assertEqual(int(mesh_properties[open_shape]), 0)
+    test.assertEqual(int(mesh_properties[mesh_again]), MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY)
+
+
 def test_visual_only_mesh_properties_skip_watertight_query(test, device):
     vertices, faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
 
@@ -1674,6 +1740,13 @@ add_function_test(
     "test_model_mesh_properties_track_watertight",
     test_model_mesh_properties_track_watertight,
     devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestMeshSignQueries,
+    "test_model_mesh_properties_shared_source",
+    test_model_mesh_properties_shared_source,
+    devices=["cpu"],
     check_output=False,
 )
 add_function_test(
@@ -1852,6 +1925,46 @@ add_function_test(
     TestCollisionPipelineFilterPairs,
     "test_explicit_pairs_reach_shapes_without_shape_collision",
     test_explicit_pairs_reach_shapes_without_shape_collision,
+    devices=get_test_devices(),
+)
+
+
+def test_explicit_pairs_limit_shape_updates(test, device):
+    """Update only explicitly listed shapes unless particles can reach the others."""
+
+    def collide(with_particle):
+        builder = newton.ModelBuilder()
+        listed = [
+            builder.add_shape_sphere(builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0))), radius=0.5)
+            for x in (0.0, 0.9)
+        ]
+        cfg = builder.ShapeConfig(has_shape_collision=False)
+        unlisted = builder.add_shape_box(
+            -1, xform=wp.transform(wp.vec3(0.0, 0.0, 5.0)), hx=0.5, hy=0.5, hz=0.5, cfg=cfg
+        )
+        if with_particle:
+            builder.add_particle(pos=(0.0, 0.0, 5.52), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.05)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
+        upper = pipeline.narrow_phase.shape_aabb_upper.numpy()
+        test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        test.assertGreater(upper[listed[1]][0], 1.4)
+        return contacts, upper[unlisted]
+
+    _, unlisted_upper = collide(with_particle=False)
+    np.testing.assert_array_equal(unlisted_upper, 0.0)
+
+    contacts, unlisted_upper = collide(with_particle=True)
+    test.assertGreater(unlisted_upper[2], 5.5)
+    test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 1)
+
+
+add_function_test(
+    TestCollisionPipelineFilterPairs,
+    "test_explicit_pairs_limit_shape_updates",
+    test_explicit_pairs_limit_shape_updates,
     devices=get_test_devices(),
 )
 
@@ -2468,9 +2581,6 @@ class TestParticleShapeContacts(unittest.TestCase):
 
         # Two worlds, each one active particle x one particle-colliding shape; no cross-world pairs.
         self.assertEqual(pipeline.soft_contact_pair_count, 2)
-        # The pre-rename property name survives as a deprecated alias.
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(pipeline.soft_rigid_contact_pair_count, 2)
         self._assert_pairs_valid(model, pipeline)
 
     def test_soft_contacts_respect_active_and_collide_flags(self):
@@ -3005,11 +3115,13 @@ class TestTrianglePairCapacityEstimator(unittest.TestCase):
         self.assertEqual(CollisionPipeline(model).narrow_phase.max_triangle_pairs, _TRIANGLE_PAIRS_MIN_CAPACITY)
         with mock.patch("newton._src.sim.collide._TRIANGLE_PAIRS_PER_MESH_PAIR", 1 << 20):
             with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
-                pipeline = CollisionPipeline(model, deterministic=True)
+                pipeline = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             self.assertEqual(pipeline.narrow_phase.max_triangle_pairs, (1 << 20) - 1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", newton.NewtonWarning)
-                unreduced = CollisionPipeline(model, deterministic=True, reduce_contacts=False)
+                unreduced = CollisionPipeline(
+                    model, deterministic=wp.DeterministicMode.RUN_TO_RUN, reduce_contacts=False
+                )
             self.assertEqual(unreduced.narrow_phase.max_triangle_pairs, 3 << 20)
         with self.assertRaises(ValueError):
             CollisionPipeline(model, max_triangle_pairs=0)
@@ -3236,7 +3348,7 @@ class TestShapePairsMaxScaling(unittest.TestCase):
                     "newton._src.sim.collide._compute_per_world_shape_pairs_max",
                     side_effect=AssertionError("explicit pairs already provide their own bound"),
                 ),
-                mock.patch("newton._src.sim.collide.NarrowPhase", wraps=NarrowPhase) as narrow_phase,
+                mock.patch("newton._src.sim.collide._PipelineNarrowPhase", wraps=_PipelineNarrowPhase) as narrow_phase,
             ):
                 shape_pairs = (
                     wp.array(np.array(pairs, dtype=np.int32).reshape(-1, 2), dtype=wp.vec2i, device="cpu")
@@ -3823,7 +3935,7 @@ for shape_type in particle_shape_tests:
 
 
 class TestDeterministicPipeline(unittest.TestCase):
-    """Test that deterministic=True yields bit-identical contacts across collide calls."""
+    """Test that deterministic=RUN_TO_RUN yields bit-identical contacts across collide calls."""
 
     pass
 
@@ -4612,14 +4724,14 @@ def test_deterministic_pipeline_500_steps(test, device):
         pipeline_a = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             reduce_contacts=True,
             rigid_contact_max=50000,
         )
         pipeline_b = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             reduce_contacts=True,
             rigid_contact_max=50000,
         )
@@ -4735,13 +4847,13 @@ def test_static_empty_gjk_specialization_under_graph_capture(test, device, broad
     specialized = newton.CollisionPipeline(
         model,
         broad_phase=broad_phase,
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         rigid_contact_max=64,
     )
     reference = newton.CollisionPipeline(
         model,
         broad_phase=broad_phase,
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         rigid_contact_max=64,
     )
     test.assertFalse(specialized.narrow_phase.has_generic_convex_pairs)
@@ -4874,20 +4986,20 @@ def test_split_gjk_mpr_matches_fused_under_graph_capture(test, device):
         model,
         broad_phase="sap",
         shape_pairs_max=_SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD,
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         rigid_contact_max=16384,
         verify_buffers=False,
     )
     fused = newton.CollisionPipeline(
         model,
         broad_phase="sap",
-        shape_pairs_max=_SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD,
-        deterministic=True,
+        shape_pairs_max=_SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD - 1,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         rigid_contact_max=16384,
         verify_buffers=False,
     )
     test.assertTrue(split.narrow_phase.split_gjk_mpr)
-    fused.narrow_phase.split_gjk_mpr = False
+    test.assertFalse(fused.narrow_phase.split_gjk_mpr)
 
     state = model.state()
     body_q = state.body_q.numpy()
@@ -4926,6 +5038,25 @@ def test_split_gjk_mpr_matches_fused_under_graph_capture(test, device):
             rtol=1.0e-5,
             atol=1.0e-5,
         )
+
+    # Replay the same graph across empty, sparse, and dense query batches.
+    # Both the work counters and the fused kernel's runtime assignment must
+    # follow the new poses rather than the batch used while recording.
+    body_world = model.body_world.numpy()
+    for active_worlds in (0, 1, 768):
+        replay_q = body_q.copy()
+        inactive = body_world >= active_worlds
+        replay_q[inactive, 0] += 1000.0 + 10.0 * np.arange(len(body_world))[inactive]
+        replay_q[inactive, 2] += 100.0
+        state.body_q.assign(replay_q)
+        wp.capture_launch(capture.graph)
+        test.assertEqual(int(fused.narrow_phase.gjk_candidate_pairs_count.numpy()[0]), 2 * active_worlds)
+        replay_count = int(fused_contacts.rigid_contact_count.numpy()[0])
+        test.assertEqual(replay_count, int(split_contacts.rigid_contact_count.numpy()[0]))
+        if active_worlds:
+            test.assertGreater(replay_count, 0)
+        else:
+            test.assertEqual(replay_count, 0)
 
 
 add_function_test(
@@ -5063,12 +5194,16 @@ def test_mesh_scale_update_matches_rebuild(test, device):
         for mesh_name, mesh in meshes.items():
             with test.subTest(terrain=terrain, mesh=mesh_name):
                 model = _build_meshes_on_terrain(device, terrain, mesh, _INITIAL_MESH_SCALES)
-                pipeline = newton.CollisionPipeline(model, deterministic=True, dynamic_shape_scale=True)
+                pipeline = newton.CollisionPipeline(
+                    model, deterministic=wp.DeterministicMode.RUN_TO_RUN, dynamic_shape_scale=True
+                )
                 rebuilt = _build_meshes_on_terrain(device, terrain, mesh, _UPDATED_MESH_SCALES)
                 _assign_rebuilt_shape_scale(model, rebuilt)
 
                 points = collide(model, pipeline)
-                expected = collide(rebuilt, newton.CollisionPipeline(rebuilt, deterministic=True))
+                expected = collide(
+                    rebuilt, newton.CollisionPipeline(rebuilt, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+                )
                 test.assertGreater(len(expected), 0)
                 test.assertEqual(len(points), len(expected))
                 np.testing.assert_allclose(points, expected, atol=1.0e-5)
@@ -5163,7 +5298,9 @@ def test_unit_scale_sdf_rescale_on_plane_matches_rebuild(test, device):
                 with test.subTest(broad_phase=broad_phase, with_terrain=with_terrain, use_graph=use_graph):
                     model = build((1.0, 1.0, 1.0), with_terrain)
                     rebuilt = build((2.0, 2.0, 2.0), with_terrain)
-                    pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase, deterministic=True)
+                    pipeline = newton.CollisionPipeline(
+                        model, broad_phase=broad_phase, deterministic=wp.DeterministicMode.RUN_TO_RUN
+                    )
                     contacts = pipeline.contacts()
                     state = model.state()
                     pipeline.collide(state, contacts)
@@ -5176,7 +5313,9 @@ def test_unit_scale_sdf_rescale_on_plane_matches_rebuild(test, device):
                     else:
                         pipeline.collide(state, contacts)
                     points = _sorted_contact_points(contacts)
-                    expected_pipeline = newton.CollisionPipeline(rebuilt, broad_phase=broad_phase, deterministic=True)
+                    expected_pipeline = newton.CollisionPipeline(
+                        rebuilt, broad_phase=broad_phase, deterministic=wp.DeterministicMode.RUN_TO_RUN
+                    )
                     if with_terrain:
                         test.assertGreater(int(pipeline.narrow_phase.shape_pairs_mesh_mesh_count.numpy()[0]), 0)
                     expected = expected_pipeline.contacts()
@@ -5196,7 +5335,7 @@ def test_dynamic_shape_scale_graph_replay_matches_rebuild(test, device):
     cube = newton.Mesh.create_box(0.05, 0.05, 0.05, compute_inertia=False)
     cube.build_sdf(max_resolution=32, device=device)
     model = _build_meshes_on_terrain(device, "heightfield", cube, _INITIAL_MESH_SCALES)
-    pipeline = newton.CollisionPipeline(model, deterministic=True, dynamic_shape_scale=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, dynamic_shape_scale=True)
     contacts = pipeline.contacts()
     state = model.state()
     pipeline.collide(state, contacts)
@@ -5208,7 +5347,7 @@ def test_dynamic_shape_scale_graph_replay_matches_rebuild(test, device):
     rebuilt = _build_meshes_on_terrain(device, "heightfield", cube, _UPDATED_MESH_SCALES)
     _assign_rebuilt_shape_scale(model, rebuilt)
     wp.capture_launch(capture.graph)
-    rebuilt_pipeline = newton.CollisionPipeline(rebuilt, deterministic=True)
+    rebuilt_pipeline = newton.CollisionPipeline(rebuilt, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     expected = rebuilt_pipeline.contacts()
     rebuilt_pipeline.collide(rebuilt.state(), expected)
     points = _sorted_contact_points(contacts)
@@ -5259,7 +5398,7 @@ def test_packed_mesh_edges_use_mesh_coordinates(test, device):
             return super().launch_custom_write(**kwargs)
 
     def collide(edge_centers, edge_halves):
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         pipeline.narrow_phase = PackedEdgeNarrowPhase(pipeline.narrow_phase, edge_centers, edge_halves)
         contacts = pipeline.contacts()
         pipeline.collide(model.state(), contacts)
@@ -5358,7 +5497,7 @@ def test_deterministic_pipeline_sticky_500_steps(test, device):
             "broad_phase": "nxn",
             "reduce_contacts": True,
             "rigid_contact_max": 50000,
-            # contact_matching="sticky" implies deterministic=True.
+            # contact_matching="sticky" implies deterministic=RUN_TO_RUN.
             "contact_matching": "sticky",
         }
         pipeline_a = newton.CollisionPipeline(model, **common_kwargs)
@@ -7967,21 +8106,14 @@ def test_plane_convex_support(test, device):
     model = builder.finalize(device=device)
     test.assertGreater(model._convex_support_lut.shape[0], 1)
     state = model.state()
-    for deterministic in (False, True):
+    for deterministic in (wp.DeterministicMode.NOT_GUARANTEED, wp.DeterministicMode.RUN_TO_RUN):
         pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
         pipeline.narrow_phase.split_gjk_mpr = False
         contacts = pipeline.contacts()
         pipeline.collide(state, contacts)
         if wp.get_device(device).is_cuda:
-            gc_was_enabled = _WARP_NEEDS_CAPTURE_GC_GUARD and gc.isenabled()
-            if gc_was_enabled:
-                gc.disable()
-            try:
-                with wp.ScopedCapture(device=device) as capture:
-                    pipeline.collide(state, contacts)
-            finally:
-                if gc_was_enabled:
-                    gc.enable()
+            with wp.ScopedCapture(device=device) as capture:
+                pipeline.collide(state, contacts)
             wp.capture_launch(capture.graph)
         distance = wp.empty(contacts.rigid_contact_max, dtype=float, device=device)
         newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distance)
@@ -8014,6 +8146,191 @@ add_function_test(
     "test_plane_convex_support",
     test_plane_convex_support,
     devices=get_test_devices(),
+)
+
+
+def test_small_hull_broad_phase_bounds(test, device):
+    """Cull separated tetrahedra using padded world vertices, including reflected and off-origin hulls."""
+    vertices = np.array([[-0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]], dtype=np.float32)
+    vertices += np.array([0.3, -0.2, 0.7], dtype=np.float32)
+    offset = np.array([1000.0, -2000.0, 3000.0], dtype=np.float32)
+    meshes = [
+        newton.Mesh(v, [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3], compute_inertia=False)
+        for v in (vertices, vertices + offset)
+    ]
+    expected_vertices = []
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(margin=0.003, gap=0.007)
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.63)
+    local = wp.transform(wp.vec3(0.1, -0.03, 0.05), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.2))
+    # 128 routed hulls activate the CUDA specialization; two additional worlds
+    # cover static transforms, which do not produce static-static candidate pairs.
+    for world in range(66):
+        builder.begin_world()
+        scale = (-1.0, 0.7, 1.2) if world % 2 else (1.0, 0.7, 1.2)
+        mesh = meshes[int(world >= 32)]
+        shift = (
+            wp.quat_rotate(rotation * wp.transform_get_rotation(local), wp.vec3(*(offset * scale)))
+            if world >= 32
+            else wp.vec3(0.0)
+        )
+        position = wp.vec3(10.0, -2.0, 3.0) - shift
+        xform = wp.transform_multiply(wp.transform(position, rotation), local)
+        points = np.array([wp.transform_point(xform, wp.vec3(*(v * scale))) for v in mesh.vertices])
+        spacing = float(np.ptp(points[:, 0])) + 2.0 * (cfg.margin + cfg.gap) + 0.08
+        for side in range(2):
+            pose = wp.transform(position + wp.vec3(side * spacing, 0.0, 0.0), rotation)
+            if world < 64:
+                body = builder.add_body(xform=pose, mass=1.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
+                builder.add_shape_convex_hull(body, mesh=mesh, scale=scale, xform=local, cfg=cfg)
+            else:
+                builder.add_shape_convex_hull(
+                    -1, mesh=mesh, scale=scale, xform=wp.transform_multiply(pose, local), cfg=cfg
+                )
+            expected_vertices.append(np.asarray(mesh.vertices, dtype=np.float64))
+        builder.end_world()
+    # Retain excluded parent geometry to exercise prefix-view classification.
+    prefix_body_count = builder.body_count
+    prefix_shape_count = builder.shape_count
+    builder.begin_world()
+    body = builder.add_body()
+    builder.add_shape_sphere(body, radius=0.1)
+    builder.end_world()
+    parent = builder.finalize(device=device)
+    model = ModelView(parent, "prefix")
+    model.body_count = prefix_body_count
+    model.shape_count = prefix_shape_count
+    # Only listed shapes get bounds, so list the static pairs too; the broad phase filters them.
+    model.shape_contact_pairs = wp.array(
+        [[2 * world, 2 * world + 1] for world in range(66)], dtype=wp.vec2i, device=device
+    )
+    test.assertGreater(len(model.shape_source), model.shape_count)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(pipeline.broad_phase_pair_count.numpy()[0]), 0)
+
+    def check_bounds():
+        poses = state.body_q.numpy()
+        transforms, bodies = model.shape_transform.numpy(), model.shape_body.numpy()
+        scales = model.shape_scale.numpy()
+        lower, upper = pipeline.narrow_phase.shape_aabb_lower.numpy(), pipeline.narrow_phase.shape_aabb_upper.numpy()
+        for shape, body in enumerate(bodies):
+            transform = wp.transform(*transforms[shape])
+            if body >= 0:
+                transform = wp.transform_multiply(wp.transform(*poses[body]), transform)
+            rotation_matrix = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(transform))).reshape(3, 3)
+            scaled_vertices = expected_vertices[shape] * scales[shape]
+            points = scaled_vertices @ rotation_matrix.astype(np.float64).T
+            points += np.asarray(wp.transform_get_translation(transform))
+            expected_lower = points.min(axis=0) - cfg.margin - cfg.gap
+            expected_upper = points.max(axis=0) + cfg.margin + cfg.gap
+            np.testing.assert_array_less(lower[shape], expected_lower)
+            np.testing.assert_array_less(expected_upper, upper[shape])
+            # Roundoff scales with the transformed input coordinates, including
+            # cases whose large authoring offset cancels the body translation.
+            magnitude = max(
+                1.0, np.max(np.abs(scaled_vertices)), np.max(np.abs(wp.transform_get_translation(transform)))
+            )
+            np.testing.assert_allclose(lower[shape], expected_lower, atol=1e-5 * magnitude, rtol=0)
+            np.testing.assert_allclose(upper[shape], expected_upper, atol=1e-5 * magnitude, rtol=0)
+
+    check_bounds()
+    poses = state.body_q.numpy()
+    poses[1, :3] = poses[0, :3] + np.array([0.05, 0.0, 0.0])
+    state.body_q.assign(poses)
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    np.testing.assert_array_equal(contacts.rigid_contact_shape0.numpy()[:count], 0)
+    np.testing.assert_array_equal(contacts.rigid_contact_shape1.numpy()[:count], 1)
+    for pose in poses:
+        pose[3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.3) * wp.quat(*pose[3:]))
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+    state.body_q.assign(poses)
+    wp.capture_launch(capture.graph)
+    check_bounds()
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_small_hull_broad_phase_bounds",
+    test_small_hull_broad_phase_bounds,
+    devices=get_cuda_test_devices(),
+)
+
+
+def test_tetrahedron_local_bounds_routing(test, device):
+    """Reject distant tetrahedra while retaining overlap and near-gap queries across graph replays."""
+    vertices = np.array([[-0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]])
+    # Finalization deduplicates face-local authoring vertices for collision.
+    indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+    mesh = newton.Mesh(vertices[indices], list(range(12)), compute_inertia=False)
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.63)
+    offsets = (
+        wp.vec3(0.96, 0.96, 0.0),
+        wp.vec3(0.96, 0.0, 0.0),
+        wp.quat_rotate(rotation, wp.vec3(1.005, 0.0, 0.0)),
+        wp.quat_rotate(rotation, wp.vec3(1.1, 0.0, 0.0)),
+    )
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(margin=0.0, gap=0.01)
+    # The minimum 128 routed hulls activate the specialization.
+    for world in range(64):
+        builder.begin_world()
+        for side in range(2):
+            position = wp.vec3(0.0, 0.0, 2.0) + (offsets[world % 4] if side else wp.vec3(0.0))
+            body = builder.add_body(
+                xform=wp.transform(position, rotation), mass=1.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True
+            )
+            builder.add_shape_convex_hull(body, mesh=mesh, cfg=cfg)
+        builder.end_world()
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(pipeline.broad_phase_pair_count.numpy()[0]), 64)
+    test.assertEqual(int(pipeline.narrow_phase.gjk_candidate_pairs_count.numpy()[0]), 32)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    worlds = set((contacts.rigid_contact_shape0.numpy()[:count] // 2).tolist())
+    test.assertEqual(worlds, {world for world in range(64) if world % 4 in (1, 2)})
+
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+    poses = state.body_q.numpy()
+    poses[1::2, :3] = poses[::2, :3] + np.array([0.96, 0.0, 0.0])
+    state.body_q.assign(poses)
+    wp.capture_launch(capture.graph)
+    test.assertEqual(int(pipeline.narrow_phase.gjk_candidate_pairs_count.numpy()[0]), 64)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertEqual(set((contacts.rigid_contact_shape0.numpy()[:count] // 2).tolist()), set(range(64)))
+
+    # Keep the original routing for mixed convex geometry, including NumPy
+    # boolean classification results at the Python/Warp specialization boundary.
+    builder.begin_world()
+    cube = newton.Mesh.create_box(0.5, 0.5, 0.5, duplicate_vertices=False, compute_inertia=False)
+    for x in (0.0, 0.8):
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3(x, 0.0, 2.0)), mass=1.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True
+        )
+        builder.add_shape_convex_hull(body, mesh=cube, cfg=cfg)
+    builder.end_world()
+    mixed = builder.finalize(device=device)
+    mixed_pipeline = newton.CollisionPipeline(mixed)
+    mixed_contacts = mixed_pipeline.contacts()
+    mixed_pipeline.collide(mixed.state(), mixed_contacts)
+    test.assertEqual(int(mixed_pipeline.broad_phase_pair_count.numpy()[0]), 65)
+    test.assertEqual(int(mixed_pipeline.narrow_phase.gjk_candidate_pairs_count.numpy()[0]), 65)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_tetrahedron_local_bounds_routing",
+    test_tetrahedron_local_bounds_routing,
+    devices=get_cuda_test_devices(),
 )
 
 
