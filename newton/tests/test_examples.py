@@ -101,8 +101,9 @@ _WARP_SDF_CONSTANT_CONVERSION_WARNING_RE = (
     r")+"
     r"^\d+ warnings? generated\.\n?"
 )
-# mujoco-warp 4.1.0 assigns 2**31 to an int32 constant in its sensor kernels, so the CPU compiler
-# warns whenever an example compiles that module on a cold kernel cache.
+# Warp types the literal in mujoco-warp's `wp.uint32(0x80000000)` as int32, so the CPU compiler warns
+# whenever an example compiles the sensor module on a cold kernel cache. Remove once
+# https://github.com/NVIDIA/warp/issues/2499 is fixed.
 _MUJOCO_WARP_SENSOR_CONSTANT_CONVERSION_WARNING_RE = (
     r"(?m)"
     r"(?:^.*wp_mujoco_warp\._src\.sensor_[^\n]*\.cpp:\d+:\d+: warning: "
