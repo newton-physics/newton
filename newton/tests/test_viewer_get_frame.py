@@ -1114,6 +1114,34 @@ class TestViewerGLGetFrame(unittest.TestCase):
                             command for draw_list in imgui.get_draw_data().cmd_lists for command in draw_list.cmd_buffer
                         )
                         self.assertTrue(any(command.get_tex_id() == texture_id for command in commands))
+
+                    if not legacy:
+                        dock = gui.workspace.dockspace
+                        image_name = dock.image_name("sensor")
+
+                        def draw_forces(ui: ModuleType, dock=dock) -> None:
+                            dock.set_next_window_by_image("Forces", "sensor", width=64)
+                            ui.begin("Forces")
+                            ui.text("Force")
+                            ui.end()
+
+                        viewer.register_ui_callback(draw_forces, position="free")
+                        for image_open in (True, False, True):
+                            dock._open[image_name] = image_open
+                            if not image_open:
+                                dock.reset()
+                            for _ in range(3):
+                                viewer.begin_frame(0.0)
+                                viewer.end_frame()
+                            self.assertFalse(gui.ui.section_errors)
+                            forces = imgui.internal.find_window_by_name("Forces")
+                            viewport = imgui.internal.find_window_by_name(dock.viewport_name)
+                            self.assertGreaterEqual(forces.pos.x, viewport.pos.x + viewport.size.x)
+                            if image_open:
+                                image = imgui.internal.find_window_by_name(image_name)
+                                self.assertGreaterEqual(image.pos.x, forces.pos.x + forces.size.x)
+                                self.assertEqual(image.dock_node.visible_window.id_, image.id_)
+                            self.assertEqual(forces.dock_node.visible_window.id_, forces.id_)
                 finally:
                     if image_texture is not None:
                         gl.glDeleteTextures(1, ctypes.byref(gl.GLuint(image_texture)))
