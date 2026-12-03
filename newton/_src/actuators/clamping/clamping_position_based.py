@@ -42,7 +42,7 @@ def _interp_1d(
         return type(x)(0.0)
     if x <= type(x)(xs[xs_off]):
         return type(x)(ys[ys_off])
-    if x >= type(x)(xs[xs_off + n - 1]):
+    if not x < type(x)(xs[xs_off + n - 1]):  # also a NaN position
         return type(x)(ys[ys_off + n - 1])
     k = _interp_segment(x, xs, xs_off, n)
     x0 = type(x)(xs[xs_off + k])
