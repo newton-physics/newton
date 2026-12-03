@@ -9,6 +9,7 @@ import math
 from time import perf_counter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
+from weakref import WeakSet
 
 import numpy as np
 import warp as wp
@@ -185,7 +186,8 @@ class ViewerWorkspace:
         self.console_height = 250.0
         self._console_pixels = 0.0
         self.show_left = True
-        self.show_right = True
+        self._show_right: bool | None = None
+        self._properties_closed_models: WeakSet[Model] = WeakSet()
         self.rect = (0, 0, 1, 1)
         self.dockspace = ViewerDockspace(self)
         self._cache = {}
@@ -252,6 +254,21 @@ class ViewerWorkspace:
             self._bindings = InspectionBindings(components=components)
             self._bindings_components = components
         return self._bindings
+
+    def hide_properties_by_default(self, model: Model) -> None:
+        """Start this model with Properties closed unless the user has chosen a layout."""
+        self._properties_closed_models.add(model)
+
+    @property
+    def show_right(self) -> bool:
+        """Return the user's panel preference, or the default for the active model."""
+        if self._show_right is not None:
+            return self._show_right
+        return self.viewer.model not in self._properties_closed_models
+
+    @show_right.setter
+    def show_right(self, visible: bool) -> None:
+        self._show_right = visible
 
     def save_preferences(self) -> None:
         """Retain BVH and timeline display options across example or history rebinding in this workspace."""

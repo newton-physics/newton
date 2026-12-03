@@ -491,6 +491,24 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 check((0, 1, 2))
                 gui.workspace_enabled = True
 
+    def test_properties_panel_scene_default(self) -> None:
+        """Scope the initial Properties layout to a model and prefer the user's toggle."""
+        viewer = newton.viewer.ViewerNull()
+        workspace = ViewerWorkspace(SimpleNamespace(_viewer=viewer, ui=None, console_capture=None))
+        arm, other = (newton.ModelBuilder().finalize(device="cpu") for _ in range(2))
+        workspace.hide_properties_by_default(arm)
+        viewer.set_model(arm)
+        self.assertFalse(workspace.show_right)
+        viewer.set_model(other)
+        self.assertTrue(workspace.show_right)
+
+        workspace.show_right = True
+        viewer.set_model(arm)
+        self.assertTrue(workspace.show_right)
+        workspace.show_right = False
+        viewer.set_model(other)
+        self.assertFalse(workspace.show_right)
+
     def test_workspace_variant_resource_notification(self) -> None:
         """Keep resource selection and metadata current through the public viewer notification."""
         mesh = newton.Mesh.create_box(0.3)

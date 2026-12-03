@@ -11,7 +11,7 @@ and press repeat every 10 seconds while the tendons stay preloaded.
 Success criteria:
 - The arm clears the peg and presses the pad gently, then more firmly.
 - The pad load agrees with its spring deflection at both steady presses.
-- The arm returns to its initial pose.
+- The arm returns to its initial pose at the end of a full 10-second cycle.
 
 Runs:
 - `python -m newton.examples tendon_arm`
@@ -356,7 +356,7 @@ class Example:
         self.viewer.set_camera(pos=wp.vec3(0.011, 0.014, 0.72), pitch=-85.0, yaw=90.0)
         gui = getattr(self.viewer, "gui", None)
         if gui is not None and gui.workspace is not None:
-            gui.workspace.show_right = False  # Leave room for the arm and its tension plots.
+            gui.workspace.hide_properties_by_default(self.model)  # Leave room for the tension plots.
 
 
 def _add_box(builder, body, center, half_extents, color, cfg):
