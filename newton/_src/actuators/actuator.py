@@ -647,10 +647,18 @@ class Actuator:
         :ref:`actuator-runtime-binding` for the lifecycle and a component example.
 
         Call after constructing the solver, before creating actuator states or
-        capturing execution. Components may implement
-        ``bind(*, model, solver, actuator)`` to retain runtime resources and use
-        this actuator's index mappings when setting up shared state. Components
-        without this hook are unchanged. Hook errors propagate to the caller.
+        capturing execution. Components may override
+        ``bind(*, model, solver, actuator)``, a no-op on the component base
+        classes, to retain runtime resources and use this actuator's index
+        mappings when setting up shared state. The sensor, command interface,
+        transmission, drive and clamps are bound in that order; the motor is
+        not a custom component and is not bound. Hook errors propagate to the
+        caller.
+
+        Hooks must write parameter arrays in place instead of replacing them:
+        :meth:`set_effort_mode_implicit` points those attributes at a packed
+        array read by the implicit solve. With in-place writes, this method may
+        run before or after the implicit mode is set.
 
         This method does not modify the model or solver itself. Hooks must not
         change model topology or properties already compiled by the solver.
@@ -662,18 +670,10 @@ class Actuator:
             model: Model that owns this actuator.
             solver: Solver constructed for that model.
         """
-        components = [
-            self.sensor,
-            self.command_interface,
-            self.transmission,
-            self.drive,
-            *self.clamping,
-            self.motor,
-        ]
+        components = (self.sensor, self.command_interface, self.transmission, self.drive, *self.clamping)
         for component in components:
-            bind = getattr(component, "bind", None)
-            if bind is not None:
-                bind(model=model, solver=solver, actuator=self)
+            if component is not None:
+                component.bind(model=model, solver=solver, actuator=self)
 
     def sim_state(self) -> Any:
         """Return an empty container with the fields this actuator reads from ``sim_state``.

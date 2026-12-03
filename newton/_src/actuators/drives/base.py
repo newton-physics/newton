@@ -6,12 +6,17 @@ from __future__ import annotations
 import inspect
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import warp as wp
 
 from ...utils.deprecation import warn_deprecation
 from ..space import DriveOutputSpace
+
+if TYPE_CHECKING:
+    from ...sim.model import Model
+    from ...solvers.solver import SolverBase
+    from ..actuator import Actuator
 
 _COMPUTE_FORCES_DEPRECATION_MSG = (
     "The forces argument of DriveBase.compute() is deprecated in Newton 1.9; use output instead."
@@ -133,6 +138,21 @@ class DriveBase:
                 support. Passed only to overrides that accept it.
         """
         pass
+
+    def bind(self, *, model: Model, solver: SolverBase, actuator: Actuator) -> None:
+        """Prepare resources that need the finalized model, its solver or the owning actuator.
+
+        Called by :meth:`Actuator.bind() <newton.actuators.Actuator.bind>` after
+        the solver is constructed and before actuator states are allocated. The
+        default does nothing. Override to retain runtime resources; write
+        parameter arrays in place rather than reassigning them, so views held by
+        the implicit effort mode stay valid. See :ref:`actuator-runtime-binding`.
+
+        Args:
+            model: Model that owns the actuator.
+            solver: Solver constructed for that model.
+            actuator: Actuator this component belongs to, e.g. for its index mappings.
+        """
 
     def compute(
         self,

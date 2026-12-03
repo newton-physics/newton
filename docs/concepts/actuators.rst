@@ -364,13 +364,25 @@ The setup portion of such a drive can implement the optional component hook:
 
 .. code-block:: python
 
+   import weakref
+
    from newton.actuators import DrivePD, JointSpaceResponse
 
    class ModelAwareDrive(DrivePD):
+       # One response per model, shared by every drive bound to it.
+       _responses = weakref.WeakKeyDictionary()
+
        def bind(self, *, model, solver, actuator):
-           self.response = JointSpaceResponse(model)
+           if model not in self._responses:
+               self._responses[model] = JointSpaceResponse(model)
+           self.response = self._responses[model]
            self.solver = solver
            self.dof_indices = actuator.indices
+
+``bind`` runs once per :class:`Actuator`, and a builder may spread the joints of
+one articulation over several actuators. A resource meant to be shared across
+them therefore needs an owner outside the component instance, such as the
+per-model cache above; allocating it in each hook would duplicate it per actuator.
 
 The drive's force computation remains in ``compute``. Refreshing solver-dependent
 response data belongs in the simulation step when the solver's inertia is ready;
@@ -391,10 +403,12 @@ call :meth:`Actuator.bind` on each actuator, then allocate the state buffers:
    next_actuator_states = [actuator.state() for actuator in model.actuators]
    # Capture or step the simulation after setup is complete.
 
-``Actuator.bind`` forwards the model, solver, and owning actuator to each component
-that implements ``bind(*, model, solver, actuator)``. It does not allocate actuator
-state itself. Components without this hook are unchanged, and hook exceptions
-propagate to the caller. Keeping this dispatch in Newton lets hosts integrate
+``Actuator.bind`` forwards the model, solver, and owning actuator to the
+``bind(*, model, solver, actuator)`` method of the sensor, command interface,
+transmission, drive and clamps, in that order. The component base classes
+declare it as a no-op, so stock components are unchanged. The motor is not a
+custom component and is not bound. ``Actuator.bind`` does not allocate actuator
+state itself, and hook exceptions propagate to the caller. Keeping this dispatch in Newton lets hosts integrate
 external components without their own component-type checks or hook registries.
 
 The lifecycle methods have separate responsibilities:
@@ -428,6 +442,13 @@ or properties already compiled by the solver. When replacing the solver, bind
 again and recreate actuator states and captured graphs; hooks that support
 rebinding must release or replace their previous resources. Actuators that only
 need their input arrays can continue to run without a Newton model or this hook.
+
+A hook that changes a parameter array such as ``kp`` must write it in place, e.g.
+with ``fill_`` or ``assign``, instead of replacing the attribute.
+:meth:`~newton.actuators.Actuator.set_effort_mode_implicit` re-points those
+attributes at views of a packed array that the implicit solve reads (see
+:ref:`effort-modes`), so a replaced attribute would no longer reach the solve.
+With in-place writes, binding may run before or after the implicit mode is set.
 
 
 .. _stateful-actuators:
