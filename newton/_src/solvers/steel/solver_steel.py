@@ -16672,7 +16672,7 @@ def _get_pgs_solve_mf_gs_kernel(
             for (int i = 0; i < m_dense; i++) {{
                 float e = mom_e_d[i];
                 if (e == 0.0f) continue;
-                int row_base = jy_world_base + i * {D};
+                long long row_base = jy_world_base + i * {D};
                 for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[row_base + d] * e;
             }}
             __syncwarp();
