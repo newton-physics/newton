@@ -816,8 +816,10 @@ def eval_affine_joints_kernel(
     joint_type: wp.array[int],
     joint_dof_dim: wp.array2d[int],
     joint_qd_start: wp.array[int],
+    joint_qd_prev: wp.array[float],
     joint_target_q_start: wp.array[int],
     joint_axis: wp.array[wp.vec3],
+    joint_armature: wp.array[float],
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     joint_limit_lower: wp.array[float],
@@ -855,6 +857,8 @@ def eval_affine_joints_kernel(
     step's input pose to this iterate, so kd/dt participates in the implicit solve.
     Drive gains retain their physical units; joint_stiffness_ratio scales limits
     and structural constraints only. Effort and tangent are assembled independently.
+    Prismatic, revolute, and D6 armature contributes generalized inertia using
+    the input joint velocity as its inertial predictor.
     """
     joint = wp.tid()
     previous = tangents[joint]
@@ -936,6 +940,8 @@ def eval_affine_joints_kernel(
                     if joint_target_mode[dof] != JointTargetMode.NONE:
                         needs_angles = True
                     if joint_f and joint_f[dof] != 0.0:
+                        needs_angles = True
+                    if joint_armature[dof] > 0.0:
                         needs_angles = True
             if needs_angles:
                 q_p = affine_joint_rotation(frame_b) * wp.transform_get_rotation(joint_X_p[joint])
@@ -1080,6 +1086,25 @@ def eval_affine_joints_kernel(
                     applied_effort,
                     inv_dt,
                 )
+            # Joint armature is generalized inertia. Its predictor uses the
+            # input joint velocity, and its tangent is independent of motor
+            # gains, effort limits, and joint_stiffness_ratio.
+            if (kind == JointType.PRISMATIC or kind == JointType.REVOLUTE or kind == JointType.D6) and joint_armature[
+                dof
+            ] > 0.0:
+                armature_error = float(0.0)
+                if axis < linear_count:
+                    armature_error = previous_linear[axis] + joint_qd_prev[dof] / inv_dt - coordinate
+                else:
+                    angular_axis = axis - linear_count
+                    angle_increment = wp.atan2(
+                        wp.sin(coordinate - previous_angles[angular_axis]),
+                        wp.cos(coordinate - previous_angles[angular_axis]),
+                    )
+                    armature_error = -angle_increment + joint_qd_prev[dof] / inv_dt
+                armature_tangent = joint_armature[dof] * inv_dt_sq
+                drive_effort += armature_tangent * armature_error
+                drive_tangent += armature_tangent
             if error == 0.0 and drive_effort == 0.0 and drive_tangent == 0.0:
                 continue
             if translation_weight == 0.0:
@@ -1320,8 +1345,13 @@ class AffineBody:
         *,
         x_prev: wp.array[wp.vec3] | None = None,
         control: Control | None = None,
+        joint_qd: wp.array[float] | None = None,
     ) -> None:
-        """Assemble one joint per thread and freeze its tangent for the next PCG solve."""
+        """Assemble one joint per thread and freeze its tangent for the next PCG solve.
+
+        ``joint_qd`` supplies the input generalized velocities for armature
+        prediction. It defaults to the model's joint velocities for direct use.
+        """
         if self.model.joint_count == 0:
             return
 
@@ -1339,8 +1369,10 @@ class AffineBody:
                 self.model.joint_type,
                 self.model.joint_dof_dim,
                 self.model.joint_qd_start,
+                self.model.joint_qd if joint_qd is None else joint_qd,
                 self.model.joint_target_q_start,
                 self.model.joint_axis,
+                self.model.joint_armature,
                 self.model.joint_X_p,
                 self.model.joint_X_c,
                 self.model.joint_limit_lower,

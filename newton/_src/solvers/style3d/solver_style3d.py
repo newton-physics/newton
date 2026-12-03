@@ -84,7 +84,8 @@ class SolverStyle3D(SolverBase):
     D6 joints constrain locked translation and rotation independently; zero-DOF D6 joints
     behave as fixed joints. Revolute and D6 coordinate limits and distance-joint
     intervals activate normal-only penalties outside their bounds. Prismatic, revolute, and D6 joints
-    support position, velocity, combined position/velocity, and direct effort drives.
+    support position, velocity, combined position/velocity, and direct effort drives. Their
+    generalized armature is included in the implicit joint-coordinate inertia.
     See the :doc:`Style3D solver guide </solvers/style3d>` for joint
     support, setup, rigidity, and contact parameters.
 
@@ -788,6 +789,7 @@ class SolverStyle3D(SolverBase):
                     dt,
                     x_prev=affine_prev,
                     control=control,
+                    joint_qd=state_in.joint_qd,
                 )
 
             if self._contact is not None:

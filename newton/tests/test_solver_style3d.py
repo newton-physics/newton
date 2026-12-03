@@ -2164,6 +2164,12 @@ def test_affine_joint_drive_step(test, device):
     )
     builder.add_articulation([d6])
     model = builder.finalize(device=device)
+    qd_starts = model.joint_qd_start.numpy()
+    armatures = model.joint_armature.numpy().copy()
+    armatures[qd_starts[slide]] = 0.25
+    armatures[qd_starts[hinge]] = 0.5
+    armatures[qd_starts[d6] : qd_starts[d6] + 2] = (0.35, 0.6)
+    model.joint_armature.assign(armatures)
     solver = newton.solvers.SolverStyle3D(
         model,
         config=newton.solvers.SolverStyle3D.Config(iterations=12, linear_iterations=16),
@@ -2177,6 +2183,7 @@ def test_affine_joint_drive_step(test, device):
     d_indices = np.r_[d_indices, d_indices[-1] + 1]
     q_ref = model.joint_q.numpy().copy()
     dt = 0.01
+    generalized_mass = np.array([1.0, 1.0, 1.0, 1.0]) + armatures[d_indices]
     model.joint_target_ke.fill_(400.0)
     model.joint_target_kd.fill_(30.0)
     model.joint_target_q.fill_(0.25)
@@ -2194,7 +2201,9 @@ def test_affine_joint_drive_step(test, device):
         qd[model.joint_qd_start.numpy()[root]] = 0.3
         model.joint_q.assign(q)
         model.joint_qd.assign(qd)
-        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        state_in.joint_q.assign(q)
+        state_in.joint_qd.assign(qd)
+        newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
         state_in.clear_forces()
 
     for mode in newton.JointTargetMode:
@@ -2210,8 +2219,8 @@ def test_affine_joint_drive_step(test, device):
                 kd = 30.0 if position_active or velocity_active else 0.0
                 target, target_velocity, effort = (-0.1, 0.3, -0.4) if use_control else (0.25, -0.6, 0.8)
                 target_velocity = target_velocity if velocity_active else 0.0
-                expected_v = (0.2 + dt * (kp * (target - 0.1) + kd * target_velocity + effort)) / (
-                    1.0 + dt * kd + dt * dt * kp
+                expected_v = (generalized_mass * 0.2 + dt * (kp * (target - 0.1) + kd * target_velocity + effort)) / (
+                    generalized_mass + dt * kd + dt * dt * kp
                 )
                 # Kinematic outputs retain their input pose; account for its internal prediction in IK.
                 q_out = state_out.joint_q.numpy()[q_indices]
@@ -2233,7 +2242,7 @@ def test_affine_joint_drive_step(test, device):
         increment = state_out.joint_q.numpy()[q_indices] - position
         increment[0] -= 0.3 * dt
         increment[[1, 3]] = np.arctan2(np.sin(increment[[1, 3]]), np.cos(increment[[1, 3]]))
-        expected_v = velocity / (1.0 + dt * damping)
+        expected_v = generalized_mass * velocity / (generalized_mass + dt * damping)
         np.testing.assert_allclose(increment, dt * expected_v, atol=3e-5)
         np.testing.assert_allclose(state_out.joint_qd.numpy()[d_indices], expected_v, atol=2e-3)
 
@@ -2254,7 +2263,7 @@ def test_affine_joint_drive_step(test, device):
     model.joint_target_mode.fill_(int(newton.JointTargetMode.POSITION))
     model.joint_target_ke.fill_(150.0)
     model.joint_target_kd.fill_(5.0)
-    generalized_mass = np.array([mass, inertia, mass, inertia])
+    generalized_mass = np.array([mass, inertia, mass, inertia]) + armatures[d_indices]
     for effort_limit in (21.0, 0.05, 0.0):
         model.joint_effort_limit.fill_(effort_limit)
         for sign in (-1.0, 1.0):
