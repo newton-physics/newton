@@ -353,11 +353,13 @@ class Example:
         rebound_arr = self._sphere_rebound_wp.numpy()
         sinking = 0.0 if not touched.any() else float(np.max(-1000.0 * lowest[touched]))
         rebound = float(1000.0 * rebound_arr.max())
-        col_offset = float(1000.0 * np.max(np.abs(body_q[self.columns, :3] - np.asarray(self.column_rest_positions))))
+        column_delta = body_q[self.columns, :3] - np.asarray(self.column_rest_positions)
+        column_horizontal = 1000.0 * np.linalg.norm(column_delta[:, :2], axis=1).max()
+        column_vertical = 1000.0 * np.abs(column_delta[:, 2]).max()
         rider_x = body_q[self.riders, 0].astype(np.float64) - RIDER_OFFSET
         ui.separator()
         ui.text(f"Landing max sink / bounce: {max(sinking, 0.0):.2f} / {rebound:.2f} mm")
-        ui.text(f"Stack max position offset: {col_offset:.2f} mm")
+        ui.text(f"Stack max horizontal / vertical offset: {column_horizontal:.2f} / {column_vertical:.2f} mm")
         ui.text(f"Rider lane spread: {1000.0 * (rider_x.max() - rider_x.min()):.2f} mm")
 
     def test_post_step(self):
@@ -382,10 +384,21 @@ class Example:
         # Stacking row: resting, straight columns (both single-color and mixed-color).
         column_q = body_q[self.columns]
         column_speed = np.linalg.norm(body_qd[self.columns, :3], axis=1)
-        offset = 1000.0 * np.abs(column_q[:, :3] - np.asarray(self.column_rest_positions))
+        column_angular_speed = np.linalg.norm(body_qd[self.columns, 3:], axis=1)
+        column_delta = column_q[:, :3] - np.asarray(self.column_rest_positions)
+        horizontal_offset = 1000.0 * np.linalg.norm(column_delta[:, :2], axis=1)
+        vertical_offset = 1000.0 * np.abs(column_delta[:, 2])
         tilt = np.degrees(np.arccos(np.clip(1.0 - 2.0 * (column_q[:, 3] ** 2 + column_q[:, 4] ** 2), -1.0, 1.0)))
         assert column_speed.max() < 0.05, f"A stacked box still moves at {column_speed.max():.3f} m/s (limit 0.05)"
-        assert offset.max() < 5.0, f"A stacked box is {offset.max():.1f} mm from its rest position (limit 5 mm)"
+        assert column_angular_speed.max() < 0.05, (
+            f"A stacked box still rotates at {column_angular_speed.max():.3f} rad/s (limit 0.05)"
+        )
+        assert horizontal_offset.max() < 5.0, (
+            f"A stacked box is {horizontal_offset.max():.1f} mm from its column axis (limit 5 mm)"
+        )
+        assert vertical_offset.max() < 5.0, (
+            f"A stacked box is {vertical_offset.max():.1f} mm from its rest height (limit 5 mm)"
+        )
         assert tilt.max() < 1.0, f"A stacked box is tilted by {tilt.max():.2f} degrees (limit 1 degree)"
 
         # Sliding row: every rider follows mu * g, and damping does not change the motion.

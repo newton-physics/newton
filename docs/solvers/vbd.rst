@@ -800,8 +800,8 @@ points and :math:`\rho_t` the tangent metric, a 2D response matrix in the
 contact plane, is projected onto the disk
 :math:`\lVert\mathbf{f}_t\rVert \le \mu f_n` in the inverse response metric,
 and :math:`\boldsymbol{\lambda}_t` is advanced and projected onto the disk of
-radius :math:`\mu\lambda_n` in the same dual step. Torsional and rolling
-friction are two further Coulomb bounds on the relative rotation of the two
+radius :math:`\mu f_n^+`, using the updated normal reaction in the same dual
+step. Torsional and rolling friction are two further Coulomb bounds on the relative rotation of the two
 bodies: the torque about the normal is clamped to
 :math:`\mu_{\text{tor}} f_n` and the torque in the contact plane is projected
 onto the disk of radius :math:`\mu_{\text{roll}} f_n`, with the pair's
@@ -819,17 +819,25 @@ damping reaction at the fixed point is :math:`f_d = (k_d / h)\,\Delta C_+`,
 excluding travel across an initial gap. For finite normal stiffness, the
 unilateral spring and closing damper are solved together in the normal ALM row
 while the row carries load, placing :math:`k + k_d / h` inside the ALM
-elimination while the stored normal multiplier and Coulomb friction limits use
-only the elastic reaction. (With ``rigid_contact_damping_bidirectional=True``,
+elimination. The stored normal multiplier retains only the elastic reaction,
+while sliding, torsional and rolling friction are bounded by the total
+compressive reaction, including the closing damper. At finite iterations, the
+loading branch is selected by the eliminated auxiliary deformation, which need
+not yet match the geometric
+penetration; the closing-only material law holds at convergence.
+(With ``rigid_contact_damping_bidirectional=True``,
 damping is instead :math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}`
 in both directions of the normal relative velocity while the row carries load,
-assembled separately from the spring.)
+assembled separately from the spring; its friction bounds continue to use
+only the spring reaction.)
 The multipliers start from zero in
 every step unless ``rigid_contact_history=True`` warm-starts them from the
 matched contacts of the previous step; on a row that solves a closing damper,
 the part of a retained normal multiplier above the step-start spring force is
 divided by :math:`1 + k_d/(h\,k)` before the step so the row's rebuild does not
-amplify it.
+amplify it. On these finite-stiffness closing-damped rows, an in-step contact
+refresh projects restored friction against the current total normal reaction
+before the next body solve. Ordinary next-step history uses the retained elastic bound.
 
 **Particle-body attachments** are compliant augmented-Lagrangian rows of the
 same form as the joint rows (:ref:`vbd-rigid-joints`). With :math:`C =

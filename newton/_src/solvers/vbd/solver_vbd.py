@@ -48,6 +48,7 @@ from ..xpbd.kernels import apply_joint_forces
 from . import particle_vbd_kernels, rigid_vbd_kernels, vbd_coupling_kernels
 from .joint_mimic_kernels import (
     JointMimicData,
+    accumulate_joint_mimic_contact_hessian,
     accumulate_joint_mimics,
     seed_joint_mimic_rho,
     update_joint_mimic_duals,
@@ -102,7 +103,6 @@ from .rigid_vbd_kernels import (
     init_rod_rest_bend_twist,
     refresh_body_joint_hessian,
     refresh_body_structural_k,
-    refresh_joint_dof_mimic_ke,
     refresh_joint_material_params,
     reset_particle_body_attachment_state,
     reset_rigid_state,
@@ -1120,17 +1120,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._joint_mimics.rho = wp.zeros((model.joint_count, 6), dtype=float, device=self.device)
             self._joint_mimics.joint_angle_prev = self.joint_angle_prev
             self._set_module_options(options, module=accumulate_joint_mimics.module)
-        # The stiffness each mimic coupling adds on its joints' coordinates, counted by the contact
-        # conditioning; empty without mimic couplings.
-        self._joint_dof_mimic_ke = wp.zeros(
-            model.joint_dof_count if self._has_joint_mimics else 0, dtype=float, device=self.device
-        )
-        if self._has_joint_mimics:
-            # One thread per follower adds at most 2 x 6 records (its own and its reference's axes).
+            # At most six rows touch four bodies: 24 matrix records per target and thread.
             self._set_module_options(
-                options | {"deterministic_max_records": 12}, module=refresh_joint_dof_mimic_ke.module
+                options | {"deterministic_max_records": 24}, module=accumulate_joint_mimic_contact_hessian.module
             )
-            self._refresh_joint_dof_mimic_ke()
 
         # Initialize rigid penetration-free (DAT) truncation state
         self._init_rigid_penetration_free(model, rigid_soft_dat_use_interval_arithmetic)
@@ -1647,37 +1640,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 ):
                     setattr(self._joint_mimics, name, getattr(self.model, name))
                 self._joint_mimics.lambda_.zero_()
-                self._refresh_joint_dof_mimic_ke()
             if flags & ModelFlags.JOINT_DOF_PROPERTIES:
                 self._joint_mimics.joint_axis = self.model.joint_axis
             if flags & ModelFlags.BODY_INERTIAL_PROPERTIES:
                 self._joint_mimics.body_com = self.model.body_com
-
-    def _refresh_joint_dof_mimic_ke(self) -> None:
-        """Rebuild the stiffness each mimic coupling adds on its joints' coordinates.
-
-        With the other joint held, a coupling ``q_f = c0 + c1 * q_r`` of joint stiffness ``K`` holds the
-        follower's coordinate with ``K`` and the reference's with ``c1^2 * K``.
-        """
-        self._joint_dof_mimic_ke.zero_()
-        if self.model.joint_count == 0 or self.model.joint_dof_count == 0:
-            return
-        wp.launch(
-            kernel=refresh_joint_dof_mimic_ke,
-            dim=self.model.joint_count,
-            inputs=[
-                self.model.joint_mimic_joint,
-                self.model.joint_mimic_coeffs,
-                self.model.joint_enabled,
-                self.model.joint_type,
-                self.model.joint_qd_start,
-                self.model.joint_dof_dim,
-                self.rigid_joint_linear_ke,
-                self.rigid_joint_angular_ke,
-            ],
-            outputs=[self._joint_dof_mimic_ke],
-            device=self.device,
-        )
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -3744,6 +3710,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             model.shape_material_mu_rolling,
                             model.shape_material_friction_mode,
                             restore_compliant_tangent_warmstart,
+                            restore_history and not self.rigid_contact_damping_bidirectional,
                             contacts.rigid_contact_match_index,
                             contacts.rigid_contact_match_generation,
                             contacts.contact_generation,
@@ -3928,7 +3895,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.joint_material_k,
                     model.joint_target_ke,
                     model.joint_target_kd,
-                    self._joint_dof_mimic_ke,
                     1.0 / dt,
                     body_q,
                     model.body_com,
@@ -3937,6 +3903,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 block_dim=self._rigid_body_block_dim,
                 device=self.device,
             )
+            if self._has_joint_mimics:
+                wp.launch(
+                    kernel=accumulate_joint_mimic_contact_hessian,
+                    dim=model.joint_count,
+                    inputs=[self._joint_mimics, body_q],
+                    outputs=[self.body_joint_h_ll, self.body_joint_h_al, self.body_joint_h_aa],
+                    device=self.device,
+                )
         wp.launch(
             kernel=step_body_body_contact_C0_lambda,
             dim=contacts.rigid_contact_max,
@@ -3973,6 +3947,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.body_body_contact_material_mu,
                 self.body_body_contact_material_kd,
                 not mid_step and not self.rigid_contact_damping_bidirectional,
+                self.body_q_prev if mid_step and not self.rigid_contact_damping_bidirectional else None,
             ],
             outputs=[
                 self.body_body_contact_normal_rho,

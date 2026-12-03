@@ -678,11 +678,15 @@ dominate normal stiffness while a shape with ``mu=0`` makes its pairs
 frictionless. Unexpected slip can also come from missing contacts or an
 incomplete solve.
 
-**Contact damping.** Body-body ``kd`` resists the compression rate of a
+**Contact damping.** By default, body-body ``kd`` resists the compression rate of a
 contact while it closes, counting only compression gained after touch, so it
 softens landings without braking free approach across a gap. VBD solves this
-closing damper together with the contact spring in the normal row while
-bounding Coulomb friction by the spring's share of the normal load.
+closing damper together with the contact spring in the normal row and
+bounds sliding, torsional and rolling friction by the row's whole normal
+reaction, spring and damper together.
+With ``rigid_contact_damping_bidirectional=True``, the velocity damper is
+assembled separately and also resists rebound while the contact carries load;
+friction is then bounded by the spring's reaction alone.
 
 **Torsional and rolling friction.** Body-body contacts resist spin about the
 contact normal when the
