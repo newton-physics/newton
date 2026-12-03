@@ -256,6 +256,30 @@ _BASE_SCHEMAS = {
 }
 
 
+def get_actuator_schemas(*, kind: ComponentKind | None = None) -> tuple[str, ...]:
+    """Return the USD API schema tokens understood by the actuator parser.
+
+    The sorted tuple is a snapshot: subsequent calls include components added or replaced
+    through :func:`register_actuator_component`. Query this registry rather than maintaining
+    an application's own list of supported actuator schemas.
+
+    Args:
+        kind: Restrict results to components registered with this kind. When None, include
+            all registered components and the base API schemas recognized by the parser.
+
+    Returns:
+        Known schema tokens, sorted by name. Base APIs are omitted when filtering by kind.
+
+    Raises:
+        TypeError: If kind is neither a ComponentKind nor None.
+    """
+    if kind is not None and not isinstance(kind, ComponentKind):
+        raise TypeError("kind must be a ComponentKind or None.")
+    if kind is None:
+        return tuple(sorted(_SCHEMA_REGISTRY.keys() | _BASE_SCHEMAS))
+    return tuple(sorted(schema for schema, entry in _SCHEMA_REGISTRY.items() if entry.kind is kind))
+
+
 def register_actuator_component(
     schema_name: str,
     component_class: type | Callable[[dict[str, Any]], type],

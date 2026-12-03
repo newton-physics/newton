@@ -940,6 +940,20 @@ import raises ``ValueError`` otherwise.
 classes and arguments without building a model.  Register further schemas
 with :func:`register_actuator_component`.
 
+Consumers that validate or author actuator USD can query :func:`get_actuator_schemas`
+instead of maintaining a separate schema list. The result includes external registrations;
+filter by :class:`ComponentKind` to distinguish drive schemas from other components:
+
+.. code-block:: python
+
+   from newton.actuators import ComponentKind, get_actuator_schemas
+
+   known_schemas = get_actuator_schemas()
+   drive_schemas = get_actuator_schemas(kind=ComponentKind.DRIVE)
+
+Each call returns a sorted tuple snapshot. Unfiltered results also include the base API
+schemas recognized by the parser; filtered results contain registered components only.
+
 Customization
 -------------
 

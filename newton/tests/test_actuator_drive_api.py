@@ -6,6 +6,7 @@
 import types
 import typing
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -13,10 +14,42 @@ import warp as wp
 import newton
 import newton.actuators as actuators
 from newton import NewtonDeprecationWarning
+from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY
+from newton.tests.unittest_utils import requires
 
 
 class TestActuatorDriveAPI(unittest.TestCase):
     """Verify the canonical actuator drive API."""
+
+    @requires("pxr.Usd")
+    def test_schema_discovery_tracks_component_registration(self):
+        """Discover the same external component schemas that the USD parser consumes."""
+        from pxr import Sdf, Usd
+
+        with patch.dict(_SCHEMA_REGISTRY):
+            before = actuators.get_actuator_schemas()
+            actuators.register_actuator_component(
+                "TestDiscoveryDriveAPI", actuators.DrivePD, actuators.ComponentKind.DRIVE
+            )
+            self.assertNotIn("TestDiscoveryDriveAPI", before)
+            self.assertIn("NewtonActuatorControlBaseAPI", before)
+            self.assertIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
+            self.assertIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas(kind=actuators.ComponentKind.DRIVE))
+            self.assertNotIn(
+                "TestDiscoveryDriveAPI", actuators.get_actuator_schemas(kind=actuators.ComponentKind.CLAMPING)
+            )
+            with self.assertRaises(TypeError):
+                actuators.get_actuator_schemas(kind="drive")
+            stage = Usd.Stage.CreateInMemory()
+            stage.DefinePrim("/Joint", "PhysicsRevoluteJoint")
+            prim = stage.DefinePrim("/Actuator", "NewtonActuator")
+            prim.AddAppliedSchema("TestDiscoveryDriveAPI")
+            prim.CreateRelationship("newton:targets").SetTargets(["/Joint"])
+            prim.CreateAttribute("newton:kp", Sdf.ValueTypeNames.Float).Set(2.0)
+            parsed = actuators.parse_actuator_prim(prim)
+            self.assertIs(parsed.drive_class, actuators.DrivePD)
+            self.assertEqual(parsed.drive_kwargs["kp"], 2.0)
+        self.assertNotIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
 
     def test_joint_space_response_public_method_type_hints(self):
         """Keep JointSpaceResponse's public methods fully annotated."""
