@@ -11,7 +11,7 @@ import warp as wp
 
 from ..geometry import Gaussian, GeoType
 from . import raytrace
-from .types import MeshData, RenderConfig, RenderState, TextureData
+from .types import AntiAliasing, MeshData, RenderConfig, RenderState, TextureData
 
 if TYPE_CHECKING:
     from ..geometry.optix import OptixShapes
@@ -60,6 +60,16 @@ class PathParams:
     """Largest light a bounce may add, or 0 for no limit."""
     fog_density: wp.float32
     fog_anisotropy: wp.float32
+
+
+def jitters(config: RenderConfig) -> bool:
+    """Whether path samples spread their camera rays over the pixel: with more than one sample, without fog
+    or other anti-aliasing."""
+    return (
+        config.path_fog_density <= 0.0
+        and config.path_samples_per_pixel > 1
+        and config.anti_aliasing == AntiAliasing.NONE
+    )
 
 
 @wp.func
@@ -308,14 +318,21 @@ def create_path_radiance_function(
     state: RenderState,
     surface_albedo: wp.Function,
     optix: OptixShapes | None = None,
+    background: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> wp.Function:
     """Build the function averaging the paths that leave a camera ray's first hit.
 
-    It returns that radiance and the part of it from the first hit's emission and analytic lights,
-    which is the same for every sample (zero unless :attr:`RenderState.render_path_light`).
+    It returns that radiance, the part of it from the first hit's emission and analytic lights (zero
+    unless :attr:`RenderState.render_path_light`), and, when :func:`jitters`, the samples' mean albedo
+    and the fraction of their camera rays that hit; camera rays that miss see linear ``background``.
     """
     trace = raytrace.create_trace_function(config, state, optix)
     fog = config.path_fog_density > 0.0
+    # Each sample traces its own camera ray through another point of the pixel, which anti-aliases edges
+    # and details smaller than a pixel. A single sample keeps the pixel's camera ray, as does fog, whose
+    # scattering needs that one shared ray.
+    jitter = jitters(config)
+    background_color = wp.vec3f(*background)
     split = state.render_path_light  # also return the first hit's direct light, which has no noise
 
     @wp.func
@@ -331,6 +348,8 @@ def create_path_radiance_function(
         first_albedo: wp.vec3f,
         ray_origin: wp.vec3f,
         ray_direction: wp.vec3f,
+        pixel_dx: wp.vec3f,
+        pixel_dy: wp.vec3f,
         params: PathParams,
         world_index: wp.int32,
         light_count: wp.int32,
@@ -375,23 +394,43 @@ def create_path_radiance_function(
         samples = wp.max(params.samples, 1)
         emitter_start = path_scene.emitter_offsets[world_index]
         emitter_count = path_scene.emitter_offsets[world_index + 1] - emitter_start
-        first_point = ray_origin + ray_direction * first.distance
         first_wo = -wp.normalize(ray_direction)
-        first_n = wp.normalize(first.normal)
-        if wp.dot(first_n, first_wo) < 0.0:
-            first_n = -first_n
-        first_roughness, first_metallic, first_emissive = material(first, path_scene)
+        if wp.static(jitter):
+            # Each sample's camera ray finds its own first hit; the pixel's center ray may miss.
+            first_point = ray_origin
+            first_n = first_wo
+            first_roughness = wp.float32(1.0)
+            first_metallic = wp.float32(0.0)
+            first_emissive = wp.vec3f(0.0)
+        else:
+            first_point = ray_origin + ray_direction * first.distance
+            first_n = wp.normalize(first.normal)
+            if wp.dot(first_n, first_wo) < 0.0:
+                first_n = -first_n
+            first_roughness, first_metallic, first_emissive = material(first, path_scene)
         clear = wp.float32(1.0)  # fog transmittance of the camera segment
         if wp.static(fog):
             clear = wp.exp(-params.fog_density * first.distance * wp.length(ray_direction))
         # Emission the camera sees and analytic lights at the first hit are the same for every sample,
         # so they are added once for all of them.
         total = first_emissive * (clear * float(samples))
+        bounce = wp.int32(0)
+        albedo_sum = wp.vec3f(0.0)  # of the samples' camera ray hits
+        hits = wp.int32(0)  # samples whose camera ray hit
+        pixel_u = wp.float32(0.0)
+        pixel_v = wp.float32(0.0)
+        if wp.static(jitter):
+            total = wp.vec3f(0.0)
+            bounce = wp.int32(-1)  # the camera ray is next
+            # The samples' pixel positions follow the R2 sequence from a random start, so few samples
+            # still cover the pixel evenly.
+            pixel_rng = wp.rand_init(wp.int32(params.seed), -1)
+            pixel_u = wp.randf(pixel_rng)
+            pixel_v = wp.randf(pixel_rng)
         direct = wp.vec3f(0.0)
         if wp.static(split):
             direct = total
         sample = wp.int32(0)
-        bounce = wp.int32(0)
         step = wp.int32(0)  # the vertex's next ray: lights, then one emitter, then the bounce
         rng = wp.rand_init(wp.int32(params.seed), 0)
         point = first_point
@@ -415,10 +454,25 @@ def create_path_radiance_function(
             direction = wp.vec3f(0.0)
             max_distance = wp.float32(0.0)
             pending = wp.vec3f(0.0)  # what the shadow ray adds if nothing blocks it
-            kind = wp.int32(0)  # 0: no ray yet, 1: shadow, 2: bounce
+            kind = wp.int32(0)  # 0: no ray yet, 1: shadow, 2: bounce or camera ray
+            if wp.static(jitter):
+                if bounce < 0:
+                    u = pixel_u + float(sample) * 0.7548776662
+                    v = pixel_v + float(sample) * 0.5698402910
+                    kind = 2
+                    origin = ray_origin
+                    direction = wp.normalize(
+                        ray_direction + pixel_dx * (u - wp.floor(u) - 0.5) + pixel_dy * (v - wp.floor(v) - 0.5)
+                    )
+                    max_distance = wp.static(config.max_distance)
             while kind == 0 and step <= light_count + 1:
                 if step < light_count:
-                    if (bounce > 0 or sample == 0 or in_fog) and light_active[step]:
+                    if wp.static(jitter):
+                        shade_light = light_active[step]
+                    else:
+                        # The first hit's lights are shaded once, for every sample.
+                        shade_light = (bounce > 0 or sample == 0 or in_fog) and light_active[step]
+                    if shade_light:
                         to_light, distance, irradiance = light_incidence(
                             light_type[step], light_positions[step], light_orientations[step], light_colors[step], point
                         )
@@ -429,8 +483,9 @@ def create_path_radiance_function(
                         if not in_fog:
                             f_cos, _pdf = bsdf_eval(n, wo, to_light, albedo, roughness, metallic)
                             light = wp.cw_mul(f_cos, irradiance)
-                            if bounce == 0:
-                                light = light * float(samples)
+                            if wp.static(not jitter):
+                                if bounce == 0:
+                                    light = light * float(samples)
                         if light[0] + light[1] + light[2] > 0.0:
                             light = _limit(wp.cw_mul(throughput, light), bounce >= 1, params.max_indirect)
                             if wp.static(config.enable_shadows) and light_cast_shadow[step]:
@@ -529,8 +584,19 @@ def create_path_radiance_function(
                     bounce += 1
                     step = 0
                     alive = False
+                    if wp.static(jitter):
+                        if bounce == 0 and hit.shape_index != raytrace.NO_HIT_SHAPE_ID:
+                            hits += 1
                     if hit.shape_index == raytrace.NO_HIT_SHAPE_ID:
-                        if wp.static(config.enable_ambient_lighting):
+                        sees_sky = wp.bool(wp.static(config.enable_ambient_lighting))
+                        if wp.static(jitter):
+                            if bounce == 0:
+                                # A camera ray past the pixel's surface sees what pixels that miss show.
+                                sees_sky = False
+                                total = total + background_color
+                                if wp.static(split):
+                                    direct = direct + background_color
+                        if sees_sky:
                             sky = wp.cw_mul(throughput, environment(ambient_lighting, direction))
                             total = total + _limit(sky, bounce >= 2, params.max_indirect)
                     elif (
@@ -539,7 +605,11 @@ def create_path_radiance_function(
                         and shape_types[hit.shape_index] == GeoType.GAUSSIAN
                     ):
                         # Splats carry their own lit color and end the path.
-                        total = total + _limit(wp.cw_mul(throughput, hit.color), bounce >= 2, params.max_indirect)
+                        splat = _limit(wp.cw_mul(throughput, hit.color), bounce >= 2, params.max_indirect)
+                        total = total + splat
+                        if wp.static(jitter and split):
+                            if bounce == 0:
+                                direct = direct + splat
                     else:
                         previous = point
                         point = origin + direction * hit.distance
@@ -548,8 +618,11 @@ def create_path_radiance_function(
                         if emissive[0] + emissive[1] + emissive[2] > 0.0:
                             weight = wp.float32(1.0)
                             si = int(hit.shape_index)
-                            if emitter_count > 0 and (
-                                shape_types[si] == GeoType.SPHERE or shape_types[si] == GeoType.BOX
+                            # A camera ray sees emitters whole; later bounces weigh them against emitter sampling.
+                            if (
+                                bounce > 0
+                                and emitter_count > 0
+                                and (shape_types[si] == GeoType.SPHERE or shape_types[si] == GeoType.BOX)
                             ):
                                 light_pdf = emitter_pdf(
                                     shape_types[si],
@@ -563,8 +636,14 @@ def create_path_radiance_function(
                                 weight = _power_heuristic(bsdf_pdf, light_pdf / float(emitter_count))
                             emitted = wp.cw_mul(throughput, emissive) * weight
                             total = total + _limit(emitted, bounce >= 2, params.max_indirect)
+                            if wp.static(jitter and split):
+                                if bounce == 0:
+                                    direct = direct + emitted
                         # The last vertex only collects emission, so it needs no albedo.
-                        if bounce < params.max_bounces:
+                        shade_vertex = bounce < params.max_bounces
+                        if wp.static(jitter):
+                            shade_vertex = shade_vertex or bounce == 0
+                        if shade_vertex:
                             alive = True
                             albedo = surface_albedo(
                                 hit,
@@ -582,6 +661,9 @@ def create_path_radiance_function(
                                 mesh_data,
                                 texture_data,
                             )
+                            if wp.static(jitter):
+                                if bounce == 0:
+                                    albedo_sum = albedo_sum + albedo
                             n = wp.normalize(hit.normal)
                             if wp.dot(n, wo) < 0.0:
                                 n = -n
@@ -596,6 +678,8 @@ def create_path_radiance_function(
             if not alive:
                 sample += 1
                 bounce = 0
+                if wp.static(jitter):
+                    bounce = -1
                 step = 0
                 rng = wp.rand_init(wp.int32(params.seed), sample)
                 point = first_point
@@ -610,6 +694,12 @@ def create_path_radiance_function(
                     in_fog = True
                     point = ray_origin - first_wo * (-wp.log(1.0 - wp.randf(rng) * (1.0 - clear)) / params.fog_density)
                     throughput = wp.vec3f(1.0 - clear)
-        return total / float(samples), direct / float(samples)
+        # Without jitter, the mean albedo and coverage are unused.
+        return (
+            total / float(samples),
+            direct / float(samples),
+            albedo_sum / float(wp.max(hits, 1)),
+            float(hits) / float(samples),
+        )
 
     return path_radiance

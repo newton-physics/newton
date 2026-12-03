@@ -2532,6 +2532,44 @@ class TestSensorCamera(unittest.TestCase):
         expected = 10.0 * sin2 * cos_light * (0.96 + specular)
         np.testing.assert_allclose(radiance[7:9, 7:9].mean(axis=(0, 1)), [expected] * 3, rtol=0.03)
 
+    def test_path_trace_samples_cover_pixel(self, device: str = "cpu", backend: str = "warp") -> None:
+        """Path samples spread over the pixel, so pixels on both sides of a silhouette average its coverage."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SensorCamera.register_custom_attributes(builder)
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -2.0), q=wp.quat_identity()))
+        builder.add_shape_sphere(
+            body, radius=0.5, color=(0.0, 0.0, 0.0), custom_attributes={"render:emissive_color": wp.vec3(1.0)}
+        )
+        model = builder.finalize(device=device)
+        if backend == "optix":
+            model.bvh_build_shapes(model.state(), backend="optix")
+        camera = SensorCamera(model, backend=backend)
+
+        def render(samples):
+            hdr = wp.zeros((1, 16, 16), dtype=wp.vec3f, device=device)
+            shape_index = wp.zeros((1, 16, 16), dtype=wp.uint32, device=device)
+            camera.update(
+                model.state(),
+                self._identity_transforms(1, device),
+                self._rays(16, 16, device=device),
+                hdr_color_image=hdr,
+                shape_index_image=shape_index,
+                render_config=SensorCamera.RenderConfig(
+                    render_mode=SensorCamera.RenderMode.PATH_TRACE,
+                    enable_ambient_lighting=False,
+                    path_samples_per_pixel=samples,
+                ),
+            )
+            return hdr.numpy()[0, ..., 0], shape_index.numpy()[0] == 0
+
+        aliased, _ = render(1)
+        smooth, center_hit = render(64)
+        self.assertFalse(np.any((aliased > 0.05) & (aliased < 0.95)))
+        edge = (smooth > 0.05) & (smooth < 0.95)
+        self.assertTrue(np.any(edge & center_hit))
+        self.assertTrue(np.any(edge & ~center_hit))
+        self.assertAlmostEqual(smooth.sum(), aliased.sum(), delta=0.05 * aliased.sum())
+
     def _check_path_trace_denoise(self, denoiser: SensorCamera.PathDenoiser, device: str) -> None:
         """The denoiser cuts noise without changing brightness and leaves preserved views untouched."""
         render = functools.partial(self._render_emitter_scene, device, "warp", size=64)
@@ -2659,6 +2697,7 @@ for _name in (
     "test_camera_inside_box_sees_its_walls",
     "test_path_trace_keeps_first_hit_outputs",
     "test_path_trace_samples_emitters",
+    "test_path_trace_samples_cover_pixel",
 ):
     setattr(TestSensorCamera, f"{_name}_optix", _optix_variant(getattr(TestSensorCamera, _name)))
 

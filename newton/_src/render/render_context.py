@@ -716,7 +716,7 @@ class RenderContext:
             key_config = replace(
                 config,
                 block_dim=0,
-                path_samples_per_pixel=0,
+                path_samples_per_pixel=int(path_trace_module.jitters(config)),  # only jitter on or off is compiled in
                 path_max_bounces=0,
                 path_max_indirect=0.0,
                 path_denoiser=PathDenoiser.NONE,  # the render state says whether the filter's outputs are written

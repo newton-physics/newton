@@ -43,6 +43,8 @@ class RenderSample:
     color: wp.vec3f
     direct: wp.vec3f
     """The part of ``color`` from the first hit's emission and analytic lights, for :attr:`PathDenoiser.FILTER`."""
+    coverage: wp.float32
+    """Fraction of path samples whose camera ray hit, when :func:`path_trace.jitters`."""
 
 
 @wp.struct
@@ -68,6 +70,7 @@ class ShadeResult:
     albedo: wp.vec3f
     color: wp.vec3f
     direct: wp.vec3f
+    coverage: wp.float32
 
 
 def _srgb_packed_rgba_to_linear(packed: int) -> int:
@@ -343,12 +346,23 @@ def create_kernel(
         return albedo_color
 
     path_radiance = None
+    # Path samples' camera rays also start from pixels whose center ray misses, to smooth silhouettes.
+    jitter = config.render_mode == RenderMode.PATH_TRACE and path_trace.jitters(config)
     if config.render_mode == RenderMode.PATH_TRACE:
-        path_radiance = path_trace.create_path_radiance_function(config, state, surface_albedo, optix)
+        # Linear, as the color output shows it where camera rays miss.
+        background = [((clear_data.clear_color >> shift) & 0xFF) / 255.0 for shift in (0, 8, 16)]
+        if config.output_color_space == ColorSpace.SRGB:
+            background = color_srgb_to_linear(background)
+        path_radiance = path_trace.create_path_radiance_function(
+            config, state, surface_albedo, optix, tuple(float(c) for c in background)
+        )
 
     @wp.func
     def shade_trace(
         trace: TraceResult,
+        camera_transform: wp.transformf,
+        pixel_dx: wp.vec3f,
+        pixel_dy: wp.vec3f,
         world_index: wp.int32,
         light_count: wp.int32,
         bvh_shapes_size: wp.int32,
@@ -390,6 +404,7 @@ def create_kernel(
         result.albedo = wp.vec3f(0.0)
         result.color = wp.vec3f(0.0)
         result.direct = wp.vec3f(0.0)
+        result.coverage = wp.float32(1.0)
 
         closest_hit = trace.closest_hit
         is_gaussian = wp.bool(False)
@@ -400,7 +415,10 @@ def create_kernel(
 
         albedo_color = wp.vec3f(0.0)
         hit_point = trace.ray_origin_world + trace.ray_dir_world * closest_hit.distance
-        if not is_gaussian:
+        shade_surface = not is_gaussian
+        if wp.static(jitter):
+            shade_surface = shade_surface and trace.hit
+        if shade_surface:
             albedo_color = surface_albedo(
                 closest_hit,
                 hit_point,
@@ -424,11 +442,13 @@ def create_kernel(
 
         if wp.static(config.render_mode == RenderMode.PATH_TRACE):
             if not is_gaussian:
-                color, direct = path_radiance(
+                color, direct, pixel_albedo, coverage = path_radiance(
                     closest_hit,
                     albedo_color,
                     trace.ray_origin_world,
                     trace.ray_dir_world,
+                    wp.transform_vector(camera_transform, pixel_dx),
+                    wp.transform_vector(camera_transform, pixel_dy),
                     path_params,
                     world_index,
                     light_count,
@@ -468,6 +488,10 @@ def create_kernel(
                 )
                 result.color = color
                 result.direct = direct
+                if wp.static(jitter):
+                    # Every sample's albedo, so the filter brings back details smaller than a pixel.
+                    result.albedo = pixel_albedo
+                    result.coverage = coverage
                 return result
 
         shaded_color = closest_hit.color
@@ -528,6 +552,8 @@ def create_kernel(
         forward_axis: wp.vec3f,
         camera_ray_origin: wp.vec3f,
         camera_ray_direction: wp.vec3f,
+        pixel_dx: wp.vec3f,
+        pixel_dy: wp.vec3f,
         bvh_shapes_size: wp.int32,
         bvh_shapes_id: wp.uint64,
         bvh_shapes_group_roots: wp.array[wp.int32],
@@ -572,6 +598,7 @@ def create_kernel(
         result.albedo = wp.vec3f(0.0)
         result.color = wp.vec3f(0.0)
         result.direct = wp.vec3f(0.0)
+        result.coverage = wp.float32(0.0)
 
         trace = trace_sample(
             world_index,
@@ -604,14 +631,16 @@ def create_kernel(
             gaussians_data,
         )
         if not trace.hit:
-            return result
-
-        closest_hit = trace.closest_hit
-        result.hit = wp.bool(True)
-        result.distance = closest_hit.distance
-        result.shape_index = closest_hit.shape_index
-        result.normal = closest_hit.normal
-        result.forward_depth = trace.forward_depth
+            # With jitter, path samples still cover the pixel around a center ray that misses.
+            if wp.static(not (jitter and (state.render_color or state.render_hdr_color))):
+                return result
+        else:
+            closest_hit = trace.closest_hit
+            result.hit = wp.bool(True)
+            result.distance = closest_hit.distance
+            result.shape_index = closest_hit.shape_index
+            result.normal = closest_hit.normal
+            result.forward_depth = trace.forward_depth
 
         if (
             not wp.static(state.render_color)
@@ -622,6 +651,9 @@ def create_kernel(
 
         shade = shade_trace(
             trace,
+            camera_transform,
+            pixel_dx,
+            pixel_dy,
             world_index,
             light_count,
             bvh_shapes_size,
@@ -662,6 +694,7 @@ def create_kernel(
         result.albedo = shade.albedo
         result.color = shade.color
         result.direct = shade.direct
+        result.coverage = shade.coverage
         return result
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": config.enable_fast_math})
@@ -811,6 +844,38 @@ def create_kernel(
                 view_ray_bundle,
                 view_pinhole,
             )
+            # The pixel's extent, for path samples that spread over it: the ray step to the next pixel.
+            pixel_dx = wp.vec3f(0.0)
+            pixel_dy = wp.vec3f(0.0)
+            if wp.static(jitter):
+                step_x = wp.where(px + 1 < img_width, 1, -1)
+                step_y = wp.where(py + 1 < img_height, 1, -1)
+                _next_origin, next_x = generate_ray(
+                    view_index,
+                    px + step_x,
+                    py,
+                    0,
+                    sample_count,
+                    img_width,
+                    img_height,
+                    camera_rays,
+                    view_ray_bundle,
+                    view_pinhole,
+                )
+                _next_origin, next_y = generate_ray(
+                    view_index,
+                    px,
+                    py + step_y,
+                    0,
+                    sample_count,
+                    img_width,
+                    img_height,
+                    camera_rays,
+                    view_ray_bundle,
+                    view_pinhole,
+                )
+                pixel_dx = (next_x - ray_direction) * float(step_x)
+                pixel_dy = (next_y - ray_direction) * float(step_y)
             sample = render_sample(
                 light_count,
                 world_index,
@@ -822,6 +887,8 @@ def create_kernel(
                 forward_axis,
                 ray_origin,
                 ray_direction,
+                pixel_dx,
+                pixel_dy,
                 bvh_shapes_size,
                 bvh_shapes_id,
                 bvh_shapes_group_roots,
@@ -869,6 +936,17 @@ def create_kernel(
                     out_hdr_color,
                     out_path_light,
                 )
+                if wp.static(jitter):
+                    if sample.coverage > 0.0:
+                        # The center ray missed but some samples hit: an anti-aliased silhouette, which keeps
+                        # the clear geometry outputs and is left unfiltered.
+                        if wp.static(state.render_hdr_color):
+                            out_hdr_color[out_index] = sample.color
+                        if wp.static(state.render_color):
+                            color = sample.color
+                            if wp.static(config.output_color_space == ColorSpace.SRGB):
+                                color = linear_to_srgb_wp(color)
+                            out_color[out_index] = tiling.pack_rgba_to_uint32(color, 1.0)
                 return
 
             if wp.static(state.render_depth):
@@ -959,6 +1037,8 @@ def create_kernel(
                     forward_axis,
                     ray_origin,
                     ray_direction,
+                    wp.vec3f(0.0),
+                    wp.vec3f(0.0),
                     bvh_shapes_size,
                     bvh_shapes_id,
                     bvh_shapes_group_roots,
@@ -1160,6 +1240,9 @@ def create_kernel(
                     if not found:
                         shade = shade_trace(
                             trace,
+                            camera_transform,
+                            wp.vec3f(0.0),
+                            wp.vec3f(0.0),
                             world_index,
                             light_count,
                             bvh_shapes_size,
