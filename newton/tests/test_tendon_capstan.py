@@ -2105,6 +2105,41 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
         )
 
 
+def test_xpbd_tendon_observables_after_rebound(test, device):
+    """Report damping on both sides of a pinhole from the final rebound velocity."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        cfg = builder.ShapeConfig(restitution=1.0, mu=0.0)
+        builder.add_ground_plane(cfg=cfg)
+        ball = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.05)), mass=1.0)
+        builder.add_shape_sphere(ball, radius=0.05, cfg=cfg)
+        material = {"compliance": 0.05, "damping": 0.8, "rest_length": 0.48}
+        builder.add_tendon(
+            [
+                newton.TendonGuide(body=-1, offset=(0.0, 0.0, 1.05)),
+                newton.TendonGuide(body=-1, guide_type=TendonGuideType.PINHOLE, offset=(0.0, 0.0, 0.55), **material),
+                newton.TendonGuide(body=ball, **material),
+            ]
+        )
+        model = builder.finalize()
+        solver = newton.solvers.SolverXPBD(model, iterations=2, enable_restitution=True)
+        k = solver.ObservableKind
+        obs = solver.observables({k.TENDON_SEGMENT_TENSION, k.TENDON_SEGMENT_ELONGATION})
+        state, out = model.state(), model.state()
+        state.body_qd.assign(np.array([[0.0, 0.0, -2.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        solver.step(state, out, model.control(), contacts, 1.0 / 60.0, observables=obs)
+
+        test.assertGreater(out.body_qd.numpy()[ball, 2], 1.0)
+        stretch = obs.tendon_segment_elongation.numpy()
+        # Both segments stretched during impact, but the rebounding ball is
+        # shortening the route. Neither segment can sustain positive damping.
+        test.assertTrue(np.all(stretch > 0.02))
+        np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), stretch / material["compliance"], atol=1e-5)
+
+
 def test_dynamic_route_neighbor_matrix_conserves_material(test, device):
     """Route transitions should conserve material for every supported neighbor-type pair."""
     with wp.ScopedDevice(device):
@@ -3817,9 +3852,12 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
                     model, iterations=32, joint_linear_relaxation=1.0, joint_angular_relaxation=1.0
                 )
                 state, output = model.state(), model.state()
-                solver.step(state, output, model.control(), None, 1.0 / 60.0)
+                obs = solver.observables({solver.ObservableKind.TENDON_SEGMENT_TENSION})
+                dt = 1.0 / 60.0
+                solver.step(state, output, model.control(), None, dt, observables=obs)
                 lambdas = solver.tendon_segment_lambda.numpy()
                 test.assertTrue(np.all(lambdas < 0.0), "Both hard spans must carry load")
+                np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), -lambdas / dt, rtol=1e-6)
                 rho = float(solver.tendon_guide_cap_ratio.numpy()[1])
                 bound = 0.15 * (rho - 1.0) / (rho + 1.0) * float(-lambdas.sum())
                 expected = np.clip(0.15 * float(lambdas[0] - lambdas[1]), -bound, bound)
@@ -4900,6 +4938,9 @@ add_test(
     "xpbd_tendon_diagnostics_match_final_pose",
     devices,
     test_xpbd_tendon_diagnostics_match_final_pose,
+)
+add_test(
+    TestTendonCapstan, "xpbd_tendon_observables_after_rebound", devices, test_xpbd_tendon_observables_after_rebound
 )
 add_test(
     TestTendonCapstan,

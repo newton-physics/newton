@@ -1211,35 +1211,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-                wp.launch(
-                    kernel=update_tendon_diagnostics,
-                    dim=model.tendon_segment_count,
-                    inputs=[
-                        body_q,
-                        body_qd,
-                        model.body_com,
-                        model.tendon_guide_body,
-                        model.tendon_guide_type,
-                        model.tendon_guide_offset,
-                        model.tendon_guide_axis,
-                        self.tendon_segment_rest_length,
-                        self.tendon_segment_attachment_l,
-                        self.tendon_segment_attachment_r,
-                        self.tendon_segment_active_compliance,
-                        self.tendon_segment_active_damping,
-                        self._tendon_extension_start,
-                        self._tendon_other_rates,
-                        self.tendon_segment_active,
-                        self.tendon_segment_active_guide_l,
-                        self.tendon_segment_active_guide_r,
-                        dt,
-                    ],
-                    outputs=[self.tendon_segment_material_tension, self.tendon_segment_damping_tension],
-                    device=model.device,
-                )
-
-            self._save_tendon_history(state_out)
-            self._export_tendon_observables(observables)
 
             if contact_f is not None:
                 contact_f.zero_()
@@ -1455,3 +1426,57 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
             if model.body_count:
                 self.copy_kinematic_body_state(model, state_in, state_out)
+
+            if model.tendon_segment_count:
+                if self.enable_restitution and contacts is not None and self._rigid_restitution_enabled:
+                    wp.launch(
+                        kernel=tendon_kernels.refresh_tendon_damping_rates,
+                        dim=model.tendon_count,
+                        inputs=[
+                            state_out.body_q,
+                            state_out.body_qd,
+                            model.body_com,
+                            model.tendon_start,
+                            model.tendon_guide_body,
+                            model.tendon_guide_type,
+                            model.tendon_guide_offset,
+                            model.tendon_guide_axis,
+                            self.tendon_segment_active,
+                            self.tendon_segment_active_guide_l,
+                            self.tendon_segment_active_guide_r,
+                            self.tendon_segment_attachment_l,
+                            self.tendon_segment_attachment_r,
+                        ],
+                        outputs=[self._tendon_other_rates],
+                        device=model.device,
+                    )
+                wp.launch(
+                    kernel=update_tendon_diagnostics,
+                    dim=model.tendon_segment_count,
+                    inputs=[
+                        state_out.body_q,
+                        state_out.body_qd,
+                        model.body_com,
+                        model.tendon_guide_body,
+                        model.tendon_guide_type,
+                        model.tendon_guide_offset,
+                        model.tendon_guide_axis,
+                        self.tendon_segment_rest_length,
+                        self.tendon_segment_attachment_l,
+                        self.tendon_segment_attachment_r,
+                        self.tendon_segment_active_compliance,
+                        self.tendon_segment_active_damping,
+                        self.tendon_segment_lambda,
+                        self._tendon_extension_start,
+                        self._tendon_other_rates,
+                        self.tendon_segment_active,
+                        self.tendon_segment_active_guide_l,
+                        self.tendon_segment_active_guide_r,
+                        dt,
+                    ],
+                    outputs=[self.tendon_segment_material_tension, self.tendon_segment_damping_tension],
+                    device=model.device,
+                )
+
+            self._save_tendon_history(state_out)
+            self._export_tendon_observables(observables)
