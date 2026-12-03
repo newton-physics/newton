@@ -1638,7 +1638,8 @@ def test_generated_block_offsets_do_not_wrap(test, device):
         shared_metadata=True,
         nesterov_momentum=True,
     )
-    match = re.search(r"&momentum_scratch\.data\[(.*)\];", sweep.native.native_snippet)
+    source = inspect.getclosurevars(sweep.func).nonlocals["pgs_solve_mf_gs_native"].native_snippet
+    match = re.search(r"&momentum_scratch\.data\[(.*)\];", source)
     test.assertIsNotNone(match)
     stride = 2 * (dense_rows + free_body_rows)
     world = 2**31 // stride + 1
