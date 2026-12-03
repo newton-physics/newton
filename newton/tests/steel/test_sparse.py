@@ -2658,6 +2658,24 @@ class TestSteelSparseSolver(unittest.TestCase):
         # Persistent friction patches, the default friction, take the sparse factors too.
         self.assertEqual(SolverSteel(_build_model())._sparse_mass_matrix_size, 9)
 
+    def test_sparse_rows_past_the_32_bit_index_range_keep_dense_factors(self):
+        """Keep dense factors when the sparse contact rows of all worlds would pass their 32-bit indices."""
+        sparse = _case(True, free_count=1)
+        rows = sparse[1]._sparse_row_dof.size
+        limit = "newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX"
+        with mock.patch(limit, rows):
+            self.assertEqual(_case(True, free_count=1)[1]._sparse_mass_matrix_size, 9)
+        with mock.patch(limit, rows - 1):
+            dense = _case(True, free_count=1)
+        self.assertIsNone(dense[1]._sparse_mass_matrix_size)
+        self.assertGreater(dense[1]._J_by_size[9].size, 1)
+        for _ in range(4):
+            for case in (sparse, dense):
+                _step(case)
+            self.assert_states_close(sparse[2], dense[2])
+        for name in STATE_FIELDS:
+            self.assertTrue(np.all(np.isfinite(getattr(dense[2], name).numpy())), name)
+
     def test_free_body_angular_rows_keep_dense_factors(self):
         """Keep dense factors, and solve the angular rows, when a free body has the rolling friction mode."""
         model = _build_model(free_count=1, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)
