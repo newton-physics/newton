@@ -1686,7 +1686,8 @@ def parse_mjcf(
     ):
         shape_builder = builder if target_builder is None else target_builder
         shapes = []
-        for geo_count, geom in enumerate(geoms):
+        name_key = (label_prefix, body_name, just_visual)
+        for geo_count, geom in enumerate(geoms, start=next_geom_index.get(name_key, 0)):
             geom_class = geom.attrib.get("class")
             if geom_class is not None and is_ignored_class(geom_class):
                 continue
@@ -1695,6 +1696,8 @@ def parse_mjcf(
 
             raw_geom_name = geom.attrib.get("name")
             geom_name = geom_attrib.get("name", f"{body_name}_geom_{geo_count}{'_visual' if just_visual else ''}")
+            if "name" not in geom_attrib:
+                next_geom_index[name_key] = geo_count + 1
             geom_type = geom_attrib.get("type", "sphere")
             fit_to_mesh = False
             if "mesh" in geom_attrib:
@@ -3733,6 +3736,8 @@ def parse_mjcf(
     # Spatial tendons need exact authored names within this import, without label aliases.
     raw_site_name_to_idx: dict[str, int] = {}
     raw_geom_name_to_idx: dict[str, int] = {}
+    # Next "{body}_geom_{i}" index per name stem, so unnamed geoms parsed per <frame> don't repeat a label.
+    next_geom_index: dict[tuple[str, str, bool], int] = {}
     joint_name_to_idx: dict[str, int] = {}
 
     # Extract articulation label early for hierarchical label construction
