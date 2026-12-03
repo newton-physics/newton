@@ -225,15 +225,21 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
     geom_to_world = wp.transform_identity()
     size = wp.vec3(1.0, 1.0, 0.0)  # r, h (total height = 2*h)
 
-    # (name, origin, direction, expected, delta)
+    # outward side normal at (0.5, 0, 0)
+    body_normal = (2.0 / np.sqrt(5.0), 0.0, 1.0 / np.sqrt(5.0))
+
+    # (name, origin, direction, expected, delta, expected normal or None)
     cases = [
-        ("hit_body", wp.vec3(-2.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 1.5, 1e-3),
-        ("hit_base", wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 0.0, 1.0), 1.0, 1e-3),  # base at z=-1
-        ("hit_tip", wp.vec3(0.0, 0.0, 2.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-3),  # tip at z=+1
-        ("miss", wp.vec3(-2.0, 2.0, 0.0), wp.vec3(1.0, 0.0, 0.0), -1.0, 1e-5),
+        ("hit_body", wp.vec3(-2.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 1.5, 1e-3, None),
+        ("hit_base", wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 0.0, 1.0), 1.0, 1e-3, None),  # base at z=-1
+        ("hit_tip", wp.vec3(0.0, 0.0, 2.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-3, None),  # tip at z=+1
+        # radius 0.5 at z=0
+        ("inside_exit_body", wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, 1e-5, body_normal),
+        ("inside_exit_base", wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-5, (0.0, 0.0, -1.0)),
+        ("miss", wp.vec3(-2.0, 2.0, 0.0), wp.vec3(1.0, 0.0, 0.0), -1.0, 1e-5, None),
     ]
 
-    for name, origin, direction, expected, delta in cases:
+    for name, origin, direction, expected, delta, normal in cases:
         with test.subTest(name):
             wp.launch(
                 kernel_test_geom,
@@ -242,6 +248,8 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
                 device=device,
             )
             test.assertAlmostEqual(out_t.numpy()[0], expected, delta=delta)
+            if normal is not None:
+                np.testing.assert_allclose(out_n.numpy()[0], normal, atol=1e-5)
 
 
 def test_ray_intersect_ellipsoid(test: TestRaycast, device: str):
