@@ -27,7 +27,7 @@ import newton.examples
 
 
 class Example:
-    fps, substeps = 60, 6
+    fps, substeps = 60, 4
     cycle_seconds = 10
     L, tip, z = 0.12, 0.094, 0.044
     names = ("Shoulder +", "Shoulder -", "Elbow +", "Elbow -")
@@ -45,7 +45,7 @@ class Example:
         self.frame = 0
         self.model, drive_joints = self._build_model()
 
-        self.solver = newton.solvers.SolverVBD(self.model, iterations=16)
+        self.solver = newton.solvers.SolverVBD(self.model, iterations=8)
         self.state, self.next = self.model.state(), self.model.state()
         self.control = self.model.control()
         target_starts = self.model.joint_target_q_start.numpy()
