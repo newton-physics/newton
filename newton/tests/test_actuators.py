@@ -5349,6 +5349,49 @@ class TestJointSpaceResponse(unittest.TestCase):
 class TestActuatorBuilder(unittest.TestCase):
     """ModelBuilder actuator construction — grouping, params, state, and index layouts."""
 
+    def test_bind_components_to_model_and_solver(self):
+        """External components can use runtime resources before allocating state."""
+
+        class BoundDrive(DrivePID):
+            def bind(self, *, model, solver, actuator):
+                self.model = model
+                self.solver = solver
+                self.kp.fill_(2.0 * len(actuator.indices))
+
+            def state(self, num_actuators, device):
+                if not hasattr(self, "model"):
+                    raise RuntimeError("State requires model/solver binding")
+                return super().state(num_actuators, device)
+
+        class BoundClamp(ClampingMaxEffort):
+            def bind(self, *, model, solver, actuator):
+                self.max_effort.fill_(model.joint_dof_count)
+
+        builder = newton.ModelBuilder()
+        body = builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
+        joint = builder.add_joint_revolute(-1, body)
+        builder.add_articulation([joint])
+        builder.add_actuator(
+            BoundDrive,
+            index=0,
+            kp=0.0,
+            ki=1.0,
+            clamping=[(BoundClamp, {"max_effort": 0.0})],
+        )
+        model = builder.finalize(device="cpu")
+        solver = newton.solvers.SolverXPBD(model)
+        actuator = model.actuators[0]
+        actuator.bind(model, solver)
+        self.assertIs(actuator.drive.solver, solver)
+        state = actuator.state()
+        next_state = actuator.state()
+        control = model.control()
+        control.joint_target_q.fill_(1.0)
+        actuator.step(model.state(), control, state, next_state, dt=0.01)
+        np.testing.assert_allclose(control.joint_f.numpy(), [1.0])
+        next_state.reset()
+        np.testing.assert_allclose(next_state.drive_state.integral.numpy(), [0.0])
+
     def test_modeling_spaces(self):
         """Reject mixed modeling paths and batch configurable spaces separately."""
         builder = newton.ModelBuilder()

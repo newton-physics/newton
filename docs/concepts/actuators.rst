@@ -902,6 +902,31 @@ Below, the hip and knee share one battery and the ankle draws from another:
        state_0, state_1 = state_1, state_0
 
 
+
+Runtime resource binding
+------------------------
+
+Custom components may implement ``bind(*, model, solver, actuator)`` when
+setup needs the finalized model, the solver, or the owning actuator's index
+mappings. After constructing the solver, call :meth:`Actuator.bind` for each
+actuator before allocating actuator states or capturing a CUDA graph:
+
+.. code-block:: python
+
+   solver = newton.solvers.SolverXPBD(model)
+   for actuator in model.actuators:
+       actuator.bind(model, solver)
+   actuator_states = [actuator.state() for actuator in model.actuators]
+
+Binding forwards these resources to components with the optional hook; stock
+components need no changes. A hook may retain model/solver references, prepare
+shared buffers, or configure subsequent state allocation. It must not change
+model topology or properties already compiled by the solver. Hook exceptions
+propagate. The caller owns ordering and rebinding: when replacing the solver,
+bind again and recreate actuator states and captured graphs. Existing component
+``finalize``, ``state``, and state ``reset`` methods retain their responsibilities.
+
+
 USD
 ---
 
