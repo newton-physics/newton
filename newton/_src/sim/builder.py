@@ -4581,8 +4581,12 @@ class ModelBuilder:
         """
         Replicates the given builder multiple times, offsetting each copy according to the supplied spacing.
 
-        By default, each copy occupies a separate world. With ``separate_worlds=False``, copies
-        share the current world and can collide.
+        This method is useful for creating multiple instances of a sub-model (e.g., robots, scenes)
+        arranged in a regular grid or along a line. Each copy is offset in space by a multiple of the
+        specified spacing vector. By default, all entities from each copy are assigned to a new world,
+        so copies do not collide with each other. With ``separate_worlds=False``, all copies are added
+        to the current world context instead, as repeated :meth:`add_builder` calls would add them, and
+        copies collide with each other.
 
         All copies are merged in a single batched pass, which is much faster than calling
         :meth:`add_world` or :meth:`add_builder` once per copy; subclass overrides of those methods are
