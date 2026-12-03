@@ -561,7 +561,7 @@ class Example:
         if render_config.render_mode == SensorCamera.RenderMode.PATH_TRACE:
             changed, value = ui.slider_int("Samples per Pixel", render_config.path_samples_per_pixel, 1, 64, "%d")
             if changed:
-                # Launch-time only: no kernel rebuild.
+                # Launch-time only, except going between one and more samples.
                 render_config.path_samples_per_pixel = value
             for denoiser in SensorCamera.PathDenoiser:
                 if ui.radio_button(f"Denoise: {denoiser.name.title()}", render_config.path_denoiser == denoiser):

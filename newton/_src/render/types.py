@@ -240,7 +240,7 @@ class RenderConfig:
     """How color is computed; can change on every render call."""
 
     path_samples_per_pixel: int = 16
-    """Paths averaged per pixel; launch-time only, like every ``path_*`` setting but :attr:`path_fog_density` > 0.
+    """Paths averaged per pixel; launch-time only, like the other ``path_*`` settings but fog and the denoiser.
 
     More than one, without fog or :attr:`anti_aliasing`, spreads their camera rays over the pixel, which smooths
     edges and details smaller than a pixel; going between one and more recompiles the kernel."""

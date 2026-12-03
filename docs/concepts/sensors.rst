@@ -197,8 +197,8 @@ Camera Render Modes
 
 Depth, normal, shape-index and albedo outputs are the same in both modes. Each mode compiles once,
 so a sensor can switch per :meth:`~newton.sensors.SensorCamera.update` call, and the ``path_*``
-settings change without recompiling (only turning fog on or off, or going between one and more
-samples per pixel, does):
+settings change without recompiling (only turning fog or the denoiser on or off, or going between
+one and more samples per pixel, does):
 
 .. code-block:: python
 
