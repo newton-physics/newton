@@ -651,59 +651,58 @@ def create_trace_function(config: RenderConfig, state: RenderState, optix: Optix
         hit = ClosestHit()
         hit.distance = max_distance
         hit.shape_index = NO_HIT_SHAPE_ID
-        if not wp.static(warp_structures):
-            pass
-        elif shadow:
-            if first_hit(
-                bvh_shapes_size,
-                bvh_shapes_id,
-                bvh_shapes_group_roots,
-                bvh_particles_size,
-                bvh_particles_id,
-                bvh_particles_group_roots,
-                world_index,
-                shape_enabled,
-                shape_types,
-                shape_sizes,
-                shape_transforms,
-                shape_source_ptr,
-                particles_position,
-                particles_radius,
-                topology_particle_mask,
-                triangle_mesh_id,
-                triangle_mesh_group_roots,
-                origin,
-                direction,
-                max_distance,
-            ):
-                hit.shape_index = wp.uint32(0)
-        else:
-            hit = closest_hit(
-                bvh_shapes_size,
-                bvh_shapes_id,
-                bvh_shapes_group_roots,
-                bvh_particles_size,
-                bvh_particles_id,
-                bvh_particles_group_roots,
-                world_index,
-                max_distance,
-                shape_enabled,
-                shape_types,
-                shape_sizes,
-                shape_transforms,
-                shape_source_ptr,
-                shape_mesh_data_ids,
-                mesh_data,
-                particles_position,
-                particles_radius,
-                topology_particle_mask,
-                triangle_mesh_id,
-                triangle_mesh_group_roots,
-                gaussians_data,
-                origin,
-                direction,
-                direction,
-            )
+        if wp.static(warp_structures):
+            if shadow:
+                if first_hit(
+                    bvh_shapes_size,
+                    bvh_shapes_id,
+                    bvh_shapes_group_roots,
+                    bvh_particles_size,
+                    bvh_particles_id,
+                    bvh_particles_group_roots,
+                    world_index,
+                    shape_enabled,
+                    shape_types,
+                    shape_sizes,
+                    shape_transforms,
+                    shape_source_ptr,
+                    particles_position,
+                    particles_radius,
+                    topology_particle_mask,
+                    triangle_mesh_id,
+                    triangle_mesh_group_roots,
+                    origin,
+                    direction,
+                    max_distance,
+                ):
+                    hit.shape_index = wp.uint32(0)
+            else:
+                hit = closest_hit(
+                    bvh_shapes_size,
+                    bvh_shapes_id,
+                    bvh_shapes_group_roots,
+                    bvh_particles_size,
+                    bvh_particles_id,
+                    bvh_particles_group_roots,
+                    world_index,
+                    max_distance,
+                    shape_enabled,
+                    shape_types,
+                    shape_sizes,
+                    shape_transforms,
+                    shape_source_ptr,
+                    shape_mesh_data_ids,
+                    mesh_data,
+                    particles_position,
+                    particles_radius,
+                    topology_particle_mask,
+                    triangle_mesh_id,
+                    triangle_mesh_group_roots,
+                    gaussians_data,
+                    origin,
+                    direction,
+                    direction,
+                )
         if wp.static(optix is not None):
             if not shadow or hit.shape_index == NO_HIT_SHAPE_ID:
                 hit = trace_shapes(
