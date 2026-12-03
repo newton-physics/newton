@@ -31,6 +31,7 @@ from .transmissions.transmission_direct import TransmissionDirect
 if TYPE_CHECKING:
     from ..sim.builder import ModelBuilder
     from ..sim.model import Model
+    from ..solvers.solver import SolverBase
 
 _DELAY_KEYWORD_DEPRECATION_MSG = (
     "Actuator(delay=...) is deprecated in Newton 1.9; use Actuator(command_interface=delay) instead."
@@ -635,6 +636,38 @@ class Actuator:
         _check_reassigned_shape("effort_indices", rows, getattr(self, "_effort_indices", None))
         self._effort_indices = rows
         self._effort_indices_view = _as_view(self._effort_indices)
+
+    def bind(self, model: Model, solver: SolverBase) -> None:
+        """Bind optional component hooks to the simulation's runtime resources.
+
+        Call after constructing the solver, before creating actuator states or
+        capturing execution. Components may implement
+        ``bind(*, model, solver, actuator)`` to retain runtime resources and use
+        this actuator's index mappings when setting up shared state. Components
+        without this hook are unchanged. Hook errors propagate to the caller.
+
+        This method does not modify the model or solver itself. Hooks must not
+        change model topology or properties already compiled by the solver.
+        The caller owns binding order and must call again if the solver changes;
+        hooks that support rebinding must release or replace their old resources.
+        Existing actuator states and captured graphs must then be recreated.
+
+        Args:
+            model: Model that owns this actuator.
+            solver: Solver constructed for that model.
+        """
+        components = [
+            self.sensor,
+            self.command_interface,
+            self.transmission,
+            self.drive,
+            *self.clamping,
+            self.motor,
+        ]
+        for component in components:
+            bind = getattr(component, "bind", None)
+            if bind is not None:
+                bind(model=model, solver=solver, actuator=self)
 
     def sim_state(self) -> Any:
         """Return an empty container with the fields this actuator reads from ``sim_state``.

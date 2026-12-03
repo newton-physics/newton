@@ -1,1 +1,1 @@
-Add `newton.actuators.get_actuator_schemas()` to discover supported USD actuator schemas and their component roles from the parser's existing registry, including external components.
+Add `newton.actuators.get_actuator_schemas()` to discover supported USD actuator schemas and their component roles from the parser's existing registry, including external components. Add `Actuator.bind(model, solver)` to forward runtime resources and index mappings to optional component binding hooks before state allocation.
