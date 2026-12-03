@@ -2106,19 +2106,21 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
 
 
 def test_xpbd_tendon_observables_after_rebound(test, device):
-    """Report damping on both sides of a pinhole from the final rebound velocity."""
+    """Balance differently damped segments at a frictionless pinhole after rebound."""
     with wp.ScopedDevice(device):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         cfg = builder.ShapeConfig(restitution=1.0, mu=0.0)
         builder.add_ground_plane(cfg=cfg)
         ball = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.05)), mass=1.0)
         builder.add_shape_sphere(ball, radius=0.05, cfg=cfg)
-        material = {"compliance": 0.05, "damping": 0.8, "rest_length": 0.48}
+        material = {"compliance": 0.05, "rest_length": 0.48}
         builder.add_tendon(
             [
                 newton.TendonGuide(body=-1, offset=(0.0, 0.0, 1.05)),
-                newton.TendonGuide(body=-1, guide_type=TendonGuideType.PINHOLE, offset=(0.0, 0.0, 0.55), **material),
-                newton.TendonGuide(body=ball, **material),
+                newton.TendonGuide(
+                    body=-1, guide_type=TendonGuideType.PINHOLE, offset=(0.0, 0.0, 0.55), damping=0.2, **material
+                ),
+                newton.TendonGuide(body=ball, damping=0.8, **material),
             ]
         )
         model = builder.finalize()
@@ -2137,7 +2139,20 @@ def test_xpbd_tendon_observables_after_rebound(test, device):
         # Both segments stretched during impact, but the rebounding ball is
         # shortening the route. Neither segment can sustain positive damping.
         test.assertTrue(np.all(stretch > 0.02))
-        np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), stretch / material["compliance"], atol=1e-5)
+        tension = obs.tendon_segment_tension.numpy()
+        np.testing.assert_allclose(tension, stretch / material["compliance"], atol=1e-5)
+        test.assertAlmostEqual(float(tension[0]), float(tension[1]), delta=1e-5)
+        test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
+
+        # On the following steps the ball moves toward the pinhole, unloading
+        # the tendon. A redistribution of material must not create a second pull.
+        for _ in range(2):
+            state, out = out, state
+            pipeline.collide(state, contacts)
+            solver.step(state, out, model.control(), contacts, 1.0 / 60.0, observables=obs)
+            np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), 0.0, atol=1e-5)
+            test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
+            test.assertAlmostEqual(float(out.body_qd.numpy()[ball, 2]), 2.0, delta=1e-4)
 
 
 def test_dynamic_route_neighbor_matrix_conserves_material(test, device):

@@ -22,53 +22,6 @@ from ..tendon_kernels import (
 
 
 @wp.kernel
-def refresh_tendon_damping_rates(
-    body_q: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_com: wp.array[wp.vec3],
-    tendon_start: wp.array[int],
-    guide_body: wp.array[int],
-    guide_type: wp.array[int],
-    guide_offset: wp.array[wp.vec3],
-    guide_axis: wp.array[wp.vec3],
-    active: wp.array[int],
-    guide_l: wp.array[int],
-    guide_r: wp.array[int],
-    attachment_l: wp.array[wp.vec3],
-    attachment_r: wp.array[wp.vec3],
-    other_rates: wp.array[wp.vec2],
-):
-    """Refresh anchor-to-anchor velocity bounds after restitution, without transferring material."""
-    tendon = wp.tid()
-    first = tendon_start[tendon] - tendon
-    end = tendon_start[tendon + 1] - tendon - 1
-    total = wp.vec2()
-    for seg in range(first, end):
-        rate = float(0.0)
-        if active[seg]:
-            rate = tendon_segment_length_rate(
-                body_q,
-                body_qd,
-                body_com,
-                guide_body,
-                guide_type,
-                guide_offset,
-                guide_axis,
-                guide_l[seg],
-                guide_r[seg],
-                attachment_l[seg],
-                attachment_r[seg],
-            )
-        other_rates[seg] = wp.vec2(wp.min(rate, 0.0), wp.max(rate, 0.0))
-        total += other_rates[seg]
-        if seg + 1 == end or guide_type[seg + tendon + 1] == int(TendonGuideType.ANCHOR):
-            for i in range(first, seg + 1):
-                other_rates[i] = total - other_rates[i]
-            first = seg + 1
-            total = wp.vec2()
-
-
-@wp.kernel
 def update_tendon_diagnostics(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],

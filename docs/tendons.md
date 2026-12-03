@@ -187,8 +187,9 @@ The solver-owned arrays `tendon_segment_material_tension` and
 `tendon_segment_damping_tension` report the constitutive and signed damping
 components after a step. For a zero-compliance XPBD segment, the material
 component is the tensile constraint impulse divided by the step duration, and
-the damping component is zero. For compliant segments, XPBD evaluates damping
-with the returned body velocities, including any contact rebound.
+the damping component is zero. For compliant segments, XPBD uses the final
+body velocities, including any contact rebound, both to redistribute material
+at the guides and to report damping tension.
 The instantaneous unilateral axial tension is
 `max(material_tension + damping_tension, 0)`. A slack segment transmits no force.
 Damping resists changes in a segment's positive elongation. Pulling one end can
