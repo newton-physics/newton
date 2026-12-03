@@ -134,10 +134,8 @@ def write_contact(
 
 @wp.func
 def contact_params(
-    mj_minval: float,
     geom_condim: wp.array[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_friction: wp.array2d[wp.vec3],
@@ -166,12 +164,8 @@ def contact_params(
         condim = condim2
         resolved_friction = geom_friction[worldid, g2]
     else:
-        solmix1 = geom_solmix[worldid, g1]
-        solmix2 = geom_solmix[worldid, g2]
-        mix = safe_div(solmix1, solmix1 + solmix2)
-        mix = wp.where((solmix1 < mj_minval) and (solmix2 < mj_minval), 0.5, mix)
-        mix = wp.where((solmix1 < mj_minval) and (solmix2 >= mj_minval), 0.0, mix)
-        mix = wp.where((solmix1 >= mj_minval) and (solmix2 < mj_minval), 1.0, mix)
+        # MuJoCo 4.1 averages equal-priority parameters (option solmix="average").
+        mix = 0.5
         condim = wp.max(condim1, condim2)
         resolved_friction = wp.max(geom_friction[worldid, g1], geom_friction[worldid, g2])
 
@@ -187,10 +181,18 @@ def contact_params(
     margin = geom_margin[worldid, g1] + geom_margin[worldid, g2]
     gap = geom_gap[worldid, g1] + geom_gap[worldid, g2]
 
-    if geom_solref[worldid, g1].x > 0.0 and geom_solref[worldid, g2].x > 0.0:
-        solref = mix * geom_solref[worldid, g1] + (1.0 - mix) * geom_solref[worldid, g2]
+    solref1 = geom_solref[worldid, g1]
+    solref2 = geom_solref[worldid, g2]
+    if p1 > p2:
+        solref = solref1
+    elif p2 > p1:
+        solref = solref2
+    elif solref1.x > 0.0 and solref2.x > 0.0:
+        # Average standard (time constant, damping ratio) references.
+        solref = mix * solref1 + (1.0 - mix) * solref2
     else:
-        solref = wp.min(geom_solref[worldid, g1], geom_solref[worldid, g2])
+        # Take the stiffer reference if either uses the direct (-stiffness, -damping) format.
+        solref = wp.min(solref1, solref2)
 
     solreffriction = wp.vec2(0.0, 0.0)
 
@@ -537,7 +539,6 @@ def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) ->
 # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
 @wp.kernel(module="unique", module_options={"fast_math": True})
 def convert_newton_contacts_to_mjwarp_kernel(
-    mj_minval: float,
     body_q: wp.array[wp.transform],
     shape_body: wp.array[int],
     shape_flags: wp.array[int],
@@ -549,7 +550,6 @@ def convert_newton_contacts_to_mjwarp_kernel(
     body_invweight0: wp.array2d[wp.vec2],
     geom_condim: wp.array[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_friction: wp.array2d[wp.vec3],
@@ -739,10 +739,8 @@ def convert_newton_contacts_to_mjwarp_kernel(
             worldid = body_b // bodies_per_world
 
         margin, _gap, condim, friction, solref, solreffriction, solimp, mix = contact_params(
-            mj_minval,
             geom_condim,
             geom_priority,
-            geom_solmix,
             geom_solref,
             geom_solimp,
             geom_friction,
@@ -1775,7 +1773,6 @@ def create_convert_mjw_contacts_to_newton_kernel():
         mj_geom_bodyid: wp.array[int],
         mj_xpos: wp.array2d[wp.vec3],
         mj_xquat: wp.array2d[wp.quatf],
-        njmax: int,
         newton_to_mjw: wp.array[wp.int32],
         mj_xipos: wp.array2d[wp.vec3],
         # outputs
@@ -1855,7 +1852,6 @@ def create_convert_mjw_contacts_to_newton_kernel():
                 mj_contact_efc_address,
                 mj_contact_adhesion,
                 mj_efc_force,
-                njmax,
                 mj_nacon,
                 world,
                 contact_idx,
@@ -2824,7 +2820,6 @@ def update_geom_properties_kernel(
     shape_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     shape_geom_solimp: wp.array[vec5],
-    shape_geom_solmix: wp.array[float],
     shape_mjc_solref: wp.array[wp.vec2f],
     shape_mjc_solref_mode: wp.array[wp.int32],
     shape_margin: wp.array[float],
@@ -2836,7 +2831,6 @@ def update_geom_properties_kernel(
     geom_pos: wp.array2d[wp.vec3f],
     geom_quat: wp.array2d[wp.quatf],
     geom_solimp: wp.array2d[vec5],
-    geom_solmix: wp.array2d[float],
     geom_gap: wp.array2d[float],
     geom_margin: wp.array2d[float],
     geom_aabb: wp.array3d[wp.vec3f],
@@ -2887,10 +2881,6 @@ def update_geom_properties_kernel(
     # update geom_solimp from custom attribute
     if shape_geom_solimp:
         geom_solimp[world, geom_idx] = shape_geom_solimp[shape_idx]
-
-    # update geom_solmix from custom attribute
-    if shape_geom_solmix:
-        geom_solmix[world, geom_idx] = shape_geom_solmix[shape_idx]
 
     geom_gap[world, geom_idx] = shape_gap[shape_idx]
     geom_margin[world, geom_idx] = shape_margin[shape_idx]
@@ -2993,7 +2983,7 @@ def sync_static_geom_xposes_kernel(
     body_xpos: wp.array2d[wp.vec3],
     body_xquat: wp.array2d[wp.quat],
     geom_xpos: wp.array2d[wp.vec3],
-    geom_xmat: wp.array2d[wp.mat33],
+    geom_xquat: wp.array2d[wp.quat],
 ):
     """Refresh per-world poses for geoms on bodies welded to the world."""
     world, geom = wp.tid()
@@ -3004,7 +2994,7 @@ def sync_static_geom_xposes_kernel(
     body_q = quat_wxyz_to_xyzw(body_xquat[world, body])
     geom_q = quat_wxyz_to_xyzw(geom_quat[world, geom])
     geom_xpos[world, geom] = body_xpos[world, body] + wp.quat_rotate(body_q, geom_pos[world, geom])
-    geom_xmat[world, geom] = wp.quat_to_matrix(body_q * geom_q)
+    geom_xquat[world, geom] = quat_xyzw_to_wxyz(body_q * geom_q)
 
 
 @wp.kernel
@@ -3015,7 +3005,7 @@ def sync_site_xposes_kernel(
     body_xpos: wp.array2d[wp.vec3],
     body_xquat: wp.array2d[wp.quat],
     site_xpos: wp.array2d[wp.vec3],
-    site_xmat: wp.array2d[wp.mat33],
+    site_xquat: wp.array2d[wp.quat],
 ):
     """Refresh derived site poses after per-world model updates."""
     world, site = wp.tid()
@@ -3023,7 +3013,7 @@ def sync_site_xposes_kernel(
     body_q = quat_wxyz_to_xyzw(body_xquat[world, body])
     site_q = quat_wxyz_to_xyzw(site_quat[world, site])
     site_xpos[world, site] = body_xpos[world, body] + wp.quat_rotate(body_q, site_pos[world, site])
-    site_xmat[world, site] = wp.quat_to_matrix(body_q * site_q)
+    site_xquat[world, site] = quat_xyzw_to_wxyz(body_q * site_q)
 
 
 @wp.kernel

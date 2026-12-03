@@ -16,7 +16,9 @@ that carries the SDF of the detailed fingertip skin, loaded from a file with
 
 The viewer shows the five 240x240 tactile depth maps (thumb to pinky), the pressed
 taxels as points on the fingertips and, in the GL viewer, the recorded contact force
-on each pad.
+on each pad. The GL workspace docks the force plots to the left of the maps when the
+output pane is wide enough, or below them when space is tight. In the legacy GL viewer,
+the maps and plots open in movable windows on the right.
 
 Success criteria:
 - The hand closes on the peg, lifts it and inserts it into the board.
@@ -246,6 +248,7 @@ class Example:
         self.viewer.set_camera(pos=wp.vec3(1.0, -0.55, 0.66), pitch=-25.0, yaw=127.0)
         # The force window draws with ImPlot, which needs the GL viewer's full ImGui context.
         if isinstance(self.viewer, newton.viewer.ViewerGL):
+            self._legacy_layout_placed = False
             self.viewer.register_ui_callback(self.force_window, position="free")
         self.read_tactile()
 
@@ -307,7 +310,6 @@ class Example:
         image = depth_colors(self.depth_mm)
         image[~self.on_skin] = OFF_SKIN_GRAY
         image[self.labels] = 1.0
-        # A batch of five labeled tiles; widen the window to see them in one row.
         self.viewer.log_image("tactile_depth", image)
         self.viewer.end_frame()
 
@@ -317,12 +319,49 @@ class Example:
 
         if implot.get_current_context() is None:
             implot.create_context()
-        imgui.set_next_window_size(imgui.ImVec2(460, 720), imgui.Cond_.first_use_ever)
-        expanded, _ = imgui.begin("Contact force on each fingertip pad [N], pad frame")
+        title = "Contact force on each fingertip pad [N], pad frame"
+        workspace = self.viewer.gui.workspace
+        if workspace is not None:
+            workspace.dockspace.set_next_window_by_image(title, "tactile_depth", width=24 * imgui.get_font_size())
+        expanded, _ = imgui.begin(title)
+        if workspace is None and not self._legacy_layout_placed:
+            # Free callbacks run after the stats overlay and the logged-image window.
+            viewport = imgui.get_main_viewport()
+            gap = imgui.get_style().window_padding.x
+            right, bottom = viewport.work_pos + viewport.work_size
+            top = viewport.work_pos.y + gap
+            right -= gap
+            stats = imgui.internal.find_window_by_name("Performance Stats")
+            stats_width, stats_height = imgui.internal.calc_window_next_auto_fit_size(stats) if stats else (0.0, 0.0)
+
+            font = imgui.get_font_size()
+            panel_height = min(55 * font, max(font, bottom - top - gap))
+            map_right = right
+            map_top = top + stats_height + gap
+            map_height = min(panel_height, bottom - map_top - gap)
+            padding = imgui.get_frame_height() + 2 * gap
+            compact = map_height < padding + len(DIGITS) * (MAP_SIZE / 4)
+            if compact:
+                # Beside tall stats, leave the lower part of the column for the force plots.
+                map_right -= stats_width + gap
+                map_top = top
+                map_height = 0.6 * panel_height
+
+            map_width = max(font, (map_height - padding) / len(DIGITS)) + 2 * gap
+            imgui.set_window_pos("tactile_depth", (map_right - map_width, map_top))
+            imgui.set_window_size("tactile_depth", (map_width, map_height))
+
+            plot_width = min(35 * font, viewport.work_size.x / 4)
+            plot_top = top + map_height + gap if compact else top
+            plot_right = map_right if compact else right - max(stats_width, map_width) - gap
+            imgui.set_window_pos((plot_right - plot_width, plot_top))
+            imgui.set_window_size((plot_width, min(panel_height, bottom - plot_top - gap)))
+            self._legacy_layout_placed = True
         if expanded:
             # share_items: one legend for all five plots, Fx/Fy/Fz keep the same colors.
             flags = implot.SubplotFlags_.share_items
-            if implot.begin_subplots("##pad forces", len(DIGITS), 1, imgui.ImVec2(-1, -1), flags):
+            plot_height = max(imgui.get_content_region_avail().y, 6 * imgui.get_font_size() * len(DIGITS))
+            if implot.begin_subplots("##pad forces", len(DIGITS), 1, imgui.ImVec2(-1, plot_height), flags):
                 now = np.array([self.frame * self.frame_dt], np.float64)
                 end = float(self.plot_time[-1])
                 for digit, name in enumerate(DIGITS):
