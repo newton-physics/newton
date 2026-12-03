@@ -967,8 +967,10 @@ always converted, as in Newton's other solvers. Springs whose particles all
 belong to a 2D or 3D flex, such as cloth springs, form a separate flex that
 does not collide, so it does not push the cloth apart.
 MuJoCo stores one material per flex, so non-uniform values are averaged with a
-warning. Flex rest shapes come from ``Model.particle_q``, and flex radius and
-friction come from ``particle_radius`` and ``particle_mu``. Flexes collide with
+warning. Springs rest at their ``spring_rest_length``, while triangles and
+tetrahedra take their rest shapes from ``Model.particle_q``, not from
+``tri_poses`` and ``tet_poses``. Flex radius and friction come from
+``particle_radius`` and ``particle_mu``. Flexes collide with
 each other and with shapes that have :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES`,
 including shapes that do not collide with other shapes. A flex collides with
 itself only when ``selfcollide`` is set through ``add_flex``. Flexes have

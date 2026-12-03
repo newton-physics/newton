@@ -3619,7 +3619,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         and with shapes flagged :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES`, and with themselves
         when ``selfcollide`` is set. Springs whose particles all belong to a 2D or 3D flex form a
         separate flex that does not collide. Flexes with ``edgeequality`` get a MuJoCo flex
-        equality constraint on their edge lengths.
+        equality constraint on their edge lengths. MuJoCo takes edge rest lengths from the initial
+        positions, so each spring flex records the ``spring_rest_length`` of its elements in
+        ``_spring_flex_rest_lengths`` for the compiled model.
 
         Args:
             model: The Newton model.
@@ -3630,6 +3632,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         Returns:
             The MuJoCo body of each particle in ``particles``, or ``None`` if it has none.
         """
+        self._spring_flex_rest_lengths: list[tuple[Any, np.ndarray]] = []
         if len(particles) == 0:
             return []
         mujoco, mujoco_warp = self.import_mujoco()
@@ -3730,6 +3733,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     mj_flex.elastic2d = int(params["elastic2d"])
                 edgeequality = bool(params["edgeequality"])
                 if dim == 1:
+                    self._spring_flex_rest_lengths.append((mj_flex, model.spring_rest_length.numpy()[keep]))
                     # MuJoCo's discrete integrator rejects edge stiffness and damping in favor of edge constraints.
                     discrete = spec.option.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
                     for name, values in (
@@ -9637,6 +9641,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 "ignore", message=r".*is not rigid and has no equality constraints or passive forces"
             )
             self.mj_model = spec.compile()
+        # Each element of a spring flex is one edge, whose rest length is the spring's. mj_setConst resets
+        # rest lengths to the lengths in qpos0, so _set_const_0 restores this copy.
+        self._flexedge_length0 = self.mj_model.flexedge_length0.copy()
+        for mj_flex, rest_lengths in self._spring_flex_rest_lengths:
+            elemedge = self.mj_model.flex_elemedgeadr[mj_flex.id] + np.arange(len(rest_lengths))
+            edges = self.mj_model.flex_edgeadr[mj_flex.id] + self.mj_model.flex_elemedge[elemedge]
+            self._flexedge_length0[edges] = rest_lengths
+        self.mj_model.flexedge_length0[:] = self._flexedge_length0
         self._has_site_dependent_constants = bool(
             np.any(self.mj_model.wrap_type == mujoco.mjtWrap.mjWRAP_SITE)
             or np.any(
@@ -10687,6 +10699,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if self.use_mujoco_cpu:
             self.mj_model.dof_armature[:] = self.mjw_model.dof_armature.numpy()[0]
             self._mujoco.mj_setConst(self.mj_model, self._native_const_data())
+            self.mj_model.flexedge_length0[:] = self._flexedge_length0
         else:
             m = self.mjw_model
             groups = self._mujoco_warp.SetConstGroup
