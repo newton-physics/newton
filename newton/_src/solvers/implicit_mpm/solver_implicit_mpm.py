@@ -2593,11 +2593,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             spawn_heights: Surface height used to author each initial pool [m].
 
         Returns:
-            The streaming pool, or None when disabled.
+            The :class:`~newton.solvers.ParticleStreaming` pool, or None when disabled.
 
         Raises:
             RuntimeError: Configuration attempted inside capture or while already configured.
-            ValueError: Missing inputs or a model that does not own the particle pool.
+            ValueError: Missing inputs, a non-standalone model, or a fixed grid.
 
         .. experimental::
 
@@ -2615,6 +2615,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             raise RuntimeError("Disable the existing particle streaming pool before configuring a new one.")
         if not isinstance(self.model, newton.Model):
             raise ValueError("Particle streaming requires a standalone MPM model.")
+        if self.grid_type == "fixed":
+            raise ValueError("Particle streaming requires a non-fixed grid that can follow the moving pool.")
         if surface_mesh is None or world_origins is None or spawn_heights is None:
             raise ValueError("Provide the streaming surface mesh, world origins and spawn heights.")
         self._validate_reset_inputs(state)

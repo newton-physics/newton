@@ -568,16 +568,16 @@ def test_streaming_recycles_only_leaving_sites(test, device):
         ),
         indices=wp.array([0, 1, 2, 0, 2, 3], dtype=int, device=device),
     )
-    pool = solver.set_particle_streaming(
-        state,
-        body_indices=[body],
-        size=(0.4, 0.4),
-        margin=0.1,
-        tile_size=0.1,
-        surface_mesh=surface,
-        world_origins=[(0.0, 0.0, 0.0)],
-        spawn_heights=[0.0],
-    )
+    pool_args = {
+        "body_indices": [body],
+        "size": (0.4, 0.4),
+        "margin": 0.1,
+        "tile_size": 0.1,
+        "surface_mesh": surface,
+        "world_origins": [(0.0, 0.0, 0.0)],
+        "spawn_heights": [0.0],
+    }
+    pool = solver.set_particle_streaming(state, **pool_args)
     pool.update(state)
     np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 1, 1, 1, 1, 0])
 
@@ -604,8 +604,23 @@ def test_streaming_recycles_only_leaving_sites(test, device):
     np.testing.assert_allclose(state.mpm.particle_Jp.numpy()[[0, 1, 5]], 1.0)
 
     del capture
+    with test.subTest("public controller type"):
+        test.assertIsInstance(pool, newton.solvers.ParticleStreaming)
+    with test.subTest("canonical world mask"):
+        pool.reset(wp.array([False, True], dtype=wp.bool, device=device))
+        pool.update(state)
+        np.testing.assert_allclose(state.mpm.particle_Jp.numpy()[2:5], 0.7)
+        pool.reset(wp.array([True, False], dtype=wp.bool, device=device))
+        pool.update(state)
+        np.testing.assert_array_equal(state.mpm.particle_Jp.numpy(), np.ones(6, dtype=np.float32))
+
     solver.set_particle_streaming(state, body_indices=None)
     np.testing.assert_array_equal(model.particle_mass.numpy(), np.ones(6, dtype=np.float32))
+
+    with test.subTest("fixed grid"):
+        fixed = SolverImplicitMPM(model, SolverImplicitMPM.Config(grid_type="fixed", voxel_size=0.05))
+        with test.assertRaisesRegex(ValueError, "non-fixed grid"):
+            fixed.set_particle_streaming(state, **pool_args)
 
 
 class TestImplicitMPMActivity(unittest.TestCase):

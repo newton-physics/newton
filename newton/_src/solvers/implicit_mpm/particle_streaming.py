@@ -362,22 +362,17 @@ class ParticleStreaming:
             device=self.model.device,
         )
 
-    def reset(self, world_mask: wp.array | None = None) -> None:
+    def reset(self, world_mask: wp.array[wp.bool] | None = None) -> None:
         """Request reinitialization of the selected worlds' pools at the next :meth:`update`.
 
         Args:
-            world_mask: Boolean mask with at least ``world_count`` entries; None selects every world.
+            world_mask: Boolean mask of length ``world_count + 1``. The last entry
+                selects global entities and is ignored by the pool. None selects all worlds.
         """
+        world_mask = self.solver._normalize_reset_world_mask(world_mask)
         if world_mask is None:
             self.reset_requested.fill_(1)
         else:
-            self.solver._validate_reset_array(
-                world_mask,
-                name="world_mask",
-                shape=(self.model.world_count,),
-                dtype=wp.bool,
-                device=self.model.device,
-            )
             wp.launch(
                 _mark_resets,
                 dim=self.model.world_count,

@@ -15,17 +15,10 @@ simulation grid. Its persistent device state retains every original particle
 identity, material, position, velocity, and constitutive history. This reduces
 the active solve; it does not remove the full particle backing allocation.
 
-Configure sleeping before capturing the simulation. Guarded construction checks
-Warp conditional-body allocation support once per device and reports an explicit
-error when that optional capability is missing; replay performs no capability check.
-
-The device runtime requires ``Config.reuse_grid_topology=True``, CUDA,
-standard PIC, positive bounded grid capacities, and no gradients. Sleeping
-and working-set setters reject unsupported layouts. It also requires a Warp
-runtime supporting persistent allocations during conditional-body capture;
-stock Warp versions without that
-support reject allocation nodes in these branches. Without the opt-in,
-ordinary solver layouts retain their stepping path.
+Configure sleeping before capturing the simulation. The guarded runtime
+requires ``Config.reuse_grid_topology=True``, CUDA, standard PIC, bounded grid
+capacities, and disabled gradients. Construction checks Warp support for
+persistent conditional-body allocations once per device.
 
 .. code-block:: python
 
@@ -114,16 +107,9 @@ pool around one anchor body per world. The moving window retains overlapping
 particle state. Slots in the leaving strip are reused on the entering edge
 with fresh material state, so traveling back does not restore old tracks.
 
-Configure streaming outside capture. Call ``pool.update(state_in)`` before
-each solver step and ``pool.post_step(state_out)`` afterward. The supplied
-states must be the states used by the step. The update and pinning can be
-captured alongside stepping. Before using the results, call
-``pool.check_status()`` to detect failed terrain surface queries.
-Call ``pool.reset(world_mask)`` to reinitialize selected pools on the next
-update. Pick the ring width and sparse capacities for the expected motion and
-interaction distance, and compare forces against a full bed of the same
-resolution.
-
-This experimental runtime operation needs a static surface mesh in world
-coordinates and already authored particle pools. It adds no USD authoring
-schema.
+Configure streaming outside capture with a non-fixed grid, authored particles,
+and a static surface mesh in world coordinates. Record the
+:class:`~newton.solvers.ParticleStreaming` update and post-step operations
+around the solver step. Check pool status before using the results. Pick the
+ring width and grid capacities for the expected motion and interaction
+distance, then compare forces against a full bed of the same resolution.
