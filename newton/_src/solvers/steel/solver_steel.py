@@ -112,6 +112,7 @@ from .kernels import (
     apply_world_contact_restitution,
     apply_world_impulses_to_velocity,
     assign_world_contact_slots,
+    bound_world_contact_depenetration_bias,
     build_distance_limit_rows,
     build_joint_limit_rows,
     build_mass_update_mask,
@@ -202,6 +203,7 @@ from .kernels import (
     prepare_world_contact_rows,
     prepare_world_impulses,
     prescale_joint_velocity_limits,
+    project_distance_limits,
     propagate_tree_impulses_for_size,
     publish_fk_id_source,
     refine_same_articulation_propagation_rows,
@@ -246,7 +248,9 @@ wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
 _SMALL_DOF_THRESHOLD_DEFAULT = 12
 _MFGS_RESIDENT_METADATA_MAX_BYTES = 4096
-_MFGS_TILE_SHARED_STORAGE_BYTES = 128
+# The tile allocator's per-thread offsets in the sweep's 32-thread blocks. Warp before 1.20 declares them in every
+# CUDA kernel; later releases only in kernels that allocate tiles, which the sweep does not.
+_MFGS_TILE_SHARED_STORAGE_BYTES = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
 # Threads per block of the tiled Cholesky, triangular-solve and H^-1 J^T kernels.
 _TILE_THREADS = 64
 # Block size of the serial one-thread-per-articulation kernels.
@@ -716,6 +720,17 @@ def _flag_disabled_tree_joints(
     if world < 0:
         world = world_count
     disabled_tree_joint[world] = True
+
+
+@wp.kernel
+def _warn_preeliminated_closure_reactions(connect_slot: wp.array[int], warning_emitted: wp.array[wp.int32]):
+    """Emit one device-side warning the first time a requested wrench leaves out an active closure's reaction."""
+    k = wp.tid()
+    if connect_slot[k] >= 0 and wp.atomic_exch(warning_emitted, 0, 1) == 0:
+        wp.printf(
+            "Warning: Steel BODY_PARENT_F leaves out pre-eliminated loop-closure reactions; "
+            "set enable_bilateral_preelimination=False to include them.\n"
+        )
 
 
 @wp.kernel
@@ -1214,21 +1229,26 @@ def _mfgs_block_shared_bytes(
     torsion_links: bool = False,
     stream_mf_lambda: bool = False,
 ) -> int:
-    """Return the static shared memory [B] of one matrix-free Gauss-Seidel kernel block, up to 4-byte alignment.
+    """Return the static shared memory [B] one matrix-free Gauss-Seidel kernel block allocates, at most.
 
-    Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here.
+    Every ``__shared__`` array of :func:`_get_pgs_solve_mf_gs_kernel` is counted here, padded to 4-byte alignment.
     """
     resident_mf_rows = 0 if stream_mf_lambda else free_body_constraint_max
     total = _MFGS_TILE_SHARED_STORAGE_BYTES + 4 * (max_world_dofs + max_constraints + resident_mf_rows)
     if shared_metadata:
         total += _mfgs_metadata_bytes(max_constraints, has_drive_rows, fuse_vel_limits)
     if pair_cache:
-        total += 2 * max_constraints + 4 * 5 * _mfgs_pair_cache_capacity(max_constraints)
+        total += _align_4(2 * max_constraints) + 4 * 5 * _mfgs_pair_cache_capacity(max_constraints)
         if not shared_metadata:
-            total += 3 * max_constraints
+            total += _align_4(max_constraints) + _align_4(2 * max_constraints)
     if torsion_links:
         total += torque_links_shared_bytes(max_constraints)
     return total
+
+
+def _align_4(size: int) -> int:
+    """Pad a shared array [B] to the 4-byte alignment of the next one."""
+    return (size + 3) // 4 * 4
 
 
 def _mfgs_metadata_bytes(max_constraints: int, has_drive_rows: bool, fuse_vel_limits: bool) -> int:
@@ -1510,15 +1530,21 @@ class SolverSteel(SolverBase, CouplingInterface):
       Both bounds act along the predicted end-of-step separation, except that the lower bound acts
       along the current separation when the step crosses the parent anchor, so it stops the anchor
       on the near side; a zero ``max_distance`` bounds the anchor on all three axes and
-      overrides ``min_distance``. Each row bounds the anchor's velocity along one direction:
-      when the child anchor is offset from the child's center of mass, or the root carries
-      descendant bodies, its impulse can also change the anchor's transverse velocity, and with
-      an offset COM rotation adds integration error, so the anchor can pass a bound and drift
-      from a zero ``max_distance``. A step that would cross the parent anchor with both bounds active can
-      also pass ``max_distance``. The rows take their direction from the anchor velocity before
-      the solve, so a velocity change from contacts or other rows in the same step can carry the
-      anchor past ``max_distance``. A shorter timestep reduces these errors; more
-      iterations of the same rows do not remove them. A kinematic root gets no rows. Any other
+      overrides ``min_distance``. The rows fix their direction before the solve, so an offset
+      center of mass, descendant bodies, a step that would cross the parent anchor with both
+      bounds active, or a contact in the same step can leave the integrated anchor past a bound;
+      after integration the articulation is translated so that the anchor is back on the bound.
+      Orientations and velocities are unchanged by that move, so the rate out of the bound is left
+      to the next step's rows; they need not remove it, and with an offset center of mass the move
+      can recur on every step. The parent wrench does not include the move, and a contact sees it
+      only in the next step. The move keeps kinetic energy but changes gravitational potential
+      energy by ``-M g . delta`` for articulation mass ``M`` and translation ``delta``, and angular
+      momentum about a fixed origin; with an offset center of mass it also changes how much energy
+      the rows dissipate. An anchor set past a bound is moved onto it in the first step. While a
+      loop closure to the world or a kinematic body is enabled in
+      :attr:`~newton.Model.joint_enabled`, its articulation is not moved and keeps only the rows;
+      closures inside the articulation move with it. A kinematic root gets no rows and is not
+      moved. Any other
       DISTANCE joint raises :class:`NotImplementedError` when limits are enabled, whatever its
       current bounds, since bounds are read every step. Joint limits are not enforced by default. Joint velocity limits
       (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
@@ -1583,13 +1609,14 @@ class SolverSteel(SolverBase, CouplingInterface):
       :attr:`constraint_overflow` reports dropped rows. The rows need a CUDA device,
       ``solve_mode="serial"`` with ``articulated_contact_response="immediate"``,
       ``row_schedule="interleaved"``, ``friction_mode="fixed_normal"`` and no contact compliance; otherwise
-      free-body contacts keep sliding friction. Construction warns about rolling friction on shapes that
-      get no rolling pair: all of them under unsupported options, else those on articulated bodies. The
-      solver decides at construction whether to build the rows, so a solver built without them must be
-      rebuilt to gain them. On a solver with the rows, construction and an eager ``SHAPE_PROPERTIES``
-      notification raise :class:`ValueError` for a mode outside :class:`~newton.ShapeFrictionMode`, or for
-      a coefficient that a mode enables if it is negative or non-finite, or not finite in float32 once
-      scaled.
+      free-body contacts keep sliding friction. Construction warns about rolling friction that gets no
+      rolling pair: under unsupported options whenever a shape enables it, else whenever a rolling shape
+      and a shape on an articulated body are both present, since a contact takes rolling friction from
+      either shape. The solver decides at construction whether to build the rows, so a solver built
+      without them must be rebuilt to gain them. On a solver with the rows, construction and an eager
+      ``SHAPE_PROPERTIES`` notification raise :class:`ValueError` for a mode outside
+      :class:`~newton.ShapeFrictionMode`, or for a coefficient that a mode enables if it is negative or
+      non-finite, or not finite in float32 once scaled.
     - Kinematic bodies (:attr:`~newton.BodyFlags.KINEMATIC`) and heterogeneous worlds. A body
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
@@ -1711,12 +1738,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         The accounting has these limits:
 
-        - With ``enable_bilateral_preelimination`` the loop-closure reactions are left out;
-          requesting the wrench warns once while a loop closure is enabled in
-          :attr:`~newton.Model.joint_enabled` as of construction or the last
-          ``JOINT_PROPERTIES`` notification outside graph capture. Editing ``joint_enabled``
-          in place without that notification, or notifying during capture, changes the
-          closure rows but not this warning.
+        - With ``enable_bilateral_preelimination`` the loop-closure reactions are left out.
+          The first step that requests the wrench while a loop-closure row is active prints
+          a device-side warning, also in a CUDA graph replay.
         - A body whose inbound joint is FREE reports the residual of its discrete momentum
           balance, its FREE ``joint_f`` less ``armature * qdd``; with neither, its force part is
           zero up to solver tolerance. The stabilized gyroscopic update of single-body FREE
@@ -1733,14 +1757,21 @@ class SolverSteel(SolverBase, CouplingInterface):
         :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` is requested. Each live rigid
         contact row holds the force [N] on shape 0's body, in world frame, from the solved
         normal and friction impulses of the step divided by ``dt``; the torque part is zero
-        (torsional friction is not reported). Contacts whose rows were dropped for capacity,
-        and contacts of sleeping islands whose rows are skipped (``sleep_skip_constraints``),
+        (torsional friction is not reported). Contacts whose rows were dropped for capacity
         report zero, as do rows beyond the contact count or the rigid capacity and the
-        soft-contact rows. A zero force
-        under a sleeping body does not mean the contact was lost: force-threshold logic and
-        :class:`~newton.sensors.SensorContact` see an apparent unloading while the island
-        sleeps; pass ``sleep_skip_constraints=False`` (or leave sleeping off) to keep the
-        solved forces.
+        soft-contact rows.
+
+        With ``sleep_skip_constraints=True``, a contact of a sleeping island gets no rows and reports
+        the force it reported on the previous solver step, so a resting body keeps its last solved
+        support force while it sleeps. The force carries only between consecutive solver steps that
+        both request ``CONTACT_F`` with the same :class:`~newton.Contacts` buffer, and only when the
+        contact set is unchanged or comes from one collision pass whose
+        :attr:`~newton.Contacts.rigid_contact_match_index` refers to the preceding step's recorded set,
+        carried forces included (contact matching, ``contact_matching="latest"`` or ``"sticky"``). A
+        second collision pass between solver steps, a new contacts buffer or a step without
+        ``CONTACT_F`` drops such a contact to zero until its island wakes. With
+        ``sleep_skip_constraints=False`` the rows of sleeping islands are solved and their forces are
+        reported directly, with or without matching.
 
         With ``enable_sleeping``, :attr:`SolverSteel.Observables.body_awake` reports per-body sleep
         flags; see :ref:`steel_sleep_observable`.
@@ -1865,8 +1896,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         - ``steel:rigid_body_max_linear_velocity`` [m/s] and ``steel:rigid_body_max_angular_velocity`` [rad/s]
           bound the velocity of free bodies (``physxRigidBody:maxLinearVelocity`` and
           ``physxRigidBody:maxAngularVelocity``, default unbounded).
-        - ``steel:rigid_body_max_depenetration_velocity`` [m/s] bounds the contact correction velocity
-          of free bodies (``physxRigidBody:maxDepenetrationVelocity``, default unbounded).
+        - ``steel:rigid_body_max_depenetration_velocity`` [m/s] bounds the Baumgarte correction
+          velocity of penetrating contacts on free bodies and articulation links
+          (``physxRigidBody:maxDepenetrationVelocity``, default unbounded). A contact takes the
+          smaller positive bound of its two bodies, kinematic and zero-DOF bodies included. As in
+          PhysX, joint limits and compliant contacts are not bounded.
 
         One per-shape attribute enables contact torsion, see ``contact_torsion_device``:
 
@@ -2422,7 +2456,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 none of them friction rows, which saves the rows that zero friction coefficients
                 would keep. A finite negative value keeps friction rows for contacts that
                 penetrate deeper than it. Switching between ``None`` (or ``inf``) and a
-                finite or ``-inf`` value requires a new solver.
+                finite or ``-inf`` value requires a new solver. With patch friction, a contact
+                separated by more than 1% of the smaller body's radius never holds a friction
+                anchor when another contact of its friction region touches, whatever this limit.
             contact_shared_anchor: Apply every contact row at the midpoint of the two witness
                 points instead of at each body's own witness point, as PhysX applies a contact at
                 one point. ``phi`` still comes from the witness points. Friction patch rows keep
@@ -2610,7 +2646,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 articulation and a serial sweep visits rows in slot order. Given identical inputs,
                 including identically ordered contacts, repeated runs are then bitwise identical on the
                 same GPU model, driver and Warp build, eagerly and under CUDA graph replay; combine it with
-                ``CollisionPipeline(deterministic=True)`` for a reproducible contact order (see
+                ``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)`` for a reproducible contact order (see
                 :ref:`Deterministic Contacts`). A world that overflows a row capacity keeps the rows of its
                 earliest contacts and drops the rest, so unchanged inputs drop the same contacts every step;
                 overflowed steps remain flagged in :attr:`constraint_overflow`. The mode adds a per-step
@@ -3009,6 +3045,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_distance_limit_plan(model)
         self._build_mimic_plan(model)
         self._build_connect_plan(model)
+        self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
             self._requested_dense_max_constraints = self._auto_articulation_constraint_max(model)
         self._warn_persistent_row_capacity(model)
@@ -3025,7 +3062,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"{self._articulated_contact_response!r}"
             )
         self._build_preelimination_plan(model)
-        self._refresh_preelim_closure_enabled()
         self._setup_passive_joint_forces(model)
         self._compute_world_response_dof_mapping(model)
         self._parallel_tree = bool(parallel_tree)
@@ -3546,9 +3582,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         DOF inputs and axes on the host to warn about the ones a closure ignores. When any DOF carries no
         Steel spring, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
-        Steel ignores. With ``enable_bilateral_preelimination`` and loop closures, an eager joint notification
-        also reads :attr:`~newton.Model.joint_enabled` on the host to decide whether requesting
-        ``BODY_PARENT_F`` warns. A captured notification skips these host reads. An eager shape notification
+        Steel ignores. A captured notification skips these host reads. An eager shape notification
         reads the scaled friction coefficients on the host and raises :class:`ValueError` when one is not finite
         in float32; a captured one leaves the error to :meth:`check_constraint_capacity`.
 
@@ -3643,8 +3677,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._validate_shape_friction()
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
         if flags & joint_inputs and not (self.model.device.is_cuda and wp.get_stream(self.model.device).is_capturing):
-            if flags & ModelFlags.JOINT_PROPERTIES:
-                self._refresh_preelim_closure_enabled()
             self._warn_ignored_revolute_loop_inputs(stacklevel=3)
             if flags & dof_force:
                 self._warn_ignored_spring_stiffness(stacklevel=3)
@@ -3688,7 +3720,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             route = self._free_rigid_route_body.numpy()
             articulated = (shape_body >= 0) & (route[np.maximum(shape_body, 0)] == 0)
             missing &= articulated
-            rolling &= articulated
+            # A contact takes rolling from either shape, so a rolling ground or free shape reaches articulated contacts.
+            rolling &= np.any(articulated)
         limits = []
         if np.any(rolling):
             where = "on articulated contacts" if free_rigid_angular_rows_supported(self) else "in this configuration"
@@ -3699,7 +3732,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "steel:min_torsional_patch_radius"
             )
         if limits:
-            message = f"SolverSteel {' and '.join(limits)}; the other contacts of those shapes use sliding friction."
+            message = f"SolverSteel {' and '.join(limits)}; those contacts use sliding friction."
             warnings.warn(message, NewtonWarning, stacklevel=3)
 
     def _validate_joint_friction(self) -> None:
@@ -4640,6 +4673,53 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._distance_limit_count = int(joints.size)
         self._distance_limit_sizes = frozenset(int(response[art]) for art in np.unique(owners))
 
+    def _build_distance_limit_projection(self, model) -> None:
+        """List the loop closures to the world or a kinematic body in each limited root DISTANCE joint's articulation.
+
+        The end-of-step projection reads their enabled flags every step and leaves the articulation in place while
+        one is enabled, since the move would open it.
+        """
+        if not self._distance_limit_count:
+            return
+        articulation = model.joint_articulation.numpy()[self._distance_limit_joint.numpy()]
+        closures = [np.zeros(0, dtype=np.int32)] * articulation.size
+        if self._connect_count:
+            prescribed = self._connect_parent_prescribed_np != 0
+            closures = [self._connect_joint_np[prescribed & (self._connect_art_np == art)] for art in articulation]
+        start = np.concatenate(([0], np.cumsum([c.size for c in closures]))).astype(np.int32)
+        self._distance_limit_closure_start = wp.array(start, dtype=wp.int32, device=model.device)
+        self._distance_limit_closure_joint = wp.array(
+            np.concatenate(closures).astype(np.int32), dtype=wp.int32, device=model.device
+        )
+        self._distance_limit_joint_q_prev = wp.zeros(model.joint_coord_count, dtype=float, device=model.device)
+
+    def _project_distance_limits(self, joint_q_prev: wp.array, state_out: State) -> None:
+        """Hold the integrated anchors of the limited root DISTANCE joints on their bounds."""
+        model = self.model
+        active = self._constraint_art_active
+        if self._sleeping is not None and self._sleeping.skip_constraints:
+            active = self._sleeping.art_awake
+        wp.launch(
+            project_distance_limits,
+            dim=self._distance_limit_count,
+            inputs=[
+                self._distance_limit_joint,
+                self._distance_limit_closure_start,
+                self._distance_limit_closure_joint,
+                model.joint_enabled,
+                model.joint_articulation,
+                active,
+                self._kinematic_joint_mask,
+                model.joint_q_start,
+                model.joint_qd_start,
+                model.joint_limit_lower,
+                model.joint_limit_upper,
+                joint_q_prev,
+            ],
+            outputs=[state_out.joint_q],
+            device=model.device,
+        )
+
     def _build_connect_plan(self, model) -> None:
         """Build the static lookup tables of the connect (loop-closure) rows.
 
@@ -4876,15 +4956,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._preelim_reg_floor = max(self._cfm, 1.0e-7)
         self._preelim_count = n_pe
         self._preelim_active = True
-
-    def _refresh_preelim_closure_enabled(self) -> None:
-        """Record on the host whether :attr:`~newton.Model.joint_enabled` enables a pre-eliminated loop closure."""
-        enabled = self.model.joint_enabled
-        self._preelim_closure_enabled = bool(
-            self._preelim_active
-            and self._connect_count
-            and (enabled is None or np.any(enabled.numpy()[self._connect_joint_np]))
-        )
+        self._preelim_warning_emitted = wp.zeros(1, dtype=wp.int32, device=device)
 
     def _stage4_build_bilateral_rows(self, state_in: State, state_aug: State) -> None:
         """Allocate and fill the mimic and connect rows; they precede the joint-limit rows."""
@@ -6391,7 +6463,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._qd_work = None
             self._v_out_snap = None
             self._parent_wrench_prescale = None
-        self._parent_wrench_preelim_warned = False
 
         if model.body_count:
             self._body_I_m = wp.empty((model.body_count,), dtype=wp.spatial_matrix, device=model.device)
@@ -6573,6 +6644,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._phi = wp.zeros(shape, dtype=wp.float32, device=device)
         self._target_velocity = wp.zeros(shape, dtype=wp.float32, device=device)
         self._row_rebound_velocity = wp.zeros(shape, dtype=wp.float32, device=device)
+        self._row_max_depenetration_velocity = wp.zeros(shape, dtype=wp.float32, device=device)
         # Regularization weight per row, read by the solve only when regularization is on.
         self._row_w = wp.ones(shape if self._regularization_enabled else (1, 1), dtype=wp.float32, device=device)
         # Right-hand side of the velocity-only iterations.
@@ -6644,6 +6716,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         #   .z = rhs bits, .w = row_type | (row_parent << MF_META_ROW_TYPE_BITS)
         self._mf_meta_packed = wp.zeros((worlds, rows * 4), dtype=wp.int32, device=device)
         self._mf_row_rebound_velocity = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
+        self._mf_row_max_depenetration_velocity = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         self._mf_row_w = wp.ones(
             (worlds, rows) if self._regularization_enabled else (1, 1), dtype=wp.float32, device=device
         )
@@ -7542,6 +7615,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[observables.contact_f],
                 device=self.model.device,
             )
+            if self._sleeping is not None and self._sleeping.contact_force_history is not None:
+                self._sleeping.latch_contact_forces(contacts, observables.contact_f, self._contact_stream(contacts))
         if observables is not None and observables.is_requested(self.ObservableKind.BODY_AWAKE):
             self._copy_body_awake(observables)
         return state_out
@@ -7633,6 +7708,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._select_double_buffer()
         state_aug = self._prepare_augmented_state(state_in)
         self._begin_dense_rows()
+        distance_limit_joint_q_prev = state_in.joint_q
+        if self._distance_limit_count and state_in.joint_q.ptr == state_out.joint_q.ptr:
+            # Integration overwrites aliased start-of-step coordinates, which the DISTANCE projection reads.
+            distance_limit_joint_q_prev = self._distance_limit_joint_q_prev
+            wp.copy(distance_limit_joint_q_prev, state_in.joint_q)
 
         # Stage 1: forward kinematics, inverse dynamics with implicit drives, and CRBA.
         self._profile_stage("fk_id_crba")
@@ -7642,15 +7722,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
         parent_wrench_prescale = None
         if computed_parent_f is not None:
-            preelim_warning = self._preelim_closure_enabled and body_parent_f is not None
-            if preelim_warning and not self._parent_wrench_preelim_warned:
-                self._parent_wrench_preelim_warned = True
-                warnings.warn(
-                    "BODY_PARENT_F leaves out pre-eliminated loop-closure reactions; "
-                    "set enable_bilateral_preelimination=False to include them.",
-                    NewtonWarning,
-                    stacklevel=3,
-                )
             if stage3_qd is not state_in.joint_qd:
                 # The dynamics start from prescaled velocities; joint_qdd will be measured from the input.
                 wp.launch(
@@ -7743,6 +7814,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
         self._stage4_build_rows(state_in, state_aug, control, contacts, dt)
+        if body_parent_f is not None and self._preelim_active and self._connect_count:
+            wp.launch(
+                _warn_preeliminated_closure_reactions,
+                dim=self._connect_count,
+                inputs=[self._connect_slot, self._preelim_warning_emitted],
+                device=model.device,
+            )
         if self._contact_torsion_enabled:
             prepare_torsion_rows(self, state_in, state_aug, contacts)
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
@@ -7817,6 +7895,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._compute_parent_wrenches(
                 state_in, state_aug, contacts, dt, computed_parent_f, parent_wrench_prescale, articulation_active
             )
+        if self._distance_limit_count:
+            self._project_distance_limits(distance_limit_joint_q_prev, state_out)
         self._stage7_update_kinematics(state_out)
         if self._sleeping is not None:
             self._sleeping.finish(state_in, state_out, state_aug, dt)
@@ -8461,6 +8541,22 @@ class SolverSteel(SolverBase, CouplingInterface):
                 dt,
             ],
             outputs=[self._rhs, self._row_w],
+            device=model.device,
+        )
+        wp.launch(
+            bound_world_contact_depenetration_bias,
+            dim=self._world_count * self._articulation_constraint_max,
+            inputs=[
+                self._constraint_count,
+                self._articulation_constraint_max,
+                self._phi,
+                self._row_type,
+                self._target_velocity,
+                self._row_max_depenetration_velocity,
+                self._baumgarte,
+                dt,
+            ],
+            outputs=[self._rhs],
             device=model.device,
         )
         if self._has_free_rigid_bodies:
@@ -10679,6 +10775,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     *self._contact_anchor_args,
                     self._rebound_velocity_threshold,
                     recovery_phi,
+                    self._rigid_body_max_depenetration_velocity,
                 ],
                 outputs=[
                     self._row_type,
@@ -10687,6 +10784,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._phi,
                     self._target_velocity,
                     self._row_rebound_velocity,
+                    self._row_max_depenetration_velocity,
                 ],
                 device=model.device,
             )
@@ -10836,6 +10934,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         *self._contact_anchor_args,
                         self._rebound_velocity_threshold,
                         recovery_phi,
+                        self._rigid_body_max_depenetration_velocity,
                     ],
                     outputs=[
                         self._mf_body_a,
@@ -10848,6 +10947,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._mf_phi,
                         self._mf_target_velocity,
                         self._mf_row_rebound_velocity,
+                        self._mf_row_max_depenetration_velocity,
                     ],
                     device=model.device,
                 )
@@ -11351,7 +11451,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._body_to_articulation,
                 self._articulation_dof_start,
                 self._v_hat,
-                self._rigid_body_max_depenetration_velocity,
+                self._mf_row_max_depenetration_velocity,
                 self._cfm,
                 self._baumgarte,
                 self._contact_w,
@@ -11632,6 +11732,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_phi = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         self._propagation_target_velocity = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         self._propagation_row_rebound_velocity = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
+        self._propagation_row_max_depenetration_velocity = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         # Rebound bias of each row, kept for the velocity-only iterations.
         self._propagation_restitution_bias = wp.zeros((worlds, rows), dtype=wp.float32, device=device)
         self._propagation_row_w = wp.ones(
@@ -11991,6 +12092,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._friction_anchor_beta,
                 self._rebound_velocity_threshold,
                 recovery_phi,
+                self._rigid_body_max_depenetration_velocity,
             ],
             outputs=[
                 self._propagation_body_a,
@@ -12003,6 +12105,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_phi,
                 self._propagation_target_velocity,
                 self._propagation_row_rebound_velocity,
+                self._propagation_row_max_depenetration_velocity,
             ],
             device=model.device,
         )
@@ -12321,7 +12424,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_target_velocity,
                 self._propagation_row_rebound_velocity,
                 self._propagation_body_qd,
-                self._rigid_body_max_depenetration_velocity,
+                self._propagation_row_max_depenetration_velocity,
                 self._cfm,
                 self._baumgarte,
                 self._contact_w,

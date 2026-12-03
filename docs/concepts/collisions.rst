@@ -1128,7 +1128,7 @@ Broad contact patches, ambiguous exits, and nearby features that intrude on the
 footprint use the ordinary manifold. The same fallback applies when the probe
 has more than 4,096 vertices or the swept query visits more than 128 wall
 triangles. The default recovery table can also fall back after 32 hash probes.
-With ``deterministic=True``, the table reserves space for all eligible pairs
+With ``deterministic=wp.DeterministicMode.RUN_TO_RUN``, the table reserves space for all eligible pairs
 and probes until it finds a slot. This keeps recovery contact selection
 repeatable within the collision buffer capacities. A complete crossing can
 leave the shapes separated, so no discrete overlap remains to recover.
@@ -1404,7 +1404,7 @@ over all its contacts and up to six more over its touching contacts only, so
 speculative contacts cannot displace the support polygon. Mesh and
 heightfield contacts keep their per-shape-pair reduction. Only the kept
 contacts are written, and if a group cannot be registered in the table, the
-frame keeps every primitive and convex contact. It is an
+frame writes its primitive and convex contacts unreduced. It is an
 approximation: support is sampled, not exact, and keeping
 rim points can strengthen torsional friction. Selection is memoryless, so on
 curved or mesh supports the kept set can change between steps.
@@ -1444,8 +1444,14 @@ Body-pair reduction doesn't support ``contact_matching="sticky"`` or
 hydroelastic contacts. Keep it off when it doesn't reduce the end-to-end step time.
 To check, compare the step time and :attr:`~Contacts.rigid_contact_count` with it
 on and off: a count that stays near its unreduced value means little was reduced,
-or the group table was too small and frames kept every contact (raise
-``BodyPairReductionConfig.hashtable_size_factor``).
+or the group table was too small and frames skipped reduction. Such a pass sets
+:attr:`~Contacts.body_pair_reduction_fallback` and prints a warning once; raise
+``BodyPairReductionConfig.hashtable_size_factor`` to fit the table, and read
+:meth:`~CollisionPipeline.body_pair_reduction_stats` for how close it runs to full.
+With automatic coverage the table reserves several entries per body pair (one
+per budgeted normal bin, voxel and depth layer); lower ``hashtable_size_factor``
+when :meth:`~CollisionPipeline.body_pair_reduction_stats` shows a table far
+larger than ``max_hashtable_entries``.
 
 This body-pair reduction API is experimental and may change without prior notice.
 
@@ -2059,6 +2065,20 @@ and is consumed by the solver :meth:`~solvers.SolverBase.step` method for contac
      - Contact spatial forces (used by :class:`~sensors.SensorContact`).
        Allocate the observables with a contacts buffer and pass each step's buffer
        to the solver step.
+
+.. note::
+
+   :class:`~solvers.SolverSteel` with sleeping and ``sleep_skip_constraints=True`` skips
+   the rows of sleeping islands and reports each of their contacts' force from the
+   previous solver step. The force carries only on the same contacts buffer, when every
+   solver step requests ``CONTACT_F`` and the contact set is either unchanged since the
+   preceding solver step or comes from one collision pass matched to that step's recorded
+   contact set (``contact_matching="latest"``). Each step records the forces it reports,
+   carried ones included, so the force carries across consecutive sleeping steps. A second
+   collision pass between solver steps or a new contacts buffer drops those contacts to zero
+   until their island wakes. With ``sleep_skip_constraints=False``
+   the rows are solved and the forces are reported directly. See
+   :ref:`steel_sleep_observable`.
 
 .. note::
 
@@ -2723,13 +2743,15 @@ Deterministic Contact Ordering
 ------------------------------
 
 GPU thread scheduling is non-deterministic, so the order in which contacts are
-written to the output buffer can vary between runs.  Pass ``deterministic=True``
-to :class:`~newton.CollisionPipeline` (or :class:`~newton.geometry.NarrowPhase`) to guarantee
-a reproducible contact order:
+written to the output buffer can vary between runs.  Pass
+``deterministic=wp.DeterministicMode.RUN_TO_RUN`` to :class:`~newton.CollisionPipeline`
+(or :class:`~newton.geometry.NarrowPhase`) to guarantee a reproducible order of rigid contacts.
+Soft (particle-shape) contacts are not sorted, so their order can still vary. Omitting
+``deterministic`` inherits ``wp.config.deterministic``, and passing a ``bool`` is deprecated:
 
 .. code-block:: python
 
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
 This enables two mechanisms:
 
@@ -2781,7 +2803,7 @@ in contact-buffer order when constructed with
 
 .. code-block:: python
 
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
 See :doc:`determinism` for which solvers support deterministic mode and
@@ -2825,7 +2847,7 @@ argument on :class:`~CollisionPipeline` selects one of three modes:
      The way sticky contacts are updated across frames may change without prior
      notice.
 
-Any non-disabled mode implies ``deterministic=True``.
+Any non-disabled mode implies ``deterministic=wp.DeterministicMode.RUN_TO_RUN``.
 
 .. testsetup:: contact-matching
 

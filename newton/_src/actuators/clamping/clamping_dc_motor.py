@@ -124,7 +124,7 @@ class ClampingDCMotor(ClampingBase):
 
         Args:
             saturation_effort: Peak motor effort at stall [N·m or N]. Shape ``(N,)``.
-            velocity_limit: Maximum joint velocity [rad/s or m/s] for
+            velocity_limit: Maximum actuator velocity [rad/s or m/s] for
                 the effort-speed curve. Shape ``(N,)``.
             max_motor_effort: Effort limit for the effort-speed curve
                 [N·m or N]. Shape ``(N,)``.

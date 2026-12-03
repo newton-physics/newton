@@ -2249,6 +2249,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         ``newton.ShapeFlags.COLLIDE_PARTICLES``. Use this method to customize
         collider sources, materials, or to read colliders from a different model.
 
+        Convex-hull shapes (:attr:`newton.GeoType.CONVEX_MESH`) collide by the convex
+        hull of their vertices. Building that hull requires ``scipy``, which the
+        ``newton[importers]`` extra installs.
+
         Args:
             collider_meshes: Warp triangular meshes used as colliders.
             collider_body_ids: For dynamic colliders, per-mesh body ids.

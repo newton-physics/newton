@@ -1594,7 +1594,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         frequency = model.AttributeFrequency
         orders = {}
         range_maps = {}
-        for family_frequency in (frequency.CURVE, frequency.SURFACE, frequency.VOLUME):
+        for family_frequency in (frequency.CURVE, frequency.SURFACE, frequency.VOLUME, frequency.POINT_SET):
             count = model._attribute_frequency_count(family_frequency)
             keep = np.ones(count, dtype=bool)
             if count:
@@ -1973,6 +1973,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         view.curve_count = len(compact.order(frequency.CURVE))
         view.surface_count = len(compact.order(frequency.SURFACE))
         view.volume_count = len(compact.order(frequency.VOLUME))
+        view.point_set_count = len(compact.order(frequency.POINT_SET))
 
         projections_by_frequency = self._compact_projections_by_frequency(compact, shape_order=shape_order)
         self._set_compact_custom_frequency_counts(view, projections_by_frequency)
@@ -4562,6 +4563,9 @@ def _prepare_filtered_contact_update_kernel(
         # entry lost contacts, so every filtered buffer mirrors the source flag, refreshed or cached.
         if counter_count > 2:
             dst_counters[2] = src_counters[2]
+        # Slot 4 flags a body-pair reduction fallback, also a whole-pass property.
+        if counter_count > 4:
+            dst_counters[4] = src_counters[4]
         # Packing truncates the source count to its stored prefix. Preserve overflow
         # provenance (including an upstream coupled copy) for the force consumer.
         if soft_update != 0 and counter_count > 3:

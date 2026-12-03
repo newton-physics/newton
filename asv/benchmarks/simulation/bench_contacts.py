@@ -664,7 +664,7 @@ class ComplexContactCollision:
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state)
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             verify_buffers=False,
             **pipeline_kwargs,
         )

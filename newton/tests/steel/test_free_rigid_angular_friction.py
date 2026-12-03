@@ -3,6 +3,7 @@
 
 """Experimental rolling and spin friction rows on SolverSteel free-body contacts (``ShapeFrictionMode``)."""
 
+import itertools
 import math
 import unittest
 
@@ -124,7 +125,7 @@ def _simulate(
     solver = SolverSteel(model, **options)
     if on_solver is not None:
         on_solver(solver)
-    pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching=contact_matching)
+    pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN, contact_matching=contact_matching)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     qd = state_0.joint_qd.numpy()
@@ -227,7 +228,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model = builder.finalize()
         model.steel.rigid_body_angular_damping.fill_(0.0)
         solver = SolverSteel(model, iterations=32, deterministic=_RUN_TO_RUN)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN)
         contacts = pipeline.contacts()
         state_0, state_1, control = model.state(), model.state(), model.control()
         omega = np.array([6.0, 4.0, 0.0], dtype=np.float32)
@@ -490,7 +491,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
             else:
                 solver = SolverSteel(model, **options)
             self.assertEqual(solver._free_rigid_angular_rows, mixed)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN)
             contacts = pipeline.contacts()
             state_0, state_1, control = model.state(), model.state(), model.control()
             for _ in range(3):
@@ -641,7 +642,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         model.shape_material_mu_rolling.fill_(0.002)
         model.shape_material_mu_torsional.fill_(0.0)
         solver = SolverSteel(model, iterations=32, deterministic=_RUN_TO_RUN, contact_warmstart=True)
-        pipeline = newton.CollisionPipeline(model, deterministic=True, contact_matching="sticky")
+        pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN, contact_matching="sticky")
         contacts = pipeline.contacts()
         states = [model.state(), model.state()]
         qd = states[0].joint_qd.numpy()
@@ -932,13 +933,16 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         SolverSteel(model)
 
     def test_articulated_rolling_warns_whatever_the_free_body_shapes(self):
-        """Warn about rolling friction on an articulated sphere, which keeps three rows, with or without a free sphere.
+        """Warn about rolling friction on an articulated sphere's contact, which keeps three rows, with or without a free sphere.
 
-        A torsional free sphere elsewhere turns the free-body rows on; the articulated sphere's contact stays sliding.
+        Rolling comes from the sphere or from the ground. A torsional free sphere elsewhere turns the free-body rows on;
+        the articulated sphere's contact stays sliding.
         """
-        for free_sphere in (False, True):
+        rolling_cfg = {"mu_rolling": 0.002, "friction_mode": _ROLLING_ONLY}
+        for rolling_shape, free_sphere in itertools.product(("sphere", "ground"), (False, True)):
             builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-            builder.add_ground_plane()
+            ground_cfg = newton.ModelBuilder.ShapeConfig(**rolling_cfg) if rolling_shape == "ground" else None
+            builder.add_ground_plane(cfg=ground_cfg)
             inertia = wp.mat33(*(np.eye(3) * 0.4 * _MASS * _RADIUS**2).astype(np.float32).ravel())
             root = builder.add_link(
                 xform=wp.transform((0.0, 0.0, _RADIUS), wp.quat_identity()),
@@ -959,10 +963,10 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                 ),
             ]
             builder.add_articulation(joints)
-            rolling_sphere = builder.add_shape_sphere(
+            articulated_sphere = builder.add_shape_sphere(
                 root,
                 radius=_RADIUS,
-                cfg=newton.ModelBuilder.ShapeConfig(density=0.0, mu_rolling=0.002, friction_mode=_ROLLING_ONLY),
+                cfg=newton.ModelBuilder.ShapeConfig(density=0.0, **(rolling_cfg if rolling_shape == "sphere" else {})),
             )
             if free_sphere:
                 free = builder.add_body(
@@ -977,18 +981,18 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
                     cfg=newton.ModelBuilder.ShapeConfig(density=0.0, mu_torsional=5.0e-4, friction_mode=_TORSIONAL),
                 )
             model = builder.finalize()
-            with self.subTest(free_sphere=free_sphere):
+            with self.subTest(rolling_shape=rolling_shape, free_sphere=free_sphere):
                 with self.assertWarnsRegex(NewtonWarning, "does not support rolling friction on articulated contacts"):
                     solver = SolverSteel(model)
                 self.assertEqual(solver._free_rigid_angular_rows, free_sphere)
-                pipeline = newton.CollisionPipeline(model, deterministic=True)
+                pipeline = newton.CollisionPipeline(model, deterministic=_RUN_TO_RUN)
                 contacts = pipeline.contacts()
                 state_0, state_1 = model.state(), model.state()
                 pipeline.collide(state_0, contacts)
                 solver.step(state_0, state_1, model.control(), contacts, _DT)
                 count = int(contacts.rigid_contact_count.numpy()[0])
-                on_sphere = (contacts.rigid_contact_shape0.numpy()[:count] == rolling_sphere) | (
-                    contacts.rigid_contact_shape1.numpy()[:count] == rolling_sphere
+                on_sphere = (contacts.rigid_contact_shape0.numpy()[:count] == articulated_sphere) | (
+                    contacts.rigid_contact_shape1.numpy()[:count] == articulated_sphere
                 )
                 slots = solver._contact_slots_needed.numpy()[:count]
                 self.assertTrue(np.any(on_sphere))
@@ -1019,6 +1023,7 @@ def test_linear_row_builder_leaves_the_angular_rows(test, device):
         floats(sentinel, (1, 6, 6)),
         ints(int(sentinel), (1, 6)),
         ints(int(sentinel), (1, 6)),
+        floats(sentinel, (1, 6)),
         floats(sentinel, (1, 6)),
         floats(sentinel, (1, 6)),
         floats(sentinel, (1, 6)),
@@ -1060,6 +1065,7 @@ def test_linear_row_builder_leaves_the_angular_rows(test, device):
             0,
             0.0,
             None,
+            floats(float("inf")),
         ],
         outputs=outputs,
         device=device,
