@@ -4092,6 +4092,19 @@ class TestClampingPositionBased(unittest.TestCase):
 
             self.assertAlmostEqual(dst.numpy()[0], expected_limit, places=2, msg=f"pos={pos}")
 
+    def test_limit_gradient(self):
+        """The gradient of the limit over the position is the slope of the table."""
+        clamp = ClampingPositionBased(lookup_positions=(-1.0, 0.0, 1.0), lookup_efforts=(10.0, 30.0, 50.0))
+        clamp.finalize(wp.get_device(), 1)
+        indices = wp.array([0], dtype=wp.uint32)
+        src = wp.array([999.0], dtype=wp.float32)
+        dst = wp.zeros(1, dtype=wp.float32, requires_grad=True)
+        positions = wp.array([-0.5], dtype=wp.float32, requires_grad=True)
+        with wp.Tape() as tape:
+            clamp.modify_forces(src, dst, positions, wp.zeros(1, dtype=wp.float32), indices, indices)
+        tape.backward(grads={dst: wp.ones(1, dtype=wp.float32)})
+        self.assertAlmostEqual(positions.grad.numpy()[0], 20.0, places=4)
+
 
 # ---------------------------------------------------------------------------
 # 4. Actuator pipeline — full step() integration
