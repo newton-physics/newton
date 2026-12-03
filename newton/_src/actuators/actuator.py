@@ -638,7 +638,13 @@ class Actuator:
         self._effort_indices_view = _as_view(self._effort_indices)
 
     def bind(self, model: Model, solver: SolverBase) -> None:
-        """Bind optional component hooks to the simulation's runtime resources.
+        """Prepare custom components that need the finalized model or solver.
+
+        Component ``finalize`` runs during actuator construction with device and
+        batch dimensions, before a builder-created model's solver exists. This setup
+        point supplies model layout, solver resources, and actuator mappings to
+        components that need them before allocating their state buffers. See
+        :ref:`actuator-runtime-binding` for the lifecycle and a component example.
 
         Call after constructing the solver, before creating actuator states or
         capturing execution. Components may implement

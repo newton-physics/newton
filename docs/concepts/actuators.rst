@@ -342,6 +342,94 @@ simulator or test harness:
    actuator.step(sim_state, sim_control, dt=0.01)
 
 
+.. _actuator-runtime-binding:
+
+Runtime resource binding
+------------------------
+
+Newton constructs actuator components while finalizing a model, before the
+caller constructs a solver. A custom component may need the finalized joint
+layout or solver resources to prepare its runtime buffers. :meth:`Actuator.bind`
+provides a setup point after both objects exist and before actuator states are
+allocated. Stock components do not require this setup.
+
+For example, a custom drive may share resources across an articulation instead
+of allocating them independently for each actuated joint. A drive using
+:class:`JointSpaceResponse` needs the finalized model to prepare its response
+buffers; using :meth:`JointSpaceResponse.refresh_from_solve` also requires access
+to the selected solver's inertia operation. A device and actuator count alone
+cannot supply the model layout, solver handle, or owning actuator's index mappings.
+
+The setup portion of such a drive can implement the optional component hook:
+
+.. code-block:: python
+
+   from newton.actuators import DrivePD, JointSpaceResponse
+
+   class ModelAwareDrive(DrivePD):
+       def bind(self, *, model, solver, actuator):
+           self.response = JointSpaceResponse(model)
+           self.solver = solver
+           self.dof_indices = actuator.indices
+
+The drive's force computation remains in ``compute``. Refreshing solver-dependent
+response data belongs in the simulation step when the solver's inertia is ready;
+``bind`` prepares and retains resources once during setup. Components that use a
+solver-specific operation must validate that the selected solver supports it.
+
+When a builder or USD import constructs this drive, the host can bind it without
+knowing its concrete class. After finalizing the model and constructing its solver,
+call :meth:`Actuator.bind` on each actuator, then allocate the state buffers:
+
+.. code-block:: python
+
+   model = builder.finalize()
+   solver = newton.solvers.SolverXPBD(model)
+   for actuator in model.actuators:
+       actuator.bind(model, solver)
+   actuator_states = [actuator.state() for actuator in model.actuators]
+   next_actuator_states = [actuator.state() for actuator in model.actuators]
+   # Capture or step the simulation after setup is complete.
+
+``Actuator.bind`` forwards the model, solver, and owning actuator to each component
+that implements ``bind(*, model, solver, actuator)``. It does not allocate actuator
+state itself. Components without this hook are unchanged, and hook exceptions
+propagate to the caller. Keeping this dispatch in Newton lets hosts integrate
+external components without their own component-type checks or hook registries.
+
+The lifecycle methods have separate responsibilities:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Method
+     - Responsibility
+   * - Component ``finalize``
+     - Allocate component resources from the device and batch dimensions during
+       actuator construction. During builder finalization, the model has not yet
+       been returned and the host has not constructed its solver.
+   * - Component ``bind``
+     - Prepare resources that need the finalized model, solver, or actuator mappings
+       after solver construction and before state allocation and graph capture.
+   * - Component ``state``
+     - Create one independent state buffer, potentially called multiple times for
+       double buffering or a differentiable rollout.
+   * - State ``reset``
+     - Reset simulation history for all or selected actuator slots during execution.
+
+Extending ``finalize`` would not make the solver available at its current call
+site. Performing binding inside ``state`` would repeat setup for each state
+buffer and mix shared resource ownership with rollout history. The optional hook
+preserves existing component signatures and keeps these responsibilities separate.
+
+The caller owns binding order and rebinding. Hooks must not change model topology
+or properties already compiled by the solver. When replacing the solver, bind
+again and recreate actuator states and captured graphs; hooks that support
+rebinding must release or replace their previous resources. Actuators that only
+need their input arrays can continue to run without a Newton model or this hook.
+
+
 .. _stateful-actuators:
 
 Stateful Actuators
@@ -1152,31 +1240,6 @@ DC source:
 .. testoutput:: actuator-power-supply
 
    state of charge below full: True
-
-
-
-Runtime resource binding
-------------------------
-
-Custom components may implement ``bind(*, model, solver, actuator)`` when
-setup needs the finalized model, the solver, or the owning actuator's index
-mappings. After constructing the solver, call :meth:`Actuator.bind` for each
-actuator before allocating actuator states or capturing a CUDA graph:
-
-.. code-block:: python
-
-   solver = newton.solvers.SolverXPBD(model)
-   for actuator in model.actuators:
-       actuator.bind(model, solver)
-   actuator_states = [actuator.state() for actuator in model.actuators]
-
-Binding forwards these resources to components with the optional hook; stock
-components need no changes. A hook may retain model/solver references, prepare
-shared buffers, or configure subsequent state allocation. It must not change
-model topology or properties already compiled by the solver. Hook exceptions
-propagate. The caller owns ordering and rebinding: when replacing the solver,
-bind again and recreate actuator states and captured graphs. Existing component
-``finalize``, ``state``, and state ``reset`` methods retain their responsibilities.
 
 
 USD
