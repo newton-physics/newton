@@ -59,6 +59,11 @@ from .contact_reduction_global import (
     reduction_update_slot,
     unpack_contact_id,
 )
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # =============================================================================
 # Constants for hydroelastic export
@@ -433,7 +438,7 @@ def _create_unreduced_aggregate_kernel(mantissa_bits: int):
         mantissa_bits: Fixed-point mantissa width from :func:`_fixed_mantissa_bits`.
     """
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def accumulate_unreduced_aggregates_kernel(
         reducer_data: GlobalContactReducerData,
         fixed_accum: wp.array[wp.int64],
@@ -495,7 +500,7 @@ def _create_unreduced_moment_kernel(mantissa_bits: int):
     ``weight_sum`` and ``weighted_pos_sum`` have been finalized.
     """
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def accumulate_unreduced_moment_kernel(
         reducer_data: GlobalContactReducerData,
         fixed_accum: wp.array[wp.int64],
@@ -547,7 +552,7 @@ def _create_finalize_fixed_kernel(mantissa_bits: int):
     the moment accumulator needs them, and the moments last.
     """
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def finalize_fixed_aggregates_kernel(
         reducer_data: GlobalContactReducerData,
         fixed_accum: wp.array[wp.int64],
@@ -621,7 +626,7 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
         A Warp kernel that registers buffered contacts in the hashtable.
     """
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def reduce_hydroelastic_contacts_kernel(
         reducer_data: GlobalContactReducerData,
         shape_transform: wp.array[wp.transform],
@@ -784,7 +789,7 @@ def _create_accumulate_reduced_depth_kernel(deterministic: bool = False, mantiss
     """
     exported_ids_vec = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.int32)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def accumulate_reduced_depth_kernel(
         ht_keys: wp.array[wp.uint64],
         ht_values: wp.array[wp.uint64],
@@ -884,7 +889,7 @@ def _create_accumulate_moments_kernel(
     """
     exported_ids_vec = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.int32)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def accumulate_moments_kernel(
         ht_keys: wp.array[wp.uint64],
         ht_values: wp.array[wp.uint64],
@@ -1047,7 +1052,7 @@ def create_export_hydroelastic_reduced_contacts_kernel(
     exported_ny_vec = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.float32)
     exported_nz_vec = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.float32)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def export_hydroelastic_reduced_contacts_kernel(
         # Hashtable arrays
         ht_keys: wp.array[wp.uint64],
