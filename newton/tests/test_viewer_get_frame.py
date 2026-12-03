@@ -972,6 +972,9 @@ class TestViewerGLGetFrame(unittest.TestCase):
                         gui.workspace._console_pixels = 0.0
 
                     # Render clipped text, widgets, and user images into an isolated target.
+                    # ImGui draws in the window's framebuffer pixels, which a HiDPI
+                    # display scales by its backing factor, so size the target to match.
+                    width, height = (int(extent) for extent in gui.ui.io.display_size)
                     previous_fbo = _gl_get_integer(gl, gl.GL_FRAMEBUFFER_BINDING)
                     texture = _gl_gen_texture(gl)
                     framebuffer = gl.GLuint()
@@ -979,7 +982,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
                     try:
                         gl.glBindTexture(gl.GL_TEXTURE_2D, texture)
                         gl.glTexImage2D(
-                            gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, 800, 600, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None
+                            gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None
                         )
                         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, framebuffer)
                         gl.glFramebufferTexture2D(
@@ -990,10 +993,10 @@ class TestViewerGLGetFrame(unittest.TestCase):
                         gl.glClearColor(0.1, 0.2, 0.3, 1.0)
                         gl.glClear(gl.GL_COLOR_BUFFER_BIT)
                         gui.ui.render()
-                        image = _gl_read_rgba(gl, 800, 600)
+                        image = _gl_read_rgba(gl, width, height)
                         # The native renderer may filter user images linearly; allow
                         # half-pixel blending with the neighboring texel.
-                        np.testing.assert_allclose(image[600 - 416, 32], [255, 0, 0, 255], atol=8)
+                        np.testing.assert_allclose(image[height - 416, 32], [255, 0, 0, 255], atol=8)
 
                         # Rendering the UI must preserve independent alpha blend
                         # factors used by scene transparency passes.
@@ -1047,7 +1050,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
                                 gl.glClearColor(0, 0, 0, 1)
                                 gl.glClear(gl.GL_COLOR_BUFFER_BIT)
                                 gui.ui.render()
-                                pixels = _gl_read_rgba(gl, 800, 600)[::-1]
+                                pixels = _gl_read_rgba(gl, width, height)[::-1]
                                 first = pixels[100 : 100 + size, 100 : 100 + size, :3]
                                 self.assertGreater(np.count_nonzero(first[..., 0] > 128), size * size // 4)
                                 self.assertGreater(first[..., 0].sum(), first[..., 1].sum())
@@ -1091,7 +1094,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
                                 gl.glClearColor(0, 0, 0, 1)
                                 gl.glClear(gl.GL_COLOR_BUFFER_BIT)
                                 gui.ui.render()
-                                pixels = _gl_read_rgba(gl, 800, 600)[::-1, :, :3]
+                                pixels = _gl_read_rgba(gl, width, height)[::-1, :, :3]
                                 x, y = int(origin.x), int(origin.y)
                                 self.assertGreater(np.count_nonzero(pixels[y : y + 200, x : x + label_width]), 0)
                                 self.assertEqual(np.count_nonzero(pixels[y : y + 200, x + label_width : x + 280]), 0)
