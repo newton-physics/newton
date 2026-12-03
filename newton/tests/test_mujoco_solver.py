@@ -14315,7 +14315,8 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
 
             solver.step(state_in, state_out, control, None, 1.0e-3)
             with wp.ScopedCapture(device=device) as capture:
-                solver.step(state_in, state_out, control, None, 1.0e-3)
+                for _ in range(2):
+                    solver.step(state_in, state_out, control, None, 1.0e-3)
             solver.step(state_in, state_out, control, None, 1.5e-3)
             np.testing.assert_allclose(timeconsts(), 3.0e-3, rtol=1.0e-5)
             wp.capture_launch(capture.graph)

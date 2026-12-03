@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import warnings
+import weakref
 from array import array
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -10205,6 +10206,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             self._limit_timestep = float(self.mj_model.opt.timestep)
             self._limit_timestep_captured = False
+            self._limit_capture_graph = lambda: None
 
             # so far we have only defined the first world,
             # now complete the data from the Newton model
@@ -11686,12 +11688,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _update_limit_timestep(self, dt: float):
         """Recompute force-space limit ``solref`` when the step size changes the ``refsafe`` cap."""
-        capturing = not self.use_mujoco_cpu and bool(self.model.device.is_capturing)
-        # Graph replays apply their own step size, so after a capture the host cache is unreliable.
-        if dt == self._limit_timestep and not capturing and not self._limit_timestep_captured:
-            return
+        graph = None
+        if not self.use_mujoco_cpu and self.model.device.is_capturing:
+            graph = self.model.device.is_capturing.get(self.model.device.stream)
+        if graph is None:
+            # Graph replays apply their own step size, so after a capture the host cache is unreliable.
+            if dt == self._limit_timestep and not self._limit_timestep_captured:
+                return
+        else:
+            # Record the refresh once per graph, and again only if the step size changes within it.
+            if dt == self._limit_timestep and self._limit_capture_graph() is graph:
+                return
+            self._limit_capture_graph = weakref.ref(graph)
+            self._limit_timestep_captured = True
         self._limit_timestep = dt
-        self._limit_timestep_captured |= capturing
         if not self._refsafe_enabled():
             return
         self._update_solref_from_invweight0()

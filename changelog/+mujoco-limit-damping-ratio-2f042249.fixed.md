@@ -1,1 +1,0 @@
-Fix `SolverMuJoCo` force-space joint- and tendon-limit damping ratio, which MuJoCo's limit impedance lowered by `sqrt(1 - dmax)`. With the default `solimplimit`, limits, including the default `limit_kd`, are about 4.5x more damped, so tuned `limit_kd` values may need retuning; overdamped limits keep their stiffness at the `refsafe` floor.
