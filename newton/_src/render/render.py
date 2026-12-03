@@ -46,8 +46,6 @@ class RenderSample:
     """The part of ``color`` from the first hit's emission and analytic lights, for :attr:`PathDenoiser.FILTER`."""
     coverage: wp.float32
     """Fraction of path samples whose camera ray hit, when :func:`path_trace.jitters`."""
-    edge: wp.bool
-    """Whether path samples found different surfaces, when :func:`path_trace.jitters`."""
 
 
 @wp.struct
@@ -74,7 +72,6 @@ class ShadeResult:
     color: wp.vec3f
     direct: wp.vec3f
     coverage: wp.float32
-    edge: wp.bool
 
 
 def _srgb_packed_rgba_to_linear(packed: int) -> int:
@@ -420,7 +417,6 @@ def create_kernel(
         result.color = wp.vec3f(0.0)
         result.direct = wp.vec3f(0.0)
         result.coverage = wp.float32(1.0)
-        result.edge = wp.bool(False)
 
         closest_hit = trace.closest_hit
         is_gaussian = wp.bool(False)
@@ -458,7 +454,7 @@ def create_kernel(
 
         if wp.static(config.render_mode == RenderMode.PATH_TRACE):
             if not is_gaussian:
-                color, direct, pixel_albedo, coverage, edge = path_radiance(
+                color, direct, pixel_albedo, coverage = path_radiance(
                     closest_hit,
                     albedo_color,
                     trace.ray_origin_world,
@@ -508,7 +504,6 @@ def create_kernel(
                     # Every sample's albedo, so the filter brings back details smaller than a pixel.
                     result.albedo = pixel_albedo
                     result.coverage = coverage
-                    result.edge = edge
                 return result
 
         shaded_color = closest_hit.color
@@ -616,7 +611,6 @@ def create_kernel(
         result.color = wp.vec3f(0.0)
         result.direct = wp.vec3f(0.0)
         result.coverage = wp.float32(0.0)
-        result.edge = wp.bool(False)
 
         trace = trace_sample(
             world_index,
@@ -713,18 +707,7 @@ def create_kernel(
         result.color = shade.color
         result.direct = shade.direct
         result.coverage = shade.coverage
-        result.edge = shade.edge
         return result
-
-    @wp.func
-    def tid_to_coord(tid: wp.int32, view_count: wp.int32, img_width: wp.int32, img_height: wp.int32):
-        if wp.static(config.render_order == RenderOrder.PIXEL_PRIORITY):
-            return tiling.tid_to_coord_pixel_priority(tid, view_count, img_width)
-        if wp.static(config.render_order == RenderOrder.VIEW_PRIORITY):
-            return tiling.tid_to_coord_view_priority(tid, img_width, img_height)
-        return tiling.tid_to_coord_tiled(
-            tid, img_width, img_height, wp.static(config.tile_width), wp.static(config.tile_height)
-        )
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": config.enable_fast_math})
     def render_megakernel(
@@ -786,8 +769,6 @@ def create_kernel(
         ambient_lighting: wp.array[wp.vec3f],
         # Path tracing
         path_params: path_trace.PathParams,
-        edge_pixels: wp.array[wp.int32],
-        edge_pass: wp.bool,
         # Outputs
         out_color: wp.array[wp.uint32],
         out_depth: wp.array[wp.float32],
@@ -800,17 +781,16 @@ def create_kernel(
     ):
         tid = wp.tid()
 
-        view_index, py, px = tid_to_coord(tid, view_count, img_width, img_height)
-        if wp.static(jitter):
-            if edge_pass:
-                # The second pass renders the edge pixels the first one queued after their count.
-                if tid >= wp.min(edge_pixels[0], edge_pixels.shape[0] - 1):
-                    return
-                edge_index = edge_pixels[tid + 1]
-                pixels = img_width * img_height
-                view_index = edge_index / pixels
-                py = (edge_index % pixels) / img_width
-                px = edge_index % img_width
+        if wp.static(config.render_order == RenderOrder.PIXEL_PRIORITY):
+            view_index, py, px = tiling.tid_to_coord_pixel_priority(tid, view_count, img_width)
+        elif wp.static(config.render_order == RenderOrder.VIEW_PRIORITY):
+            view_index, py, px = tiling.tid_to_coord_view_priority(tid, img_width, img_height)
+        elif wp.static(config.render_order == RenderOrder.TILED):
+            view_index, py, px = tiling.tid_to_coord_tiled(
+                tid, img_width, img_height, wp.static(config.tile_width), wp.static(config.tile_height)
+            )
+        else:
+            return
 
         if px >= img_width or py >= img_height:
             return
@@ -908,10 +888,6 @@ def create_kernel(
                 )
                 pixel_dx = (next_x - ray_direction) * float(step_x)
                 pixel_dy = (next_y - ray_direction) * float(step_y)
-            pixel_params = path_trace.pixel_params(path_params, out_index)
-            if wp.static(jitter):
-                if edge_pass:
-                    pixel_params.samples = pixel_params.samples * wp.static(path_trace.EDGE_SAMPLE_FACTOR)
             sample = render_sample(
                 light_count,
                 world_index,
@@ -958,15 +934,8 @@ def create_kernel(
                 light_orientations,
                 light_colors,
                 ambient_lighting,
-                pixel_params,
+                path_trace.pixel_params(path_params, out_index),
             )
-            if wp.static(jitter):
-                if sample.edge and not edge_pass:
-                    # Queue the edge for the second pass, which writes it, while the queue has room.
-                    slot = wp.atomic_add(edge_pixels, 0, 1)
-                    if slot < edge_pixels.shape[0] - 1:
-                        edge_pixels[slot + 1] = out_index
-                        return
             if not sample.hit:
                 write_clear_outputs(
                     out_index,

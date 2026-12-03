@@ -752,97 +752,80 @@ class RenderContext:
                 from ..geometry.optix import wo  # noqa: PLC0415
 
                 launch, launch_options = wo.launch, {}
-            # Pixels whose path samples find different surfaces queue for a second pass with more samples.
-            jitter = config.render_mode == RenderMode.PATH_TRACE and path_trace_module.jitters(config)
-            edge_pixels = None
-            if jitter:
-                edge_pixels = self._denoise_buffer(
-                    "edge_pixels", None, (total_pixels // path_trace_module.EDGE_PIXEL_SHARE + 1,), wp.int32
-                )
-                edge_pixels[:1].zero_()
-            inputs = [
-                # Model and config
-                view_count,
-                model.world_count,
-                self.light_count,
-                width,
-                height,
-                # Camera
-                camera_rays,
-                camera_transforms,
-                world_indices,
-                int(sample_count),
-                view_ray_bundle,
-                view_pinhole,
-                view_clip,
-                # Shape BVH
-                model.bvh_shape_count_enabled if optix is None else 0,
-                optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),
-                model.bvh_shapes_group_roots if optix is None else optix.world_planes.flatten(),
-                # Shapes
-                model._bvh_shape_active_leaves if optix is None else None,
-                self._get_shape_render_type(),  # HFIELD and CONVEX_MESH remapped to MESH
-                model.shape_scale,
-                model.shape_color,
-                model.bvh_shape_world_transforms if optix is None else optix.shape_world_transforms,
-                model.shape_source_ptr,
-                self._shape_texture_ids,
-                self._shape_mesh_data_ids,
-                self._get_path_scene(path_trace=config.render_mode == RenderMode.PATH_TRACE),
-                # Particle BVH
-                particle_count,
-                model.bvh_particles.id if model.bvh_particles is not None else 0,
-                model.bvh_particles_group_roots,
-                # Particles
-                state.particle_q if has_particles else None,
-                model.particle_radius if has_particles else None,
-                self._topology_particle_mask if has_particles else None,
-                # Triangle Mesh
-                self._triangle_mesh.id if self._triangle_mesh is not None else 0,
-                self._triangle_mesh_group_roots,
-                self._get_triangle_colors(),
-                self._triangle_mesh_uvs,
-                self._triangle_mesh_texture_ids,
-                # Meshes
-                self._mesh_data,
-                # Gaussians
-                model.gaussians_data,
-                # Textures
-                self._texture_data,
-                # Lights
-                self._lights_active,
-                self._lights_type,
-                self._lights_cast_shadow,
-                self._lights_position,
-                self._lights_orientation,
-                self._lights_color,
-                self._get_ambient_lighting(),
-                # Path tracing
-                self._next_path_params(config),
-            ]
-            outputs = [
-                color_image,
-                depth_image,
-                forward_depth_image,
-                shape_index_image,
-                normal_image,
-                albedo_image,
-                hdr_color_image,
-                path_light_image.reshape(total_pixels) if filter_denoise else None,
-            ]
             launch(
                 render_kernel,
                 dim=(view_count * pixels_per_view),
-                inputs=[*inputs, edge_pixels, False, *outputs],
+                inputs=[
+                    # Model and config
+                    view_count,
+                    model.world_count,
+                    self.light_count,
+                    width,
+                    height,
+                    # Camera
+                    camera_rays,
+                    camera_transforms,
+                    world_indices,
+                    int(sample_count),
+                    view_ray_bundle,
+                    view_pinhole,
+                    view_clip,
+                    # Shape BVH
+                    model.bvh_shape_count_enabled if optix is None else 0,
+                    optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),
+                    model.bvh_shapes_group_roots if optix is None else optix.world_planes.flatten(),
+                    # Shapes
+                    model._bvh_shape_active_leaves if optix is None else None,
+                    self._get_shape_render_type(),  # HFIELD and CONVEX_MESH remapped to MESH
+                    model.shape_scale,
+                    model.shape_color,
+                    model.bvh_shape_world_transforms if optix is None else optix.shape_world_transforms,
+                    model.shape_source_ptr,
+                    self._shape_texture_ids,
+                    self._shape_mesh_data_ids,
+                    self._get_path_scene(path_trace=config.render_mode == RenderMode.PATH_TRACE),
+                    # Particle BVH
+                    particle_count,
+                    model.bvh_particles.id if model.bvh_particles is not None else 0,
+                    model.bvh_particles_group_roots,
+                    # Particles
+                    state.particle_q if has_particles else None,
+                    model.particle_radius if has_particles else None,
+                    self._topology_particle_mask if has_particles else None,
+                    # Triangle Mesh
+                    self._triangle_mesh.id if self._triangle_mesh is not None else 0,
+                    self._triangle_mesh_group_roots,
+                    self._get_triangle_colors(),
+                    self._triangle_mesh_uvs,
+                    self._triangle_mesh_texture_ids,
+                    # Meshes
+                    self._mesh_data,
+                    # Gaussians
+                    model.gaussians_data,
+                    # Textures
+                    self._texture_data,
+                    # Lights
+                    self._lights_active,
+                    self._lights_type,
+                    self._lights_cast_shadow,
+                    self._lights_position,
+                    self._lights_orientation,
+                    self._lights_color,
+                    self._get_ambient_lighting(),
+                    # Path tracing
+                    self._next_path_params(config),
+                    # Outputs
+                    color_image,
+                    depth_image,
+                    forward_depth_image,
+                    shape_index_image,
+                    normal_image,
+                    albedo_image,
+                    hdr_color_image,
+                    path_light_image.reshape(total_pixels) if filter_denoise else None,
+                ],
                 **launch_options,
             )
-            if jitter:
-                launch(
-                    render_kernel,
-                    dim=edge_pixels.shape[0] - 1,
-                    inputs=[*inputs, edge_pixels, True, *outputs],
-                    **launch_options,
-                )
             if filter_denoise:
                 denoise_filter.apply(
                     config.output_color_space == ColorSpace.SRGB,
