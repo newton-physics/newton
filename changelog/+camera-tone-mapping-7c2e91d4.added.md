@@ -1,0 +1,1 @@
+Add `SensorCamera.RenderConfig.tone_mapping`: `SensorCamera.ToneMapping.ACES` rolls highlights off along the ACES filmic curve, as RTX renderers do by default, instead of clipping them; HDR color stays linear.

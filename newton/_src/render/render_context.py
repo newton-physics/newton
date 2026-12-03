@@ -31,6 +31,7 @@ from .types import (
     RenderOrder,
     RenderState,
     TextureData,
+    ToneMapping,
 )
 
 # Default hemispheric ambient radiance (linear RGB) for surfaces facing up and down.
@@ -828,6 +829,7 @@ class RenderContext:
             if filter_denoise:
                 denoise_filter.apply(
                     config.output_color_space == ColorSpace.SRGB,
+                    config.tone_mapping == ToneMapping.ACES,
                     width,
                     height,
                     world_indices,
@@ -841,6 +843,7 @@ class RenderContext:
             elif denoise:
                 self._get_denoiser(width, height, view_count).apply(
                     config.output_color_space == ColorSpace.SRGB,
+                    config.tone_mapping == ToneMapping.ACES,
                     camera_transforms,
                     world_indices,
                     clear_data.clear_shape_index,

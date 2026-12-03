@@ -197,7 +197,8 @@ Camera Render Modes
 
 Depth, normal, shape-index and albedo outputs are the same in both modes. Each mode compiles once,
 so a sensor can switch per :meth:`~newton.sensors.SensorCamera.update` call, and the ``path_*``
-settings change without recompiling (only turning fog on or off does):
+settings change without recompiling (only turning fog on or off, or going between one and more
+samples per pixel, does):
 
 .. code-block:: python
 
@@ -223,6 +224,12 @@ and :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``Us
   it needs CUDA and the ``newton[optix]`` extra, on either backend.
 - ``path_fog_density`` fills the space in front of the camera with fog that scatters light into
   god rays. Light reaching the fog is not attenuated, and rays that hit nothing see no fog.
+- With more than one ``path_samples_per_pixel``, each sample traces its own camera ray through the
+  pixel, which anti-aliases edges and details smaller than a pixel.
+
+``tone_mapping`` maps radiance into the color output in either mode: ``SensorCamera.ToneMapping.NONE``
+(default) clips it at 1, and ``ACES`` rolls highlights off as RTX renderers do by default. HDR color
+stays linear.
 
 Solver Observables
 ------------------

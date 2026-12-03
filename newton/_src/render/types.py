@@ -116,6 +116,16 @@ class RenderMode(enum.IntEnum):
     """Monte Carlo path tracing with metallic-roughness materials and emitters, for fidelity."""
 
 
+class ToneMapping(enum.IntEnum):
+    """How linear radiance maps into the color output's [0, 1] range; HDR color stays linear."""
+
+    NONE = 0
+    """Clip radiance above 1."""
+
+    ACES = 1
+    """Roll highlights off along Narkowicz's fit of the ACES filmic curve, the default of RTX renderers."""
+
+
 class PathDenoiser(enum.IntEnum):
     """How :attr:`RenderMode.PATH_TRACE` color is denoised.
 
@@ -197,6 +207,10 @@ class RenderConfig:
     Use ``ColorSpace.SRGB`` for display-encoded bytes or
     ``ColorSpace.LINEAR`` for linear RGB bytes.
     """
+
+    tone_mapping: ToneMapping = ToneMapping.NONE
+    """How radiance maps into the packed color output, before :attr:`output_color_space`; clear-color pixels keep
+    the clear color."""
 
     render_order: RenderOrder = RenderOrder.PIXEL_PRIORITY
     """Render traversal order (see :class:`RenderOrder`)."""

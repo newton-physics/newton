@@ -29,6 +29,7 @@ from ..render.types import (
     RenderMode,
     RenderOrder,
     TextureProjectionMode,
+    ToneMapping,
     WorldRenderFlag,
 )
 from ..sim.camera import CameraLensType
@@ -217,6 +218,7 @@ class SensorCamera:
     RenderMode = RenderMode
     RenderOrder = RenderOrder
     TextureProjectionMode = TextureProjectionMode
+    ToneMapping = ToneMapping
     Utils = Utils
     WorldRenderFlag = WorldRenderFlag
 

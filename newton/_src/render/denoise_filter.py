@@ -14,7 +14,7 @@ from __future__ import annotations
 import warp as wp
 
 from ..utils.color import linear_to_srgb_wp, srgb_to_linear_wp
-from . import tiling
+from . import tiling, tone_map
 from .types import WorldRenderFlag
 
 PASSES = 3
@@ -64,6 +64,7 @@ def _filter_pass(
     step: wp.int32,
     final: wp.bool,
     srgb: wp.bool,
+    aces: wp.bool,
     world_indices: wp.array[wp.int32],
     light: wp.array[wp.vec4h],
     normal: wp.array[wp.vec3f],
@@ -134,6 +135,8 @@ def _filter_pass(
     radiance = hdr_color[i] + wp.cw_mul(wp.max(base, wp.vec3f(0.02)), filtered)
     hdr_color[i] = radiance
     if out_color:
+        if aces:
+            radiance = tone_map.aces(radiance)
         if srgb:
             radiance = linear_to_srgb_wp(radiance)
         out_color[i] = tiling.pack_rgba_to_uint32(radiance, 1.0)
@@ -141,6 +144,7 @@ def _filter_pass(
 
 def apply(
     srgb: bool,
+    aces: bool,
     width: int,
     height: int,
     world_indices: wp.array | None,
@@ -151,7 +155,8 @@ def apply(
     out_color: wp.array | None,
     swap: wp.array,
 ) -> None:
-    """Filter ``light`` into ``hdr_color`` (holding direct light) and repack ``out_color``; ``swap`` is scratch."""
+    """Filter ``light`` into ``hdr_color`` (holding direct light) and repack ``out_color``, tone mapped with
+    :func:`tone_map.aces` if ``aces``; ``swap`` is scratch."""
     count = light.size
     src, dst = light.reshape(count), swap.reshape(count)
     for k in range(PASSES):
@@ -159,7 +164,7 @@ def apply(
         wp.launch(
             _filter_pass,
             dim=count,
-            inputs=[width, height, 1 << k, final, srgb, world_indices, src, normal, albedo],
+            inputs=[width, height, 1 << k, final, srgb, aces, world_indices, src, normal, albedo],
             outputs=[dst, hdr_color, out_color],
             device=light.device,
         )

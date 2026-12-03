@@ -2570,6 +2570,43 @@ class TestSensorCamera(unittest.TestCase):
         self.assertTrue(np.any(edge & ~center_hit))
         self.assertAlmostEqual(smooth.sum(), aliased.sum(), delta=0.05 * aliased.sum())
 
+    def test_path_trace_tone_mapping_keeps_clear_color_at_edges(
+        self, device: str = "cpu", backend: str = "warp"
+    ) -> None:
+        """ACES maps radiance into the color output, and samples that miss see the radiance displaying as the clear
+        color: a sphere emitting exactly that radiance vanishes into the clear color, silhouette included."""
+        clear = ((0xC0 / 255.0 + 0.055) / 1.055) ** 2.4  # linear
+        a, b = 2.51 - 2.43 * clear, 0.03 - 0.59 * clear
+        radiance = (np.sqrt(b * b + 0.56 * a * clear) - b) / (2.0 * a)  # inverse of Narkowicz's ACES fit
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SensorCamera.register_custom_attributes(builder)
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -2.0), q=wp.quat_identity()))
+        builder.add_shape_sphere(
+            body, radius=0.5, color=(0.0, 0.0, 0.0), custom_attributes={"render:emissive_color": wp.vec3(radiance)}
+        )
+        model = builder.finalize(device=device)
+        if backend == "optix":
+            model.bvh_build_shapes(model.state(), backend="optix")
+        camera = SensorCamera(model, backend=backend)
+        color = camera.allocate_image_color(1, 16, 16)
+        shape_index = wp.zeros((1, 16, 16), dtype=wp.uint32, device=device)
+        camera.update(
+            model.state(),
+            self._identity_transforms(1, device),
+            self._rays(16, 16, device=device),
+            color_image=color,
+            shape_index_image=shape_index,
+            clear_data=SensorCamera.ClearData(clear_color=0xFFC0C0C0),
+            render_config=SensorCamera.RenderConfig(
+                render_mode=SensorCamera.RenderMode.PATH_TRACE,
+                enable_ambient_lighting=False,
+                path_samples_per_pixel=16,
+                tone_mapping=SensorCamera.ToneMapping.ACES,
+            ),
+        )
+        self.assertTrue(np.any(shape_index.numpy() == 0))
+        np.testing.assert_allclose(color.numpy()[0] & 0xFF, 0xC0, atol=1)
+
     def _check_path_trace_denoise(self, denoiser: SensorCamera.PathDenoiser, device: str) -> None:
         """The denoiser cuts noise without changing brightness and leaves preserved views untouched."""
         render = functools.partial(self._render_emitter_scene, device, "warp", size=64)
@@ -2698,6 +2735,7 @@ for _name in (
     "test_path_trace_keeps_first_hit_outputs",
     "test_path_trace_samples_emitters",
     "test_path_trace_samples_cover_pixel",
+    "test_path_trace_tone_mapping_keeps_clear_color_at_edges",
 ):
     setattr(TestSensorCamera, f"{_name}_optix", _optix_variant(getattr(TestSensorCamera, _name)))
 

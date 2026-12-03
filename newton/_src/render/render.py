@@ -9,7 +9,7 @@ import warp as wp
 
 from ..geometry import Gaussian, GeoType
 from ..utils.color import ColorSpace, color_srgb_to_linear, linear_to_srgb_wp, srgb_to_linear_wp
-from . import lighting, path_trace, raytrace, textures, tiling
+from . import lighting, path_trace, raytrace, textures, tiling, tone_map
 from .camera_utils import pinhole_pixel_ray
 from .types import (
     AntiAliasing,
@@ -20,6 +20,7 @@ from .types import (
     RenderOrder,
     RenderState,
     TextureData,
+    ToneMapping,
     WorldRenderFlag,
 )
 
@@ -349,13 +350,24 @@ def create_kernel(
     # Path samples' camera rays also start from pixels whose center ray misses, to smooth silhouettes.
     jitter = config.render_mode == RenderMode.PATH_TRACE and path_trace.jitters(config)
     if config.render_mode == RenderMode.PATH_TRACE:
-        # Linear, as the color output shows it where camera rays miss.
+        # The radiance the color output shows as the clear color, where camera rays miss.
         background = [((clear_data.clear_color >> shift) & 0xFF) / 255.0 for shift in (0, 8, 16)]
         if config.output_color_space == ColorSpace.SRGB:
             background = color_srgb_to_linear(background)
+        if config.tone_mapping == ToneMapping.ACES:
+            background = tone_map.aces_inverse_host(background)
         path_radiance = path_trace.create_path_radiance_function(
             config, state, surface_albedo, optix, tuple(float(c) for c in background)
         )
+
+    @wp.func
+    def display_color(color: wp.vec3f) -> wp.vec3f:
+        """Linear ``color`` tone mapped and encoded for the color output."""
+        if wp.static(config.tone_mapping == ToneMapping.ACES):
+            color = tone_map.aces(color)
+        if wp.static(config.output_color_space == ColorSpace.SRGB):
+            color = linear_to_srgb_wp(color)
+        return color
 
     @wp.func
     def shade_trace(
@@ -943,10 +955,7 @@ def create_kernel(
                         if wp.static(state.render_hdr_color):
                             out_hdr_color[out_index] = sample.color
                         if wp.static(state.render_color):
-                            color = sample.color
-                            if wp.static(config.output_color_space == ColorSpace.SRGB):
-                                color = linear_to_srgb_wp(color)
-                            out_color[out_index] = tiling.pack_rgba_to_uint32(color, 1.0)
+                            out_color[out_index] = tiling.pack_rgba_to_uint32(display_color(sample.color), 1.0)
                 return
 
             if wp.static(state.render_depth):
@@ -983,10 +992,7 @@ def create_kernel(
                     albedo = linear_to_srgb_wp(albedo)
                 out_albedo[out_index] = tiling.pack_rgba_to_uint32(albedo, 1.0)
             if wp.static(state.render_color):
-                color = sample.color
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    color = linear_to_srgb_wp(color)
-                out_color[out_index] = tiling.pack_rgba_to_uint32(color, 1.0)
+                out_color[out_index] = tiling.pack_rgba_to_uint32(display_color(sample.color), 1.0)
             return
 
         clear_color = wp.vec4f(0.0)
@@ -994,6 +1000,10 @@ def create_kernel(
             clear_color = _unpack_rgba(wp.uint32(wp.static(clear_data.clear_color)))
             if wp.static(config.output_color_space == ColorSpace.SRGB):
                 clear_color_rgb = srgb_to_linear_wp(wp.vec3f(clear_color[0], clear_color[1], clear_color[2]))
+                clear_color = wp.vec4f(clear_color_rgb[0], clear_color_rgb[1], clear_color_rgb[2], clear_color[3])
+            if wp.static(config.tone_mapping == ToneMapping.ACES):
+                # Misses average in the radiance that displays as the clear color.
+                clear_color_rgb = tone_map.aces_inverse(wp.vec3f(clear_color[0], clear_color[1], clear_color[2]))
                 clear_color = wp.vec4f(clear_color_rgb[0], clear_color_rgb[1], clear_color_rgb[2], clear_color[3])
 
         clear_albedo = wp.vec4f(0.0)
@@ -1133,9 +1143,7 @@ def create_kernel(
             if wp.static(state.render_color):
                 averaged_color = color_sum * sample_scale
                 color_rgb = wp.vec3f(averaged_color[0], averaged_color[1], averaged_color[2])
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    color_rgb = linear_to_srgb_wp(color_rgb)
-                out_color[out_index] = tiling.pack_rgba_to_uint32(color_rgb, averaged_color[3])
+                out_color[out_index] = tiling.pack_rgba_to_uint32(display_color(color_rgb), averaged_color[3])
             return
 
         if wp.static(config.anti_aliasing == AntiAliasing.MSAA):
@@ -1341,8 +1349,6 @@ def create_kernel(
                     shaded_sum + wp.vec3f(clear_color[0], clear_color[1], clear_color[2]) * miss_weight
                 ) * sample_scale
                 color_alpha = (float(hit_count) + clear_color[3] * miss_weight) * sample_scale
-                if wp.static(config.output_color_space == ColorSpace.SRGB):
-                    color_rgb = linear_to_srgb_wp(color_rgb)
-                out_color[out_index] = tiling.pack_rgba_to_uint32(color_rgb, color_alpha)
+                out_color[out_index] = tiling.pack_rgba_to_uint32(display_color(color_rgb), color_alpha)
 
     return render_megakernel

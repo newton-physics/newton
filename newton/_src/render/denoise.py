@@ -10,7 +10,7 @@ import warp_optix as wo
 from warp_optix import native
 
 from ..utils.color import linear_to_srgb_wp, srgb_to_linear_wp
-from . import tiling
+from . import tiling, tone_map
 from .types import WorldRenderFlag
 
 _MAX_ROWS = 4096
@@ -40,6 +40,7 @@ def _prepare_inputs(
     offset: wp.int32,
     pixels_per_view: wp.int32,
     srgb: wp.bool,
+    aces: wp.bool,
     camera_transforms: wp.array[wp.transformf],
     world_indices: wp.array[wp.int32],
     miss_shape_index: wp.uint32,
@@ -66,6 +67,8 @@ def _prepare_inputs(
         radiance = _unpack_rgb(color[i])
         if srgb:
             radiance = srgb_to_linear_wp(radiance)
+        if aces:
+            radiance = tone_map.aces_inverse(radiance)
     base = _unpack_rgb(albedo[i])
     if srgb:
         base = srgb_to_linear_wp(base)
@@ -80,6 +83,7 @@ def _write_outputs(
     offset: wp.int32,
     pixels_per_view: wp.int32,
     srgb: wp.bool,
+    aces: wp.bool,
     world_indices: wp.array[wp.int32],
     miss_shape_index: wp.uint32,
     shape_index: wp.array[wp.uint32],
@@ -95,6 +99,8 @@ def _write_outputs(
     radiance = wp.vec3f(wp.max(d[0], 0.0), wp.max(d[1], 0.0), wp.max(d[2], 0.0))
     hdr_color[i] = radiance
     if out_color:
+        if aces:
+            radiance = tone_map.aces(radiance)
         if srgb:
             radiance = linear_to_srgb_wp(radiance)
         out_color[i] = tiling.pack_rgba_to_uint32(radiance, 1.0)
@@ -153,6 +159,7 @@ class Denoiser:
     def apply(
         self,
         srgb: bool,
+        aces: bool,
         camera_transforms: wp.array,
         world_indices: wp.array | None,
         miss_shape_index: int,
@@ -172,7 +179,7 @@ class Denoiser:
             wp.launch(
                 _prepare_inputs,
                 dim=chunk,
-                inputs=[offset, pixels_per_view, srgb, camera_transforms, world_indices, miss, shape_index],
+                inputs=[offset, pixels_per_view, srgb, aces, camera_transforms, world_indices, miss, shape_index],
                 outputs=[hdr_color, color, albedo, normal, self.color, self.albedo, self.normal],
                 device=self.device,
             )
@@ -196,7 +203,7 @@ class Denoiser:
             wp.launch(
                 _write_outputs,
                 dim=chunk,
-                inputs=[offset, pixels_per_view, srgb, world_indices, miss, shape_index, self.output],
+                inputs=[offset, pixels_per_view, srgb, aces, world_indices, miss, shape_index, self.output],
                 outputs=[hdr_color, out_color],
                 device=self.device,
             )
