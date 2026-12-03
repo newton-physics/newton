@@ -79,7 +79,8 @@ from .equality import (
 from .geometry import build_shape_layout, compile_layout_collision_masks
 from .joint_springs import finalize_springref, finalize_stiffness
 from .kernels import (
-    _limit_force_space_solref,
+    _force_space_solref,
+    _limit_force_space_scales,
     _sync_nacon_count,
     apply_mjc_body_f_kernel,
     apply_mjc_control_kernel,
@@ -11623,7 +11624,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 invw = float(self.mj_model.dof_invweight0[int(self.mj_model.jnt_dofadr[mjc_jnt])])
                 dmax = float(self.mj_model.jnt_solimp[mjc_jnt][1])
-                solref = _limit_force_space_solref(ke, kd, invw, dmax, refsafe, self._limit_timestep)
+                stiffness_scale, damping_scale = _limit_force_space_scales(invw, dmax)
+                solref = _force_space_solref(ke, kd, stiffness_scale, damping_scale, refsafe, self._limit_timestep)
                 jnt_solref[mjc_jnt] = (float(solref[0]), float(solref[1]))
 
             self.mj_model.jnt_solref[:] = jnt_solref
