@@ -360,7 +360,7 @@ buffers; using :meth:`JointSpaceResponse.refresh_from_solve` also requires acces
 to the selected solver's inertia operation. A device and actuator count alone
 cannot supply the model layout, solver handle, or owning actuator's index mappings.
 
-The setup portion of such a drive can implement the optional component hook:
+The setup portion of such a drive can override the component ``bind`` method:
 
 .. code-block:: python
 
@@ -369,20 +369,25 @@ The setup portion of such a drive can implement the optional component hook:
    from newton.actuators import DrivePD, JointSpaceResponse
 
    class ModelAwareDrive(DrivePD):
-       # One response per model, shared by every drive bound to it.
+       # Weak references to one response per model; the bound drives own it.
        _responses = weakref.WeakKeyDictionary()
 
        def bind(self, *, model, solver, actuator):
-           if model not in self._responses:
-               self._responses[model] = JointSpaceResponse(model)
-           self.response = self._responses[model]
+           ref = self._responses.get(model)
+           response = ref() if ref is not None else None
+           if response is None:
+               response = JointSpaceResponse(model)
+               self._responses[model] = weakref.ref(response)
+           self.response = response
            self.solver = solver
            self.dof_indices = actuator.indices
 
 ``bind`` runs once per :class:`Actuator`, and a builder may spread the joints of
 one articulation over several actuators. A resource meant to be shared across
-them therefore needs an owner outside the component instance, such as the
+them therefore needs a lookup outside the component instance, such as the
 per-model cache above; allocating it in each hook would duplicate it per actuator.
+The cache holds the response weakly because the response references its model:
+a strong entry would keep the model and its buffers alive for the whole process.
 
 The drive's force computation remains in ``compute``. Refreshing solver-dependent
 response data belongs in the simulation step when the solver's inertia is ready;
@@ -396,7 +401,7 @@ call :meth:`Actuator.bind` on each actuator, then allocate the state buffers:
 .. code-block:: python
 
    model = builder.finalize()
-   solver = newton.solvers.SolverXPBD(model)
+   solver = newton.solvers.SolverMuJoCo(model)
    for actuator in model.actuators:
        actuator.bind(model, solver)
    actuator_states = [actuator.state() for actuator in model.actuators]

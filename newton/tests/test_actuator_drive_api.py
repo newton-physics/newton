@@ -21,25 +21,40 @@ from newton.tests.unittest_utils import requires
 class TestActuatorDriveAPI(unittest.TestCase):
     """Verify the canonical actuator drive API."""
 
-    @requires("pxr.Usd")
     def test_schema_discovery_tracks_component_registration(self):
-        """Discover the same external component schemas that the USD parser consumes."""
+        """Report registered component schemas by kind as sorted tuple snapshots."""
+        kinds = actuators.ComponentKind
+        base_schemas = {"NewtonActuatorControlBaseAPI", "NewtonActuatorClampingBaseAPI"}
+        with patch.dict(_SCHEMA_REGISTRY):
+            before = actuators.get_actuator_schemas()
+            actuators.register_actuator_component("TestDiscoveryDriveAPI", actuators.DrivePD, kinds.DRIVE)
+            after = actuators.get_actuator_schemas()
+            drives = actuators.get_actuator_schemas(kind=kinds.DRIVE)
+            for schemas in (before, after, drives):
+                self.assertIsInstance(schemas, tuple)
+                self.assertEqual(list(schemas), sorted(schemas))
+            self.assertNotIn("TestDiscoveryDriveAPI", before)
+            self.assertIn("TestDiscoveryDriveAPI", after)
+            self.assertIn("TestDiscoveryDriveAPI", drives)
+            self.assertNotIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas(kind=kinds.CLAMPING))
+            # Base API schemas are not components: only the unfiltered query reports them.
+            self.assertLessEqual(base_schemas, set(after))
+            for kind in kinds:
+                self.assertFalse(base_schemas & set(actuators.get_actuator_schemas(kind=kind)))
+            with self.assertRaises(TypeError):
+                actuators.get_actuator_schemas(kind="drive")
+        self.assertNotIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
+
+    @requires("pxr.Usd")
+    def test_discovered_schema_is_parsed_from_usd(self):
+        """Parse a prim authored with a schema that discovery reports."""
         from pxr import Sdf, Usd
 
         with patch.dict(_SCHEMA_REGISTRY):
-            before = actuators.get_actuator_schemas()
             actuators.register_actuator_component(
                 "TestDiscoveryDriveAPI", actuators.DrivePD, actuators.ComponentKind.DRIVE
             )
-            self.assertNotIn("TestDiscoveryDriveAPI", before)
-            self.assertIn("NewtonActuatorControlBaseAPI", before)
             self.assertIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
-            self.assertIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas(kind=actuators.ComponentKind.DRIVE))
-            self.assertNotIn(
-                "TestDiscoveryDriveAPI", actuators.get_actuator_schemas(kind=actuators.ComponentKind.CLAMPING)
-            )
-            with self.assertRaises(TypeError):
-                actuators.get_actuator_schemas(kind="drive")
             stage = Usd.Stage.CreateInMemory()
             stage.DefinePrim("/Joint", "PhysicsRevoluteJoint")
             prim = stage.DefinePrim("/Actuator", "NewtonActuator")
@@ -49,7 +64,6 @@ class TestActuatorDriveAPI(unittest.TestCase):
             parsed = actuators.parse_actuator_prim(prim)
             self.assertIs(parsed.drive_class, actuators.DrivePD)
             self.assertEqual(parsed.drive_kwargs["kp"], 2.0)
-        self.assertNotIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
 
     def test_joint_space_response_public_method_type_hints(self):
         """Keep JointSpaceResponse's public methods fully annotated."""

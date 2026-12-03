@@ -5853,7 +5853,7 @@ class TestActuatorBuilder(unittest.TestCase):
     """ModelBuilder actuator construction — grouping, params, state, and index layouts."""
 
     def test_bind_components_to_model_and_solver(self):
-        """External components can use runtime resources before allocating state."""
+        """Bind external components to runtime resources before allocating state."""
 
         class BoundDrive(DrivePID):
             def bind(self, *, model, solver, actuator):

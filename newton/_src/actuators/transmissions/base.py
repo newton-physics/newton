@@ -84,9 +84,8 @@ class TransmissionBase:
 
         Called by :meth:`Actuator.bind() <newton.actuators.Actuator.bind>` after
         the solver is constructed and before actuator states are allocated. The
-        default does nothing. Override to retain runtime resources; write
-        parameter arrays in place rather than reassigning them, so views held by
-        the implicit effort mode stay valid. See :ref:`actuator-runtime-binding`.
+        default does nothing. Override to retain runtime resources. See
+        :ref:`actuator-runtime-binding`.
 
         Args:
             model: Model that owns the actuator.
