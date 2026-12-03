@@ -89,6 +89,7 @@ from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
+from ..utils.deprecation import deprecate_nonkeyword_arguments, warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -121,11 +122,13 @@ from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
 if TYPE_CHECKING:
     from pxr import Usd
 
-    from ..actuators.batteries.base import BatteryBase
     from ..actuators.clamping.base import ClampingBase
+    from ..actuators.command_interfaces.base import CommandInterfaceBase
     from ..actuators.drives.base import DriveBase
-    from ..actuators.input_processors.base import InputProcessorBase
     from ..actuators.motor_dc import MotorDC
+    from ..actuators.power_supplies.base import PowerSupplyBase
+    from ..actuators.sensors.base import ActuatorSensorBase
+    from ..actuators.transmissions.base import TransmissionBase
     from ..geometry.types import TetMesh
 
     UsdStage = Usd.Stage
@@ -162,6 +165,27 @@ def _convex_hull_interior_point(vertices: np.ndarray, indices: np.ndarray | None
     if not np.isfinite(total) or total <= 0.0:
         return mean
     return mean + (volumes[:, None] * tris.sum(axis=1)).sum(axis=0) / (4.0 * total)
+
+
+def _group_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Group the rows that hold equal values in every column.
+
+    Args:
+        *columns: One-dimensional arrays of equal length, one entry per row.
+
+    Returns:
+        The index of the first row of each group, shape [group_count], and the
+        group of each row, shape [row_count].
+    """
+    order = np.lexsort(columns)
+    starts_group = np.zeros(len(order), dtype=bool)
+    starts_group[:1] = True
+    for column in columns:
+        sorted_column = column[order]
+        starts_group[1:] |= sorted_column[1:] != sorted_column[:-1]
+    groups = np.empty(len(order), dtype=np.intp)
+    groups[order] = np.cumsum(starts_group) - 1
+    return order[starts_group], groups
 
 
 def _validate_opacity(value: Any, value_name: str) -> float:
@@ -217,12 +241,63 @@ def _broadcast_triangle_opacities(value: Any, triangle_count: int) -> np.ndarray
 
 _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
     "ModelBuilder.add_actuator(delay_steps=...) is deprecated in Newton 1.9; "
-    "use input_processors=[(InputProcessorDelay, {'delay_steps': ...})] instead."
+    "use command_interface=(CommandInterfaceDelay, {'delay_steps': ...}) instead."
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
-    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; use input_processor_args instead."
+    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; "
+    "use ModelBuilder.add_actuator(command_interface=(CommandInterfaceDelay, {'delay_steps': ...})) instead."
 )
+_ACTUATOR_ENTRY_DEPRECATION_MSG = (
+    "ModelBuilder.ActuatorEntry is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
+)
+_ACTUATOR_ENTRIES_DEPRECATION_MSG = (
+    "ModelBuilder.actuator_entries is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
+)
+
+
+def _joint_tuple(index: Any) -> tuple[int, ...]:
+    """Return an actuator's joint indices as a tuple: one index, or one per driven joint."""
+    if isinstance(index, (int, np.integer)):
+        return (int(index),)
+    return (int(index),) if np.ndim(index) == 0 else tuple(int(i) for i in index)
+
+
+def _entry_index(indices: tuple[int, ...]) -> int | tuple[int, ...]:
+    """Return an actuator's joint indices as stored in an ActuatorEntry: an int for a single joint."""
+    return indices[0] if len(indices) == 1 else indices
+
+
+def _all_int(values: list[Any]) -> bool:
+    """Return whether every entry is a Python int, i.e. each actuator drives one joint."""
+    return set(map(type, values)) <= {int}
+
+
+def _offset_entry_indices(values: list[Any], offset: int) -> list[int | tuple[int, ...]]:
+    """Return the joint indices of an ActuatorEntry shifted by *offset*."""
+    if _all_int(values):
+        return [value + offset for value in values]
+    return [_entry_index(tuple(i + offset for i in _joint_tuple(value))) for value in values]
+
+
+def _check_actuator_index_range(
+    name: str, values: list[Any], count: int, kind: str, actuator_indices: list[int]
+) -> None:
+    """Raise ValueError when an index of an ActuatorEntry lies outside ``[0, count)``."""
+    if not values:
+        return
+    flat = values if _all_int(values) else [i for value in values for i in _joint_tuple(value)]
+    if min(flat) >= 0 and max(flat) < count:
+        return
+    for k, row in enumerate(values):
+        for value in _joint_tuple(row):
+            if not 0 <= value < count:
+                actuator = actuator_indices[k] if k < len(actuator_indices) else k
+                raise ValueError(f"Actuator {actuator}: {name} {value} is out of range, the model has {count} {kind}")
+
+
 _ADD_MUSCLE_DEPRECATION_MSG = (
     "ModelBuilder.add_muscle() is deprecated in Newton 1.9 and will be removed in a future release. "
     "Legacy muscles ignore their parameters and are only evaluated by SolverSemiImplicit. "
@@ -898,6 +973,10 @@ class ModelBuilder:
             "tet_start": Model.AttributeFrequency.TETRAHEDRON,
             "tet_end": Model.AttributeFrequency.TETRAHEDRON,
         },
+        "point_set": {
+            "particle_start": Model.AttributeFrequency.PARTICLE,
+            "particle_end": Model.AttributeFrequency.PARTICLE,
+        },
     }
 
     # Lazy snapshots of a plain ModelBuilder's attribute names; see _base_builder_attributes().
@@ -994,20 +1073,23 @@ class ModelBuilder:
         )
 
     @dataclass
-    class BatteryEntry:
-        """Stores accumulated specs for the batteries of one battery class."""
+    class _PowerSupplyEntry:
+        """Stores accumulated specs for the power supplies of one power supply class."""
 
-        battery_class: type  # BatteryBase subclass (e.g. BatteryConstantResistance)
-        args: list[dict[str, Any]] = field(default_factory=list)  # Per-battery array params
-        actuators: list[list[int]] = field(default_factory=list)  # Per-battery actuators
-        world: list[int] = field(default_factory=list)  # Per-battery world
+        power_supply_class: type  # PowerSupplyBase subclass (e.g. PowerSupplyDCSource)
+        args: list[dict[str, Any]] = field(default_factory=list)  # Per-supply array params
+        actuators: list[list[int]] = field(default_factory=list)  # Per-supply actuators
+        world: list[int] = field(default_factory=list)  # Per-supply world
 
     @dataclass(init=False)
-    class ActuatorEntry:
+    class _ActuatorEntry:
         """Stores accumulated specs for one group of compatible composed actuators.
 
-        Each element in ``indices`` is a single DOF index.  The entry key is
-        ``(drive_class, input_processor_key, clamping_key, drive_shared_key, motor_key)``
+        Each element in ``indices`` and ``pos_indices`` is
+        the DOF index of the actuator's joint, or a tuple holding one DOF index
+        per driven joint when the actuator drives several.  The entry key is
+        ``(drive_class, command_interface_key, clamping_key, drive_shared_key, motor_key,
+        sensor_key, transmission_key, joint_count)``
         where shared params (e.g. ``model_path``, lookup tables) must
         be identical across all actuators in a group.  Per-actuator params
         such as delay step values may differ within a group.
@@ -1017,17 +1099,25 @@ class ModelBuilder:
         clamping_classes: tuple  # Tuple of Clamping subclass types (in order)
         clamping_shared_kwargs: tuple  # Tuple of dicts: shared kwargs per clamping class
         drive_shared_kwargs: dict  # Shared drive kwargs (e.g. model_path)
-        indices: list[int]  # Per-actuator DOF indices (joint_qd layout)
-        pos_indices: list[int]  # Per-actuator position indices (joint_q layout)
+        indices: list[int | tuple[int, ...]]  # Per-actuator DOF indices (joint_qd layout)
+        pos_indices: list[int | tuple[int, ...]]  # Per-actuator position indices (joint_q layout)
         drive_args: list[dict[str, Any]]  # Per-actuator drive array params
         clamping_args: list[list[dict[str, Any]]]  # Per-actuator per-clamping array params
-        input_processor_classes: tuple = ()  # Tuple of InputProcessorBase subclass types (in order)
-        input_processor_shared_kwargs: tuple = ()  # Tuple of dicts: shared kwargs per input processor class
-        input_processor_args: list[list[dict[str, Any]]] = field(default_factory=list)  # Per-actuator params
+        command_interface_class: type | None = None  # Command interface class (e.g. CommandInterfaceDelay), or None
+        command_interface_shared_kwargs: dict = field(default_factory=dict)  # Shared command interface kwargs
+        command_interface_args: list[dict[str, Any]] = field(
+            default_factory=list
+        )  # Per-actuator command interface params
         actuator_indices: list[int] = field(default_factory=list)  # Per-actuator rows of per-actuator arrays
         motor_class: type | None = None  # Motor class (e.g. MotorDC), or None
         motor_shared_kwargs: dict = field(default_factory=dict)  # Shared motor kwargs
         motor_args: list[dict[str, Any]] = field(default_factory=list)  # Per-actuator motor array params
+        sensor_class: type | None = None  # Sensor class (e.g. ActuatorSensorEncoder), or None
+        sensor_shared_kwargs: dict = field(default_factory=dict)  # Shared sensor kwargs
+        sensor_args: list[dict[str, Any]] = field(default_factory=list)  # Per-actuator sensor params
+        transmission_class: type | None = None  # Transmission class (e.g. TransmissionFixed), or None
+        transmission_shared_kwargs: dict = field(default_factory=dict)  # Shared transmission kwargs
+        transmission_args: list[dict[str, list]] = field(default_factory=list)  # Per-actuator per-joint params
 
         def __init__(
             self,
@@ -1035,107 +1125,149 @@ class ModelBuilder:
             clamping_classes: tuple,
             clamping_shared_kwargs: tuple,
             drive_shared_kwargs: dict,
-            indices: list[int],
-            pos_indices: list[int],
+            indices: list[int | tuple[int, ...]],
+            pos_indices: list[int | tuple[int, ...]],
             drive_args: list[dict[str, Any]],
             delay_args: list[dict[str, Any]] | object = _ACTUATOR_ENTRY_DELAY_ARGS_UNSET,
             clamping_args: list[list[dict[str, Any]]] | None = None,
             *,
-            input_processor_classes: tuple = (),
-            input_processor_shared_kwargs: tuple = (),
-            input_processor_args: list[list[dict[str, Any]]] | None = None,
+            command_interface_class: type | None = None,
+            command_interface_shared_kwargs: dict | None = None,
+            command_interface_args: list[dict[str, Any]] | None = None,
             actuator_indices: list[int] | None = None,
             motor_class: type | None = None,
             motor_shared_kwargs: dict | None = None,
             motor_args: list[dict[str, Any]] | None = None,
+            sensor_class: type | None = None,
+            sensor_shared_kwargs: dict | None = None,
+            sensor_args: list[dict[str, Any]] | None = None,
+            transmission_class: type | None = None,
+            transmission_shared_kwargs: dict | None = None,
+            transmission_args: list[dict[str, list]] | None = None,
+            _internal: bool = False,
         ):
             """Initialize an actuator entry.
 
             Args:
-                delay_args: Deprecated in Newton 1.9; pass an
-                    :class:`~newton.actuators.InputProcessorDelay` in
-                    *input_processor_classes* and its per-actuator params in
-                    *input_processor_args* instead.
+                delay_args: Deprecated in Newton 1.9; pass
+                    :class:`~newton.actuators.CommandInterfaceDelay` as
+                    *command_interface_class* and its per-actuator params in
+                    *command_interface_args* instead.
                 actuator_indices: Index of each actuator in per-actuator
                     arrays, as returned by :meth:`ModelBuilder.add_actuator`.
                     Entries built by hand without it get no per-actuator
                     arrays.
+                indices: One DOF index, or a tuple of one per driven joint,
+                    per actuator; *pos_indices* likewise.
+                sensor_args: Per-actuator sensor params; a joint parameter
+                    ``<name>`` of the sensor is stored as ``<name>_indices``
+                    and ``<name>_pos_indices``.
+                transmission_args: Per-actuator dicts of per-joint
+                    transmission params, one list of values per param.
+                _internal: Whether the builder creates the entry; any
+                    other caller gets a deprecation warning.
             """
+            if not _internal:
+                warn_deprecation(_ACTUATOR_ENTRY_DEPRECATION_MSG)
             self.drive_class = drive_class
             self.clamping_classes = clamping_classes
             self.clamping_shared_kwargs = clamping_shared_kwargs
             self.drive_shared_kwargs = drive_shared_kwargs
-            self.indices = indices
-            self.pos_indices = pos_indices
+            self.indices = [_entry_index(_joint_tuple(i)) for i in indices]
+            self.pos_indices = [_entry_index(_joint_tuple(i)) for i in pos_indices]
             self.drive_args = drive_args
             self.clamping_args = clamping_args if clamping_args is not None else []
-            self.input_processor_classes = input_processor_classes
-            self.input_processor_shared_kwargs = input_processor_shared_kwargs
-            self.input_processor_args = input_processor_args if input_processor_args is not None else []
+            self.command_interface_class = command_interface_class
+            self.command_interface_shared_kwargs = (
+                command_interface_shared_kwargs if command_interface_shared_kwargs is not None else {}
+            )
+            self.command_interface_args = command_interface_args if command_interface_args is not None else []
             self.actuator_indices = actuator_indices if actuator_indices is not None else []
             self.motor_class = motor_class
             self.motor_shared_kwargs = motor_shared_kwargs if motor_shared_kwargs is not None else {}
             self.motor_args = motor_args if motor_args is not None else []
+            self.transmission_class = transmission_class
+            self.transmission_shared_kwargs = (
+                transmission_shared_kwargs if transmission_shared_kwargs is not None else {}
+            )
+            self.transmission_args = transmission_args if transmission_args is not None else []
+            self.sensor_class = sensor_class
+            self.sensor_shared_kwargs = sensor_shared_kwargs if sensor_shared_kwargs is not None else {}
+            self.sensor_args = sensor_args if sensor_args is not None else []
             if delay_args is _ACTUATOR_ENTRY_DELAY_ARGS_UNSET:
                 return
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             if not delay_args:
                 return
-            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
+            if command_interface_class is not None:
+                raise TypeError("Specify only one of 'command_interface_class' and deprecated 'delay_args'.")
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
-            self.input_processor_classes = (InputProcessorDelay, *self.input_processor_classes)
-            self.input_processor_shared_kwargs = ({}, *self.input_processor_shared_kwargs)
-            others = self.input_processor_args or [[] for _ in delay_args]
-            self.input_processor_args = [[dict(delay), *rest] for delay, rest in zip(delay_args, others, strict=True)]
+            self.command_interface_class = CommandInterfaceDelay
+            self.command_interface_args = [dict(delay) for delay in delay_args]
 
         @property
         def delay_args(self) -> list[dict[str, Any]]:
-            """Deprecated alias for the delay entries of :attr:`input_processor_args`.
+            """Deprecated alias for :attr:`command_interface_args` when the command interface is a delay.
 
-            The returned list is a new list holding the per-actuator delay
-            dicts: changing a dict changes the entry, but appending to the
-            list does not. Assign a new list to replace the delay entries.
+            The returned list is the entry's :attr:`command_interface_args`; reading
+            it on an entry without a command interface makes the command interface an
+            :class:`~newton.actuators.CommandInterfaceDelay`, so appending to it adds
+            delays, as in Newton 1.8. A delay without entries means no delay.
+            Assign a new list to replace the delay entries, or an empty list
+            to remove the delay.
 
             .. deprecated:: 1.9
-                Use :attr:`input_processor_args` instead.
+                Use :attr:`command_interface_args` instead.
             """
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            slot = self._delay_slot()
-            if slot is None:
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
+
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
+            if self.command_interface_class is None:
+                self.command_interface_class = CommandInterfaceDelay
+            elif not issubclass(self.command_interface_class, CommandInterfaceDelay):
                 return []
-            return [per_actuator[slot] for per_actuator in self.input_processor_args]
+            return self.command_interface_args
 
         @delay_args.setter
         def delay_args(self, value: list[dict[str, Any]]) -> None:
-            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            value = [dict(delay) for delay in value]
-            if not self.input_processor_args:
-                self.input_processor_args = [[] for _ in value]
-            if len(value) != len(self.input_processor_args):
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
+            if self.command_interface_class is not None and not issubclass(
+                self.command_interface_class, CommandInterfaceDelay
+            ):
                 raise ValueError(
-                    f"delay_args has {len(value)} entries but the entry has {len(self.input_processor_args)} actuators"
+                    f"delay_args cannot replace the command interface {self.command_interface_class.__name__} of this entry"
                 )
-            slot = self._delay_slot()
-            if slot is None:
-                self.input_processor_classes = (InputProcessorDelay, *self.input_processor_classes)
-                self.input_processor_shared_kwargs = ({}, *self.input_processor_shared_kwargs)
-                self.input_processor_args = [
-                    [delay, *rest] for delay, rest in zip(value, self.input_processor_args, strict=True)
-                ]
+            if not value:
+                self.command_interface_class = None
+                self.command_interface_shared_kwargs = {}
+                self.command_interface_args = []
                 return
-            for per_actuator, delay in zip(self.input_processor_args, value, strict=True):
-                per_actuator[slot] = delay
+            if self.indices and len(value) != len(self.indices):
+                raise ValueError(f"delay_args has {len(value)} entries for {len(self.indices)} actuators")
+            if self.command_interface_class is None:
+                self.command_interface_class = CommandInterfaceDelay
+            self.command_interface_args = [dict(delay) for delay in value]
 
-        def _delay_slot(self) -> int | None:
-            """Return the position of the delay among the input processors, or ``None``."""
-            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
+    ActuatorEntry = _ActuatorEntry
 
-            for i, proc_class in enumerate(self.input_processor_classes):
-                if issubclass(proc_class, InputProcessorDelay):
-                    return i
-            return None
+    @property
+    def actuator_entries(self) -> dict[tuple, Any]:
+        """Deprecated actuator entries of the builder.
+
+        .. deprecated:: 1.9
+            Add actuators with :meth:`add_actuator` and read them from
+            :attr:`Model.actuators <newton.Model.actuators>` instead.
+        """
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        return self._actuator_entries
+
+    @actuator_entries.setter
+    def actuator_entries(self, value: dict[tuple, Any]) -> None:
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        self._actuator_entries = value
 
     @dataclass
     class BvhConfig:
@@ -1688,8 +1820,9 @@ class ModelBuilder:
               ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``
 
         For experimental deformable object types, use ``Model.AttributeFrequency.CURVE``,
-        ``SURFACE``, or ``VOLUME``. The strings ``"curve"``, ``"surface"``, and ``"volume"``
-        refer to custom frequencies, regardless of registration order.
+        ``SURFACE``, ``VOLUME``, or ``POINT_SET``. The strings ``"curve"``, ``"surface"``,
+        ``"volume"``, and ``"point_set"`` refer to custom frequencies, regardless of
+        registration order.
         Registration preserves the supplied value of this field.
 
         Special handling:
@@ -1704,14 +1837,14 @@ class ModelBuilder:
         default: Any = None
         """Default value for the attribute. If None, the default value is determined based on the dtype."""
 
-        update_flags: int | None = field(default=None, kw_only=True)
+        notify_flags: int | None = field(default=None, kw_only=True)
         """:class:`~newton.ModelFlags` announcing an edit of a model-assigned attribute in a finalized
         :class:`~newton.Model`, to pass to :meth:`~newton.solvers.SolverBase.notify_model_changed`, or
         ``None`` when no flag covers it, for example because solvers read the attribute only at
         construction. :attr:`ModelFlags.NONE <newton.ModelFlags.NONE>` declares that solvers read the
         attribute at every step. Only attributes assigned to :attr:`Model.AttributeAssignment.MODEL`
         declare it. Solvers set it for the custom attributes they register.
-        :meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>` returns it.
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns it.
 
         A redeclaration of the attribute without flags, for example from an imported asset, is
         compatible with the declared flags and keeps them; two different non-``None`` flags conflict."""
@@ -2670,7 +2803,8 @@ class ModelBuilder:
         # Applications may edit labels; the builder assigns worlds during construction
         # and cloning. Private [start, end) ranges locate simulation data in builder
         # arrays: rod-backed curves use bodies/joints, triangle surfaces use
-        # particles/triangles/edges, and tetrahedral volumes use particles/tets.
+        # particles/triangles/edges, tetrahedral volumes use particles/tets, and
+        # point sets use particles only.
         self.curve_label: list[str] = []
         """Labels of rod-backed deformable objects, aligned with :attr:`curve_world`.
 
@@ -2769,6 +2903,33 @@ class ModelBuilder:
         self._volume_tet_end: list[int] = []
         """Exclusive tetrahedron-range end of each deformable volume."""
 
+        self.point_set_label: list[str] = []
+        """Labels of particle-only deformable objects, aligned with :attr:`point_set_world`.
+
+        :meth:`add_particle_grid` records one point set per call, and
+        :meth:`add_particles` records one when it receives a ``label``.
+        USD imports record one entry per simulation ``Points`` prim.
+        See :ref:`deformable-objects` for builder-time identity updates.
+
+        .. experimental::
+
+           Builder-time deformable object identities may change without notice.
+        """
+        self.point_set_world: list[int] = []
+        """World index corresponding to each entry in :attr:`point_set_label`.
+
+        Assigned by the builder during construction and cloning. Do not edit this list;
+        use the world-assignment methods described in :ref:`deformable-objects`.
+
+        .. experimental::
+
+           Builder-time deformable object identities may change without notice.
+        """
+        self._point_set_particle_start: list[int] = []
+        """Inclusive particle-range start of each deformable point set."""
+        self._point_set_particle_end: list[int] = []
+        """Exclusive particle-range end of each deformable point set."""
+
         self.joint_dof_count: int = 0
         """Total joint DoF count propagated to :attr:`Model.joint_dof_count`."""
         self.joint_coord_count: int = 0
@@ -2839,12 +3000,10 @@ class ModelBuilder:
         self._placement_filled_attribute_keys: set[str] = set()
         """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
-        # Actuator entries (accumulated during add_actuator calls)
-        # Key is (drive_class, delay is not None, clamping_key, drive_shared_key) to group compatible actuators
-        self.actuator_entries: dict[tuple, ModelBuilder.ActuatorEntry] = {}
+        self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
         """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
-        self.battery_entries: dict[type, ModelBuilder.BatteryEntry] = {}
-        """Battery entry groups accumulated from :meth:`add_battery`, keyed by battery class."""
+        self._power_supply_entries: dict[type, ModelBuilder._PowerSupplyEntry] = {}
+        """Power supply entry groups accumulated from :meth:`add_power_supply`, keyed by power supply class."""
 
         # Equality constraints are canonical MuJoCo custom attributes and must be available
         # independently of SolverMuJoCo. Lazy import avoids a module-level solver dependency.
@@ -2989,18 +3148,18 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
-            # A declaration without update flags is compatible with any flags.
+            # A declaration without notify flags is compatible with any flags.
             and (
-                existing.update_flags is None
-                or incoming.update_flags is None
-                or existing.update_flags == incoming.update_flags
+                existing.notify_flags is None
+                or incoming.notify_flags is None
+                or existing.notify_flags == incoming.notify_flags
             )
         )
 
-    def _adopt_custom_attribute_update_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
-        """Keep the update flags of a matching redeclaration when ``existing`` declares none."""
-        if existing.update_flags is None and incoming.update_flags is not None:
-            existing.update_flags = incoming.update_flags
+    def _adopt_custom_attribute_notify_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
+        """Keep the notify flags of a matching redeclaration when ``existing`` declares none."""
+        if existing.notify_flags is None and incoming.notify_flags is not None:
+            existing.notify_flags = incoming.notify_flags
             self._custom_schema_epoch += 1
 
     @staticmethod
@@ -3029,7 +3188,7 @@ class ModelBuilder:
             ValueError: If the attribute key already exists with incompatible specification,
                 if the attribute uses a custom string frequency that hasn't been registered,
                 if the attribute uses a contact frequency (reserved for solver observables),
-                if it declares ``update_flags`` without being assigned to the model,
+                if it declares ``notify_flags`` without being assigned to the model,
                 or if ``usd_attribute_name`` is ``"*"`` without a ``usd_value_transformer``.
 
         Example:
@@ -3063,15 +3222,15 @@ class ModelBuilder:
             raise ValueError(
                 "Contact frequencies are only supported by SolverBase.Observables, not builder custom attributes."
             )
-        if attribute.update_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
-            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare update flags")
+        if attribute.notify_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
+            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare notify flags")
         key = attribute.key
 
         existing = self.custom_attributes.get(key)
         if existing:
             if not self._custom_attribute_specs_match(existing, attribute):
                 raise ValueError(f"Custom attribute '{key}' already exists with incompatible spec")
-            self._adopt_custom_attribute_update_flags(existing, attribute)
+            self._adopt_custom_attribute_notify_flags(existing, attribute)
             self._index_custom_world_reference_attribute(existing)
             return
 
@@ -3666,20 +3825,23 @@ class ModelBuilder:
     def add_actuator(
         self,
         drive_class: type[DriveBase] | None = None,
-        index: int | None = None,
+        index: int | Sequence[int] | None = None,
         clamping: list[tuple[type[ClampingBase], dict[str, Any]]] | None = None,
         delay_steps: int | None = None,
-        pos_index: int | None = None,
+        pos_index: int | Sequence[int] | None = None,
         *,
-        input_processors: list[tuple[type[InputProcessorBase], dict[str, Any]]] | None = None,
+        command_interface: tuple[type[CommandInterfaceBase], dict[str, Any]] | None = None,
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
+        sensor: tuple[type[ActuatorSensorBase], dict[str, Any]] | None = None,
+        transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> int:
-        """Add an external actuator for a single DOF.
+        """Add an external actuator.
 
         External actuators apply forces computed outside the physics engine.
-        Multiple calls with the same *drive_class*, *clamping*, input
-        processor and *motor* types, and identical shared parameters are
+        Multiple calls with the same *drive_class*, *clamping*, *command_interface*,
+        *motor*, *sensor* and *transmission* types, the same number of driven
+        joints, and identical shared parameters are
         accumulated into one
         :class:`~newton.actuators.Actuator` instance during
         :meth:`finalize <ModelBuilder.finalize>`.  Per-actuator parameters,
@@ -3687,61 +3849,142 @@ class ModelBuilder:
 
         Args:
             drive_class: Drive class (e.g. :class:`~newton.actuators.DrivePD`).
-            index: DOF index into ``joint_qd``-shaped arrays (velocities,
-                velocity targets, feedforward, forces).
+            index: DOF index of the driven joint into ``joint_qd``-shaped
+                arrays (velocities; also velocity targets and feedforward with
+                the default transmission, and forces), or a sequence with one DOF per driven joint. With more
+                than one, a *transmission* other than
+                :class:`~newton.actuators.TransmissionDirect` must map them
+                onto one actuator coordinate.
             clamping: Optional list of ``(ClampingClass, kwargs)`` tuples applied
                 post-drive. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
                 Clamps must accept the drive output space. DUTY clamps run
                 before the motor; EFFORT clamps require an actuator without a motor.
             delay_steps: Deprecated in Newton 1.9; use
-                ``input_processors=[(InputProcessorDelay, {"delay_steps": ...})]`` instead.
-            pos_index: DOF index into ``joint_q``-shaped arrays (positions,
-                position targets). Defaults to *index*. Differs from
+                ``command_interface=(CommandInterfaceDelay, {"delay_steps": ...})`` instead.
+            pos_index: DOF index into ``joint_q``-shaped arrays (positions;
+                also position targets with the default transmission). Defaults
+                to *index*. Differs from
                 *index* for floating-base or ball-joint articulations
-                where ``joint_q`` and ``joint_qd`` have different layouts.
-            input_processors: Optional list of ``(InputProcessorClass, kwargs)``
-                tuples applied in order before the drive. E.g.
-                ``[(InputProcessorDelay, {"delay_steps": 3})]``. Parameters listed in the
-                class's :attr:`~newton.actuators.InputProcessorBase.JOINT_PARAMS`
-                take a joint index or a joint label; ``None`` selects the
-                actuated joint.
+                where ``joint_q`` and ``joint_qd`` have different layouts. Takes
+                one index per driven joint, like *index*.
+            command_interface: Optional ``(CommandInterfaceClass, kwargs)`` tuple that
+                transforms the targets and feedforward before the drive.
+                E.g. ``(CommandInterfaceDelay, {"delay_steps": 3})``.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
-                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "vin": 12.0})``.
-            **kwargs: Per-DOF drive parameters (e.g. ``kp``, ``kd``).
+                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
+            sensor: Optional ``(ActuatorSensorClass, kwargs)`` tuple that measures
+                the joint positions before the *transmission* maps them, e.g.
+                ``(ActuatorSensorEncoder, {"output_joint": "backlash"})`` behind a
+                backlash joint. Parameters listed in the class's
+                :attr:`~newton.actuators.ActuatorSensorBase.JOINT_PARAMS` take a joint
+                index or a joint label.
+            transmission: Optional ``(TransmissionClass, kwargs)`` tuple that
+                maps the joints of *index* onto one actuator coordinate, and
+                the actuator effort back onto them. Its
+                parameters, except its ``SHARED_PARAMS``, take one value per
+                driven joint or one for all of them. E.g.
+                ``(TransmissionFixed, {"gear": [0.5, 0.5]})`` for a gripper.
+                With a transmission other than
+                :class:`~newton.actuators.TransmissionDirect`, the targets and
+                feedforward are per actuator, in
+                ``Control.actuator_target_pos``, ``actuator_target_vel`` and
+                ``actuator_feedforward``, which :meth:`finalize` registers;
+                drive gains, targets and clamp limits are then in actuator
+                units.
+            **kwargs: Per-actuator drive parameters (e.g. ``kp``, ``kd``).
 
         Returns:
             The index of the actuator in per-actuator arrays, e.g. for
-            :meth:`add_battery`.
+            :meth:`add_power_supply`.
 
         Raises:
-            ValueError: *index* belongs to another world than the current
-                one, a joint parameter of an input
-                processor does not identify a single-DOF joint of the current
-                world or a global joint, of the same type as the actuated joint,
-                or the
-                drive and clamps do not match the modeling path: DUTY with
-                a motor, EFFORT without one.
+            ValueError: *index* is empty; a DOF of *index*, or a coordinate of *pos_index*, belongs to another world than
+                the current one; the sensor or transmission gets an unknown
+                parameter; *index* names
+                several joints without a transmission other than
+                :class:`~newton.actuators.TransmissionDirect`; *pos_index*
+                or a transmission parameter does not have one
+                value per driven joint; a joint parameter of the sensor
+                does not name a single-DOF joint of the current
+                world or a global joint, of the type of the first joint of
+                *index*; or the drive and clamps do not match the modeling
+                path: DUTY with a motor, EFFORT without one.
         """
         if drive_class is None:
             raise TypeError("add_actuator() requires 'drive_class'")
 
         if index is None:
             raise TypeError("add_actuator() missing required argument: 'index'")
-        if 0 <= index < self.joint_dof_count:
-            dof_world = self.joint_world[bisect_right(self.joint_qd_start, index) - 1]
-            if dof_world not in (-1, self.current_world):
+        input_dofs = _joint_tuple(index)
+        if not input_dofs:
+            raise ValueError("add_actuator: index needs at least one DOF")
+        if pos_index is None:
+            input_pos = input_dofs
+        else:
+            input_pos = _joint_tuple(pos_index)
+            if len(input_pos) != len(input_dofs):
                 raise ValueError(
-                    f"add_actuator: DOF index {index} belongs to world {dof_world}, "
-                    f"but the actuator is added to world {self.current_world}"
+                    f"add_actuator: pos_index has {len(input_pos)} indices for {len(input_dofs)} joint(s) of index"
                 )
+        for dof in input_dofs:
+            if 0 <= dof < self.joint_dof_count:
+                dof_world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
+                if dof_world not in (-1, self.current_world):
+                    raise ValueError(
+                        f"add_actuator: DOF index {dof} belongs to world {dof_world}, "
+                        f"but the actuator is added to world {self.current_world}"
+                    )
+        for coord in input_pos if pos_index is not None else ():
+            if 0 <= coord < self.joint_coord_count:
+                coord_world = self.joint_world[bisect_right(self.joint_q_start, coord) - 1]
+                if coord_world not in (-1, self.current_world):
+                    raise ValueError(
+                        f"add_actuator: position index {coord} belongs to world {coord_world}, "
+                        f"but the actuator is added to world {self.current_world}"
+                    )
+        from ..actuators.transmissions.transmission_direct import TransmissionDirect  # noqa: PLC0415
+
+        if len(input_dofs) > 1 and (transmission is None or issubclass(transmission[0], TransmissionDirect)):
+            raise ValueError(
+                f"add_actuator: index has {len(input_dofs)} joints; add a transmission that maps them onto one "
+                "actuator coordinate, e.g. TransmissionFixed"
+            )
+
+        def _resolve_transmission(component: tuple[type, dict[str, Any]] | None, count: int):
+            """Split a transmission spec into its class, shared params and per-joint params."""
+            if component is None:
+                return None, {}, {}
+            component_class, component_kwargs = component
+            resolved = component_class.resolve_arguments(component_kwargs)
+            unrecognized = set(component_kwargs) - set(resolved)
+            if unrecognized:
+                raise ValueError(
+                    f"add_actuator: {component_class.__name__} got unknown parameter(s): "
+                    f"{', '.join(sorted(unrecognized))}"
+                )
+            shared_names = getattr(component_class, "SHARED_PARAMS", set())
+            shared, per_joint = {}, {}
+            for name, value in resolved.items():
+                if name in shared_names:
+                    shared[name] = value
+                    continue
+                values = [value] * count if np.ndim(value) == 0 else list(value)
+                if len(values) != count:
+                    raise ValueError(
+                        f"add_actuator: {component_class.__name__} '{name}' has {len(values)} value(s) "
+                        f"for {count} joint(s)"
+                    )
+                per_joint[name] = values
+            return component_class, shared, per_joint
 
         clamping = clamping or []
-        input_processors = list(input_processors or [])
         if delay_steps is not None:
-            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
+            if command_interface is not None:
+                raise TypeError("add_actuator: specify only one of 'command_interface' and deprecated 'delay_steps'")
             warnings.warn(_ACTUATOR_DELAY_STEPS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            input_processors.insert(0, (InputProcessorDelay, {"delay_steps": delay_steps}))
+            command_interface = (CommandInterfaceDelay, {"delay_steps": delay_steps})
 
         # --- Resolve drive kwargs and separate shared from per-DOF ---
         resolved_drive = drive_class.resolve_arguments(kwargs)
@@ -3771,35 +4014,22 @@ class ModelBuilder:
 
         clamping_shared_kwargs = tuple(clamping_shared_list)
 
-        # --- Resolve per-input-processor kwargs and separate shared from per-DOF ---
-        input_processor_classes = tuple(pc for pc, _ in input_processors)
-        input_processor_shared_list = []
-        input_processor_array_params_list = []
-        for proc_class, proc_kwargs in input_processors:
-            resolved_proc = proc_class.resolve_arguments(proc_kwargs)
-            for name in proc_class.JOINT_PARAMS:
-                joint = resolved_proc.pop(name)
-                if joint is None:
-                    resolved_proc[f"{name}_indices"] = index
-                    resolved_proc[f"{name}_pos_indices"] = pos_index if pos_index is not None else index
-                    continue
-                joint = self._resolve_actuator_joint(joint, proc_class.__name__, name, world=self.current_world)
-                if index < self.joint_dof_count:
-                    actuated = bisect_right(self.joint_qd_start, index) - 1
-                    if self.joint_type[joint] != self.joint_type[actuated]:
-                        raise ValueError(
-                            f"{proc_class.__name__}: '{name}' joint '{self.joint_label[joint]}' must have the type "
-                            f"of the actuated joint '{self.joint_label[actuated]}'"
-                        )
-                resolved_proc[f"{name}_indices"] = self.joint_qd_start[joint]
-                resolved_proc[f"{name}_pos_indices"] = self.joint_q_start[joint]
-            proc_shared_names = getattr(proc_class, "SHARED_PARAMS", set())
-            proc_shared = {k: resolved_proc[k] for k in proc_shared_names if k in resolved_proc}
-            proc_array = {k: v for k, v in resolved_proc.items() if k not in proc_shared_names}
-            input_processor_shared_list.append(proc_shared)
-            input_processor_array_params_list.append(proc_array)
-
-        input_processor_shared_kwargs = tuple(input_processor_shared_list)
+        # --- Resolve command interface kwargs and separate shared from per-DOF ---
+        command_interface_class = None
+        command_interface_shared = {}
+        command_interface_array_params = {}
+        if command_interface is not None:
+            command_interface_class, command_interface_kwargs = command_interface
+            resolved_command_interface = command_interface_class.resolve_arguments(command_interface_kwargs)
+            command_interface_shared_names = getattr(command_interface_class, "SHARED_PARAMS", set())
+            command_interface_shared = {
+                k: resolved_command_interface[k]
+                for k in command_interface_shared_names
+                if k in resolved_command_interface
+            }
+            command_interface_array_params = {
+                k: v for k, v in resolved_command_interface.items() if k not in command_interface_shared_names
+            }
 
         # --- Resolve motor kwargs and separate shared from per-DOF ---
         motor_class = None
@@ -3819,6 +4049,40 @@ class ModelBuilder:
             motor_shared_names = getattr(motor_class, "SHARED_PARAMS", set())
             motor_shared = {k: resolved_motor[k] for k in motor_shared_names if k in resolved_motor}
             motor_array_params = {k: v for k, v in resolved_motor.items() if k not in motor_shared_names}
+        # --- Resolve sensor kwargs into shared and per-actuator params ---
+        sensor_class = None
+        sensor_shared = {}
+        sensor_array_params = {}
+        if sensor is not None:
+            sensor_class, sensor_kwargs = sensor
+            resolved_sensor = sensor_class.resolve_arguments(sensor_kwargs)
+            unrecognized = set(sensor_kwargs) - set(resolved_sensor)
+            if unrecognized:
+                raise ValueError(
+                    f"add_actuator: {sensor_class.__name__} got unknown parameter(s): {', '.join(sorted(unrecognized))}"
+                )
+            for name in sensor_class.JOINT_PARAMS:
+                joint = resolved_sensor.pop(name, None)
+                if joint is None:
+                    raise ValueError(f"{sensor_class.__name__}: '{name}' requires a joint index or label")
+                joint = self._resolve_actuator_joint(joint, sensor_class.__name__, name, world=self.current_world)
+                if input_dofs[0] < self.joint_dof_count:
+                    actuated = bisect_right(self.joint_qd_start, input_dofs[0]) - 1
+                    if self.joint_type[joint] != self.joint_type[actuated]:
+                        raise ValueError(
+                            f"{sensor_class.__name__}: '{name}' joint '{self.joint_label[joint]}' must have the type "
+                            f"of the actuated joint '{self.joint_label[actuated]}'"
+                        )
+                resolved_sensor[f"{name}_indices"] = self.joint_qd_start[joint]
+                resolved_sensor[f"{name}_pos_indices"] = self.joint_q_start[joint]
+            sensor_shared_names = getattr(sensor_class, "SHARED_PARAMS", set())
+            sensor_shared = {k: resolved_sensor[k] for k in sensor_shared_names if k in resolved_sensor}
+            sensor_array_params = {k: v for k, v in resolved_sensor.items() if k not in sensor_shared_names}
+        # --- Resolve transmission kwargs into shared and per-joint params ---
+        transmission_class, transmission_shared, transmission_joint_params = _resolve_transmission(
+            transmission, len(input_dofs)
+        )
+
         from ..actuators.space import _validate_spaces  # noqa: PLC0415
 
         _validate_spaces(
@@ -3828,9 +4092,10 @@ class ModelBuilder:
         )
 
         # --- Build entry key: identifies a group of compatible actuators ---
-        # Groups differ when drive class, input processor types/shared-params,
-        # clamping types/shared-params, drive shared params, or motor
-        # type/shared-params differ.
+        # Groups differ when drive class, command interface type/shared-params,
+        # clamping types/shared-params, drive shared params, motor
+        # type/shared-params, sensor type/shared-params, transmission
+        # type/shared-params or the number of driven joints differ.
         def _make_hashable(v: Any) -> Any:
             if isinstance(v, list):
                 return tuple(v)
@@ -3841,16 +4106,30 @@ class ModelBuilder:
             (cc, tuple(sorted((k, _make_hashable(v)) for k, v in shared.items())))
             for cc, shared in zip(clamping_classes, clamping_shared_list, strict=True)
         )
-        input_processor_key = tuple(
-            (pc, tuple(sorted((k, _make_hashable(v)) for k, v in shared.items())))
-            for pc, shared in zip(input_processor_classes, input_processor_shared_list, strict=True)
+        command_interface_key = (
+            command_interface_class,
+            tuple(sorted((k, _make_hashable(v)) for k, v in command_interface_shared.items())),
         )
         motor_key = (motor_class, tuple(sorted((k, _make_hashable(v)) for k, v in motor_shared.items())))
-        entry_key = (drive_class, input_processor_key, clamping_key, drive_shared_key, motor_key)
+        sensor_key = (sensor_class, tuple(sorted((k, _make_hashable(v)) for k, v in sensor_shared.items())))
+        transmission_key = (
+            transmission_class,
+            tuple(sorted((k, _make_hashable(v)) for k, v in transmission_shared.items())),
+        )
+        entry_key = (
+            drive_class,
+            command_interface_key,
+            clamping_key,
+            drive_shared_key,
+            motor_key,
+            sensor_key,
+            transmission_key,
+            len(input_dofs),
+        )
 
-        entry = self.actuator_entries.setdefault(
+        entry = self._actuator_entries.setdefault(
             entry_key,
-            ModelBuilder.ActuatorEntry(
+            ModelBuilder._ActuatorEntry(
                 drive_class=drive_class,
                 clamping_classes=clamping_classes,
                 clamping_shared_kwargs=clamping_shared_kwargs,
@@ -3859,85 +4138,103 @@ class ModelBuilder:
                 pos_indices=[],
                 drive_args=[],
                 clamping_args=[],
-                input_processor_classes=input_processor_classes,
-                input_processor_shared_kwargs=input_processor_shared_kwargs,
-                input_processor_args=[],
+                command_interface_class=command_interface_class,
+                command_interface_shared_kwargs=command_interface_shared,
                 motor_class=motor_class,
                 motor_shared_kwargs=motor_shared,
+                transmission_class=transmission_class,
+                transmission_shared_kwargs=transmission_shared,
+                sensor_class=sensor_class,
+                sensor_shared_kwargs=sensor_shared,
+                _internal=True,
             ),
         )
 
         actuator = self.actuator_count
         self.actuator_count += 1
-        entry.indices.append(index)
-        entry.pos_indices.append(pos_index if pos_index is not None else index)
+        entry.indices.append(_entry_index(input_dofs))
+        entry.pos_indices.append(_entry_index(input_pos))
         entry.drive_args.append(drive_array_params)
         entry.clamping_args.append(clamping_array_params_list)
-        entry.input_processor_args.append(input_processor_array_params_list)
+        if command_interface_class is not None:
+            entry.command_interface_args.append(command_interface_array_params)
         entry.actuator_indices.append(actuator)
         if motor_class is not None:
             entry.motor_args.append(motor_array_params)
+        if sensor_class is not None:
+            entry.sensor_args.append(sensor_array_params)
+        if transmission_class is not None:
+            entry.transmission_args.append(transmission_joint_params)
         return actuator
 
-    def add_battery(self, battery_class: type[BatteryBase], actuators: Sequence[int], **kwargs: Any) -> None:
-        """Add a battery shared by several actuators of the current world.
+    def add_power_supply(
+        self, power_supply_class: type[PowerSupplyBase], actuators: Sequence[int], **kwargs: Any
+    ) -> None:
+        """Add a power supply shared by several actuators of the current world.
 
-        Multiple calls with the same *battery_class* are accumulated into one
-        :class:`~newton.actuators.BatteryBase` instance during
-        :meth:`finalize <ModelBuilder.finalize>`.  Per-battery parameters,
+        Multiple calls with the same *power_supply_class* are accumulated into one
+        :class:`~newton.actuators.PowerSupplyBase` instance during
+        :meth:`finalize <ModelBuilder.finalize>`.  Per-supply parameters,
         such as the nominal voltage, may differ within the same group.
+        :meth:`finalize <ModelBuilder.finalize>` stacks the parameters of the
+        group with the class's
+        :meth:`~newton.actuators.PowerSupplyBase.stack` class method.
 
         Args:
-            battery_class: Battery class (e.g. :class:`~newton.actuators.BatteryConstantResistance`).
+            power_supply_class: Power supply class (e.g. :class:`~newton.actuators.PowerSupplyDCSource`).
             actuators: Actuator indices returned by :meth:`add_actuator`. At
                 least one is required, and each must belong to the current
-                world and have a motor that draws from a battery (e.g.
-                :class:`~newton.actuators.MotorDC` with ``supply_from_battery=True``).
-            **kwargs: Per-battery parameters (e.g. ``nominal_voltage``, ``resistance``).
+                world and have a motor that draws from a power supply (e.g.
+                :class:`~newton.actuators.MotorDC` with ``use_power_supply=True``).
+            **kwargs: Per-supply parameters (e.g. ``nominal_voltage``, ``resistance``).
 
         Raises:
             ValueError: *actuators* is empty or lists an actuator twice, an
                 actuator does not exist, belongs to another world, does not
-                draw from a battery or already has a battery, or a battery
+                draw from a power supply or already has a power supply, or a power supply
                 parameter is invalid.
         """
-        args = battery_class.resolve_arguments(kwargs)
+        args = power_supply_class.resolve_arguments(kwargs)
         actuators = [int(actuator) for actuator in actuators]
         if not actuators:
-            raise ValueError("add_battery: at least one actuator is required")
+            raise ValueError("add_power_supply: at least one actuator is required")
         if len(set(actuators)) != len(actuators):
-            raise ValueError("add_battery: an actuator is listed more than once")
-        with_battery = self._actuators_with_battery()
+            raise ValueError("add_power_supply: an actuator is listed more than once")
+        with_power_supply = self._actuators_with_power_supply()
         rows = {
             row: (dof, entry.motor_args[i] if entry.motor_args else {})
-            for entry in self.actuator_entries.values()
-            for i, (row, dof) in enumerate(zip(entry.actuator_indices, entry.indices, strict=False))
+            for entry in self._actuator_entries.values()
+            for i, (row, (dof, *_)) in enumerate(
+                zip(entry.actuator_indices, map(_joint_tuple, entry.indices), strict=False)
+            )
         }
         for actuator in actuators:
             if not 0 <= actuator < self.actuator_count:
-                raise ValueError(f"add_battery: actuator {actuator} does not exist")
+                raise ValueError(f"add_power_supply: actuator {actuator} does not exist")
             dof, motor_args = rows.get(actuator, (None, {}))
             if dof is not None:
                 world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
                 if world != self.current_world:
-                    raise ValueError(f"add_battery: actuator {actuator} belongs to world {world}")
-            if not motor_args.get("supply_from_battery"):
+                    raise ValueError(f"add_power_supply: actuator {actuator} belongs to world {world}")
+            if not motor_args.get("use_power_supply"):
                 raise ValueError(
-                    f"add_battery: actuator {actuator} does not draw from a battery; "
-                    "add it with a motor with supply_from_battery=True"
+                    f"add_power_supply: actuator {actuator} does not draw from a power supply; "
+                    "add it with a motor with use_power_supply=True"
                 )
-            if actuator in with_battery:
-                raise ValueError(f"add_battery: actuator {actuator} already draws from a battery")
-        entry = self.battery_entries.setdefault(battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class))
+            if actuator in with_power_supply:
+                raise ValueError(f"add_power_supply: actuator {actuator} already draws from a power supply")
+        entry = self._power_supply_entries.setdefault(
+            power_supply_class, ModelBuilder._PowerSupplyEntry(power_supply_class=power_supply_class)
+        )
         entry.args.append(args)
         entry.actuators.append(actuators)
         entry.world.append(self.current_world)
 
-    def _actuators_with_battery(self) -> set[int]:
-        """Return the actuators that draw from a battery added with :meth:`add_battery`."""
+    def _actuators_with_power_supply(self) -> set[int]:
+        """Return the actuators that draw from a power supply added with :meth:`add_power_supply`."""
         return {
             actuator
-            for entry in self.battery_entries.values()
+            for entry in self._power_supply_entries.values()
             for actuators in entry.actuators
             for actuator in actuators
         }
@@ -4014,6 +4311,23 @@ class ModelBuilder:
                 result[key] = wp.array(values, dtype=wp.float32, device=device, requires_grad=requires_grad)
 
         return result
+
+    @staticmethod
+    def _stack_joint_args_to_array(
+        values: list[list[float]], device: Devicelike, requires_grad: bool
+    ) -> wp.array2d[float]:
+        """Stack one list of per-joint values per actuator into a ``(joints, N)`` float array."""
+        return wp.array(
+            np.asarray(values, dtype=np.float32).T.copy(), dtype=wp.float32, device=device, requires_grad=requires_grad
+        )
+
+    @staticmethod
+    def _build_joint_index_array(indices: list[int | tuple[int, ...]], device: Devicelike) -> wp.array2d[wp.uint32]:
+        """Build a ``(joints, N)`` warp index array from the DOF indices of each actuator."""
+        if _all_int(indices):
+            return wp.array(np.asarray(indices, dtype=np.uint32).reshape(1, -1), device=device)
+        rows = [_joint_tuple(i) for i in indices]
+        return wp.array(np.asarray(rows, dtype=np.uint32).reshape(len(rows), -1).T.copy(), device=device)
 
     @staticmethod
     def _build_index_array(indices: list[int], device: Devicelike) -> wp.array[wp.uint32]:
@@ -4794,17 +5108,17 @@ class ModelBuilder:
         self.joint_constraint_count += copy_count * counts["joint_constraint"]
 
         custom_attributes = self._prepare_builder_custom_attributes(builder)
-        has_actuators = bool(builder.actuator_entries)
-        has_batteries = bool(builder.battery_entries)
-        # Transformers can observe actuators and batteries merged by earlier copies.
-        needs_ordered_merge = (has_actuators or has_batteries) and any(
+        has_actuators = bool(builder._actuator_entries)
+        has_power_supplies = bool(builder._power_supply_entries)
+        # Transformers can observe actuators and power supplies merged by earlier copies.
+        needs_ordered_merge = (has_actuators or has_power_supplies) and any(
             attr.values and attr.reference_value_transformer is not None for attr in custom_attributes.values()
         )
         if copy_count > 1 and not needs_ordered_merge:
             self._merge_builder_custom_attributes_copies(
                 builder, counts, starts, worlds, label_prefixes, custom_attributes
             )
-            if has_actuators or has_batteries:
+            if has_actuators or has_power_supplies:
                 actuator_starts = starts("actuator").tolist()
                 joint_dof_starts_list = joint_dof_starts.tolist()
                 joint_coord_starts_list = joint_coord_starts.tolist()
@@ -4817,8 +5131,8 @@ class ModelBuilder:
                             joint_coord_starts_list[copy_index],
                             act_offset,
                         )
-                    if has_batteries:
-                        self._merge_builder_batteries(builder, act_offset, world)
+                    if has_power_supplies:
+                        self._merge_builder_power_supplies(builder, act_offset, world)
         else:
             kinds = tuple(counts)
             offset_rows = np.stack([starts(kind) for kind in kinds], axis=1).tolist()
@@ -4834,8 +5148,8 @@ class ModelBuilder:
                         int(joint_coord_starts[copy_index]),
                         entity_offsets["actuator"],
                     )
-                if has_batteries:
-                    self._merge_builder_batteries(builder, entity_offsets["actuator"], world)
+                if has_power_supplies:
+                    self._merge_builder_power_supplies(builder, entity_offsets["actuator"], world)
         self.actuator_count += copy_count * counts["actuator"]
 
         self._placement_filled_attribute_keys |= builder._placement_filled_attribute_keys
@@ -5043,7 +5357,7 @@ class ModelBuilder:
             if merged is not None:
                 if not self._custom_attribute_specs_match(merged, attr):
                     raise ValueError(f"Custom attribute '{full_key}' already exists with incompatible spec")
-                self._adopt_custom_attribute_update_flags(merged, attr)
+                self._adopt_custom_attribute_notify_flags(merged, attr)
                 if not self._custom_attribute_defaults_match(merged.default, attr.default):
                     raise ValueError(
                         f"Custom attribute '{full_key}' default mismatch when merging builders: "
@@ -5263,6 +5577,14 @@ class ModelBuilder:
         self._volume_particle_end.append(particle_range[1])
         self._volume_tet_start.append(tet_range[0])
         self._volume_tet_end.append(tet_range[1])
+
+    def _record_point_set_deformable_object(self, label: str | None, particle_range: tuple[int, int]) -> None:
+        """Register a point set as an addressable, world-tagged deformable object."""
+        label = label or f"point_set_{len(self.point_set_label)}"
+        self.point_set_label.append(label)
+        self.point_set_world.append(self.current_world)
+        self._point_set_particle_start.append(particle_range[0])
+        self._point_set_particle_end.append(particle_range[1])
 
     # region importers
     def add_urdf(
@@ -6819,10 +7141,10 @@ class ModelBuilder:
         for key, finalizer in builder._custom_attribute_model_finalizers.items():
             self._add_custom_attribute_model_finalizer(key, finalizer)
 
-    def _merge_builder_batteries(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
-        for battery_class, sub_entry in builder.battery_entries.items():
-            entry = self.battery_entries.setdefault(
-                battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class)
+    def _merge_builder_power_supplies(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
+        for power_supply_class, sub_entry in builder._power_supply_entries.items():
+            entry = self._power_supply_entries.setdefault(
+                power_supply_class, ModelBuilder._PowerSupplyEntry(power_supply_class=power_supply_class)
             )
             entry.args.extend(sub_entry.args)
             entry.actuators.extend([idx + actuator_offset for idx in actuators] for actuators in sub_entry.actuators)
@@ -6835,10 +7157,10 @@ class ModelBuilder:
         joint_coord_offset: int,
         actuator_offset: int,
     ) -> None:
-        for entry_key, sub_entry in builder.actuator_entries.items():
-            entry = self.actuator_entries.setdefault(
+        for entry_key, sub_entry in builder._actuator_entries.items():
+            entry = self._actuator_entries.setdefault(
                 entry_key,
-                ModelBuilder.ActuatorEntry(
+                ModelBuilder._ActuatorEntry(
                     drive_class=sub_entry.drive_class,
                     clamping_classes=sub_entry.clamping_classes,
                     clamping_shared_kwargs=sub_entry.clamping_shared_kwargs,
@@ -6847,28 +7169,36 @@ class ModelBuilder:
                     pos_indices=[],
                     drive_args=[],
                     clamping_args=[],
-                    input_processor_classes=sub_entry.input_processor_classes,
-                    input_processor_shared_kwargs=sub_entry.input_processor_shared_kwargs,
-                    input_processor_args=[],
+                    command_interface_class=sub_entry.command_interface_class,
+                    command_interface_shared_kwargs=sub_entry.command_interface_shared_kwargs,
                     motor_class=sub_entry.motor_class,
                     motor_shared_kwargs=sub_entry.motor_shared_kwargs,
+                    transmission_class=sub_entry.transmission_class,
+                    transmission_shared_kwargs=sub_entry.transmission_shared_kwargs,
+                    sensor_class=sub_entry.sensor_class,
+                    sensor_shared_kwargs=sub_entry.sensor_shared_kwargs,
+                    _internal=True,
                 ),
             )
-            entry.indices.extend(idx + joint_dof_offset for idx in sub_entry.indices)
+            for name, values, count, kind in (
+                ("index", sub_entry.indices, builder.joint_dof_count, "DOFs"),
+                ("pos_index", sub_entry.pos_indices, builder.joint_coord_count, "joint coordinates"),
+            ):
+                _check_actuator_index_range(name, values, count, kind, sub_entry.actuator_indices)
+            entry.indices.extend(_offset_entry_indices(sub_entry.indices, joint_dof_offset))
             entry.actuator_indices.extend(idx + actuator_offset for idx in sub_entry.actuator_indices)
-            entry.pos_indices.extend(idx + joint_coord_offset for idx in sub_entry.pos_indices)
+            entry.pos_indices.extend(_offset_entry_indices(sub_entry.pos_indices, joint_coord_offset))
             entry.drive_args.extend(sub_entry.drive_args)
             entry.clamping_args.extend(sub_entry.clamping_args)
             entry.motor_args.extend(sub_entry.motor_args)
-            for per_actuator in sub_entry.input_processor_args:
-                offset_args = []
-                for proc_class, sub_args in zip(sub_entry.input_processor_classes, per_actuator, strict=True):
-                    proc_args = dict(sub_args)
-                    for name in proc_class.JOINT_PARAMS:
-                        proc_args[f"{name}_indices"] += joint_dof_offset
-                        proc_args[f"{name}_pos_indices"] += joint_coord_offset
-                    offset_args.append(proc_args)
-                entry.input_processor_args.append(offset_args)
+            entry.transmission_args.extend(sub_entry.transmission_args)
+            entry.command_interface_args.extend(dict(sub_args) for sub_args in sub_entry.command_interface_args)
+            for sub_args in sub_entry.sensor_args:
+                sensor_args = dict(sub_args)
+                for name in sub_entry.sensor_class.JOINT_PARAMS:
+                    sensor_args[f"{name}_indices"] += joint_dof_offset
+                    sensor_args[f"{name}_pos_indices"] += joint_coord_offset
+                entry.sensor_args.append(sensor_args)
 
     def add_builder(
         self,
@@ -7199,7 +7529,7 @@ class ModelBuilder:
             _validate_variant_builder(self, variant)
         variant_set = _snapshot_variants(variants, labels, self._shape_row_attributes())
         rows = _plan_variant_rows(variant_set, initial, self.body_label[body])
-        # Merge the declarations into copies, so the variants' own declarations keep their update flags.
+        # Merge the declarations into copies, so the variants' own declarations keep their notify flags.
         declarations: dict[str, ModelBuilder.CustomAttribute] = {}
         for row in rows:
             for candidate in row.candidates:
@@ -7212,8 +7542,8 @@ class ModelBuilder:
                             f"Variant shape custom attribute '{key}' is declared differently than in this "
                             "builder or another variant."
                         )
-                    if merged.update_flags is None:
-                        merged.update_flags = declaration.update_flags
+                    if merged.notify_flags is None:
+                        merged.notify_flags = declaration.notify_flags
         # Declare every variant's attributes now, so later declarations are checked against them and
         # finalize() declares nothing. This also adopts flags for attributes declared without them.
         for declaration in declarations.values():
@@ -8025,7 +8355,9 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance joints are currently only supported in :class:`newton.solvers.SolverXPBD`.
+        .. note:: Distance limits are currently enforced only by :class:`newton.solvers.SolverXPBD` and,
+            on a joint that roots its articulation with ``enable_joint_limits=True``,
+            :class:`newton.solvers.SolverSteel`.
 
         """
 
@@ -8622,8 +8954,8 @@ class ModelBuilder:
 
         Raises:
             ValueError: If an index is invalid, either joint type is unsupported,
-                the joint dimensions differ, the
-                joints belong to different worlds or articulations, the
+                a D6 joint has more than three angular axes, the joint dimensions
+                differ, the joints belong to different worlds or articulations, the
                 coefficients are not finite, or the relationship creates a mimic
                 chain.
         """
@@ -8650,6 +8982,15 @@ class ModelBuilder:
                 f"Mimic followers and references only support {supported_types} joints. "
                 f"Follower joint {joint} has type {self.joint_type[joint].name}; "
                 f"reference joint {reference_joint} has type {self.joint_type[reference_joint].name}."
+            )
+
+        follower_angular_count = self.joint_dof_dim[joint][1]
+        reference_angular_count = self.joint_dof_dim[reference_joint][1]
+        if max(follower_angular_count, reference_angular_count) > 3:
+            raise ValueError(
+                "Mimic D6 joints support at most 3 angular axes; "
+                f"follower joint {joint} has {follower_angular_count}, "
+                f"reference joint {reference_joint} has {reference_angular_count}."
             )
 
         follower_dimensions = self.joint_type[joint].dof_count(sum(self.joint_dof_dim[joint]))
@@ -10182,11 +10523,12 @@ class ModelBuilder:
             # -(d/||n||) * (n/||n||), so the signed offset along the normalized normal is -d/||n||.
             normal = np.array(plane[:3])
             norm = np.linalg.norm(normal)
-            normal /= norm
+            normal = normal / norm
             d_normalized = plane[3] / norm
             pos = -d_normalized * normal
-            # compute rotation from local +Z axis to plane normal
-            rot = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal))
+            # compute rotation from local +Z axis to plane normal; eps=0 special-cases only an exactly
+            # anti-parallel (-Z) normal, for which wp.quat_between_vectors returns the identity
+            rot = quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal), 0.0)
             xform = wp.transform(pos, rot)
         if cfg is None:
             cfg = self.default_shape_cfg
@@ -12461,11 +12803,13 @@ class ModelBuilder:
     # endregion
 
     # particles
+    @deprecate_nonkeyword_arguments
     def add_particle(
         self,
         pos: Vec3,
         vel: Vec3,
         mass: float,
+        *,
         radius: float | None = None,
         flags: int = ParticleFlags.ACTIVE,
         custom_attributes: dict[str, Any] | None = None,
@@ -12509,14 +12853,17 @@ class ModelBuilder:
 
         return particle_id
 
+    @deprecate_nonkeyword_arguments
     def add_particles(
         self,
         pos: list[Vec3],
         vel: list[Vec3],
         mass: list[float],
+        *,
         radius: list[float] | None = None,
         flags: list[int] | None = None,
         custom_attributes: dict[str, Any] | None = None,
+        label: str | None = None,
     ):
         """Adds a group of particles to the model.
 
@@ -12527,6 +12874,14 @@ class ModelBuilder:
             radius: The radius of the particles used in collision handling. If None, the radius is set to the default value (:attr:`default_particle_radius`).
             flags: The flags that control the dynamical behavior of the particles, see :class:`newton.ParticleFlags`.
             custom_attributes: Dictionary of custom attribute names to lists of values (one value for each particle).
+            label: Optional name that records the added particles as one point set in
+                :attr:`point_set_label`. If None, no point set is recorded, so other
+                constructors can add particles without creating one.
+                See :ref:`deformable-objects`.
+
+                .. experimental::
+
+                   Point-set recording may change without notice.
 
         Note:
             Set the mass equal to zero to create a fixed particle that is not subject to dynamics.
@@ -12579,6 +12934,9 @@ class ModelBuilder:
                 custom_attrs=custom_attributes,
                 expected_frequency=Model.AttributeFrequency.PARTICLE,
             )
+
+        if label is not None:
+            self._record_point_set_deformable_object(label, (particle_start, self.particle_count))
 
     def add_attachment_particle_body(
         self,
@@ -12665,6 +13023,7 @@ class ModelBuilder:
             )
         return attachment
 
+    @deprecate_nonkeyword_arguments
     def add_spring(
         self,
         i: int,
@@ -12672,6 +13031,7 @@ class ModelBuilder:
         ke: float,
         kd: float,
         control: float,
+        *,
         custom_attributes: dict[str, Any] | None = None,
     ):
         """Adds a spring between two particles in the system
@@ -12926,12 +13286,14 @@ class ModelBuilder:
             )
         return areas_list
 
+    @deprecate_nonkeyword_arguments
     def add_tetrahedron(
         self,
         i: int,
         j: int,
         k: int,
         l: int,
+        *,
         k_mu: float = 1.0e3,
         k_lambda: float = 1.0e3,
         k_damp: float = 0.0,
@@ -13514,6 +13876,7 @@ class ModelBuilder:
         radius_std: float = 0.0,
         flags: list[int] | int | None = None,
         custom_attributes: dict[str, Any] | None = None,
+        label: str | None = None,
     ):
         """
         Adds a regular 3D grid of particles to the model.
@@ -13538,6 +13901,12 @@ class ModelBuilder:
             radius_std: Standard deviation for particle radii. If > 0, radii are sampled from a normal distribution.
             flags: Flags to assign to each particle. If None, uses the builder's default.
             custom_attributes: Dictionary of custom attribute names to values for the particles.
+            label: Optional name appended to :attr:`point_set_label` for this grid; if None,
+                a generated ``point_set_N`` label is used. See :ref:`deformable-objects`.
+
+                .. experimental::
+
+                   Point-set recording may change without notice.
 
         Returns:
             Nothing. The builder is updated in place.
@@ -13590,6 +13959,7 @@ class ModelBuilder:
                     # Scalar value - broadcast to all particles
                     broadcast_custom_attrs[key] = [value] * num_particles
 
+        particle_start = self.particle_count
         self.add_particles(
             pos=points.tolist(),
             vel=velocity.tolist(),
@@ -13598,6 +13968,7 @@ class ModelBuilder:
             flags=flags,
             custom_attributes=broadcast_custom_attrs,
         )
+        self._record_point_set_deformable_object(label, (particle_start, self.particle_count))
 
     def add_soft_grid(
         self,
@@ -13708,7 +14079,7 @@ class ModelBuilder:
 
                     p = wp.quat_rotate(rot, v) + pos
 
-                    self.add_particle(p, vel, m, particle_radius)
+                    self.add_particle(p, vel, m, radius=particle_radius)
 
         # dict of open faces
         faces = {}
@@ -13722,7 +14093,7 @@ class ModelBuilder:
                 del faces[key]
 
         def add_tet(i: int, j: int, k: int, l: int):
-            self.add_tetrahedron(i, j, k, l, k_mu, k_lambda, k_damp)
+            self.add_tetrahedron(i, j, k, l, k_mu=k_mu, k_lambda=k_lambda, k_damp=k_damp)
 
             add_face(i, k, j)
             add_face(j, k, l)
@@ -13954,7 +14325,7 @@ class ModelBuilder:
             p = wp.quat_rotate(rot, wp.vec3(v[0], v[1], v[2]) * scale) + pos
 
             p_custom = {k: arr[vi] for k, arr in particle_custom.items()} if particle_custom else None
-            self.add_particle(p, vel, 0.0, particle_radius, custom_attributes=p_custom)
+            self.add_particle(p, vel, 0.0, radius=particle_radius, custom_attributes=p_custom)
 
         # add tetrahedra
         for t in range(num_tets):
@@ -13969,9 +14340,9 @@ class ModelBuilder:
                 v1,
                 v2,
                 v3,
-                float(k_mu_arr[t]),
-                float(k_lambda_arr[t]),
-                float(k_damp_arr[t]),
+                k_mu=float(k_mu_arr[t]),
+                k_lambda=float(k_lambda_arr[t]),
+                k_damp=float(k_damp_arr[t]),
                 custom_attributes=t_custom,
             )
 
@@ -15443,34 +15814,9 @@ class ModelBuilder:
                     f"expected {self.joint_count}, found {len(joint_space_start)}."
                 )
 
-            # Initialize world_space_start with zeros
-            world_space_start.clear()
-            world_space_start.extend([0] * (self.world_count + 2))
-
-            # Extend joint_space_start with total count to enable computing per-world counts
-            joint_space_start_ext = copy.copy(joint_space_start)
-            joint_space_start_ext.append(space_count)
-
-            # Count global entities at the front of the entity_world array
-            front_global_space_count = 0
-            for j, w in enumerate(self.joint_world):
-                if w == -1:
-                    front_global_space_count += joint_space_start_ext[j + 1] - joint_space_start_ext[j]
-                else:
-                    break
-
-            # Compute per-world cumulative joint space counts to initialize world_space_start
-            for j, w in enumerate(self.joint_world):
-                if w >= 0:
-                    world_space_start[w + 1] += joint_space_start_ext[j + 1] - joint_space_start_ext[j]
-
-            # Convert per-world counts to cumulative start indices
-            world_space_start[0] += front_global_space_count
-            for w in range(self.world_count):
-                world_space_start[w + 1] += world_space_start[w]
-
-            # Add total (i.e. final) entity counts to the per-world start indices
-            world_space_start[-1] = space_count
+            # Joints are ordered by world, so the coordinates of a world start at its first joint
+            joint_space_start_ext = np.array([*joint_space_start, space_count], dtype=np.int64)
+            world_space_start[:] = joint_space_start_ext[self.joint_world_start].tolist()
 
         # Check that all world offset indices are cumulative and match counts
         for world_start_array, space_start_array, total_count, name in world_joint_space_start_arrays:
@@ -16118,7 +16464,8 @@ class ModelBuilder:
             A fully constructed Model object containing all simulation data on the specified device.
 
         Raises:
-            ValueError: If an enabled validation fails, including non-finite contact material values on colliding shapes.
+            ValueError: If an enabled validation fails, including non-finite contact material values on colliding shapes,
+                or an actuator DOF or position index is out of range.
 
         Notes:
             - Validates and corrects rigid body inertia and mass unless ``skip_validation_inertia``
@@ -16411,17 +16758,31 @@ class ModelBuilder:
                 ((shape_type_arr == GeoType.MESH) | (shape_type_arr == GeoType.CONVEX_MESH))
                 & ((shape_flags_arr & (ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)) != 0)
             )
-            for shape_idx in collidable_mesh_indices.tolist():
-                geo = generated_shape_sources[shape_idx]
-                if isinstance(geo, Mesh):
-                    geo_hash = hash(geo)
-                    mesh_properties = mesh_properties_by_geo_hash.get(geo_hash)
-                    if mesh_properties is None:
-                        mesh_properties = int(MeshProperties.WATERTIGHT) if geo.is_watertight else 0
-                        mesh_properties_by_geo_hash[geo_hash] = mesh_properties
-                    if shape_type_arr[shape_idx] == GeoType.MESH and geo.enable_surface_velocity:
-                        mesh_properties |= int(MeshProperties.SURFACE_VELOCITY)
-                    shape_mesh_properties[shape_idx] = mesh_properties
+            if len(collidable_mesh_indices) > 0:
+                # Shapes with the same source and type have the same properties, so resolve them
+                # once per such group. A mesh without duplicate vertices is also the source of its
+                # convex hulls, which never take the surface velocity bit.
+                group_first, shape_group = _group_rows(
+                    np.fromiter(
+                        map(id, map(generated_shape_sources.__getitem__, collidable_mesh_indices.tolist())),
+                        dtype=np.uintp,
+                        count=len(collidable_mesh_indices),
+                    ),
+                    shape_type_arr[collidable_mesh_indices],
+                )
+                group_mesh_properties = np.zeros(len(group_first), dtype=np.int32)
+                for group, shape_idx in enumerate(collidable_mesh_indices[group_first].tolist()):
+                    geo = generated_shape_sources[shape_idx]
+                    if isinstance(geo, Mesh):
+                        geo_hash = hash(geo)
+                        mesh_properties = mesh_properties_by_geo_hash.get(geo_hash)
+                        if mesh_properties is None:
+                            mesh_properties = int(MeshProperties.WATERTIGHT) if geo.is_watertight else 0
+                            mesh_properties_by_geo_hash[geo_hash] = mesh_properties
+                        if shape_type_arr[shape_idx] == GeoType.MESH and geo.enable_surface_velocity:
+                            mesh_properties |= int(MeshProperties.SURFACE_VELOCITY)
+                        group_mesh_properties[group] = mesh_properties
+                shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
             m.shape_source_ptr = wp.array(geo_sources, dtype=wp.uint64)
@@ -16565,9 +16926,6 @@ class ModelBuilder:
 
             voxel_budget = NUM_VOXEL_DEPTH_SLOTS
 
-            # Cache per unique (shape_type, id(shape_src), scale) for source-dependent shapes
-            shape_aabb_cache = {}
-
             if n_shapes == 0:
                 local_aabb_lower = np.empty((0, 3), dtype=np.float32)
                 local_aabb_upper = np.empty((0, 3), dtype=np.float32)
@@ -16575,128 +16933,72 @@ class ModelBuilder:
                 voxel_resolution = np.empty((0, 3), dtype=np.int32)
             else:
                 scale_clean = np.ascontiguousarray(shape_scale_arr, dtype=np.float32) + np.float32(0.0)
-                src_dependent_mask = (
-                    (shape_type_arr == GeoType.MESH)
-                    | (shape_type_arr == GeoType.CONVEX_MESH)
-                    | (shape_type_arr == GeoType.HFIELD)
+                # Shapes with the same type, source, and scale have the same bounds, so compute
+                # them once per such group. Compare scales by their bits, so that the grouping is exact.
+                scale_bits = scale_clean.view(np.uint32)
+                group_first, shape_group = _group_rows(
+                    shape_type_arr,
+                    np.fromiter(map(id, self.shape_source), dtype=np.uintp, count=n_shapes),
+                    scale_bits[:, 0],
+                    scale_bits[:, 1],
+                    scale_bits[:, 2],
                 )
-                primitive_indices = np.flatnonzero(~src_dependent_mask)
-                local_interior_point = np.zeros((n_shapes, 3), dtype=np.float32)
-
-                if len(primitive_indices) > 0:
-                    prim_types = (
-                        shape_type_arr if len(primitive_indices) == n_shapes else shape_type_arr[primitive_indices]
-                    )
-                    prim_scales = scale_clean if len(primitive_indices) == n_shapes else scale_clean[primitive_indices]
-                    key_buf = np.empty((len(primitive_indices), 4), dtype=np.uint32)
-                    key_buf[:, 0] = prim_types.view(np.uint32)
-                    key_buf[:, 1:] = prim_scales.view(np.uint32)
-                    key_16 = key_buf.view(np.dtype((np.void, 16))).ravel()
-                    _, first_idx, inv_idx = np.unique(key_16, return_index=True, return_inverse=True)
-                    n_uniq = len(first_idx)
-                    uniq_lo = np.empty((n_uniq, 3), dtype=np.float32)
-                    uniq_hi = np.empty((n_uniq, 3), dtype=np.float32)
-                    uniq_vox = np.ones((n_uniq, 3), dtype=np.int32)
-                    for u_i, p_idx in enumerate(first_idx.tolist()):
-                        st = int(prim_types[p_idx])
-                        sx = float(prim_scales[p_idx, 0])
-                        sy = float(prim_scales[p_idx, 1])
-                        sz = float(prim_scales[p_idx, 2])
-                        if st in (GeoType.ELLIPSOID, GeoType.BOX):
-                            lo64 = np.array([-sx, -sy, -sz])
-                            hi64 = np.array([sx, sy, sz])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.SPHERE:
-                            lo64 = np.array([-sx, -sx, -sx])
-                            hi64 = np.array([sx, sx, sx])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CAPSULE:
-                            lo64 = np.array([-sx, -sx, -sy - sx])
-                            hi64 = np.array([sx, sx, sy + sx])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CYLINDER:
-                            radial_extent = sx
-                            if sz > 0.0:
-                                radial_extent += (sy * sy) / (sz + np.sqrt(sz * sz - sy * sy))
-                            lo64 = np.array([-radial_extent, -radial_extent, -sy])
-                            hi64 = np.array([radial_extent, radial_extent, sy])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CONE:
-                            lo64 = np.array([-sx, -sx, -sy])
-                            hi64 = np.array([sx, sx, sy])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        else:
-                            lo64 = np.array([-1.0, -1.0, -1.0])
-                            hi64 = np.array([1.0, 1.0, 1.0])
-                            nx, ny, nz = 1, 1, 1
-                        uniq_lo[u_i] = lo64
-                        uniq_hi[u_i] = hi64
-                        uniq_vox[u_i] = (nx, ny, nz)
-
-                    if len(primitive_indices) == n_shapes:
-                        local_aabb_lower = uniq_lo[inv_idx]
-                        local_aabb_upper = uniq_hi[inv_idx]
-                        voxel_resolution = uniq_vox[inv_idx]
-                    else:
-                        local_aabb_lower = np.full((n_shapes, 3), -1.0, dtype=np.float32)
-                        local_aabb_upper = np.ones((n_shapes, 3), dtype=np.float32)
-                        voxel_resolution = np.ones((n_shapes, 3), dtype=np.int32)
-                        local_aabb_lower[primitive_indices] = uniq_lo[inv_idx]
-                        local_aabb_upper[primitive_indices] = uniq_hi[inv_idx]
-                        voxel_resolution[primitive_indices] = uniq_vox[inv_idx]
-                else:
-                    local_aabb_lower = np.full((n_shapes, 3), -1.0, dtype=np.float32)
-                    local_aabb_upper = np.ones((n_shapes, 3), dtype=np.float32)
-                    voxel_resolution = np.ones((n_shapes, 3), dtype=np.int32)
-
-                src_dependent_indices = np.flatnonzero(src_dependent_mask)
-                for s_idx in src_dependent_indices.tolist():
-                    shape_src = self.shape_source[s_idx]
-                    if shape_src is None:
-                        continue
+                # Groups of any other type, and of shapes without a source, keep these defaults.
+                group_aabb_lower = np.full((len(group_first), 3), -1.0, dtype=np.float32)
+                group_aabb_upper = np.ones((len(group_first), 3), dtype=np.float32)
+                group_interior_point = np.zeros((len(group_first), 3), dtype=np.float32)
+                group_voxel_resolution = np.ones((len(group_first), 3), dtype=np.int32)
+                for group, s_idx in enumerate(group_first.tolist()):
                     st = int(shape_type_arr[s_idx])
-                    sc_tuple = (
-                        float(scale_clean[s_idx, 0]),
-                        float(scale_clean[s_idx, 1]),
-                        float(scale_clean[s_idx, 2]),
-                    )
-                    cache_key = (st, id(shape_src), sc_tuple)
-                    cached_aabb = shape_aabb_cache.get(cache_key)
-                    if cached_aabb is None:
-                        interior_pt = np.zeros(3, dtype=np.float32)
-                        sc_np = np.array(sc_tuple)
-                        if st == GeoType.MESH:
-                            vertices = shape_src.vertices
-                            lo64 = vertices.min(axis=0) * sc_np
-                            hi64 = vertices.max(axis=0) * sc_np
-                            aabb_lo = np.minimum(lo64, hi64)
-                            aabb_hi = np.maximum(lo64, hi64)
-                        elif st == GeoType.CONVEX_MESH:
-                            lo64 = shape_src.vertices.min(axis=0) * sc_np
-                            hi64 = shape_src.vertices.max(axis=0) * sc_np
-                            centroid = _convex_hull_interior_point(shape_src.vertices, shape_src.indices)
-                            interior_pt = (centroid * sc_np).astype(np.float32)
-                            aabb_lo = np.minimum(lo64, hi64)
-                            aabb_hi = np.maximum(lo64, hi64)
-                        else:
-                            hx = abs(shape_src.hx * sc_tuple[0])
-                            hy = abs(shape_src.hy * sc_tuple[1])
-                            z_lo = shape_src.min_z * sc_tuple[2]
-                            z_hi = shape_src.max_z * sc_tuple[2]
+                    shape_src = self.shape_source[s_idx]
+                    sx = float(scale_clean[s_idx, 0])
+                    sy = float(scale_clean[s_idx, 1])
+                    sz = float(scale_clean[s_idx, 2])
+                    if st in (GeoType.ELLIPSOID, GeoType.BOX):
+                        aabb_hi = np.array([sx, sy, sz])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.SPHERE:
+                        aabb_hi = np.array([sx, sx, sx])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CAPSULE:
+                        aabb_hi = np.array([sx, sx, sy + sx])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CYLINDER:
+                        radial_extent = sx
+                        if sz > 0.0:
+                            radial_extent += (sy * sy) / (sz + np.sqrt(sz * sz - sy * sy))
+                        aabb_hi = np.array([radial_extent, radial_extent, sy])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CONE:
+                        aabb_hi = np.array([sx, sx, sy])
+                        aabb_lo = -aabb_hi
+                    elif st in (GeoType.MESH, GeoType.CONVEX_MESH, GeoType.HFIELD) and shape_src is not None:
+                        if st == GeoType.HFIELD:
+                            hx = abs(shape_src.hx * sx)
+                            hy = abs(shape_src.hy * sy)
+                            z_lo = shape_src.min_z * sz
+                            z_hi = shape_src.max_z * sz
                             aabb_lo = np.array([-hx, -hy, min(z_lo, z_hi)])
                             aabb_hi = np.array([hx, hy, max(z_lo, z_hi)])
-                        nx, ny, nz = compute_voxel_resolution_from_aabb(aabb_lo, aabb_hi, voxel_budget)
-                        cached_aabb = (
-                            aabb_lo.astype(np.float32),
-                            aabb_hi.astype(np.float32),
-                            interior_pt,
-                            (nx, ny, nz),
-                        )
-                        shape_aabb_cache[cache_key] = cached_aabb
-                    local_aabb_lower[s_idx] = cached_aabb[0]
-                    local_aabb_upper[s_idx] = cached_aabb[1]
-                    local_interior_point[s_idx] = cached_aabb[2]
-                    voxel_resolution[s_idx] = cached_aabb[3]
+                        else:
+                            sc_np = np.array([sx, sy, sz])
+                            vertex_lo, vertex_hi = shape_src._get_local_bounds()
+                            lo64 = vertex_lo * sc_np
+                            hi64 = vertex_hi * sc_np
+                            aabb_lo = np.minimum(lo64, hi64)
+                            aabb_hi = np.maximum(lo64, hi64)
+                            if st == GeoType.CONVEX_MESH:
+                                centroid = _convex_hull_interior_point(shape_src.vertices, shape_src.indices)
+                                group_interior_point[group] = centroid * sc_np
+                    else:
+                        continue
+                    group_aabb_lower[group] = aabb_lo
+                    group_aabb_upper[group] = aabb_hi
+                    group_voxel_resolution[group] = compute_voxel_resolution_from_aabb(aabb_lo, aabb_hi, voxel_budget)
+                local_aabb_lower = group_aabb_lower[shape_group]
+                local_aabb_upper = group_aabb_upper[shape_group]
+                local_interior_point = group_interior_point[shape_group]
+                voxel_resolution = group_voxel_resolution[shape_group]
 
             m.shape_collision_aabb_lower = wp.array(local_aabb_lower, dtype=wp.vec3, device=device)
             m.shape_collision_aabb_upper = wp.array(local_aabb_upper, dtype=wp.vec3, device=device)
@@ -17633,36 +17935,75 @@ class ModelBuilder:
             # Create actuators from accumulated entries
             from ..actuators.actuator import Actuator  # noqa: PLC0415
             from ..actuators.clamping.clamping_current_duty import ClampingCurrentDuty  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
             m.actuators = []
-            with_battery = self._actuators_with_battery()
-            for entry in self.actuator_entries.values():
-                indices = self._build_index_array(entry.indices, device)
+            with_power_supply = self._actuators_with_power_supply()
+            for entry in self._actuator_entries.values():
+                num_entry_actuators = len(entry.indices)
+                for name, values in (
+                    ("pos_indices", entry.pos_indices),
+                    ("command_interface_args", entry.command_interface_args),
+                    ("motor_args", entry.motor_args),
+                    ("sensor_args", entry.sensor_args),
+                    ("transmission_args", entry.transmission_args),
+                ):
+                    if values and len(values) != num_entry_actuators:
+                        raise ValueError(
+                            f"ActuatorEntry of {entry.drive_class.__name__}: {name} has {len(values)} entries "
+                            f"for {num_entry_actuators} actuators"
+                        )
+                for name, values, count, kind in (
+                    ("index", entry.indices, self.joint_dof_count, "DOFs"),
+                    ("pos_index", entry.pos_indices, self.joint_coord_count, "joint coordinates"),
+                ):
+                    _check_actuator_index_range(name, values, count, kind, entry.actuator_indices)
+                indices = self._build_joint_index_array(entry.indices, device)
 
                 pos_indices_arg = None
                 if entry.pos_indices != entry.indices:
-                    pos_indices_arg = self._build_index_array(entry.pos_indices, device)
+                    pos_indices_arg = self._build_joint_index_array(entry.pos_indices, device)
 
                 # Build drive from stacked per-DOF arrays + shared kwargs
                 drive_arrays = self._stack_args_to_arrays(entry.drive_args, device=device, requires_grad=requires_grad)
                 drive = entry.drive_class(**drive_arrays, **entry.drive_shared_kwargs)
 
-                # Build input processors from per-DOF arrays + shared kwargs
-                input_processor_objs = []
-                for i, (proc_class, shared_kw) in enumerate(
-                    zip(entry.input_processor_classes, entry.input_processor_shared_kwargs, strict=True)
+                # Build the command interface from per-DOF arrays + shared kwargs
+                command_interface_obj = None
+                if entry.command_interface_class is not None and not (
+                    not entry.command_interface_args
+                    and not entry.command_interface_shared_kwargs
+                    and issubclass(entry.command_interface_class, CommandInterfaceDelay)
                 ):
-                    proc_args_per_actuator = [dict(per_act[i]) for per_act in entry.input_processor_args]
+                    command_interface_args = [dict(args) for args in entry.command_interface_args]
+                    command_interface_kwargs = dict(entry.command_interface_shared_kwargs)
+                    if issubclass(entry.command_interface_class, CommandInterfaceDelay) and command_interface_args:
+                        command_interface_kwargs["max_delay"] = max(
+                            max(args.pop("max_delay", 1), args["delay_steps"]) for args in command_interface_args
+                        )
+                    command_interface_arrays = self._stack_args_to_arrays(
+                        command_interface_args,
+                        device=device,
+                        requires_grad=requires_grad,
+                        default_dtype=wp.int32,
+                    )
+                    command_interface_obj = entry.command_interface_class(
+                        **command_interface_arrays, **command_interface_kwargs
+                    )
+
+                sensor_obj = None
+                if entry.sensor_class is not None:
+                    sensor_args_per_actuator = [dict(args) for args in entry.sensor_args]
                     index_arrays = {}
-                    for name in proc_class.JOINT_PARAMS:
+                    for name in entry.sensor_class.JOINT_PARAMS:
                         for key in (f"{name}_indices", f"{name}_pos_indices"):
                             index_arrays[key] = self._build_index_array(
-                                [args.pop(key) for args in proc_args_per_actuator], device
+                                [args.pop(key) for args in sensor_args_per_actuator], device
                             )
-                    proc_arrays = self._stack_args_to_arrays(
-                        proc_args_per_actuator, device=device, requires_grad=requires_grad, default_dtype=wp.int32
+                    sensor_arrays = self._stack_args_to_arrays(
+                        sensor_args_per_actuator, device=device, requires_grad=requires_grad, default_dtype=wp.int32
                     )
-                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **shared_kw))
+                    sensor_obj = entry.sensor_class(**sensor_arrays, **index_arrays, **entry.sensor_shared_kwargs)
 
                 motor_obj = None
                 if entry.motor_class is not None:
@@ -17673,12 +18014,12 @@ class ModelBuilder:
                     missing = [
                         row
                         for row, args in zip(entry.actuator_indices, entry.motor_args, strict=False)
-                        if args.get("supply_from_battery") and row not in with_battery
+                        if args.get("use_power_supply") and row not in with_power_supply
                     ]
                     if missing:
                         warnings.warn(
-                            f"{entry.motor_class.__name__} draws from a battery, but actuator(s) {missing} "
-                            "have no battery; their supply voltage stays 0 V",
+                            f"{entry.motor_class.__name__} draws from a power supply, but actuator(s) {missing} "
+                            "have no power supply; their supply voltage stays 0 V",
                             NewtonWarning,
                             stacklevel=2,
                         )
@@ -17698,6 +18039,18 @@ class ModelBuilder:
                     )
                     clamping_objs.append(comp_class(**comp_arrays, **shared_kw))
 
+                transmission_obj = None
+                if entry.transmission_class is not None:
+                    transmission_arrays = {
+                        key: self._stack_joint_args_to_array(
+                            [args[key] for args in entry.transmission_args], device, requires_grad
+                        )
+                        for key in (entry.transmission_args[0] if entry.transmission_args else ())
+                    }
+                    transmission_obj = entry.transmission_class(
+                        **transmission_arrays, **entry.transmission_shared_kwargs
+                    )
+
                 has_rows = len(entry.actuator_indices) == len(entry.indices)
                 actuator = Actuator(
                     indices=indices,
@@ -17705,24 +18058,26 @@ class ModelBuilder:
                     clamping=clamping_objs if clamping_objs else None,
                     pos_indices=pos_indices_arg,
                     requires_grad=requires_grad,
-                    input_processors=input_processor_objs,
+                    command_interface=command_interface_obj,
                     motor=motor_obj,
+                    sensor=sensor_obj,
+                    transmission=transmission_obj,
                     actuator_indices=self._build_index_array(entry.actuator_indices, device) if has_rows else None,
                 )
 
                 actuator.register_custom_attributes(self)
                 m.actuators.append(actuator)
 
-            m.batteries = []
-            for entry in self.battery_entries.values():
+            m.power_supplies = []
+            for entry in self._power_supply_entries.values():
                 actuator_counts = [len(actuators) for actuators in entry.actuators]
-                m.batteries.append(
-                    entry.battery_class(
-                        **self._stack_args_to_arrays(entry.args, device=device, requires_grad=requires_grad),
-                        actuator_start=wp.array(
+                m.power_supplies.append(
+                    entry.power_supply_class(
+                        **entry.power_supply_class.stack(entry.args, device=device, requires_grad=requires_grad),
+                        load_start=wp.array(
                             np.concatenate(([0], np.cumsum(actuator_counts))), dtype=wp.int32, device=device
                         ),
-                        actuators=wp.array(
+                        loads=wp.array(
                             [actuator for actuators in entry.actuators for actuator in actuators],
                             dtype=wp.int32,
                             device=device,
@@ -17804,14 +18159,14 @@ class ModelBuilder:
             # Also covers attributes finalized by their own callback.
             for key, custom_attr in self.custom_attributes.items():
                 spec = m.attribute_specs.get(key)
-                if spec is not None and custom_attr.update_flags is not None:
-                    m._set_attribute_spec(key, replace(spec, update_flags=custom_attr.update_flags))
+                if spec is not None and custom_attr.notify_flags is not None:
+                    m._set_attribute_spec(key, replace(spec, notify_flags=custom_attr.notify_flags))
 
             self._finalize_custom_frequency_metadata(m, device)
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)
 
-            for battery in m.batteries:
-                battery.reset(m)
+            for supply in m.power_supplies:
+                supply.reset(m, supply.state())
 
             m.bvh_build_shapes(
                 m,

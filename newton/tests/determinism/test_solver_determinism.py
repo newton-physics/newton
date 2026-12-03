@@ -20,22 +20,9 @@ from newton._src.solvers.solver import _set_module_options_if_changed
 from newton._src.solvers.vbd import particle_vbd_kernels, vbd_coupling_kernels
 from newton._src.solvers.xpbd import kernels as xpbd_kernels
 from newton._src.solvers.xpbd import tendon_kernels as xpbd_tendon_kernels
-from newton.tests.unittest_utils import (
-    add_function_test,
-    get_cuda_test_devices,
-    warp_version_at_least,
-)
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 DETERMINISTIC_MODE = wp.DeterministicMode.RUN_TO_RUN
-
-# Warp 1.19 rejects MuJoCo Warp kernels that read and atomically update one array
-# (_accumulate_subtreemass, _qLD_acc) in deterministic mode.
-_MUJOCO_WARP_DETERMINISM_UNSUPPORTED = warp_version_at_least("1.19.0.dev0")
-
-
-def _skip_unsupported_mujoco_determinism(test):
-    if _MUJOCO_WARP_DETERMINISM_UNSUPPORTED:
-        test.skipTest("MuJoCo Warp does not compile in Warp 1.19 deterministic mode")
 
 
 def _run_isolated(
@@ -225,7 +212,6 @@ def _check_mujoco_sparse_articulation_construction(device):
 
 
 def test_mujoco_sparse_articulation_construction(test, device):
-    _skip_unsupported_mujoco_determinism(test)
     _run_isolated(test, "_check_mujoco_sparse_articulation_construction", str(device))
 
 
@@ -268,8 +254,6 @@ def _check_articulation_determinism(device, solver_name):
 
 
 def test_articulation_determinism(test, device, solver_name):
-    if solver_name == "mujoco":
-        _skip_unsupported_mujoco_determinism(test)
     _run_isolated(test, "_check_articulation_determinism", str(device), solver_name)
 
 
@@ -307,7 +291,7 @@ def _make_rigid_solver(model, solver_name):
 def _run_rigid_pile_rollout(device, solver_name, use_graph):
     model = _build_rigid_pile(device)
     solver = _make_rigid_solver(model, solver_name)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     observables = None
     if solver_name == "xpbd":
@@ -353,6 +337,74 @@ def _check_rigid_pile_determinism(device, solver_name, use_graph):
         first = _run_rigid_pile_rollout(device, solver_name, use_graph)
         second = _run_rigid_pile_rollout(device, solver_name, use_graph)
     _assert_snapshots_equal(first, second)
+
+
+def _global_mode_collision_scene(device):
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
+    builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1, 0.1, 0.1))
+    for i in range(2):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.3 * (i + 1), 0.0, 0.09), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    return model, state
+
+
+def _check_collision_inherits_global_mode(device):
+    """Collide under a process-wide RUN_TO_RUN with an inherited and an explicit mode."""
+    with wp.ScopedDevice(device):
+        model, state = _global_mode_collision_scene(device)
+        results = []
+        for deterministic in (None, wp.DeterministicMode.RUN_TO_RUN):
+            pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+            if pipeline.deterministic != wp.DeterministicMode.RUN_TO_RUN:
+                raise AssertionError(f"pipeline runs {pipeline.deterministic!r}")
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            if count == 0:
+                raise AssertionError("scene produced no contacts")
+            results.append({"count": np.array(count), **_snapshot(contacts, ("rigid_contact_normal",))})
+    _assert_snapshots_equal(*results)
+    # Only the collision kernels opt out; other geometry utilities keep Warp's option.
+    from newton._src.geometry import bvh, inertia, sdf_utils  # noqa: PLC0415
+
+    for module in (bvh, inertia, sdf_utils):
+        mode = wp.get_module_options(module)["deterministic"]
+        if mode != wp.DeterministicMode.RUN_TO_RUN:
+            raise AssertionError(f"{module.__name__} compiles with {mode!r} after collision")
+
+
+def test_collision_inherits_global_mode(test, device):
+    _run_isolated(
+        test, "_check_collision_inherits_global_mode", str(device), deterministic_mode=wp.DeterministicMode.RUN_TO_RUN
+    )
+
+
+def _check_collision_after_global_mode_reset(device):
+    """Collide with the default mode after the global RUN_TO_RUN active at import is cleared."""
+    wp.config.deterministic = wp.DeterministicMode.NOT_GUARANTEED
+    with wp.ScopedDevice(device):
+        model, state = _global_mode_collision_scene(device)
+        pipeline = newton.CollisionPipeline(model)
+        if pipeline.deterministic != wp.DeterministicMode.NOT_GUARANTEED:
+            raise AssertionError(f"pipeline runs {pipeline.deterministic!r}")
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        if int(contacts.rigid_contact_count.numpy()[0]) == 0:
+            raise AssertionError("scene produced no contacts")
+
+
+def test_collision_after_global_mode_reset(test, device):
+    _run_isolated(
+        test,
+        "_check_collision_after_global_mode_reset",
+        str(device),
+        deterministic_mode=wp.DeterministicMode.RUN_TO_RUN,
+    )
 
 
 def test_rigid_pile_determinism(test, device, solver_name, use_graph):
@@ -450,7 +502,7 @@ def _check_rigid_contact_backward(device, solver_name):
     with wp.ScopedDevice(device):
         model = _build_rigid_pile(device, requires_grad=True)
         solver = _make_rigid_solver(model, solver_name)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         state_0, state_1 = model.state(), model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
@@ -708,7 +760,24 @@ for solver_name in ("featherstone", "mujoco"):
         devices=devices,
         solver_name=solver_name,
         check_output=False,
+        requires=("mujoco", "mujoco_warp") if solver_name == "mujoco" else (),
     )
+
+add_function_test(
+    TestSolverDeterminism,
+    "test_collision_inherits_global_mode",
+    test_collision_inherits_global_mode,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverDeterminism,
+    "test_collision_after_global_mode_reset",
+    test_collision_after_global_mode_reset,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
+)
 
 add_function_test(
     TestSolverDeterminism,
@@ -716,6 +785,7 @@ add_function_test(
     test_mujoco_sparse_articulation_construction,
     devices=devices,
     check_output=False,
+    requires=("mujoco", "mujoco_warp"),
 )
 
 

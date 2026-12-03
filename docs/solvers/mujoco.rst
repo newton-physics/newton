@@ -49,52 +49,55 @@ Select determinism at construction, before derived model constants are computed:
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
     )
 
-Newton uses ``mujoco_warp.DeterminismType`` to map
-``NOT_GUARANTEED`` to ``NONE`` and ``RUN_TO_RUN`` to ``ALL`` on
-``solver.mjw_model.opt.deterministic`` immediately after model upload.
-``None`` inherits the Warp global mode at construction. Stronger modes such
-as ``GPU_TO_GPU`` are rejected on this native path. This option controls
-MuJoCo Warp execution, not the ``use_mujoco_cpu=True`` backend.
+``RUN_TO_RUN`` sets MuJoCo Warp's determinism option
+(``solver.mjw_model.opt.deterministic``) to ``DeterminismType.ALL``, and
+``NOT_GUARANTEED`` sets it to ``NONE``. ``None`` uses the Warp global mode
+(``wp.config.deterministic``) at construction. Stronger modes such as
+``GPU_TO_GPU`` are rejected. The option applies to MuJoCo Warp, not to the
+``use_mujoco_cpu=True`` backend.
 
-The native backend selects its supported deterministic reductions and record
-bounds. Newton does not force Warp's global deterministic compilation onto
-every MJWarp kernel: that can fail on kernels that mix direct writes and
-atomic updates. Newton resets only the inherited ``deterministic`` option on
-MJWarp's source modules to ``NOT_GUARANTEED``, preserving backend-owned record
-bounds and other options. Native factories select deterministic reductions
-using the model flags. The temporary global configuration is restored on exit,
-including exceptions. Newton's contact-conversion kernels retain the requested
-Warp mode separately.
+``ALL`` turns on three MuJoCo Warp features:
 
-``ATOMICS`` selects backend-authored reduction paths in
-smooth dynamics (including mass/inertia and force accumulation), supported
-constraint/solver operations, passive forces, derivatives, sleeping, and
-selected sensors. This is per-kernel coverage, not a promise that every
-operation in those stages is deterministic. ``CONTACTS`` and ``CONSTRAINT``
-request the ordering hooks described below. Newton neither adds missing
-backend sorts nor broadens native atomic coverage with global compilation.
+* ``ATOMICS``: kernels that add up values from many GPU threads, such as mass
+  matrix and force accumulation, use reductions whose result does not depend
+  on thread order. MuJoCo Warp enables this kernel by kernel, so not every
+  operation is covered.
+* ``CONTACTS``: contacts from MuJoCo Warp's collision detection are sorted
+  into a fixed order by world, geometry, and contact data, instead of the
+  order in which GPU threads happened to write them.
+* ``CONSTRAINT``: constraint rows are sorted the same way. This also orders
+  contacts that Newton passes in with ``use_mujoco_contacts=False``.
+
+MuJoCo Warp decides which of its kernels use these deterministic code paths.
+Newton does not apply the Warp global deterministic mode to MuJoCo Warp's
+kernels, because some of them fail to compile with it. Newton's own
+contact-conversion kernels use the requested mode.
 
 .. important::
 
-   This is a request for the backend's available determinism features, **not
-   a certification of bitwise-identical trajectories**. MuJoCo Warp
-   exposes ``CONTACTS``, ``CONSTRAINT``, and ``ATOMICS`` bits, but its contact
-   and constraint sorting functions are still unimplemented hooks. Reading
-   back ``ALL`` only confirms configuration. See `MJWarp issue #1925
-   <https://github.com/google-deepmind/mujoco_warp/issues/1925>`_ and the
-   separate proposed `contact sorting #1923
-   <https://github.com/google-deepmind/mujoco_warp/pull/1923>`_ and
-   `constraint sorting #1924
-   <https://github.com/google-deepmind/mujoco_warp/pull/1924>`_ changes.
-   Newton does not include those patches or infer their presence from the enum.
+   This requests the backend's available determinism features; it is **not a
+   certification of bitwise-identical trajectories** for every model: MuJoCo
+   Warp does not promise complete stepping determinism, and ``ATOMICS``
+   coverage is per kernel. Reading back ``ALL`` only confirms configuration.
+   See the `MuJoCo Warp sorting change
+   <https://github.com/google-deepmind/mujoco_warp/pull/1422>`_ and `issue
+   #1925 <https://github.com/google-deepmind/mujoco_warp/issues/1925>`_.
+
+.. warning::
+
+   Deterministic mode is expensive in MuJoCo Warp 4.1. Its deterministic
+   reductions (``ATOMICS``), not the sorting, dominate the cost, and under CUDA
+   graph replay they process worst-case record buffers sized by ``njmax`` and
+   ``nconmax``. Expect steps several times to over a hundred times slower. For
+   larger models with many worlds, the record buffers can exceed device memory
+   or Warp's 32-bit array size limit. Use the mode for debugging and
+   reproducibility checks, not for training throughput.
 
 Downstream callers must account for the following boundaries:
 
 * With ``use_mujoco_contacts=False``, also construct
-  ``newton.CollisionPipeline(model, deterministic=True)`` and pass its contacts
-  to the solver. The solver flag does not configure collision generation;
-  deterministic input contacts and conversion alone do not fix missing
-  backend constraint ordering.
+  ``newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)`` and pass its contacts
+  to the solver. The solver flag does not configure collision generation.
 * Keep the device, backend/Warp versions, world count/order, solver settings,
   initial state, and control sequence fixed when testing repeatability.
   Cross-device, cross-version, cross-batch-size, and arbitrary-model equality
@@ -383,6 +386,14 @@ collision pipeline (see `Collision pipeline`_ below).
 Joint-limit stiffness and damping
 ---------------------------------
 
+Revolute, prismatic, and D6 axes use MuJoCo's soft joint-limit constraints.
+Equal finite lower and upper limits constrain the coordinate to the specified
+value with the stiffness and damping described below. Newton temporarily
+widens the range for compilation and restores the exact authored limits for
+simulation. At construction, reversed limits in any world raise a
+``ValueError`` identifying the Newton joint, axis, and limit values. Loop
+joints are excluded because MuJoCo does not use their limits.
+
 :attr:`~newton.Model.joint_limit_ke` and
 :attr:`~newton.Model.joint_limit_kd` are force-space gains (for example,
 ``N·m/rad`` and ``N·m·s/rad`` for revolute joints). MuJoCo converts
@@ -455,12 +466,12 @@ values. The MuJoCo CPU backend keeps the host arrays synchronized.
 
 .. note::
 
-   ``SolverMuJoCo(..., save_to_mjcf=path)`` is not a fully semantic
-   round-trip for ``SOLREF_MODE_FORCE_SPACE`` joints. MJCF only stores
-   ``solreflimit``; it has no field for "use Newton force-space
-   scaling with these gains". The exporter therefore only writes
-   ``solreflimit`` for ``SOLREF_MODE_RAW`` joints (where the authored
-   value carries the full intent). ``joint_limit_ke`` /
+   ``SolverMuJoCo(..., save_to_mjcf=path)`` warns and retains a narrow range for
+   equal joint limits. For ``SOLREF_MODE_FORCE_SPACE`` joints, it is not a
+   fully semantic round-trip: MJCF only stores ``solreflimit``; it has no
+   field for "use Newton force-space scaling with these gains". The exporter
+   therefore only writes ``solreflimit`` for ``SOLREF_MODE_RAW`` joints
+   (where the authored value carries the full intent). ``joint_limit_ke`` /
    ``joint_limit_kd`` from the original ``SOLREF_MODE_FORCE_SPACE`` /
    ``SOLREF_MODE_MJCF_DEFAULT`` joints will not be preserved; reapply
    them on the rebuilt model if you need those force-space gains.
@@ -579,8 +590,8 @@ operates at its maximum impedance ``dmax``. Very large ``kf`` saturates at
 MuJoCo's refsafe stability bound, where the reference time constant is clamped
 to twice the timestep.
 
-The two shapes' ``kf`` values combine with the usual priority/``solmix``
-weighting. A resolved ``kf = 0`` makes the contact frictionless
+The two shapes' ``kf`` values combine with the usual priority weighting:
+the higher-priority shape wins, and equal priorities average. A resolved ``kf = 0`` makes the contact frictionless
 (``condim = 1``), removing its sliding, torsional, and rolling friction rows.
 If a positive ``kf`` cannot produce a positive, finite inverse-weight
 denominator, ``solreffriction`` remains unset and MuJoCo inherits the normal
@@ -615,8 +626,19 @@ Newton's per-DOF :attr:`~newton.Model.joint_target_mode` creates MuJoCo general 
        :attr:`~newton.JointTargetMode.EFFORT`
      - No MuJoCo actuator created.
 
-:attr:`~newton.Model.joint_effort_limit` is forwarded as ``actfrcrange`` on the joint
-(prismatic, revolute, and D6) or as ``forcerange`` on the actuator (ball).
+:attr:`~newton.Model.joint_effort_limit` clamps the total actuator force via
+``actfrcrange`` on prismatic, revolute, and D6 joints. A zero limit suppresses
+actuator force; at construction, negative limits on non-loop joints in any
+world raise a ``ValueError`` naming the joint and value. Actuators are retained
+so that changing the effort limit and calling
+:meth:`~newton.solvers.SolverMuJoCo.notify_model_changed`
+with :attr:`~newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES` can enable them again.
+MJCF cannot represent a zero joint actuator-force range, so ``save_to_mjcf``
+raises an actionable error when such a joint has an actuator; omit that option
+to simulate it. Joints without actuators can be exported with the unused clamp
+disabled. :attr:`~newton.Control.joint_f` bypasses the actuator force clamp.
+
+For ball joints, effort limits are forwarded as ``forcerange`` on each actuator.
 
 For MJCF position-only drives with ``dampratio`` and the default joint-target
 control mapping, solver construction resolves damping using each world's
@@ -1294,11 +1316,12 @@ MuJoCo solver parameters follow a three-level resolution priority:
 Per-world options use the ``WORLD`` layout, shape ``(world_count + 1,)``,
 whose final entry belongs to global world ``-1`` (see :ref:`Per-world attributes`).
 Separate MuJoCo worlds read the entry of their Newton world. A single MuJoCo world
-reads world ``0`` when that world owns bodies and the global entry otherwise, as in
-models built without :meth:`~newton.ModelBuilder.begin_world`, where importers store
-options in the global entry. :attr:`~newton.Model.gravity` follows the same rule;
-a MuJoCo world has one gravity, so dynamic global bodies that share it with world ``0``
-bodies must have the same gravity, or construction raises :class:`ValueError`.
+reads world ``0`` when that world owns bodies or flex particles and the global entry
+otherwise, as in models built without :meth:`~newton.ModelBuilder.begin_world`, where
+importers store options in the global entry. :attr:`~newton.Model.gravity` follows the same rule;
+a MuJoCo world has one gravity, so dynamic global bodies and flex particles that share it
+with world ``0`` bodies or flex particles must have the same gravity, or construction raises
+:class:`ValueError`.
 Later changes to either gravity entry or to a body's kinematic flag are not checked;
 such a MuJoCo world follows world ``0``.
 

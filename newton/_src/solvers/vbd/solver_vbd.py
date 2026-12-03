@@ -41,7 +41,7 @@ from ...utils import is_graph_capture_allocation_enabled
 from ...utils.mesh import build_vertex_adjacency_with_warp
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
-from ..tendon_kernels import solve_tendon_material, update_tendon_attachments
+from ..tendon_kernels import solve_tendon_material
 from ..tendon_state import TendonStateMixin
 from ..xpbd import kernels as xpbd_kernels
 from ..xpbd.kernels import apply_joint_forces
@@ -283,7 +283,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         - Angular winding is retained for REVOLUTE joints and D6 joints with
           exactly one angular DOF. Tracking requires less than ``pi`` radians
           of relative rotation per solver step, including prediction and
-          solver corrections.
+          solver corrections. The first step after construction or
+          :meth:`reset` starts from the pose-equivalent angle nearest the rest
+          coordinate (the joint's :attr:`~newton.Model.joint_q` value at
+          solver construction). If the joint's limits span less than a full
+          turn (beyond float32 rounding) and :attr:`~newton.Model.joint_limit_ke` is positive, it starts
+          from the equivalent with the least limit violation instead (counting
+          up to 0.1 rad past a bound as resting on that bound, and breaking
+          ties toward the rest coordinate).
         - :attr:`~newton.Control.joint_f` (feedforward forces) is supported,
           including six-component world-frame wrenches for ROD joints.
         - Not supported: :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
@@ -2776,6 +2783,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.tendon_segment_lambda.zero_()
 
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
+        if self.tendon_segment_lambda is not None and self.iterations and not self.integrate_with_external_rigid_solver:
+            self._snapshot_tendon_extension(self.body_q_prev if self.model.body_count else state_in.body_q)
         self._initialize_particles(state_in, state_out, contacts, dt)
         if self.model.attachment_particle_body_count > 0:
             self._initialize_particle_body_attachments(state_in, dt)
@@ -2890,8 +2899,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         Mutable tendon material and routing state is restored to its initialized
         values regardless of *flags*.
         REVOLUTE and one-axis-D6 winding re-anchors to the pose-equivalent angle
-        nearest the authored rest coordinate; a pose alone cannot restore an
-        independently intended multi-turn coordinate.
+        nearest the authored rest coordinate or, when positive-stiffness limits
+        span less than a full turn (beyond float32 rounding), to the one with the least limit violation
+        (counting up to 0.1 rad past a bound as resting on it, then nearest
+        rest); a pose alone cannot restore an independently intended multi-turn
+        coordinate.
         Selected-world contact warm-start is cold-started when fresh rigid contacts
         are next processed. Internal rigid history is reset regardless of *flags*.
         When an external solver integrates the bodies, reset performs no rigid
@@ -4406,40 +4418,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if model.tendon_segment_count == 0:
             return
 
-        wp.launch(
-            kernel=update_tendon_attachments,
-            dim=model.tendon_segment_count,
-            inputs=[
-                state_in.body_q,
-                model.tendon_start,
-                self.tendon_guide_tendon,
-                model.tendon_guide_body,
-                model.tendon_guide_type,
-                model.tendon_guide_flags,
-                model.tendon_guide_radius,
-                model.tendon_guide_orientation,
-                model.tendon_guide_offset,
-                model.tendon_guide_axis,
-                self.tendon_segment_active,
-                self.tendon_segment_active_guide_l,
-                self.tendon_segment_active_guide_r,
-                self.tendon_guide_active,
-                self.tendon_guide_active_step,
-                self.tendon_segment_attachment_l_local_step,
-                self.tendon_segment_attachment_r_local_step,
-                1,
-            ],
-            outputs=[
-                self.tendon_segment_attachment_l,
-                self.tendon_segment_attachment_r,
-                self.tendon_segment_attachment_l_local,
-                self.tendon_segment_attachment_r_local,
-                self.tendon_segment_rolling_delta_l,
-                self.tendon_segment_rolling_delta_r,
-                self.tendon_segment_length,
-            ],
-            device=self.device,
-        )
+        self._update_tendon_attachments(model, state_in.body_q, 1)
 
         self._update_tendon_cone_rows(model, state_in.body_q, report_diagnostics)
 
@@ -4462,6 +4441,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.tendon_segment_rest_length_step,
                 self.tendon_segment_route_rest_length,
                 self.tendon_segment_stretch,
+                self._tendon_extension_start,
+                self._tendon_other_rates,
                 self.tendon_segment_damping_tension,
                 self.tendon_segment_active,
                 self.tendon_segment_active_guide_l,
@@ -4537,6 +4518,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.tendon_segment_rest_length,
                 self.tendon_segment_active_compliance,
                 self.tendon_segment_active_damping,
+                self._tendon_extension_start,
+                self._tendon_other_rates,
                 self.tendon_segment_active,
                 self.tendon_segment_active_guide_l,
                 self.tendon_segment_active_guide_r,
@@ -4813,6 +4796,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.tendon_segment_attachment_r_local,
                     self.tendon_segment_active_compliance,
                     self.tendon_segment_active_damping,
+                    self._tendon_extension_start,
+                    self._tendon_other_rates,
                     self.tendon_segment_active,
                     self.tendon_segment_active_guide_l,
                     self.tendon_segment_active_guide_r,

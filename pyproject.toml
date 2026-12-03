@@ -20,7 +20,6 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3 :: Only",
     "Environment :: GPU :: NVIDIA CUDA",
-    "Environment :: GPU :: NVIDIA CUDA :: 12",
     "Environment :: GPU :: NVIDIA CUDA :: 13",
     "Topic :: Scientific/Engineering",
 ]
@@ -28,21 +27,21 @@ description = "A GPU-accelerated physics engine for robotics simulation"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "warp-lang>=1.17.0",
+    "warp-lang>=1.19.0",
 ]
 
 [project.optional-dependencies]
 
 # Optional hardware-accelerated camera traversal.
 optix = [
-    "warp-optix~=0.3.0; python_version == '3.12' and (sys_platform == 'linux' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64')",
+    "warp-optix~=0.3.2; python_version == '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
 ]
 
 # Core simulation dependencies
 sim = [
     # MuJoCo simulation
-    "mujoco-warp~=4.0.1; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo, warp-accelerated
-    "mujoco-core~=4.0.1; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo physics engine
+    "mujoco-warp~=4.1.0; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo, warp-accelerated
+    "mujoco-core~=4.1.0; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo physics engine
 ]
 
 # Optional ONNX policy inference for neural actuators and RL policy examples.
@@ -100,8 +99,8 @@ examples = [
 rtx = [
     "newton[importers]",    # include import dependencies (USD)
     "pyglet>=2.1.6,<3",     # for the viewer window/presentation
-    "ovrtx>=0.5.1.385782",   # NVIDIA OVRTX renderer
-    "ovstage>=0.2.1.385922", # runtime scene management for OVRTX
+    "ovrtx>=0.6.0.1791947691",   # NVIDIA OVRTX renderer
+    "ovstage>=0.3.0.1791986420", # runtime scene management for OVRTX
 ]
 
 # PyTorch is not required for ONNX policy inference. These extras cover
@@ -236,10 +235,12 @@ extend-immutable-calls = ["newton.solvers.SolverBase.Observables.field"]
 "docs/**/*" = ["TID253"]
 "asv/**/*" = ["TID253"]
 "scripts/**/*" = ["TID253"]
-# T201 (print) only applies to library code in newton/_src
-"!newton/_src/**/*" = ["T201"]
+# T201 (print) only applies to library code in newton/_src and to the examples
+"!newton/{_src,examples}/**/*" = ["T201"]
 "newton/_src/**/tests/**/*" = ["T201"]
 "newton/_src/solvers/kamino/examples/**/*" = ["T201"]
+# The example launcher prints its command-line output
+"newton/examples/__init__.py" = ["T201"]
 # TID251 (banned APIs) only applies to tests
 "!newton/tests/**/*" = ["TID251"]
 
