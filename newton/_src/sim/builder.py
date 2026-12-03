@@ -9956,8 +9956,8 @@ class ModelBuilder:
             parent = body_remap[joint["parent"]]
             filter_parent = joint["collision_filter_parent"]
             if parent == -1 and joint["original_parent"] != -1:
-                # The joint now hangs off the world: re-resolve the default for its new parent.
-                filter_parent = self._default_filter_parent(joint["type"], -1)
+                # Bodies merged into the world filter nothing (see below), so neither may later static shapes.
+                filter_parent = False
             self.joint_label.append(joint["label"])
             self.joint_type.append(joint["type"])
             self.joint_parent.append(parent)
