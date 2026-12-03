@@ -137,7 +137,6 @@ class RenderContext:
         self._mesh_data: wp.array[MeshData] | None = None
         self._path_scene: path_trace_module.PathScene | None = None
         self._path_scene_key: tuple | None = None
-        self._denoiser = None
         self._denoise_buffers: dict[str, wp.array] = {}
         self._path_params = path_trace_module.PathParams()
         self._texture_data: wp.array[TextureData] | None = None
@@ -559,12 +558,8 @@ class RenderContext:
             sample_count = camera_rays.shape[2]
         if sample_count > 1 and anti_aliasing == AntiAliasing.NONE:
             raise ValueError("anti_aliasing must be SSAA or MSAA for camera_rays with more than one sample")
-        path_denoiser = PathDenoiser(config.path_denoiser)
-        if (
-            config.render_mode == RenderMode.PATH_TRACE
-            and path_denoiser == PathDenoiser.FILTER
-            and anti_aliasing != AntiAliasing.NONE
-        ):
+        denoise = config.render_mode == RenderMode.PATH_TRACE and config.path_denoiser == PathDenoiser.FILTER
+        if denoise and anti_aliasing != AntiAliasing.NONE:
             raise ValueError("PathDenoiser.FILTER needs AntiAliasing.NONE")
 
         if optix is not None:
@@ -602,26 +597,16 @@ class RenderContext:
             if clear_data is None:
                 clear_data = RenderContext.DEFAULT_CLEAR_DATA
 
-            # The denoiser reads radiance, albedo, normals and hits; unrequested ones go to internal buffers.
-            denoise = (
-                config.render_mode == RenderMode.PATH_TRACE
-                and path_denoiser != PathDenoiser.NONE
-                and (color_image is not None or hdr_color_image is not None)
-            )
-            filter_denoise = denoise and path_denoiser == PathDenoiser.FILTER
+            # The filter reads radiance, albedo and normals; unrequested ones go to internal buffers.
+            denoise = denoise and (color_image is not None or hdr_color_image is not None)
             path_light_image = None
             if denoise:
                 shape = (camera_transforms.shape[0], height, width)
-                requested_color = color_image
                 hdr_color_image = self._denoise_buffer("hdr", hdr_color_image, shape, wp.vec3f)
-                color_image = self._denoise_buffer("color", color_image, shape, wp.uint32)
                 albedo_image = self._denoise_buffer("albedo", albedo_image, shape, wp.uint32)
                 normal_image = self._denoise_buffer("normal", normal_image, shape, wp.vec3f)
-                if filter_denoise:
-                    path_light_image = self._denoise_buffer("path_light", None, shape, wp.vec4h)
-                else:
-                    shape_index_image = self._denoise_buffer("shape_index", shape_index_image, shape, wp.uint32)
-            self._render_state.render_path_light = filter_denoise
+                path_light_image = self._denoise_buffer("path_light", None, shape, wp.vec4h)
+            self._render_state.render_path_light = denoise
 
             self._render_state.has_triangle_mesh = self._has_triangle_mesh
             self._render_state.has_world_indices = world_indices is not None
@@ -822,11 +807,11 @@ class RenderContext:
                     normal_image,
                     albedo_image,
                     hdr_color_image,
-                    path_light_image.reshape(total_pixels) if filter_denoise else None,
+                    path_light_image.reshape(total_pixels) if denoise else None,
                 ],
                 **launch_options,
             )
-            if filter_denoise:
+            if denoise:
                 denoise_filter.apply(
                     config.output_color_space == ColorSpace.SRGB,
                     config.tone_mapping == ToneMapping.ACES,
@@ -837,22 +822,8 @@ class RenderContext:
                     hdr_color_image,
                     albedo_image,
                     normal_image,
-                    color_image if requested_color is not None else None,
-                    self._denoise_buffer("path_light_swap", None, path_light_image.shape, wp.vec4h),
-                )
-            elif denoise:
-                self._get_denoiser(width, height, view_count).apply(
-                    config.output_color_space == ColorSpace.SRGB,
-                    config.tone_mapping == ToneMapping.ACES,
-                    camera_transforms,
-                    world_indices,
-                    clear_data.clear_shape_index,
-                    shape_index_image,
-                    hdr_color_image,
                     color_image,
-                    albedo_image,
-                    normal_image,
-                    color_image if requested_color is not None else None,
+                    self._denoise_buffer("path_light_swap", None, path_light_image.shape, wp.vec4h),
                 )
 
     def _denoise_buffer(self, name: str, image: wp.array | None, shape: tuple, dtype) -> wp.array:
@@ -863,19 +834,6 @@ class RenderContext:
         if buffer is None or buffer.shape != shape:
             buffer = self._denoise_buffers[name] = wp.zeros(shape, dtype=dtype, device=self.device)
         return buffer
-
-    def _get_denoiser(self, width: int, height: int, view_count: int):
-        """The OptiX denoiser for ``view_count`` views of ``width`` by ``height``, created on first use."""
-        if not wp.get_device(self.device).is_cuda:
-            raise ValueError("PathDenoiser.OPTIX requires a CUDA device")
-        try:
-            from .denoise import Denoiser  # noqa: PLC0415
-        except ImportError as exc:
-            raise ImportError("PathDenoiser.OPTIX requires the newton[optix] extra") from exc
-        denoiser = self._denoiser
-        if denoiser is None or (denoiser.width, denoiser.height, denoiser.view_count) != (width, height, view_count):
-            denoiser = self._denoiser = Denoiser(wp.get_device(self.device), width, height, view_count)
-        return denoiser
 
     def _get_path_scene(self, path_trace: bool) -> path_trace_module.PathScene:
         """Materials from the ``render`` attributes, else mesh values; emitters regathered when the array is replaced."""

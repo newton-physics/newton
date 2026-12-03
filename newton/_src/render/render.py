@@ -346,19 +346,19 @@ def create_kernel(
                     albedo_color = wp.cw_mul(albedo_color, srgb_to_linear_wp(tex_color))
         return albedo_color
 
+    # The radiance the color output shows as the clear color, where camera rays miss.
+    background = [((clear_data.clear_color >> shift) & 0xFF) / 255.0 for shift in (0, 8, 16)]
+    if config.output_color_space == ColorSpace.SRGB:
+        background = color_srgb_to_linear(background)
+    if config.tone_mapping == ToneMapping.ACES:
+        background = tone_map.aces_inverse(background)
+    background = tuple(float(c) for c in background)
+
     path_radiance = None
     # Path samples' camera rays also start from pixels whose center ray misses, to smooth silhouettes.
     jitter = config.render_mode == RenderMode.PATH_TRACE and path_trace.jitters(config)
     if config.render_mode == RenderMode.PATH_TRACE:
-        # The radiance the color output shows as the clear color, where camera rays miss.
-        background = [((clear_data.clear_color >> shift) & 0xFF) / 255.0 for shift in (0, 8, 16)]
-        if config.output_color_space == ColorSpace.SRGB:
-            background = color_srgb_to_linear(background)
-        if config.tone_mapping == ToneMapping.ACES:
-            background = tone_map.aces_inverse_host(background)
-        path_radiance = path_trace.create_path_radiance_function(
-            config, state, surface_albedo, optix, tuple(float(c) for c in background)
-        )
+        path_radiance = path_trace.create_path_radiance_function(config, state, surface_albedo, optix, background)
 
     @wp.func
     def display_color(color: wp.vec3f) -> wp.vec3f:
@@ -1003,8 +1003,9 @@ def create_kernel(
                 clear_color = wp.vec4f(clear_color_rgb[0], clear_color_rgb[1], clear_color_rgb[2], clear_color[3])
             if wp.static(config.tone_mapping == ToneMapping.ACES):
                 # Misses average in the radiance that displays as the clear color.
-                clear_color_rgb = tone_map.aces_inverse(wp.vec3f(clear_color[0], clear_color[1], clear_color[2]))
-                clear_color = wp.vec4f(clear_color_rgb[0], clear_color_rgb[1], clear_color_rgb[2], clear_color[3])
+                clear_color = wp.vec4f(
+                    wp.static(background[0]), wp.static(background[1]), wp.static(background[2]), clear_color[3]
+                )
 
         clear_albedo = wp.vec4f(0.0)
         if wp.static(state.render_albedo):

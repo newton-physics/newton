@@ -145,9 +145,6 @@ class PathDenoiser(enum.IntEnum):
     those lights stay sharp. Fast enough for many small views; needs :attr:`AntiAliasing.NONE`.
     """
 
-    OPTIX = 2
-    """The OptiX AI denoiser, guided by albedo and normals; needs CUDA and the ``newton[optix]`` extra."""
-
 
 class TextureProjectionMode(enum.IntEnum):
     """Projection mode for texture-mapped shapes without authored UVs."""

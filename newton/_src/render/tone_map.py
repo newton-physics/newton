@@ -23,30 +23,16 @@ def _aces_channel(x: wp.float32) -> wp.float32:
 
 
 @wp.func
-def _aces_inverse_channel(y: wp.float32) -> wp.float32:
-    # The positive root of (2.51 - 2.43 y) x^2 + (0.03 - 0.59 y) x - 0.14 y = 0.
-    y = wp.clamp(y, 0.0, 1.0)
-    a = 2.51 - 2.43 * y
-    b = 0.03 - 0.59 * y
-    return (wp.sqrt(b * b + 0.56 * a * y) - b) / (2.0 * a)
-
-
-@wp.func
 def aces(rgb: wp.vec3f) -> wp.vec3f:
     """Tone map linear radiance into [0, 1]."""
     return wp.vec3f(_aces_channel(rgb[0]), _aces_channel(rgb[1]), _aces_channel(rgb[2]))
 
 
-@wp.func
-def aces_inverse(rgb: wp.vec3f) -> wp.vec3f:
+def aces_inverse(rgb: Sequence[float]) -> tuple[float, float, float]:
     """The linear radiance :func:`aces` maps to ``rgb`` in [0, 1]."""
-    return wp.vec3f(_aces_inverse_channel(rgb[0]), _aces_inverse_channel(rgb[1]), _aces_inverse_channel(rgb[2]))
-
-
-def aces_inverse_host(rgb: Sequence[float]) -> tuple[float, float, float]:
-    """:func:`aces_inverse` on the host."""
     out = []
     for value in rgb:
+        # The positive root of (2.51 - 2.43 y) x^2 + (0.03 - 0.59 y) x - 0.14 y = 0.
         y = min(max(float(value), 0.0), 1.0)
         a = 2.51 - 2.43 * y
         b = 0.03 - 0.59 * y

@@ -15,7 +15,7 @@ Success criteria:
 - Disable First Row: Clear clears those sensor views; Disable Second Row: Preserve freezes the
   affected views while other worlds continue updating.
 - Path Trace renders the same views with indirect light and reflections, with noise that falls as
-  Samples per Pixel rises, and Denoise (OptiX) smooths it; Ray Trace restores the original output.
+  Samples per Pixel rises, and Denoise: Filter smooths it; Ray Trace restores the original output.
 - On GL or RTX, Sensor Color as Main View replaces the main view with sensor color and restores
   normal scene rendering when disabled.
 
@@ -23,7 +23,6 @@ Runs:
 - `python -m newton.examples sensor_camera`
 """
 
-import importlib.util
 import math
 import random
 
@@ -564,10 +563,7 @@ class Example:
             if changed:
                 # Launch-time only: no kernel rebuild.
                 render_config.path_samples_per_pixel = value
-            denoisers = [SensorCamera.PathDenoiser.NONE, SensorCamera.PathDenoiser.FILTER]
-            if self.model.device.is_cuda and importlib.util.find_spec("warp_optix") is not None:
-                denoisers.append(SensorCamera.PathDenoiser.OPTIX)
-            for denoiser in denoisers:
+            for denoiser in SensorCamera.PathDenoiser:
                 if ui.radio_button(f"Denoise: {denoiser.name.title()}", render_config.path_denoiser == denoiser):
                     render_config.path_denoiser = denoiser
 

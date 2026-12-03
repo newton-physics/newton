@@ -220,8 +220,7 @@ and :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``Us
 - ``path_denoiser`` selects a denoiser (see :class:`~newton.sensors.SensorCamera.PathDenoiser`).
   ``FILTER`` keeps the first hit's direct light exact and smooths the rest of the light over
   albedo with an edge-aware filter guided by normals and depth, cheap enough for thousands of
-  small views on any device. ``OPTIX`` runs the OptiX AI denoiser, guided by albedo and normals;
-  it needs CUDA and the ``newton[optix]`` extra, on either backend.
+  small views on any device.
 - ``path_fog_density`` fills the space in front of the camera with fog that scatters light into
   god rays. Light reaching the fog is not attenuated, and rays that hit nothing see no fog.
 - With more than one ``path_samples_per_pixel``, each sample traces its own camera ray through the

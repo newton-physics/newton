@@ -2607,15 +2607,20 @@ class TestSensorCamera(unittest.TestCase):
         self.assertTrue(np.any(shape_index.numpy() == 0))
         np.testing.assert_allclose(color.numpy()[0] & 0xFF, 0xC0, atol=1)
 
-    def _check_path_trace_denoise(self, denoiser: SensorCamera.PathDenoiser, device: str) -> None:
-        """The denoiser cuts noise without changing brightness and leaves preserved views untouched."""
+    def test_path_trace_denoise_filter(self) -> None:
+        """The filter cuts noise without changing brightness and leaves preserved views untouched."""
+        device = "cuda:0" if wp.is_cuda_available() else "cpu"
         render = functools.partial(self._render_emitter_scene, device, "warp", size=64)
         reference = render(path_samples_per_pixel=256)[0]
         noisy = render(path_samples_per_pixel=1)[0]
         color = wp.full((2, 64, 64), 0x12345678, dtype=wp.uint32, device=device)
         preserve = wp.array([0, int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE)], dtype=wp.int32, device=device)
         denoised = render(
-            views=2, world_indices=preserve, color=color, path_samples_per_pixel=1, path_denoiser=denoiser
+            views=2,
+            world_indices=preserve,
+            color=color,
+            path_samples_per_pixel=1,
+            path_denoiser=SensorCamera.PathDenoiser.FILTER,
         )[0]
         floor = reference.max(axis=-1) < 1.0  # leave out the emitter itself
 
@@ -2625,14 +2630,6 @@ class TestSensorCamera(unittest.TestCase):
         self.assertLess(error(denoised), 0.7 * error(noisy))
         self.assertAlmostEqual(denoised[floor].mean(), reference[floor].mean(), delta=0.05 * reference[floor].mean())
         self.assertTrue(np.all(color.numpy()[1] == 0x12345678))
-
-    @requires("warp_optix")
-    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
-    def test_path_trace_denoise_optix(self) -> None:
-        self._check_path_trace_denoise(SensorCamera.PathDenoiser.OPTIX, "cuda:0")
-
-    def test_path_trace_denoise_filter(self) -> None:
-        self._check_path_trace_denoise(SensorCamera.PathDenoiser.FILTER, "cuda:0" if wp.is_cuda_available() else "cpu")
 
     def test_path_trace_denoise_filter_rejects_multisampling(self) -> None:
         with self.assertRaisesRegex(ValueError, "AntiAliasing.NONE"):
