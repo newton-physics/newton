@@ -2577,6 +2577,33 @@ class TestModelMesh(unittest.TestCase):
         pair = (min(mesh_shape, ground_shape), max(mesh_shape, ground_shape))
         self.assertNotIn(pair, builder.shape_collision_filter_pairs)
 
+    def test_collision_filter_collapsed_base_revolute_to_world(self):
+        """A revolute joint moved onto the world by collapse_fixed_joints() takes the world-joint default and
+        does not filter its link against later static shapes."""
+
+        robot = ModelBuilder()
+        base = robot.add_link()
+        robot.add_shape_box(base, hx=0.2, hy=0.2, hz=0.1)
+        link = robot.add_link()
+        robot.add_shape_sphere(link, radius=0.1)
+        robot.add_articulation(
+            [robot.add_joint_fixed(-1, base), robot.add_joint_revolute(base, link, axis=newton.Axis.Y)]
+        )
+        robot.collapse_fixed_joints()
+
+        plane_after = ModelBuilder()
+        plane_after.add_builder(robot)
+        plane_after.add_ground_plane()
+        plane_before = ModelBuilder()
+        plane_before.add_ground_plane()
+        plane_before.replicate(robot, 2)
+        for case, builder in (("plane after", plane_after), ("plane before replicate", plane_before)):
+            with self.subTest(case=case):
+                plane = builder.shape_type.index(newton.GeoType.PLANE)
+                links = [s for s, b in enumerate(builder.shape_body) if b >= 0]
+                for s in links:
+                    self.assertNotIn((min(s, plane), max(s, plane)), builder.shape_collision_filter_pairs)
+
     def test_validate_structure_invalid_shape_body(self):
         """Test that _validate_structure catches invalid shape_body references."""
         builder = ModelBuilder()

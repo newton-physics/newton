@@ -9376,6 +9376,7 @@ class ModelBuilder:
                 "mimic_joint": self.joint_mimic_joint[i],
                 "mimic_coeffs": self.joint_mimic_coeffs[i],
                 "parent": parent,
+                "original_parent": parent,
                 "child": child,
                 "original_id": i,
             }
@@ -9952,9 +9953,14 @@ class ModelBuilder:
         self.joint_mimic_joint.clear()
         self.joint_mimic_coeffs.clear()
         for joint in retained_joints:
+            parent = body_remap[joint["parent"]]
+            filter_parent = joint["collision_filter_parent"]
+            if parent == -1 and joint["original_parent"] != -1:
+                # The joint now hangs off the world: re-resolve the default for its new parent.
+                filter_parent = self._default_filter_parent(joint["type"], -1)
             self.joint_label.append(joint["label"])
             self.joint_type.append(joint["type"])
-            self.joint_parent.append(body_remap[joint["parent"]])
+            self.joint_parent.append(parent)
             self.joint_child.append(body_remap[joint["child"]])
             self.joint_q_start.append(len(self.joint_q))
             self.joint_qd_start.append(len(self.joint_qd))
@@ -9968,7 +9974,7 @@ class ModelBuilder:
             self.joint_cts.extend(joint["cts"])
             self.joint_armature.extend(joint["armature"])
             self.joint_enabled.append(joint["enabled"])
-            self.joint_collision_filter_parent.append(joint["collision_filter_parent"])
+            self.joint_collision_filter_parent.append(filter_parent)
             self.joint_X_p.append(joint["parent_xform"])
             self.joint_X_c.append(joint["child_xform"])
             self.joint_dof_dim.append(joint["axis_dim"])
