@@ -1082,6 +1082,7 @@ def compute_link_kinematics(
     parent_v_s: wp.spatial_vector,
     parent_a_s: wp.spatial_vector,
     origin: wp.vec3,
+    root_joint: int,
     joint_type: wp.array[int],
     joint_q_start: wp.array[int],
     joint_qd_start: wp.array[int],
@@ -1090,6 +1091,7 @@ def compute_link_kinematics(
     joint_axis: wp.array[wp.vec3],
     joint_dof_dim: wp.array2d[int],
     body_q: wp.array[wp.transform],
+    body_q_com: wp.array[wp.transform],
     joint_X_p: wp.array[wp.transform],
     # outputs
     joint_S_s: wp.array[wp.spatial_vector],
@@ -1116,10 +1118,18 @@ def compute_link_kinematics(
     # compute motion subspace and velocity across the joint (also stores S_s to global memory)
     lin_axis_count = joint_dof_dim[i, 0]
     ang_axis_count = joint_dof_dim[i, 1]
-    # FREE/DISTANCE twists are referenced at the root COM, so their motion subspace takes only the rotation.
     X_sc = X_wpj_local
-    if type == JointType.FREE or type == JointType.DISTANCE:
-        X_sc = wp.transform(wp.vec3(), wp.transform_get_rotation(X_wpj_local))
+    free_like = type == JointType.FREE or type == JointType.DISTANCE
+    if free_like:
+        # A FREE/DISTANCE ``joint_qd`` is the child-COM twist in the parent anchor frame, so its
+        # rotation columns pivot about the child COM. For an articulation's root that point is the
+        # solve origin; for any other FREE joint (a second root, or one below a body) it is not, and
+        # pivoting about the origin would read the linear coordinate as the velocity of the origin.
+        # ``root_joint`` is the articulation's first joint, whose child COM is the origin: skip its load.
+        pivot = wp.vec3()
+        if i != root_joint:
+            pivot = wp.transform_get_translation(body_q_com[child]) - origin
+        X_sc = wp.transform(pivot, wp.transform_get_rotation(X_wpj_local))
     v_j_s, c_app_s = jcalc_motion(
         type,
         joint_axis,
@@ -1132,6 +1142,19 @@ def compute_link_kinematics(
         qd_start,
         joint_S_s,
     )
+    if free_like and parent >= 0:
+        # The rotation columns pivot about the child COM, which moves through the parent frame
+        # with the relative linear velocity: their apparent derivative is (v_rel x w_rel, 0), as
+        # for a D6 joint with linear axes before angular ones. A world-parented FREE joint leaves
+        # this term to the transport that jcalc_integrate and the free-root kernels apply instead.
+        rotation = wp.transform_get_rotation(X_wpj_local)
+        v_rel = wp.quat_rotate(
+            rotation, wp.vec3(joint_qd[qd_start + 0], joint_qd[qd_start + 1], joint_qd[qd_start + 2])
+        )
+        w_rel = wp.quat_rotate(
+            rotation, wp.vec3(joint_qd[qd_start + 3], joint_qd[qd_start + 4], joint_qd[qd_start + 5])
+        )
+        c_app_s = wp.spatial_vector(wp.cross(v_rel, w_rel), wp.vec3())
 
     # body velocity, acceleration
     v_s = parent_v_s + v_j_s
@@ -1199,6 +1222,7 @@ def compute_link_velocity(
     parent_v_s: wp.spatial_vector,
     parent_a_s: wp.spatial_vector,
     origin: wp.vec3,
+    root_joint: int,
     gravity: wp.vec3,
     joint_type: wp.array[int],
     joint_q_start: wp.array[int],
@@ -1229,6 +1253,7 @@ def compute_link_velocity(
         parent_v_s,
         parent_a_s,
         origin,
+        root_joint,
         joint_type,
         joint_q_start,
         joint_qd_start,
@@ -1237,6 +1262,7 @@ def compute_link_velocity(
         joint_axis,
         joint_dof_dim,
         body_q,
+        body_q_com,
         joint_X_p,
         joint_S_s,
         body_v_s,
@@ -1360,6 +1386,7 @@ def eval_rigid_fk_id(
             parent_v_s,
             parent_a_s,
             origin,
+            start,
             gravity_s,
             joint_type,
             joint_q_start,
@@ -1475,6 +1502,7 @@ def eval_rigid_fk_kinematics(
             parent_v_s,
             parent_a_s,
             origin,
+            start,
             joint_type,
             joint_q_start,
             joint_qd_start,
@@ -1483,6 +1511,7 @@ def eval_rigid_fk_kinematics(
             joint_axis,
             joint_dof_dim,
             body_q,
+            body_q_com,
             joint_X_p,
             joint_S_s,
             body_v_s,
@@ -1814,6 +1843,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                             parent_v_s,
                             parent_a_s,
                             origin,
+                            seed_joint,
                             gravity_s,
                             joint_type,
                             joint_q_start,

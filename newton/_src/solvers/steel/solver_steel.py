@@ -2299,9 +2299,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             reuse_kinematics: Opt in to carrying the kinematics and inverse-dynamics terms the solver
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
-                gradients, joint velocity limits, sleeping, the parallel tree, or a FREE or DISTANCE
-                joint that is not the first joint of its articulation; the attribute of the same name
-                reports whether it runs. Off by default: every step then re-derives the kinematics
+                gradients, joint velocity limits, sleeping or the parallel tree; the attribute of the
+                same name reports whether it runs. Off by default: every step then re-derives the kinematics
                 from its input state and publishes through :func:`newton.eval_fk`, as before. With the
                 carry on,
                 the terms belong to the state object they were published into: :meth:`reset` drops
@@ -3290,17 +3289,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         # Carry the end-of-step kinematics and inverse-dynamics terms into the next step's first stage.
         reuse_requested = bool(reuse_kinematics)
-        # A FREE or DISTANCE joint that is not the first joint of its articulation (a free joint below another
-        # body, or a second free root) references its twist at the articulation origin, which the generic
-        # eval_fk publication does not, so such models keep publishing through eval_fk.
-        extra_free_joint = False
-        if model.joint_count and model.joint_articulation is not None:
-            joint_type = model.joint_type.numpy()
-            joint_articulation = model.joint_articulation.numpy()
-            first_joint = model.articulation_start.numpy()[np.maximum(joint_articulation, 0)]
-            free_like = (joint_type == int(JointType.FREE)) | (joint_type == int(JointType.DISTANCE))
-            not_first = (np.arange(model.joint_count) != first_joint) | (model.joint_parent.numpy() >= 0)
-            extra_free_joint = bool(np.any(free_like & (joint_articulation >= 0) & not_first))
         self._reuse_kinematics_enabled = bool(
             reuse_requested
             and model.device.is_cuda
@@ -3310,7 +3298,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._enable_joint_velocity_limits
             and self._tree_plan is None
             and self._sleeping is None
-            and not extra_free_joint
         )
         # The public attribute reports whether the carry runs, as ``deterministic`` reports the mode in effect.
         self._reuse_kinematics = self._reuse_kinematics_enabled

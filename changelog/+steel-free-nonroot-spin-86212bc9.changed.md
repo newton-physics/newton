@@ -1,0 +1,1 @@
+Let `SolverSteel`'s `reuse_kinematics` carry the kinematics of articulations with a FREE or DISTANCE joint that is not their first joint; such joints now reference their twists at the child COM, as `newton.eval_fk` does, so these models no longer fall back to recomputing every step.
