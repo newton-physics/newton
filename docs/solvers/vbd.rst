@@ -171,6 +171,101 @@ the hard-contact switch ``rigid_contact_hard``, and the hard/soft joint API
 (``vbd:joint_is_hard``, ``SolverVBD.set_joint_constraint_mode()``, and
 ``SolverVBD.JointSlot``).
 
+.. _vbd-cable-relaxation:
+
+Cable relaxation
+^^^^^^^^^^^^^^^^
+
+VBD rod joints support experimental relaxation in bending, twist and axial
+stretch. At a fixed deformation the resisting force or moment decays. Under a
+sustained load the cable creeps. The authored row stiffness :math:`k` is the
+long-time stiffness. Each Maxwell branch adds a transient stiffness :math:`k_b`,
+giving an instantaneous stiffness of :math:`k + \sum_b k_b`. One branch with
+positive equilibrium stiffness and zero row damping gives a standard linear
+solid (SLS). Shear retains its existing response. Ordinary row damping and
+Dahl hysteresis act independently.
+
+The ``model.vbd`` material attributes are ``wp.vec4`` per joint, with one
+component per branch (up to four).
+
+- ``visco_tau`` is the relaxation time in seconds, shared by its active rows.
+- For each of ``bend``, ``twist`` and ``stretch``, choose one stiffness input.
+  ``visco_*_ratio`` multiplies the row's equilibrium stiffness (so a ratio on a
+  zero-stiffness row resolves to zero). ``visco_*_ke`` sets the branch
+  stiffness directly (N·m/rad for bend and twist, N/m for stretch), including
+  when the equilibrium stiffness is zero. Leave the other input zero. Ratios
+  follow changes in segment stiffness. Absolute values need rescaling if segment
+  lengths change. Use finite, nonnegative values. Branch stiffnesses and their
+  sum with the equilibrium stiffness must fit in float32. Forces and tangents
+  also use float32. At extreme scales, multiplying stiffness by deformation or
+  stored history can overflow even when the net force is zero.
+
+Register the attributes before building the rod. Set a positive time and
+branch stiffness before constructing the solver. This example gives every rod
+joint one bending branch with twice the equilibrium stiffness and a relaxation
+time of 0.5 s.
+
+.. code-block:: python
+
+   import warp as wp
+
+   import newton
+
+   builder = newton.ModelBuilder()
+   newton.solvers.SolverVBD.register_custom_attributes(builder)
+   rod = newton.Rod.create_straight(
+       start=wp.vec3(0.0, 0.0, 1.0),
+       direction=wp.vec3(1.0, 0.0, 0.0),
+       length=0.4,
+       segment_count=20,
+       radius=0.0032,
+   )
+   builder.add_rod(rod=rod, stretch_stiffness=1.0e5, bend_stiffness=0.6, bend_damping=0.0)
+   builder.color()
+   model = builder.finalize()
+   model.vbd.visco_tau.fill_(wp.vec4(0.5, 0.0, 0.0, 0.0))
+   model.vbd.visco_bend_ratio.fill_(wp.vec4(2.0, 0.0, 0.0, 0.0))
+   solver = newton.solvers.SolverVBD(model)
+   state_in, state_out = model.state(), model.state()
+   solver.step(state_in, state_out, None, None, 1.0 / 240.0)
+
+For per-cable materials, unpack ``_, joints = builder.add_rod(...)``. Before
+finalizing the builder, set the relaxation times on those joints. For example,
+with ``tau = wp.vec4(0.5, 0.0, 0.0, 0.0)``, use
+``builder.custom_attributes["vbd:visco_tau"].values.update(dict.fromkeys(joints, tau))``.
+Apply the same pattern to the stiffness attribute and omit the model-wide
+``fill_()`` calls above.
+
+USD cable curves accept the same attributes as ``newton:vbd:visco_*``
+``float4`` tuples such as ``(0.5, 0.0, 0.0, 0.0)`` (scalar values broadcast to
+all four branches). After editing an enabled model, call
+``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``.
+If all branches were inactive at construction, rebuild the solver and recapture
+any CUDA graphs to enable relaxation.
+
+**Initial state and restarts.** A new State starts relaxed in the rest shape.
+For a cable already relaxed in a deformed pose, set the pose and call
+:meth:`~newton.solvers.SolverVBD.relax_rod_history` before stepping. To resume
+a standalone VBD trajectory, restore the full State, including the branch history and twist
+reference, after any :meth:`~newton.solvers.SolverVBD.reset`. Twist changes
+between sampled poses and within a step must stay below half a turn per joint.
+The transient branches can track crossings of :math:`\pm\pi`. The equilibrium
+twist spring uses the principal angle. Branch histories use float32. After a
+large preload, a small change in deformation can produce a per-step history
+increment too small to represent, so the added stress may stop relaxing.
+
+**Coupled solves.** VBD must integrate the rod bodies. A
+:class:`~newton.solvers.experimental.coupled.SolverCoupled` entry keeps its own
+history. A saved parent State alone cannot resume a coupled rod's material history.
+To initialize a relaxed pose, call ``coupled.sync_entry_states(state)``, then
+``coupled.solver(name).relax_rod_history(coupled.entry_state(name, "input"))``.
+Use ``coupled.reset(state)`` to restore the model default. Repeated advances
+of the same entry within one interval require an explicit restart.
+:class:`~newton.solvers.experimental.coupled.SolverCoupledProxy` rejects bidirectional
+proxy groups when either entry has active rod relaxation.
+
+See the :ref:`cable examples <vbd-cable-examples>` for the release validation.
+
 Scene-authored settings
 ^^^^^^^^^^^^^^^^^^^^^^^
 

@@ -645,8 +645,9 @@ def _cable_joint_custom_attributes(builder: ModelBuilder, prim: Usd.Prim) -> dic
 
 def _apply_cable_joint_custom_attributes(builder: ModelBuilder, values: dict, joints: list[int]) -> None:
     """Apply curve-authored joint custom attributes to every rod joint generated from the curve."""
-    if values and joints:
-        builder._process_custom_attributes(list(joints), values, Model.AttributeFrequency.JOINT)
+    if values:
+        for joint in joints:
+            builder._process_custom_attributes(joint, values, Model.AttributeFrequency.JOINT)
 
 
 def _read_cable_articulation_root(

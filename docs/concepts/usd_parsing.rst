@@ -568,10 +568,10 @@ directly from the curve; no articulation API schema needs to be applied to it. I
 any member curve authoring self-collision off disables it for the whole graph. A cable joined to
 a rigid body's articulation follows that articulation's setting.
 
-Joint custom attributes authored on the curve, such as ``newton:vbd:visco_bend_ratio``, apply to
-every rod joint generated from it. Wildcard attributes, which derive their values from joint prims,
-are not read from curves. A welded graph takes these values from its first curve, as it does the
-material, and warns when member curves differ.
+Registered :ref:`joint custom attributes <custom_attributes>` authored on the curve, such
+as ``newton:vbd:visco_bend_ratio``, apply to every rod joint generated from it. Wildcard attributes,
+which derive their values from joint prims, are not read from curves. A welded graph takes these
+values from its first curve, as it does the material, and warns when member curves differ.
 
 .. code-block:: python
 
@@ -602,8 +602,9 @@ see :ref:`deformable-objects-welded-usd-graphs` for per-curve lookup.
 
 .. note::
 
-   Solver tuning that is not part of the supported AOUSD schemas or a documented Newton schema
-   extension is not imported; supply it on the builder or model after import.
+   Unregistered solver tuning that is not part of the supported AOUSD schemas or a documented Newton
+   schema extension is not imported; register solver custom attributes before import (see
+   :ref:`custom_attributes`) or supply settings on the builder or model afterward.
 
 Reading a deformable bind pose
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

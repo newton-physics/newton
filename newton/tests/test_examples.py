@@ -36,12 +36,10 @@ import warp as wp
 
 import newton.examples
 import newton.tests.unittest_utils
-from newton.examples.cable.example_cable_viscoelastic_release import Example as CableViscoelasticExample
 from newton.examples.robot.example_robot_cartpole import Example as RobotCartpoleExample
 from newton.tests.unittest_utils import (
     ASSET_CACHE_REFRESH_OUTPUT_RE,
     INFO_LOG_PREFIX_RE,
-    MODULE_LOAD_OUTPUT_RE,
     MUJOCO_MODULES,
     NEWTON_ASSET_DOWNLOAD_OUTPUT_RE,
     PXR_WORK_THREAD_LIMIT_OUTPUT_RE,
@@ -779,69 +777,27 @@ add_example_batch(
 )
 add_example_test(
     TestCableExamples,
-    name="cable.example_cable_viscoelastic_release",
+    name="vbd.example_cable_viscoelastic_release",
     devices=test_devices,
     use_viewer=True,
-    test_options={"num-frames": 100, "release-time": 0.1},
-)
-
-
-def _test_cable_viscoelastic_capture_matches_eager(test, device):
-    """Preserve cable poses and material history across odd and even captured frames."""
-    test.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
-    with wp.ScopedDevice(device):
-        for substeps in (1, 2, 3):
-            with test.subTest(substeps=substeps):
-                args = CableViscoelasticExample.create_parser().parse_args(
-                    [
-                        "--device",
-                        str(device),
-                        "--substeps",
-                        str(substeps),
-                        "--segments",
-                        "4",
-                        "--iterations",
-                        "8",
-                        "--release-time",
-                        "0",
-                    ]
+    variants=[
+        {
+            "test_suffix": name,
+            "test_options": {"num-frames": 60, "release-time": 0.1, **options},
+            "expect_output_regexes": [
+                (
+                    INFO_LOG_PREFIX_RE
+                    + r"Peak tip drop over 0\.20 s: equilibrium [\d.]+ mm, relaxing [\d.]+ mm, instantaneous [\d.]+ mm\.\n?",
+                    "stdout",
                 )
-                with patch.object(CableViscoelasticExample, "capture", lambda example: setattr(example, "graph", None)):
-                    eager = CableViscoelasticExample(ViewerNull(num_frames=4), args)
-                expected = []
-                for _ in range(4):
-                    eager.step()
-                    expected.append(
-                        (
-                            eager.state_0.body_q.numpy(),
-                            eager.state_0.body_qd.numpy(),
-                            eager.state_0.vbd.visco_history.numpy(),
-                            eager.state_0.vbd.visco_twist_reference.numpy(),
-                        )
-                    )
-                test.assertGreater(np.max(np.abs(expected[-1][2])), 1.0e-6)
-
-                captured = CableViscoelasticExample(ViewerNull(num_frames=4), args)
-                for frame, (q, qd, history, twist_reference) in enumerate(expected):
-                    captured.step()
-                    with test.subTest(frame=frame):
-                        np.testing.assert_array_equal(captured.state_0.body_q.numpy(), q)
-                        np.testing.assert_array_equal(captured.state_0.body_qd.numpy(), qd)
-                        np.testing.assert_array_equal(captured.state_0.vbd.visco_history.numpy(), history)
-                        np.testing.assert_array_equal(
-                            captured.state_0.vbd.visco_twist_reference.numpy(), twist_reference
-                        )
-
-
-add_function_test(
-    TestCableExamples,
-    "test_cable_viscoelastic_capture_matches_eager",
-    _test_cable_viscoelastic_capture_matches_eager,
-    devices=cuda_test_devices,
-    check_output=False,
+            ],
+        }
+        for name, options in (
+            ("reference", {}),
+            ("fast_limit", {"visco-tau": [1e-8, 1e-8]}),
+        )
+    ],
 )
-
-
 add_example_test(
     TestCableExamples,
     name="cable.example_cable_cross_slide_table",

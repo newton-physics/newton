@@ -1098,8 +1098,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         # Pack relaxation only after canonical rod DOF and material validation in _init_rigid_system.
         relaxation = self._rod_relaxation_values()
-        if relaxation is not None and not integrates_rigid_bodies:
-            raise ValueError("Rod relaxation requires SolverVBD to integrate the rigid bodies.")
+        self.enable_rod_visco: bool = relaxation is not None
         self.joint_visco = (
             wp.empty(0, dtype=wp.mat44, device=self.device)
             if relaxation is None
@@ -1108,16 +1107,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Frozen branch sums: (bend, twist, stretch stiffness, input twist angle) and force offsets.
         self.joint_visco_step = wp.zeros(self.joint_visco.shape[0], dtype=wp.vec4, device=self.device)
         self.joint_visco_offset = wp.zeros(self.joint_visco.shape[0], dtype=wp.vec4, device=self.device)
-        # Set while a SolverCoupled entry: current history and its interval-start copy.
+        # Set while a SolverCoupled entry: current history and its interval-start snapshot.
         self._coupling_visco_history: wp.array | None = None
-        self._coupling_visco_start: wp.array | None = None
+        self._coupling_visco_history_snapshot: wp.array | None = None
         self._coupling_visco_twist_reference: wp.array | None = None
-        self._coupling_visco_twist_start: wp.array | None = None
+        self._coupling_visco_twist_snapshot: wp.array | None = None
 
         self._solve_rigid_body_kernel = create_solve_rigid_body(
             model.tendon_count > 0,
             integrates_rigid_bodies and self.joint_constraint_count > 0,
-            relaxation is not None,
+            self.enable_rod_visco,
         )
         if integrates_rigid_bodies:
             self._set_module_options(
@@ -1707,11 +1706,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         Args:
             enabled: Whether the coupler may restart an interval's solve.
         """
-        if self.joint_visco.shape[0] > 0:
+        if self.enable_rod_visco:
             self._coupling_visco_history = wp.clone(self.model.vbd.visco_history)
-            self._coupling_visco_start = wp.clone(self._coupling_visco_history) if enabled else None
+            self._coupling_visco_history_snapshot = wp.clone(self._coupling_visco_history) if enabled else None
             self._coupling_visco_twist_reference = wp.clone(self.model.vbd.visco_twist_reference)
-            self._coupling_visco_twist_start = wp.clone(self._coupling_visco_twist_reference) if enabled else None
+            self._coupling_visco_twist_snapshot = wp.clone(self._coupling_visco_twist_reference) if enabled else None
 
     def coupling_notify_input_state_update(
         self,
@@ -1729,14 +1728,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._apply_module_options()
         flags = int(flags)
 
-        if dt > 0.0 and self._coupling_visco_start is not None:
+        if dt > 0.0 and self._coupling_visco_history_snapshot is not None:
             # Replay the interval-start history on restart; snapshot it only on new pose updates.
             if iteration_restart:
-                wp.copy(dest=self._coupling_visco_history, src=self._coupling_visco_start)
-                wp.copy(dest=self._coupling_visco_twist_reference, src=self._coupling_visco_twist_start)
+                wp.copy(dest=self._coupling_visco_history, src=self._coupling_visco_history_snapshot)
+                wp.copy(dest=self._coupling_visco_twist_reference, src=self._coupling_visco_twist_snapshot)
             elif flags & StateFlags.BODY_Q:
-                wp.copy(dest=self._coupling_visco_start, src=self._coupling_visco_history)
-                wp.copy(dest=self._coupling_visco_twist_start, src=self._coupling_visco_twist_reference)
+                wp.copy(dest=self._coupling_visco_history_snapshot, src=self._coupling_visco_history)
+                wp.copy(dest=self._coupling_visco_twist_snapshot, src=self._coupling_visco_twist_reference)
 
         if (
             flags & StateFlags.PARTICLE_Q
@@ -2192,6 +2191,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         A branch's stiffness on a row is either its ratio times the row's authored equilibrium
         stiffness or its direct stiffness, mutually exclusive per rod joint, row, and branch.
         Returns ``None`` when no rod joint has an active branch or the attributes are not registered.
+        An active branch is an error when an external solver integrates the rigid bodies.
         """
         model = self.model
         if model.joint_count == 0:
@@ -2200,14 +2200,23 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         arrays = [getattr(attrs, name, None) for name in _ROD_RELAXATION_ATTRIBUTES]
         if any(array is None for array in arrays):
             return None
-        raw = np.stack([self._to_numpy(array, dtype=np.float64) for array in arrays], axis=1)
-        if not np.all(np.isfinite(raw)) or np.any(raw < 0.0):
-            raise ValueError(f"model.vbd.{{{', '.join(_ROD_RELAXATION_ATTRIBUTES)}}} values must be finite and >= 0.")
+        columns = []
+        for name, array in zip(_ROD_RELAXATION_ATTRIBUTES, arrays, strict=True):
+            values = self._to_numpy(array, dtype=np.float64)
+            if not np.all(np.isfinite(values)) or np.any(values < 0.0):
+                raise ValueError(f"model.vbd.{name} values must be finite and >= 0.")
+            columns.append(values)
+        if not any(np.any(column) for column in columns[1:]):
+            return None
         rod = self._to_numpy(model.joint_type) == JointType.ROD
         if not np.any(rod):
             return None
-        for mode, ratio_col, ke_col in (("bend", 1, 4), ("twist", 2, 5), ("stretch", 3, 6)):
-            if np.any((raw[rod, ratio_col] > 0.0) & (raw[rod, ke_col] > 0.0)):
+        material = np.stack(columns, axis=1)[rod]
+        tau = material[:, 0]
+        ratios = material[:, 1:4]
+        stiffness = material[:, 4:7].copy()
+        for row, mode in enumerate(("bend", "twist", "stretch")):
+            if np.any((ratios[:, row] > 0.0) & (stiffness[:, row] > 0.0)):
                 raise ValueError(
                     f"model.vbd.visco_{mode}_ratio and model.vbd.visco_{mode}_ke cannot both be positive "
                     "on the same rod joint and branch."
@@ -2216,29 +2225,37 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         authored = self._to_numpy(model.joint_target_ke, dtype=np.float64)
         # Rod rows read the canonical DOFs: bend = angular X, twist = angular Z, stretch = linear Z.
         authored = np.stack([authored[dof + 3], authored[dof + 5], authored[dof + 2]], axis=1)
-        ratios = raw[rod, 1:4]
-        stiffness = raw[rod, 4:7].copy()
-        ratio_active = ratios > 0.0
-        stiffness[ratio_active] = (
-            ratios[ratio_active] * np.broadcast_to(authored[:, :, None], ratios.shape)[ratio_active]
-        )
+        np.multiply(ratios, authored[:, :, None], out=stiffness, where=ratios > 0.0)
+        if not self._integrates_rigid_bodies:
+            if np.any((tau[:, None, :] > 0.0) & (~np.isfinite(stiffness) | (stiffness > 0.0))):
+                raise ValueError("Rod relaxation requires SolverVBD to integrate the rigid bodies.")
+            _validate_compliant_alm_material_coefficient(stiffness, "Rod relaxation branch stiffness")
+            return None
         _validate_compliant_alm_material_coefficient(stiffness, "Rod relaxation branch stiffness")
-        stiffness = np.where(raw[rod, 0, None, :] > 0.0, stiffness, 0.0)
-        # Validate the instantaneous total before storing branches or summing them in float32 kernels.
+        stiffness = np.where(tau[:, None, :] > 0.0, stiffness, 0.0)
         _validate_compliant_alm_material_coefficient(
             authored + np.sum(stiffness, axis=2), "Rod relaxation instantaneous stiffness"
         )
-        values = np.zeros((model.joint_count, 4, 4), dtype=np.float32)
-        values[rod, 0] = raw[rod, 0]
-        values[rod, 1:4] = stiffness
-        if not np.any((values[:, 0] > 0.0) & np.any(values[:, 1:] > 0.0, axis=1)):
+        stiffness = stiffness.astype(np.float32)
+        if not np.any(stiffness):
             return None
+        # The kernel sums nonnegative step stiffnesses in branch order, then adds the equilibrium row.
+        # The instantaneous branch stiffness bounds its step stiffness for every timestep.
+        with np.errstate(over="ignore"):
+            branch_sum = np.zeros_like(stiffness[:, :, 0])
+            for branch in range(stiffness.shape[2]):
+                branch_sum += stiffness[:, :, branch]
+            if np.any(np.isinf(authored.astype(np.float32) + branch_sum)):
+                raise ValueError("Rod relaxation instantaneous stiffness must not exceed the float32 maximum")
+        values = np.zeros((model.joint_count, 4, 4), dtype=np.float32)
+        values[rod, 0] = tau
+        values[rod, 1:4] = stiffness
         return np.ascontiguousarray(values.transpose(0, 2, 1))
 
     def _refresh_rod_relaxation(self) -> None:
         """Copy edited relaxation parameters into the existing buffer so captured graphs stay valid."""
         relaxation = self._rod_relaxation_values()
-        if self.joint_visco.shape[0] > 0:
+        if self.enable_rod_visco:
             # No active branch keeps the buffer, with zero gains.
             values = np.zeros((self.joint_visco.shape[0], 4, 4), np.float32) if relaxation is None else relaxation
             self.joint_visco.assign(values)
@@ -2247,7 +2264,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     def _rod_visco_history(self, state: State, name: str = "visco_history") -> wp.array | None:
         """Return a rod material State array, or its solver-owned counterpart when coupled."""
-        if self.joint_visco.shape[0] == 0:
+        if not self.enable_rod_visco:
             return None
         coupled = getattr(self, f"_coupling_{name}")
         if coupled is not None:
@@ -2256,6 +2273,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if history is None:
             raise ValueError(f"Rod relaxation is active but state.vbd.{name} is missing; use model.state().")
         return history
+
+    def _validate_rod_visco_pair(self, history: wp.array, reference: wp.array) -> None:
+        """Verify that paired rod relaxation State arrays match this model and device."""
+        for name, array, dtype in (
+            ("visco_history", history, wp.mat44),
+            ("visco_twist_reference", reference, wp.float32),
+        ):
+            if array.dtype != dtype or array.shape != (self.model.joint_count,) or array.device != self.device:
+                raise ValueError(
+                    f"state.vbd.{name} must match this model's shape, dtype, and device; use model.state()."
+                )
 
     def _rod_visco_history_targets(self, state: State) -> tuple[tuple[wp.array, wp.array], ...]:
         """Return the paired history/reference buffers modified by reset and pose initialization."""
@@ -2266,7 +2294,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self._coupling_visco_history is not None:
             namespace = getattr(state, "vbd", None)
             for history, reference in (
-                (self._coupling_visco_start, self._coupling_visco_twist_start),
+                (self._coupling_visco_history_snapshot, self._coupling_visco_twist_snapshot),
                 (getattr(namespace, "visco_history", None), getattr(namespace, "visco_twist_reference", None)),
             ):
                 if history is None and reference is None:
@@ -2278,14 +2306,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 if all(history is not pair[0] or reference is not pair[1] for pair in targets):
                     targets.append((history, reference))
         for history, reference in targets:
-            for name, array, dtype in (
-                ("visco_history", history, wp.mat44),
-                ("visco_twist_reference", reference, wp.float32),
-            ):
-                if array.dtype != dtype or array.shape != (self.model.joint_count,) or array.device != self.device:
-                    raise ValueError(
-                        f"state.vbd.{name} must match this model's shape, dtype, and device; use model.state()."
-                    )
+            self._validate_rod_visco_pair(history, reference)
         return tuple(targets)
 
     def _init_joint_constraint_layout(self) -> np.ndarray:
@@ -2614,27 +2635,22 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         entirely when no joint enables it at construction, so reconstruct the
         solver after making them positive.
 
-        Rod relaxation adds up to four Maxwell branches (a Prony series) to the bend, twist, and axial
-        stretch rows of a rod joint. Each attribute is a ``wp.vec4`` whose component ``b`` belongs to
-        branch ``b``: ``visco_tau`` [s] is its relaxation time, shared by the three rows, and each
-        row's branch stiffness ``k_b`` is specified either via ``visco_*_ratio`` [dimensionless] as a
-        multiple of that row's authored equilibrium stiffness ``k`` (following ``k`` when the segment
-        length changes) or directly via ``visco_bend_ke``, ``visco_twist_ke`` [N·m/rad], and
-        ``visco_stretch_ke`` [N/m], which also act on pure Maxwell rows with ``k == 0``.
-        The ratio and ``_ke`` forms are mutually exclusive on the same rod joint, row, and branch.
-        A branch drives a row where its time and stiffness are positive; enable at least one before
-        constructing the solver, after which edits take effect through
+        Each rod joint supports up to four Maxwell branches, one per component of each ``wp.vec4``
+        material attribute. Within a branch, bend, twist, and axial stretch share a relaxation time
+        ``visco_tau`` [s]. For each mode and branch, choose one stiffness input and leave the other zero:
+
+        - ``visco_*_ratio`` [dimensionless] sets branch stiffness as a multiple of the mode's
+          equilibrium stiffness (resolving to zero when that equilibrium stiffness is zero).
+        - ``visco_*_ke`` sets branch stiffness directly [N·m/rad for bend and twist, N/m for stretch],
+          including when the equilibrium stiffness is zero.
+
+        State attributes store per-joint branch viscous deformations ``visco_history``
+        (``wp.mat44`` rows ``(bend_x, bend_y, twist, axial_extension)`` [dimensionless, dimensionless,
+        rad, m]) and the previous principal twist angle ``visco_twist_reference`` [rad].
+        To enable relaxation, set a positive time and stiffness on at least one branch before
+        constructing the solver; apply later material edits with
         ``notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``.
-        The relaxation history is a ``wp.mat44`` per joint whose row ``b`` holds branch ``b``'s
-        ``(bend_x, bend_y, twist, axial extension)`` [dimensionless, dimensionless, rad, m]. It is
-        trajectory data stored on :class:`~newton.State` (zero means relaxed in the rest
-        configuration). ``visco_twist_reference`` [rad] stores the previous principal twist angle;
-        all branches share its chart, preserving accumulated transient twist across angle boundaries.
-        Input pose edits and each step's trial/accepted twist change must be less than pi radians;
-        whole turns cannot be inferred from two poses. Both arrays are restored by :meth:`reset`;
-        :meth:`relax_rod_history` instead relaxes them in the current pose.
-        As a ``SolverCoupled`` entry the solver keeps this history itself,
-        because the coupler refills its entry states every interval; State copies do not carry it there.
+        See :ref:`vbd-cable-relaxation` for history initialization, twist limits, and coupled solvers.
 
         .. experimental::
 
@@ -2960,14 +2976,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 ``solver_residual_history`` was allocated for a different ``iterations`` count.
         """
         # Validate both material states before initialization can overwrite the input pose.
-        if self.joint_visco.shape[0] > 0:
+        if self.enable_rod_visco:
             for state in (state_in, state_out):
-                for name, dtype in (("visco_history", wp.mat44), ("visco_twist_reference", wp.float32)):
-                    array = self._rod_visco_history(state, name)
-                    if array.dtype != dtype or array.shape != (self.model.joint_count,) or array.device != self.device:
-                        raise ValueError(
-                            f"state.vbd.{name} must match this model's shape, dtype, and device; use model.state()."
-                        )
+                self._validate_rod_visco_pair(
+                    self._rod_visco_history(state),
+                    self._rod_visco_history(state, "visco_twist_reference"),
+                )
 
         contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
@@ -3214,6 +3228,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # binds, and a supplied array is itself the kernel's reset signal.
         body_q = None
         body_qd = None
+        visco_targets = ()
         if self._integrates_rigid_bodies:
             if flags_value & int(StateFlags.BODY_Q) and state.body_q is not None:
                 if state.body_q.device != self.device:
@@ -3227,6 +3242,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         f"state.body_qd is on device {state.body_qd.device}, expected solver device {self.device}."
                     )
                 body_qd = state.body_qd
+            visco_targets = self._rod_visco_history_targets(state)
 
         # Particle state reset mirrors the rigid path: only a requested, on-device
         # State array binds, and a bound array is itself the kernel's per-field
@@ -3280,7 +3296,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             return
 
         # Rod relaxation history restarts from the model default (zero: relaxed at rest).
-        for visco_history, twist_reference in self._rod_visco_history_targets(state):
+        for visco_history, twist_reference in visco_targets:
             wp.launch(
                 kernel=reset_rod_visco_history,
                 dim=model.joint_count,
@@ -4277,7 +4293,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._refresh_rigid_contact_state(contacts, refresh)
 
             # Freeze material history in the input pose's twist chart before forward prediction.
-            if self.joint_visco.shape[0] > 0:
+            if self.enable_rod_visco:
                 wp.launch(
                     kernel=prepare_rod_visco_step,
                     inputs=[
@@ -5614,7 +5630,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 device=self.device,
             )
 
-        if self.joint_visco.shape[0] > 0:
+        if self.enable_rod_visco:
             wp.launch(
                 kernel=update_rod_visco_history,
                 inputs=[

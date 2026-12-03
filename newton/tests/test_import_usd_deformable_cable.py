@@ -186,8 +186,20 @@ class TestUSDDeformableCable(unittest.TestCase):
                 Gf.Vec4f(ratio, 0, 0, 0)
             )
             prim.CreateAttribute("newton:vbd:visco_tau", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0.5, 0, 0, 0))
+            prim.CreateAttribute("newton:test:tuple_vec", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(1.0, 2.0, 3.0))
         builder = newton.ModelBuilder()
         newton.solvers.SolverVBD.register_custom_attributes(builder)
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="tuple_vec",
+                frequency=newton.Model.AttributeFrequency.JOINT,
+                dtype=wp.vec3,
+                default=wp.vec3(0.0),
+                namespace="test",
+                usd_attribute_name="newton:test:tuple_vec",
+                usd_value_transformer=lambda value, _ctx: (float(value[0]), float(value[1]), float(value[2])),
+            )
+        )
         with self.assertLogs("newton", level="WARNING") as logs:
             builder.add_usd(stage)
         self.assertTrue(any("differing joint custom attributes" in message for message in logs.output))
@@ -196,6 +208,7 @@ class TestUSDDeformableCable(unittest.TestCase):
         self.assertGreater(np.count_nonzero(rods), 0)
         np.testing.assert_array_equal(model.vbd.visco_stretch_ratio.numpy()[rods], [[2.0, 0.0, 0.0, 0.0]] * rods.sum())
         np.testing.assert_array_equal(model.vbd.visco_tau.numpy()[rods], [[0.5, 0.0, 0.0, 0.0]] * rods.sum())
+        np.testing.assert_array_equal(model.test.tuple_vec.numpy()[rods], [[1.0, 2.0, 3.0]] * rods.sum())
         np.testing.assert_array_equal(model.vbd.visco_stretch_ratio.numpy()[~rods], 0.0)
 
     def test_cable_self_collision_flag(self):
