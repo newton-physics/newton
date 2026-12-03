@@ -1791,12 +1791,16 @@ class SolverSteel(SolverBase, CouplingInterface):
     64 DOFs, joint velocity-limit and joint friction rows are disabled, the model has no mimic or loop-closing
     joints, drives are augmented and contacts use hard point friction or persistent friction patches
     (no warm start, regularization, velocity-only iterations, friction gap threshold, restitution,
-    contact torsion, compliance or Nesterov momentum): the mass matrix is assembled and factored in
-    the fill-free pattern of the kinematic tree, and constraint rows keep only the DOFs
-    that support them.
+    contact torsion, compliance or Nesterov momentum), and the row capacities fit the sparse
+    kernels: worlds x ``articulation_constraint_max`` x the DOFs a row touches stays within
+    2**31 - 1 elements, and the sparse solve's shared memory holds the
+    ``articulation_constraint_max`` and ``free_body_constraint_max`` rows. The mass matrix is then
+    assembled and factored in the fill-free pattern of the kinematic tree, and constraint rows
+    keep only the DOFs that support them.
     Otherwise, and for free bodies, dense factors are used. Both give the same dynamics up
-    to floating-point rounding. The selection follows the model's structure only; it is not
-    a performance prediction. Sparse factors take longer to set up and, depending on the
+    to floating-point rounding. The selection follows the model's structure, the world count
+    and these capacities; it is not a performance prediction, and the dense factors of a large
+    scene can need much more memory. Sparse factors take longer to set up and, depending on the
     articulation and the number of worlds, can run faster or markedly slower than dense
     factors. Articulations whose DOFs are not coupled at all, for example independent
     single-DOF branches of a fixed base, have a diagonal mass matrix; they skip the
