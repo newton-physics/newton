@@ -62,6 +62,14 @@ class PathParams:
     fog_anisotropy: wp.float32
 
 
+EDGE_SAMPLE_FACTOR = 2
+"""How many times :attr:`RenderConfig.path_samples_per_pixel` a pixel takes, in a second pass, when its samples'
+camera rays find different surfaces, with :func:`jitters`."""
+
+EDGE_PIXEL_SHARE = 4
+"""Up to one in this many pixels takes the second pass; edges past that keep their first samples."""
+
+
 def jitters(config: RenderConfig) -> bool:
     """Whether path samples spread their camera rays over the pixel: with more than one sample, without fog
     or other anti-aliasing."""
@@ -324,7 +332,8 @@ def create_path_radiance_function(
 
     It returns that radiance, the part of it from the first hit's emission and analytic lights (zero
     unless :attr:`RenderState.render_path_light`), and, when :func:`jitters`, the samples' mean albedo
-    and the fraction of their camera rays that hit; camera rays that miss see linear ``background``.
+    and the fraction of their camera rays that hit, and whether they find different surfaces; camera rays
+    that miss see linear ``background``.
     """
     trace = raytrace.create_trace_function(config, state, optix)
     fog = config.path_fog_density > 0.0
@@ -417,6 +426,7 @@ def create_path_radiance_function(
         bounce = wp.int32(0)
         albedo_sum = wp.vec3f(0.0)  # of the samples' camera ray hits
         hits = wp.int32(0)  # samples whose camera ray hit
+        on_center = wp.int32(0)  # samples whose camera ray finds the center ray's surface, or misses with it
         pixel_u = wp.float32(0.0)
         pixel_v = wp.float32(0.0)
         if wp.static(jitter):
@@ -585,8 +595,14 @@ def create_path_radiance_function(
                     step = 0
                     alive = False
                     if wp.static(jitter):
-                        if bounce == 0 and hit.shape_index != raytrace.NO_HIT_SHAPE_ID:
-                            hits += 1
+                        if bounce == 0:
+                            if hit.shape_index != raytrace.NO_HIT_SHAPE_ID:
+                                hits += 1
+                            # The same surface: the same shape, facing about the same way.
+                            if hit.shape_index == first.shape_index and wp.dot(
+                                hit.normal, first.normal
+                            ) >= 0.9 * wp.length(hit.normal) * wp.length(first.normal):
+                                on_center += 1
                     if hit.shape_index == raytrace.NO_HIT_SHAPE_ID:
                         sees_sky = wp.bool(wp.static(config.enable_ambient_lighting))
                         if wp.static(jitter):
@@ -694,12 +710,13 @@ def create_path_radiance_function(
                     in_fog = True
                     point = ray_origin - first_wo * (-wp.log(1.0 - wp.randf(rng) * (1.0 - clear)) / params.fog_density)
                     throughput = wp.vec3f(1.0 - clear)
-        # Without jitter, the mean albedo and coverage are unused.
+        # Without jitter, the mean albedo, coverage and edge flag are unused.
         return (
             total / float(samples),
             direct / float(samples),
             albedo_sum / float(wp.max(hits, 1)),
             float(hits) / float(samples),
+            on_center < samples,
         )
 
     return path_radiance

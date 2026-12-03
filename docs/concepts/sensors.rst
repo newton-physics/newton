@@ -225,7 +225,8 @@ and :meth:`~newton.ModelBuilder.add_usd` fills them from each shape's bound ``Us
 - ``path_fog_density`` fills the space in front of the camera with fog that scatters light into
   god rays. Light reaching the fog is not attenuated, and rays that hit nothing see no fog.
 - With more than one ``path_samples_per_pixel``, each sample traces its own camera ray through the
-  pixel, which anti-aliases edges and details smaller than a pixel.
+  pixel, which anti-aliases edges and details smaller than a pixel. A pixel whose samples find
+  different surfaces takes twice as many in a second pass, so edges stay smooth at few samples per pixel.
 
 ``tone_mapping`` maps radiance into the color output in either mode: ``SensorCamera.ToneMapping.NONE``
 (default) clips it at 1, and ``ACES`` rolls highlights off as RTX renderers do by default. HDR color

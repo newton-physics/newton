@@ -2570,6 +2570,36 @@ class TestSensorCamera(unittest.TestCase):
         self.assertTrue(np.any(edge & ~center_hit))
         self.assertAlmostEqual(smooth.sum(), aliased.sum(), delta=0.05 * aliased.sum())
 
+    def test_path_trace_edges_take_more_samples(self, device: str = "cpu", backend: str = "warp") -> None:
+        """A pixel whose path samples find different surfaces takes more samples, so 2 samples per pixel still
+        average a silhouette's coverage finer than halves."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SensorCamera.register_custom_attributes(builder)
+        body = builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -2.0), q=wp.quat_identity()))
+        builder.add_shape_sphere(
+            body, radius=0.5, color=(0.0, 0.0, 0.0), custom_attributes={"render:emissive_color": wp.vec3(1.0)}
+        )
+        model = builder.finalize(device=device)
+        if backend == "optix":
+            model.bvh_build_shapes(model.state(), backend="optix")
+        camera = SensorCamera(model, backend=backend)
+        hdr = wp.zeros((1, 16, 16), dtype=wp.vec3f, device=device)
+        camera.update(
+            model.state(),
+            self._identity_transforms(1, device),
+            self._rays(16, 16, device=device),
+            hdr_color_image=hdr,
+            render_config=SensorCamera.RenderConfig(
+                render_mode=SensorCamera.RenderMode.PATH_TRACE,
+                enable_ambient_lighting=False,
+                path_samples_per_pixel=2,
+            ),
+        )
+        value = hdr.numpy()[0, ..., 0]
+        halves = np.abs(value * 2.0 - np.round(value * 2.0))
+        self.assertTrue(np.any(halves > 0.1))
+        self.assertTrue(np.any(value == 1.0))  # the inside stays exact
+
     def test_path_trace_tone_mapping_keeps_clear_color_at_edges(
         self, device: str = "cpu", backend: str = "warp"
     ) -> None:
@@ -2735,6 +2765,7 @@ for _name in (
     "test_path_trace_keeps_first_hit_outputs",
     "test_path_trace_samples_emitters",
     "test_path_trace_samples_cover_pixel",
+    "test_path_trace_edges_take_more_samples",
     "test_path_trace_tone_mapping_keeps_clear_color_at_edges",
 ):
     setattr(TestSensorCamera, f"{_name}_optix", _optix_variant(getattr(TestSensorCamera, _name)))

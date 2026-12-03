@@ -246,7 +246,8 @@ class RenderConfig:
     """Paths averaged per pixel; launch-time only, like every ``path_*`` setting but :attr:`path_fog_density` > 0.
 
     More than one, without fog or :attr:`anti_aliasing`, spreads their camera rays over the pixel, which smooths
-    edges and details smaller than a pixel; going between one and more recompiles the kernel."""
+    edges and details smaller than a pixel; a pixel whose samples find different surfaces takes twice as
+    many. Going between one and more recompiles the kernel."""
 
     path_max_bounces: int = 4
     """Surfaces each path scatters from."""
