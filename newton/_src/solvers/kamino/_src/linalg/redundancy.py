@@ -724,7 +724,7 @@ class RedundantRowShift:
     Since each shifted row lies in the span of the other rows of the block, the solutions of consistent systems
     with the shifted matrix carry no impulse on the shifted rows and solve the original system.
 
-    The block is read from the matrices loaded with :meth:`load`, which :meth:`detect` shifts in-place, or
+    The block is read from the matrices loaded with :meth:`load`, which :meth:`detect` can shift in-place, or
     assembled from a block-sparse Jacobian with :meth:`assemble`. The elimination runs in float32 on a packed
     copy of the lower triangle of each block, with one thread block per world, and does not synchronize with
     the host. On CUDA devices, the copy is kept in shared memory if it fits, and in global memory otherwise.
@@ -885,20 +885,23 @@ class RedundantRowShift:
         row_offset: wp.array[wp.int32],
         num_rows: wp.array[wp.int32],
         D: wp.array2d[wp.float32],
+        shift_matrix: bool = True,
     ):
         """
-        Selects a diagonal block of row-major dense matrices, which :meth:`detect` shifts in-place, and stores
-        its diagonal.
+        Selects a diagonal block of row-major dense matrices, which :meth:`detect` shifts in-place if
+        ``shift_matrix``, and stores its diagonal.
 
         Args:
             dim: The dimension of each matrix, of shape ``(num_worlds,)``.
             row_offset: The first row of the block in each matrix, of shape ``(num_worlds,)``.
             num_rows: The number of rows of the block in each matrix, of shape ``(num_worlds,)``.
             D: The matrices, one per row.
+            shift_matrix: Whether :meth:`detect` and :meth:`update_shifts` add :attr:`shifts` to the
+                diagonal of ``D``.
         """
         self._source = (dim, row_offset, D)
         self._num_rows = num_rows
-        self._shift_matrix = True
+        self._shift_matrix = shift_matrix
         wp.launch(
             _store_block_diagonal,
             dim=self.shifted.shape,
@@ -1010,6 +1013,15 @@ class RedundantRowShift:
                 outputs=[self._reference],
                 device=self.shifted.device,
             )
+        self.update_shifts()
+
+    def update_shifts(self):
+        """
+        Updates :attr:`shifts` from the rows shifted by the last elimination and the diagonal of the blocks
+        selected by the last :meth:`load` or :meth:`assemble`, and adds them to the diagonal of the loaded matrices.
+        """
+        if self._source is None:
+            raise ValueError("The blocks must be loaded or assembled first.")
         wp.launch(
             _update_shifts,
             dim=self.shifted.shape,
