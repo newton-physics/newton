@@ -123,6 +123,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         {
             SolverBase.ObservableKind.BODY_PARENT_F,
             SolverBase.ObservableKind.CONTACT_F,
+            *TendonStateMixin._TENDON_OBSERVABLES,
         }
     )
 
@@ -1238,6 +1239,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
 
             self._save_tendon_history(state_out)
+            self._export_tendon_observables(observables)
 
             if contact_f is not None:
                 contact_f.zero_()

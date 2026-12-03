@@ -17538,6 +17538,8 @@ class ModelBuilder:
 
                 tendon_start = [*self.tendon_start, guide_count]
                 m.tendon_start = wp.array(tendon_start, dtype=wp.int32)
+                # Each preceding open tendon has one fewer segment than guides.
+                m.tendon_segment_start = wp.array([g - t for t, g in enumerate(tendon_start)], dtype=wp.int32)
                 m.tendon_guide_body = wp.array(self.tendon_guide_body, dtype=wp.int32)
                 m.tendon_guide_type = wp.array(self.tendon_guide_type, dtype=wp.int32)
                 m.tendon_guide_radius = wp.array(

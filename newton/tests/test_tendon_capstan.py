@@ -1736,17 +1736,20 @@ def test_force_driven_dynamic_route_updates_inside_solver(test, device):
         previous_active = 0
         previous_material_length = expected_material_length
         dt = 1.0 / 120.0
+        obs = solver.observables({solver.ObservableKind.TENDON_SEGMENT_ACTIVE})
 
         def step(force_x):
             nonlocal previous_active, previous_material_length
             state_0.clear_forces()
             body_f[candidate] = (force_x, 0.0, 0.0, 0.0, 0.0, 0.0)
             state_0.body_f.assign(body_f)
-            solver.step(state_0, state_1, control, contacts, dt)
-            candidate_active = int(solver.tendon_guide_active.numpy()[candidate_guide])
+            solver.step(state_0, state_1, control, contacts, dt, observables=obs)
+            candidate_active = int(state_1.tendon_guide_active.numpy()[candidate_guide])
             active_history.append(candidate_active)
 
-            seg_active = solver.tendon_segment_active.numpy().astype(bool)
+            seg_active = obs.tendon_segment_active.numpy()
+            test.assertTrue(seg_active[0])
+            test.assertEqual(seg_active[1], bool(candidate_active))
             material_length = float(np.sum(solver.tendon_segment_rest_length.numpy()[seg_active]))
             if candidate_active:
                 candidate_center = model.tendon_guide_offset.numpy()[candidate_guide]
@@ -2066,7 +2069,10 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
         state_0 = model.state()
         state_1 = model.state()
 
-        solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+        obs = solver.observables(
+            {solver.ObservableKind.TENDON_SEGMENT_TENSION, solver.ObservableKind.TENDON_SEGMENT_LENGTH}
+        )
+        solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0, observables=obs)
 
         body_q = state_1.body_q.numpy()
         direction = body_q[body_r, :3] - body_q[body_l, :3]
@@ -2079,6 +2085,12 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
         attachment_length = float(np.linalg.norm(attachment_r - attachment_l))
         expected_material_tension = max((final_length - rest_length) / compliance, 0.0)
 
+        test.assertAlmostEqual(float(obs.tendon_segment_length.numpy()[0]), final_length, delta=1.0e-6)
+        test.assertAlmostEqual(
+            float(obs.tendon_segment_tension.numpy()[0]),
+            max(expected_material_tension + expected_damping_tension, 0.0),
+            delta=1.0e-3,
+        )
         test.assertLess(final_length, 0.75, "The solve must move the endpoints enough to expose stale diagnostics")
         test.assertAlmostEqual(attachment_length, final_length, delta=1.0e-6)
         test.assertAlmostEqual(
@@ -2158,6 +2170,76 @@ def test_inactive_dynamic_route_preserves_authored_rest_length(test, device):
         test.assertFalse(solver.tendon_guide_active.numpy()[candidate_guide])
         active = solver.tendon_segment_active.numpy().astype(bool)
         test.assertAlmostEqual(float(np.sum(solver.tendon_segment_rest_length.numpy()[active])), 1.0, delta=1.0e-6)
+
+
+def test_segment_observables(test, device):
+    """Read a taut bypass and a slack segment in stable slots, including graph replay."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        body = builder.add_body(mass=0.0, is_kinematic=True)
+        anchor = newton.TendonGuide(body=body, offset=(0.0, 0.0, -0.5))
+        end = (0.0, 0.0, 0.5)
+        builder.add_tendon(
+            [
+                anchor,
+                newton.TendonGuide(body=-1, offset=end, rest_length=1.1, compliance=0.001),
+            ]
+        )
+        builder.add_tendon(
+            [
+                anchor,
+                newton.TendonGuide(
+                    body=-1,
+                    offset=(0.25, 0.0, 0.0),
+                    axis=(0.0, 1.0, 0.0),
+                    guide_type=TendonGuideType.ROLLER,
+                    radius=0.1,
+                    orientation=1,
+                    dynamic=True,
+                    rest_length=0.4,
+                    compliance=0.001,
+                ),
+                newton.TendonGuide(body=-1, offset=end, rest_length=0.5, compliance=0.001),
+            ]
+        )
+        builder.color()
+        model = builder.finalize(device=device)
+        np.testing.assert_array_equal(model.tendon_segment_start.numpy(), [0, 1, 3])
+        for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+            with test.subTest(solver=solver_type.__name__):
+                solver = solver_type(model, iterations=2)
+                k = solver.ObservableKind
+                obs = solver.observables(
+                    {
+                        k.TENDON_SEGMENT_LENGTH,
+                        k.TENDON_SEGMENT_ELONGATION,
+                        k.TENDON_SEGMENT_TENSION,
+                        k.TENDON_SEGMENT_ACTIVE,
+                    }
+                )
+                a, b, control = model.state(), model.state(), model.control()
+
+                solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
+                if model.device.is_cuda:
+                    with wp.ScopedCapture(device=model.device) as capture:
+                        solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
+                    obs.tendon_segment_length.fill_(-1.0)
+                    wp.capture_launch(capture.graph)
+                np.testing.assert_array_equal(b.tendon_guide_active.numpy(), [True, True, True, False, True])
+                np.testing.assert_array_equal(obs.tendon_segment_active.numpy(), [True, True, False])
+                np.testing.assert_allclose(obs.tendon_segment_length.numpy(), [1.0, 1.0, 0.0], atol=1e-6)
+                np.testing.assert_allclose(obs.tendon_segment_elongation.numpy(), [-0.1, 0.1, 0.0], atol=1e-6)
+                np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), [0.0, 50.0, 0.0], atol=1e-3)
+                obs.tendon_segment_length.fill_(-1.0)
+                obs.tendon_segment_tension.fill_(-1.0)
+                solver.step(b, a, control, None, 1.0 / 60.0, observables=obs.select({k.TENDON_SEGMENT_TENSION}))
+                np.testing.assert_array_equal(obs.tendon_segment_length.numpy(), [-1.0] * 3)
+                np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), [0.0, 50.0, 0.0], atol=1e-3)
+                if solver_type is newton.solvers.SolverVBD:
+                    solver.iterations = 0
+                    test.assertNotIn(k.TENDON_SEGMENT_TENSION, solver.supported_observables)
+                    with test.assertRaisesRegex(ValueError, "at least one iteration"):
+                        solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
 
 
 def test_inactive_dynamic_route_preserves_mixed_rest_length(test, device):
@@ -4775,6 +4857,7 @@ add_test(
     test_dynamic_route_activation_uses_accepted_pose,
 )
 add_test(TestTendonCapstan, "dynamic_route_signed_arc_inventory", devices, test_dynamic_route_signed_arc_inventory)
+add_test(TestTendonCapstan, "segment_observables", devices, test_segment_observables)
 add_test(
     TestTendonCapstan, "dynamic_route_deactivation_signed_arc", devices, test_dynamic_route_deactivation_signed_arc
 )

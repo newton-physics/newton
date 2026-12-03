@@ -13,6 +13,33 @@ from ..sim.enums import BodyFlags
 from ..sim.tendon import TendonGuideFlags, TendonGuideType
 
 
+@wp.kernel
+def export_tendon_segment_observables(
+    active: wp.array[int],
+    left: wp.array[wp.vec3],
+    right: wp.array[wp.vec3],
+    rest: wp.array[float],
+    material: wp.array[float],
+    damping: wp.array[float],
+    tension_out: wp.array[float],
+    length_out: wp.array[float],
+    elongation_out: wp.array[float],
+    active_out: wp.array[wp.bool],
+):
+    s = wp.tid()
+    on_route = active[s] != 0
+    if active_out:
+        active_out[s] = on_route
+    if tension_out:
+        tension_out[s] = wp.max(0.0, material[s] + damping[s]) if on_route else 0.0
+    if length_out or elongation_out:
+        length = wp.length(right[s] - left[s]) if on_route else 0.0
+        if length_out:
+            length_out[s] = length
+        if elongation_out:
+            elongation_out[s] = length - rest[s] if on_route else 0.0
+
+
 @wp.func
 def _material_sweep_contact_error(
     tension_l: float,
