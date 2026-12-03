@@ -1551,41 +1551,90 @@ class TestSteelSweepSharedMemory(unittest.TestCase):
     pass
 
 
-def _row_offset_kernel(rows, dofs):
-    """A kernel that forms ``(world * rows + row) * dofs + dof`` the way Steel's native kernels index dense rows."""
-    from newton._src.solvers.steel.kernels import offset64  # noqa: PLC0415
+def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
+    """The sweep's dense row bases stay exact past 2**31 elements, where the old 32-bit products wrapped.
 
-    snippet = f"""
-    const long long row_base = {offset64("world", rows * dofs)} + row * {dofs};
-    out.data[0] = row_base + dof;
+    ``jy_world_base`` and every declaration derived from it are taken from the generated sweep, including the
+    pair cache, the velocity-limit passes, bisection friction and the Nesterov response update, and evaluated
+    at the first world counts that overflowed int32: the Hoberman flower at resolution 2 (921 rows x 360 DOFs,
+    6,477 worlds) and the SMPL-X humanoid (320 rows x 159 DOFs, 42,207 worlds). Each must have a 64-bit type.
     """
+    from newton._src.solvers.steel.solver_steel import _get_pgs_solve_mf_gs_kernel  # noqa: PLC0415
+
+    sweeps = (
+        (
+            {"friction_mode": "fixed_normal", "pair_cache": True, "fuse_vel_limits": True, "has_drive_rows": True},
+            ["next_jy_base", "row_base", "row_base", "row_base", "row_base", "sib_row_base", "sib_row_base"],
+        ),
+        (
+            {"friction_mode": "bisection"},
+            ["n_row_base", "next_jy_base", "row_base", "row_base", "t1_row_base", "t2_row_base"],
+        ),
+    )
+    derived = re.compile(r"^\s*((?:const )?(?:long long|int)) (\w+) = ([^;]*\bjy_world_base\b[^;]*);", re.MULTILINE)
+    for rows, dofs, world in ((921, 360, 6477), (320, 159, 42207)):
+        base, declarations = None, []
+        for options, names in sweeps:
+            sweep = _get_pgs_solve_mf_gs_kernel(
+                rows,
+                512,
+                dofs,
+                wp.get_device(device).arch,
+                has_dense_velocity_limit_rows=True,
+                shared_metadata=True,
+                nesterov_momentum=True,
+                **options,
+            )
+            source = inspect.getclosurevars(sweep.func).nonlocals["pgs_solve_mf_gs_native"].native_snippet
+            match = re.search(r"^\s*((?:const )?\w[\w ]*) jy_world_base = ([^;]*);", source, re.MULTILINE)
+            test.assertIsNotNone(match)
+            test.assertIn(base, (None, match.groups()))
+            base = match.groups()
+            found = derived.findall(source)
+            test.assertEqual(sorted(name for _, name, _ in found), names)
+            declarations += [d for d in found if d not in declarations]
+
+        row = rows - 3
+        rows_by_name = {"i": row, "sib": row + 1, "parent_idx": row, "i_t1": row + 1, "i_t2": row + 2}
+        lines = [
+            "const int i = row, sib = row + 1, parent_idx = row, i_t1 = row + 1, i_t2 = row + 2;",
+            f"{base[0]} jy_world_base = {base[1]};",
+            'static_assert(sizeof(jy_world_base) == sizeof(long long), "jy_world_base formed in 32 bits");',
+            "out.data[0] = jy_world_base;",
+        ]
+        for k, (declared_type, name, expression) in enumerate(declarations, 1):
+            lines.append(
+                f"{{ {declared_type} {name} = {expression}; "
+                f'static_assert(sizeof({name}) == sizeof(long long), "{name} formed in 32 bits"); '
+                f"out.data[{k}] = {name}; }}"
+            )
+        values = _evaluate_native_snippet("\n".join(lines), world, row, len(declarations) + 1, device)
+
+        jy_world_base = world * rows * dofs
+        test.assertGreater(jy_world_base, 2**31 - 1)
+        expected = [jy_world_base]
+        for _, _, expression in declarations:
+            terms = re.fullmatch(rf"jy_world_base \+ \(?(\w+)(?: \+ (\d+)\))? \* {dofs}", expression)
+            test.assertIsNotNone(terms, expression)
+            expected.append(jy_world_base + (rows_by_name[terms.group(1)] + int(terms.group(2) or 0)) * dofs)
+        test.assertEqual(values, expected)
+
+
+def _evaluate_native_snippet(snippet, world, row, count, device):
+    """Run a native snippet that writes ``count`` int64 values to ``out`` given ``world`` and ``row``."""
 
     @wp.func_native(snippet)
-    def row_offset_native(world: int, row: int, dof: int, out: wp.array[wp.int64]): ...
+    def snippet_native(world: int, row: int, out: wp.array[wp.int64]): ...
 
-    def row_offset_kernel(world: int, row: int, dof: int, out: wp.array[wp.int64]):
-        row_offset_native(world, row, dof, out)
+    def snippet_kernel(world: int, row: int, out: wp.array[wp.int64]):
+        snippet_native(world, row, out)
 
-    row_offset_kernel.__name__ = f"row_offset_{rows}_{dofs}"
-    row_offset_kernel.__qualname__ = row_offset_kernel.__name__
-    return wp.kernel(enable_backward=False, module="unique")(row_offset_kernel)
-
-
-def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
-    """Native row offsets stay exact past 2**31 elements, where the old 32-bit products wrapped.
-
-    The world counts are the first that overflowed int32: the Hoberman flower at resolution 2 (921 rows x 360 DOFs,
-    6,477 worlds) and the SMPL-X humanoid (320 rows x 159 DOFs, 42,207 worlds). The buffers themselves would need
-    more than 16 GB, so the test checks the offset arithmetic the kernels share rather than a full solve.
-    """
-    for rows, dofs, world in ((921, 360, 6477), (320, 159, 42207), (320, 159, 65535)):
-        kernel = _row_offset_kernel(rows, dofs)
-        out = wp.zeros(1, dtype=wp.int64, device=device)
-        row, dof = rows - 1, dofs - 1
-        wp.launch(kernel, dim=1, inputs=[world, row, dof, out], device=device)
-        expected = (world * rows + row) * dofs + dof
-        test.assertGreater(expected, 2**31 - 1)
-        test.assertEqual(int(out.numpy()[0]), expected)
+    snippet_kernel.__name__ = f"native_snippet_{hashlib.sha1(snippet.encode()).hexdigest()[:12]}"
+    snippet_kernel.__qualname__ = snippet_kernel.__name__
+    kernel = wp.kernel(enable_backward=False, module="unique")(snippet_kernel)
+    out = wp.zeros(count, dtype=wp.int64, device=device)
+    wp.launch(kernel, dim=1, inputs=[world, row, out], device=device)
+    return [int(value) for value in out.numpy()]
 
 
 def _evaluate_native_index(expression, variable, value, device):
@@ -1733,7 +1782,7 @@ add_function_test(
     TestSteelIndexRange,
     "test_dense_row_offsets_do_not_wrap_at_large_world_counts",
     test_dense_row_offsets_do_not_wrap_at_large_world_counts,
-    devices=get_cuda_test_devices(),
+    devices=get_test_devices(),
 )
 add_function_test(
     TestSteelIndexRange,
