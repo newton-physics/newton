@@ -6563,6 +6563,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         world_dof_count = np.asarray([len(indices) for indices in world_indices], dtype=np.int32)
         self._max_world_dofs = int(np.max(world_dof_count)) if len(world_dof_count) else 0
+        _check_int32_index_range(worlds=self._world_count, dense_rows=0, world_dofs=self._max_world_dofs)
         padded_indices = np.full((self._world_count, self._max_world_dofs), -1, dtype=np.int32)
         for world, indices in enumerate(world_indices):
             padded_indices[world, : len(indices)] = indices
