@@ -47,10 +47,10 @@ from ._src.actuators import (
     TransmissionBase,
     TransmissionDirect,
     TransmissionFixed,
+    get_actuator_schemas,
     parse_actuator_prim,
     register_actuator_component,
 )
-from ._src.actuators.usd_parser import get_actuator_schemas
 from ._src.exceptions import NewtonDeprecationWarning
 
 __all__ = [
