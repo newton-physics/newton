@@ -8479,12 +8479,11 @@ def build_distance_limit_rows(
     target velocity carries the part of its gap along that direction beyond the distance gap. When the step crosses
     the parent anchor, the lower bound acts along ``p / |p|`` instead, or along ``u`` at coincident anchors, so that
     it stops the anchor on the near side; with an upper bound active in the same step, the two rows then act along
-    different directions and the anchor can pass the upper bound. With an offset COM or descendant bodies, the
-    impulse also changes the anchor's transverse velocity, and with an offset COM rotation adds integration error, so
-    the anchor can pass a bound. A zero maximum distance bounds each axis of ``p`` at zero with two opposing rows,
-    which are always active, and the minimum is ignored; with an offset COM the anchor drifts from zero the same
-    way. ``u`` is taken before the solve, so a velocity change from contacts or other
-    rows in the same step can carry the anchor past the upper bound. A kinematic root follows its prescribed motion and gets no rows.
+    different directions. With an offset COM or descendant bodies, the impulse also changes the anchor's transverse
+    velocity. A zero maximum distance bounds each axis of ``p`` at zero with two opposing rows, which are always active,
+    and the minimum is ignored. What the rows leave past a bound (an offset COM, descendant bodies, that crossing step,
+    or a velocity change from contacts in the same step) :func:`project_distance_limits` moves back onto it after
+    integration. A kinematic root follows its prescribed motion and gets no rows.
     """
     group_idx = wp.tid()
     art = group_to_art[group_idx]
@@ -8578,6 +8577,62 @@ def build_distance_limit_rows(
             world_row_mu[world, slot] = 0.0
             world_phi[world, slot] = phi
             world_target_velocity[world, slot] = target
+
+
+@wp.kernel
+def project_distance_limits(
+    distance_joint: wp.array[int],
+    distance_closure_start: wp.array[int],
+    distance_closure_joint: wp.array[int],
+    joint_enabled: wp.array[bool],
+    joint_articulation: wp.array[int],
+    articulation_active: wp.array[int],
+    kinematic_joint_mask: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_limit_lower: wp.array[float],
+    joint_limit_upper: wp.array[float],
+    joint_q_prev: wp.array[float],
+    # in/out
+    joint_q: wp.array[float],
+):
+    """Translate the articulation of a root DISTANCE joint so that its integrated anchor is back on a bound it passed.
+
+    Orientation, joint velocities and descendant coordinates are unchanged, and so is the kinetic energy. The rate out
+    of the bound is left to the next step's rows, which need not remove it, so the move can recur every step.
+    """
+    tid = wp.tid()
+    joint = distance_joint[tid]
+    if articulation_active[joint_articulation[joint]] == 0 or kinematic_joint_mask[joint] != 0:
+        return
+    for k in range(distance_closure_start[tid], distance_closure_start[tid + 1]):
+        # The move would open an enabled closure to the world or a kinematic body.
+        if joint_enabled[distance_closure_joint[k]]:
+            return
+    dof = joint_qd_start[joint]
+    lower = joint_limit_lower[dof]
+    upper = joint_limit_upper[dof]
+    q = joint_q_start[joint]
+    p = wp.vec3(joint_q[q], joint_q[q + 1], joint_q[q + 2])
+    distance = wp.length(p)
+    target = distance
+    has_upper = upper >= 0.0 and wp.isfinite(upper)
+    if has_upper and distance > upper:
+        target = upper
+    elif lower > 0.0 and wp.isfinite(lower) and distance < lower and not (has_upper and upper == 0.0):
+        # A zero maximum distance overrides the minimum, as for the rows.
+        target = lower
+    if target == distance:
+        return
+    n = wp.vec3(1.0, 0.0, 0.0)
+    p_prev = wp.vec3(joint_q_prev[q], joint_q_prev[q + 1], joint_q_prev[q + 2])
+    if distance > 1.0e-9:
+        n = p / distance
+    elif wp.length(p_prev) > 1.0e-9:
+        n = wp.normalize(p_prev)
+    p = n * target
+    for i in range(3):
+        joint_q[q + i] = p[i]
 
 
 @wp.kernel

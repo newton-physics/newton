@@ -116,6 +116,17 @@ versions. Existing solver-native schemas such as ``mjc:*`` are also supported
 when parsed through OpenUSD without an Omniverse dependency. The normal path
 should require no Omniverse or additional vendor schema packages.
 
+Read visual material data from ``UsdShade`` with the USD Preview Surface
+shading model, or from ``UsdGeom`` display primvars. Do not add support for
+proprietary shading systems such as MDL or OmniPBR, whether in importers,
+exporters, viewers, or public data-model parameters. When an asset authors no
+supported shading, follow the usual USD visualization fallback and give visible
+shapes the mid-grey ``UsdPreviewSurface`` default ``diffuseColor``.
+
+Existing parsing of unsupported schema sources, such as OmniPBR parameter
+names, is frozen: do not extend it, and do not remove it as part of an
+unrelated change.
+
 Each feature must state its disposition: supported; deferred with explicit
 review acceptance, reason, issue, owner, and target milestone; or not applicable
 with an explanation that the feature is runtime-only or non-authorable.
@@ -345,7 +356,9 @@ When writing a message:
 - log one record per event, joining multi-line summaries into one message; and
 - do not add handlers, change levels, or call :func:`logging.basicConfig`;
   the application owns logging configuration, and the default output above
-  is set up once in ``newton/_src/diagnostics.py``.
+  is set up once in ``newton/_src/diagnostics.py``. The one exception is an
+  explicit application opt-in, such as ``ViewerGL(capture_logs=True)``,
+  whose handler only mirrors records and leaves the default output in place.
 
 Test log output with :meth:`~unittest.TestCase.assertLogs` on the ``newton``
 logger rather than by capturing stdout, which depends on how the test process
