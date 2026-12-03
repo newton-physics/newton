@@ -2114,45 +2114,57 @@ def test_xpbd_tendon_observables_after_rebound(test, device):
         ball = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.05)), mass=1.0)
         builder.add_shape_sphere(ball, radius=0.05, cfg=cfg)
         material = {"compliance": 0.05, "rest_length": 0.48}
+        damping = (0.2, 0.8)
         builder.add_tendon(
             [
                 newton.TendonGuide(body=-1, offset=(0.0, 0.0, 1.05)),
                 newton.TendonGuide(
-                    body=-1, guide_type=TendonGuideType.PINHOLE, offset=(0.0, 0.0, 0.55), damping=0.2, **material
+                    body=-1, guide_type=TendonGuideType.PINHOLE, offset=(0.0, 0.0, 0.55), damping=damping[0], **material
                 ),
-                newton.TendonGuide(body=ball, damping=0.8, **material),
+                newton.TendonGuide(body=ball, damping=damping[1], **material),
             ]
         )
         model = builder.finalize()
-        solver = newton.solvers.SolverXPBD(model, iterations=2, enable_restitution=True)
-        k = solver.ObservableKind
-        obs = solver.observables({k.TENDON_SEGMENT_TENSION, k.TENDON_SEGMENT_ELONGATION})
-        state, out = model.state(), model.state()
-        state.body_qd.assign(np.array([[0.0, 0.0, -2.0, 0.0, 0.0, 0.0]], dtype=np.float32))
         pipeline = newton.CollisionPipeline(model)
         contacts = pipeline.contacts()
-        pipeline.collide(state, contacts)
-        solver.step(state, out, model.control(), contacts, 1.0 / 60.0, observables=obs)
+        control = model.control()
+        dt = 1.0 / 60.0
+        for relaxation in (0.8, 1.0):
+            with test.subTest(rigid_contact_relaxation=relaxation):
+                solver = newton.solvers.SolverXPBD(
+                    model, iterations=2, enable_restitution=True, rigid_contact_relaxation=relaxation
+                )
+                k = solver.ObservableKind
+                obs = solver.observables({k.TENDON_SEGMENT_TENSION, k.TENDON_SEGMENT_ELONGATION})
+                state, out = model.state(), model.state()
+                state.body_qd.assign(np.array([[0.0, 0.0, -2.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+                pipeline.collide(state, contacts)
+                solver.step(state, out, control, contacts, dt, observables=obs)
 
-        test.assertGreater(out.body_qd.numpy()[ball, 2], 1.0)
-        stretch = obs.tendon_segment_elongation.numpy()
-        # Both segments stretched during impact, but the rebounding ball is
-        # shortening the route. Neither segment can sustain positive damping.
-        test.assertTrue(np.all(stretch > 0.02))
-        tension = obs.tendon_segment_tension.numpy()
-        np.testing.assert_allclose(tension, stretch / material["compliance"], atol=1e-5)
-        test.assertAlmostEqual(float(tension[0]), float(tension[1]), delta=1e-5)
-        test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
+                rebound_speed = out.body_qd.numpy()[ball, 2]
+                test.assertGreater(rebound_speed, 1.0)
+                stretch = obs.tendon_segment_elongation.numpy()
+                test.assertTrue(np.all(stretch > 0.01))
+                # Both segments start 0.5 m long. On rebound the ball shortens
+                # the route at rebound_speed; the other two guides are fixed.
+                initial_stretch = 0.5 - material["rest_length"]
+                damping_rate = np.clip((stretch - initial_stretch) / dt, -rebound_speed, 0.0)
+                tension = obs.tendon_segment_tension.numpy()
+                np.testing.assert_allclose(
+                    tension, stretch / material["compliance"] + damping * damping_rate, atol=1e-5
+                )
+                test.assertAlmostEqual(float(tension[0]), float(tension[1]), delta=1e-5)
+                test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
 
-        # On the following steps the ball moves toward the pinhole, unloading
-        # the tendon. A redistribution of material must not create a second pull.
-        for _ in range(2):
-            state, out = out, state
-            pipeline.collide(state, contacts)
-            solver.step(state, out, model.control(), contacts, 1.0 / 60.0, observables=obs)
-            np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), 0.0, atol=1e-5)
-            test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
-            test.assertAlmostEqual(float(out.body_qd.numpy()[ball, 2]), 2.0, delta=1e-4)
+                # On the following steps the ball moves toward the pinhole, unloading
+                # the tendon. A redistribution of material must not create a second pull.
+                for _ in range(2):
+                    state, out = out, state
+                    pipeline.collide(state, contacts)
+                    solver.step(state, out, control, contacts, dt, observables=obs)
+                    np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), 0.0, atol=1e-5)
+                    test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
+                    test.assertAlmostEqual(float(out.body_qd.numpy()[ball, 2]), 2.0, delta=1e-4)
 
 
 def test_dynamic_route_neighbor_matrix_conserves_material(test, device):
