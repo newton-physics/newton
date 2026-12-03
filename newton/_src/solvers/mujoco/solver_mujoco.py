@@ -11690,18 +11690,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _update_limit_timestep(self, dt: float):
         """Recompute force-space limit ``solref`` when the step size changes the ``refsafe`` cap."""
-        graph = None
-        if not self.use_mujoco_cpu and self.model.device.is_capturing:
-            graph = self.model.device.is_capturing.get(self.model.device.stream)
-        if graph is None:
+        device = self.model.device
+        if self.use_mujoco_cpu or not device.is_capturing:
             # Graph replays apply their own step size, so after a capture the host cache is unreliable.
             if dt == self._limit_timestep and not self._limit_timestep_captured:
                 return
         else:
-            # Record the refresh once per graph, and again only if the step size changes within it.
-            if dt == self._limit_timestep and self._limit_capture_graph() is graph:
+            # Record the refresh once per Warp graph, and again only if the step size changes within it.
+            # Captures Warp did not start have no graph to track, so they record it every step.
+            graph = device.captures.get(device.stream) if device.is_cuda else None
+            if graph is not None and dt == self._limit_timestep and self._limit_capture_graph() is graph:
                 return
-            self._limit_capture_graph = weakref.ref(graph)
+            self._limit_capture_graph = weakref.ref(graph) if graph is not None else lambda: None
             self._limit_timestep_captured = True
         self._limit_timestep = dt
         if not self._refsafe_enabled():
