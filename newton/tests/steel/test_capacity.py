@@ -1589,9 +1589,13 @@ def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
 
 
 def _evaluate_native_index(expression, variable, value, device):
-    """Evaluate a generated kernel's index expression with ``variable`` set to ``value`` in native code."""
+    """Evaluate a generated kernel's index expression with ``variable`` set to ``value`` in native code.
+
+    The expression must have a 64-bit type: a wrapping ``int`` product is undefined, so its value alone proves nothing.
+    """
     snippet = f"""
     const int {variable} = value;
+    static_assert(sizeof({expression}) == sizeof(long long), "index formed in 32 bits");
     const long long index = {expression};
     out.data[0] = index;
     """
