@@ -14293,6 +14293,36 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                 solver.step(model.state(), model.state(), model.control(), None, dt)
                 assert_capped(dt)
 
+    @requires(*MUJOCO_MODULES)
+    def test_limit_refsafe_cap_follows_graph_replay_step_size(self):
+        """Graph replays and eager steps with different step sizes each apply their own limit cap."""
+        if wp.get_cuda_device_count() == 0:
+            self.skipTest("CUDA graph capture requires a CUDA device")
+        device = wp.get_cuda_device(0)
+        if not wp.is_mempool_enabled(device):
+            self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
+        ke, inertia = 1.0e4, 0.5
+        kd = 20.0 * 2.0 * math.sqrt(ke * inertia)
+        with wp.ScopedDevice(device):
+            model = self._build_joint_and_tendon_limits(ke, (kd,), inertia)
+            solver = SolverMuJoCo(model, disable_contacts=True)
+            state_in, state_out, control = model.state(), model.state(), model.control()
+
+            def timeconsts():
+                return np.array(
+                    [solver.mjw_model.jnt_solref.numpy()[0, 0, 0], solver.mjw_model.tendon_solref_lim.numpy()[0, 0, 0]]
+                )
+
+            solver.step(state_in, state_out, control, None, 1.0e-3)
+            with wp.ScopedCapture(device=device) as capture:
+                solver.step(state_in, state_out, control, None, 1.0e-3)
+            solver.step(state_in, state_out, control, None, 1.5e-3)
+            np.testing.assert_allclose(timeconsts(), 3.0e-3, rtol=1.0e-5)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(timeconsts(), 2.0e-3, rtol=1.0e-5)
+            solver.step(state_in, state_out, control, None, 1.5e-3)
+            np.testing.assert_allclose(timeconsts(), 3.0e-3, rtol=1.0e-5)
+
     def _build_pendulum_model(
         self,
         mass: float,

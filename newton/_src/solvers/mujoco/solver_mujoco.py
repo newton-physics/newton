@@ -10204,6 +10204,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._mark_inferred_weld_poses()
 
             self._limit_timestep = float(self.mj_model.opt.timestep)
+            self._limit_timestep_captured = False
 
             # so far we have only defined the first world,
             # now complete the data from the Newton model
@@ -11685,9 +11686,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _update_limit_timestep(self, dt: float):
         """Recompute force-space limit ``solref`` when the step size changes the ``refsafe`` cap."""
-        if dt == self._limit_timestep:
+        capturing = not self.use_mujoco_cpu and bool(self.model.device.is_capturing)
+        # Graph replays apply their own step size, so after a capture the host cache is unreliable.
+        if dt == self._limit_timestep and not capturing and not self._limit_timestep_captured:
             return
         self._limit_timestep = dt
+        self._limit_timestep_captured |= capturing
         if not self._refsafe_enabled():
             return
         self._update_solref_from_invweight0()
