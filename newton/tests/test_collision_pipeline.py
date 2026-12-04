@@ -7,6 +7,7 @@ import unittest
 import warnings
 from collections import Counter
 from enum import IntFlag, auto
+from functools import partial
 from unittest import mock
 
 import numpy as np
@@ -820,15 +821,19 @@ def test_mesh_mesh_rejects_separated_oriented_bounds(test, device):
     pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
     contacts = pipeline.contacts()
     state = model.state()
-
-    for separation, expect_pair in ((0.025, True), (0.034, True), (0.05, False)):
-        position = wp.quat_rotate(rotation, wp.vec3(0.0, separation, 0.0))
-        state.body_q.fill_(wp.transform(position, rotation))
-        pipeline.collide(state, contacts)
-        routed = int(pipeline.narrow_phase.shape_pairs_mesh_mesh_count.numpy()[0])
-        contact_count = int(contacts.rigid_contact_count.numpy()[0])
-        test.assertEqual(routed, int(expect_pair), f"Center separation {separation} m")
-        test.assertEqual(contact_count > 0, expect_pair, f"Center separation {separation} m")
+    narrow_phase = pipeline.narrow_phase
+    # Exercise the real launch with a base gap that differs from the detection gap.
+    shape_base_gap = wp.zeros(model.shape_count, dtype=wp.float32, device=device)
+    launch = partial(narrow_phase._launch_with_prepared_counters, shape_base_gap=shape_base_gap)
+    with mock.patch.object(narrow_phase, "_launch_with_prepared_counters", new=launch):
+        for separation, expect_pair in ((0.025, True), (0.034, True), (0.05, False)):
+            position = wp.quat_rotate(rotation, wp.vec3(0.0, separation, 0.0))
+            state.body_q.fill_(wp.transform(position, rotation))
+            pipeline.collide(state, contacts)
+            routed = int(narrow_phase.shape_pairs_mesh_mesh_count.numpy()[0])
+            contact_count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertEqual(routed, int(expect_pair), f"Center separation {separation} m")
+            test.assertEqual(contact_count > 0, expect_pair, f"Center separation {separation} m")
 
 
 add_function_test(

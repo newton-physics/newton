@@ -788,9 +788,7 @@ def create_narrow_phase_primitive_kernel(
                             shape_collision_aabb_upper[shape_a],
                             shape_collision_aabb_lower[shape_b],
                             shape_collision_aabb_upper[shape_b],
-                            mesh_search_envelope(
-                                shape_base_gap[shape_a] + shape_base_gap[shape_b], data_a[3] + data_b[3]
-                            ),
+                            mesh_search_envelope(shape_gap[shape_a] + shape_gap[shape_b], data_a[3] + data_b[3]),
                         )
                     ):
                         continue
