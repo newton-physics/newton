@@ -120,7 +120,7 @@ class DriveBase:
         """
         raise NotImplementedError(f"{cls.__name__} must implement resolve_arguments")
 
-    def finalize(self, device: wp.Device, num_actuators: int) -> None:
+    def finalize(self, device: wp.Device, num_actuators: int, requires_grad: bool = False) -> None:
         """Called by :class:`Actuator` after construction to set up device-specific resources.
 
         Override in subclasses that need to place tensors or networks
@@ -128,7 +128,9 @@ class DriveBase:
 
         Args:
             device: Warp device to use.
-            num_actuators: Number of actuators (DOFs) this drive manages.
+            num_actuators: Number of actuators this drive manages.
+            requires_grad: Allocate internal and state arrays with gradient
+                support. Passed only to overrides that accept it.
         """
         pass
 
@@ -153,13 +155,15 @@ class DriveBase:
         """Compute the drive output and write it to ``output[i]``.
 
         Args:
-            positions: Joint positions [m or rad].
-            velocities: Joint velocities [m/s or rad/s].
+            positions: Actuator positions [m or rad], see
+                :meth:`TransmissionBase.compute_state <newton.actuators.TransmissionBase.compute_state>`.
+            velocities: Actuator velocities [m/s or rad/s], measured by the
+                sensor if the actuator has one.
             target_pos: Target positions [m or rad].
             target_vel: Target velocities [m/s or rad/s].
             feedforward: Feedforward effort [N or N·m] (may be ``None``).
-            pos_indices: Indices into *positions* for each DOF.
-            vel_indices: Indices into *velocities* for each DOF.
+            pos_indices: Index of each actuator into *positions*.
+            vel_indices: Index of each actuator into *velocities*.
             target_pos_indices: Indices into *target_pos*.
             target_vel_indices: Indices into *target_vel* and *feedforward*.
             output: Buffer to write the drive output to: the effort
