@@ -3144,9 +3144,43 @@ class ModelBuilder:
             return joint_type == JointType.FIXED
         return True
 
-    def _shape_filters_parent(self, shape: int) -> bool:
-        """Whether a shape takes part in parent-child filtering: it collides and its config did not opt out."""
-        return bool(self.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES) and self.shape_collision_filter_parent[shape]
+    def _shape_filters_parent(self, shape: int, world: int = -1) -> bool:
+        """Whether a colliding shape participates in parent filtering in the given world."""
+        return (
+            bool(self.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES)
+            and self.shape_collision_filter_parent[shape]
+            and (world < 0 or self.shape_world[shape] in (-1, world))
+        )
+
+    def _world_filter_shapes(self, world: int, *, static: bool) -> list[int]:
+        """Return participating static or world-joint child shapes visible to an incoming copy.
+
+        A shape is visible if its world matches the copy's world or either world is global (``-1``).
+        """
+        roots = self.joint_children.get(-1, ())
+        candidates = self.body_shapes[-1] if static else roots
+        if not candidates:
+            return []
+        shape_world = self.shape_world
+        if world >= 0 and len(shape_world) and 0 <= shape_world[-1] < world:
+            # Fresh world, no global tail: only the global prefix can pair. Avoid walking
+            # roots/static shapes from every previous add_world() to find that small prefix.
+            if shape_world[0] >= 0:
+                return []
+            stop = bisect_left(shape_world, 0)
+            if stop < len(candidates):
+                result = []
+                for shape in range(stop):
+                    body = self.shape_body[shape]
+                    if (body == -1) != static or not self._shape_filters_parent(shape):
+                        continue
+                    if static or any(
+                        p == -1 and self.joint_collision_filter_parent[j] for p, j in self.joint_parents.get(body, ())
+                    ):
+                        result.append(shape)
+                return result
+        bodies = (-1,) if static else (b for b, j in roots if self.joint_collision_filter_parent[j])
+        return [s for b in bodies for s in self.body_shapes[b] if self._shape_filters_parent(s, world)]
 
     @staticmethod
     def _custom_attribute_specs_match(existing: CustomAttribute, incoming: CustomAttribute) -> bool:
@@ -4683,6 +4717,61 @@ class ModelBuilder:
             if gc_was_enabled:
                 gc.enable()
 
+    def _copy_shape_filters(self, builder: ModelBuilder, worlds: np.ndarray, starts: np.ndarray) -> None:
+        """Copy source exclusions and filter static shapes against world-joint child shapes across the merge."""
+        template = builder._materialized_filter_template() if builder._shape_collision_filter_pairs else ()
+        shared = len(worlds) > 1 and worlds[0] == worlds[-1]
+        within_batch = shared or builder.world_count > 1
+        with self._raw_array_access(), builder._raw_array_access():
+            src_static = (
+                builder._world_filter_shapes(-1, static=True) if within_batch or self.joint_children.get(-1) else []
+            )
+            src_children = (
+                builder._world_filter_shapes(-1, static=False) if within_batch or self.body_shapes[-1] else []
+            )
+            world = int(worlds[0])
+            static = self._world_filter_shapes(world, static=True) if src_children else []
+            children = self._world_filter_shapes(world, static=False) if src_static else []
+            extra = set()
+            if builder.world_count > 1 and src_static and src_children:
+                shape_world = builder.shape_world
+                # Flattening source worlds makes previously disjoint shapes neighbors. Leave
+                # previously compatible pairs alone: the caller may have removed them.
+                extra = {
+                    (min(a, b), max(a, b))
+                    for a in src_static
+                    if shape_world[a] >= 0
+                    for b in src_children
+                    if shape_world[b] not in (-1, shape_world[a])
+                }
+                if extra:
+                    extra.difference_update((min(a, b), max(a, b)) for a, b in template)
+
+        # Replay the flattening delta as a second block. The original template keeps its
+        # identity across merges; every copy in this batch shares the same delta tuple.
+        templates = tuple(t for t in (template, tuple(sorted(extra))) if t)
+        shared = shared and bool(src_static and src_children)
+        if not (templates or static or children or shared):
+            return
+        pairs = self._shape_collision_filter_pairs
+        for world, start in zip(worlds.tolist(), starts.tolist(), strict=True):
+            for local in templates:
+                if isinstance(pairs, _BuilderShapeCollisionFilterPairs):
+                    pairs.extend_offset(
+                        local, start, world=world if world >= 0 else None, shape_count=builder.shape_count
+                    )
+                else:
+                    pairs.extend((a + start, b + start) for a, b in local)
+            for a in static:
+                for b in src_children:
+                    pairs.append((a, start + b))
+            for a in children:
+                for b in src_static:
+                    pairs.append((a, start + b))
+            if shared:
+                static.extend(start + s for s in src_static)
+                children.extend(start + s for s in src_children)
+
     def _merge_builder_copies(
         self,
         builder: ModelBuilder,
@@ -4752,6 +4841,9 @@ class ModelBuilder:
                 self._check_merged_world_values(full_key, attr.values)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
+        copy_range = np.arange(copy_count, dtype=np.int64)
+        start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
+        self._copy_shape_filters(builder, worlds, start_arrays["shape"])
 
         array_starts = {}
         if array_backed:
@@ -4789,8 +4881,6 @@ class ModelBuilder:
                 self._set_array_backed_attribute(attr, values, descriptor)
                 array_starts[attr] = len(prefix)
 
-        copy_range = np.arange(copy_count, dtype=np.int64)
-        start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
         muscle_point_base = array_starts.get("muscle_bodies", len(self.muscle_bodies))
         start_arrays["muscle_point"] = muscle_point_base + copy_range * len(builder.muscle_bodies)
 
@@ -5050,22 +5140,6 @@ class ModelBuilder:
                 self.body_qd[array_starts["body_qd"] :] = body_qd
             else:
                 self.body_qd.extend(wp.spatial_vector.from_buffer_copy(row) for row in body_qd)
-
-        source_filter_pairs = builder._shape_collision_filter_pairs
-        if source_filter_pairs:
-            template_pairs = builder._materialized_filter_template()
-            for world, shape_start in zip(worlds.tolist(), shape_starts.tolist(), strict=True):
-                if isinstance(self._shape_collision_filter_pairs, _BuilderShapeCollisionFilterPairs):
-                    self._shape_collision_filter_pairs.extend_offset(
-                        template_pairs,
-                        shape_start,
-                        world=world if world >= 0 else None,
-                        shape_count=builder.shape_count,
-                    )
-                else:
-                    self._shape_collision_filter_pairs.extend(
-                        (shape_a + shape_start, shape_b + shape_start) for shape_a, shape_b in template_pairs
-                    )
 
         for attr, spec in attribute_specs.items():
             if spec.compaction_policy in {"world_start", "passthrough"}:
@@ -7894,8 +7968,9 @@ class ModelBuilder:
             for child_shape in self.body_shapes[child]:
                 if not self._shape_filters_parent(child_shape):
                     continue
+                world = self.shape_world[child_shape] if parent == -1 else -1
                 for parent_shape in self.body_shapes[parent]:
-                    if not self._shape_filters_parent(parent_shape):
+                    if not self._shape_filters_parent(parent_shape, world):
                         continue
                     self.add_shape_collision_filter_pair(parent_shape, child_shape)
 
@@ -9321,6 +9396,7 @@ class ModelBuilder:
                 "mimic_joint": self.joint_mimic_joint[i],
                 "mimic_coeffs": self.joint_mimic_coeffs[i],
                 "parent": parent,
+                "original_parent": parent,
                 "child": child,
                 "original_id": i,
             }
@@ -9897,9 +9973,14 @@ class ModelBuilder:
         self.joint_mimic_joint.clear()
         self.joint_mimic_coeffs.clear()
         for joint in retained_joints:
+            parent = body_remap[joint["parent"]]
+            filter_parent = joint["collision_filter_parent"]
+            if parent == -1 and joint["original_parent"] != -1:
+                # Bodies merged into the world filter nothing (see below), so neither may later static shapes.
+                filter_parent = False
             self.joint_label.append(joint["label"])
             self.joint_type.append(joint["type"])
-            self.joint_parent.append(body_remap[joint["parent"]])
+            self.joint_parent.append(parent)
             self.joint_child.append(body_remap[joint["child"]])
             self.joint_q_start.append(len(self.joint_q))
             self.joint_qd_start.append(len(self.joint_qd))
@@ -9913,7 +9994,7 @@ class ModelBuilder:
             self.joint_cts.extend(joint["cts"])
             self.joint_armature.extend(joint["armature"])
             self.joint_enabled.append(joint["enabled"])
-            self.joint_collision_filter_parent.append(joint["collision_filter_parent"])
+            self.joint_collision_filter_parent.append(filter_parent)
             self.joint_X_p.append(joint["parent_xform"])
             self.joint_X_c.append(joint["child_xform"])
             self.joint_dof_dim.append(joint["axis_dim"])
@@ -10480,15 +10561,17 @@ class ModelBuilder:
         for parent_body, joint_idx in self.joint_parents.get(body, ()):
             if not self.joint_collision_filter_parent[joint_idx]:
                 continue
+            world = self.shape_world[shape] if parent_body == -1 else -1
             for parent_shape in self.body_shapes[parent_body]:
-                if not self._shape_filters_parent(parent_shape):
+                if not self._shape_filters_parent(parent_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(parent_shape, shape)
         for child_body, joint_idx in self.joint_children.get(body, ()):
             if not self.joint_collision_filter_parent[joint_idx]:
                 continue
+            world = self.shape_world[shape] if body == -1 else -1
             for child_shape in self.body_shapes[child_body]:
-                if not self._shape_filters_parent(child_shape):
+                if not self._shape_filters_parent(child_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(shape, child_shape)
 
