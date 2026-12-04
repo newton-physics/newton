@@ -10,7 +10,6 @@ import os
 import re
 import sys
 import warnings
-import weakref
 from array import array
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -20,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
-from warp._src.deterministic import det_buffer_allocation_scope
 
 from ...core._warnings import _external_warning_stacklevel
 from ...core.types import MAXVAL, Axis, override, vec5, vec10
@@ -4876,7 +4874,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
             if np.count_nonzero(enabled) >= 2:
                 self._hydroelastic_shape_enabled = wp.array(enabled, dtype=bool, device=model.device)
-        self._hydroelastic_contact_cache = weakref.WeakKeyDictionary()
+        self._hydroelastic_pressure = None
+        self._hydroelastic_epoch = None
+        self._hydroelastic_contact_state = None
 
         if enable_sleeping is None:
             if mujoco_attrs is not None and hasattr(mujoco_attrs, "enable_sleeping"):
@@ -5288,6 +5288,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 source_size = model.rigid_contact_max
                 map_size = max(map_size, _estimate_rigid_contact_max(model) if source_size is None else source_size)
             self._contact_tid_to_cid = wp.full(map_size, -1, dtype=wp.int32, device=self.device)
+            if self._hydroelastic_shape_enabled is not None:
+                self._hydroelastic_pressure = wp.empty(map_size, dtype=bool, device=self.device)
+                self._hydroelastic_epoch = wp.full(map_size, _GENERATION_SENTINEL, dtype=int, device=self.device)
+                # Buffer identity, source generation, and the epoch of valid row classifications.
+                self._hydroelastic_contact_state = wp.zeros(3, dtype=wp.int64, device=self.device)
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
         self._step = 0
@@ -6022,6 +6027,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if model.device.is_capturing:
                 raise RuntimeError("Run an eager solver step with the larger contact buffer before CUDA graph capture.")
             self._contact_tid_to_cid = wp.empty(launch_dim, dtype=wp.int32, device=model.device)
+            if self._hydroelastic_pressure is not None:
+                pressure, generation = self._hydroelastic_pressure, self._hydroelastic_epoch
+                self._hydroelastic_pressure = wp.empty(launch_dim, dtype=bool, device=model.device)
+                self._hydroelastic_epoch = wp.full(launch_dim, _GENERATION_SENTINEL, dtype=int, device=model.device)
+                # Late recovery binding can grow the map while the same contact generation is held.
+                wp.copy(self._hydroelastic_pressure, pressure, count=pressure.shape[0])
+                wp.copy(self._hydroelastic_epoch, generation, count=generation.shape[0])
+            self._invalidate_contact_fast_path()
         # Small blocks distribute short contact lists across more SMs. For
         # large capacities, retain the default block size to avoid excessive
         # scheduling work when most reserved contact slots are empty. Limit
@@ -6057,19 +6070,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._mujoco_warp.IntegratorType.DISCRETE,
             )
         )
-        if hydroelastic:
-            # Aliased Contacts wrappers share one generation buffer and must retain row classification.
-            cache = self._hydroelastic_contact_cache.get(contacts.contact_generation)
-            if cache is None:
-                # Retain caches across graphs; replay must not reset a reused row's classification.
-                # Late recovery binding can expand conversion to the full input capacity.
-                with det_buffer_allocation_scope(model.device, model.device.is_capturing):
-                    cache = (
-                        wp.zeros(contacts.rigid_contact_max, dtype=bool, device=model.device),
-                        wp.full(contacts.rigid_contact_max, _GENERATION_SENTINEL, dtype=int, device=model.device),
-                    )
-                self._hydroelastic_contact_cache[contacts.contact_generation] = cache
-            hydroelastic_pressure, hydroelastic_generation = cache
         recovery = recovery_contacts or self._empty_mesh_recovery
         # MuJoCo Warp applies contact.surfacevel only with this flag.
         self.mjw_model.flg_surfacevel = contacts.rigid_contact_surface_velocity is not None
@@ -6139,8 +6139,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 contacts.contact_generation,
                 self._last_contact_generation,
                 self._contact_tid_to_cid,
-                hydroelastic_pressure if hydroelastic else None,
-                hydroelastic_generation if hydroelastic else None,
+                self._hydroelastic_pressure if hydroelastic else None,
+                self._hydroelastic_epoch,
+                contacts_id,
+                self._hydroelastic_contact_state,
                 self._hydroelastic_shape_enabled if hydroelastic else None,
                 hydroelastic,
                 self.mjw_model.opt.integrator == self._mujoco_warp.IntegratorType.DISCRETE,
@@ -6170,6 +6172,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 contacts.contact_generation,
                 self._last_contact_generation,
                 hydroelastic,
+                contacts_id,
+                self._hydroelastic_contact_state,
                 recovery,
                 compact_stale,
                 naconmax,

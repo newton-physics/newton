@@ -553,6 +553,10 @@ Recreate the solver and CUDA graphs after changing which shapes select this
 mode. Default, raw, and mixed pairs keep the existing solver mapping; so do
 other solver settings. Existing force-space hydroelastic scenes may need retuning.
 
+Classification is retained for the currently bound contact buffer. Refresh
+collision detection when switching back to an older buffer after body motion.
+After contact buffers grow, recreate CUDA graphs following an eager solver step.
+
 Tune ``kh`` for stiffness with the default pressure law. Per-contact damping
 overrides are honored, including zero; see
 :ref:`hydroelastic damping <hydroelastic-contact-damping>` for generation and tuning.

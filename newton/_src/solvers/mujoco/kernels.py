@@ -589,7 +589,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
     last_contact_generation: wp.array[wp.int32],
     tid_to_cid: wp.array[wp.int32],
     hydroelastic_pressure: wp.array[bool],
-    hydroelastic_generation: wp.array[int],
+    hydroelastic_epoch: wp.array[int],
+    contact_buffer_id: wp.int64,
+    hydroelastic_contact_state: wp.array[wp.int64],
     hydroelastic_shape_enabled: wp.array[bool],
     hydroelastic: bool,
     is_discrete: bool,
@@ -616,10 +618,19 @@ def convert_newton_contacts_to_mjwarp_kernel(
 
     gen = contact_generation[0]
     last_gen = last_contact_generation[0]
+    buffer_changed = False
+    epoch = int(0)
+    if hydroelastic_contact_state:
+        buffer_changed = hydroelastic_contact_state[0] != contact_buffer_id
+        epoch = int(hydroelastic_contact_state[2])
+        if buffer_changed or hydroelastic_contact_state[1] != wp.int64(gen):
+            epoch += 1
     # Selected patches refresh timestep-dependent parameters on every substep.
     # An expired recovery row must release its slot even when the detection
     # generation is held. Actuators also consume the packed table directly.
-    needs_full = gen != last_gen or hydroelastic or (compact_stale and has_recovery_contacts(recovery, gen))
+    needs_full = (
+        gen != last_gen or hydroelastic or buffer_changed or (compact_stale and has_recovery_contacts(recovery, gen))
+    )
 
     if needs_full:
         # ── FULL PATH ────────────────────────────────────────────────────
@@ -702,14 +713,14 @@ def convert_newton_contacts_to_mjwarp_kernel(
             rigid_contact_margin0[tid] - shape_margin[shape_a],
             rigid_contact_margin1[tid] - shape_margin[shape_b],
         )
-        if hydroelastic and hydroelastic_generation[tid] != gen:
+        if hydroelastic and hydroelastic_epoch[tid] != epoch:
             # Retain the exported stiffness's meaning until collision detection replaces this row.
             hydroelastic_pressure[tid] = (
                 hydroelastic_shape_enabled[shape_a]
                 and hydroelastic_shape_enabled[shape_b]
                 and dist < shape_margin[shape_a] + shape_margin[shape_b]
             )
-            hydroelastic_generation[tid] = gen
+            hydroelastic_epoch[tid] = epoch
         pos = 0.5 * (point_a + point_b)
 
         frame = make_frame(n)
@@ -977,13 +988,23 @@ def _sync_nacon_count(
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
     force_full: bool,
+    contact_buffer_id: wp.int64,
+    hydroelastic_contact_state: wp.array[wp.int64],
     recovery: MeshRecoveryData,
     compact_stale: bool,
     naconmax: int,
 ):
     """Publish the compacted count and reset scratch storage for the next pass."""
     gen = contact_generation[0]
-    if gen != last_contact_generation[0] or force_full or (compact_stale and has_recovery_contacts(recovery, gen)):
+    buffer_changed = False
+    if hydroelastic_contact_state:
+        buffer_changed = hydroelastic_contact_state[0] != contact_buffer_id
+    if (
+        gen != last_contact_generation[0]
+        or force_full
+        or buffer_changed
+        or (compact_stale and has_recovery_contacts(recovery, gen))
+    ):
         last_nacon_count[0] = contact_count[0]
         last_contact_generation[0] = gen
         if compact_stale and contact_count[0] > naconmax:
@@ -992,6 +1013,12 @@ def _sync_nacon_count(
                 contact_count[0],
                 naconmax,
             )
+    if hydroelastic_contact_state:
+        # Epochs also invalidate rows skipped before classification or exposed by later capacity growth.
+        if buffer_changed or hydroelastic_contact_state[1] != wp.int64(gen):
+            hydroelastic_contact_state[2] = wp.int64(int(hydroelastic_contact_state[2]) + 1)
+        hydroelastic_contact_state[0] = contact_buffer_id
+        hydroelastic_contact_state[1] = wp.int64(gen)
     nacon[0] = wp.min(last_nacon_count[0], naconmax)
     contact_count[0] = 0
     ncollision[0] = 0

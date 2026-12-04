@@ -15307,17 +15307,34 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                     frame @ frame.transpose(0, 2, 1), np.tile(np.eye(3), (10, 1, 1)), atol=1.0e-6
                 )
 
-            # Replaying the first capture must not reinterpret reused activation rows as pressure.
             pose = state.body_q.numpy()
+            # A different buffer can share a generation number but contain only separated rows.
+            separated = copy(contacts)
+            separated.contact_generation = wp.clone(contacts.contact_generation)
+            points = contacts.rigid_contact_point0.numpy()
+            points[:, 2] -= 0.02
+            separated.rigid_contact_point0 = wp.array(points, dtype=wp.vec3)
+            solver.step(state, output, None, separated, 0.001)
+            with wp.ScopedCapture() as capture:
+                solver.step(state, output, None, separated, 0.001)
+            wp.capture_launch(graphs[0])
+            np.testing.assert_allclose(output.body_qd.numpy(), expected[0], rtol=2.0e-4, atol=1.0e-7)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1], 0.95)
+
+            # Rebind the original buffer with refreshed collision data before replaying its old graph.
+            contacts.contact_generation.fill_(2)
+            solver.step(state, output, None, contacts, 0.001)
+            # Replaying the first capture must not reinterpret reused activation rows as pressure.
             moved = pose.copy()
             moved[:, 2] -= 0.1
             state.body_q.assign(moved)
             solver.mjw_data.qacc_warmstart.zero_()
             wp.capture_launch(graphs[0])
-            np.testing.assert_array_equal(
-                solver._hydroelastic_contact_cache[contacts.contact_generation][0].numpy(),
-                [True] * 4 + [False] + [True] * 4 + [False],
-            )
+            distance = solver.mjw_data.contact.dist.numpy()[:10]
+            activation = distance > -0.09
+            self.assertEqual(np.count_nonzero(activation), 2)
+            np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1][activation], 0.95)
             reused_velocity = output.body_qd.numpy().copy()
             solver.mjw_data.qacc_warmstart.zero_()
             solver.step(state, output, None, alias, 0.001)
@@ -15326,7 +15343,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
 
             # Unrelated patches and separated activation rows must not change this body's response.
             contacts.rigid_contact_count.fill_(1)
-            contacts.contact_generation.fill_(2)
+            contacts.contact_generation.fill_(3)
             solver.mjw_data.qacc_warmstart.zero_()
             solver.step(state, output, None, contacts, 0.001)
             np.testing.assert_allclose(output.body_qd.numpy()[0], expected[0][0], rtol=2.0e-4, atol=1.0e-7)
@@ -15340,7 +15357,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
 
             # Preload N=50 N: hold below mu * N = 25 N, and slide under a larger load.
             contacts.rigid_contact_count.fill_(10)
-            contacts.contact_generation.fill_(3)
+            contacts.contact_generation.fill_(4)
             initial_velocity = np.zeros(model.joint_dof_count, dtype=np.float32)
             initial_velocity[::6] = 5.0e-4
             state.joint_qd.assign(initial_velocity)
