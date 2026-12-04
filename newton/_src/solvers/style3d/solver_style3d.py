@@ -13,8 +13,10 @@ from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...sim import Contacts, Control, Model, ModelBuilder, State
 from ..solver import SolverBase
+from . import kernels as style3d_kernels
 from .builder import PDMatrixBuilder, _compute_max_neighbors
 from .collision import Collision
+from .collision import kernels as collision_kernels
 from .kernels import (
     accumulate_dragging_pd_diag_kernel,
     deactivate_zero_mass_particles_kernel,
@@ -228,6 +230,7 @@ class SolverStyle3D(SolverBase):
         linear_iterations: int = _LEGACY_UNSET,
         drag_spring_stiff: float = _LEGACY_UNSET,
         enable_mouse_dragging: bool = _LEGACY_UNSET,
+        deterministic: wp.DeterministicMode | None = None,
     ):
         """Initialize the Style3D solver.
 
@@ -246,6 +249,10 @@ class SolverStyle3D(SolverBase):
             linear_iterations: Deprecated keyword option for :attr:`Config.linear_iterations`.
             drag_spring_stiff: Deprecated keyword option for :attr:`Config.drag_spring_stiff`.
             enable_mouse_dragging: Deprecated keyword option for :attr:`Config.enable_mouse_dragging`.
+            deterministic: Opt-in determinism for the Style3D and collision
+                kernel modules. Pass a :class:`warp.DeterministicMode`, or
+                ``None`` (default) to inherit the current
+                ``wp.config.deterministic`` mode.
 
         Raises:
             TypeError: If ``config`` is not a :class:`Config` or ``None``, or if
@@ -279,6 +286,24 @@ class SolverStyle3D(SolverBase):
             )
 
         super().__init__(model)
+        effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
+        self._set_module_options(
+            {
+                "deterministic": effective_deterministic,
+                "deterministic_max_records": 0,
+            },
+            module=style3d_kernels,
+        )
+        self._set_module_options(
+            {
+                "deterministic": effective_deterministic,
+                # The narrow-phase candidate loops need an explicit bound for graph replay.
+                "deterministic_max_records": 95
+                if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
+                else 0,
+            },
+            module=collision_kernels,
+        )
         self._raise_if_kinematic_particles()
         if not hasattr(model, "style3d"):
             raise AttributeError(
@@ -353,6 +378,7 @@ class SolverStyle3D(SolverBase):
             ValueError: If :attr:`Config.iterations` is less than 1. Neither
                 input nor output state is modified in this case.
         """
+        self._apply_module_options()
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
 

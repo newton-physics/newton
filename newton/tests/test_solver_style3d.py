@@ -10,7 +10,9 @@ import warp as wp
 
 import newton
 from newton import NewtonDeprecationWarning
+from newton._src.solvers.style3d import kernels as style3d_kernels
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
+from newton._src.solvers.style3d.collision import kernels as collision_kernels
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -245,6 +247,42 @@ def test_high_valence_pd_matrix(test, device):
 
 
 class TestSolverStyle3D(unittest.TestCase):
+    def test_deterministic_kernel_options(self):
+        """Configure deterministic options for Style3D and collision kernels."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+        newton.solvers.style3d.add_cloth_grid(
+            builder,
+            pos=(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=(0.0, 0.0, 0.0),
+            dim_x=1,
+            dim_y=1,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+        )
+        model = builder.finalize(device="cpu")
+        solver = newton.solvers.SolverStyle3D(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+        style_options = wp.get_module_options(module=style3d_kernels)
+        self.assertEqual(style_options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
+        self.assertEqual(style_options["deterministic_max_records"], 0)
+        collision_options = wp.get_module_options(module=collision_kernels)
+        self.assertEqual(collision_options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
+        self.assertEqual(collision_options["deterministic_max_records"], 95)
+
+        default_solver = newton.solvers.SolverStyle3D(model, deterministic=wp.DeterministicMode.NOT_GUARANTEED)
+        self.assertEqual(wp.get_module_options(module=style3d_kernels)["deterministic_max_records"], 0)
+        self.assertEqual(wp.get_module_options(module=collision_kernels)["deterministic_max_records"], 0)
+
+        solver._apply_module_options()
+        self.assertEqual(
+            wp.get_module_options(module=style3d_kernels)["deterministic"], wp.DeterministicMode.RUN_TO_RUN
+        )
+        self.assertEqual(wp.get_module_options(module=collision_kernels)["deterministic_max_records"], 95)
+        default_solver._apply_module_options()
+
     def test_capacity_matches_repeated_vertex_assembly(self):
         """Count self-target slots from repeated stencil positions as the kernels do."""
         self.assertEqual(_compute_max_neighbors(0, [], []), 0)
