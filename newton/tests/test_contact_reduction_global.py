@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.geometry.contact_data import (
     ContactData,
     contact_sort_key_layout,
@@ -1774,6 +1775,115 @@ def test_deterministic_identical_across_runs(test, device):
 
 
 # =============================================================================
+# Depth coverage: a bolt tipping onto the ground
+# =============================================================================
+
+
+class TestDepthCoverage(unittest.TestCase):
+    pass
+
+
+def _revolved_mesh(profile, segments):
+    """Closed mesh of revolution about +z from ``(r, z)`` profile points that start and end on the axis."""
+    ring_points = profile[1:-1]
+    vertices = [(0.0, 0.0, profile[0][1])]
+    for r, z in ring_points:
+        for k in range(segments):
+            angle = 2.0 * np.pi * k / segments
+            vertices.append((r * np.cos(angle), r * np.sin(angle), z))
+    vertices.append((0.0, 0.0, profile[-1][1]))
+    top = len(vertices) - 1
+    last_ring = 1 + (len(ring_points) - 1) * segments
+    faces = []
+    for k in range(segments):
+        faces.append((0, 1 + (k + 1) % segments, 1 + k))
+        faces.append((last_ring + k, last_ring + (k + 1) % segments, top))
+    for i in range(len(ring_points) - 1):
+        for k in range(segments):
+            a = 1 + i * segments + k
+            b = 1 + i * segments + (k + 1) % segments
+            faces += [(a, b, b + segments), (a, b + segments, a + segments)]
+    return np.asarray(vertices, dtype=np.float32), np.asarray(faces, dtype=np.int32)
+
+
+def test_tipping_bolt_is_not_launched(test, device):
+    """A bolt dropped head-first at a steep tilt lands on its head rim and must not bounce off.
+
+    When the head rim hits the ground, many contacts along the rim reach depth in
+    the same frame while all of them share one normal bin. With only the bin's spatial
+    extremes and single deepest slot, most of the rim's deep points are dropped,
+    XPBD resolves the penetration over too few points, and the bolt is launched
+    upward (about 0.6 m/s here). The voxel depth slots keep the deepest contact
+    per region, so the rim stops on impact.
+    """
+    shank_radius, shank_length, head_radius, head_height = 0.01, 0.0525, 0.015, 0.0125
+    profile = [(0.0, 0.0)]
+    profile += [(shank_radius * k / 4, 0.0) for k in range(1, 5)]
+    profile += [(shank_radius, shank_length * k / 24) for k in range(1, 25)]
+    profile += [(shank_radius + (head_radius - shank_radius) * k / 4, shank_length) for k in range(1, 5)]
+    profile += [(head_radius, shank_length + head_height * k / 6) for k in range(1, 7)]
+    profile += [(head_radius * (4 - k) / 4, shank_length + head_height) for k in range(1, 4)]
+    profile += [(0.0, shank_length + head_height)]
+    vertices, faces = _revolved_mesh(profile, 48)
+    # Head at the bottom.
+    vertices[:, 2] = vertices[:, 2].max() - vertices[:, 2]
+    faces = faces[:, ::-1]
+    bolt = newton.Mesh(vertices, faces.flatten())
+    bolt.build_sdf(max_resolution=128, narrow_band_range=(-0.005, 0.005), margin=0.005)
+    ground = newton.Mesh.create_box(0.5, 0.5, 0.05, compute_inertia=False)
+    ground.build_sdf(max_resolution=64, margin=0.005)
+
+    builder = newton.ModelBuilder()
+    ground_cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.005)
+    builder.add_shape_mesh(-1, xform=wp.transform((0.0, 0.0, -0.05), wp.quat_identity()), mesh=ground, cfg=ground_cfg)
+    tilt = np.radians(80.0)
+    # Drop from 10 cm above the lowest point of the tilted bolt.
+    lift = 0.1 - float((np.sin(tilt) * vertices[:, 1] + np.cos(tilt) * vertices[:, 2]).min())
+    body = builder.add_body(
+        xform=wp.transform((0.0, 0.0, lift), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), float(tilt)))
+    )
+    bolt_cfg = newton.ModelBuilder.ShapeConfig(mu=0.5, gap=0.005, margin=0.0, density=8000.0)
+    builder.add_shape_mesh(body, mesh=bolt, cfg=bolt_cfg)
+    model = builder.finalize(device=device)
+
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    solver = newton.solvers.SolverXPBD(model, iterations=10)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    substeps = 5
+    dt = 1.0 / 120.0 / substeps
+
+    # An odd substep count leaves the result in the other state; a fixed copy keeps the graph replayable.
+    with wp.ScopedCapture(device=device) as capture:
+        for i in range(substeps):
+            src, dst = (state_0, state_1) if i % 2 == 0 else (state_1, state_0)
+            pipeline.collide(src, contacts)
+            src.clear_forces()
+            solver.step(src, dst, control, contacts, dt)
+        state_0.assign(state_1)
+
+    com_local = wp.vec3(*model.body_com.numpy()[body])
+    landed = False
+    max_rebound_speed = 0.0
+    for _ in range(90):
+        wp.capture_launch(capture.graph)
+        velocity = state_0.body_qd.numpy()[body]
+        if velocity[2] < -0.2:
+            landed = True
+        elif landed:
+            max_rebound_speed = max(max_rebound_speed, float(velocity[2]))
+    pose = state_0.body_q.numpy()[body]
+    com_height = pose[2] + wp.quat_rotate(wp.quat(*pose[3:7]), com_local)[2]
+
+    test.assertTrue(landed)
+    # Kept depth coverage: about 0.03 m/s; without it: about 0.6 m/s.
+    test.assertLess(max_rebound_speed, 0.15)
+    # Lying on its side the COM rests between the shank and head radii.
+    test.assertLess(com_height, head_radius + 0.002)
+
+
+# =============================================================================
 # Test registration
 # =============================================================================
 
@@ -1907,6 +2017,14 @@ add_function_test(
     "test_deterministic_identical_across_runs",
     test_deterministic_identical_across_runs,
     devices=[device for device in devices if device.is_cuda],  # deterministic mode targets CUDA
+)
+
+
+add_function_test(
+    TestDepthCoverage,
+    "test_tipping_bolt_is_not_launched",
+    test_tipping_bolt_is_not_launched,
+    devices=[device for device in devices if device.is_cuda],
 )
 
 
