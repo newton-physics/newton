@@ -1,0 +1,1 @@
+Follow-ups to #5005 and #5675, which no release has shipped: the rolling-friction warning their pending entries describe also covers a rolling counterpart shape, and the sweep's shared-memory check counts what the kernel allocates. The rest is test-only.

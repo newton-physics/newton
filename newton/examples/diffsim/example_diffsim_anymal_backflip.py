@@ -79,6 +79,7 @@ Runs:
 - `python -m newton.examples diffsim_anymal_backflip --rec backflip.bin`
 """
 
+import logging
 import os
 import time
 
@@ -89,6 +90,8 @@ import newton
 import newton.examples
 import newton.utils
 from newton import GeoType, ShapeFlags
+
+logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------------------
 # simulation parameters and objective weights (single-source constants - the
@@ -760,13 +763,14 @@ class Example:
         robot.joint_q[6] = 1.0  # identity quaternion (w)
         robot.joint_q[7:19] = STAND.tolist()
         scene = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        scene.replicate(robot, 1)
         scene.add_ground_plane(cfg=robot.default_shape_cfg)
+        robot_shape_start = scene.shape_count
+        scene.replicate(robot, 1)
         self.model = scene.finalize(requires_grad=True)
 
         # contact realism: stiffen/damp every shape material
-        ke0 = float(self.model.shape_material_ke.numpy()[0])
-        kd0 = float(self.model.shape_material_kd.numpy()[0])
+        ke0 = float(self.model.shape_material_ke.numpy()[robot_shape_start])
+        kd0 = float(self.model.shape_material_kd.numpy()[robot_shape_start])
         n_shapes = len(self.model.shape_material_ke.numpy())
         self.model.shape_material_ke.assign(np.full(n_shapes, ke0 * KE_SCALE, dtype=np.float32))
         self.model.shape_material_kd.assign(np.full(n_shapes, kd0 * np.sqrt(KE_SCALE) * KD_SCALE, dtype=np.float32))
@@ -876,7 +880,7 @@ class Example:
         s0 = self._settle_segment(s0, s1, 100, mode=1, amp=-0.12)
         self.snap = self._snapshot(s0)
         self.z_stand = float(self.snap[2][0][2])
-        print(f"settle done: z_stand={self.z_stand:.4f}", flush=True)
+        logger.info("settle done: z_stand=%.4f", self.z_stand)
 
     # ---------------- execution helpers ----------------
 
@@ -1149,7 +1153,7 @@ class Example:
             _, g = ro.loss_and_grad(amps, snap)
             ng = float(np.linalg.norm(g))
             if not np.isfinite(ng) or ng < 1e-14:
-                print(f"  {tag} it{it}: |g|={ng:.3g} - stop", flush=True)
+                logger.info("  %s it%d: |g|=%.3g - stop", tag, it, ng)
                 break
             d = -g / ng
             moved = False
@@ -1161,12 +1165,12 @@ class Example:
                     amps, L = trial, L_trial
                     accepts += 1
                     moved = True
-                    print(f"  {tag} it{it}: L={L:.4g}  (step {r:g})", flush=True)
+                    logger.info("  %s it%d: L=%.4g  (step %g)", tag, it, L, r)
                     break
             if not moved:
-                print(f"  {tag} it{it}: L={L:.4g}  no step length improved - stop", flush=True)
+                logger.info("  %s it%d: L=%.4g  no step length improved - stop", tag, it, L)
                 break
-        print(f"  {tag}: L {L_init:.4g} -> {L:.4g} ({accepts} steps accepted)", flush=True)
+        logger.info("  %s: L %.4g -> %.4g (%d steps accepted)", tag, L_init, L, accepts)
         return amps
 
     # ---------------- replays + metrics ----------------
@@ -1341,7 +1345,7 @@ class Example:
         best = None
         for attempt, scale in enumerate(CR_WARM_SCALES):
             if attempt:
-                print(f"== retrying the chain, crouch warm start x{scale:g} (attempt {attempt + 1}) ==", flush=True)
+                logger.info("== retrying the chain, crouch warm start x%g (attempt %d) ==", scale, attempt + 1)
             res = yield from self._attempt(CR_WARM * scale)
             if best is None or res["score"] > best["score"]:
                 best = res
@@ -1350,10 +1354,11 @@ class Example:
         self.playback = best["playback"]
         self.result = best["result"]
         self.chain_done = True
-        print(
-            f"== chain done: crouch {'PASS' if best['crouch_ok'] else 'FAIL'}, "
-            f"flip {'PASS' if best['flip_ok'] else 'FAIL'}, landing {'PASS' if best['land_ok'] else 'FAIL'} ==",
-            flush=True,
+        logger.info(
+            "== chain done: crouch %s, flip %s, landing %s ==",
+            "PASS" if best["crouch_ok"] else "FAIL",
+            "PASS" if best["flip_ok"] else "FAIL",
+            "PASS" if best["land_ok"] else "FAIL",
         )
 
     def _attempt(self, crouch_warm):
@@ -1370,7 +1375,7 @@ class Example:
         td_snap, rep_b = yield from self._phase_b(crouch_snap)
         res["playback"] = self.playback
         if td_snap is None:
-            print("  phase B never achieved a clean touchdown - skipping phase C", flush=True)
+            logger.info("  phase B never achieved a clean touchdown - skipping phase C")
             res["score"] = (1, -np.inf)
             return res
         flip_err = abs(rep_b["td_pitch_deg"] - FLIP_SIGN * 360.0)
@@ -1396,7 +1401,7 @@ class Example:
     def _phase_a(self, warm):
         """Phase A: optimize the crouch from the settled stance, starting at
         the ``warm`` amplitudes; returns (gates passed, crouch-end snapshot)."""
-        print("== phase A: crouch ==", flush=True)
+        logger.info("== phase A: crouch ==")
         ro = Rollout(self, "crouch", CR_N_EXT, CR_NP)
         amps = yield from self._descent("crouch", ro, self.snap, warm, CR_AMP_LO, CR_AMP_HI, CR_ITERS, CR_RADII)
         end_snap, rep = yield from self._crouch_replay(ro, amps)
@@ -1408,29 +1413,36 @@ class Example:
             and rep["knee_min"] >= KNEE_MARGIN_G - 0.005
             and rep["push_margin"] >= -0.002
         )
-        print(
-            f"  => crouch: z_end={rep['z_end']:.4f} (target {Z_TARGET:.3f})  tilt={rep['tilt_end_deg']:.1f}deg  "
-            f"rows_min={rep['min_foot_rows']}  {'PASS' if ok else 'FAIL'}",
-            flush=True,
+        logger.info(
+            "  => crouch: z_end=%.4f (target %.3f)  tilt=%.1fdeg  rows_min=%s  %s",
+            rep["z_end"],
+            Z_TARGET,
+            rep["tilt_end_deg"],
+            rep["min_foot_rows"],
+            "PASS" if ok else "FAIL",
         )
         return ok, end_snap
 
     def _phase_b(self, crouch_snap):
         """Phase B: optimize the jump from the crouch end; records the flight
         playback and returns (touchdown snapshot or None, replay report)."""
-        print("== phase B: jump ==", flush=True)
+        logger.info("== phase B: jump ==")
         ro = Rollout(self, "jump", N_B, NSEG_B * 2)
         lo = np.full(NSEG_B * 2, B_AMP_LO)
         hi = np.full(NSEG_B * 2, B_AMP_HI)
         amps = yield from self._descent("jump", ro, crouch_snap, np.zeros(NSEG_B * 2), lo, hi, JB_ITERS, JB_RADII)
         self.playback = []  # the flight frames; phase C appends the landing
         td_snap, rep = yield from self._jump_replay(ro, amps, crouch_snap, record=True)
-        print(
-            f"  => jump: apex={rep['apex']:.3f}  pitch_end={rep['pitch_end_deg']:.1f}deg  "
-            f"td={'YES' if td_snap is not None else 'NO'}"
-            + (f"  td tilt={rep['td_tilt_deg']:.1f}deg vz={rep['td_vz']:+.2f}" if td_snap is not None else ""),
-            flush=True,
-        )
+        if td_snap is None:
+            logger.info("  => jump: apex=%.3f  pitch_end=%.1fdeg  td=NO", rep["apex"], rep["pitch_end_deg"])
+        else:
+            logger.info(
+                "  => jump: apex=%.3f  pitch_end=%.1fdeg  td=YES  td tilt=%.1fdeg vz=%+.2f",
+                rep["apex"],
+                rep["pitch_end_deg"],
+                rep["td_tilt_deg"],
+                rep["td_vz"],
+            )
         return td_snap, rep
 
     def _phase_c(self, td_snap, td_step):
@@ -1445,7 +1457,7 @@ class Example:
         over the full window. Which window length works best depends on the
         touchdown, so the attempts in ``LAND_SHORT_WINDOWS`` (0 = no short
         stage) are tried in order until one settles; the best one is kept."""
-        print("== phase C: landing ==", flush=True)
+        logger.info("== phase C: landing ==")
         ro = Rollout(self, "land", N_C, LAND_NPAR)
         best = None
         for n_short in LAND_SHORT_WINDOWS:
@@ -1470,13 +1482,15 @@ class Example:
                 best = (score, amps)
             if rep["settled"]:
                 break
-            print("  landing did not settle - retrying with the next curriculum window", flush=True)
+            logger.info("  landing did not settle - retrying with the next curriculum window")
         rep = yield from self._land_replay(ro, best[1], td_snap, record=True, frame_offset=td_step)
-        print(
-            f"  => landing: z={rep['final_z']:.3f} tilt={rep['final_tilt_deg']:.1f}deg "
-            f"bounce={rep['bounce']:.4f} pawlift={rep['paw_lift_max']:.3f} "
-            f"{'SETTLED' if rep['settled'] else 'NOT SETTLED'}",
-            flush=True,
+        logger.info(
+            "  => landing: z=%.3f tilt=%.1fdeg bounce=%.4f pawlift=%.3f %s",
+            rep["final_z"],
+            rep["final_tilt_deg"],
+            rep["bounce"],
+            rep["paw_lift_max"],
+            "SETTLED" if rep["settled"] else "NOT SETTLED",
         )
         return rep
 
@@ -1511,7 +1525,7 @@ class Example:
         if self.recorder is None or self.rec_done:
             return
         if not self.playback:
-            print("recording: no optimized playback was produced; nothing saved", flush=True)
+            logger.info("recording: no optimized playback was produced; nothing saved")
         for k, (_phase, snap) in enumerate(self.playback):
             st = self._fresh(snap)
             self.recorder.begin_frame(k * SIM_DT * FRAME_EVERY)
@@ -1665,14 +1679,12 @@ class Example:
             assert rel <= 0.15 or err <= 5e-5, (
                 f"grad check {'q' if arr_idx == 0 else 'qd'}[{c}]: tape={gv:.5e} fd={fd:.5e} rel={rel:.2e} abs={err:.2e}"
             )
-            print(
-                f"grad check {'q' if arr_idx == 0 else 'qd'}[{c}]: tape={gv:.5e} fd={fd:.5e} rel={rel:.2e}", flush=True
-            )
+            logger.info("grad check %s[%s]: tape=%.5e fd=%.5e rel=%.2e", "q" if arr_idx == 0 else "qd", c, gv, fd, rel)
 
-        print("gradient check passed", flush=True)
+        logger.info("gradient check passed")
 
         if self.result.get("land_settled"):
-            print(f"chain result: SETTLED landing, bounce={self.result['land_bounce']:.4f}", flush=True)
+            logger.info("chain result: SETTLED landing, bounce=%.4f", self.result["land_bounce"])
 
 
 @wp.kernel

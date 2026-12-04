@@ -485,6 +485,34 @@ class TestSensorCamera(unittest.TestCase):
         np.testing.assert_allclose(tinted, default_hdr * np.array([1.0, 2.0, 4.0]), rtol=1.0e-5)
         self.assertEqual(len(camera._render_context._kernel_cache), kernel_count)
 
+    def test_ambient_light_survives_first_render_capture(self) -> None:
+        """Preserve ambient lighting and subsequent color changes when the first render is captured."""
+        devices = [device for device in get_test_devices() if device.is_cuda]
+        if not devices:
+            self.skipTest("Requires CUDA graph capture")
+        srgb = np.array([0.25, 0.5, 0.75])
+        albedo = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+
+        for device in devices:
+            with self.subTest(device=device):
+                model = self._sphere_world_builder().finalize(device=device)
+                camera = SensorCamera(model)
+                state = model.state()
+                transforms = self._identity_transforms(1, device=device)
+                rays = self._rays(1, 1, device=device)
+                hdr = camera.allocate_image_color_hdr(1, 1, 1)
+
+                with wp.ScopedCapture(device=device) as capture:
+                    camera.update(state, transforms, rays, hdr_color_image=hdr)
+
+                wp.capture_launch(capture.graph)
+                np.testing.assert_allclose(hdr.numpy().reshape(-1)[:3], albedo * (0.2, 0.2, 0.225), rtol=1.0e-5)
+
+                for sky in ((0.4, 0.2, 0.1), (0.1, 0.3, 0.6)):
+                    camera.set_ambient_light(sky, ground_color=(0.0, 0.0, 0.0))
+                    wp.capture_launch(capture.graph)
+                    np.testing.assert_allclose(hdr.numpy().reshape(-1)[:3], albedo * sky, rtol=1.0e-5)
+
     def test_set_ambient_light_uniform_ground(self) -> None:
         """``ground_color=None`` gives the same ambient for every surface orientation."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
