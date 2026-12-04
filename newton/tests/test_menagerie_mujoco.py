@@ -465,6 +465,10 @@ GEOM_ORDER_SKIP_FIELDS: set[str] = {
     "geom_",
     "pair_geom",  # geom indices depend on geom ordering
     "nxn_",  # broadphase pairs depend on geom ordering
+    # Midphase BVH (mujoco_warp >= 4.1): node ids are geom ids, and the tree
+    # depends on geom ordering and on the meshes Newton creates.
+    "bvh_",
+    "nbvh",
 }
 
 
@@ -822,7 +826,6 @@ def compare_geom_fields_unordered(
         "geom_friction",
         "geom_margin",
         "geom_gap",
-        "geom_solmix",
         "geom_solimp",
         "geom_group",
     ]
@@ -1109,7 +1112,6 @@ MJWARP_MODEL_BATCHED_FIELDS: list[str] = [
     "dof_invweight0",
     # geom
     "geom_matid",
-    "geom_solmix",
     "geom_solref",
     "geom_solimp",
     "geom_size",

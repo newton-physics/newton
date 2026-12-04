@@ -495,8 +495,8 @@ def _flag_torsion_overflow(solver, requested, count):
 
 
 def torque_links_shared_bytes(max_constraints):
-    """Return the shared-memory footprint [B] of :func:`torque_links_source`'s two lists."""
-    return 2 * max_constraints * (2 if max_constraints <= 32767 else 4)
+    """Return the shared-memory footprint [B] of :func:`torque_links_source`'s two lists, each padded to 4 bytes."""
+    return 2 * ((max_constraints * (2 if max_constraints <= 32767 else 4) + 3) // 4 * 4)
 
 
 def torque_links_source(max_constraints):

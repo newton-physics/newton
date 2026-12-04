@@ -2577,6 +2577,46 @@ class TestModelMesh(unittest.TestCase):
         pair = (min(mesh_shape, ground_shape), max(mesh_shape, ground_shape))
         self.assertNotIn(pair, builder.shape_collision_filter_pairs)
 
+    def test_collision_filter_collapsed_base_joint_to_world(self):
+        """A joint moved onto the world by collapse_fixed_joints() does not filter its link against static shapes,
+        whether they are added before or after the collapse, or before copying."""
+
+        def robot(kept_fixed, plane=False):
+            b = ModelBuilder()
+            if plane:
+                b.add_ground_plane()
+            base = b.add_link()
+            b.add_shape_box(base, hx=0.2, hy=0.2, hz=0.1)
+            link = b.add_link()
+            b.add_shape_sphere(link, radius=0.1)
+            root = b.add_joint_fixed(-1, base)
+            if kept_fixed:
+                joint = b.add_joint_fixed(base, link, collision_filter_parent=True, label="keep")
+            else:
+                joint = b.add_joint_revolute(base, link, axis=newton.Axis.Y)
+            b.add_articulation([root, joint])
+            b.collapse_fixed_joints(joints_to_keep=["keep"])
+            return b
+
+        for kept_fixed in (False, True):
+            plane_after = ModelBuilder()
+            plane_after.add_builder(robot(kept_fixed))
+            plane_after.add_ground_plane()
+            plane_before = ModelBuilder()
+            plane_before.add_ground_plane()
+            plane_before.replicate(robot(kept_fixed), 2)
+            cases = {
+                "plane before collapse": robot(kept_fixed, plane=True),
+                "plane after collapse": plane_after,
+                "plane before replicate": plane_before,
+            }
+            for case, builder in cases.items():
+                with self.subTest(kept_fixed=kept_fixed, case=case):
+                    plane = builder.shape_type.index(newton.GeoType.PLANE)
+                    for s, b in enumerate(builder.shape_body):
+                        if b >= 0:
+                            self.assertNotIn((min(s, plane), max(s, plane)), builder.shape_collision_filter_pairs)
+
     def test_validate_structure_invalid_shape_body(self):
         """Test that _validate_structure catches invalid shape_body references."""
         builder = ModelBuilder()
@@ -4354,6 +4394,111 @@ class TestModelJoints(unittest.TestCase):
         np.testing.assert_allclose(
             np.asarray(builder.body_inv_inertia[0]).reshape(3, 3), np.linalg.inv(expected), atol=1e-6
         )
+
+
+class TestParticleInputTypes(unittest.TestCase):
+    POSITIONS = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.2), (0.3, 0.4, 1.0))
+
+    @staticmethod
+    def _build(convert):
+        builder = newton.ModelBuilder()
+        for position in TestParticleInputTypes.POSITIONS:
+            builder.add_particle(convert(position), convert((0.0, 0.0, 0.0)), 1.0)
+        builder.add_triangle(0, 1, 2)
+        builder.add_edge(0, 1, 2, 3)
+        return builder
+
+    def test_triangle_and_edge_after_cloth_grid(self):
+        """Triangles and edges can be added on particles created by add_cloth_grid."""
+        builder = newton.ModelBuilder()
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0, 0.0, 0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=1.0,
+            cell_y=1.0,
+            mass=1.0,
+        )
+        self.assertAlmostEqual(builder.add_triangle(0, 2, 6), 2.0)
+        edge = builder.add_edge(0, 8, 2, 6)
+        self.assertAlmostEqual(builder.edge_rest_length[edge], math.sqrt(8.0), places=6)
+
+    def test_triangle_and_edge_accept_any_vec3_particle_positions(self):
+        """Triangles and edges built on tuple, list, or NumPy particle positions match the wp.vec3 result."""
+        reference = self._build(lambda v: wp.vec3(*v))
+        converters = {
+            "tuple": tuple,
+            "list": list,
+            "numpy float32": lambda v: np.array(v, dtype=np.float32),
+            "numpy float64": lambda v: np.array(v, dtype=np.float64),
+        }
+        for name, convert in converters.items():
+            with self.subTest(positions=name):
+                builder = self._build(convert)
+                assert_np_equal(np.array(builder.tri_poses), np.array(reference.tri_poses), tol=1.0e-6)
+                assert_np_equal(np.array(builder.tri_areas), np.array(reference.tri_areas), tol=1.0e-6)
+                assert_np_equal(np.array(builder.edge_rest_angle), np.array(reference.edge_rest_angle), tol=1.0e-6)
+                assert_np_equal(np.array(builder.edge_rest_length), np.array(reference.edge_rest_length), tol=1.0e-6)
+
+    def test_grid_and_mesh_helpers_accept_any_vec3_and_quat(self):
+        """Particle grid and mesh helpers accept tuple, list, and NumPy pos/vel/rot and match the Warp-typed result."""
+        rot = (0.0, 0.0, math.sin(0.3), math.cos(0.3))
+        pos = (1.0, 2.0, 3.0)
+        vel = (0.1, 0.2, 0.3)
+        tet_vertices = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        tet_indices = [0, 1, 2, 3]
+
+        def cloth_grid(b, pos, rot, vel):
+            b.add_cloth_grid(pos=pos, rot=rot, vel=vel, dim_x=2, dim_y=2, cell_x=0.5, cell_y=0.5, mass=1.0)
+
+        def cloth_mesh(b, pos, rot, vel):
+            b.add_cloth_mesh(
+                pos=pos, rot=rot, scale=2.0, vel=vel, vertices=tet_vertices[:3], indices=[0, 1, 2], density=1.0
+            )
+
+        def particle_grid(b, pos, rot, vel):
+            b.add_particle_grid(
+                pos=pos,
+                rot=rot,
+                vel=vel,
+                dim_x=2,
+                dim_y=2,
+                dim_z=2,
+                cell_x=0.5,
+                cell_y=0.5,
+                cell_z=0.5,
+                mass=1.0,
+                jitter=0.0,
+            )
+
+        def soft_grid(b, pos, rot, vel):
+            b.add_soft_grid(
+                pos=pos, rot=rot, vel=vel, dim_x=1, dim_y=1, dim_z=1, cell_x=0.5, cell_y=0.5, cell_z=0.5,
+                density=1.0, k_mu=1.0, k_lambda=1.0, k_damp=0.0,
+            )  # fmt: skip
+
+        def soft_mesh(b, pos, rot, vel):
+            b.add_soft_mesh(
+                pos=pos, rot=rot, scale=2.0, vel=vel, vertices=tet_vertices, indices=tet_indices, density=1.0,
+                k_mu=1.0, k_lambda=1.0, k_damp=0.0,
+            )  # fmt: skip
+
+        converters = {
+            "tuple": tuple,
+            "list": list,
+            "numpy": lambda v: np.array(v, dtype=np.float64),
+        }
+        for helper in (cloth_grid, cloth_mesh, particle_grid, soft_grid, soft_mesh):
+            reference = newton.ModelBuilder()
+            helper(reference, wp.vec3(*pos), wp.quat(*rot), wp.vec3(*vel))
+            for name, convert in converters.items():
+                with self.subTest(helper=helper.__name__, inputs=name):
+                    builder = newton.ModelBuilder()
+                    helper(builder, convert(pos), convert(rot), convert(vel))
+                    assert_np_equal(np.array(builder.particle_q), np.array(reference.particle_q), tol=1.0e-6)
+                    assert_np_equal(np.array(builder.particle_qd), np.array(reference.particle_qd), tol=1.0e-6)
 
 
 class TestModelWorld(unittest.TestCase):
