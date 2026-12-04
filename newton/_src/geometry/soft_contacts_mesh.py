@@ -28,6 +28,11 @@ from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_c
 from .soft_contacts_sdf import _shape_frames
 from .tri_mesh_collision import TriMeshCollisionDetector
 from .types import GeoType
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from ..sim.contacts import Contacts

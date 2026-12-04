@@ -62,6 +62,7 @@ class Example:
         self.verbose = args.verbose
 
         self.train_iter = 0
+        self.rendered_iter = 0
         self.train_rate = 0.02
         self.target = (0.0, -2.0, 1.5)
         self.loss = wp.zeros(1, dtype=wp.float32, requires_grad=True)
@@ -181,12 +182,16 @@ class Example:
         assert all(np.diff(self.loss_history[:-1]) < -1e-3)
 
     def render(self):
-        if self.viewer.is_paused():
-            self.viewer.begin_frame(self.viewer.time)
-            self.viewer.end_frame()
-            return
+        # A single step while paused trains an iteration that is not shown yet.
+        stepped = self.train_iter != self.rendered_iter
+        self.rendered_iter = self.train_iter
 
-        if self.frame > 0 and self.train_iter % 16 != 0:
+        if self.viewer.is_paused():
+            if not stepped:
+                self.viewer.begin_frame(self.viewer.time)
+                self.viewer.end_frame()
+                return
+        elif self.frame > 0 and self.train_iter % 16 != 0:
             return
 
         # draw trajectory
