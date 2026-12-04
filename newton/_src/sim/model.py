@@ -5,10 +5,11 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import operator
 import warnings
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, ItemsView, Iterable, Iterator, Mapping, ValuesView
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
@@ -294,6 +295,132 @@ class _ShapeCollisionFilterPairs(AbstractSet[tuple[int, int]]):
             self._pairs_array = _unpack_shape_pair_codes(self._packed)
             self._pairs_array.setflags(write=False)
         return self._pairs_array
+
+
+class _BodyShapes(Mapping[int, list[int]]):
+    """Read-only mapping from body index, or -1 for static shapes, to a new list of the body's shape indices.
+
+    The lists are packed into two host arrays, so the garbage collector has nothing to traverse.
+    Row 0 holds the static shapes and row ``body + 1`` the shapes of ``body``, in the order they
+    were added: ``_index[_start[row]:_start[row + 1]]``.
+    """
+
+    __slots__ = ("_index", "_start")
+
+    def __init__(self, start: np.ndarray, index: np.ndarray):
+        self._start = start
+        self._index = index
+
+    @classmethod
+    def from_rows(cls, body_shapes: Mapping[int, list[int]], body_count: int) -> _BodyShapes:
+        """Pack the shape lists of bodies -1 to ``body_count - 1``, keeping each list's order.
+
+        A body missing from ``body_shapes`` gets no shapes, and keys outside that range are ignored.
+        """
+        rows = [body_shapes.get(body, ()) for body in range(-1, body_count)]
+        start = np.zeros(len(rows) + 1, dtype=np.int32)
+        np.cumsum(np.fromiter(map(len, rows), dtype=np.int32, count=len(rows)), out=start[1:])
+        index = np.fromiter(itertools.chain.from_iterable(rows), dtype=np.int32, count=int(start[-1]))
+        return cls(start, index)
+
+    def __getitem__(self, body: SupportsIndex) -> list[int]:
+        try:
+            row = operator.index(body) + 1
+        except TypeError:
+            raise KeyError(body) from None
+        start = self._start
+        if row < 0 or row >= len(start) - 1:
+            raise KeyError(body)
+        return self._index[start[row] : start[row + 1]].tolist()
+
+    def __contains__(self, body: object) -> bool:
+        try:
+            row = operator.index(body) + 1  # pyright: ignore[reportArgumentType]
+        except TypeError:
+            return False
+        return 0 <= row < len(self._start) - 1
+
+    def __len__(self) -> int:
+        return len(self._start) - 1
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(range(-1, len(self._start) - 2))
+
+    def items(self) -> ItemsView[int, list[int]]:
+        return _BodyShapesItems(self)
+
+    def values(self) -> ValuesView[list[int]]:
+        return _BodyShapesValues(self)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({dict(self.items())!r})"
+
+    def iter_items(self) -> Iterator[tuple[int, list[int]]]:
+        """Iterate over ``(body, shapes)`` pairs, converting each array to a list once rather than once per body."""
+        start = self._start.tolist()
+        index = self._index.tolist()
+        for row in range(len(start) - 1):
+            yield row - 1, index[start[row] : start[row + 1]]
+
+    def _entries_of(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Positions in ``_index`` of the shapes of ``rows``, row after row, and each row's shape count.
+
+        A row out of range has no shapes.
+        """
+        start = self._start
+        row_count = len(start) - 1
+        valid = (rows >= 0) & (rows < row_count)
+        # An out-of-range row reads the empty span from the last offset to itself.
+        rows = np.where(valid, rows, row_count)
+        first = start[rows]
+        counts = start[rows + valid] - first
+        # An entry's position is its row's first position plus its rank in the row.
+        output_first = np.cumsum(counts) - counts
+        positions = np.repeat(first - output_first, counts) + np.arange(counts.sum())
+        return positions, counts
+
+    def shapes_of(self, bodies: Iterable[int]) -> np.ndarray:
+        """Shape indices of ``bodies``, body after body, with -1 for static shapes; bodies out of range add none."""
+        rows = np.fromiter(bodies, dtype=np.int64) + 1
+        return self._index[self._entries_of(rows)[0]]
+
+    def remap(self, body_map: Mapping[int, int], shapes: Iterable[int]) -> _BodyShapes:
+        """Keep only ``shapes``, and renumber each body ``b`` in ``body_map`` as ``body_map[b]``.
+
+        Static shapes stay at -1, bodies missing from ``body_map`` are dropped, and each body keeps
+        its shapes' order. A body out of range has no shapes. The values of ``body_map`` must be 0 to
+        ``len(body_map) - 1``.
+        """
+        body_count = len(body_map)
+        # Row ``new + 1`` of the result comes from row ``old_rows[new + 1]``; row 0 holds the static shapes.
+        old_rows = np.zeros(body_count + 1, dtype=np.int64)
+        if body_count:
+            old_bodies = np.fromiter(body_map.keys(), dtype=np.int64, count=body_count)
+            new_bodies = np.fromiter(body_map.values(), dtype=np.int64, count=body_count)
+            old_rows[new_bodies + 1] = old_bodies + 1
+        positions, counts = self._entries_of(old_rows)
+        index = self._index[positions]
+        keep = np.isin(index, np.fromiter(shapes, dtype=np.int64))
+        new_rows = np.repeat(np.arange(body_count + 1), counts)[keep]
+        start = np.zeros(body_count + 2, dtype=np.int32)
+        np.cumsum(np.bincount(new_rows, minlength=body_count + 1), out=start[1:])
+        return _BodyShapes(start, index[keep])
+
+
+class _BodyShapesItems(ItemsView[int, list[int]]):
+    __slots__ = ()
+    _mapping: _BodyShapes
+
+    def __iter__(self) -> Iterator[tuple[int, list[int]]]:
+        return self._mapping.iter_items()
+
+
+class _BodyShapesValues(ValuesView[list[int]]):
+    __slots__ = ()
+    _mapping: _BodyShapes
+
+    def __iter__(self) -> Iterator[list[int]]:
+        return (shapes for _, shapes in self._mapping.iter_items())
 
 
 class Model:
@@ -1074,8 +1201,14 @@ class Model:
         """Rigid shape body index, shape [shape_count], int."""
         self.shape_flags: wp.array[wp.int32] | None = None
         """Rigid shape flags, shape [shape_count], int."""
-        self.body_shapes: dict[int, list[int]] = {}
-        """Mapping from body index to list of attached shape indices."""
+        self.body_shapes: Mapping[int, list[int]] = _BodyShapes(
+            np.zeros(1, dtype=np.int32), np.zeros(0, dtype=np.int32)
+        )
+        """Shape indices attached to each body, by body index, with -1 for static shapes.
+
+        A read-only mapping: each lookup returns a new list, in the order the shapes were added, so
+        changing that list leaves the model unchanged. To change the mapping, assign a new one, such
+        as an edited ``dict(model.body_shapes)``."""
 
         # Shape material properties
         self.shape_material_ke: wp.array[wp.float32] | None = None

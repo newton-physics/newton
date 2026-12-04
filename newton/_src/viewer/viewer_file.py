@@ -19,6 +19,7 @@ from ..core.types import override
 from ..geometry import Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh
 from ..sim import Model, ModelFlags, State
+from ..sim.model import _BodyShapes
 from ..sim.shape_contact_pairs import _ShapeContactPairs
 from .viewer import ViewerBase
 
@@ -488,6 +489,9 @@ def serialize(obj, callback, _visited=None, _path="", format_type="json", cache:
                 attributes["deformable_visual_meshes"] = attributes.pop("_deformable_visual_meshes", ())
                 attributes["deformable_visual_mesh_count"] = len(attributes["deformable_visual_meshes"])
                 attributes.pop("_deformable_visual_skin_batches", None)
+                # Record a plain dict, which every release reads.
+                if isinstance(attributes.get("body_shapes"), _BodyShapes):
+                    attributes["body_shapes"] = dict(attributes["body_shapes"].items())
             elif isinstance(obj, Model.AttributeNamespace):
                 # Runtime compatibility hooks are not model state; record the canonical arrays instead.
                 attributes = {name: value for name, value in attributes.items() if name != "_deprecated_aliases"}
@@ -737,6 +741,12 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
 
         if target_is_model and attr_name == "deformable_visual_mesh_count":
             continue  # derived from the meshes the model ends up with
+
+        if target_is_model and attr_name == "body_shapes" and source_value is not None:
+            # Recordings store mapping keys as strings.
+            rows = {int(body): shapes for body, shapes in source_value.items()}
+            target_obj.body_shapes = _BodyShapes.from_rows(rows, max(rows, default=-1) + 1)
+            continue
 
         if target_is_model and attr_name.removeprefix("_") in {
             "mesh_edge_indices",

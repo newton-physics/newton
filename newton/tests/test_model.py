@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import gc
 import hashlib
 import inspect
 import math
 import os
+import pickle
 import tempfile
 import textwrap
 import types
 import unittest
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from collections.abc import Set as AbstractSet
 from types import SimpleNamespace
 from typing import Any, cast
@@ -24,6 +26,7 @@ import newton
 import newton.utils
 from newton import ModelBuilder, NewtonDeprecationWarning
 from newton._src.geometry.utils import transform_points
+from newton._src.sim.model import _BodyShapes
 from newton._src.solvers.coupled.model_view import ModelView
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
 from newton._src.viewer.viewer_file import depointer_as_key, pointer_as_key, transfer_to_model
@@ -5500,6 +5503,143 @@ class TestParentCollisionFilterWeldGroups(unittest.TestCase):
                 parts = (s_finger, *(builder.shape_label.index(f"finger_convex_{i}") for i in (1, 2)))
                 # every part of the finger is filtered against the hand through the shapeless weld
                 self.assertEqual(self._pairs(builder.finalize(device="cpu")), {(s_hand, part) for part in parts})
+
+
+class TestModelBodyShapes(unittest.TestCase):
+    @staticmethod
+    def _build_three_bodies() -> ModelBuilder:
+        builder = ModelBuilder()
+        builder.add_ground_plane()
+        body = builder.add_body()
+        builder.add_shape_sphere(body)
+        builder.add_shape_box(body)
+        builder.add_body()
+        body = builder.add_body()
+        builder.add_shape_capsule(body)
+        return builder
+
+    def test_maps_each_body_to_its_shapes(self):
+        body_shapes = self._build_three_bodies().finalize(device="cpu").body_shapes
+
+        self.assertEqual(body_shapes[-1], [0])
+        self.assertEqual(body_shapes[0], [1, 2])
+        self.assertEqual(body_shapes[1], [])
+        self.assertEqual(body_shapes[2], [3])
+        self.assertIs(type(body_shapes[0]), list)
+        self.assertIs(type(body_shapes[0][0]), int)
+        self.assertEqual(body_shapes[np.int64(2)], [3])
+        self.assertEqual(body_shapes[np.int32(0)], [1, 2])
+        self.assertEqual(len(body_shapes), 4)
+        self.assertEqual(list(body_shapes), [-1, 0, 1, 2])
+        self.assertEqual(list(body_shapes.keys()), [-1, 0, 1, 2])
+        self.assertEqual(list(body_shapes.values()), [[0], [1, 2], [], [3]])
+        self.assertEqual(list(body_shapes.items()), [(-1, [0]), (0, [1, 2]), (1, []), (2, [3])])
+        self.assertEqual(body_shapes, {-1: [0], 0: [1, 2], 1: [], 2: [3]})
+        self.assertIsNone(body_shapes.get(3))
+        self.assertIn(-1, body_shapes)
+        self.assertIn(2, body_shapes)
+        self.assertNotIn(3, body_shapes)
+        self.assertNotIn(-2, body_shapes)
+        self.assertNotIn("0", body_shapes)
+        with self.assertRaises(KeyError):
+            body_shapes[3]
+        with self.assertRaises(KeyError):
+            body_shapes[-2]
+        with self.assertRaises(KeyError):
+            body_shapes["0"]
+
+    def test_keeps_the_order_shapes_were_added(self):
+        builder = ModelBuilder()
+        parent = builder.add_link()
+        child = builder.add_link()
+        builder.add_shape_sphere(parent)
+        builder.add_shape_sphere(child)
+        builder.add_shape_box(parent)
+        joints = [builder.add_joint_free(parent), builder.add_joint_fixed(parent, child)]
+        builder.add_articulation(joints)
+        builder.collapse_fixed_joints()
+        self.assertEqual(builder.body_shapes[0], [0, 2, 1])
+
+        model = builder.finalize(device="cpu")
+
+        self.assertEqual(model.body_shapes[0], [0, 2, 1])
+
+    def test_is_read_only(self):
+        model = self._build_three_bodies().finalize(device="cpu")
+
+        self.assertNotIsInstance(model.body_shapes, MutableMapping)
+        with self.assertRaises(TypeError):
+            model.body_shapes[0] = []  # pyright: ignore[reportIndexIssue]
+        with self.assertRaises(TypeError):
+            del model.body_shapes[0]  # pyright: ignore[reportIndexIssue]
+        model.body_shapes[0].append(3)
+        self.assertEqual(model.body_shapes[0], [1, 2])
+        self.assertIsNot(model.body_shapes[0], model.body_shapes[0])
+
+    def test_is_independent_of_the_builder(self):
+        builder = self._build_three_bodies()
+        model = builder.finalize(device="cpu")
+
+        builder.add_shape_sphere(0)
+
+        self.assertEqual(builder.body_shapes[0], [1, 2, 4])
+        self.assertEqual(model.body_shapes[0], [1, 2])
+
+    def test_holds_no_tracked_containers(self):
+        robot = ModelBuilder()
+        body = robot.add_body()
+        robot.add_shape_sphere(body)
+        robot.add_shape_box(body)
+        body = robot.add_body()
+        robot.add_shape_capsule(body)
+        builder = ModelBuilder()
+        builder.add_ground_plane()
+        builder.replicate(robot, 4)
+
+        model = builder.finalize(device="cpu")
+
+        self.assertEqual(dict(model.body_shapes.items()), builder.body_shapes)
+        referents = [obj for obj in gc.get_referents(model.body_shapes) if obj is not type(model.body_shapes)]
+        self.assertTrue(referents)
+        for obj in referents:
+            self.assertFalse(gc.is_tracked(obj), type(obj))
+            # An object array would hide tracked lists from gc.is_tracked().
+            self.assertIsInstance(obj, np.ndarray)
+            self.assertTrue(np.issubdtype(obj.dtype, np.integer), obj.dtype)
+
+    def test_selects_the_shapes_of_bodies(self):
+        body_shapes = _BodyShapes.from_rows({-1: [0], 0: [3, 1], 2: [2]}, 3)
+
+        self.assertEqual(body_shapes.shapes_of([2, -1, 0]).tolist(), [2, 0, 3, 1])
+        self.assertEqual(body_shapes.shapes_of([1]).tolist(), [])
+        self.assertEqual(body_shapes.shapes_of([]).tolist(), [])
+        self.assertEqual(body_shapes.shapes_of([3, -2, 0]).tolist(), [3, 1])
+
+    def test_remaps_bodies_and_filters_shapes(self):
+        body_shapes = _BodyShapes.from_rows({-1: [0, 4], 0: [3, 1], 1: [5], 2: [2]}, 3)
+
+        compact = body_shapes.remap({2: 0, 0: 1}, {0, 1, 2, 3})
+
+        self.assertIs(type(compact), _BodyShapes)
+        self.assertEqual(compact, {-1: [0], 0: [2], 1: [3, 1]})
+        self.assertEqual(body_shapes.remap({}, {4}), {-1: [4]})
+        self.assertEqual(body_shapes.remap({1: 0}, set()), {-1: [], 0: []})
+        self.assertEqual(body_shapes.remap({3: 1, 1: 0}, {5}), {-1: [], 0: [5], 1: []})
+
+    def test_remaps_the_default_of_an_empty_model(self):
+        body_shapes = cast(_BodyShapes, newton.Model(device="cpu").body_shapes)
+
+        self.assertEqual(body_shapes, {})
+        self.assertEqual(body_shapes.remap({}, {0}), {-1: []})
+        self.assertEqual(body_shapes.remap({0: 0}, {0}), {-1: [], 0: []})
+
+    def test_survives_pickle(self):
+        model = self._build_three_bodies().finalize(device="cpu")
+
+        restored = pickle.loads(pickle.dumps(model.body_shapes))
+
+        self.assertIs(type(restored), type(model.body_shapes))
+        self.assertEqual(restored, {-1: [0], 0: [1, 2], 1: [], 2: [3]})
 
 
 if __name__ == "__main__":

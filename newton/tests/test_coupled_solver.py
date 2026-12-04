@@ -727,6 +727,20 @@ class TestModelView(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "body_count"):
             view.body_count = "two"
 
+    def test_setattr_accepts_any_mapping_for_body_shapes(self):
+        view = ModelView(self.model, "test")
+        override = {-1: [], 0: [1], 1: [0]}
+
+        view.body_shapes = override
+
+        self.assertIs(view.body_shapes, override)
+        self.assertEqual(self.model.body_shapes, {-1: [], 0: [0], 1: [1]})
+
+    def test_setattr_rejects_non_mapping_for_body_shapes(self):
+        view = ModelView(self.model, "test")
+        with self.assertRaisesRegex(TypeError, "body_shapes"):
+            view.body_shapes = [[0], [1]]
+
     def test_setattr_allows_none_when_parent_is_array(self):
         view = ModelView(self.model, "test")
         view.body_inv_mass = None
@@ -2557,11 +2571,53 @@ class TestSolverCoupledBasic(unittest.TestCase):
         self.assertEqual(view.shape_count, model.shape_count)
         np.testing.assert_allclose(view.body_mass.numpy(), model.body_mass.numpy()[2:3])
         np.testing.assert_array_equal(view.shape_body.numpy(), [-1, -1, 0])
+        self.assertIs(type(view.body_shapes), type(model.body_shapes))
         self.assertEqual(view.body_shapes, {-1: [], 0: [2]})
 
         self.assertEqual(view.particle_count, model.particle_count)
         self.assertEqual(view.spring_count, model.spring_count)
         np.testing.assert_array_equal(view.spring_indices.numpy(), [0, 1])
+
+    def test_compact_view_keeps_assigned_body_shapes_dict(self):
+        """A dict assigned to Model.body_shapes gives compact views a dict too, in the dict's order."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        for mass in (1.0, 2.0, 3.0):
+            body = builder.add_body(mass=mass, inertia=wp.mat33(np.eye(3)))
+            builder.add_shape_sphere(body=body, radius=0.1)
+            builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize(device="cpu")
+        model.body_shapes = {body: shapes[::-1] for body, shapes in model.body_shapes.items()}
+
+        coupled = SolverCoupled(
+            model=model,
+            entries=[SolverCoupled.Entry(name="rigid", solver=SolverSemiImplicit, bodies=[2])],
+        )
+        view = coupled.view("rigid")
+
+        self.assertEqual(view.body_count, 1)
+        self.assertIs(type(view.body_shapes), dict)
+        self.assertEqual(view.body_shapes, {-1: [0], 0: [6, 5]})
+
+    def test_compact_view_gives_no_shapes_to_bodies_missing_from_assigned_dict(self):
+        """A body left out of a dict assigned to Model.body_shapes has no shapes in compact views."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_shape_sphere(body=body, radius=0.1)
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        model = builder.finalize(device="cpu")
+        model.body_shapes = {-1: [0], 0: [1]}
+
+        coupled = SolverCoupled(
+            model=model,
+            entries=[SolverCoupled.Entry(name="rigid", solver=SolverSemiImplicit, bodies=[1])],
+        )
+        view = coupled.view("rigid")
+
+        self.assertEqual(view.body_count, 1)
+        self.assertIs(type(view.body_shapes), dict)
+        self.assertEqual(view.body_shapes, {-1: [0], 0: []})
 
     def test_preserved_global_shape_ids_remap_hidden_shapes_in_mixed_views(self):
         """Preserved shape ids should not leave hidden shapes attached to omitted bodies."""
