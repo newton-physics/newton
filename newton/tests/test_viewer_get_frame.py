@@ -854,7 +854,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
         model = _make_box_model("cpu")
         viewer.set_model(model)
         state = model.state()
-        viewer.set_camera(wp.vec3(1.0, -1.0, 0.75), pitch=-25.0, yaw=135.0)
+        viewer.set_camera(wp.vec3(0.76, -0.76, 0.57), pitch=-30.0, yaw=135.0)
 
         def frame() -> None:
             viewer.begin_frame(0.0)
