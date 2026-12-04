@@ -101,12 +101,17 @@ from ..geometry.support_function import (
     support_map_lean_accelerated,
 )
 from ..geometry.types import GeoType
+from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..utils.heightfield import (
     HeightfieldData,
     get_triangle_shape_from_heightfield,
     heightfield_vs_convex_midphase,
 )
 from .penetration import create_solve_box_penetration
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 _SPARSE_GJK_PAIR_CAPACITY_THRESHOLD = 1_000_000
 _DENSE_GJK_PAIR_COUNT_THRESHOLD = 1_024
@@ -591,6 +596,8 @@ def create_narrow_phase_primitive_kernel(
                 max_speculative_extension,
             )
         return contact_passes_gap_check(contact_data)
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_primitive_kernel(
@@ -1287,6 +1294,8 @@ def create_narrow_phase_kernel_gjk_mpr(
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_kernel_gjk_mpr(
         candidate_pair: wp.array[wp.vec2i],
@@ -1543,7 +1552,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_mpr_{suffix}")
+    kernel_module = f"narrow_phase_mpr_{suffix}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_mpr_kernel(
         candidate_pair: wp.array[wp.vec2i],
         candidate_pair_count: wp.array[int],
@@ -1713,7 +1725,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     def create_distance_kernel(refine_overlap: bool):
         # Compile refinement separately: its retries and raycast would raise
         # register pressure for every ordinary separated GJK query.
-        @wp.kernel(enable_backward=False, module=f"narrow_phase_gjk_{suffix}_{refine_overlap}")
+        kernel_module = f"narrow_phase_gjk_{suffix}_{refine_overlap}"
+        wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+        @wp.kernel(enable_backward=False, module=kernel_module)
         def narrow_phase_gjk_kernel(
             candidate_pair: wp.array[wp.vec2i],
             shape_types: wp.array[int],
@@ -1902,7 +1917,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     narrow_phase_gjk_kernel = create_distance_kernel(False)
     narrow_phase_refine_kernel = create_distance_kernel(True)
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_manifold_{suffix}")
+    kernel_module = f"narrow_phase_manifold_{suffix}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_manifold_kernel(
         candidate_pair: wp.array[wp.vec2i],
         shape_types: wp.array[int],
@@ -2061,7 +2079,10 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
     ``narrow_ratio`` times as many one-warp blocks runs instead.
     """
 
-    @wp.kernel(enable_backward=False, module=f"narrow_phase_mesh_overlaps_{narrow_ratio}")
+    kernel_module = f"narrow_phase_mesh_overlaps_{narrow_ratio}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def narrow_phase_find_mesh_triangle_overlaps_kernel(
         shape_types: wp.array[int],
         shape_transform: wp.array[wp.transform],
@@ -2209,6 +2230,8 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
         use_precomputed_center=True,
         penetration_refiner=create_triangle_prism_penetration_refiner(support_func),
     )
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_triangle_contacts_kernel(
@@ -2423,6 +2446,8 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     """
     _module = f"narrow_phase_mesh_plane_{writer_func.__name__}_{reduce_contacts}"
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_plane_contacts_kernel(
         shape_data: wp.array[wp.vec4],
@@ -2518,6 +2543,8 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     # Return early if contact reduction is disabled
     if not reduce_contacts:
         return narrow_phase_process_mesh_plane_contacts_kernel
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def narrow_phase_process_mesh_plane_contacts_reduce_kernel(
@@ -2828,7 +2855,7 @@ class NarrowPhase:
         mesh_sdf_texture_only: bool = False,
         mesh_sdf_identity_scale_only: bool = False,
         sdf_texture_paired_samples: bool = True,
-        deterministic: bool = False,
+        deterministic: wp.DeterministicMode | None = None,
         contact_max: int | None = None,
         verify_buffers: bool = True,
         contact_reduction_hashtable_size_factor: float = 0.25,
@@ -2883,10 +2910,21 @@ class NarrowPhase:
                 has no baked scale must then keep unit ``shape_scale``.
             sdf_texture_paired_samples: Whether texture SDFs store adjacent x samples together.
                 This is model-wide so mesh-SDF kernels require only two bounded static variants.
-            deterministic: Make contact generation and ordering independent of
-                GPU thread scheduling. Adds deterministic hydroelastic atomics
-                and a radix sort + gather pass. Limits the shape count; see
-                :ref:`Deterministic Contacts`.
+            deterministic: Run-to-run determinism of contact generation and
+                ordering. Pass a :class:`warp.DeterministicMode`, or ``None``
+                (default) to inherit ``wp.config.deterministic``. ``RUN_TO_RUN``
+                makes contacts independent of GPU thread scheduling: it adds
+                deterministic hydroelastic atomics and a radix sort + gather
+                pass, and limits the shape count; see
+                :ref:`Deterministic Contacts`. ``GPU_TO_GPU`` is not supported:
+                passing it raises :class:`ValueError`, and an inherited one
+                emits a :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
+                The ``deterministic`` attribute holds the mode that runs.
+
+                .. deprecated:: 1.9
+                    Passing a ``bool`` is deprecated; pass
+                    ``wp.DeterministicMode.RUN_TO_RUN`` for ``True`` and
+                    ``wp.DeterministicMode.NOT_GUARANTEED`` for ``False``.
             contact_max: Maximum number of contacts for the deterministic sort buffer.
                 Must match the ``contact_pair`` array size passed to :meth:`launch`.
                 Defaults to ``max_candidate_pairs``.  Set this to a larger value when
@@ -2944,7 +2982,8 @@ class NarrowPhase:
         self.has_generic_convex_pairs = has_generic_convex_pairs
         self.sdf_texture_paired_samples = sdf_texture_paired_samples
         self.mesh_sdf_identity_scale_only = mesh_sdf_identity_scale_only
-        self.deterministic = deterministic
+        self.deterministic = resolve_deterministic_mode(deterministic, "NarrowPhase")
+        deterministic = self.deterministic != wp.DeterministicMode.NOT_GUARANTEED
         self.verify_buffers = verify_buffers
         self.speculative = speculative
         if speculative and contact_writer_warp_func is not None and not contact_writer_supports_speculative:
@@ -3192,7 +3231,7 @@ class NarrowPhase:
 
         self.hydroelastic_sdf = hydroelastic_sdf
         if self.hydroelastic_sdf is not None:
-            self.hydroelastic_sdf._validate_deterministic(deterministic)
+            self.hydroelastic_sdf._validate_deterministic(self.deterministic)
 
         # Pre-allocate all intermediate buffers.
         # Counters live in one consolidated array for efficient zeroing.
