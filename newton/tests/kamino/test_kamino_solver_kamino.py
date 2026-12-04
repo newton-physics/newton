@@ -760,7 +760,6 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
 
         # Out of speculative range at one midpoint, through the plate before the next one.
         config = SolverKamino.Config(integrator="moreau")
-        config.dynamics.cull_speculative_contacts = False
         pipeline = newton.CollisionPipeline(model, speculative_contact_gap_max=1.0)
         solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
         state_in, state_out = model.state(), model.state()
@@ -949,7 +948,6 @@ class TestSolverKaminoOwnedPipeline(NewtonTestCase):
 
     def _make_solver(self, model, integrator, pipeline=None) -> SolverKamino:
         config = SolverKamino.Config(integrator=integrator)
-        config.dynamics.cull_speculative_contacts = False
         return SolverKamino(model, config=config, collision_pipeline=pipeline)
 
     def test_euler_matches_external_pipeline(self):
@@ -976,7 +974,7 @@ class TestSolverKaminoOwnedPipeline(NewtonTestCase):
             model = self._make_model()
             pipeline = newton.CollisionPipeline(model) if owned else None
             config = SolverKamino.Config(integrator="moreau", use_collision_detector=not owned)
-            config.dynamics.cull_speculative_contacts = False
+            config.dynamics.cull_unreachable_contacts = False
             solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
             self.assertIsInstance(solver._solver_kamino._integrator, IntegratorMoreauJean)
             state_in, state_out = model.state(), model.state()
@@ -1117,7 +1115,7 @@ class TestSolverKaminoOwnedPipeline(NewtonTestCase):
                 builder.add_shape_sphere(body, radius=0.1)
             model = builder.finalize(device=self.default_device, skip_validation_joints=True)
             config = SolverKamino.Config(integrator="moreau", use_collision_detector=not owned)
-            config.dynamics.cull_speculative_contacts = False
+            config.dynamics.cull_unreachable_contacts = False
             solver = SolverKamino(
                 model, config=config, collision_pipeline=newton.CollisionPipeline(model) if owned else None
             )
