@@ -8,6 +8,10 @@ on:
   workflow_dispatch:
   pull_request:
 
+concurrency:
+  group: diag-docked-capture-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # The CI command on a cold kernel cache, where the test fails about every second run.
   shard:

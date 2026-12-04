@@ -993,9 +993,6 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 self.skipTest(f"ViewerGL display/backend not available: {exc}")
             raise
         self.addCleanup(viewer.close)
-        # The docked and full-window captures differ in which ground triangles
-        # the software renderer drops behind the camera.
-        _skip_on_software_renderer(self)
         viewer.gui.ui.io.set_ini_filename("")
         viewer.gui.ui.refresh_dpi(1.0)
         model = _make_box_model("cpu")
