@@ -82,7 +82,7 @@ def _linearly_implicit_twist_reference(
 
 
 def _make_config(backend: str) -> SolverKamino.Config:
-    config = SolverKamino.Config(dynamics_solver=backend, use_collision_detector=False)
+    config = SolverKamino.Config(dynamics_solver=backend)
     if backend == "lox":
         config.lox.max_iterations = 80
     return config
@@ -464,7 +464,6 @@ class TestSolverKaminoRods(NewtonTestCase):
         model = builder.finalize(device=self.default_device)
 
         config = SolverKamino.Config.from_model(model, dynamics_solver="lox")
-        config.use_collision_detector = False
         solver = SolverKamino(model, config=config)
         state_previous, state_next, control = model.state(), model.state(), model.control()
         velocities = state_previous.body_qd.numpy()

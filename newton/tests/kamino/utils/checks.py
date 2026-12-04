@@ -407,8 +407,7 @@ def _assert_model_geoms_conversion_consistency(
     atol = atol or {}
     geoms = model_kamino.geoms
 
-    # Pure aliases: label/type/flags/pointer/scale/collision-group/gap/margin
-    # and the collidable-pair list are pure aliases.
+    # Pure aliases: label/type/flags/pointer/scale/collision-group are pure aliases.
     aliases = [
         ("label", "shape_label"),
         ("type", "shape_type"),
@@ -416,9 +415,6 @@ def _assert_model_geoms_conversion_consistency(
         ("ptr", "shape_source_ptr"),
         ("params", "shape_scale"),
         ("group", "shape_collision_group"),
-        ("gap", "shape_gap"),
-        ("margin", "shape_margin"),
-        ("collidable_pairs", "shape_contact_pairs"),
         ("bid", "shape_body"),
     ]
     for kamino_attr, newton_attr in aliases:
@@ -464,43 +460,6 @@ def _assert_model_geoms_conversion_consistency(
             err_msg="GeometriesModel.offset rotation does not match Model.shape_transform.",
         )
 
-    # Inverse transform: `material` indexes into `ModelKamino.materials`,
-    # deduplicated by (dynamic friction, static friction, restitution); every collidable shape's
-    # material properties must match the Newton shape properties it was
-    # registered from.
-    if "material" not in excluded:
-        geom_material = geoms.material.numpy()
-        has_material = geom_material >= 0
-        material_idx = geom_material[has_material]
-        shape_mu = model_newton.shape_material_mu.numpy()[has_material]
-        shape_mu_static = model_newton.shape_material_mu_static.numpy()[has_material]
-        shape_restitution = model_newton.shape_material_restitution.numpy()[has_material]
-
-        static_friction = model_kamino.materials.static_friction.numpy()
-        dynamic_friction = model_kamino.materials.dynamic_friction.numpy()
-        restitution = model_kamino.materials.restitution.numpy()
-        np.testing.assert_allclose(
-            static_friction[material_idx],
-            shape_mu_static,
-            rtol=rtol.get("material", 1e-6),
-            atol=atol.get("material", 1e-6),
-            err_msg="MaterialsModel.static_friction does not match Model.shape_material_mu_static.",
-        )
-        np.testing.assert_allclose(
-            dynamic_friction[material_idx],
-            shape_mu,
-            rtol=rtol.get("material", 1e-6),
-            atol=atol.get("material", 1e-6),
-            err_msg="MaterialsModel.dynamic_friction does not match Model.shape_material_mu.",
-        )
-        np.testing.assert_allclose(
-            restitution[material_idx],
-            shape_restitution,
-            rtol=rtol.get("material", 1e-6),
-            atol=atol.get("material", 1e-6),
-            err_msg="MaterialsModel.restitution does not match Model.shape_material_restitution.",
-        )
-
 
 def assert_model_conversion_consistency(
     test: unittest.TestCase,
@@ -525,7 +484,7 @@ def assert_model_conversion_consistency(
         model_newton: The source `newton.Model` the conversion was built from.
         model_kamino: The `ModelKamino` produced by `ModelKamino.from_newton(model_newton)`.
         excluded: Kamino-side field names to skip (e.g. ``"q_i_0"``, ``"X_Bj"``,
-            ``"material"``). A name is matched against whichever body/joint/geom
+            ``"offset"``). A name is matched against whichever body/joint/geom
             field of that name exists, so e.g. ``"wid"`` skips it in all three.
         rtol: Per-field relative tolerance overrides for the invertible-transform
             checks (e.g. ``{"q_i_0": 1e-4}``), keyed the same way as `excluded`.

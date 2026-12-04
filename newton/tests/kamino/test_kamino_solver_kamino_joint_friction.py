@@ -336,7 +336,6 @@ class TestSolverKaminoJointFriction(NewtonTestCase):
             dynamics_solver="scc",
             sparse_dynamics=True,
             sparse_jacobian=True,
-            use_collision_detector=False,
             use_fk_solver=False,
             scc=kamino_config.SCCSolverConfig(
                 tolerance=1.0e-6 if omega < 1.0 else 1.0e-5,

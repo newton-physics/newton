@@ -487,8 +487,7 @@ repository examples spend tuning effort, not a shared solver API.
        options cannot be combined with an explicit ``config``.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
-       ``sparse_jacobian``, ``sparse_dynamics``, ``use_collision_detector``,
-       ``use_fk_solver``, ``collision_detector``, ``constraints``,
+       ``sparse_jacobian``, ``sparse_dynamics``, ``use_fk_solver``, ``constraints``,
        ``dynamics``, ``padmm``, ``fk``, ``rotation_correction``, and
        ``integrator``.
      - Experimental. Keep tuning guidance conservative and prefer a dedicated

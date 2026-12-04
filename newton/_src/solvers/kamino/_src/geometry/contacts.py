@@ -19,7 +19,7 @@ supporting both a Z-up and X-up convention.
 
 - The :class:`ContactsKamino` container which provides a high-level interface to
   manage contact data, including allocations, access, and common operations,
-  and fundamentally serves as the primary output of collision detectors
+  and fundamentally serves as the Kamino-side copy of Newton contacts
   as well as a cache of contact data to warm-start physics solvers.
 """
 
@@ -53,9 +53,6 @@ logger = logging.getLogger(__name__)
 ###
 
 __all__ = [
-    "DEFAULT_GEOM_PAIR_CONTACT_GAP",
-    "DEFAULT_GEOM_PAIR_MAX_CONTACTS",
-    "DEFAULT_TRIANGLE_MAX_PAIRS",
     "DEFAULT_WORLD_MAX_CONTACTS",
     "ContactMode",
     "ContactsKamino",
@@ -84,30 +81,6 @@ DEFAULT_WORLD_MAX_CONTACTS: int = 128
 The global default for maximum number of contacts per world.
 Used when allocating contact data without a specified capacity.
 Set to `128`.
-"""
-
-DEFAULT_GEOM_PAIR_MAX_CONTACTS: int = 12
-"""
-The global default for maximum number of contacts per geom-pair.
-Used when allocating contact data without a specified capacity.
-Ignored for mesh-based collisions.
-Set to `12` (with box-box collisions being a prototypical case).
-"""
-
-DEFAULT_TRIANGLE_MAX_PAIRS: int = 1_000_000
-"""
-The global default for maximum number of triangle pairs to consider in the narrow-phase.
-Used only when the model contains triangle meshes or heightfields.
-Defaults to `1_000_000`.
-"""
-
-DEFAULT_GEOM_PAIR_CONTACT_GAP: float = 1e-5
-"""
-The global default for the per-geometry detection gap [m].
-Applied as a floor to each per-geometry gap value during pipeline
-initialization so that every geometry has at least this detection
-threshold.
-Set to `1e-5`.
 """
 
 UNREACHABLE_CONTACT_SPEED_SCALE: float = 2.0
@@ -210,7 +183,7 @@ class ContactsKaminoData:
     """
     An SoA-based container to hold time-varying contact data of a set of contact elements.
 
-    This container is intended as the final output of collision detectors and as input to solvers.
+    This container is intended as the output of contact conversion and as input to solvers.
     """
 
     @staticmethod
@@ -536,7 +509,7 @@ class ContactsKamino:
     Provides a high-level interface to manage contact data,
     including allocations, access, and common operations.
 
-    This container provides the primary output of collision detectors
+    This container holds the contacts converted from Newton
     as well as a cache of contact data to warm-start physics solvers.
     """
 
