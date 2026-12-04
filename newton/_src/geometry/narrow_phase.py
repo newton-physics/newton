@@ -74,9 +74,11 @@ from ..geometry.flags import ShapeFlags
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
 from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
+    MeshEdgeTree,
     compute_block_counts_from_weights,
     compute_mesh_mesh_block_offsets_scan,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
+    empty_mesh_edge_trees,
 )
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
@@ -3198,6 +3200,7 @@ class NarrowPhase:
             self._empty_edge_indices = wp.zeros(1, dtype=wp.vec2i, device=device)
             self._empty_edge_centers = wp.zeros(1, dtype=wp.vec4, device=device)
             self._empty_edge_halves = wp.zeros(1, dtype=wp.vec4, device=device)
+            self._empty_edge_trees = empty_mesh_edge_trees(device)
             self._empty_edge_range = wp.full(max(num_shapes, 1), (-1, 0), dtype=wp.vec2i, device=device)
             # Indexed by shape id; all-zero means "no watertight bit set" so the
             # sign method falls back to automatic selection (see resolve_mesh_sign_method).
@@ -3467,6 +3470,7 @@ class NarrowPhase:
         mesh_edge_centers: wp.array[wp.vec4] | None = None,
         mesh_edge_halves: wp.array[wp.vec4] | None = None,
         shape_edge_range: wp.array[wp.vec2i] | None = None,
+        mesh_edge_trees: wp.array[MeshEdgeTree] | None = None,
         hydroelastic_shape_sdf_data_prepared: bool = False,
         shape_linear_velocity: wp.array[wp.vec3] | None = None,
         shape_angular_velocity: wp.array[wp.vec3] | None = None,
@@ -3536,6 +3540,8 @@ class NarrowPhase:
                 to allow both endpoints.
             shape_edge_range: Per-shape (start, count) into mesh_edge_indices.
                 Required with ``mesh_edge_indices`` for mesh edge contacts.
+            mesh_edge_trees: Optional :class:`MeshEdgeTree` table sorted by edge-set start.
+                Tree-backed edge sets facing a texture SDF visit only the edges near it.
             hydroelastic_shape_sdf_data_prepared: Whether finalized hydroelastic SDF descriptors were cached upstream.
             shape_linear_velocity: Shape-origin linear velocities [m/s]. Required in speculative mode.
             shape_angular_velocity: Shape angular velocities [rad/s]. Required in speculative mode.
@@ -3578,6 +3584,7 @@ class NarrowPhase:
             mesh_edge_centers=mesh_edge_centers,
             mesh_edge_halves=mesh_edge_halves,
             shape_edge_range=shape_edge_range,
+            mesh_edge_trees=mesh_edge_trees,
             hydroelastic_shape_sdf_data_prepared=hydroelastic_shape_sdf_data_prepared,
             shape_linear_velocity=shape_linear_velocity,
             shape_angular_velocity=shape_angular_velocity,
@@ -3622,6 +3629,7 @@ class NarrowPhase:
         mesh_edge_centers: wp.array[wp.vec4] | None = None,
         mesh_edge_halves: wp.array[wp.vec4] | None = None,
         shape_edge_range: wp.array[wp.vec2i] | None = None,
+        mesh_edge_trees: wp.array[MeshEdgeTree] | None = None,
         hydroelastic_shape_sdf_data_prepared: bool = False,
         shape_linear_velocity: wp.array[wp.vec3] | None = None,
         shape_angular_velocity: wp.array[wp.vec3] | None = None,
@@ -4037,6 +4045,8 @@ class NarrowPhase:
                 mesh_edge_halves = self._empty_edge_halves
             if shape_edge_range is None:
                 shape_edge_range = self._empty_edge_range
+            if mesh_edge_trees is None:
+                mesh_edge_trees = self._empty_edge_trees
 
             if self.mesh_mesh_contacts_kernel is not None and self.max_mesh_mesh_pairs > 0:
                 if _mesh_recovery is not None:
@@ -4084,6 +4094,9 @@ class NarrowPhase:
                         shape_edge_range=shape_edge_range,
                         shape_heightfield_index=shape_heightfield_index,
                         heightfield_data=heightfield_data,
+                        shape_sdf_index=shape_sdf_index,
+                        texture_sdf_table=texture_sdf_data,
+                        mesh_edge_trees=mesh_edge_trees,
                         target_blocks=self.num_mesh_mesh_blocks,
                         block_offsets=self.mesh_mesh_block_offsets,
                         block_counts=self.mesh_mesh_block_counts,
@@ -4121,6 +4134,7 @@ class NarrowPhase:
                         mesh_edge_centers,
                         mesh_edge_halves,
                         shape_edge_range,
+                        mesh_edge_trees,
                         self.mesh_mesh_block_offsets,
                         self._flat_mesh_blocks,
                         reducer_data,
@@ -4171,6 +4185,7 @@ class NarrowPhase:
                             mesh_edge_centers,
                             mesh_edge_halves,
                             shape_edge_range,
+                            mesh_edge_trees,
                             writer_data,
                             self.num_tile_blocks,
                         ],
@@ -4457,6 +4472,8 @@ class NarrowPhase:
                 endpoints from meshes using the supplied indices and ranges.
             mesh_edge_halves: Optional packed unscaled edge half-vectors (xyz) [m] and
                 endpoint-ownership codes (w), passed through ``kwargs``. Zero allows both endpoints.
+            mesh_edge_trees: Optional :class:`MeshEdgeTree` table sorted by edge-set start,
+                passed through ``kwargs``.
             contact_pair: Output array for contact shape pairs
             contact_position: Output array for contact positions (center point)
             contact_normal: Output array for contact normals
@@ -4482,6 +4499,7 @@ class NarrowPhase:
         mesh_edge_centers = kwargs.pop("mesh_edge_centers", None)
         mesh_edge_halves = kwargs.pop("mesh_edge_halves", None)
         shape_edge_range = kwargs.pop("shape_edge_range", None)
+        mesh_edge_trees = kwargs.pop("mesh_edge_trees", None)
         if kwargs:
             unknown_keys = sorted(kwargs.keys())
             if len(unknown_keys) == 1:
@@ -4590,6 +4608,7 @@ class NarrowPhase:
             mesh_edge_centers=mesh_edge_centers,
             mesh_edge_halves=mesh_edge_halves,
             shape_edge_range=shape_edge_range,
+            mesh_edge_trees=mesh_edge_trees,
             shape_linear_velocity=shape_linear_velocity,
             shape_angular_velocity=shape_angular_velocity,
             collision_update_dt=collision_update_dt,

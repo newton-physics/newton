@@ -22,6 +22,7 @@ from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..geometry.deformable_visual import DeformableVisualMesh, _DeformableVisualSkinBatches
 from ..geometry.flags import ShapeFlags
 from ..geometry.inertia import _inverse_inertia_wp
+from ..geometry.sdf_contact import MeshEdgeTree
 from ..utils.deprecation import warn_deprecation
 from ..utils.mesh import MeshAdjacency, MeshAdjacencyData
 from .control import Control
@@ -637,6 +638,7 @@ class Model:
         "_mesh_edge_indices": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
         "_mesh_edge_centers": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
         "_mesh_edge_halves": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
+        "_mesh_edge_trees": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
         "mesh_edge_indices": AttributeSpec(
             AttributeFrequency.ONCE, alias_of="_mesh_edge_indices", deprecated=True, compaction_policy="passthrough"
         ),
@@ -1256,6 +1258,14 @@ class Model:
         collision applies :attr:`shape_scale` when reading them. Component ``w``
         is a unitless internal endpoint-ownership code.
         """
+        self._mesh_edge_trees: wp.array[MeshEdgeTree] | None = None
+        """Edge-set BVHs sorted by edge-set start, shape [tree_count] (one sentinel when none).
+
+        Built for edge sets with at least ``MESH_EDGE_TREE_MIN_EDGES`` edges so mesh-SDF
+        contacts visit only the edges near the SDF shape.
+        """
+        self._mesh_edge_tree_keep_alive: list = []
+        """ImplicitBvh objects referenced by :attr:`_mesh_edge_trees`, kept alive for the model's lifetime."""
         self._shape_edge_range: wp.array[wp.vec2i] | None = None
         """Per-shape (start, count) into mesh edge arrays, shape [shape_count]. (-1,0) if no edges."""
         self._shape_mesh_properties: wp.array[wp.int32] | None = None

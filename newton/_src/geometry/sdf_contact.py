@@ -24,6 +24,7 @@ from .contact_reduction_global import (
     export_and_reduce_predictive_contact,
 )
 from .flags import MeshSignMethod
+from .implicit_bvh import ImplicitBvh, ImplicitBvhAabbQuery, ImplicitBvhData, implicit_bvh_query_aabb_next
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
 from .utils import WARP_DETERMINISM_OFF
@@ -160,6 +161,195 @@ class EdgeCullResult:
 
     edge_idx: int
     midpoint_sdf: float
+
+
+MESH_EDGE_TREE_MIN_EDGES = 8192
+"""Edge sets with at least this many edges get a :class:`MeshEdgeTree`.
+
+A pair against a texture SDF then visits only the edges near the SDF box instead
+of walking every edge of the set. Smaller sets keep the block-wide walk, which
+culls ``MESH_SDF_BLOCK_DIM`` edges per pass and beats the serial tree traversal
+until a set needs many passes."""
+
+
+@wp.struct
+class MeshEdgeTree:
+    """BVH over the bounding spheres of one packed mesh edge set.
+
+    Leaf ``i`` bounds edge ``edge_start + i`` by its unscaled center plus or minus
+    its half-length, both read from the packed edge centers.
+    """
+
+    tree: ImplicitBvhData
+    edge_start: wp.int32
+    """Start of the edge set in the packed edge arrays; ``-1`` marks the empty sentinel."""
+    max_radius: wp.float32
+    """Largest unscaled edge half-length of the set [m]."""
+
+
+def empty_mesh_edge_trees(device: wp.DeviceLike = None) -> wp.array[MeshEdgeTree]:
+    """Return a tree table holding only the sentinel, for scenes without tree-backed edge sets."""
+    sentinel = MeshEdgeTree()
+    sentinel.edge_start = -1
+    return wp.array([sentinel], dtype=MeshEdgeTree, device=device)
+
+
+def build_mesh_edge_trees(
+    edge_sets: list[tuple[int, np.ndarray]], device: wp.DeviceLike = None
+) -> tuple[wp.array[MeshEdgeTree], list[ImplicitBvh]]:
+    """Build a :class:`MeshEdgeTree` for every edge set with at least :data:`MESH_EDGE_TREE_MIN_EDGES` edges.
+
+    Args:
+        edge_sets: ``(start, centers)`` of each packed edge set, where ``centers`` holds the
+            unscaled edge centers (xyz) and half-lengths (w) [m], shape ``[count, 4]``.
+        device: Device to build on.
+
+    Returns:
+        The table sorted by edge-set start (the sentinel alone when no set qualifies) and
+        the trees, which the caller keeps alive while the table is in use.
+    """
+    entries = []
+    trees = []
+    for start, centers in sorted(edge_sets, key=lambda item: item[0]):
+        if len(centers) < MESH_EDGE_TREE_MIN_EDGES:
+            continue
+        radius = centers[:, 3:4]
+        lowers = wp.array(centers[:, :3] - radius, dtype=wp.vec3, device=device)
+        uppers = wp.array(centers[:, :3] + radius, dtype=wp.vec3, device=device)
+        tree = ImplicitBvh.from_boxes(lowers, uppers, device=device)
+        entry = MeshEdgeTree()
+        entry.tree = tree.data
+        entry.edge_start = int(start)
+        entry.max_radius = float(radius.max())
+        entries.append(entry)
+        trees.append(tree)
+    if not entries:
+        return empty_mesh_edge_trees(device), trees
+    return wp.array(entries, dtype=MeshEdgeTree, device=device), trees
+
+
+@wp.func
+def find_mesh_edge_tree(mesh_edge_trees: wp.array[MeshEdgeTree], edge_start: int) -> int:
+    """Return the index of the tree over the edge set starting at ``edge_start``, or ``-1``."""
+    lo = int(0)
+    hi = mesh_edge_trees.shape[0]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if mesh_edge_trees[mid].edge_start < edge_start:
+            lo = mid + 1
+        else:
+            hi = mid
+    if edge_start >= 0 and lo < mesh_edge_trees.shape[0]:
+        if mesh_edge_trees[lo].edge_start == edge_start:
+            return lo
+    return -1
+
+
+@wp.func
+def mesh_edge_tree_query_bounds(
+    sdf_lower: wp.vec3,
+    sdf_upper: wp.vec3,
+    threshold: float,
+    inv_sdf_scale: wp.vec3,
+    X_mesh_to_sdf: wp.transform,
+    mesh_scale: wp.vec3,
+    edge_radius_scale: float,
+    max_radius: float,
+) -> tuple[wp.vec3, wp.vec3]:
+    """Bound, in unscaled mesh coordinates, every edge that can pass the texture-SDF cull.
+
+    The cull accepts an edge only when its sphere, with center ``c`` and radius at most
+    ``edge_radius_scale * r`` in unscaled SDF coordinates, comes within ``threshold`` of
+    the SDF box. The map from unscaled mesh to unscaled SDF coordinates is
+    ``edge_radius_scale``-Lipschitz and its inverse ``k``-Lipschitz, so the unscaled
+    center lies within ``k * edge_radius_scale * r`` of the mapped back box grown by
+    ``threshold``. Its leaf box ``c +- r`` therefore overlaps the returned box, which
+    grows that box by ``(k * edge_radius_scale - 1) * max_radius`` (zero for uniform
+    scales) and by a rounding margin.
+    """
+    center = 0.5 * (sdf_lower + sdf_upper)
+    half = 0.5 * (sdf_upper - sdf_lower) + wp.vec3(threshold)
+    # Unscaled to scaled SDF coordinates.
+    center = wp.cw_div(center, inv_sdf_scale)
+    half = wp.cw_div(half, wp.vec3(wp.abs(inv_sdf_scale[0]), wp.abs(inv_sdf_scale[1]), wp.abs(inv_sdf_scale[2])))
+    # SDF frame to scaled mesh frame.
+    X_sdf_to_mesh = wp.transform_inverse(X_mesh_to_sdf)
+    center = wp.transform_point(X_sdf_to_mesh, center)
+    rot = wp.quat_to_matrix(wp.transform_get_rotation(X_sdf_to_mesh))
+    half = wp.vec3(
+        wp.abs(rot[0, 0]) * half[0] + wp.abs(rot[0, 1]) * half[1] + wp.abs(rot[0, 2]) * half[2],
+        wp.abs(rot[1, 0]) * half[0] + wp.abs(rot[1, 1]) * half[1] + wp.abs(rot[1, 2]) * half[2],
+        wp.abs(rot[2, 0]) * half[0] + wp.abs(rot[2, 1]) * half[1] + wp.abs(rot[2, 2]) * half[2],
+    )
+    # Scaled to unscaled mesh coordinates.
+    inv_mesh_scale, _min_mesh_scale = safe_sdf_scale_inverse(mesh_scale)
+    abs_inv_mesh_scale = wp.vec3(wp.abs(inv_mesh_scale[0]), wp.abs(inv_mesh_scale[1]), wp.abs(inv_mesh_scale[2]))
+    center = wp.cw_mul(center, inv_mesh_scale)
+    half = wp.cw_mul(half, abs_inv_mesh_scale)
+    inverse_lipschitz = wp.max(
+        wp.max(1.0 / wp.abs(inv_sdf_scale[0]), 1.0 / wp.abs(inv_sdf_scale[1])), 1.0 / wp.abs(inv_sdf_scale[2])
+    ) * wp.max(wp.max(abs_inv_mesh_scale[0], abs_inv_mesh_scale[1]), abs_inv_mesh_scale[2])
+    grow = wp.max(inverse_lipschitz * edge_radius_scale - 1.0, 0.0) * max_radius
+    # The cull and this bound round differently; a relative margin keeps the bound conservative.
+    grow += 1.0e-4 * (wp.max(wp.max(wp.abs(center[0]), wp.abs(center[1])), wp.abs(center[2])) + wp.max(half))
+    half = half + wp.vec3(grow)
+    return center - half, center + half
+
+
+@wp.func
+def start_mesh_edge_tree_query(
+    mesh_edge_trees: wp.array[MeshEdgeTree],
+    edge_start: int,
+    sdf_lower: wp.vec3,
+    sdf_upper: wp.vec3,
+    threshold: float,
+    inv_sdf_scale: wp.vec3,
+    X_mesh_to_sdf: wp.transform,
+    mesh_scale: wp.vec3,
+    edge_radius_scale: float,
+) -> tuple[int, ImplicitBvhAabbQuery]:
+    """Start the edge query of a texture-SDF pair; the tree index is ``-1`` when the edge set has no tree."""
+    query = ImplicitBvhAabbQuery()
+    query.node = 0
+    query.item = -1
+    tree_idx = find_mesh_edge_tree(mesh_edge_trees, edge_start)
+    if tree_idx >= 0:
+        entry = mesh_edge_trees[tree_idx]
+        lower, upper = mesh_edge_tree_query_bounds(
+            sdf_lower,
+            sdf_upper,
+            threshold,
+            inv_sdf_scale,
+            X_mesh_to_sdf,
+            mesh_scale,
+            edge_radius_scale,
+            entry.max_radius,
+        )
+        query.lower = lower
+        query.upper = upper
+        query.node = wp.where(entry.tree.item_count > 0, 1, 0)
+    return tree_idx, query
+
+
+@wp.func
+def next_mesh_edge_tree_batch(
+    tree: ImplicitBvhData, query: ImplicitBvhAabbQuery, lane: int, stride: int, no_edge: int
+) -> tuple[ImplicitBvhAabbQuery, int]:
+    """Advance ``query`` by up to ``stride`` hits and return the hit at position ``lane``.
+
+    Every lane walks the same hits in the same order, so the lanes of a block
+    partition the hits without communicating. The query is exhausted when its
+    ``item`` is negative; lanes without a hit get ``no_edge``.
+    """
+    edge_idx = no_edge
+    q = query
+    for slot in range(stride):
+        q = implicit_bvh_query_aabb_next(tree, q)
+        if q.item < 0:
+            break
+        if slot == lane:
+            edge_idx = q.item
+    return q, edge_idx
 
 
 @wp.func
@@ -1177,6 +1367,9 @@ def compute_mesh_mesh_edge_counts(
     shape_edge_range: wp.array[wp.vec2i],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
+    shape_sdf_index: wp.array[wp.int32],
+    texture_sdf_table: wp.array[TextureSDFData],
+    mesh_edge_trees: wp.array[MeshEdgeTree],
     edge_counts: wp.array[wp.int32],
     total_edge_count: wp.array[wp.int32],
     total_num_threads: int,
@@ -1185,7 +1378,9 @@ def compute_mesh_mesh_edge_counts(
 
     Sums the edge counts of both shapes in each pair — each shape may be
     a triangle mesh or a heightfield. Threads stride over the active pair
-    prefix and accumulate its total edge count.
+    prefix and accumulate its total edge count. An edge set with a
+    :class:`MeshEdgeTree` facing a texture SDF only visits the edges near that
+    SDF, so it counts as one block's worth of edges at most.
     """
     pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
     for i in range(wp.tid(), pair_count, total_num_threads):
@@ -1200,7 +1395,14 @@ def compute_mesh_mesh_edge_counts(
                 hfd = heightfield_data[shape_heightfield_index[shape_idx]]
                 pair_edges += get_edge_count(GeoType.HFIELD, wp.vec2i(-1, 0), hfd)
             else:
-                pair_edges += shape_edge_range[shape_idx][1]
+                edge_range = shape_edge_range[shape_idx]
+                edge_count = edge_range[1]
+                other_sdf = shape_sdf_index[pair[1 - mode]]
+                if not has_hfield and other_sdf >= 0 and other_sdf < texture_sdf_table.shape[0]:
+                    if texture_sdf_table[other_sdf].coarse_texture.width > 0:
+                        if find_mesh_edge_tree(mesh_edge_trees, edge_range[0]) >= 0:
+                            edge_count = wp.min(edge_count, MESH_SDF_BLOCK_DIM)
+                pair_edges += edge_count
         edge_counts[i] = wp.int32(pair_edges)
         wp.atomic_add(total_edge_count, 0, pair_edges)
 
@@ -1242,6 +1444,9 @@ def compute_mesh_mesh_block_offsets_scan(
     shape_edge_range: wp.array[wp.vec2i],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
+    shape_sdf_index: wp.array[wp.int32],
+    texture_sdf_table: wp.array[TextureSDFData],
+    mesh_edge_trees: wp.array[MeshEdgeTree],
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
@@ -1268,6 +1473,9 @@ def compute_mesh_mesh_block_offsets_scan(
             shape_edge_range,
             shape_heightfield_index,
             heightfield_data,
+            shape_sdf_index,
+            texture_sdf_table,
+            mesh_edge_trees,
             block_counts,  # reuse as temp storage for edge counts
             total_edge_count,
             launch_threads,
@@ -1473,6 +1681,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         mesh_edge_centers: wp.array[wp.vec4],
         mesh_edge_halves: wp.array[wp.vec4],
         shape_edge_range: wp.array[wp.vec2i],
+        mesh_edge_trees: wp.array[MeshEdgeTree],
         writer_data: Any,
         total_num_blocks: int,
     ):
@@ -1621,6 +1830,24 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 sdf_aabb_lower = texture_sdf.sdf_box_lower
                 sdf_aabb_upper = texture_sdf.sdf_box_upper
 
+                # Against a texture SDF, a large edge set visits only the edges
+                # its tree reports near the SDF box (a superset of the edges the
+                # cull below accepts) instead of walking all of them.
+                edge_tree_idx = int(-1)
+                edge_query = ImplicitBvhAabbQuery()
+                if not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
+                    edge_tree_idx, edge_query = start_mesh_edge_tree_query(
+                        mesh_edge_trees,
+                        edge_range_tri[0],
+                        sdf_aabb_lower,
+                        sdf_aabb_upper,
+                        contact_threshold_unscaled,
+                        inv_sdf_scale,
+                        X_mesh_to_sdf,
+                        mesh_scale_tri,
+                        edge_radius_scale,
+                    )
+
                 # Cooperative edge-culling + processing. Each outer
                 # iteration (a) fills the tile stack with up to
                 # ``block_dim`` accepted edges via cooperative pushes,
@@ -1647,6 +1874,12 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                     while wp.tile_extract(progress, 0) < num_edges and wp.tile_stack_count(edge_stack) < capacity:
                         base_edge_idx = wp.tile_extract(progress, 0)
                         edge_idx = base_edge_idx + t
+                        next_progress = base_edge_idx + capacity
+                        if edge_tree_idx >= 0:
+                            edge_query, edge_idx = next_mesh_edge_tree_batch(
+                                mesh_edge_trees[edge_tree_idx].tree, edge_query, t, capacity, num_edges
+                            )
+                            next_progress = wp.where(edge_query.item < 0, num_edges, base_edge_idx)
                         add_edge = False
                         midpoint_sdf = float(0.0)
 
@@ -1719,7 +1952,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         cull_result.edge_idx = edge_idx
                         cull_result.midpoint_sdf = midpoint_sdf
                         wp.tile_stack_push(edge_stack, cull_result, add_edge)
-                        wp.tile_scatter_masked(progress, 0, base_edge_idx + capacity, t == 0)
+                        wp.tile_scatter_masked(progress, 0, next_progress, t == 0)
 
                     # Drain the stack completely. ``tile_stack_pop`` only
                     # removes up to ``block_dim`` items per call, so we
@@ -1903,6 +2136,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         mesh_edge_centers: wp.array[wp.vec4],
         mesh_edge_halves: wp.array[wp.vec4],
         shape_edge_range: wp.array[wp.vec2i],
+        mesh_edge_trees: wp.array[MeshEdgeTree],
         block_offsets: wp.array[wp.int32],
         flat_blocks: wp.array[int],
         reducer_data: GlobalContactReducerData,
@@ -2066,17 +2300,39 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
 
                 edge_range_tri = shape_edge_range[tri_shape]
                 num_edges = get_edge_count(tri_type, edge_range_tri, hfd_tri)
-                chunk_size = (num_edges + blocks_for_pair - 1) // blocks_for_pair
-                edge_start = block_in_pair * chunk_size
-                edge_end = wp.min(edge_start + chunk_size, num_edges)
+                sdf_aabb_lower = texture_sdf.sdf_box_lower
+                sdf_aabb_upper = texture_sdf.sdf_box_upper
+
+                # Tree-backed edge sets: see ``mesh_sdf_collision_kernel``. All
+                # blocks of the pair walk the same hits; lane ``l`` of the pair
+                # takes every ``blocks_for_pair * block_dim``-th hit.
+                edge_tree_idx = int(-1)
+                edge_query = ImplicitBvhAabbQuery()
+                if not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
+                    edge_tree_idx, edge_query = start_mesh_edge_tree_query(
+                        mesh_edge_trees,
+                        edge_range_tri[0],
+                        sdf_aabb_lower,
+                        sdf_aabb_upper,
+                        contact_threshold_unscaled,
+                        inv_sdf_scale,
+                        X_mesh_to_sdf,
+                        mesh_scale_tri,
+                        edge_radius_scale,
+                    )
+                if edge_tree_idx >= 0:
+                    edge_start = int(0)
+                    edge_end = num_edges
+                else:
+                    chunk_size = (num_edges + blocks_for_pair - 1) // blocks_for_pair
+                    edge_start = block_in_pair * chunk_size
+                    edge_end = wp.min(edge_start + chunk_size, num_edges)
 
                 # Barrier before the reset; see ``mesh_sdf_collision_kernel``.
                 wp.tile_stack_clear(edge_stack)
                 wp.tile_scatter_masked(progress, 0, edge_start, t == 0)
 
                 sdf_is_heightfield = sdf_is_hfield
-                sdf_aabb_lower = texture_sdf.sdf_box_lower
-                sdf_aabb_upper = texture_sdf.sdf_box_upper
 
                 # Cooperative edge-culling + processing. See the matching
                 # loop in ``mesh_sdf_collision_kernel`` for the invariant
@@ -2088,6 +2344,16 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                     while wp.tile_extract(progress, 0) < edge_end and wp.tile_stack_count(edge_stack) < capacity:
                         base_edge_idx = wp.tile_extract(progress, 0)
                         edge_idx = base_edge_idx + t
+                        next_progress = base_edge_idx + capacity
+                        if edge_tree_idx >= 0:
+                            edge_query, edge_idx = next_mesh_edge_tree_batch(
+                                mesh_edge_trees[edge_tree_idx].tree,
+                                edge_query,
+                                block_in_pair * capacity + t,
+                                blocks_for_pair * capacity,
+                                edge_end,
+                            )
+                            next_progress = wp.where(edge_query.item < 0, edge_end, base_edge_idx)
                         add_edge = False
                         midpoint_sdf = float(0.0)
 
@@ -2160,7 +2426,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         cull_result.edge_idx = edge_idx
                         cull_result.midpoint_sdf = midpoint_sdf
                         wp.tile_stack_push(edge_stack, cull_result, add_edge)
-                        wp.tile_scatter_masked(progress, 0, base_edge_idx + capacity, t == 0)
+                        wp.tile_scatter_masked(progress, 0, next_progress, t == 0)
 
                     # Drain the stack completely — see the matching loop
                     # in ``mesh_sdf_collision_kernel`` for why a single
