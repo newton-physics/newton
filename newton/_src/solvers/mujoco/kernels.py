@@ -865,10 +865,11 @@ def convert_newton_contacts_to_mjwarp_kernel(
                 h = world_timestep[worldid % world_timestep.shape[0]]
                 solref, solimp = _hydroelastic_solref(stiffness, rigid_contact_damping[tid], invweight, h, is_discrete)
                 if condim > 1:
-                    rate = 1.0 / h
+                    # Match normal damping even when impedance reaches its lower bound.
+                    rate = -solref[1] / solimp[1]
                     if is_discrete:
                         # Compensate discrete's b / (1 + h*b), to the impedance-floor accuracy.
-                        rate /= MJ_MINIMP
+                        rate = 1.0 / (h * MJ_MINIMP)
                     solreffriction = wp.vec2(0.0, -rate * solimp[1])
 
         if recovery_slot >= 0 and dist < margin:

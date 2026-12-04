@@ -15381,6 +15381,13 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                     speed = 5.0e-4 + 0.001 * force - 0.5 * normal_impulse
                     np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
 
+            # At the impedance floor, friction must still balance the load at 0.5 mm/s.
+            load[:, 0] = 10.0
+            state.body_f.assign(load)
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, contacts, 1.0e-7)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 0], 5.0e-4, rtol=2.0e-4, atol=1.0e-7)
+
     def _simulate_sphere_contact(
         self,
         *,

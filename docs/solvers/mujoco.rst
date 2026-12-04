@@ -572,8 +572,11 @@ joint damping also depend on MuJoCo's effective-mass scaling. Exact continuum
 convergence is not guaranteed.
 
 Friction targets removal of tangential velocity within one timestep for any
-positive ``kf``; ``kf=0`` disables friction. Raise ``impratio`` to reduce creep
-below the friction limit. Friction remains approximate and can still creep.
+positive ``kf``; ``kf=0`` disables friction. For Euler, implicit, and implicitfast,
+its correction rate follows the normal damping rate when impedance is clamped.
+This avoids excessive tangential correction at the lower impedance bound.
+Raise ``impratio`` to reduce creep below the friction limit. Friction remains
+approximate and can still creep.
 
 Use ``HydroelasticSDF.Config(reduce_contacts=False)``. Reduced contacts and
 center-of-pressure matching remain follow-up work. The solver does not check
