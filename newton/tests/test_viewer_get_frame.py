@@ -138,7 +138,8 @@ class TestRenderingPauseGL(unittest.TestCase):
         viewer.gui = None
 
         viewer.renderer.window.set_size(128, 96)
-        viewer.renderer._on_window_resize(128, 96)
+        viewer.renderer.resize(128, 96)
+        viewer.on_resize(128, 96)
         viewer.begin_frame(3.0)
         viewer.log_image("sensor", after, fullscreen=True)
         viewer.end_frame()
@@ -1003,6 +1004,9 @@ class TestViewerGLGetFrame(unittest.TestCase):
                         gui.workspace._console_pixels = 0.0
 
                     # Render clipped text, widgets, and user images into an isolated target.
+                    # ImGui draws in the window's framebuffer pixels, which a HiDPI
+                    # display scales by its backing factor, so size the target to match.
+                    width, height = (int(extent) for extent in gui.ui.io.display_size)
                     previous_fbo = _gl_get_integer(gl, gl.GL_FRAMEBUFFER_BINDING)
                     texture = _gl_gen_texture(gl)
                     framebuffer = gl.GLuint()
@@ -1010,7 +1014,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
                     try:
                         gl.glBindTexture(gl.GL_TEXTURE_2D, texture)
                         gl.glTexImage2D(
-                            gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, 800, 600, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None
+                            gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None
                         )
                         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, framebuffer)
                         gl.glFramebufferTexture2D(
@@ -1021,10 +1025,10 @@ class TestViewerGLGetFrame(unittest.TestCase):
                         gl.glClearColor(0.1, 0.2, 0.3, 1.0)
                         gl.glClear(gl.GL_COLOR_BUFFER_BIT)
                         gui.ui.render()
-                        image = _gl_read_rgba(gl, 800, 600)
+                        image = _gl_read_rgba(gl, width, height)
                         # The native renderer may filter user images linearly; allow
                         # half-pixel blending with the neighboring texel.
-                        np.testing.assert_allclose(image[600 - 416, 32], [255, 0, 0, 255], atol=8)
+                        np.testing.assert_allclose(image[height - 416, 32], [255, 0, 0, 255], atol=8)
 
                         # Rendering the UI must preserve independent alpha blend
                         # factors used by scene transparency passes.
@@ -1078,7 +1082,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
                                 gl.glClearColor(0, 0, 0, 1)
                                 gl.glClear(gl.GL_COLOR_BUFFER_BIT)
                                 gui.ui.render()
-                                pixels = _gl_read_rgba(gl, 800, 600)[::-1]
+                                pixels = _gl_read_rgba(gl, width, height)[::-1]
                                 first = pixels[100 : 100 + size, 100 : 100 + size, :3]
                                 self.assertGreater(np.count_nonzero(first[..., 0] > 128), size * size // 4)
                                 self.assertGreater(first[..., 0].sum(), first[..., 1].sum())
@@ -1122,7 +1126,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
                                 gl.glClearColor(0, 0, 0, 1)
                                 gl.glClear(gl.GL_COLOR_BUFFER_BIT)
                                 gui.ui.render()
-                                pixels = _gl_read_rgba(gl, 800, 600)[::-1, :, :3]
+                                pixels = _gl_read_rgba(gl, width, height)[::-1, :, :3]
                                 x, y = int(origin.x), int(origin.y)
                                 self.assertGreater(np.count_nonzero(pixels[y : y + 200, x : x + label_width]), 0)
                                 self.assertEqual(np.count_nonzero(pixels[y : y + 200, x + label_width : x + 280]), 0)
@@ -1346,6 +1350,49 @@ class TestViewerGLGetFrame(unittest.TestCase):
             self.assertEqual(np.count_nonzero(green), 0)
         finally:
             viewer.close()
+
+    def test_headless_frame_size_ignores_window_backing_scale(self):
+        """Keep headless frames at the requested size when the hidden window is HiDPI-scaled."""
+        _viewer_gl_unavailable_error_types(self)
+        try:
+            pyglet = import_pyglet_window()
+        except Exception as exc:
+            if not _is_viewer_gl_unavailable_error(self, exc):
+                raise
+            self.skipTest(f"pyglet window backend not available: {exc}")
+
+        # A hidden pyglet window on a Retina display reports a framebuffer
+        # twice the requested size; headless capture must not follow it.
+        # Patch the window class before construction so viewer setup sees the
+        # scaled framebuffer too.
+        with mock.patch.object(pyglet.window.Window, "get_framebuffer_size", return_value=(128, 96)):
+            viewer = _make_headless_viewer_gl_or_skip(self)
+
+            try:
+                self.assertEqual(viewer.renderer.window.get_framebuffer_size(), (128, 96))
+                self.assertEqual((viewer.camera.width, viewer.camera.height), (64, 48))
+
+                viewer.set_model(_make_box_model("cpu"))
+                viewer.begin_frame(0.0)
+                viewer.end_frame()
+                frame = viewer.get_frame()
+                self.assertEqual(frame.shape, (48, 64, 3))
+                self.assertEqual((viewer.camera.width, viewer.camera.height), (64, 48))
+
+                # A resize that changes the aspect ratio must reach the camera
+                # too, or the projection stretches the captured frame.
+                viewer.renderer.resize(96, 48)
+                viewer.on_resize(96, 48)
+                viewer.begin_frame(1.0)
+                viewer.end_frame()
+                frame = viewer.get_frame()
+                self.assertEqual(frame.shape, (48, 96, 3))
+                self.assertEqual((viewer.camera.width, viewer.camera.height), (96, 48))
+
+                viewer.set_model(_make_box_model("cpu"))
+                self.assertEqual((viewer.camera.width, viewer.camera.height), (96, 48))
+            finally:
+                viewer.close()
 
     def test_large_quad_is_stable_under_parallel_camera_translation(self):
         """Keep a large uniform quad stable while translating the camera parallel to it."""
