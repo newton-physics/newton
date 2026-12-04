@@ -30,12 +30,14 @@ from newton._src.utils.import_usd import parse_usd
 from newton.actuators import (
     Actuator,
     ActuatorParsed,
+    ActuatorSensorBase,
     ActuatorSensorEncoder,
     ClampingBase,
     ClampingCurrentDuty,
     ClampingDCMotor,
     ClampingMaxEffort,
     ClampingPositionBased,
+    CommandInterfaceBase,
     CommandInterfaceDelay,
     DriveBase,
     DriveNeuralGRU,
@@ -48,6 +50,7 @@ from newton.actuators import (
     MotorDC,
     PowerSupplyBattery,
     PowerSupplyDCSource,
+    TransmissionBase,
     TransmissionFixed,
     parse_actuator_prim,
 )
@@ -5848,6 +5851,110 @@ class TestJointSpaceResponse(unittest.TestCase):
 
 class TestActuatorBuilder(unittest.TestCase):
     """ModelBuilder actuator construction — grouping, params, state, and index layouts."""
+
+    def test_bind_components_to_model_and_solver(self):
+        """Bind external components to runtime resources before allocating state."""
+
+        class BoundDrive(DrivePID):
+            def bind(self, *, model, solver, actuator):
+                self.model = model
+                self.solver = solver
+                self.kp.fill_(2.0 * len(actuator.indices))
+
+            def state(self, num_actuators, device):
+                if not hasattr(self, "model"):
+                    raise RuntimeError("State requires model/solver binding")
+                return super().state(num_actuators, device)
+
+        class BoundClamp(ClampingMaxEffort):
+            def bind(self, *, model, solver, actuator):
+                self.max_effort.fill_(model.joint_dof_count)
+
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                builder = newton.ModelBuilder()
+                body = builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
+                joint = builder.add_joint_revolute(-1, body)
+                builder.add_articulation([joint])
+                builder.add_actuator(
+                    BoundDrive,
+                    index=0,
+                    kp=0.0,
+                    ki=1.0,
+                    clamping=[(BoundClamp, {"max_effort": 0.0})],
+                )
+                model = builder.finalize(device=device)
+                solver = newton.solvers.SolverXPBD(model)
+                actuator = model.actuators[0]
+                with self.assertRaisesRegex(RuntimeError, "requires model/solver binding"):
+                    actuator.state()
+                # The implicit effort mode reads this pack; in-place hook writes must reach it.
+                pack = actuator.drive.bind_params()
+                actuator.bind(model, solver)
+                self.assertIs(actuator.drive.model, model)
+                self.assertIs(actuator.drive.solver, solver)
+                np.testing.assert_allclose(pack.numpy()[:, 0], [2.0])
+                state = actuator.state()
+                next_state = actuator.state()
+                control = model.control()
+                control.joint_target_q.fill_(1.0)
+                actuator.step(model.state(), control, state, next_state, dt=0.01)
+                # Bound kp=2 drives the effort past the bound limit of 1; unbound, it is 0.
+                np.testing.assert_allclose(control.joint_f.numpy(), [1.0])
+
+    def test_bind_dispatch(self):
+        """Bind each custom component slot in order, skip empty slots and propagate hook errors."""
+        calls = []
+
+        def record(base, name):
+            class Recorder(base):
+                def __init__(self):
+                    pass
+
+                def bind(self, *, model, solver, actuator):
+                    calls.append((name, model, solver, actuator))
+
+            return Recorder()
+
+        class Failing(DriveBase):
+            def __init__(self):
+                pass
+
+            def bind(self, *, model, solver, actuator):
+                raise RuntimeError("unsupported solver")
+
+        builder = newton.ModelBuilder()
+        body = builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA)
+        joint = builder.add_joint_revolute(-1, body)
+        builder.add_articulation([joint])
+        builder.add_actuator(DrivePD, index=0, kp=1.0, clamping=[(ClampingMaxEffort, {"max_effort": 1.0})])
+        model = builder.finalize(device="cpu")
+        solver = newton.solvers.SolverXPBD(model)
+        actuator = model.actuators[0]
+
+        # Stock components inherit the no-op method, and the empty slots are skipped.
+        self.assertIsNone(actuator.sensor)
+        self.assertIsNone(actuator.command_interface)
+        actuator.bind(model, solver)
+
+        actuator.sensor = record(ActuatorSensorBase, "sensor")
+        actuator.command_interface = record(CommandInterfaceBase, "command_interface")
+        actuator.transmission = record(TransmissionBase, "transmission")
+        actuator.drive = record(DriveBase, "drive")
+        actuator.clamping = [record(ClampingBase, "clamp0"), record(ClampingBase, "clamp1")]
+        actuator.bind(model, solver)
+        self.assertEqual(
+            [name for name, *_ in calls],
+            ["sensor", "command_interface", "transmission", "drive", "clamp0", "clamp1"],
+        )
+        for _, bound_model, bound_solver, bound_actuator in calls:
+            self.assertIs(bound_model, model)
+            self.assertIs(bound_solver, solver)
+            self.assertIs(bound_actuator, actuator)
+
+        actuator.drive = Failing()
+        with self.assertRaisesRegex(RuntimeError, "unsupported solver"):
+            actuator.bind(model, solver)
 
     def test_modeling_spaces(self):
         """Reject mixed modeling paths and batch configurable spaces separately."""

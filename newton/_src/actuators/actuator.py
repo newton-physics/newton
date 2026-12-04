@@ -31,6 +31,7 @@ from .transmissions.transmission_direct import TransmissionDirect
 if TYPE_CHECKING:
     from ..sim.builder import ModelBuilder
     from ..sim.model import Model
+    from ..solvers.solver import SolverBase
 
 _DELAY_KEYWORD_DEPRECATION_MSG = (
     "Actuator(delay=...) is deprecated in Newton 1.9; use Actuator(command_interface=delay) instead."
@@ -635,6 +636,44 @@ class Actuator:
         _check_reassigned_shape("effort_indices", rows, getattr(self, "_effort_indices", None))
         self._effort_indices = rows
         self._effort_indices_view = _as_view(self._effort_indices)
+
+    def bind(self, model: Model, solver: SolverBase) -> None:
+        """Prepare custom components that need the finalized model or solver.
+
+        Component ``finalize`` runs during actuator construction with device and
+        batch dimensions, before a builder-created model's solver exists. This setup
+        point supplies model layout, solver resources, and actuator mappings to
+        components that need them before allocating their state buffers. See
+        :ref:`actuator-runtime-binding` for the lifecycle and a component example.
+
+        Call after constructing the solver, before creating actuator states or
+        capturing execution. Components may override
+        ``bind(*, model, solver, actuator)``, a no-op on the component base
+        classes, to retain runtime resources and use this actuator's index
+        mappings when setting up shared state. The sensor, command interface,
+        transmission, drive and clamps are bound in that order; the motor is
+        not a custom component and is not bound. Hook errors propagate to the
+        caller.
+
+        Hooks must write parameter arrays in place instead of replacing them:
+        :meth:`set_effort_mode_implicit` points those attributes at a packed
+        array read by the implicit solve. With in-place writes, this method may
+        run before or after the implicit mode is set.
+
+        This method does not modify the model or solver itself. Hooks must not
+        change model topology or properties already compiled by the solver.
+        The caller owns binding order and must call again if the solver changes;
+        hooks that support rebinding must release or replace their old resources.
+        Existing actuator states and captured graphs must then be recreated.
+
+        Args:
+            model: Model that owns this actuator.
+            solver: Solver constructed for that model.
+        """
+        components = (self.sensor, self.command_interface, self.transmission, self.drive, *self.clamping)
+        for component in components:
+            if component is not None:
+                component.bind(model=model, solver=solver, actuator=self)
 
     def sim_state(self) -> Any:
         """Return an empty container with the fields this actuator reads from ``sim_state``.

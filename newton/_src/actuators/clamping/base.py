@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import warp as wp
 
 from ..space import DriveOutputSpace
+
+if TYPE_CHECKING:
+    from ...sim.model import Model
+    from ...solvers.solver import SolverBase
+    from ..actuator import Actuator
 
 
 class ClampingBase:
@@ -53,6 +58,21 @@ class ClampingBase:
         Args:
             device: Warp device to use.
             num_actuators: Number of actuators this clamping manages.
+        """
+
+    def bind(self, *, model: Model, solver: SolverBase, actuator: Actuator) -> None:
+        """Prepare resources that need the finalized model, its solver or the owning actuator.
+
+        Called by :meth:`Actuator.bind() <newton.actuators.Actuator.bind>` after
+        the solver is constructed and before actuator states are allocated. The
+        default does nothing. Override to retain runtime resources; write
+        parameter arrays in place rather than reassigning them, so views held by
+        the implicit effort mode stay valid. See :ref:`actuator-runtime-binding`.
+
+        Args:
+            model: Model that owns the actuator.
+            solver: Solver constructed for that model.
+            actuator: Actuator this component belongs to, e.g. for its index mappings.
         """
 
     evaluate_clamp: ClassVar[wp.Function | None] = None
