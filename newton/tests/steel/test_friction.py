@@ -1920,8 +1920,8 @@ class TestFrictionPatchHistory(unittest.TestCase):
         """Gate a large pair's separated members on the warp flood exactly as the serial flood does."""
         floor = [[x, 0, 0] for x in np.linspace(-0.1, 0.1, 41)]
         wall = [[0.15, 0, 0.05], [0.15, 0, 0.1]]
-        # The floor's end contacts lie beyond the touching tolerance; the wall region is speculative.
-        gaps = [0.003] + [0] * 39 + [0.003] + [0.003] * 2
+        # The floor's end contacts lie 10 mm above the shared ground plane (> 0.04 * r), exercising the witness-plane rule in _FLOOD_CUDA; the wall region is speculative.
+        gaps = [0.010] + [0] * 39 + [0.010] + [0.003] * 2
         normals = [[0, 0, -1]] * 41 + [[-1, 0, 0]] * 2
         model, state, contacts, patches = _patch_fixture(floor + wall, normals=normals, gaps=gaps)
         results = []
@@ -1939,17 +1939,19 @@ class TestFrictionPatchHistory(unittest.TestCase):
 
     def test_separated_carry_region_ignores_nearer_partner_history(self):
         """Carry a separated region's own anchor history without interpolating a nearer partner anchor's."""
-        model, state, contacts, patches = _patch_fixture([[-0.1, 0, 0.005], [0.1, 0, 0]])
+        model, state, contacts, patches = _patch_fixture([[-0.1, 0, 0], [0.1, 0, 0]])
+        self.assertEqual(int(patches.current.owner.numpy()[0]), int(patches.current.owner.numpy()[1]))
         patches.store(state)
         displacement = patches.previous.displacement.numpy()
         displacement[:2] = [[1.0e-3, 0, 0], [-1.0e-3, 0, 0]]
         patches.previous.displacement.assign(displacement)
-        # Tilt the body over a stepped ledge so the separated contact sits on a distinct witness plane, inside and beyond the friction gap limit.
+        # Tilt the body and step the lifted contact onto a raised ledge on rebuild so it forms a separate region while retaining the shared two-anchor history.
         angle = math.asin(0.05)
         pivot = wp.vec3(0.1, 0, 0)
         rotation = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), angle)
-        lifted = wp.quat_rotate(rotation, wp.vec3(-0.2, 0, 0.005)) + pivot
+        lifted = wp.quat_rotate(rotation, wp.vec3(-0.2, 0, 0.006)) + pivot
         state.body_q.assign([wp.transform(pivot - wp.quat_rotate(rotation, pivot), rotation), wp.transform_identity()])
+        contacts.rigid_contact_point0.assign([[-0.1, 0, 0.006], [0.1, 0, 0]])
         contacts.rigid_contact_point1.assign([[lifted[0], 0, 0.005], [0.1, 0, 0]])
         for friction_gap_limit in (math.inf, 0.005):
             with self.subTest(friction_gap_limit=friction_gap_limit):
