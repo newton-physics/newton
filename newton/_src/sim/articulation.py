@@ -483,7 +483,7 @@ def eval_single_articulation_fk(
             body_qd[child] = v_wc
 
 
-@wp.kernel
+@wp.kernel(module="unique")
 def eval_articulation_fk(
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
@@ -1498,7 +1498,7 @@ def eval_articulation_mass_matrix(
             H[art_idx, dof, dof] = H[art_idx, dof, dof] + joint_armature[articulation_dof_start + dof]
 
 
-@wp.kernel(enable_backward=False)
+@wp.kernel(enable_backward=False, module="unique")
 def eval_articulation_motion_subspace(
     joint_articulation: wp.array[wp.int32],
     articulation_mask: wp.array[bool],
@@ -1542,7 +1542,7 @@ def eval_articulation_motion_subspace(
     )
 
 
-@wp.kernel(enable_backward=False)
+@wp.kernel(enable_backward=False, module="unique")
 def eval_articulation_body_inertia_about_root(
     joint_articulation: wp.array[wp.int32],
     articulation_start: wp.array[int],
@@ -1586,7 +1586,7 @@ def eval_articulation_body_inertia_about_root(
             body_I_c[child, row, col + 3] = I_a[row - 3, col]
 
 
-@wp.kernel(enable_backward=False)
+@wp.kernel(enable_backward=False, module="unique")
 def eval_articulation_subtree_sum(
     articulation_level_start: wp.array[wp.int32],
     level_joint_start: wp.array[wp.int32],
@@ -1620,7 +1620,7 @@ def eval_articulation_subtree_sum(
             body_x[parent, element] = body_x[parent, element] + body_x[joint_child[j], element]
 
 
-@wp.kernel(enable_backward=False)
+@wp.kernel(enable_backward=False, module="unique")
 def eval_articulation_mass_matrix_crba(
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
