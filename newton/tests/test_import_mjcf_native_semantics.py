@@ -692,6 +692,7 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                     self.assertLess(model.mujoco.actuator_biasprm.numpy()[1, 2], 0)
 
     def test_damping_finalization_mixed_rank(self):
+        """Resolve heterogeneous requests while isolating singular articulations."""
         template = newton.ModelBuilder()
         template.add_mjcf_native("""<mujoco><worldbody><body>
             <joint name="j" type="slide" axis="0 1 0"/><joint name="k" type="slide" axis="1 0 0"/>
