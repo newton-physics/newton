@@ -11,6 +11,7 @@ import warp as wp
 import newton
 from newton._src.geometry.flags import MeshSignMethod
 from newton._src.geometry.hashtable import HASH_MIX_MULTIPLIER
+from newton._src.geometry.implicit_bvh import implicit_bvh_query_aabb_next
 from newton._src.geometry.sdf_contact import (
     MESH_FLAT_EDGE_CAPACITY,
     MeshEdgeTree,
@@ -20,7 +21,6 @@ from newton._src.geometry.sdf_contact import (
     compute_block_counts_from_weights,
     compute_mesh_boundary_flags,
     empty_mesh_edge_trees,
-    implicit_bvh_query_aabb_next,
     mesh_sdf_contact_search_precision,
     start_mesh_edge_tree_query,
 )
@@ -493,10 +493,12 @@ def test_mesh_edge_tree_contacts_match_walk(test, device):
     test.assertEqual(model._mesh_edge_trees.shape[0], 2)
     state = model.state()
 
-    def contact_rows():
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+    def contact_rows(reduce_contacts):
+        pipeline = newton.CollisionPipeline(model, deterministic=True, reduce_contacts=reduce_contacts)
         contacts = pipeline.contacts()
-        pipeline.collide(state, contacts)
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state, contacts)
+        wp.capture_launch(capture.graph)
         count = int(contacts.rigid_contact_count.numpy()[0])
         rows = np.concatenate(
             [
@@ -510,11 +512,13 @@ def test_mesh_edge_tree_contacts_match_walk(test, device):
         ).astype(np.float64)
         return rows[np.lexsort(rows.T[::-1])]
 
-    with_tree = contact_rows()
+    # Both mesh-mesh kernels: the global-reduce one and the unreduced twin.
+    with_tree = [contact_rows(True), contact_rows(False)]
     model._mesh_edge_trees = empty_mesh_edge_trees(device)
-    walked = contact_rows()
-    test.assertGreater(len(walked), 16)
-    np.testing.assert_array_equal(with_tree, walked)
+    walked = [contact_rows(True), contact_rows(False)]
+    for tree_rows, walked_rows in zip(with_tree, walked, strict=True):
+        test.assertGreater(len(walked_rows), 16)
+        np.testing.assert_array_equal(tree_rows, walked_rows)
 
 
 def test_flat_witness_metric(test, device):

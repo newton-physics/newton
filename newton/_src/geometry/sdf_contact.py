@@ -24,7 +24,13 @@ from .contact_reduction_global import (
     export_and_reduce_predictive_contact,
 )
 from .flags import MeshSignMethod
-from .implicit_bvh import ImplicitBvh, ImplicitBvhAabbQuery, ImplicitBvhData, implicit_bvh_query_aabb_next
+from .implicit_bvh import (
+    ImplicitBvh,
+    ImplicitBvhAabbQuery,
+    ImplicitBvhData,
+    implicit_bvh_node_overlaps,
+    implicit_bvh_query_aabb_next_in_subtree,
+)
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
 from .utils import WARP_DETERMINISM_OFF
@@ -457,27 +463,6 @@ def clustered_mesh_edge(
         if valid:
             edge_idx = cluster_items[edge_start + position]
     return edge_idx, valid
-
-
-@wp.func
-def next_mesh_edge_tree_batch(
-    tree: ImplicitBvhData, query: ImplicitBvhAabbQuery, lane: int, stride: int, no_edge: int
-) -> tuple[ImplicitBvhAabbQuery, int]:
-    """Advance ``query`` by up to ``stride`` hits and return the hit at position ``lane``.
-
-    Every lane walks the same hits in the same order, so the lanes of a block
-    partition the hits without communicating. The query is exhausted when its
-    ``item`` is negative; lanes without a hit get ``no_edge``.
-    """
-    edge_idx = no_edge
-    q = query
-    for slot in range(stride):
-        q = implicit_bvh_query_aabb_next(tree, q)
-        if q.item < 0:
-            break
-        if slot == lane:
-            edge_idx = q.item
-    return q, edge_idx
 
 
 @wp.func
@@ -1994,6 +1979,60 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                     cluster_stop = (num_edges + wp.static(MESH_EDGE_CLUSTER_SIZE - 1)) >> MESH_EDGE_CLUSTER_SHIFT
                     edge_end = int(0)
 
+                # Tree-backed edge sets: expand the query's overlapping nodes breadth-first
+                # until the frontier would outgrow the block, then lane ``l`` walks frontier
+                # subtree ``l`` alone. The walks visit every hit of the query once and
+                # run side by side, instead of every lane stepping through all hits in turn.
+                walk_root = int(0)
+                if edge_tree_idx >= 0:
+                    edge_tree = mesh_edge_trees[edge_tree_idx].tree
+                    frontier_row = block_id * wp.block_dim()
+                    if t == 0:
+                        edge_cluster_scratch[frontier_row] = 1
+                    frontier_count = wp.where(edge_query.node > 0, 1, 0)
+                    # Barrier: the root entry is visible.
+                    wp.tile_stack_clear(edge_stack)
+                    expanding = bool(True)
+                    while expanding and frontier_count > 0 and 2 * frontier_count <= wp.block_dim():
+                        node = int(0)
+                        if t < frontier_count:
+                            node = edge_cluster_scratch[frontier_row + t]
+                        internal = node > 0 and node < edge_tree.leaf_base
+                        # Leaves stay; internal nodes give way to their overlapping children.
+                        first = node
+                        keep_first = node > 0 and not internal
+                        keep_second = bool(False)
+                        if internal:
+                            first = 2 * node
+                            keep_first = implicit_bvh_node_overlaps(
+                                edge_tree, first, edge_query.lower, edge_query.upper
+                            )
+                            keep_second = implicit_bvh_node_overlaps(
+                                edge_tree, first + 1, edge_query.lower, edge_query.upper
+                            )
+                        expanding = wp.tile_extract(wp.tile_max(wp.tile(wp.where(internal, 1, 0))), 0) > 0
+                        # Entries keep lane order, so every block of the pair builds the same
+                        # frontier and the blocks split it exactly.
+                        kept = wp.tile(wp.where(keep_first, 1, 0) + wp.where(keep_second, 1, 0))
+                        offsets = wp.tile_scan_exclusive(kept)
+                        offset = wp.tile_extract(offsets, t)
+                        frontier_count = wp.tile_extract(wp.tile_sum(kept), 0)
+                        # Barrier: every lane has read its node before the row is rewritten.
+                        wp.tile_stack_clear(edge_stack)
+                        if keep_first:
+                            edge_cluster_scratch[frontier_row + offset] = first
+                            offset += 1
+                        if keep_second:
+                            edge_cluster_scratch[frontier_row + offset] = first + 1
+                        # Barrier: the new row is visible before the next round reads it.
+                        wp.tile_stack_clear(edge_stack)
+                    walk_entry = t
+                    if walk_entry < frontier_count:
+                        walk_root = edge_cluster_scratch[frontier_row + walk_entry]
+                    edge_query.node = walk_root
+                    # Barrier: the scratch row is read before any later reuse.
+                    wp.tile_stack_clear(edge_stack)
+
                 # Cooperative edge-culling + processing. Each outer
                 # iteration (a) fills the tile stack with up to
                 # ``block_dim`` accepted edges via cooperative pushes,
@@ -2051,10 +2090,15 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         edge_idx = base_edge_idx + t
                         next_progress = base_edge_idx + capacity
                         if edge_tree_idx >= 0:
-                            edge_query, edge_idx = next_mesh_edge_tree_batch(
-                                mesh_edge_trees[edge_tree_idx].tree, edge_query, t, capacity, num_edges
-                            )
-                            next_progress = wp.where(edge_query.item < 0, num_edges, base_edge_idx)
+                            edge_idx = num_edges
+                            if edge_query.node != 0:
+                                edge_query = implicit_bvh_query_aabb_next_in_subtree(
+                                    mesh_edge_trees[edge_tree_idx].tree, edge_query, walk_root
+                                )
+                                if edge_query.item >= 0:
+                                    edge_idx = edge_query.item
+                            walking = wp.tile_max(wp.tile(wp.where(edge_query.node != 0, 1, 0)))
+                            next_progress = wp.where(wp.tile_extract(walking, 0) > 0, base_edge_idx, num_edges)
                         edge_valid = edge_idx < edge_end
                         if cluster_set >= 0:
                             edge_idx, edge_valid = clustered_mesh_edge(
@@ -2498,9 +2542,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 sdf_aabb_lower = texture_sdf.sdf_box_lower
                 sdf_aabb_upper = texture_sdf.sdf_box_upper
 
-                # Tree-backed edge sets: see ``mesh_sdf_collision_kernel``. All
-                # blocks of the pair walk the same hits; lane ``l`` of the pair
-                # takes every ``blocks_for_pair * block_dim``-th hit.
+                # Tree-backed edge sets: see ``mesh_sdf_collision_kernel``. The pair's
+                # blocks split the subtrees of the query frontier (below).
                 edge_tree_idx = int(-1)
                 edge_query = ImplicitBvhAabbQuery()
                 if not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
@@ -2550,6 +2593,61 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 wp.tile_stack_clear(edge_stack)
                 wp.tile_scatter_masked(progress, 0, edge_start, t == 0)
 
+                # Tree-backed edge sets: expand the query's overlapping nodes breadth-first
+                # until the frontier would outgrow the block; the pair's blocks take turns
+                # over its entries, and each lane walks the subtree of one entry alone. The
+                # walks visit every hit of the query once and run side by side, instead of
+                # every lane stepping through all hits in turn.
+                walk_root = int(0)
+                if edge_tree_idx >= 0:
+                    edge_tree = mesh_edge_trees[edge_tree_idx].tree
+                    frontier_row = block_id * wp.block_dim()
+                    if t == 0:
+                        edge_cluster_scratch[frontier_row] = 1
+                    frontier_count = wp.where(edge_query.node > 0, 1, 0)
+                    # Barrier: the root entry is visible.
+                    wp.tile_stack_clear(edge_stack)
+                    expanding = bool(True)
+                    while expanding and frontier_count > 0 and 2 * frontier_count <= wp.block_dim():
+                        node = int(0)
+                        if t < frontier_count:
+                            node = edge_cluster_scratch[frontier_row + t]
+                        internal = node > 0 and node < edge_tree.leaf_base
+                        # Leaves stay; internal nodes give way to their overlapping children.
+                        first = node
+                        keep_first = node > 0 and not internal
+                        keep_second = bool(False)
+                        if internal:
+                            first = 2 * node
+                            keep_first = implicit_bvh_node_overlaps(
+                                edge_tree, first, edge_query.lower, edge_query.upper
+                            )
+                            keep_second = implicit_bvh_node_overlaps(
+                                edge_tree, first + 1, edge_query.lower, edge_query.upper
+                            )
+                        expanding = wp.tile_extract(wp.tile_max(wp.tile(wp.where(internal, 1, 0))), 0) > 0
+                        # Entries keep lane order, so every block of the pair builds the same
+                        # frontier and the blocks split it exactly.
+                        kept = wp.tile(wp.where(keep_first, 1, 0) + wp.where(keep_second, 1, 0))
+                        offsets = wp.tile_scan_exclusive(kept)
+                        offset = wp.tile_extract(offsets, t)
+                        frontier_count = wp.tile_extract(wp.tile_sum(kept), 0)
+                        # Barrier: every lane has read its node before the row is rewritten.
+                        wp.tile_stack_clear(edge_stack)
+                        if keep_first:
+                            edge_cluster_scratch[frontier_row + offset] = first
+                            offset += 1
+                        if keep_second:
+                            edge_cluster_scratch[frontier_row + offset] = first + 1
+                        # Barrier: the new row is visible before the next round reads it.
+                        wp.tile_stack_clear(edge_stack)
+                    walk_entry = t * blocks_for_pair + block_in_pair
+                    if walk_entry < frontier_count:
+                        walk_root = edge_cluster_scratch[frontier_row + walk_entry]
+                    edge_query.node = walk_root
+                    # Barrier: the scratch row is read before any later reuse.
+                    wp.tile_stack_clear(edge_stack)
+
                 sdf_is_heightfield = sdf_is_hfield
 
                 # Cooperative edge-culling + processing. See the matching
@@ -2593,14 +2691,15 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         edge_idx = base_edge_idx + t
                         next_progress = base_edge_idx + capacity
                         if edge_tree_idx >= 0:
-                            edge_query, edge_idx = next_mesh_edge_tree_batch(
-                                mesh_edge_trees[edge_tree_idx].tree,
-                                edge_query,
-                                block_in_pair * capacity + t,
-                                blocks_for_pair * capacity,
-                                edge_end,
-                            )
-                            next_progress = wp.where(edge_query.item < 0, edge_end, base_edge_idx)
+                            edge_idx = edge_end
+                            if edge_query.node != 0:
+                                edge_query = implicit_bvh_query_aabb_next_in_subtree(
+                                    mesh_edge_trees[edge_tree_idx].tree, edge_query, walk_root
+                                )
+                                if edge_query.item >= 0:
+                                    edge_idx = edge_query.item
+                            walking = wp.tile_max(wp.tile(wp.where(edge_query.node != 0, 1, 0)))
+                            next_progress = wp.where(wp.tile_extract(walking, 0) > 0, base_edge_idx, edge_end)
                         edge_valid = edge_idx < edge_end
                         if cluster_set >= 0:
                             edge_idx, edge_valid = clustered_mesh_edge(
