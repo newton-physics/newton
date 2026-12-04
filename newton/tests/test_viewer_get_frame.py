@@ -346,8 +346,10 @@ class TestViewerGLGetFrame(unittest.TestCase):
             for variants in (False, True):
                 with self.subTest(device=device, variants=variants):
                     model = (builder if variants else variant).finalize(device=device)
+                    workspace.hide_properties_by_default(model)
                     viewer.set_model(model)
                     workspace.bind()
+                    self.assertFalse(workspace.show_right)
                     for choice in (1, 0, 1) if variants else (0,):
                         if variants:
                             changed = model.select_body_variants(wp.array([choice], dtype=int, device=device))
@@ -361,6 +363,8 @@ class TestViewerGLGetFrame(unittest.TestCase):
                             workspace.select_from_screen(32, 24, lambda x, y: (x, y))
                             expected = ("body", 0) if x == 0 or (variants and choice == 1) else None
                             self.assertEqual(workspace.selected, expected)
+                            if expected is not None:
+                                self.assertTrue(workspace.show_right)
                             workspace._sync_selection_outline()
                             self.assertEqual(bool(viewer.renderer._selection_instances), expected is not None)
 
@@ -490,6 +494,31 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 gui.workspace_enabled = False
                 check((0, 1, 2))
                 gui.workspace_enabled = True
+
+    def test_properties_panel_scene_default(self) -> None:
+        """Scope the initial Properties layout to a model and prefer the user's toggle."""
+        viewer = newton.viewer.ViewerNull()
+        workspace = ViewerWorkspace(SimpleNamespace(_viewer=viewer, ui=None, console_capture=None))
+        arm, other = (newton.ModelBuilder().finalize(device="cpu") for _ in range(2))
+        workspace.hide_properties_by_default(arm)
+        viewer.set_model(arm)
+        self.assertFalse(workspace.show_right)
+        viewer.set_model(other)
+        self.assertTrue(workspace.show_right)
+
+        workspace.show_right = True
+        viewer.set_model(arm)
+        self.assertTrue(workspace.show_right)
+        workspace.show_right = False
+        viewer.set_model(other)
+        self.assertFalse(workspace.show_right)
+
+        workspace._reset_panel_layout()
+        self.assertTrue(workspace.show_right)
+        viewer.set_model(arm)
+        workspace.show_right = True
+        workspace._reset_panel_layout()
+        self.assertFalse(workspace.show_right)
 
     def test_workspace_variant_resource_notification(self) -> None:
         """Keep resource selection and metadata current through the public viewer notification."""
@@ -818,6 +847,9 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 self.skipTest(f"ViewerGL display/backend not available: {exc}")
             raise
         self.addCleanup(viewer.close)
+        # The docked and full-window captures differ in which ground triangles
+        # the software renderer drops behind the camera.
+        _skip_on_software_renderer(self)
         viewer.gui.ui.io.set_ini_filename("")
         viewer.gui.ui.refresh_dpi(1.0)
         model = _make_box_model("cpu")
@@ -1114,6 +1146,34 @@ class TestViewerGLGetFrame(unittest.TestCase):
                             command for draw_list in imgui.get_draw_data().cmd_lists for command in draw_list.cmd_buffer
                         )
                         self.assertTrue(any(command.get_tex_id() == texture_id for command in commands))
+
+                    if not legacy:
+                        dock = gui.workspace.dockspace
+                        image_name = dock.image_name("sensor")
+
+                        def draw_forces(ui: ModuleType, dock=dock) -> None:
+                            dock.set_next_window_by_image("Forces", "sensor", width=64)
+                            ui.begin("Forces")
+                            ui.text("Force")
+                            ui.end()
+
+                        viewer.register_ui_callback(draw_forces, position="free")
+                        for image_open in (True, False, True):
+                            dock._open[image_name] = image_open
+                            if not image_open:
+                                dock.reset()
+                            for _ in range(3):
+                                viewer.begin_frame(0.0)
+                                viewer.end_frame()
+                            self.assertFalse(gui.ui.section_errors)
+                            forces = imgui.internal.find_window_by_name("Forces")
+                            viewport = imgui.internal.find_window_by_name(dock.viewport_name)
+                            self.assertGreaterEqual(forces.pos.x, viewport.pos.x + viewport.size.x)
+                            if image_open:
+                                image = imgui.internal.find_window_by_name(image_name)
+                                self.assertGreaterEqual(image.pos.x, forces.pos.x + forces.size.x)
+                                self.assertEqual(image.dock_node.visible_window.id_, image.id_)
+                            self.assertEqual(forces.dock_node.visible_window.id_, forces.id_)
                 finally:
                     if image_texture is not None:
                         gl.glDeleteTextures(1, ctypes.byref(gl.GLuint(image_texture)))
