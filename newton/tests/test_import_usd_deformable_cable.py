@@ -188,7 +188,7 @@ class TestUSDDeformableCable(unittest.TestCase):
             prim.CreateAttribute("newton:vbd:visco_tau", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0.5, 0, 0, 0))
             prim.CreateAttribute("newton:test:tuple_vec", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(1.0, 2.0, 3.0))
         builder = newton.ModelBuilder()
-        newton.solvers.SolverVBD.register_custom_attributes(builder)
+        newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="tuple_vec",
@@ -210,6 +210,34 @@ class TestUSDDeformableCable(unittest.TestCase):
         np.testing.assert_array_equal(model.vbd.visco_tau.numpy()[rods], [[0.5, 0.0, 0.0, 0.0]] * rods.sum())
         np.testing.assert_array_equal(model.test.tuple_vec.numpy()[rods], [[1.0, 2.0, 3.0]] * rods.sum())
         np.testing.assert_array_equal(model.vbd.visco_stretch_ratio.numpy()[~rods], 0.0)
+
+    def test_welded_cable_joint_custom_attribute_retry(self):
+        """Reject malformed curve data before adding the graph and import matching boolean values on retry."""
+        from pxr import Sdf
+
+        stage = self._author_attached_cable_pair(gap=0.0)
+        name = "newton:tag"
+        stage.GetPrimAtPath("/World/CableA").CreateAttribute(name, Sdf.ValueTypeNames.Bool).Set(True)
+        prim = stage.GetPrimAtPath("/World/CableB")
+        prim.CreateAttribute(name, Sdf.ValueTypeNames.Token).Set("invalid")
+        builder = newton.ModelBuilder()
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="tag", frequency=newton.Model.AttributeFrequency.JOINT, dtype=wp.bool
+            )
+        )
+        with self.assertRaises(TypeError):
+            builder.add_usd(stage)
+        self.assertEqual((builder.body_count, builder.shape_count, builder.joint_count), (0, 0, 0))
+
+        prim.RemoveProperty(name)
+        prim.CreateAttribute(name, Sdf.ValueTypeNames.Bool).Set(True)
+        with self.assertNoLogs("newton._src.utils.import_usd_deformable_cable", level="WARNING"):
+            builder.add_usd(stage)
+        tags = builder.custom_attributes["tag"].values
+        rods = {i for i, kind in enumerate(builder.joint_type) if kind == newton.JointType.ROD}
+        self.assertTrue(rods)
+        self.assertEqual({i: bool(tag) for i, tag in tags.items()}, dict.fromkeys(rods, True))
 
     def test_cable_self_collision_flag(self):
         """Verify that an authored newton:selfCollisionEnabled overrides enable_self_collisions per curve."""

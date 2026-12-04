@@ -432,7 +432,8 @@ unloading. ``dahl_eps_max`` scales the hysteretic moment relative to stiffness;
 :github:`cable bundle hysteresis example <newton/examples/cable/example_cable_bundle_hysteresis.py>`.
 
 **Viscoelastic relaxation.** Use for cables whose force decays under a held deformation or that
-creep under a held load. After registering the custom attributes, set a relaxation time
+creep under a held load. After registering the custom attributes with ``rod_relaxation=True``,
+set a relaxation time
 ``model.vbd.visco_tau`` and a stiffness ratio such as ``model.vbd.visco_bend_ratio`` for the
 intended rod joints before constructing the solver; the authored stiffness stays the long-time
 stiffness. Relaxing rows are stiffer during fast motion and can need more iterations. This

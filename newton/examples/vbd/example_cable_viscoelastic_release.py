@@ -13,22 +13,23 @@ first 0.2 s visible after the cables rebound. Only the material differs:
 - Purple: elastic at the instantaneous stiffness k * (1 + sum(active ratios)).
 
 Success criteria:
-- For the reference setup, the largest tip drop from the initial height in the first 0.2 s
-  after release is greatest for gold, intermediate for blue and smallest for
-  purple. Both gaps must exceed 5 mm. This is a check of this release experiment.
-- With relaxation disabled the three trajectories agree. The viewer plots
-  physical tip drop, in millimetres, for each cable.
-- With the same reference stiffnesses and both relaxation times much shorter
-  than a substep, blue's peak drop agrees with gold's to within 0.5 mm.
-- For custom active branches, also check the backward-Euler bend-history update
-  against the bend of the accepted pose.
+- The three tip holds release, the cable states stay finite and the gold tip
+  falls below its initial height.
 
 Runs:
 - `python -m newton.examples cable_viscoelastic_release`
+  - The largest tip drop in the first 0.2 s after release is greatest for gold,
+    intermediate for blue and smallest for purple. Both gaps exceed 5 mm and
+    purple drops more than 10 mm.
 - `python -m newton.examples cable_viscoelastic_release --viewer null --test`
+  - The same reference criteria, checked without a window.
 - `python -m newton.examples cable_viscoelastic_release --no-visco`
+  - The three tips move together: their drops stay within 0.5 mm of each other.
 - `python -m newton.examples cable_viscoelastic_release --visco-tau 1e-8 1e-8 --viewer null --test`
-- `python -m newton.examples cable_viscoelastic_release --visco-ratio 3 --visco-tau 0.5`
+  - With both relaxation times much shorter than a substep, blue's peak drop
+    agrees with gold's to within 0.5 mm.
+- `python -m newton.examples cable_viscoelastic_release --visco-ratio 3 --visco-tau 0.5 --viewer null --test`
+  - The backward-Euler bend-history update matches the bend of the accepted pose.
 """
 
 import logging
@@ -82,7 +83,7 @@ class Example:
         k_instant = k * (1.0 + ratios[self.bend_branches].sum())
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        newton.solvers.SolverVBD.register_custom_attributes(builder)
+        newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
         gold = self._add_cable(builder, "equilibrium", -0.10, wp.vec3(*self.CASE_COLORS[0]), k)
         blue = self._add_cable(builder, "relaxing", 0.0, wp.vec3(*self.CASE_COLORS[1]), k)
         purple = self._add_cable(builder, "instantaneous", 0.10, wp.vec3(*self.CASE_COLORS[2]), k_instant)

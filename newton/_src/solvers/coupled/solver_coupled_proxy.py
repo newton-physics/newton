@@ -782,7 +782,7 @@ class SolverCoupledProxy(SolverCoupled):
             from ..vbd.solver_vbd import SolverVBD  # noqa: PLC0415
 
             for entry in self._entries.values():
-                if isinstance(entry.solver, SolverVBD) and entry.solver.enable_rod_visco:
+                if isinstance(entry.solver, SolverVBD) and entry.solver._enable_rod_visco:  # pyright: ignore[reportPrivateUsage]
                     raise ValueError(
                         f"Rod relaxation in entry {entry.name!r} would advance twice per interval "
                         "with bidirectional proxy groups."
