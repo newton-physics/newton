@@ -1945,7 +1945,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
         displacement = patches.previous.displacement.numpy()
         displacement[:2] = [[1.0e-3, 0, 0], [-1.0e-3, 0, 0]]
         patches.previous.displacement.assign(displacement)
-        # Tilt the body and step the lifted contact onto a raised ledge on rebuild so it forms a separate region while retaining the shared two-anchor history.
+        # Tilt the body and step the lifted contact onto a 5 mm ledge (> 0.02 * r) on rebuild so it forms a separate region while retaining the shared two-anchor history.
         angle = math.asin(0.05)
         pivot = wp.vec3(0.1, 0, 0)
         rotation = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), angle)
@@ -1967,6 +1967,8 @@ class TestFrictionPatchHistory(unittest.TestCase):
                         shape_material_mu=model.shape_material_mu,
                         friction_gap_limit=friction_gap_limit,
                     )
+                    owner = patches.current.owner.numpy()
+                    self.assertNotEqual(int(owner[0]), int(owner[1]))
                     self.assertEqual(int(patches.current.source.numpy()[0]), 0)
                     displacements.append(patches.current.displacement.numpy()[0])
                 np.testing.assert_allclose(displacements[0], displacements[1], atol=1.0e-9)
