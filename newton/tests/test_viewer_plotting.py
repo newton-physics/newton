@@ -105,6 +105,7 @@ class _ViewerPlottingTests:
         self.gui._render_scalar_plots()
         self.imgui.image.assert_called_once()
         self.gl.glTexSubImage2D.assert_called_once()
+        self.assertEqual(self.logger._array_textures["observations"]["size"], (3, 2))
         texture_id = self.logger._array_textures["observations"]["texture_id"]
         self.gui._render_scalar_plots()
         self.gl.glTexSubImage2D.assert_called_once()
@@ -124,6 +125,25 @@ class _ViewerPlottingTests:
         self.imgui.reset_mock()
         self.gui._render_scalar_plots()
         self.imgui.begin.assert_not_called()
+
+    def test_heatmap_regroups_cells_at_same_shape(self):
+        """Upload a downsampled heatmap again when its width groups the cells differently."""
+        values = np.zeros(14399)
+        values[-1] = 1.0
+        self.viewer.log_array("observations", values)
+        array = self.logger._array_buffers["observations"]
+        # Both widths show 119 cells, but only the narrower one includes the last value.
+        for width, shows_last in ((360.0, False), (359.0, True)):
+            self.logger._render_array_heatmap(self.imgui, "observations", array, width)
+            state = self.logger._array_textures["observations"]
+            self.assertEqual(state["size"], (119, 1))
+            self.assertEqual(state["value_max"] > 0.0, shows_last)
+        # Both widths average 256 values in threes, so the wider one needs no upload.
+        self.viewer.log_array("observations", np.zeros(256))
+        array = self.logger._array_buffers["observations"]
+        for width in (258.0, 381.0):
+            self.logger._render_array_heatmap(self.imgui, "observations", array, width)
+        self.assertEqual(self.gl.glTexSubImage2D.call_count, 3)
 
     def test_empty_heatmap(self):
         """Display empty array metadata without allocating invalid GL textures."""
