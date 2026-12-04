@@ -302,8 +302,9 @@ remaining pose update spans :math:`h/2`. For compliant rows the coefficients are
 
 The impulse still spans the full timestep :math:`h`. These coefficients enforce
 the spring-damper law at the end of the step using the linearized constraint
-position. Moreau requires ``use_collision_detector=True`` so contacts are
-evaluated at the midpoint. The existing fallback to Euler for external contacts
+position. Moreau requires a solver-owned collision pipeline,
+``SolverKamino(model, collision_pipeline=...)``, so contacts are evaluated at the
+midpoint. The existing fallback to Euler for external contacts
 also uses Euler compliance coefficients. Hard-row recovery retains its existing
 full-step coefficients under either integrator.
 
@@ -319,8 +320,7 @@ Contact stiffness/damping come from positive
 :attr:`~newton.Contacts.rigid_contact_stiffness` and the corresponding
 :attr:`~newton.Contacts.rigid_contact_damping` when supplied. Otherwise, they
 are the arithmetic means of :attr:`~newton.Model.shape_material_ke` and
-:attr:`~newton.Model.shape_material_kd` of the two shapes. This fallback also
-works with Kamino's internal collision pipeline. Only the contact normal
+:attr:`~newton.Model.shape_material_kd` of the two shapes. Only the contact normal
 receives compliance; tangential rows retain the Coulomb friction law.
 The normal spring impulse contributes fully to the friction load, including in
 SCC's PGS solver. Its hard-contact stabilization exclusion does not apply to
@@ -444,9 +444,8 @@ friction, which follows the shapes' friction modes.
   ``1 / (dt (k dt + d))`` to the normal contact operator and recover the fraction
   ``k dt / (k dt + d)`` of existing penetration per step. Their bounce comes from
   the spring-damper, so they ignore restitution. Contacts without a positive
-  stiffness, and contacts detected by Kamino's own collision pipelines, remain
-  hard. :class:`newton.CollisionPipeline` provides per-contact stiffness only for
-  hydroelastic contacts.
+  stiffness remain hard. :class:`newton.CollisionPipeline` provides per-contact
+  stiffness only for hydroelastic contacts.
 * ``contact_implicit_restitution=True`` decides the restitution of speculative
   impacts inside each local contact update, from its current reaction-free normal
   velocity, which better preserves energy in speculative impacts. Restitution
@@ -458,8 +457,7 @@ friction, which follows the shapes' friction modes.
   rolling friction. It is enabled automatically when any shape uses such a
   mode. Sliding, torsion, and rolling share one elliptic friction budget.
   Contacts with zero angular coefficients retain the classical 3D contact
-  solve. Kamino's primitive collision pipeline provides no angular
-  coefficients. The ``contact_spatial_friction`` option, which enabled spatial
+  solve. The ``contact_spatial_friction`` option, which enabled spatial
   friction on every contact, is deprecated.
 
 Heterogeneous worlds

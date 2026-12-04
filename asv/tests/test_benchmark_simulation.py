@@ -605,6 +605,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
         with (
             patch.dict(sys.modules, {"torch": None}),
             patch.object(benchmark_kamino.newton.solvers, "SolverKamino") as solver_cls,
+            patch.object(benchmark_kamino.newton, "CollisionPipeline"),
         ):
             solver_cls.Config = config_cls
             DRLegsBenchmarkWorkload.create_solver(Mock(), 0.005)

@@ -80,14 +80,9 @@ class Example:
         # Create the model from the builder
         self.model = builder.finalize(skip_validation_joints=True)
 
-        # Create and configure settings for SolverKamino and the collision detector
+        # Create and configure settings for SolverKamino
         solver_config = newton.solvers.SolverKamino.Config.from_model(self.model)
-        solver_config.use_collision_detector = True
         solver_config.use_fk_solver = True
-        # The USD assets use box platforms, which the primitive pipeline supports. The manually built
-        # models use ground planes, which only the unified pipeline supports.
-        solver_config.collision_detector.pipeline = "primitive" if self.from_usd else "unified"
-        solver_config.collision_detector.max_contacts = 32 * self.model.world_count
         solver_config.dynamics.preconditioning = True
         solver_config.padmm.primal_tolerance = 1e-4
         solver_config.padmm.dual_tolerance = 1e-4
@@ -142,6 +137,7 @@ class Example:
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
+            self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(
                 self.state_0,
                 self.state_1,

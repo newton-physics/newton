@@ -41,7 +41,7 @@ SUBSTEPS = {
     "kamino": 5,
 }
 SOLVER_CHOICES = ("xpbd", "vbd", "mujoco", "featherstone", "kamino")
-NATIVE_CONTACT_SOLVERS = {"mujoco", "kamino"}
+NATIVE_CONTACT_SOLVERS = {"mujoco"}
 
 
 def _rainbow_color(i: int, count: int) -> wp.vec3:
@@ -132,9 +132,7 @@ class Example:
         elif self.solver_name == "featherstone":
             self.solver = newton.solvers.SolverFeatherstone(self.model, angular_damping=0.0)
         elif self.solver_name == "kamino":
-            solver_config = newton.solvers.SolverKamino.Config.from_model(self.model)
-            solver_config.use_collision_detector = True
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            self.solver = newton.solvers.SolverKamino(self.model)
         else:
             raise ValueError(f"Unknown solver: {self.solver_name}")
         self.state_0 = self.model.state()

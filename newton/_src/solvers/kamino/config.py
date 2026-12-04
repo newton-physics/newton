@@ -24,7 +24,6 @@ from ...utils.deprecation import warn_deprecation
 ###
 
 __all__ = [
-    "CollisionDetectorConfig",
     "ConfigBase",
     "ConstrainedDynamicsConfig",
     "ConstraintStabilizationConfig",
@@ -223,153 +222,6 @@ class ConfigBase:
         pass
 
 
-@dataclass
-class CollisionDetectorConfig(ConfigBase):
-    """
-    A container to hold configurations for the internal collision detector used for contact generation.
-    """
-
-    pipeline: Literal["primitive", "unified"] = "unified"
-    """
-    The type of collision-detection pipeline to use, either `primitive` or `unified`.\n
-    Defaults to `unified`.
-    """
-
-    broadphase: Literal["nxn", "sap", "explicit"] = "explicit"
-    """
-    The broad-phase collision-detection to use (`nxn`, `sap`, or `explicit`).\n
-    Defaults to `explicit`.
-    """
-
-    bvtype: Literal["aabb", "bs"] = "aabb"
-    """
-    The type of bounding volume to use in the broad-phase.\n
-    Defaults to `aabb`.
-    """
-
-    max_contacts: int | None = None
-    """
-    Model-wide cap on contact buffer capacity during collision-detector
-    initialization.\n
-    When ``max_contacts_per_world`` is None, the geometry-based estimate is
-    capped at this value; otherwise this field is ignored.\n
-    Defaults to ``None``, leaving the geometry-based estimate uncapped.
-    """
-
-    max_contacts_per_world: int | None = None
-    """
-    Per-world contact buffer capacity override.\n
-    When set, allocates ``max_contacts_per_world`` contacts for every world
-    (``num_worlds * max_contacts_per_world`` total), bypassing the
-    geometry-based estimate and ``max_contacts``.\n
-    Defaults to ``None``.
-    """
-
-    max_contacts_per_pair: int | None = None
-    """
-    The maximum number of contacts to generate per candidate geom-pair.\n
-    Used to compute the total maximum contacts allocated for the model,
-    in conjunction with the total number of candidate geom-pairs.\n
-    Defaults to `DEFAULT_GEOM_PAIR_MAX_CONTACTS` (`12`) if unspecified.
-    """
-
-    max_triangle_pairs: int | None = None
-    """
-    The maximum number of triangle-primitive shape pairs to consider in the narrow-phase.\n
-    Used only when the model contains triangle meshes or heightfields.\n
-    Defaults to `DEFAULT_TRIANGLE_MAX_PAIRS` (`1_000_000`) if unspecified.
-    """
-
-    default_gap: float | None = None
-    """
-    The default detection gap [m] applied as a floor to per-geometry gaps.\n
-    Defaults to `DEFAULT_GEOM_PAIR_CONTACT_GAP` (`0.0`) if unspecified.
-    """
-
-    @override
-    @staticmethod
-    def register_custom_attributes(builder: ModelBuilder) -> None:
-        """
-        Registers custom attributes for the CollisionDetector solver config with the given builder.
-
-        Note: Currently, this class does not have any custom attributes registered,
-        as only those supported by the Kamino USD scene API have been included. More
-        will be added in the future as latter is being developed.
-
-        Args:
-            builder: The model builder instance with which to register the custom attributes.
-        """
-        pass  # TODO: Add custom attributes for the CD when supported by the Kamino USD scene API
-
-    @override
-    @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> CollisionDetectorConfig:
-        """
-        Creates a :class:`CollisionDetectorConfig` by attempting to
-        parse custom attributes from a :class:`Model` if available.
-
-        Args:
-            model: The Newton model from which to parse configurations.
-        """
-        cfg = CollisionDetectorConfig(**kwargs)
-
-        # TODO: Implement these
-
-        # Return the fully constructed config with configurations
-        # parsed from the model's custom attributes if available,
-        # otherwise using defaults or provided kwargs.
-        return cfg
-
-    @override
-    def validate(self) -> None:
-        """
-        Validates the current values held by the :class:`CollisionDetectorConfig` instance.
-        """
-        # Import here to avoid module-level imports and circular dependencies
-        from ._src.geometry import BoundingVolumeType, BroadPhaseType, CollisionPipelineType  # noqa: PLC0415
-        from ._src.geometry.contacts import (  # noqa: PLC0415
-            DEFAULT_GEOM_PAIR_CONTACT_GAP,
-            DEFAULT_GEOM_PAIR_MAX_CONTACTS,
-            DEFAULT_TRIANGLE_MAX_PAIRS,
-        )
-
-        # Check that the string literals provided correspond to supported enum types, and raise an error if not
-        pipelines_supported = [e.name.lower() for e in CollisionPipelineType]
-        if self.pipeline not in pipelines_supported:
-            raise ValueError(f"Invalid CD pipeline type: {self.pipeline}. Valid options are: {pipelines_supported}")
-        broadphases_supported = [e.name.lower() for e in BroadPhaseType]
-        if self.broadphase not in broadphases_supported:
-            raise ValueError(
-                f"Invalid CD broad-phase type: {self.broadphase}. Valid options are: {broadphases_supported}"
-            )
-        bvtypes_supported = [e.name.lower() for e in BoundingVolumeType]
-        if self.bvtype not in bvtypes_supported:
-            raise ValueError(f"Invalid CD bounding-volume type: {self.bvtype}. Valid options are: {bvtypes_supported}")
-
-        # Ensure that max_contacts, if specified, is non-negative
-        if self.max_contacts is not None and self.max_contacts < 0:
-            raise ValueError(f"Invalid max_contacts: {self.max_contacts}. Must be non-negative.")
-        if self.max_contacts_per_world is not None and self.max_contacts_per_world < 0:
-            raise ValueError(f"Invalid max_contacts_per_world: {self.max_contacts_per_world}. Must be non-negative.")
-        if self.max_contacts_per_pair is not None and self.max_contacts_per_pair < 0:
-            raise ValueError(f"Invalid max_contacts_per_pair: {self.max_contacts_per_pair}. Must be non-negative.")
-        if self.max_triangle_pairs is not None and self.max_triangle_pairs < 0:
-            raise ValueError(f"Invalid max_triangle_pairs: {self.max_triangle_pairs}. Must be non-negative.")
-
-        # Check if optional arguments are specified and override with defaults if not
-        if self.max_contacts_per_pair is None:
-            self.max_contacts_per_pair = DEFAULT_GEOM_PAIR_MAX_CONTACTS
-        if self.max_triangle_pairs is None:
-            self.max_triangle_pairs = DEFAULT_TRIANGLE_MAX_PAIRS
-        if self.default_gap is None:
-            self.default_gap = DEFAULT_GEOM_PAIR_CONTACT_GAP
-
-    @override
-    def __post_init__(self):
-        """Post-initialization to validate configurations."""
-        self.validate()
-
-
 _CONSTRAINT_RECOVERY_FIELDS = (
     "joint_recovery_time",
     "joint_recovery_speed",
@@ -473,7 +325,7 @@ class ConstraintStabilizationConfig(ConfigBase):
     the two shape materials. Compliance is added only to the normal row as
     ``1 / (dt * (k * position_dt + c))``, where ``position_dt`` is ``dt`` for
     Euler and ``dt / 2`` for Moreau's remaining pose update. Moreau evaluates the
-    violation at the midpoint and requires the internal collision detector.
+    violation at the midpoint and requires a solver-owned collision pipeline.
     Non-positive or infinite stiffness retains hard contact.
     Compliant contacts obtain their bounce from the spring-damper and ignore
     material restitution. Tangential rows retain the existing Coulomb law.
@@ -651,8 +503,9 @@ class ConstrainedDynamicsConfig(ConfigBase):
     :attr:`ConstraintStabilizationConfig.delta`, that cannot close their gap within the step.
 
     A contact is kept if its gap beyond :attr:`ConstraintStabilizationConfig.delta` is at most
-    ``dt * (2 * v_a + 1 m/s)``, where ``v_a`` is the normal approach velocity of its points at the start
-    of the step. The others would carry no impulse, but their large gap-closing velocity can prevent
+    ``dt * (2 * v_a + 1 m/s)``, where ``v_a`` is the normal approach velocity of its points at the poses
+    where it was detected, i.e. the start poses, or the midpoint poses with the ``"moreau"`` integrator.
+    The others would carry no impulse, but their large gap-closing velocity can prevent
     PADMM from converging. To ignore all speculative contacts instead, set the contact gap of the shapes
     to zero.
 
@@ -1731,9 +1584,8 @@ class LOXSolverConfig:
     [N/m] become implicit spring-dampers with the damping ``d`` [N s/m] of
     :attr:`~newton.Contacts.rigid_contact_damping`: they add ``1 / (dt (k dt + d))``
     to their normal contact operator, recover the fraction ``k dt / (k dt + d)`` of
-    their penetration per step, and ignore restitution. Other contacts, and contacts
-    detected by Kamino's own collision pipelines, remain hard. :class:`~newton.CollisionPipeline`
-    provides per-contact stiffness only for hydroelastic contacts.
+    their penetration per step, and ignore restitution. Other contacts remain hard.
+    :class:`~newton.CollisionPipeline` provides per-contact stiffness only for hydroelastic contacts.
     This option requires the LOX backend. For PADMM and SCC, use
     ``constraints.contact_compliance``, which also falls back to shape materials.
     """
@@ -1789,7 +1641,7 @@ class LOXSolverConfig:
         regardless of the shapes' friction modes.
 
     Uses shape ``mu_torsional`` and ``mu_rolling`` coefficients [m], mixed between the two
-    shapes like the sliding friction for Newton contacts, and averaged for Kamino's unified pipeline.
+    shapes like the sliding friction.
     All friction components share one elliptic friction budget. Zero angular coefficients
     retain the 3D path.
     """
@@ -2186,7 +2038,7 @@ class ForwardKinematicsSolverConfig:
 @dataclass
 class MaterialManagerConfig(ConfigBase):
     """
-    A container to hold configurations for the internal material manager and material property mixing.
+    A container to hold configurations for the mixing of per-shape contact material properties.
     """
 
     friction_mix_mode: Literal["average", "multiply", "max", "min", "geometric_average"] = "average"
@@ -2214,7 +2066,7 @@ class MaterialManagerConfig(ConfigBase):
         Args:
             builder: The model builder instance with which to register the custom attributes.
         """
-        pass  # TODO: Add custom attributes for the MaterialManager when supported by the Kamino USD scene API
+        pass  # TODO: Add custom attributes for material mixing when supported by the Kamino USD scene API
 
     @override
     @staticmethod

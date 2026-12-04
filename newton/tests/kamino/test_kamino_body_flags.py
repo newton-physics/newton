@@ -169,9 +169,9 @@ class TestKaminoBodyFlags(NewtonTestCase):
                         dynamics_solver="padmm",
                         integrator=integrator,
                         sparse_jacobian=sparse_jacobian,
-                        use_collision_detector=integrator == "moreau",
                     )
-                    solver = SolverKamino(model, config=config)
+                    pipeline = newton.CollisionPipeline(model) if integrator == "moreau" else None
+                    solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
                     np.testing.assert_array_equal(solver._model_kamino.joints.num_kinematic_cts.numpy(), [0, 5])
 
                     for _ in range(16):
@@ -199,7 +199,6 @@ class TestKaminoBodyFlags(NewtonTestCase):
             dynamics_solver="scc",
             sparse_dynamics=True,
             sparse_jacobian=True,
-            use_collision_detector=False,
         )
         solver = SolverKamino(model, config=config)
         state_in = model.state()
@@ -255,7 +254,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
         builder, parent, child, _ = _build_two_body_articulation(add_fixed_root=False)
         model = builder.finalize(device=self.default_device)
         view = _mark_kinematic(model, [parent, child])
-        solver = SolverKamino(view, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(view, config=SolverKamino.Config())
         kamino_model = solver._model_kamino
 
         self.assertGreater(float(model.body_inv_mass.numpy().max()), 0.0)
@@ -312,7 +311,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
         model = builder.finalize(device=self.default_device)
 
         view = _mark_kinematic(model, [b])
-        solver = SolverKamino(view, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(view, config=SolverKamino.Config())
         kamino_model = solver._model_kamino
         num_kin = kamino_model.joints.num_kinematic_cts.numpy()
         self.assertGreater(int(num_kin[0]), 0)
@@ -360,7 +359,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
             add_fixed_root=True, joint_kwargs={"limit_lower": -1.0, "limit_upper": 1.0}
         )
         model_ctrl = builder_ctrl.finalize(device=self.default_device)
-        solver_ctrl = SolverKamino(model_ctrl, config=SolverKamino.Config(use_collision_detector=False))
+        solver_ctrl = SolverKamino(model_ctrl, config=SolverKamino.Config())
         self.assertEqual(solver_ctrl._solver_kamino._limits.model_max_limits_host, 1)
 
         # Both endpoints immovable via KINEMATIC: no slot should be reserved.
@@ -369,13 +368,13 @@ class TestKaminoBodyFlags(NewtonTestCase):
         )
         model = builder.finalize(device=self.default_device)
         view = _mark_kinematic(model, [parent, child])
-        solver = SolverKamino(view, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(view, config=SolverKamino.Config())
         self.assertEqual(solver._solver_kamino._limits.model_max_limits_host, 0)
 
     def test_contact_between_immovable_bodies_culled(self):
         """Contacts between two immovable bodies are culled by both entry points."""
-        for use_collision_detector in (False, True):
-            with self.subTest(use_collision_detector=use_collision_detector):
+        for owned in (False, True):
+            with self.subTest(owned=owned):
                 builder = _make_builder()
                 a = builder.add_link(
                     xform=wp.transformf(wp.vec3f(0.0, 0.0, 1.0), wp.quat_identity(dtype=wp.float32)),
@@ -397,20 +396,15 @@ class TestKaminoBodyFlags(NewtonTestCase):
                 builder.add_articulation([j_b])
                 model = builder.finalize(device=self.default_device)
 
-                solver = SolverKamino(
-                    model,
-                    config=SolverKamino.Config(use_collision_detector=use_collision_detector),
-                )
+                solver = SolverKamino(model, collision_pipeline=newton.CollisionPipeline(model) if owned else None)
                 state_in = model.state()
                 state_out = model.state()
                 newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
                 state_in.clear_forces()
-                if use_collision_detector:
+                if owned:
                     solver.step(state_in, state_out, control=None, contacts=None, dt=1.0e-3)
                 else:
-                    from newton._src.sim.collide import CollisionPipeline  # noqa: PLC0415
-
-                    pipeline = CollisionPipeline(model)
+                    pipeline = newton.CollisionPipeline(model)
                     contacts = pipeline.contacts()
                     pipeline.collide(state_in, contacts)
                     solver.step(state_in, state_out, control=None, contacts=contacts, dt=1.0e-3)
@@ -422,7 +416,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
         """Prescribed body_q on a kinematic root flows through to state_out."""
         builder, parent, _, _ = _build_two_body_articulation(is_kinematic_parent=True)
         model = builder.finalize(device=self.default_device)
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, config=SolverKamino.Config())
         state_in = model.state()
         state_out = model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
@@ -443,7 +437,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
         """Non-zero body_qd on a kinematic root does not advance its pose across a step."""
         builder, parent, _, _ = _build_two_body_articulation(is_kinematic_parent=True)
         model = builder.finalize(device=self.default_device)
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, config=SolverKamino.Config())
         state_in = model.state()
         state_out = model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
@@ -464,7 +458,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
         joint = builder.add_joint_fixed(parent=-1, child=body)
         builder.add_articulation([joint])
         model = builder.finalize(device=self.default_device)
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, config=SolverKamino.Config())
         state_in = model.state()
         state_out = model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
@@ -490,7 +484,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
         for j in joints:
             builder.add_articulation([j])
         model = builder.finalize(device=self.default_device)
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, config=SolverKamino.Config())
         state_in = model.state()
         state_out = model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
@@ -504,7 +498,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
         builder, parent, child, _ = _build_two_body_articulation(add_fixed_root=False)
         model = builder.finalize(device=self.default_device)
         view = _mark_proxy(model, [parent, child])
-        solver = SolverKamino(view, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(view, config=SolverKamino.Config())
         kamino_model = solver._model_kamino
         np.testing.assert_array_equal(kamino_model.bodies.inv_m_i.numpy(), model.body_inv_mass.numpy())
         np.testing.assert_array_equal(kamino_model.bodies.is_immovable.numpy(), [0, 0])
@@ -541,7 +535,6 @@ class TestKaminoBodyFlags(NewtonTestCase):
                         bodies[owner].append(body)
                 model = builder.finalize(device=self.default_device)
                 joint_child = model.joint_child.numpy()
-                config.use_collision_detector = False
                 config.use_fk_solver = False
                 solver = SolverCoupledProxy(
                     model=model,
@@ -600,7 +593,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
         inv_inertia_before = model.body_inv_inertia.numpy().copy()
         flags_before = model.body_flags.numpy().copy()
 
-        solver = SolverKamino(model, config=SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, config=SolverKamino.Config())
         state_in = model.state()
         state_out = model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)

@@ -1039,15 +1039,12 @@ class TestSensorContactKamino(unittest.TestCase):
         basics.build_box_on_plane(builder=builder)
         model = builder.finalize(skip_validation_joints=True)
 
-        # Use Kamino's internal detector and export to the Newton contacts buffer.
+        # Detect with a solver-owned pipeline and export to its contacts buffer.
         config = SolverKamino.Config.from_model(model)
-        config.use_collision_detector = True
-        config.collision_detector.max_contacts = 200
-        solver = SolverKamino(model=model, config=config)
+        solver = SolverKamino(model=model, config=config, collision_pipeline=newton.CollisionPipeline(model))
 
         sensor = SensorContact(model, sensing_bodies=["box"])
-        pipeline = newton.CollisionPipeline(model)
-        contacts = pipeline.contacts()
+        contacts = solver.contacts
         allocated = solver.observables(contacts=contacts, kinds=sensor.solver_observable_kinds)
         observables = allocated.select(sensor.solver_observable_kinds)
         self.assertIsNotNone(observables.contact_f)
@@ -1060,7 +1057,7 @@ class TestSensorContactKamino(unittest.TestCase):
 
         # Settle the box on the plane.
         for _ in range(120):
-            solver.step(state_in, state_out, control, contacts, sim_dt, observables=observables)
+            solver.step(state_in, state_out, control, None, sim_dt, observables=observables)
             state_in, state_out = state_out, state_in
 
         # Average over a few steps for stability.
@@ -1068,7 +1065,7 @@ class TestSensorContactKamino(unittest.TestCase):
         sensor_acc = np.zeros((1, 3))
         agg_acc = np.zeros((1, 3))
         for _ in range(avg_steps):
-            solver.step(state_in, state_out, control, contacts, sim_dt, observables=observables)
+            solver.step(state_in, state_out, control, None, sim_dt, observables=observables)
             state_in, state_out = state_out, state_in
             sensor.update(state_out, contacts, observables=observables)
             aggregation.compute(skip_if_no_contacts=False)

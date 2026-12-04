@@ -19,7 +19,7 @@ supporting both a Z-up and X-up convention.
 
 - The :class:`ContactsKamino` container which provides a high-level interface to
   manage contact data, including allocations, access, and common operations,
-  and fundamentally serves as the primary output of collision detectors
+  and fundamentally serves as the Kamino-side copy of Newton contacts
   as well as a cache of contact data to warm-start physics solvers.
 """
 
@@ -53,9 +53,6 @@ logger = logging.getLogger(__name__)
 ###
 
 __all__ = [
-    "DEFAULT_GEOM_PAIR_CONTACT_GAP",
-    "DEFAULT_GEOM_PAIR_MAX_CONTACTS",
-    "DEFAULT_TRIANGLE_MAX_PAIRS",
     "DEFAULT_WORLD_MAX_CONTACTS",
     "ContactMode",
     "ContactsKamino",
@@ -64,6 +61,7 @@ __all__ = [
     "convert_contacts_newton_to_kamino",
     "make_contact_frame_xnorm",
     "make_contact_frame_znorm",
+    "rebase_contacts_newton",
 ]
 
 
@@ -83,30 +81,6 @@ DEFAULT_WORLD_MAX_CONTACTS: int = 128
 The global default for maximum number of contacts per world.
 Used when allocating contact data without a specified capacity.
 Set to `128`.
-"""
-
-DEFAULT_GEOM_PAIR_MAX_CONTACTS: int = 12
-"""
-The global default for maximum number of contacts per geom-pair.
-Used when allocating contact data without a specified capacity.
-Ignored for mesh-based collisions.
-Set to `12` (with box-box collisions being a prototypical case).
-"""
-
-DEFAULT_TRIANGLE_MAX_PAIRS: int = 1_000_000
-"""
-The global default for maximum number of triangle pairs to consider in the narrow-phase.
-Used only when the model contains triangle meshes or heightfields.
-Defaults to `1_000_000`.
-"""
-
-DEFAULT_GEOM_PAIR_CONTACT_GAP: float = 1e-5
-"""
-The global default for the per-geometry detection gap [m].
-Applied as a floor to each per-geometry gap value during pipeline
-initialization so that every geometry has at least this detection
-threshold.
-Set to `1e-5`.
 """
 
 UNREACHABLE_CONTACT_SPEED_SCALE: float = 2.0
@@ -209,7 +183,7 @@ class ContactsKaminoData:
     """
     An SoA-based container to hold time-varying contact data of a set of contact elements.
 
-    This container is intended as the final output of collision detectors and as input to solvers.
+    This container is intended as the output of contact conversion and as input to solvers.
     """
 
     @staticmethod
@@ -535,7 +509,7 @@ class ContactsKamino:
     Provides a high-level interface to manage contact data,
     including allocations, access, and common operations.
 
-    This container provides the primary output of collision detectors
+    This container holds the contacts converted from Newton
     as well as a cache of contact data to warm-start physics solvers.
     """
 
@@ -1316,6 +1290,8 @@ def _convert_active_contacts_kamino_to_newton(
     newton_margin1: wp.array[wp.float32],
     newton_point0: wp.array[wp.vec3f],
     newton_point1: wp.array[wp.vec3f],
+    newton_offset0: wp.array[wp.vec3f],
+    newton_offset1: wp.array[wp.vec3f],
     newton_normal: wp.array[wp.vec3f],
     newton_force: wp.array[wp.spatial_vectorf],
 ):
@@ -1378,6 +1354,9 @@ def _convert_active_contacts_kamino_to_newton(
     newton_normal[cid_out] = wp.vec3f(gapfunc[0], gapfunc[1], gapfunc[2])
     newton_point0[cid_out] = wp.transform_point(X_inv_0, r_0)
     newton_point1[cid_out] = wp.transform_point(X_inv_1, r_1)
+    # NOTE: Kamino positions are already surface points, so offsets must not be added to them.
+    newton_offset0[cid_out] = wp.vec3f(0.0)
+    newton_offset1[cid_out] = wp.vec3f(0.0)
     newton_margin0[cid_out] = margin_0
     newton_margin1[cid_out] = margin_1
 
@@ -1414,6 +1393,9 @@ def _convert_existing_contacts_kamino_to_newton(
     kamino_remap: wp.array[wp.int32],
     newton_shape0: wp.array[wp.int32],
     newton_point0: wp.array[wp.vec3f],
+    newton_offset0: wp.array[wp.vec3f],
+    newton_margin0: wp.array[wp.float32],
+    shape_margin: wp.array[wp.float32],
     shape_body: wp.array[wp.int32],
     body_com: wp.array[wp.vec3f],
     body_q: wp.array[wp.transformf],
@@ -1440,7 +1422,8 @@ def _convert_existing_contacts_kamino_to_newton(
       so ``f_world_on_body0 = +quat_rotate(frame, reaction)``.
 
     The torque is the moment of the linear force about Newton's body0 CoM,
-    using the body-local ``newton_point0[cid_out]`` transformed to world space.
+    using the surface point reconstructed from the body-local ``newton_point0[cid_out]``
+    and its offset, as in :func:`convert_contacts_newton_to_kamino`.
     """
     # Ensure that the remap array is provided for this kernel
     assert kamino_remap, "`kamino_remap` is required for existing contacts to be remapped"
@@ -1483,10 +1466,12 @@ def _convert_existing_contacts_kamino_to_newton(
 
     # Torque about Newton's body0 CoM is the moment arm from CoM to the contact
     # point on body0 crossed with the linear force. Use Newton's preserved
-    # body-local ``point0`` to obtain the contact point on body0 in world space.
+    # body-local ``point0`` and offset to obtain the surface point on body0 in world space.
     if body_0_n >= 0:
         X_0 = body_q[body_0_n]
-        r_pt_world = wp.transform_point(X_0, newton_point0[cid_out])
+        margin_0 = newton_margin0[cid_out]
+        offset_scale0 = safe_div(margin_0 - shape_margin[shape_0_n], margin_0)
+        r_pt_world = contact_surface_point(X_0, newton_point0[cid_out], newton_offset0[cid_out] * offset_scale0)
         r_com_world = wp.transform_point(X_0, body_com[body_0_n])
         dr = r_pt_world - r_com_world
     else:
@@ -1495,6 +1480,39 @@ def _convert_existing_contacts_kamino_to_newton(
 
     # Store the converted contact data in the Newton format
     newton_force[cid_out] = wp.spatial_vector(f_0_world, tau_0_world)
+
+
+@wp.kernel
+def _rebase_newton_contacts(
+    # Inputs:
+    contact_count: wp.array[wp.int32],
+    shape0: wp.array[wp.int32],
+    shape1: wp.array[wp.int32],
+    shape_body: wp.array[wp.int32],
+    body_q_from: wp.array[wp.transformf],
+    body_q_to: wp.array[wp.transformf],
+    # Outputs:
+    point0: wp.array[wp.vec3f],
+    point1: wp.array[wp.vec3f],
+    offset0: wp.array[wp.vec3f],
+    offset1: wp.array[wp.vec3f],
+):
+    """Re-expresses body-local contact witnesses from the ``body_q_from`` body frames in the ``body_q_to`` frames."""
+    cid = wp.tid()
+    if cid >= contact_count[0]:
+        return
+
+    # Keep each witness's world position and offset direction fixed
+    body_0 = shape_body[shape0[cid]]
+    if body_0 >= 0:
+        X_0 = wp.transform_inverse(body_q_to[body_0]) * body_q_from[body_0]
+        point0[cid] = wp.transform_point(X_0, point0[cid])
+        offset0[cid] = wp.transform_vector(X_0, offset0[cid])
+    body_1 = shape_body[shape1[cid]]
+    if body_1 >= 0:
+        X_1 = wp.transform_inverse(body_q_to[body_1]) * body_q_from[body_1]
+        point1[cid] = wp.transform_point(X_1, point1[cid])
+        offset1[cid] = wp.transform_vector(X_1, offset1[cid])
 
 
 ###
@@ -1864,6 +1882,8 @@ def convert_contacts_kamino_to_newton(
                 contacts_out.rigid_contact_margin1,
                 contacts_out.rigid_contact_point0,
                 contacts_out.rigid_contact_point1,
+                contacts_out.rigid_contact_offset0,
+                contacts_out.rigid_contact_offset1,
                 contacts_out.rigid_contact_normal,
                 contacts_out_force,
             ],
@@ -1907,6 +1927,9 @@ def convert_contacts_kamino_to_newton(
                 contacts_in.remap,
                 contacts_out.rigid_contact_shape0,
                 contacts_out.rigid_contact_point0,
+                contacts_out.rigid_contact_offset0,
+                contacts_out.rigid_contact_margin0,
+                model.shape_margin,
                 model.shape_body,
                 model.body_com,
                 state.body_q,
@@ -1914,3 +1937,45 @@ def convert_contacts_kamino_to_newton(
             outputs=[contacts_out_force],
             device=model.device,
         )
+
+
+def rebase_contacts_newton(
+    model: Model,
+    contacts: Contacts,
+    body_q_from: wp.array[wp.transformf],
+    body_q_to: wp.array[wp.transformf],
+) -> None:
+    """
+    Re-expresses the body-local witnesses of Newton contacts in other body frames.
+
+    Each contact keeps the world-space position of its witness points and the world-space
+    direction of its offsets, but expresses them in the ``body_q_to`` frames instead of
+    the ``body_q_from`` frames in which they were detected.
+
+    Args:
+        model: The model providing ``shape_body``.
+        contacts: The Newton contacts to update in place.
+        body_q_from: Body poses at which the contacts were detected.
+        body_q_to: Body poses in which to express the contacts.
+    """
+    if contacts.rigid_contact_max == 0:
+        return
+    wp.launch(
+        kernel=_rebase_newton_contacts,
+        dim=contacts.rigid_contact_max,
+        inputs=[
+            contacts.rigid_contact_count,
+            contacts.rigid_contact_shape0,
+            contacts.rigid_contact_shape1,
+            model.shape_body,
+            body_q_from,
+            body_q_to,
+        ],
+        outputs=[
+            contacts.rigid_contact_point0,
+            contacts.rigid_contact_point1,
+            contacts.rigid_contact_offset0,
+            contacts.rigid_contact_offset1,
+        ],
+        device=model.device,
+    )
