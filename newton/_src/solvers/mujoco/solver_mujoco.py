@@ -102,6 +102,7 @@ from .kernels import (
     eval_mujoco_coupling_effective_mass_block_kernel,
     eval_mujoco_coupling_effective_mass_kernel,
     eval_mujoco_coupling_gravity_acceleration_kernel,
+    eval_standalone_root_ref_poses,
     frictionloss_force_from_efc_kernel,
     hinge_connect_anchor,
     mass_matrix_diagonal_kernel,
@@ -7916,6 +7917,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         joints_dynamic_roots = joints_roots[joint_type[joints_roots] != JointType.FIXED].astype(np.int32)
         # Every other unassigned joint closes a loop.
         joints_loop = selected_joints[~is_tree & unassigned].astype(np.int32)
+        # Reuse the template classification for every replicated world, while
+        # retaining global roots once.
+        if separate_worlds:
+            global_roots = joints_roots[joint_world[joints_roots] < 0]
+            template_joints = np.flatnonzero(joint_world == first_world)
+            root_slots = np.flatnonzero(np.isin(template_joints, joints_roots))
+            roots = np.concatenate(
+                [global_roots]
+                + [np.flatnonzero(joint_world == world)[root_slots] for world in range(model.world_count)]
+            )
+        else:
+            roots = joints_roots
+        self._standalone_roots = wp.array(roots, dtype=wp.int32, device=model.device)
 
         # MuJoCo reads a zero force range as unset and rejects a limited one, so an actuated ball
         # joint cannot express a zero effort limit. Only position and velocity targets create MuJoCo
@@ -11237,6 +11251,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ref_qd: wp.array | None = None,
         ref_body_q: wp.array | None = None,
         ref_body_qd: wp.array | None = None,
+        standalone_roots: wp.array | None = None,
     ) -> wp.array:
         """Compute body transforms at the reference joint configuration.
 
@@ -11256,7 +11271,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if ref_qd is None:
             ref_qd = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
         if ref_body_q is None:
-            ref_body_q = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
+            ref_body_q = wp.clone(model.body_q)
+        else:
+            # FK does not visit standalone bodies, including on notify calls.
+            wp.copy(ref_body_q, model.body_q)
         if ref_body_qd is None:
             ref_body_qd = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
 
@@ -11264,6 +11282,26 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ref_state.body_q = ref_body_q
         ref_state.body_qd = ref_body_qd
         eval_fk(model, ref_q, ref_qd, ref_state)
+        if standalone_roots is not None and len(standalone_roots):
+            wp.launch(
+                eval_standalone_root_ref_poses,
+                dim=len(standalone_roots),
+                inputs=[
+                    standalone_roots,
+                    model.joint_type,
+                    model.joint_child,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    model.joint_axis,
+                    model.joint_X_p,
+                    model.joint_X_c,
+                    ref_q,
+                    ref_qd,
+                ],
+                outputs=[ref_body_q],
+                device=model.device,
+            )
         return ref_body_q
 
     def _notify_connect_constraints_changed(
@@ -11294,6 +11332,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_ref_qd,
                 self._notify_ref_body_q,
                 self._notify_ref_body_qd,
+                self._standalone_roots,
             )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,
