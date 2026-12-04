@@ -463,8 +463,8 @@ class ImGuiBackend:
         fonts = self.io.fonts
         if not fonts.fonts:
             # add_font_default() makes the same choice, but asserts when the DPI changes it within the first frames.
-            scale = self.imgui.get_style().font_scale_dpi * self.io.display_framebuffer_scale.x
-            (fonts.add_font_default_vector if 13.0 * scale >= 15.0 else fonts.add_font_default_bitmap)()
+            use_vector = self.imgui.internal.im_font_atlas_heuristic_should_use_default_vector_font(fonts)
+            (fonts.add_font_default_vector if use_vector else fonts.add_font_default_bitmap)()
         self.imgui.new_frame()
         self._frame_recovery_state = self.imgui.internal.ErrorRecoveryState()
         self.imgui.internal.error_recovery_store_state(self._frame_recovery_state)
