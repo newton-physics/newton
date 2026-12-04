@@ -139,8 +139,11 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        guarantee for every model. See
        :ref:`mujoco-determinism` for configuration and downstream limits.
    * - :class:`~solvers.SolverStyle3D`
-     - No
-     - Accumulates cloth and contact forces with floating-point atomics.
+     - Yes
+     - Pass ``deterministic=warp.DeterministicMode.RUN_TO_RUN`` to enable Warp's
+       deterministic atomic accumulation for cloth and contact forces. The
+       collision narrow-phase uses a fixed record bound and can require
+       substantially more memory and graph replay time.
    * - :class:`~solvers.SolverImplicitMPM`
      - No
      - Has no ``deterministic`` option. In our measurements the default PIC
