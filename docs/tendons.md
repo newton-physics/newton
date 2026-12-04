@@ -40,7 +40,7 @@ current world. Body-attached guides retain body-local offsets and axes.
 When using `add_world` or `replicate`, author world-attached routes in the source
 builder. Adding them afterward does not infer ownership from a copied body's
 world: outside a world context, new world-attached guides belong to world `-1`.
-Routes are open and do not implicitly form loops. Internal anchors are allowed;
+Routes are open and must start and end with an `ANCHOR` (the default guide type). Internal anchors are allowed;
 they prevent material transfer between their incoming and outgoing spans.
 
 ```python
