@@ -1,14 +1,12 @@
 # Temporary diagnostic for test_workspace_scene_capture_fills_frame on macOS.
-# Lives only on a fork branch; not for merging.
+# Lives only on a throwaway branch; not for merging.
 name: diag-docked-capture
 permissions:
   contents: read
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - adenzler/diag-docked-capture
+  pull_request:
 
 jobs:
   # The CI command on a cold kernel cache, where the test fails about every second run.
