@@ -67,13 +67,19 @@ def _quat_rotate_normalized_kernel(
     rotated_inv[i] = quat_rotate_inv_normalized(q[i], v[i])
 
 
-def _expected_positive_limit_solref(ke: float, kd: float, factor: float) -> np.ndarray:
-    direct_stiffness = max(float(ke) * float(factor), FLOAT64_EPS)
-    direct_damping = max(float(kd) * float(factor), FLOAT64_EPS)
-    return np.array(
-        [2.0 / direct_damping, direct_damping / (2.0 * math.sqrt(direct_stiffness))],
-        dtype=np.float64,
-    )
+def _expected_positive_limit_solref(
+    ke: float, kd: float, invweight: float, dmax: float, dt: float | None = None
+) -> np.ndarray:
+    """Return the expected force-space limit ``solref``, ``refsafe``-capped when ``dt`` is given."""
+    if invweight <= 0.0 or dmax >= 1.0:
+        invweight, dmax = 1.0, 0.0
+    dampratio = float(kd) * math.sqrt(invweight / float(ke)) / 2.0
+    critical_timeconst = 1.0 / math.sqrt(float(ke) * invweight * (1.0 - dmax))
+    timeconst = critical_timeconst / dampratio
+    if dt is not None and dampratio > 1.0:
+        timeconst = min(max(timeconst, 2.0 * dt), critical_timeconst)
+        dampratio = critical_timeconst / timeconst
+    return np.array([timeconst, dampratio], dtype=np.float64)
 
 
 @requires(*MUJOCO_MODULES)
@@ -1702,8 +1708,7 @@ class TestMuJoCoSolverJointProperties(unittest.TestCase):
                 dof_adr = int(jnt_dofadr[mjc_idx])
                 invw = float(solver.mjw_model.dof_invweight0.numpy()[world_idx, dof_adr])
                 dmax = float(solver.mjw_model.jnt_solimp.numpy()[world_idx, mjc_idx][1])
-                factor = invw * (1.0 - dmax) if invw > 0.0 and dmax < 1.0 else 1.0
-                return _expected_positive_limit_solref(ke, kd, factor)
+                return _expected_positive_limit_solref(ke, kd, invw, dmax)
 
             for world_idx in range(self.model.world_count):
                 for _i, (mjc_idx, newton_dof_idx) in enumerate(
@@ -13893,14 +13898,10 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
     """Regression tests for joint-limit solref calibration.
 
     Newton users set ``ModelBuilder.add_joint_revolute`` ``limit_ke`` /
-    ``limit_kd`` as *force-space* stiffness/damping (N·m/rad). MuJoCo's
-    limit-constraint solver, however, applies effective stiffness
-    ``k_eff = k / (invweight * (1 - dmax))``. Unless the Newton→MuJoCo
-    ``jnt_solref`` conversion pre-multiplies the direct stiffness/damping
-    pair by ``dof_invweight0 * (1 - dmax)`` before converting to MuJoCo's
-    positive ``(timeconst, dampratio)`` convention, the simulated stiffness
-    ends up scaled by the DOF inertia instead of matching the configured
-    force-space limit response.
+    ``limit_kd`` as *force-space* stiffness/damping (N·m/rad). The
+    Newton→MuJoCo ``jnt_solref`` conversion uses ``dof_invweight0`` and
+    ``dmax`` so the limit matches the static stiffness ``ke`` and the damping
+    ratio ``kd / (2 * sqrt(ke * m))``.
 
     The analogous scaling for ``shape_material_ke``/``kd`` on
     ``geom_solref`` is **not** applied, because MuJoCo mixes contact
@@ -13944,6 +13945,13 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                     return getattr(solver.mjw_model, name).numpy()[0]
 
                 np.testing.assert_allclose(solver.mj_model.tendon_solref_lim[0], [-100.0, -20.0])
+                # Native gains read back as force gains reproduce the native response.
+                attrs.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+                solver.notify_model_changed(ModelFlags.TENDON_PROPERTIES)
+                timeconst, dampratio = tendon_parameter("tendon_solref_lim")[0]
+                np.testing.assert_allclose(
+                    [1.0 / (timeconst * dampratio) ** 2, 2.0 / timeconst], [100.0, 20.0], rtol=1e-5
+                )
                 attrs.tendon_limit_ke.fill_(100.0)
                 attrs.tendon_limit_kd.fill_(20.0)
                 attrs.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
@@ -14112,11 +14120,10 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                                 expected_range = [-np.inf, np.inf]
                                 expected_solref = raw_solref[world]
                             else:
-                                factor = invweight[world] * (1.0 - dmax[world])
                                 expected_solref = (
-                                    _expected_positive_limit_solref(ke[world], kd[world], factor)
+                                    _expected_positive_limit_solref(ke[world], kd[world], invweight[world], dmax[world])
                                     if kd[world] > 0.0
-                                    else [-ke[world] * factor, 0.0]
+                                    else [-ke[world] * invweight[world] * (1.0 - dmax[world]), 0.0]
                                 )
                             np.testing.assert_allclose(solref[world], expected_solref, rtol=1.0e-5)
                             np.testing.assert_allclose(ranges[world], expected_range)
@@ -14140,10 +14147,134 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                 else:
                     model.mujoco.tendon_solimp_limit.assign(np.array([[0.95, 1.0, 0.001, 0.5, 2.0]], dtype=np.float32))
                     solver.notify_model_changed(ModelFlags.TENDON_PROPERTIES)
-                expected = _expected_positive_limit_solref(100.0, kd, 1.0) if kd else [-100.0, 0.0]
+                expected = _expected_positive_limit_solref(100.0, kd, 0.0, 0.0) if kd else [-100.0, 0.0]
                 if use_cpu:
                     np.testing.assert_allclose(solver.mj_model.tendon_solref_lim[0], expected, rtol=1.0e-5)
                 np.testing.assert_allclose(solver.mjw_model.tendon_solref_lim.numpy()[0, 0], expected, rtol=1.0e-5)
+
+    @staticmethod
+    def _build_joint_and_tendon_limits(ke: float, kds: tuple[float, ...], inertia: float = 0.5):
+        """Build one revolute joint limit and one slider tendon limit per damping value, all with upper limit 1."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(builder)
+        for kd in kds:
+            link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia))
+            joint = builder.add_joint_revolute(
+                parent=-1, child=link, axis=(0.0, 1.0, 0.0), limit_lower=-1.0, limit_upper=1.0, limit_ke=ke, limit_kd=kd
+            )
+            builder.add_articulation([joint])
+        bodies = "".join(
+            f'<body name="b{i}"><joint name="s{i}" type="slide" axis="1 0 0" limited="false"/>'
+            f'<geom type="sphere" size="0.05" mass="{inertia}" contype="0" conaffinity="0"/></body>'
+            for i in range(len(kds))
+        )
+        tendons = "".join(
+            f'<fixed limited="true" range="-1 1"><joint joint="s{i}" coef="1"/></fixed>' for i in range(len(kds))
+        )
+        builder.add_mjcf(f"<mujoco><worldbody>{bodies}</worldbody><tendon>{tendons}</tendon></mujoco>")
+        model = builder.finalize()
+        model.mujoco.tendon_limit_ke.fill_(ke)
+        model.mujoco.tendon_limit_kd.assign(np.array(kds, dtype=np.float32))
+        model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+        return model
+
+    @requires(*MUJOCO_MODULES)
+    def test_limit_motion_retains_force_space_damping_ratio(self):
+        """Recover the requested damping ratio from joint- and tendon-limit motion past the ``solimp`` width."""
+        ke, inertia, dt, violation = 1.0e4, 0.5, 1.0e-3, 5.0e-3
+        ratios = np.array([0.3, 1.1])
+        kds = tuple(ratios * 2.0 * math.sqrt(ke * inertia))
+        for use_cpu in (False, True):
+            with self.subTest(use_cpu=use_cpu):
+                model = self._build_joint_and_tendon_limits(ke, kds, inertia)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu, disable_contacts=True)
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                state_in.joint_q.fill_(1.0 + violation)
+                state_in.joint_qd.fill_(0.1 * violation * math.sqrt(ke / inertia))
+                newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+                control.joint_f.fill_(ke * violation)
+                q, qd = [], []
+                for _ in range(500):
+                    solver.step(state_in, state_out, control, None, dt)
+                    state_in, state_out = state_out, state_in
+                    q.append(state_in.joint_q.numpy())
+                    qd.append(state_in.joint_qd.numpy())
+                q, qd = np.array(q) - 1.0, np.array(qd)
+                self.assertTrue((q > 1.0e-3).all(), "Every limit must stay violated past the solimp width")
+                acceleration = (qd[2:] - qd[:-2]) / (2.0 * dt)
+                fitted = []
+                for dof in range(q.shape[1]):
+                    # Limit motion obeys a = f - omega_squared * x - beta * v.
+                    omega_squared, beta, _ = np.linalg.lstsq(
+                        np.column_stack((-q[1:-1, dof], -qd[1:-1, dof], np.ones(len(acceleration)))),
+                        acceleration[:, dof],
+                        rcond=None,
+                    )[0]
+                    fitted.append(beta / (2.0 * math.sqrt(omega_squared)))
+                # DOFs are the revolute joints followed by the tendon sliders.
+                np.testing.assert_allclose(fitted, np.tile(ratios, 2), rtol=0.05)
+
+    @requires(*MUJOCO_MODULES)
+    def test_overdamped_limit_keeps_stiffness_at_step_refsafe_floor(self):
+        """Cap overdamped limit damping at ``2 * dt`` of the step size without publishing pending edits."""
+        ke, inertia, dt = 1.0e4, 0.5, 1.0e-3
+        kd = 20.0 * 2.0 * math.sqrt(ke * inertia)
+        critical_timeconst = math.sqrt(inertia / (ke * 0.05))
+        for use_cpu in (False, True):
+            with self.subTest(use_cpu=use_cpu):
+                model = self._build_joint_and_tendon_limits(ke, (kd,), inertia)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu, disable_contacts=True)
+
+                def assert_capped(step_dt, solver=solver):
+                    if solver.use_mujoco_cpu:
+                        solref = np.array([solver.mj_model.jnt_solref[0], solver.mj_model.tendon_solref_lim[0]])
+                    else:
+                        solref = np.array(
+                            [
+                                solver.mjw_model.jnt_solref.numpy()[0, 0],
+                                solver.mjw_model.tendon_solref_lim.numpy()[0, 0],
+                            ]
+                        )
+                    np.testing.assert_allclose(solref[:, 0], 2.0 * step_dt, rtol=1.0e-5)
+                    np.testing.assert_allclose(solref[:, 0] * solref[:, 1], critical_timeconst, rtol=1.0e-4)
+
+                assert_capped(solver.mj_model.opt.timestep)
+                # Unpublished gain edits must not leak into the timestep refresh.
+                model.joint_limit_ke.fill_(2.0 * ke)
+                model.mujoco.tendon_limit_ke.fill_(2.0 * ke)
+                solver.step(model.state(), model.state(), model.control(), None, dt)
+                assert_capped(dt)
+
+    @requires(*MUJOCO_MODULES)
+    def test_limit_refsafe_cap_follows_graph_replay_step_size(self):
+        """Graph replays and eager steps with different step sizes each apply their own limit cap."""
+        if wp.get_cuda_device_count() == 0:
+            self.skipTest("CUDA graph capture requires a CUDA device")
+        device = wp.get_cuda_device(0)
+        if not wp.is_mempool_enabled(device):
+            self.skipTest("CUDA graph capture requires the CUDA mempool allocator")
+        ke, inertia = 1.0e4, 0.5
+        kd = 20.0 * 2.0 * math.sqrt(ke * inertia)
+        with wp.ScopedDevice(device):
+            model = self._build_joint_and_tendon_limits(ke, (kd,), inertia)
+            solver = SolverMuJoCo(model, disable_contacts=True)
+            state_in, state_out, control = model.state(), model.state(), model.control()
+
+            def timeconsts():
+                return np.array(
+                    [solver.mjw_model.jnt_solref.numpy()[0, 0, 0], solver.mjw_model.tendon_solref_lim.numpy()[0, 0, 0]]
+                )
+
+            solver.step(state_in, state_out, control, None, 1.0e-3)
+            with wp.ScopedCapture(device=device) as capture:
+                for _ in range(2):
+                    solver.step(state_in, state_out, control, None, 1.0e-3)
+            solver.step(state_in, state_out, control, None, 1.5e-3)
+            np.testing.assert_allclose(timeconsts(), 3.0e-3, rtol=1.0e-5)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(timeconsts(), 2.0e-3, rtol=1.0e-5)
+            solver.step(state_in, state_out, control, None, 1.5e-3)
+            np.testing.assert_allclose(timeconsts(), 3.0e-3, rtol=1.0e-5)
 
     def _build_pendulum_model(
         self,
@@ -14216,8 +14347,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
 
         dof_invweight0 = float(solver.mj_model.dof_invweight0[0])
         dmax = float(solver.mj_model.jnt_solimp[0, 1])
-        factor = dof_invweight0 * (1.0 - dmax) if dof_invweight0 > 0.0 and dmax < 1.0 else 1.0
-        return _expected_positive_limit_solref(ke, kd, factor)
+        return _expected_positive_limit_solref(ke, kd, dof_invweight0, dmax)
 
     @requires(*MUJOCO_MODULES)
     def test_cpu_and_warp_joint_limit_solref_cases_match(self):
@@ -14301,10 +14431,10 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_joint_limit_solref_uses_dof_invweight0(self):
-        """``jnt_solref`` must use gains scaled by ``dof_invweight0 * (1 - dmax)``."""
+        """``jnt_solref`` must use ``dof_invweight0`` and ``dmax``."""
         ke = 10000.0
         kd = 100.0
-        # Use inertia = 0.5 so ``dof_invweight0 = 1/0.5 = 2`` and factor = 2 * 0.05 = 0.1,
+        # Use inertia = 0.5 so ``dof_invweight0 = 1/0.5 = 2`` and the stiffness scale is 2 * 0.05 = 0.1,
         # which is far enough from 1.0 that the test distinguishes fixed from buggy behavior.
         model = self._build_pendulum_model(mass=2.0, ke=ke, kd=kd, inertia=0.5)
 
@@ -14313,10 +14443,9 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
         dof_invweight0 = float(solver.mjw_model.dof_invweight0.numpy()[0, 0])
         solimp = solver.mjw_model.jnt_solimp.numpy()[0, 0]
         dmax = float(solimp[1])
-        factor = dof_invweight0 * (1.0 - dmax)
 
         actual_solref = solver.mjw_model.jnt_solref.numpy()[0, 0]
-        expected_solref = _expected_positive_limit_solref(ke, kd, factor)
+        expected_solref = _expected_positive_limit_solref(ke, kd, dof_invweight0, dmax)
         rel_tol = 1e-4
         self.assertAlmostEqual(float(actual_solref[0]), expected_solref[0], delta=abs(expected_solref[0]) * rel_tol)
         self.assertAlmostEqual(float(actual_solref[1]), expected_solref[1], delta=abs(expected_solref[1]) * rel_tol)
@@ -14341,14 +14470,13 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
         dof_invweight0 = float(solver.mjw_model.dof_invweight0.numpy()[0, 0])
         solimp = solver.mjw_model.jnt_solimp.numpy()[0, 0]
         dmax = float(solimp[1])
-        factor = dof_invweight0 * (1.0 - dmax)
 
         actual_solref = solver.mjw_model.jnt_solref.numpy()[0, 0]
         # ``actual_solref`` is stored in float32 on the GPU while ``expected_*``
         # is computed in float64 on the host. Use a relative tolerance so the
         # assertion passes for float32 round-off on multi-thousand-scale values
         # while still rejecting the buggy 10x-too-stiff solref.
-        expected_solref = _expected_positive_limit_solref(ke, kd, factor)
+        expected_solref = _expected_positive_limit_solref(ke, kd, dof_invweight0, dmax)
         rel_tol = 1e-4
         self.assertAlmostEqual(float(actual_solref[0]), expected_solref[0], delta=abs(expected_solref[0]) * rel_tol)
         self.assertAlmostEqual(float(actual_solref[1]), expected_solref[1], delta=abs(expected_solref[1]) * rel_tol)
@@ -14396,8 +14524,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                 )
                 dof_invweight0 = float(solver.mjw_model.dof_invweight0.numpy()[0, 0])
                 dmax = float(solver.mjw_model.jnt_solimp.numpy()[0, 0][1])
-                factor = dof_invweight0 * (1.0 - dmax) if dof_invweight0 > 0.0 and dmax < 1.0 else 1.0
-                expected_solref = _expected_positive_limit_solref(4321.0, 76.0, factor)
+                expected_solref = _expected_positive_limit_solref(4321.0, 76.0, dof_invweight0, dmax)
                 actual_solref = np.array(solver.mjw_model.jnt_solref.numpy()[0, 0], dtype=np.float64)
 
                 np.testing.assert_allclose(actual_solref, expected_solref, rtol=1e-5, atol=1e-6)
@@ -14425,8 +14552,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                 self.assertEqual(int(model.mujoco.solreflimit_mode.numpy()[0]), SOLREF_MODE_FORCE_SPACE)
                 dof_invweight0 = float(solver.mjw_model.dof_invweight0.numpy()[0, 0])
                 dmax = float(solver.mjw_model.jnt_solimp.numpy()[0, 0][1])
-                factor = dof_invweight0 * (1.0 - dmax) if dof_invweight0 > 0.0 and dmax < 1.0 else 1.0
-                expected_solref = _expected_positive_limit_solref(ke[0], kd[0], factor)
+                expected_solref = _expected_positive_limit_solref(ke[0], kd[0], dof_invweight0, dmax)
                 actual_solref = np.array(solver.mjw_model.jnt_solref.numpy()[0, 0], dtype=np.float64)
 
                 np.testing.assert_allclose(actual_solref, expected_solref, rtol=1e-5, atol=1e-6)
@@ -14451,8 +14577,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
 
         dof_invweight0 = float(solver.mjw_model.dof_invweight0.numpy()[0, 0])
         dmax = float(solver.mjw_model.jnt_solimp.numpy()[0, 0][1])
-        factor = dof_invweight0 * (1.0 - dmax) if dof_invweight0 > 0.0 and dmax < 1.0 else 1.0
-        expected_solref = _expected_positive_limit_solref(initial_ke[0], initial_kd[0], factor)
+        expected_solref = _expected_positive_limit_solref(initial_ke[0], initial_kd[0], dof_invweight0, dmax)
         actual_solref = np.array(solver.mjw_model.jnt_solref.numpy()[0, 0], dtype=np.float64)
 
         np.testing.assert_allclose(actual_solref, expected_solref, rtol=1e-5, atol=1e-6)
@@ -14567,8 +14692,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
 
             dof_invweight0 = float(solver.mj_model.dof_invweight0[0])
             dmax = float(solver.mj_model.jnt_solimp[0, 1])
-            factor = dof_invweight0 * (1.0 - dmax)
-            expected_solref = _expected_positive_limit_solref(ke, kd, factor)
+            expected_solref = _expected_positive_limit_solref(ke, kd, dof_invweight0, dmax)
 
             # Runtime ``MjModel`` still carries the derived solref so MuJoCo
             # produces the right force at this instant while retaining refsafety.
@@ -14672,8 +14796,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
         np.testing.assert_allclose(solver.mj_model.jnt_solimp[0], solimp[0], rtol=1e-6, atol=1e-6)
         dof_invweight0 = float(solver.mj_model.dof_invweight0[0])
         dmax = float(solimp[0, 1])
-        factor = dof_invweight0 * (1.0 - dmax)
-        expected_solref = _expected_positive_limit_solref(ke, kd, factor)
+        expected_solref = _expected_positive_limit_solref(ke, kd, dof_invweight0, dmax)
         np.testing.assert_allclose(solver.mj_model.jnt_solref[0], expected_solref, rtol=1e-6, atol=1e-6)
 
     @requires(*MUJOCO_MODULES)
@@ -14710,8 +14833,8 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
             dof_invweight0 = float(solver.mj_model.dof_invweight0[0])
             self.assertAlmostEqual(dof_invweight0, expected_invweight0, delta=1e-4)
             dmax = float(solver.mj_model.jnt_solimp[0, 1])
-            factor = dof_invweight0 * (1.0 - dmax)
-            expected_solref = _expected_positive_limit_solref(ke, kd, factor)
+            dt = solver.mj_model.opt.timestep
+            expected_solref = _expected_positive_limit_solref(ke, kd, dof_invweight0, dmax, dt)
             actual_solref = np.array(solver.mj_model.jnt_solref[0], dtype=np.float64)
             np.testing.assert_allclose(actual_solref, expected_solref, rtol=1e-6, atol=1e-6)
 
@@ -14739,10 +14862,10 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
         independent of the mass matrix — matching Newton's force-space ``ke``.
 
         For this pendulum (inertia=0.5, dof_invweight0=2, dmax=0.95, ke=50000,
-        kd=500) the factor is ``2 * 0.05 = 0.1``. MuJoCo's single-DOF constraint
+        kd=500) the stiffness scale is ``2 * 0.05 = 0.1``. MuJoCo's single-DOF constraint
         solver then yields a one-step response of about ``qd_after ≈ -0.5 rad/s``
         with the fix. Without the fix the stored stiffness is ``ke`` directly,
-        giving ``qd_after ≈ -5 rad/s`` — a 10x increase matching ``1 / factor``.
+        giving ``qd_after ≈ -5 rad/s`` — a 10x increase matching the inverse scale.
         The window below accepts the fix and rejects the 10x-too-stiff bug.
         """
         mass = 1.0
@@ -14770,7 +14893,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
         solver.step(state_0, state_1, control, None, dt)
 
         qd_after = float(state_1.joint_qd.numpy()[0])
-        # With the fix: qd_after ≈ -0.5 rad/s (stored stiffness ke*factor = 5000).
+        # With the fix: qd_after ≈ -0.5 rad/s (stored stiffness 0.1 * ke = 5000).
         # Without the fix: qd_after ≈ -5 rad/s (stored stiffness ke = 50000).
         self.assertLess(qd_after, -0.2)
         self.assertGreater(qd_after, -0.8)
@@ -14848,8 +14971,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                     dof_invweight0 = float(solver.mjw_model.dof_invweight0.numpy()[0, 0])
                     dmax = float(solver.mjw_model.jnt_solimp.numpy()[0, 0][1])
                     actual_solref = np.array(solver.mjw_model.jnt_solref.numpy()[0, 0], dtype=np.float64)
-                factor = dof_invweight0 * (1.0 - dmax) if dof_invweight0 > 0.0 and dmax < 1.0 else 1.0
-                expected_solref = _expected_positive_limit_solref(ke, kd, factor)
+                expected_solref = _expected_positive_limit_solref(ke, kd, dof_invweight0, dmax)
 
                 self.assertFalse(np.allclose(actual_solref, [0.03, 0.7]))
                 np.testing.assert_allclose(actual_solref, expected_solref, rtol=1e-5, atol=1e-6)
@@ -14920,8 +15042,7 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
             dof_idx = int(jnt_dofadr[mjc_jnt])
             invw = float(dof_invweight0[dof_idx])
             dmax = float(jnt_solimp[mjc_jnt][1])
-            factor = invw * (1.0 - dmax) if invw > 0.0 and dmax < 1.0 else 1.0
-            expected = _expected_positive_limit_solref(ke, kd, factor)
+            expected = _expected_positive_limit_solref(ke, kd, invw, dmax)
             np.testing.assert_allclose(
                 jnt_solref[mjc_jnt],
                 expected,
@@ -15118,9 +15239,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
     Tests use ``use_mujoco_contacts=False`` explicitly so the
     Newton-contacts kernel (where the override lives) runs. Physical sphere
     tests check normal penetration and damping. Parameter tests read
-    ``mjw_data.contact.solref`` back directly and compare to the
-    ``convert_solref`` conversion of ``(ke·factor, kd·factor)`` —
-    mirroring the joint-limit suite
+    ``mjw_data.contact.solref`` back directly and compare to
+    :meth:`_expected_force_space_solref` — mirroring the joint-limit suite
     pattern (:meth:`TestMuJoCoSolverInvweightScaledSolref
     .test_joint_limit_solref_uses_dof_invweight0`). ``use_mujoco_contacts
     =True`` and the MuJoCo CPU backend remain unsupported for
@@ -15133,16 +15253,18 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         mode = np.full(model.shape_count, SOLREF_MODE_FORCE_SPACE, dtype=np.int32)
         model.mujoco.solref_mode.assign(mode)
 
-    def _build_box_on_plane(self, *, mass: float, ke: float, kd: float):
+    def _build_box_on_plane(self, *, mass: float, ke: float, kd: float, mu: float = 1.0):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         SolverMuJoCo.register_custom_attributes(builder)
         builder.default_shape_cfg.ke = ke
         builder.default_shape_cfg.kd = kd
+        builder.default_shape_cfg.mu = mu
         builder.add_ground_plane()
         body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()), label="dyn")
         cfg = newton.ModelBuilder.ShapeConfig()
         cfg.ke = ke
         cfg.kd = kd
+        cfg.mu = mu
         cfg.density = mass / 0.008  # Box half-extents 0.1 → volume 0.008 m³.
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
         model = builder.finalize()
@@ -15170,6 +15292,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self.fail("No contacts generated; the box never settled onto the plane.")
 
     def _expected_force_space_solref(self, solver, contact_idx: int, *, ke: float, kd: float):
+        """Box tests use ``mu = 1``, ``condim = 3``, and ``impratio = 1``, so the pyramidal gain is ``1 - dmax``."""
         geom_pair = solver.mjw_data.contact.geom.numpy()[contact_idx]
         geom_a, geom_b = int(geom_pair[0]), int(geom_pair[1])
         geom_bodyid = solver.mjw_model.geom_bodyid.numpy()
@@ -15179,12 +15302,13 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         invw_b = float(body_invweight0[0, body_b, 0]) if body_b >= 0 else 0.0
         dmax = float(solver.mjw_data.contact.solimp.numpy()[contact_idx, 1])
         factor = (invw_a + invw_b) * (1.0 - dmax)
-        solref = convert_solref(max(ke * factor, FLOAT64_EPS), max(kd * factor, FLOAT64_EPS), 1.0, 1.0)
+        damping_factor = factor / math.sqrt(1.0 - dmax)
+        solref = convert_solref(max(ke * factor, FLOAT64_EPS), max(kd * damping_factor, FLOAT64_EPS), 1.0, 1.0)
         return float(solref[0]), float(solref[1])
 
     def test_force_space_contact_solref_uses_invweight0_and_dmax(self):
         """Per-contact ``solref`` must equal the ``convert_solref`` conversion of
-        ``(ke·factor, kd·factor)`` with ``factor = (invw_a + invw_b) * (1 - dmax)``."""
+        ``(ke·factor, kd·factor/sqrt(1 - dmax))`` with ``factor = (invw_a + invw_b) * (1 - dmax)``."""
         ke, kd, mass = 1.0e4, 100.0, 5.0
         model, _ = self._build_box_on_plane(mass=mass, ke=ke, kd=kd)
         solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
@@ -15198,6 +15322,39 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self.assertAlmostEqual(float(actual_solref[0]), expected_ref, delta=abs(expected_ref) * rel_tol)
         self.assertAlmostEqual(float(actual_solref[1]), expected_damp, delta=abs(expected_damp) * rel_tol)
 
+    def test_force_space_contact_damping_ignores_zero_stiffness(self):
+        """Zero stiffness must not change the damping time constant."""
+        timeconsts = []
+        for ke in (1.0e-12, 0.0):
+            model, _ = self._build_box_on_plane(mass=5.0, ke=ke, kd=100.0)
+            solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+            self._run_to_first_contact(model, solver)
+            timeconsts.append(float(solver.mjw_data.contact.solref.numpy()[0, 0]))
+        self.assertAlmostEqual(timeconsts[1] / timeconsts[0], 1.0, places=5)
+
+    def test_force_space_contact_timeconst_stays_finite_without_damping(self):
+        """Zero damping with a tiny pyramidal gain must keep ``timeconst**2`` finite in float32."""
+        model, _ = self._build_box_on_plane(mass=5.0, ke=1.0e4, kd=0.0, mu=2.0e-5)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+        self._run_to_first_contact(model, solver)
+        timeconst = solver.mjw_data.contact.solref.numpy()[0, 0]
+        self.assertTrue(np.isfinite(np.float32(timeconst) ** 2))
+
+    def test_force_space_contact_caps_overdamped_damping(self):
+        """Overdamped shape-material gains keep their stiffness at the refsafe floor."""
+        ke, kd, mass, dt = 1.0e4, 1.0e6, 5.0, 1.0 / 240.0
+        model, _ = self._build_box_on_plane(mass=mass, ke=ke, kd=kd)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+        self._run_to_first_contact(model, solver, sim_dt=dt)
+
+        count = int(solver.mjw_data.nacon.numpy()[0])
+        self.assertGreater(count, 0)
+        dmax = solver.mjw_data.contact.solimp.numpy()[:count, 1]
+        timeconst, dampratio = solver.mjw_data.contact.solref.numpy()[:count].T
+        critical_timeconst = np.sqrt(mass / (ke * (1.0 - dmax)))
+        np.testing.assert_allclose(timeconst, 2.0 * dt, rtol=1.0e-5)
+        np.testing.assert_allclose(timeconst * dampratio, critical_timeconst, rtol=1.0e-5)
+
     def test_per_contact_force_gains_use_body_mass_and_impedance(self):
         """Convert per-contact gains and cap overdamped damping at the timestep floor."""
         mass = 5.0
@@ -15205,10 +15362,10 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         for stiffness, damping, saturated in (
             (1.0e4, 100.0, False),
             (1.0e4, 0.0, False),
-            (1.0e4, 2.3e4, False),  # Just below the damping cap.
-            (1.0e4, 2.5e4, True),
+            (1.0e4, 5.3e3, False),  # Just below the damping cap.
+            (1.0e4, 5.5e3, True),
             (1.0e4, 1.0e6, True),
-            (2.5e7, 2.5e4, False),  # Underdamped, even though timeconst is below 2*dt.
+            (2.5e7, 1.0e4, False),  # Underdamped, even though timeconst is below 2*dt.
         ):
             with self.subTest(stiffness=stiffness, damping=damping):
                 model, _ = self._build_box_on_plane(mass=mass, ke=3.0e4, kd=300.0)
@@ -15233,8 +15390,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                         expected_timeconst = 2.0 * dt
                         expected_dampratio = math.sqrt(mass / (stiffness * (1.0 - impedance))) / expected_timeconst
                     elif damping > 0.0:
-                        expected_timeconst = 2.0 * mass / (damping * (1.0 - impedance))
-                        expected_dampratio = damping / 2.0 * math.sqrt((1.0 - impedance) / (mass * stiffness))
+                        expected_timeconst = 2.0 * mass / (damping * math.sqrt(1.0 - impedance))
+                        expected_dampratio = damping / (2.0 * math.sqrt(mass * stiffness))
                     else:
                         expected_timeconst = math.sqrt(mass / (stiffness * (1.0 - impedance)))
                         expected_dampratio = 1.0
@@ -15337,25 +15494,28 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 expected_dim = 1 if parameters.get("kf") == 0.0 else parameters.get("condim", 3)
                 self.assertEqual(dimension, expected_dim)
 
-    def test_normal_motion_retains_force_space_damping(self):
-        """Recover the requested damping/stiffness ratio from measured normal motion."""
-        stiffness, damping = 1.0e4, 100.0
-        equilibrium_height = 0.1 - 5.0 * 9.81 / stiffness
-        for cone in ("pyramidal", "elliptic"):
-            with self.subTest(cone=cone):
-                _, _, _, samples = self._simulate_sphere_contact(cone=cone, damping=damping, sample_motion=True)
+    def test_normal_motion_retains_force_space_damping_ratio(self):
+        """Recover the requested damping ratio from measured normal motion."""
+        mass, stiffness, damping = 5.0, 1.0e4, 100.0
+        equilibrium_height = 0.1 - mass * 9.81 / stiffness
+        expected_ratio = damping / (2.0 * math.sqrt(stiffness * mass))
+        for cone, per_contact in (("pyramidal", True), ("pyramidal", False), ("elliptic", True), ("elliptic", False)):
+            with self.subTest(cone=cone, per_contact=per_contact):
+                _, _, _, samples = self._simulate_sphere_contact(
+                    cone=cone, damping=damping, per_contact=per_contact, sample_motion=True
+                )
                 self.assertTrue(np.isfinite(samples).all())
                 self.assertTrue((samples[:, 0] < 0.1).all(), "The sphere must remain in contact")
                 velocity = samples[:, 1]
                 acceleration = (velocity[2:] - velocity[:-2]) / 0.02
                 displacement = samples[1:-1, 0] - equilibrium_height
                 # Normal motion obeys a = -omega_squared * displacement - beta * velocity.
-                # beta/omega_squared = damping/stiffness cancels the solver's added contact inertia.
                 omega_squared, beta = np.linalg.lstsq(
                     np.column_stack((-displacement, -velocity[1:-1])), acceleration, rcond=None
                 )[0]
                 self.assertGreater(omega_squared, 0.0)
-                self.assertAlmostEqual(beta / omega_squared, damping / stiffness, delta=0.0005)
+                ratio = beta / (2.0 * math.sqrt(omega_squared))
+                self.assertAlmostEqual(ratio / expected_ratio, 1.0, delta=0.05)
 
     def test_force_space_contact_solref_uses_two_body_invweight_sum(self):
         """Dynamic-vs-dynamic contact: factor uses the sum of both bodies' invweight0."""
@@ -15435,7 +15595,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         actual_solref = solver.mjw_data.contact.solref.numpy()[0]
         rel_tol = 1.0e-4
         self.assertAlmostEqual(float(actual_solref[0]), updated_solref_ref, delta=abs(updated_solref_ref) * rel_tol)
-        # Heavier body → smaller factor → larger solref[0] (2 / (kd * factor)).
+        # Heavier body → smaller factor → larger solref[0].
         self.assertGreater(updated_solref_ref, initial_solref_ref)
 
     def test_force_space_contact_mixed_mode_falls_through_to_geom_solref(self):
