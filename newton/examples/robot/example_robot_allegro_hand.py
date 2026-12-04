@@ -140,11 +140,11 @@ class Example:
         allegro_hand.joint_q = q.tolist()
 
         builder = newton.ModelBuilder()
-        builder.replicate(allegro_hand, self.world_count)
-
         builder.default_shape_cfg.ke = 1.0e3
         builder.default_shape_cfg.kd = 1.0e2
         builder.add_ground_plane()
+
+        builder.replicate(allegro_hand, self.world_count)
 
         self.model = builder.finalize()
 

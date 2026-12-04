@@ -241,6 +241,11 @@ While :meth:`~newton.ModelBuilder.begin_world` and :meth:`~newton.ModelBuilder.e
    offsets (e.g. ``viewer.set_world_offsets()``) while keeping ``spacing=(0, 0, 0)`` so that all
    worlds remain at the origin in the physics simulation.
 
+Add global entities, such as the ground plane below, before calling :meth:`~newton.ModelBuilder.replicate`, and set
+attribute values shared by all copies on the source builder (``arm``). Adding entities or accessing per-entity
+attributes afterward converts each attribute it touches to a Python list, which slows down model building. Values that
+differ between copies must still be set on ``scene`` after replication.
+
 .. testcode::
 
    import newton
