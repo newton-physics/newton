@@ -1963,6 +1963,8 @@ class TestViewerGLGetFrame(unittest.TestCase):
         # Headless viewers have no GUI of their own.
         viewer.gui = ViewerGui(viewer, viewer.renderer.window)
         viewer.gui.ui.io.set_ini_filename("")
+        # At a HiDPI host's scale the heatmap would not fit the window.
+        viewer.gui.ui.refresh_dpi(1.0)
         viewer.begin_frame(0.0)
         # 4x7 cells give the heatmap a fractional height.
         board = np.indices((4, 7)).sum(axis=0) % 2
@@ -1989,6 +1991,8 @@ class TestViewerGLGetFrame(unittest.TestCase):
         self.addCleanup(viewer.close)
         viewer.gui = ViewerGui(viewer, viewer.renderer.window)
         viewer.gui.ui.io.set_ini_filename("")
+        # Start with the bitmap font on HiDPI hosts too, so the change selects the other font.
+        viewer.gui.ui.refresh_dpi(1.0)
         for _ in range(3):
             viewer.begin_frame(0.0)
             viewer.end_frame()
