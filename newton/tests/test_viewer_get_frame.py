@@ -847,15 +847,15 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 self.skipTest(f"ViewerGL display/backend not available: {exc}")
             raise
         self.addCleanup(viewer.close)
-        # The docked and full-window captures differ in which ground triangles
-        # the software renderer drops behind the camera.
-        _skip_on_software_renderer(self)
+        # Apple's software renderer draws the sky dome with holes in some frames,
+        # so the box alone shows the framing: no sky and a close camera.
+        viewer.renderer.draw_sky = False
         viewer.gui.ui.io.set_ini_filename("")
         viewer.gui.ui.refresh_dpi(1.0)
         model = _make_box_model("cpu")
         viewer.set_model(model)
         state = model.state()
-        viewer.set_camera(wp.vec3(4.0, -4.0, 3.0), pitch=-25.0, yaw=135.0)
+        viewer.set_camera(wp.vec3(1.0, -1.0, 0.75), pitch=-25.0, yaw=135.0)
 
         def frame() -> None:
             viewer.begin_frame(0.0)
