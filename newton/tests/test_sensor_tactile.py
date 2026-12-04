@@ -5,6 +5,7 @@
 
 import math
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -141,7 +142,7 @@ class TestSensorTactile(unittest.TestCase):
         cls.pipeline = newton.CollisionPipeline(cls.model)
 
     def test_flat_press_and_release(self):
-        """Taxels under a pressed box read the pad's share of the overlap; others read zero."""
+        """Read the pad's share of the overlap under a pressed box and zero elsewhere."""
         sensor = SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals)
         self.assertEqual(sensor.sensing_indices, [0])
         self.assertEqual(sensor.counterpart_indices, [[1]])
@@ -164,7 +165,7 @@ class TestSensorTactile(unittest.TestCase):
         np.testing.assert_array_equal(sensor.deformation.numpy(), 0.0)
 
     def test_worlds_are_independent(self):
-        """Sensors read only their own world, and worlds share one reference projection."""
+        """Read only the sensor's own world and share one reference projection across worlds."""
         builder = newton.ModelBuilder()
         builder.replicate(_scene(), copy_count=3)
         model = builder.finalize(device=self.device)
@@ -190,7 +191,7 @@ class TestSensorTactile(unittest.TestCase):
                 np.testing.assert_array_equal(status[world, ~self.inside], 0)
 
     def test_thin_object_narrower_than_search_interval(self):
-        """A plate thinner than the initial search interval reads the same at a coarse and a fine one."""
+        """Read a plate thinner than the initial search interval the same at a coarse and a fine one."""
         half_z = 0.0002
         model = _scene(object_half=(0.004, 0.004, half_z), object_voxel=0.00005).finalize(device=self.device)
         pipeline = newton.CollisionPipeline(model)
@@ -211,7 +212,7 @@ class TestSensorTactile(unittest.TestCase):
         np.testing.assert_allclose(readings[0], readings[1], atol=TOLERANCE)
 
     def test_hidden_crossing_within_one_search_interval(self):
-        """A pressure balance between two same-sign interval endpoints is still found.
+        """Find a pressure balance between two same-sign interval endpoints.
 
         The object has two plates. Along the inward ray, measured from the pad
         surface, plate 1 spans t in [-0.1, 0.3] mm and plate 2 spans [0.5, 1.1] mm.
@@ -242,7 +243,7 @@ class TestSensorTactile(unittest.TestCase):
         _assert_depth(sensor.deformation.numpy()[0, self.inside], 0.0003 * PAD_SHARE)
 
     def test_geometric_miss(self):
-        """An object pushed through the whole pad leaves the skin without a balance.
+        """Report a geometric miss when an object is pushed through the whole pad.
 
         The pad is 10 mm thick, so its pressure peaks at kh * 5 mm. The object
         reaches 10.5 mm deep and is at least 2.5 mm deep sideways under the
@@ -269,7 +270,7 @@ class TestSensorTactile(unittest.TestCase):
         np.testing.assert_array_equal((valid & ((status & S.GEOMETRIC_MISS) == 0))[0], ~self.inside)
 
     def test_sdf_domain_ends_on_surface(self):
-        """An overlap of 1 um is searched only up to the face of the object's SDF domain."""
+        """Search a 1 um overlap only up to the face of the object's SDF domain."""
         sensor = SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals)
         state = self.model.state()
         overlap = 1.0e-6
@@ -279,7 +280,7 @@ class TestSensorTactile(unittest.TestCase):
         np.testing.assert_array_less(sensor.deformation.numpy(), overlap * PAD_SHARE + ROUNDING)
 
     def test_depth_limit(self):
-        """A balance beyond max_depth reads max_depth with DEPTH_LIMIT, not no contact."""
+        """Read max_depth with DEPTH_LIMIT, not no contact, for a balance beyond max_depth."""
         sensor = SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals, max_depth=0.0005)
         state = self.model.state()
         _set_object_heights(self.model, state, [_object_height(0.001, 0.004)])  # balance at 0.8 mm
@@ -290,7 +291,7 @@ class TestSensorTactile(unittest.TestCase):
         np.testing.assert_array_equal(depth[~self.inside], 0.0)
 
     def test_rotated_frames(self):
-        """A tilted pad pressed by an object turned about the pad normal."""
+        """Read a tilted pad pressed by an object turned about the pad normal."""
         tilt = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 1.0, 0.0)), 0.4)
         pad_pose = wp.transform(wp.vec3(0.01, -0.02, 0.03), tilt)
         overlap = 0.0007
@@ -314,7 +315,7 @@ class TestSensorTactile(unittest.TestCase):
         _assert_depth(sensor.deformation.numpy()[0, inside], overlap * PAD_SHARE)
 
     def test_deepest_object_wins(self):
-        """With two objects on one taxel, the larger deformation is reported."""
+        """Report the larger deformation when two objects touch one taxel."""
         builder = _scene()
         # Give the 2 mm box explicit mass properties; its own would fall below Newton's inertia floor.
         small = builder.add_body(
@@ -343,7 +344,7 @@ class TestSensorTactile(unittest.TestCase):
         _assert_depth(depth[self.inside & ~center], 0.0005 * PAD_SHARE)
 
     def test_sensors_read_each_other(self):
-        """Two pads pressed face to face, each with half the overlap at equal stiffness."""
+        """Read two pads pressed face to face, each with half the overlap at equal stiffness."""
         overlap = 0.0006
         builder = newton.ModelBuilder()
         lower = builder.add_body(label="lower_body")
@@ -364,7 +365,7 @@ class TestSensorTactile(unittest.TestCase):
         _assert_depth(sensor.deformation.numpy(), 0.5 * overlap)
 
     def test_missing_reference(self):
-        """Taxels with no surface in range warn and report NO_REFERENCE; a pad with none raises."""
+        """Warn and report NO_REFERENCE for taxels with no surface in range; raise for a pad with none."""
         points = np.vstack([self.points, [[0.0, 0.0, 0.03]]])
         normals = np.vstack([self.normals, [[0.0, 0.0, 1.0]]])
         with self.assertRaisesRegex(ValueError, "no undeformed sensor surface"):
@@ -378,7 +379,7 @@ class TestSensorTactile(unittest.TestCase):
         self.assertEqual(sensor.deformation.numpy()[0, -1], 0.0)
 
     def test_object_filter(self):
-        """An object pattern that excludes the touching shape leaves no counterparts."""
+        """Leave no counterparts when the object pattern excludes the touching shape."""
         sensor = SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals, counterpart_shapes="pad")
         self.assertEqual(sensor.counterpart_indices, [[]])
         state = self.model.state()
@@ -387,7 +388,7 @@ class TestSensorTactile(unittest.TestCase):
         np.testing.assert_array_equal(sensor.status.numpy(), 0)
 
     def test_reads_only_pipeline_hydroelastic_pairs(self):
-        """A pair the pipeline does not route to hydroelastic contact gives no reading."""
+        """Give no reading for a pair the pipeline does not route to hydroelastic contact."""
         builder = _scene()
         far = builder.add_body(xform=wp.transform(wp.vec3(0.5, 0.0, 0.0)), label="far_body")
         builder.add_shape_box(far, hx=0.004, hy=0.004, hz=0.004, cfg=_object_cfg(), label="far")
@@ -430,7 +431,7 @@ class TestSensorTactile(unittest.TestCase):
                 np.testing.assert_array_equal(sensor.deformation.numpy(), 0.0)
 
     def test_reads_kinematic_pairs_the_pipeline_drops(self):
-        """Pose-driven kinematic pads read objects the pipeline excludes as immovable pairs."""
+        """Read objects the pipeline excludes as immovable pairs on pose-driven kinematic pads."""
         builder = newton.ModelBuilder()
         pad = builder.add_body(is_kinematic=True, label="pad_body")
         builder.add_shape_box(pad, hx=PAD_HALF[0], hy=PAD_HALF[1], hz=PAD_HALF[2], cfg=_pad_cfg(), label="pad")
@@ -474,7 +475,7 @@ class TestSensorTactile(unittest.TestCase):
         _assert_depth(sensor.deformation.numpy()[0, :1], 0.5 * overlap)
 
     def test_global_sensor_reads_world_objects(self):
-        """A pad in the global world reads an object that lives in a world."""
+        """Read an object that lives in a world from a pad in the global world."""
         builder = newton.ModelBuilder()
         pad = builder.add_body(label="pad_body")
         builder.add_shape_box(pad, hx=PAD_HALF[0], hy=PAD_HALF[1], hz=PAD_HALF[2], cfg=_pad_cfg(), label="pad")
@@ -492,7 +493,7 @@ class TestSensorTactile(unittest.TestCase):
         _assert_depth(sensor.deformation.numpy()[0, self.inside], 0.001 * PAD_SHARE)
 
     def test_invalid_configuration(self):
-        """Unsupported shapes, pipelines and parameters fail at construction."""
+        """Reject unsupported shapes, pipelines and parameters at construction."""
         with self.assertRaisesRegex(ValueError, "No sensing shapes matched"):
             SensorTactile(self.model, self.pipeline, "missing", self.points, self.normals)
         for shapes in ([2], [-1]):
@@ -508,8 +509,13 @@ class TestSensorTactile(unittest.TestCase):
                 SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals, **kwargs)
         with self.assertRaisesRegex(ValueError, "tolerance must be finite and positive"):
             SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals, tolerance=1.0e-320)
-        with self.assertRaisesRegex(ValueError, "finite length"):
-            SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals * 1.0e20)
+        for normals, message in (
+            (self.normals * 1.0e20, "finite length"),
+            (self.normals.astype(np.float64) * 1.0e200, "must be finite"),
+        ):
+            with warnings.catch_warnings(), self.assertRaisesRegex(ValueError, message):
+                warnings.simplefilter("error")
+                SensorTactile(self.model, self.pipeline, "pad", self.points, normals)
         with self.assertRaisesRegex(ValueError, "taxel_normals"):
             SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals[:-1])
 
@@ -523,7 +529,7 @@ class TestSensorTactile(unittest.TestCase):
             SensorTactile(model, pipeline, "pad", self.points, self.normals)
 
     def test_cuda_graph_capture(self):
-        """A captured update follows pose changes on replay."""
+        """Follow pose changes when a captured update is replayed."""
         if wp.config.verify_cuda:
             self.skipTest("Graph capture is unavailable with CUDA error verification")
         sensor = SensorTactile(self.model, self.pipeline, "pad", self.points, self.normals)

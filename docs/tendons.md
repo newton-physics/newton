@@ -163,20 +163,49 @@ Rolling slip bounds the accumulated spin reaction and applies its change,
 including retraction when tension falls. As with other parallel XPBD
 constraints, relaxation may need adjustment for strongly coupled routes.
 
-### Reading tension (experimental diagnostics)
+### Observing a tendon
+
+XPBD and VBD report each free segment's transmitted axial tension in newtons at the end of the requested step. Friction can make the actuator-side and link-side tensions different. For example, to read the link-side tension of a fixed route whose last guide is attached to the link:
+
+```python
+k = solver.ObservableKind
+obs = solver.observables({k.TENDON_SEGMENT_TENSION})
+end = int(model.tendon_segment_start.numpy()[tendon_id + 1])  # once, before stepping
+solver.step(state_in, state_out, control, contacts, dt, observables=obs)
+link_tension = obs.tendon_segment_tension.numpy()[end - 1]
+```
+
+Segment slots for tendon `i` run from `model.tendon_segment_start[i]` up to (excluding) `model.tendon_segment_start[i + 1]`. Request `TENDON_SEGMENT_LENGTH` for the distance between the current attachment points, excluding roller arcs, and `TENDON_SEGMENT_ELONGATION` for that length minus the current material rest length. Both are in metres; negative elongation means the segment is slack.
+
+With dynamic routing, `state_out.tendon_guide_active` identifies engaged guides. When a roller is bypassed, its two segments become one: the earlier slot reports the merged segment, and the later slot reports zero for all three measurements. Request `TENDON_SEGMENT_ACTIVE` to distinguish a bypassed slot from an active segment carrying zero tension. To sample the link end of such a route, take the last **active** slot in the tendon's range.
+
+Allocate the observables once; pass them only to steps you want to sample. Device kernels can consume the arrays directly; read them with `.numpy()` outside CUDA graph capture. The `tendon_arm` example plots four link-side tensions alongside a pad contact force.
+
+### Tension components (experimental diagnostics)
 
 The solver-owned arrays `tendon_segment_material_tension` and
 `tendon_segment_damping_tension` report the constitutive and signed damping
-components after a step. The instantaneous unilateral axial tension is
-`max(material_tension + damping_tension, 0)`. VBD does not solve XPBD multipliers, so
+components after a step. For a zero-compliance XPBD segment, the material
+component is the tensile constraint impulse divided by the step duration, and
+the damping component is zero. For compliant segments, XPBD uses the final
+body velocities, including any contact rebound, both to redistribute material
+at the guides and to report damping tension.
+The instantaneous unilateral axial tension is
+`max(material_tension + damping_tension, 0)`. A slack segment transmits no force.
+Damping resists changes in a segment's positive elongation. Pulling one end can
+stretch material between two fixed guides as cable slides through them. Identical
+taut segments in series through frictionless guides share the elongation rate
+equally. Translating cable without stretching it adds no damping.
+The solver limits the damping stroke to the lengthening or shortening supplied
+by body motion between successive anchors. With the route held still, material
+redistribution alone adds no damping.
+VBD does not solve XPBD multipliers, so
 `tendon_segment_lambda` is zero on the VBD path.
 
-These arrays are debugging/analysis outputs, **not a stable solver-neutral
-observation API** on {class}`~newton.State` or {class}`~newton.Model`. Read them
-after `step`; they are not prescribed forces or actuator inputs. For a dynamic
-route, use `solver.tendon_segment_active` to filter bypassed segment slots and
-`solver.tendon_segment_active_guide_l/r` to identify the current span endpoints.
-Calling `.numpy()` synchronizes the device and belongs outside captured steps.
+Use the component arrays when debugging the material or damping law. For an
+application measuring the force transmitted by a segment, use
+`observables.tendon_segment_tension`. The diagnostics
+`solver.tendon_segment_active_guide_l/r` identify the current segment endpoints.
 
 ## Choosing rods or tendons
 

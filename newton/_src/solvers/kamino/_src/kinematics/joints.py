@@ -15,6 +15,7 @@ from .....sim.articulation import transform_3d_rotational_axes
 from ....rod_kernels import compute_geometric_rod_kappa_cached_z, measure_rod_bend_twist_z
 from ..core.data import DataKamino
 from ..core.joints import (
+    JOINT_MIN_INERTIA,
     D6JointAxes,
     DofActuationPath,
     JointActuationType,
@@ -1134,8 +1135,7 @@ def compute_and_write_joint_implicit_dynamics(
     data_joint_tau_j_ref: wp.array[wp.float32],  # Can be `None`
     # Outputs:
     data_joint_m_j: wp.array[wp.float32],
-    data_joint_inv_m_j: wp.array[wp.float32],
-    data_joint_dq_b_j: wp.array[wp.float32],
+    data_joint_h_j: wp.array[wp.float32],
 ):
     # Iterate over the dynamic constraints of the joint and
     # compute and store the implicit dynamics intermediates.
@@ -1208,16 +1208,10 @@ def compute_and_write_joint_implicit_dynamics(
                 # With zero PD gains, tau_j_tot coincides with the command torque.
                 tau_j_tot = clamp_joint_effort_wp(tau_j_tot, model_joint_tau_j_max[dofs_offset_j])
 
-        # Enforce minimum mass to avoid division by zero
-        m_j = wp.max(1e-6, m_j)
-        inv_m_j = 1.0 / m_j
-        h_j = a_j * dq_j + dt * tau_j_tot
-        dq_b_j = inv_m_j * h_j
-
-        # Store the resulting joint dynamics intermediates
-        data_joint_m_j[dynamic_cts_offset_j] = m_j
-        data_joint_inv_m_j[dynamic_cts_offset_j] = inv_m_j
-        data_joint_dq_b_j[dynamic_cts_offset_j] = dq_b_j
+        # Store the inertia and momentum, from which the dual problem computes the bounded compliance
+        # and velocity bias (see `JointsData.inv_m_j`); the inertia is only kept invertible here
+        data_joint_m_j[dynamic_cts_offset_j] = wp.max(JOINT_MIN_INERTIA, m_j)
+        data_joint_h_j[dynamic_cts_offset_j] = a_j * dq_j + dt * tau_j_tot
 
 
 @wp.func
@@ -1241,8 +1235,8 @@ def compute_and_write_joint_effort_dynamics(
     data_joint_dq_j_ref: wp.array[wp.float32],
     data_joint_tau_j_ref: wp.array[wp.float32],  # Can be `None`
     # Outputs:
-    data_joint_inv_m_a: wp.array[wp.float32],
-    data_joint_dq_b_a: wp.array[wp.float32],
+    data_joint_m_a: wp.array[wp.float32],
+    data_joint_h_a: wp.array[wp.float32],
     data_joint_bound_a: wp.array[wp.float32],
 ):
     # Iterate over the effort constraints of the joint and
@@ -1292,16 +1286,11 @@ def compute_and_write_joint_effort_dynamics(
         elif act_type == JointActuationType.POSITION_VELOCITY_FORCE:
             tau_j_tot += pd_tau_j_ff + k_p_j * q_j_err + k_d_j * pd_dq_j_ref
 
-        # Enforce minimum effective actuator inertia to cap compliance and avoid division by zero.
-        m_a = wp.max(1e-6, m_a)
-        inv_m_a = 1.0 / m_a
-        dq_b_a = inv_m_a * dt * tau_j_tot
-        bound_a = dt * tau_j_max
-
-        # Store the resulting effort dynamics intermediates
-        data_joint_inv_m_a[effort_cts_offset_j] = inv_m_a
-        data_joint_dq_b_a[effort_cts_offset_j] = dq_b_a
-        data_joint_bound_a[effort_cts_offset_j] = bound_a
+        # Store the inertia, impulse and impulse bound, from which the dual problem computes the bounded
+        # compliance and velocity bias (see `JointsData.inv_m_a`); the inertia is only kept invertible here
+        data_joint_m_a[effort_cts_offset_j] = wp.max(JOINT_MIN_INERTIA, m_a)
+        data_joint_h_a[effort_cts_offset_j] = dt * tau_j_tot
+        data_joint_bound_a[effort_cts_offset_j] = dt * tau_j_max
 
 
 ###
@@ -1358,10 +1347,9 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
         data_joint_q_j: wp.array[wp.float32],
         data_joint_dq_j: wp.array[wp.float32],
         data_joint_m_j: wp.array[wp.float32],
-        data_joint_inv_m_j: wp.array[wp.float32],
-        data_joint_dq_b_j: wp.array[wp.float32],
-        data_joint_inv_m_a: wp.array[wp.float32],
-        data_joint_dq_b_a: wp.array[wp.float32],
+        data_joint_h_j: wp.array[wp.float32],
+        data_joint_m_a: wp.array[wp.float32],
+        data_joint_h_a: wp.array[wp.float32],
         data_joint_bound_a: wp.array[wp.float32],
     ):
         # Retrieve the thread index
@@ -1455,8 +1443,7 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
             data_joint_dq_j_ref,
             data_joint_tau_j_ref,
             data_joint_m_j,
-            data_joint_inv_m_j,
-            data_joint_dq_b_j,
+            data_joint_h_j,
         )
         # Compute and store the effort dynamics
         # for the effort constraints of the joint
@@ -1477,8 +1464,8 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
             data_joint_q_j_ref,
             data_joint_dq_j_ref,
             data_joint_tau_j_ref,
-            data_joint_inv_m_a,
-            data_joint_dq_b_a,
+            data_joint_m_a,
+            data_joint_h_a,
             data_joint_bound_a,
         )
 
@@ -1656,10 +1643,9 @@ def compute_joints_data(
             data.joints.q_j,
             data.joints.dq_j,
             data.joints.m_j,
-            data.joints.inv_m_j,
-            data.joints.dq_b_j,
-            data.joints.inv_m_a,
-            data.joints.dq_b_a,
+            data.joints.h_j,
+            data.joints.m_a,
+            data.joints.h_a,
             data.joints.bound_a,
         ],
         device=model.device,

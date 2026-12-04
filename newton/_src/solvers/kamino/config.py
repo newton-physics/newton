@@ -17,6 +17,7 @@ import warp as wp
 
 from ...core.types import override
 from ...sim import Model, ModelBuilder
+from ...utils.deprecation import warn_deprecation
 
 ###
 # Module interface
@@ -167,6 +168,21 @@ def _apply_scc_scene_settings(model: Model, values: dict[str, Any]) -> None:
 ###
 # Types
 ###
+
+
+def _warn_cull_speculative_contacts_deprecated() -> None:
+    warn_deprecation(
+        "ConstrainedDynamicsConfig.cull_speculative_contacts is deprecated in Newton 1.9 and has no effect; "
+        "use cull_unreachable_contacts, or set the contact gap of the shapes to zero to ignore all "
+        "speculative contacts."
+    )
+
+
+def _warn_compl_tolerance_deprecated() -> None:
+    warn_deprecation(
+        "PADMMSolverConfig.compl_tolerance is deprecated in Newton 1.9 and has no effect; "
+        "PADMM converges on its primal and dual residuals only."
+    )
 
 
 @dataclass
@@ -629,16 +645,32 @@ class ConstrainedDynamicsConfig(ConfigBase):
     Defaults to an empty dictionary.
     """
 
-    cull_speculative_contacts: bool = True
+    cull_unreachable_contacts: bool = True
     """
-    Whether to cull speculative contacts, i.e. external contacts separated by more than
-    :attr:`ConstraintStabilizationConfig.delta`, in the dynamics solve.
-    These contacts have occasionally led to numerical instabilities, and
-    can yield inaccurate restitutive impacts.
+    Whether to cull the speculative contacts, i.e. the external contacts separated by more than
+    :attr:`ConstraintStabilizationConfig.delta`, that cannot close their gap within the step.
 
-    The LOX backend keeps speculative contacts independently of this setting:
-    its contact law lets a separated contact close its gap within the step.
+    A contact is kept if its gap beyond :attr:`ConstraintStabilizationConfig.delta` is at most
+    ``dt * (2 * v_a + 1 m/s)``, where ``v_a`` is the normal approach velocity of its points at the start
+    of the step. The others would carry no impulse, but their large gap-closing velocity can prevent
+    PADMM from converging. To ignore all speculative contacts instead, set the contact gap of the shapes
+    to zero.
+
+    The LOX backend keeps all speculative contacts independently of this setting.
+    Defaults to `True`.
     """
+
+    @property
+    def cull_speculative_contacts(self) -> bool:
+        """
+        Deprecated, has no effect; see :attr:`cull_unreachable_contacts`.
+        """
+        _warn_cull_speculative_contacts_deprecated()
+        return False
+
+    @cull_speculative_contacts.setter
+    def cull_speculative_contacts(self, value: bool) -> None:
+        _warn_cull_speculative_contacts_deprecated()
 
     @override
     @staticmethod
@@ -742,12 +774,6 @@ class PADMMSolverConfig:
 
     Both are scaled by the inverse preconditioner. The setting of the first world applies to all worlds.
     The `"standard"` residual is always used with iterative linear solvers. Defaults to `"delassus"`.
-    """
-
-    compl_tolerance: float = 1e-6
-    """
-    The target tolerance on the complementarity residual `r_compl`.\n
-    Must be greater than zero. Defaults to `1e-6`.
     """
 
     restart_tolerance: float = 0.999
@@ -877,37 +903,57 @@ class PADMMSolverConfig:
     Defaults to `key_and_position`.
     """
 
+    contact_primal_relative_tolerance: float = field(default=3e-7, kw_only=True)
+    """
+    Relative primal tolerance of the contact constraints. The primal residual of each contact is tested
+    against ``primal_tolerance + contact_primal_relative_tolerance * |z|``, where ``|z|`` is the largest
+    component of its dual variable, i.e. of its augmented velocity in preconditioned units. To keep the
+    reported primal residual comparable to ``primal_tolerance``, the residual of each contact is scaled by
+    ``primal_tolerance / (primal_tolerance + contact_primal_relative_tolerance * |z|)``. The balanced
+    penalty update also uses this scaled residual.
+
+    The float32 rounding of the dual variable bounds the primal residual from below by a few ulps of ``|z|``,
+    e.g. on speculative contacts at small time steps. The default of about ``2.5`` float32 epsilons should not
+    need to be changed. Ignored with a zero `primal_tolerance`. The setting of the first world applies to all
+    worlds. Must be non-negative. Defaults to `3e-7`.
+    """
+
     detect_redundant_kinematics: bool = field(default=True, kw_only=True)
     """
     Whether to drop the numerically redundant kinematic joint constraints, e.g. of closed kinematic loops,
     which make the Delassus matrix singular and can prevent convergence.
 
-    The dropped rows carry no impulse, while the kept rows still enforce all joint constraints, so the motion
-    is unchanged, and the `"delassus"` dual residual excludes them. The detection only runs for models with
-    closed kinematic loops, and is turned off with iterative linear solvers. See :class:`RedundantRowShift` for
-    details.
+    The kept rows still enforce all joint constraints, so the motion is unchanged, and the `"delassus"` dual
+    residual excludes the dropped rows. The dropped rows carry no impulse, up to the disagreement of their
+    velocity targets with those of the kept rows, e.g. from the position errors of nearly redundant rows. The
+    detection only runs for models with closed kinematic loops, and is turned off with iterative linear
+    solvers. See :class:`RedundantRowShift` for details.
 
-    The setting of the first world applies to all worlds. Defaults to `True`.
+    Must be the same in all worlds. Defaults to `True`.
     """
 
     redundant_kinematics_pivot_threshold: float = field(default=1e-5, kw_only=True)
     """
     The relative pivot below which `detect_redundant_kinematics` drops a kinematic joint constraint.
 
-    The relative pivot does not depend on the units or the scaling of the rows, and the default should not
-    need to be changed. The setting of the first world applies to all worlds. Must be in the range (0, 1).
-    Defaults to `1e-5`.
+    The relative pivot does not depend on the units or the scaling of the rows whose Delassus diagonal exceeds
+    float32 epsilon, about 1.2e-7, and the default should not need to be changed. Must be the same in all
+    worlds, and in the range (0, 1). Defaults to `1e-5`.
     """
 
-    reuse_redundant_kinematics_set: bool = field(default=True, kw_only=True)
+    redundant_kinematics_update: Literal["once", "checked", "always"] = field(default="checked", kw_only=True)
     """
-    Whether to keep the kinematic joint constraints dropped at the previous step while they remain valid.
+    When `detect_redundant_kinematics` updates the dropped kinematic joint constraints.
 
-    The dropped rows are checked at every step, and only the worlds that fail the check repeat the detection,
-    which avoids most of its cost. Disabling the reuse is mostly useful for debugging. See
-    :class:`RedundantRowShift` for details.
+    - `"once"`: Detect them at the default state of the model when creating the solver, and keep them, also
+      across resets, or until the joints or the default pose change in the model. The default state must not
+      be singular, and the dropped rows are wrong at singular configurations, e.g. a straightened loop, where
+      the solver may not converge.
+    - `"checked"`: Check the dropped rows at every step, and repeat the detection in the worlds that fail,
+      which avoids most of its cost. See :class:`RedundantRowShift` for details.
+    - `"always"`: Repeat the detection at every step, mostly useful for debugging.
 
-    The setting of the first world applies to all worlds. Defaults to `True`.
+    Must be the same in all worlds. Defaults to `"checked"`.
     """
 
     unpenalized_bilateral_rows: bool = field(default=True, kw_only=True)
@@ -919,6 +965,21 @@ class PADMMSolverConfig:
     constraints, i.e. a system without redundant kinematic constraints, or `detect_redundant_kinematics`.
     Turned off with iterative linear solvers. Defaults to `True`.
     """
+
+    @property
+    def compl_tolerance(self) -> float:
+        """
+        Deprecated, has no effect.
+
+        The convergence test no longer checks the complementarity of the slack and dual variables, which the
+        projection makes exactly complementary, so that it only vanishes with the primal residual.
+        """
+        _warn_compl_tolerance_deprecated()
+        return float("inf")
+
+    @compl_tolerance.setter
+    def compl_tolerance(self, value: float) -> None:
+        _warn_compl_tolerance_deprecated()
 
     @override
     @staticmethod
@@ -973,6 +1034,7 @@ class PADMMSolverConfig:
                 usd_attribute_name="newton:kamino:padmm:dualTolerance",
             )
         )
+        # Has no effect, since PADMM converges on its primal and dual residuals only
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="padmm_complementarity_tolerance",
@@ -1031,8 +1093,6 @@ class PADMMSolverConfig:
                 cfg.primal_tolerance = float(kamino_attrs.padmm_primal_tolerance.numpy()[0])
             if hasattr(kamino_attrs, "padmm_dual_tolerance"):
                 cfg.dual_tolerance = float(kamino_attrs.padmm_dual_tolerance.numpy()[0])
-            if hasattr(kamino_attrs, "padmm_complementarity_tolerance"):
-                cfg.compl_tolerance = float(kamino_attrs.padmm_complementarity_tolerance.numpy()[0])
             if hasattr(kamino_attrs, "padmm_warmstarting"):
                 cfg.warmstart_mode = kamino_attrs.padmm_warmstarting[0]
             if hasattr(kamino_attrs, "padmm_use_acceleration"):
@@ -1057,8 +1117,11 @@ class PADMMSolverConfig:
             raise ValueError(f"Invalid primal tolerance: {self.primal_tolerance}. Must be non-negative.")
         if self.dual_tolerance < 0.0:
             raise ValueError(f"Invalid dual tolerance: {self.dual_tolerance}. Must be non-negative.")
-        if self.compl_tolerance < 0.0:
-            raise ValueError(f"Invalid complementarity tolerance: {self.compl_tolerance}. Must be non-negative.")
+        if self.contact_primal_relative_tolerance < 0.0:
+            raise ValueError(
+                f"Invalid contact primal relative tolerance: {self.contact_primal_relative_tolerance}. "
+                "Must be non-negative."
+            )
         if not (0.0 <= self.restart_tolerance < 1.0):
             raise ValueError(f"Invalid restart tolerance: {self.restart_tolerance}. Must be in the range [0.0, 1.0).")
         if self.eta <= 0.0:
@@ -1089,6 +1152,11 @@ class PADMMSolverConfig:
             raise ValueError(
                 f"Invalid redundant kinematics pivot threshold: {self.redundant_kinematics_pivot_threshold}. "
                 "Must be in the range (0, 1)."
+            )
+        if self.redundant_kinematics_update not in ("once", "checked", "always"):
+            raise ValueError(
+                f"Invalid redundant kinematics update: {self.redundant_kinematics_update}. "
+                "Must be one of ['once', 'checked', 'always']."
             )
         if self.dual_residual_mode not in ("standard", "delassus"):
             raise ValueError(
@@ -1316,6 +1384,44 @@ class SCCSolverConfig:
     Defaults to an empty dictionary.
     """
 
+    detect_redundant_kinematics: bool = field(default=False, kw_only=True)
+    """
+    Whether to drop the numerically redundant kinematic joint constraints, e.g. of closed kinematic loops,
+    which make the bilateral block singular and give its direct solve large internal-stress impulses.
+
+    The kept rows still enforce all joint constraints, so the motion is unchanged. The dropped rows carry no
+    impulse, up to the disagreement of their velocity targets with those of the kept rows, e.g. from the
+    position errors of nearly redundant rows. The detection only runs for models with closed kinematic loops,
+    but the kinematic rows of all models then skip the small diagonal floor of the bilateral block, which
+    reduces the joint drift. Very complex mechanisms that pass through singular configurations can lose the
+    closure of their loops. See :class:`RedundantRowShift` for details. Must be the same in all worlds.
+    Defaults to `False`.
+    """
+
+    redundant_kinematics_pivot_threshold: float = field(default=1e-5, kw_only=True)
+    """
+    The relative pivot below which `detect_redundant_kinematics` drops a kinematic joint constraint.
+
+    The relative pivot does not depend on the units or the scaling of the rows whose Delassus diagonal exceeds
+    float32 epsilon, about 1.2e-7, and the default should not need to be changed. Must be the same in all
+    worlds, and in the range (0, 1). Defaults to `1e-5`.
+    """
+
+    redundant_kinematics_update: Literal["once", "checked", "always"] = field(default="once", kw_only=True)
+    """
+    When `detect_redundant_kinematics` updates the dropped kinematic joint constraints.
+
+    - `"once"`: Detect them at the default state of the model when creating the solver, and keep them, also
+      across resets, or until the joints or the default pose change in the model. This skips the detection
+      during steps, but the default state must not be singular, and the dropped rows are wrong at singular
+      configurations, e.g. a straightened loop, where the rows that become redundant carry large internal
+      stresses as without the detection.
+    - `"checked"`: Check the dropped rows at every step, and repeat the detection in the worlds that fail.
+    - `"always"`: Repeat the detection at every step, mostly useful for debugging.
+
+    Must be the same in all worlds. Defaults to `"once"`.
+    """
+
     warmstart_mode: Literal["none", "internal", "containers"] = "containers"
     """
     Warmstart mode to be used for the SCC solver.
@@ -1402,6 +1508,16 @@ class SCCSolverConfig:
             raise ValueError(
                 f"Invalid bilateral solver type: {self.bilateral_solver_type}. Must be one of ['LLTB', 'LLTBRCM', 'LDL']."
             )
+        if not 0.0 < self.redundant_kinematics_pivot_threshold < 1.0:
+            raise ValueError(
+                f"Invalid redundant kinematics pivot threshold: {self.redundant_kinematics_pivot_threshold}. "
+                "Must be in the range (0, 1)."
+            )
+        if self.redundant_kinematics_update not in ("once", "checked", "always"):
+            raise ValueError(
+                f"Invalid redundant kinematics update: {self.redundant_kinematics_update}. "
+                "Must be one of ['once', 'checked', 'always']."
+            )
         WarmStartMode.from_string(self.warmstart_mode)
         WarmstarterContacts.Method.from_string(self.contact_warmstart_method)
         implemented_contact_warmstart_methods = {
@@ -1436,7 +1552,7 @@ class LOXSolverConfig:
     Unlike the PADMM and SCC backends, LOX advances kinematic bodies, and massless bodies
     whose only joints are free joints to the world, with their velocity in ``state_in.body_qd``.
     Bodies welded to a kinematic body move rigidly with it. LOX keeps speculative contacts
-    regardless of :attr:`ConstrainedDynamicsConfig.cull_speculative_contacts`.
+    regardless of :attr:`ConstrainedDynamicsConfig.cull_unreachable_contacts`.
     It solves its own primal problem, so ``sparse_dynamics`` and the linear solver and
     preconditioning settings of :class:`ConstrainedDynamicsConfig` only affect the dual
     problem of the optional solution metrics, and it always warm-starts from its containers.
