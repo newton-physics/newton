@@ -12,7 +12,7 @@ import warp as wp
 import newton
 from newton import NewtonDeprecationWarning
 from newton.solvers import SolverImplicitMPM
-from newton.tests.unittest_utils import USD_AVAILABLE
+from newton.tests.unittest_utils import has_module, requires
 
 try:
     import newton_usd_schemas
@@ -22,7 +22,7 @@ except ImportError:
 
 def _has_mpm_schemas() -> bool:
     """Return whether the installed schema package contains the MPM APIs."""
-    if not USD_AVAILABLE or newton_usd_schemas is None:
+    if not has_module("pxr.Usd") or newton_usd_schemas is None:
         return False
     from pxr import Usd, UsdGeom
 
@@ -34,7 +34,7 @@ def _has_mpm_schemas() -> bool:
         return False
 
 
-@unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+@requires("pxr.Usd")
 class TestMpmConfigUsdEntryGuards(unittest.TestCase):
     def test_rejects_non_scene_prim(self):
         """Reject a non-PhysicsScene prim as a configuration source."""
@@ -57,7 +57,7 @@ class TestMpmConfigUsdEntryGuards(unittest.TestCase):
             SolverImplicitMPM.Config.create_from_usd(scene)
 
 
-@unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+@requires("pxr.Usd")
 class TestImportUsdMPMFixtures(unittest.TestCase):
     def test_imports_checked_in_two_prim_fixture(self):
         """Parse the checked-in transformed, unit-scaled, two-material USDA fixture."""
@@ -98,6 +98,32 @@ class TestImportUsdMPMFixtures(unittest.TestCase):
         model = builder.finalize(device="cpu")
         np.testing.assert_allclose(model.mpm.young_modulus.numpy(), [5.0, 5.0, 1.0e15], rtol=1.0e-6)
         np.testing.assert_allclose(model.mpm.friction.numpy(), [0.6, 0.6, 0.2], rtol=1.0e-6)
+
+    def test_points_prims_record_point_sets_through_composition(self):
+        """Record each imported Points prim as a point set and offset it into a replicated scene."""
+        fixture = pathlib.Path(__file__).parent / "assets" / "mpm_two_prims.usda"
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(fixture.as_posix(), load_visual_shapes=False)
+
+        sand, snow = "/World/TranslatedAndScaled/Sand", "/World/Snow"
+        self.assertEqual(builder.point_set_label, [sand, snow])
+        self.assertEqual(
+            list(zip(builder._point_set_particle_start, builder._point_set_particle_end, strict=True)),
+            [result["path_particle_map"][sand], result["path_particle_map"][snow]],
+        )
+
+        scene = newton.ModelBuilder()
+        scene.add_particle(pos=wp.vec3(0.0), vel=wp.vec3(0.0), mass=1.0)
+        scene.replicate(builder, 2)
+        model = scene.finalize(device="cpu")
+
+        self.assertEqual(model.point_set_label, [sand, snow, sand, snow])
+        np.testing.assert_array_equal(model.point_set_world.numpy(), [0, 0, 1, 1])
+        np.testing.assert_array_equal(model.point_set_particle_start.numpy(), [1, 3, 4, 6])
+        np.testing.assert_array_equal(model.point_set_particle_end.numpy(), [3, 4, 6, 7])
+        view = newton.selection.DeformablePointSetView(model, snow)
+        self.assertEqual((view.worlds, view.ranges("particle")), ([0, 1], [(3, 4), (6, 7)]))
+        np.testing.assert_allclose(view.get_particle_positions(model).numpy(), [[[0.0, 0.1, 0.0]]] * 2, atol=1.0e-7)
 
     def test_imports_checked_in_material_subset_fixture(self):
         """Parse checked-in point-subset bindings and parent-material fallback."""

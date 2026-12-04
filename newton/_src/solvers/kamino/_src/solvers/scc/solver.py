@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from ......sim import ModelFlags
@@ -16,14 +17,26 @@ from ...dynamics.dual import DualProblem
 from ...geometry.contacts import ContactsKamino
 from ...kinematics.jacobians import SparseSystemJacobians
 from ...kinematics.limits import LimitsKamino
-from ...linalg import DenseLinearOperatorData, DenseSquareMultiLinearInfo, LLTBlockedRCMSolver, LLTBlockedSolver
+from ...linalg import (
+    DenseLinearOperatorData,
+    DenseSquareMultiLinearInfo,
+    LDLBlockSparseSolver,
+    LLTBlockedRCMSolver,
+    LLTBlockedSolver,
+    RedundantRowShift,
+)
+from ...linalg.core import validate_dense_matrix_shape
+from ...utils.graph import connected_component_labels
 from ..common import (
     WarmStartMode,
     apply_dual_preconditioner_to_solution,
+    check_uniform_redundancy_config,
+    has_kinematic_loops,
     warmstart_contact_constraints,
     warmstart_joint_constraints,
     warmstart_limit_constraints,
 )
+from . import sparse_factor
 from .apgd import UnilateralAPGD
 from .apgd_kernels import guard_convergence
 from .kernels import (
@@ -47,6 +60,7 @@ from .kernels import (
     _solve_bilateral_contact_response,
     _solve_scc_inequalities_colored_pgs,
     _unprecondition_scc_solution,
+    _write_scc_world_residual,
 )
 from .sparse import (
     SparseSCCPath,
@@ -118,7 +132,7 @@ class SCCSolver:
         self._collect_info: bool = False
         self._size: SizeKamino | None = None
         self._data: SCCData | None = None
-        self._bilateral_solver: LLTBlockedSolver | LLTBlockedRCMSolver | None = None
+        self._bilateral_solver: LLTBlockedSolver | LLTBlockedRCMSolver | LDLBlockSparseSolver | None = None
         self._use_schur_complement: bool = False
         self._max_alternating_iterations: int = 1
         self._bilateral_solve_after_block: tuple[bool, ...] = ()
@@ -134,6 +148,10 @@ class SCCSolver:
         self._num_joints: int = 0
         self._bounded_topology_inputs: list[wp.array[wp.int32]] = []
         self._body_inv_mass: wp.array[wp.float32] | None = None
+        self._body_color_nodes: wp.array[wp.int32] | None = None
+        self._redundant_joints: RedundantRowShift | None = None
+        self._redundant_joints_update: str | None = None
+        self._num_kinematic_cts: wp.array[wp.int32] | None = None
 
         if model is not None:
             self.finalize(
@@ -174,6 +192,33 @@ class SCCSolver:
     def all_worlds_mask(self) -> wp.array[wp.bool]:
         """Boolean mask selecting every world for sparse operator products."""
         return self._all_worlds_mask
+
+    @property
+    def detects_redundant_kinematics_once(self) -> bool:
+        """
+        Whether the redundant kinematic joint constraints are detected once, with :meth:`detect_redundant_kinematics`.
+        """
+        return self._redundant_joints_update == "once"
+
+    def detect_redundant_kinematics(self, problem: DualProblem) -> np.ndarray:
+        """
+        Detect the redundant kinematic joint constraints of a problem built at the default state of the model,
+        which are kept in the `"once"` update mode.
+
+        The scratch memory of the detection is only allocated during this call.
+
+        Args:
+            problem: Problem built at the default state.
+
+        Returns:
+            The number of dropped constraints of each world.
+        """
+        if not self.detects_redundant_kinematics_once:
+            raise RuntimeError("The redundant kinematic joint constraints are not detected once.")
+        detection = self._make_redundancy_detection(problem.sparse)
+        self._detect_redundant_rows(problem, detection)
+        wp.copy(self._data.state.redundant_shifts, detection.shifts)
+        return detection.shifted.numpy().sum(axis=1)
 
     def finalize(
         self,
@@ -228,6 +273,7 @@ class SCCSolver:
         self._use_schur_complement = schur_modes[0]
         if any(mode != self._use_schur_complement for mode in schur_modes[1:]):
             raise ValueError("All worlds must use the same SCC Schur-complement configuration.")
+        self._body_color_nodes = self._make_body_color_nodes(model)
         self._warmstart = warmstart
         self._collect_info = collect_info
         self._max_alternating_iterations = max(c.max_alternating_iterations for c in self._config)
@@ -260,6 +306,7 @@ class SCCSolver:
             limits=limits,
             contacts=contacts,
             jacobians=jacobians,
+            body_color_nodes=self._body_color_nodes,
             bilateral_solver=self._bilateral_solver,
             use_schur_complement=self._use_schur_complement,
             max_alternating_iterations=self._max_alternating_iterations,
@@ -282,6 +329,84 @@ class SCCSolver:
             self._data.config = wp.array(configs, dtype=SCCConfigStruct)
         if self._config[0].unilateral_solver == "apgd":
             self._apgd = UnilateralAPGD(self)
+        sparse = problem.sparse if problem is not None else jacobians is not None
+        self._allocate_redundancy_detection(model, sparse)
+
+    def _allocate_redundancy_detection(self, model: ModelKamino, sparse: bool) -> None:
+        """Allocate the detection of redundant kinematic joint rows if enabled and the model has loops."""
+        self._redundant_joints = None
+        self._redundant_joints_update = None
+        check_uniform_redundancy_config(self._config, "SCC")
+        first = self._config[0]
+        if not first.detect_redundant_kinematics or self._bilateral_solver is None:
+            return
+
+        # Cover all kinematic rows with shifts, which replace their diagonal floor
+        state = self._data.state
+        state.kinematic_cts_offset = model.info.joint_kinematic_cts_group_offset
+        if has_kinematic_loops(model):
+            self._num_kinematic_cts = model.info.num_joint_kinematic_cts
+            self._redundant_joints_update = first.redundant_kinematics_update
+            if self._redundant_joints_update != "once":
+                self._redundant_joints = self._make_redundancy_detection(sparse)
+                state.redundant_shifts = self._redundant_joints.shifts
+                return
+
+        # Keep only the shifts between the detections in the `"once"` mode, and zero shifts without loops
+        rows = max(self._size.max_of_num_kinematic_joint_cts, 1)
+        state.redundant_shifts = wp.zeros((self._size.num_worlds, rows), dtype=wp.float32, device=self._device)
+
+    def _make_redundancy_detection(self, sparse: bool) -> RedundantRowShift:
+        """Allocate the detection of redundant kinematic joint rows."""
+        return RedundantRowShift(
+            num_worlds=self._size.num_worlds,
+            max_rows=self._size.max_of_num_kinematic_joint_cts,
+            threshold=self._config[0].redundant_kinematics_pivot_threshold,
+            check=self._redundant_joints_update == "checked",
+            sparse=sparse,
+            device=self._device,
+        )
+
+    def _detect_redundant_rows(self, problem: DualProblem, detection: RedundantRowShift) -> None:
+        """Detect the redundant kinematic joint rows, whose shifts the bilateral factorizations add."""
+        offset = self._data.state.kinematic_cts_offset
+        if problem.sparse:
+            delassus = problem.delassus
+            detection.assemble(
+                offset,
+                self._num_kinematic_cts,
+                delassus.constraint_jacobian,
+                delassus._model.info.bodies_offset,
+                delassus._model.bodies.inv_m_i,
+                delassus._data.bodies.inv_I_i,
+                problem.data.P,
+            )
+        else:
+            detection.load(problem.data.dim, offset, self._num_kinematic_cts, problem.data.D, shift_matrix=False)
+        detection.detect(reuse=self._redundant_joints_update == "checked")
+
+    def _make_body_color_nodes(self, model: ModelKamino) -> wp.array[wp.int32]:
+        """Map each body to the graph node that inequality coloring separates.
+
+        A colored sweep applies one velocity update per color, so same-color
+        inequalities must not couple. Body coloring ensures that for the
+        Delassus matrix. The bilateral Schur complement also couples every pair
+        of bodies joined through eliminated joint rows, so the Schur path maps
+        each such component to one node, its lowest body index. Immovable
+        bodies couple nothing and do not join components.
+        """
+        num_bodies = max(1, self._size.sum_of_num_bodies)
+        if self._use_schur_complement and self._num_joints > 0:
+            bilateral_cts = model.joints.num_kinematic_cts.numpy() + model.joints.num_dynamic_cts.numpy()
+            bid_B = model.joints.bid_B.numpy()
+            bid_F = model.joints.bid_F.numpy()
+            immovable = model.bodies.is_immovable.numpy() != 0
+            joined = (bilateral_cts > 0) & (bid_B >= 0) & (bid_F >= 0)
+            joined[joined] &= ~immovable[bid_B[joined]] & ~immovable[bid_F[joined]]
+            nodes = connected_component_labels(num_bodies, bid_B[joined], bid_F[joined])
+        else:
+            nodes = np.arange(num_bodies, dtype=np.int32)
+        return wp.array(nodes, dtype=wp.int32, device=self._device)
 
     def _make_bilateral_solve_schedule(self, configs: list[SCCSolver.Config]) -> tuple[bool, ...]:
         """Return host-side repeated bilateral solve points for direct-block SCC."""
@@ -324,7 +449,7 @@ class SCCSolver:
         )
 
     def _allocate_bilateral_solver(self, model: ModelKamino):
-        """Allocate the reduced dense operator used for bilateral SCC solves."""
+        """Allocate the bilateral vector layout and the selected factor storage."""
         self._bilateral_solver = None
         self._data.bilateral_operator = None
         if model.size.sum_of_num_bilateral_joint_cts == 0:
@@ -347,11 +472,13 @@ class SCCSolver:
             kwargs.setdefault("factorize_block_size", 64)
             kwargs.setdefault("solve_block_dim", 256)
             solver_class = LLTBlockedSolver
-        else:
+        elif solver_type == "LLTBRCM":
             kwargs.setdefault("capacity_stride", True)
             if self._device.is_cuda and model.size.num_worlds >= 2048:
                 kwargs.setdefault("solve_block_dim", 128)
             solver_class = LLTBlockedRCMSolver
+        else:
+            solver_class = LDLBlockSparseSolver
 
         bilateral_joint_cts_per_world = model.info.num_joint_bilateral_cts.numpy().astype(int).tolist()
         # LLT metadata requires positive blocks; assembly makes zero-row worlds disconnected identities.
@@ -367,7 +494,12 @@ class SCCSolver:
         operator.info.finalize(capacities, dtype=float32, device=self._device)
         self._data.bilateral_dim = wp.array(factor_dims, dtype=wp.int32, device=self._device)
         operator.info.dim = self._data.bilateral_dim
-        operator.mat = wp.zeros(shape=(operator.info.total_mat_size,), dtype=float32, device=self._device)
+        if solver_type == "LDL":
+            rows, edges = sparse_factor.joint_block_pattern(model, capacities)
+            kwargs.update(block_rows=rows, block_edges=edges)
+        else:
+            validate_dense_matrix_shape(operator.info.matrix_shape, float32)
+            operator.mat = wp.zeros(shape=operator.info.matrix_shape, dtype=float32, device=self._device)
         self._data.state.bilateral_rhs = wp.zeros(operator.info.total_vec_size, dtype=float32, device=self._device)
         self._data.state.bilateral_solution = wp.zeros(operator.info.total_vec_size, dtype=float32, device=self._device)
         self._data.state.bilateral_preconditioner = wp.zeros(
@@ -375,6 +507,8 @@ class SCCSolver:
         )
         self._data.bilateral_operator = operator
         self._bilateral_solver = solver_class(operator=operator, device=self._device, **kwargs)
+        if solver_type == "LDL":
+            sparse_factor.allocate_response(self._data.state, model.size.num_worlds, self._device)
 
     @staticmethod
     def _check_config(
@@ -420,6 +554,10 @@ class SCCSolver:
         * `info.status` is overwritten wholesale at the end of every `solve()` call if info
           collection is enabled.
         """
+        # Detect the redundant joint rows again at the next solve, unless they are detected once
+        if self._redundant_joints is not None:
+            self._redundant_joints.reset(world_mask)
+
         if world_mask is None:
             self._data.solution.zero()
         else:
@@ -503,6 +641,76 @@ class SCCSolver:
             elif self._use_schur_complement:
                 self._data.state.allocate_dense_projection(self._size)
 
+    def _launch_colored_pgs(
+        self,
+        problem: DualProblem,
+        block_iteration: int,
+        *,
+        enable_adaptive: bool,
+        D: wp.array2d[float32] | None = None,
+    ) -> None:
+        """Launch dense colored PGS on ``D`` (default: the problem's Delassus matrix).
+
+        The friction load always reads the unprojected Delassus diagonal.
+        """
+        state = self._data.state
+        threads_per_world = 64 if self.device.is_cuda else 1
+        wp.launch(
+            kernel=_solve_scc_inequalities_colored_pgs,
+            dim=self._size.num_worlds * threads_per_world,
+            inputs=[
+                problem.data.dim,
+                problem.data.vio,
+                problem.data.nbc,
+                problem.data.nl,
+                problem.data.nc,
+                problem.data.bcgo,
+                problem.data.lcgo,
+                problem.data.ccgo,
+                problem.data.bcio,
+                problem.data.cio,
+                problem.data.iio,
+                problem.data.mu,
+                problem.data.bound_lower,
+                problem.data.bound_upper,
+                problem.data.D if D is None else D,
+                problem.data.D,
+                problem.data.P,
+                problem.data.v_b_friction,
+                block_iteration,
+                state.inequality_num_colors,
+                state.inequality_ids_by_color,
+                state.inequality_color_starts,
+                self._data.config,
+                wp.bool(enable_adaptive),
+                self._data.status,
+                state.scratch,
+                state.v_aug,
+                self._data.solution.lambdas,
+            ],
+            device=self.device,
+            block_dim=threads_per_world,
+        )
+
+    def write_world_residual(self, world_residual: wp.array[wp.float32]) -> None:
+        """Write the terminal residual of each world relative to its stopping tolerance.
+
+        The value is ``max(r_p, r_d, r_c) / tolerance`` of the latest solve, where
+        ``r_d`` includes the bilateral residual, so values at most one satisfy the
+        full-system convergence check. With a zero tolerance, zero residuals report
+        zero and others infinity. A failed APGD line search reports infinity.
+
+        Args:
+            world_residual: Output array with at least ``num_worlds`` entries.
+        """
+        wp.launch(
+            _write_scc_world_residual,
+            dim=self._size.num_worlds,
+            inputs=[self.data.config, self.data.status],
+            outputs=[world_residual],
+            device=self._device,
+        )
+
     def solve(self, problem: DualProblem):
         """Solve the cone-complementarity problem defined by ``problem``.
 
@@ -560,6 +768,8 @@ class SCCSolver:
             inputs=[self._data.status],
             device=self.device,
         )
+        if self._redundant_joints is not None:
+            self._detect_redundant_rows(problem, self._redundant_joints)
 
         if problem.sparse:
             if self._sparse_path is None:
@@ -588,7 +798,6 @@ class SCCSolver:
                 dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
                 inputs=[
                     problem.data.dim,
-                    problem.data.mio,
                     problem.data.vio,
                     problem.data.D,
                     problem.data.v_f,
@@ -671,6 +880,11 @@ class SCCSolver:
             ],
             device=self.device,
         )
+
+        # The solution is in the variables of the current joint decoupling, which an internal
+        # warm-start must know to rebase it, whichever way this solve was started
+        if problem.joint_decoupling is not None:
+            problem.joint_decoupling.record_solution_coupling_coef()
 
     def _solve_apgd(self, problem: DualProblem) -> None:
         """Replace unilateral PGS phases while retaining the existing bilateral schedule."""
@@ -779,6 +993,7 @@ class SCCSolver:
                 problem.data.nc,
                 problem.data.iio,
                 state.inequality_bodies,
+                self._body_color_nodes,
                 state.inequality_body_color_masks,
                 state.inequality_colors,
                 state.inequality_num_colors,
@@ -806,7 +1021,6 @@ class SCCSolver:
             dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
             inputs=[
                 problem.data.dim,
-                problem.data.mio,
                 problem.data.vio,
                 problem.data.nbc,
                 problem.data.nl,
@@ -819,45 +1033,9 @@ class SCCSolver:
             ],
             device=self.device,
         )
-        threads_per_world = 64 if self.device.is_cuda else 1
         # Inequality-only solves need no host work between PGS blocks.
         for block_iteration in (_FUSED_INEQUALITY_BLOCK,):
-            wp.launch(
-                kernel=_solve_scc_inequalities_colored_pgs,
-                dim=self._size.num_worlds * threads_per_world,
-                inputs=[
-                    problem.data.dim,
-                    problem.data.mio,
-                    problem.data.vio,
-                    problem.data.nbc,
-                    problem.data.nl,
-                    problem.data.nc,
-                    problem.data.bcgo,
-                    problem.data.lcgo,
-                    problem.data.ccgo,
-                    problem.data.bcio,
-                    problem.data.cio,
-                    problem.data.iio,
-                    problem.data.mu,
-                    problem.data.bound_lower,
-                    problem.data.bound_upper,
-                    problem.data.D,
-                    problem.data.P,
-                    problem.data.v_b_friction,
-                    block_iteration,
-                    state.inequality_num_colors,
-                    state.inequality_ids_by_color,
-                    state.inequality_color_starts,
-                    self._data.config,
-                    False,
-                    self._data.status,
-                    state.scratch,
-                    state.v_aug,
-                    self._data.solution.lambdas,
-                ],
-                device=self.device,
-                block_dim=threads_per_world,
-            )
+            self._launch_colored_pgs(problem, block_iteration, enable_adaptive=False)
         wp.launch(
             kernel=_set_scc_direct_status_iterations,
             dim=self._size.num_worlds,
@@ -874,7 +1052,6 @@ class SCCSolver:
             dim=(self._size.num_worlds, self._size.max_of_num_bilateral_joint_cts),
             inputs=[
                 problem.data.dim,
-                problem.data.mio,
                 problem.data.vio,
                 problem.data.njc,
                 problem.data.D,
@@ -911,6 +1088,9 @@ class SCCSolver:
         """Extract, symmetrically scale, and factor the bilateral block ``D_bb``."""
         operator = self._data.bilateral_operator
         operator.info.dim = self._data.bilateral_dim
+        if isinstance(self._bilateral_solver, LDLBlockSparseSolver):
+            sparse_factor.factor_dense(self._bilateral_solver, problem, self._data.state)
+            return
         wp.launch(
             kernel=_copy_bilateral_block,
             dim=(
@@ -919,12 +1099,12 @@ class SCCSolver:
             ),
             inputs=[
                 problem.data.dim,
-                problem.data.mio,
                 problem.data.njc,
                 problem.data.D,
-                operator.info.mio,
                 operator.info.maxdim,
                 operator.info.vio,
+                self._data.state.kinematic_cts_offset,
+                self._data.state.redundant_shifts,
                 operator.mat,
                 self._data.state.bilateral_preconditioner,
             ],
@@ -954,14 +1134,12 @@ class SCCSolver:
             device=self.device,
         )
         self._prepare_inequality_coloring(problem)
-        threads_per_world = 64 if self.device.is_cuda else 1
         for block_iteration in range(self._max_alternating_iterations):
             wp.launch(
                 kernel=_compute_scc_unilateral_velocities,
                 dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
                 inputs=[
                     problem.data.dim,
-                    problem.data.mio,
                     problem.data.vio,
                     problem.data.nbc,
                     problem.data.nl,
@@ -974,42 +1152,7 @@ class SCCSolver:
                 ],
                 device=self.device,
             )
-            wp.launch(
-                kernel=_solve_scc_inequalities_colored_pgs,
-                dim=self._size.num_worlds * threads_per_world,
-                inputs=[
-                    problem.data.dim,
-                    problem.data.mio,
-                    problem.data.vio,
-                    problem.data.nbc,
-                    problem.data.nl,
-                    problem.data.nc,
-                    problem.data.bcgo,
-                    problem.data.lcgo,
-                    problem.data.ccgo,
-                    problem.data.bcio,
-                    problem.data.cio,
-                    problem.data.iio,
-                    problem.data.mu,
-                    problem.data.bound_lower,
-                    problem.data.bound_upper,
-                    problem.data.D,
-                    problem.data.P,
-                    problem.data.v_b_friction,
-                    block_iteration,
-                    self._data.state.inequality_num_colors,
-                    self._data.state.inequality_ids_by_color,
-                    self._data.state.inequality_color_starts,
-                    self._data.config,
-                    False,
-                    self._data.status,
-                    self._data.state.scratch,
-                    self._data.state.v_aug,
-                    self._data.solution.lambdas,
-                ],
-                device=self.device,
-                block_dim=threads_per_world,
-            )
+            self._launch_colored_pgs(problem, block_iteration, enable_adaptive=False)
             if self._should_solve_bilateral_after_block(block_iteration):
                 self._set_bilateral_active_dim(problem, block_iteration)
                 self._solve_bilateral_block(problem, active_dim=self._data.state.bilateral_active_dim)
@@ -1040,30 +1183,30 @@ class SCCSolver:
 
         operator = self._data.bilateral_operator
         use_permutation = isinstance(self._bilateral_solver, LLTBlockedRCMSolver)
-        permutation = self._bilateral_solver.P if use_permutation else self._data.state.projected_mio
+        permutation = self._bilateral_solver.P if use_permutation else self._data.state.dummy_permutation
         unilateral_begin = 0
         unilateral_count = self._max_unilateral_rows
-        wp.launch(
-            kernel=_solve_bilateral_contact_response,
-            dim=(self._size.num_worlds, unilateral_count),
-            inputs=[
-                problem.data.dim,
-                problem.data.mio,
-                problem.data.njc,
-                operator.info.mio,
-                operator.info.maxdim,
-                operator.info.vio,
-                self._data.state.bilateral_preconditioner,
-                self._data.state.projected_mio,
-                problem.data.D,
-                self._bilateral_solver.L,
-                permutation,
-                use_permutation,
-                unilateral_begin,
-                self._data.state.projected_D,
-            ],
-            device=self.device,
-        )
+        if isinstance(self._bilateral_solver, LDLBlockSparseSolver):
+            sparse_factor.response_dense(self, problem)
+        else:
+            wp.launch(
+                kernel=_solve_bilateral_contact_response,
+                dim=(self._size.num_worlds, unilateral_count),
+                inputs=[
+                    problem.data.dim,
+                    problem.data.njc,
+                    operator.info.maxdim,
+                    operator.info.vio,
+                    self._data.state.bilateral_preconditioner,
+                    problem.data.D,
+                    self._bilateral_solver.L,
+                    permutation,
+                    use_permutation,
+                    unilateral_begin,
+                    self._data.state.projected_D,
+                ],
+                device=self.device,
+            )
         wp.launch(
             kernel=_assemble_bilateral_contact_response,
             dim=(
@@ -1073,11 +1216,9 @@ class SCCSolver:
             ),
             inputs=[
                 problem.data.dim,
-                problem.data.mio,
                 problem.data.njc,
                 operator.info.vio,
                 self._data.state.bilateral_preconditioner,
-                self._data.state.projected_mio,
                 problem.data.D,
                 permutation,
                 use_permutation,
@@ -1097,13 +1238,11 @@ class SCCSolver:
         )
 
         self._prepare_inequality_coloring(problem)
-        threads_per_world = 64 if self.device.is_cuda else 1
         wp.launch(
             kernel=_compute_scc_unilateral_velocities,
             dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
             inputs=[
                 problem.data.dim,
-                problem.data.mio,
                 problem.data.vio,
                 problem.data.nbc,
                 problem.data.nl,
@@ -1116,41 +1255,11 @@ class SCCSolver:
             ],
             device=self.device,
         )
-        wp.launch(
-            kernel=_solve_scc_inequalities_colored_pgs,
-            dim=self._size.num_worlds * threads_per_world,
-            inputs=[
-                problem.data.dim,
-                self._data.state.projected_mio,
-                problem.data.vio,
-                problem.data.nbc,
-                problem.data.nl,
-                problem.data.nc,
-                problem.data.bcgo,
-                problem.data.lcgo,
-                problem.data.ccgo,
-                problem.data.bcio,
-                problem.data.cio,
-                problem.data.iio,
-                problem.data.mu,
-                problem.data.bound_lower,
-                problem.data.bound_upper,
-                self._data.state.projected_D,
-                problem.data.P,
-                problem.data.v_b_friction,
-                _FUSED_BILATERAL_BLOCK,
-                self._data.state.inequality_num_colors,
-                self._data.state.inequality_ids_by_color,
-                self._data.state.inequality_color_starts,
-                self._data.config,
-                wp.bool(self.device.is_cuda),
-                self._data.status,
-                self._data.state.scratch,
-                self._data.state.v_aug,
-                self._data.solution.lambdas,
-            ],
-            device=self.device,
-            block_dim=threads_per_world,
+        self._launch_colored_pgs(
+            problem,
+            _FUSED_BILATERAL_BLOCK,
+            enable_adaptive=self.device.is_cuda,
+            D=self._data.state.projected_D,
         )
 
         self._set_bilateral_active_dim(problem, -1)
@@ -1171,6 +1280,10 @@ class SCCSolver:
         )
 
     def _warmstart_from_solution(self, problem: DualProblem):
+        # The stored solution is in the variables of the joint decoupling of its own step, whose
+        # body share may differ from the current one, so express it in the current variables
+        if problem.joint_decoupling is not None:
+            problem.joint_decoupling.rebase_solution(self._data.solution.lambdas, self._data.solution.v_plus)
         wp.launch(
             kernel=apply_dual_preconditioner_to_solution,
             dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
@@ -1229,6 +1342,11 @@ class SCCSolver:
                 ],
                 device=self.device,
             )
+            # The containers hold the impulses of the original rows
+            if problem.joint_decoupling is not None:
+                problem.joint_decoupling.decouple_solution(
+                    problem.data.P, self._data.solution.lambdas, self._data.solution.v_plus
+                )
         if limits is not None and limits.model_max_limits_host > 0:
             wp.launch(
                 kernel=warmstart_limit_constraints,

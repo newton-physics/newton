@@ -82,7 +82,8 @@ For contact-dominated rigid-body and articulation problems, use this order:
    effort limits, armature, or joint friction only where the selected solver
    supports them.
 8. **Optimize performance last.** Reduce collision frequency, contact count,
-   solver iterations, or substeps only after the behavior is acceptable.
+   solver iterations, or substeps only after the behavior is acceptable. See
+   :ref:`performance-guide`.
 
 Do not hide model errors with extreme solver settings. Bad mass ratios,
 incorrect inertia tensors, overlapping collision geometry, and over-stiff
@@ -117,8 +118,9 @@ refreshes** as a practical alternative to full continuous collision detection
 Newton can keep possible contacts between nearby objects before they touch.
 The experimental :class:`CollisionSubstepScheduler` reuses this information for
 several solver steps, checking again as the objects move. This can reduce
-collision-detection work while keeping the solver timestep small, including
-for falling and thrown objects.
+collision-detection work for sufficiently stable motion while keeping the
+solver timestep small. Falling and thrown objects under gravity can require
+collision checks every substep because their velocities keep changing.
 
 Tune these three controls together:
 
@@ -130,12 +132,17 @@ Tune these three controls together:
 * ``collision_dt_max``: the longest allowed time between collision checks.
   Lower this cap if contacts need more frequent updates.
 
-Ordinary velocity-adapted detection keeps possible contacts that current motion
+Velocity-adapted detection keeps possible contacts that current motion
 could close before the next check, up to the configured distance limit. Supply
-that time as ``pipeline.collide(..., dt=collision_dt)``. During scheduled checks,
-the pipeline instead keeps possible contacts throughout that distance, including
-between objects currently moving apart. This distance reserve lets the scheduler
-reuse contacts through small velocity changes without checking again immediately.
+that time as ``pipeline.collide(..., dt=collision_dt)``. Scheduled checks preserve
+this velocity-guided extension. After a collidable shape changes linear or
+angular velocity, the scheduler refreshes contacts with a one-substep prediction
+horizon. Rotating shapes also require one-substep horizons because their
+witness approach directions change even at constant angular velocity.
+Gravity and impacts can therefore require a check every substep.
+Monitor ``interval_overflow`` for travel beyond the configured distance limit,
+and use enough substeps for abrupt motion: forces and impulses within a substep
+can invalidate the velocity forecast before the scheduler observes them.
 See :ref:`speculative-contacts` for callback setup, CUDA graph requirements,
 refresh rules, and supported geometry.
 
@@ -149,9 +156,9 @@ Choose a solver that uses these contacts:
 * **Steel** supports separated contacts by default. ``contact_speculative_scale``
   controls how much of the gap may close per step; ``contact_gap_gate`` can
   discard farther contacts. See :class:`~newton.solvers.SolverSteel`.
-* **Kamino LOX** keeps separated contacts by default; other Kamino modes cull
-  them by default. See :doc:`/solvers/kamino` and
-  ``config.dynamics.cull_speculative_contacts``.
+* **Kamino LOX** keeps separated contacts; other Kamino modes cull those that
+  cannot close their gap within the step. See :doc:`/solvers/kamino` and
+  ``config.dynamics.cull_unreachable_contacts``.
 
 Measure total runtime as well as collision-check counts at the fastest expected
 motion. Fast scenes may still check every substep and incur scheduling overhead;
@@ -232,9 +239,10 @@ Symptom Table
        constraints.
      - Runtime
    * - Simulation is too slow
-     - Reduce substeps, contact refresh rate, and expensive contact models.
-     - Lower iterations if available; simplify collision geometry; reduce
-       contact buffers or contact count when safe.
+     - Profile the simulation and address execution overhead first (see
+       :ref:`performance-guide`).
+     - Reduce substeps, iterations, or contact refresh rate; simplify
+       collision geometry or contact models, and validate accuracy.
      - Accuracy
 
 Going Deeper
@@ -246,5 +254,7 @@ Going Deeper
   math.
 - :ref:`Tuning MuJoCo` — the MuJoCo-Warp constraint model, ``ke``/``kd`` to
   ``solref``/``solimp`` mapping, and task templates.
+- :ref:`performance-guide` — CUDA graph capture, buffer sizing, and
+  benchmarking.
 - :ref:`Tuning VBD` — the VBD mental model, parameter effects, failure modes
   and fixes, and known-good parameter combinations (in development).

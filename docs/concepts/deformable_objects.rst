@@ -7,8 +7,8 @@ Deformable Objects
 ==================
 
 Each deformable object has a label, a world index, and ranges identifying its
-simulation elements. The families describe geometry: curves, surfaces, and
-volumes. Native construction and supported USD imports record these objects
+simulation elements. The families describe geometry: curves, surfaces,
+volumes, and point sets. Native construction and supported USD imports record these objects
 on the builder. Finalization exposes their labels, worlds, and ranges on the model.
 
 The sections below explain what each family records. See :ref:`usd_parsing`
@@ -24,12 +24,13 @@ Builder labels and worlds
 .. experimental::
 
    The builder's ``curve_label`` / ``curve_world``, ``surface_label`` /
-   ``surface_world``, and ``volume_label`` / ``volume_world`` lists may change
-   without the normal deprecation period.
+   ``surface_world``, ``volume_label`` / ``volume_world``, and
+   ``point_set_label`` / ``point_set_world`` lists may change without the
+   normal deprecation period.
 
 Each pair contains one label and world index per deformable object. Native
 construction records explicit labels or generates names such as ``curve_0``,
-``surface_0``, and ``volume_0``. USD imports use the simulation prim's path, or
+``surface_0``, ``volume_0``, and ``point_set_0``. USD imports use the simulation prim's path, or
 the graph identifier for welded curves. Labels may repeat. An index in these
 lists identifies a deformable object, not a body or particle.
 
@@ -59,8 +60,9 @@ Model labels and ranges
 
 .. experimental::
 
-   The model's ``curve_*``, ``surface_*``, and ``volume_*`` label, world,
-   count, and range attributes may change without the normal deprecation period.
+   The model's ``curve_*``, ``surface_*``, ``volume_*``, and ``point_set_*``
+   label, world, count, and range attributes may change without the normal
+   deprecation period.
 
 :meth:`~newton.ModelBuilder.finalize` copies the labels, worlds, and simulation
 ranges to public :class:`~newton.Model` attributes without reordering the
@@ -272,3 +274,89 @@ or tetrahedron.
 Supported USD volume imports record each simulation ``TetMesh`` prim once,
 using its prim path as the label. Native and USD-created volumes use the same
 model attributes and :class:`~newton.selection.DeformableVolumeView`.
+
+Point sets
+----------
+
+A point set contains particles without connectivity, such as a granular,
+snow, or fluid material. :meth:`~newton.ModelBuilder.add_particle_grid` records
+one point set per call. :meth:`~newton.ModelBuilder.add_particles` records one
+only when it receives a ``label``, because other constructors also add
+particles through it. Particles added without a label belong to no point set.
+The builder stores its label and world in ``point_set_label`` and
+``point_set_world``.
+
+The model exposes ``point_set_label``, ``point_set_world``, and
+``point_set_count``. Its ranges are ``point_set_particle_start/end``. A point
+set index identifies the complete material body, not an individual particle.
+
+Supported USD simulation ``Points`` imports, such as MPM materials, record each
+prim once, using its prim path as the label. The ``path_particle_map`` returned
+by :meth:`~newton.ModelBuilder.add_usd` remains an import-time snapshot of the
+source builder; the recorded point sets follow later composition. Native and
+USD-created point sets use the same model attributes and
+:class:`~newton.selection.DeformablePointSetView`.
+
+.. _deformable-objects-kinematic-particles:
+
+Kinematic particles
+-------------------
+
+.. experimental::
+
+   :attr:`ParticleFlags.KINEMATIC <newton.ParticleFlags.KINEMATIC>` and
+   :attr:`Control.particle_target_q <newton.Control.particle_target_q>` may change
+   without prior notice.
+
+Flag a particle ``ParticleFlags.ACTIVE | ParticleFlags.KINEMATIC`` to drive it to a
+prescribed position. Each ``solver.step(state_in, state_out, control, contacts, dt)``
+then sets ``state_out.particle_q`` to ``control.particle_target_q`` exactly and
+``state_out.particle_qd`` to ``(target - state_in.particle_q) / dt``. Gravity, applied
+forces, elasticity, and contacts do not move the particle, but neighbors, bodies,
+friction, and damping all see its motion. The target buffer is indexed by global
+particle index like :attr:`State.particle_q <newton.State.particle_q>`, so one write
+kernel covers every world.
+
+.. code-block:: python
+
+   builder.add_particle(pos, vel, mass, flags=newton.ParticleFlags.ACTIVE | newton.ParticleFlags.KINEMATIC)
+   ...
+   control = model.control()  # particle_target_q starts at model.particle_q
+   for _ in range(substeps):
+       wp.launch(write_targets, dim=n, inputs=[t], outputs=[control.particle_target_q])
+       solver.step(state_0, state_1, control, contacts, sim_dt)
+       state_0, state_1 = state_1, state_0
+
+- **Missing targets.** Without a Control or with ``particle_target_q`` set to ``None``,
+  kinematic particles hold their ``state_in`` position with zero velocity.
+  :meth:`Model.control(clone_variables=False) <newton.Model.control>` leaves the target
+  ``None``.
+- **Substeps.** The target is the end pose of one ``step()`` call; nothing is
+  interpolated. Write the target every substep for smooth motion.
+- **Grasp and release.** Flags are read every step, so toggling the bit on the device
+  needs no :meth:`~newton.solvers.SolverBase.notify_model_changed`. A target equal to
+  the current ``state.particle_q`` grasps without a position jump but stops the
+  particle; ``particle_q + particle_qd * dt`` keeps its velocity. Clearing the bit
+  releases the particle with its last driven velocity.
+- **Reset.** :meth:`~newton.solvers.SolverBase.reset` does not touch Control; rewrite
+  targets for reset worlds. :meth:`Control.clear(model) <newton.Control.clear>` restores
+  all of them to ``model.particle_q``.
+- **Collision.** Contacts from :meth:`~newton.CollisionPipeline.collide` are generated
+  at ``state_in``, and Divide and Truncate (DAT) does not sweep the kinematic path.
+  Keep per-step target motion within the contact margin; a fast kinematic particle can
+  tunnel through cloth, as with kinematic bodies.
+- **Input state.** Kinematic particles are driven only through
+  ``control.particle_target_q``. When a target is given, a position written to
+  ``state.particle_q`` is replaced by it on the next step. :class:`~newton.solvers.SolverVBD` writes the targets
+  into ``state_in.particle_q`` at the start of the step.
+- **Support.** :class:`~newton.solvers.SolverVBD`,
+  :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverSemiImplicit`, and
+  :class:`~newton.solvers.SolverFeatherstone`. :class:`~newton.solvers.SolverStyle3D`,
+  :class:`~newton.solvers.SolverImplicitMPM`, and :class:`~newton.solvers.SolverMuJoCo`
+  raise ``NotImplementedError`` if a particle is kinematic at construction; they ignore
+  the flag if it is set later.
+  :class:`~newton.solvers.SolverCoupled` entries copy particle flags at construction,
+  so set the flag before building the coupled solver. An entry with kinematic particles
+  must use ``substeps=1``, and kinematic particles cannot be coupling proxies.
+
+Legacy pins with zero mass or a cleared ``ACTIVE`` flag keep their previous behavior.

@@ -14,6 +14,7 @@ from newton._src.geometry.contact_reduction_global import (
     PREDICTIVE_BIN_ID,
     GlobalContactReducer,
     GlobalContactReducerData,
+    create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
     export_and_reduce_contact_centered_two_spatial_depths,
     export_and_reduce_predictive_contact,
@@ -550,6 +551,7 @@ def _expected_contended_clearances(clearance_order: int) -> list[float]:
 
 
 _export_reduced_contacts = create_export_reduced_contacts_kernel(write_contact_simple)
+_export_marked_contacts = create_export_marked_contacts_kernel(write_contact_simple)
 
 
 def _make_predictive_reducer(capacity, device, deterministic):
@@ -650,6 +652,8 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
     writer_data.collision_update_dt = 0.0
     writer_data.max_speculative_extension = 0.0
     reducer.exported_flags.zero_()
+    shape_types = wp.zeros(2, dtype=wp.int32, device=device)
+    shape_data = wp.zeros(2, dtype=wp.vec4, device=device)
     total_blocks = 128
     wp.launch_tiled(
         _export_reduced_contacts,
@@ -663,8 +667,8 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
             reducer.shape_pairs,
             reducer.contact_fingerprints,
             reducer.exported_flags,
-            wp.zeros(2, dtype=wp.int32, device=device),
-            wp.zeros(2, dtype=wp.vec4, device=device),
+            shape_types,
+            shape_data,
             shape_gap,
             writer_data,
             total_blocks,
@@ -674,6 +678,13 @@ def _export_reducer_contacts(reducer: GlobalContactReducer, device):
         device=device,
         block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
     )
+    if reducer.deterministic:
+        wp.launch(
+            _export_marked_contacts,
+            dim=total_blocks,
+            inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_blocks],
+            device=device,
+        )
     return int(contact_count.numpy()[0]), contact_position.numpy()
 
 
@@ -902,11 +913,11 @@ def test_stationary_contacts_match_non_speculative_pipeline(test, device):
     state = model.state()
 
     pipelines = (
-        newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True),
+        newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN),
         newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             speculative_contact_gap_max=0.25,
         ),
     )
@@ -1048,7 +1059,7 @@ def test_adaptive_collision_schedule_reacts_to_acceleration(test, device):
     builder.add_shape_sphere(body, radius=0.1)
     model = builder.finalize(device=device)
     states = (model.state(), model.state())
-    pipeline = newton.CollisionPipeline(model, speculative_contact_gap_max=travel_budget)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", speculative_contact_gap_max=travel_budget)
     solver = newton.solvers.SolverXPBD(model, iterations=1)
     collision_calls = wp.zeros(1, dtype=wp.int32, device=device)
 
@@ -1398,7 +1409,10 @@ def test_speculative_mesh_sdf_retains_rotating_leading_feature(test, device, sch
             pipeline.collide(state, contacts, dt=horizon)
             if not first_points:
                 count = int(contacts.rigid_contact_count.numpy()[0])
-                first_points.append(contacts.rigid_contact_point0.numpy()[:count])
+                # A one-substep horizon may initially admit no contacts while
+                # the rod is separated. Inspect the first admitted manifold.
+                if count > 0:
+                    first_points.append(contacts.rigid_contact_point0.numpy()[:count])
 
         def step(state_in, state_out, dt):
             solver.step(state_in, state_out, None, contacts, dt)
@@ -1412,6 +1426,7 @@ def test_speculative_mesh_sdf_retains_rotating_leading_feature(test, device, sch
         # Millimeter-scale SDF error is acceptable; losing the leading end
         # allows centimeter-scale penetration even with 1 ms substeps.
         test.assertGreater(float(minimum.numpy()[0]), -0.002)
+        test.assertTrue(first_points, "The rotating rod must generate contacts")
         rod_points = first_points[0]
     else:
         pipeline.collide(states[0], contacts, dt=0.03)
@@ -1419,7 +1434,11 @@ def test_speculative_mesh_sdf_retains_rotating_leading_feature(test, device, sch
         rod_points = contacts.rigid_contact_point0.numpy()[:count]
 
     test.assertGreater(len(rod_points), 1)
-    test.assertLess(float(rod_points[:, 0].min()), -0.3)
+    if not scheduled:
+        # This fixture starts with the negative end penetrating the board.
+        # In the scheduled fixture that end is separated by about 5 mm and
+        # receding, so velocity-guided admission may correctly omit it.
+        test.assertLess(float(rod_points[:, 0].min()), -0.3)
     test.assertGreater(float(rod_points[:, 0].max()), 0.3)
 
 

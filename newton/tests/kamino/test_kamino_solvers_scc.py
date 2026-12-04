@@ -22,17 +22,27 @@ from newton._src.solvers.kamino._src.geometry.keying import KeySorter
 from newton._src.solvers.kamino._src.integrators.euler import integrate_euler_semi_implicit
 from newton._src.solvers.kamino._src.kinematics.constraints import unpack_constraint_solutions, update_constraints_info
 from newton._src.solvers.kamino._src.kinematics.jacobians import DenseSystemJacobians
-from newton._src.solvers.kamino._src.linalg import LLTBlockedRCMSolver, LLTBlockedSolver
+from newton._src.solvers.kamino._src.linalg import (
+    DenseLinearOperatorData,
+    DenseSquareMultiLinearInfo,
+    LDLBlockSparseSolver,
+    LLTBlockedRCMSolver,
+    LLTBlockedSolver,
+)
 from newton._src.solvers.kamino._src.solvers.common import WarmStartMode
 from newton._src.solvers.kamino._src.solvers.metrics import SolutionMetrics
-from newton._src.solvers.kamino._src.solvers.scc import SCCSolver
+from newton._src.solvers.kamino._src.solvers.scc import SCCSolver, sparse_factor
+from newton._src.solvers.kamino._src.solvers.scc.decoupling import SparseDecoupledRows
+from newton._src.solvers.kamino._src.solvers.scc.effort_limit_condensation import EffortLimitCondensation
 from newton._src.solvers.kamino._src.solvers.scc.kernels import (
+    BILATERAL_DIAGONAL_FLOOR,
     BILATERAL_FAILED_PIVOT_SHIFT,
     _find_bilateral_factor_row_start,
     _initialize_scc_status,
     _solve_bilateral_unilateral_response,
     _solve_bilateral_unilateral_response_cooperative,
     _solve_scc_inequalities_colored_pgs,
+    bilateral_diagonal_shift,
 )
 from newton._src.solvers.kamino._src.solvers.scc.projections import (
     contact_friction_normal_load as _contact_friction_normal_load,
@@ -68,11 +78,22 @@ from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
 )
 from newton._src.solvers.kamino._src.solvers.scc.types import SCCConfigStruct, SCCState, convert_config_to_struct
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import expect_contact_capacity_warning, setup_tests, test_context
-from newton.tests.kamino.test_kamino_solvers_padmm import TestSetup
-from newton.tests.kamino.utils.extract import extract_delassus, extract_problem_vector
-from newton.tests.kamino.utils.make import make_containers, make_test_problem_fourbar, update_containers
-from newton.tests.unittest_utils import MODULE_LOAD_OUTPUT_RE, NewtonTestCase
+from newton.tests.kamino import expect_contact_capacity_warning, setup_test_output, setup_tests, test_context
+from newton.tests.kamino.test_kamino_solvers_padmm import (
+    TestSetup,
+    add_null_components,
+    delassus_null_bases,
+    make_redundant_fourbar,
+)
+from newton.tests.kamino.utils.extract import extract_delassus, extract_problem_vector, get_matrix_block
+from newton.tests.kamino.utils.make import (
+    make_containers,
+    make_row_storage,
+    make_test_problem_fourbar,
+    update_containers,
+)
+from newton.tests.kamino.utils.solver_configs import make_scc_dense_config, make_scc_sparse_config
+from newton.tests.unittest_utils import NewtonTestCase, requires
 from newton.tests.utils import basics, testing
 
 
@@ -387,10 +408,11 @@ def _evaluate_solution_metrics(test: TestSetup, solver: SCCSolver) -> dict[str, 
 
 class TestSCCSolver(NewtonTestCase):
     def setUp(self):
+        """Initialize the device and permit asset-download messages in the cold-cache DR Legs regression."""
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.device = wp.get_device(test_context.device)
-        self.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
+        setup_test_output(self)
 
     def test_00_sparse_projection_is_allocated_only_for_schur(self):
         """Allocate the large sparse response workspace only for Schur solves."""
@@ -444,7 +466,7 @@ class TestSCCSolver(NewtonTestCase):
         self.assertIsNone(default_config.scc.use_schur_complement)
         self.assertEqual(default_config.scc.tangential_warmstart_scale, 0.97)
         self.assertEqual(default_config.scc.bilateral_solve_interval, 1)
-        self.assertEqual(default_config.scc.bilateral_solver_type, "LLTB")
+        self.assertEqual(default_config.scc.bilateral_solver_type, "LLTBRCM")
         self.assertEqual(default_config.scc.bilateral_solver_kwargs, {})
 
         dense_config = SolverKamino.Config(
@@ -780,6 +802,7 @@ class TestSCCSolver(NewtonTestCase):
         self.assertIsNotNone(solver.data)
 
     def test_02_public_solver_step_with_scc(self):
+        """Verify the public SCC solver steps with opt-in LDL and finite state and diagnostics."""
         builder = newton.ModelBuilder()
         SolverKamino.register_custom_attributes(builder)
         builder.default_shape_cfg.margin = 0.0
@@ -810,18 +833,53 @@ class TestSCCSolver(NewtonTestCase):
                 max_alternating_iterations=500,
                 inequality_sweeps_per_iteration=1,
                 tolerance=1e-5,
+                bilateral_solver_type="LDL",
             )
         solver = SolverKamino(model, config=config)
         state_in = model.state()
         state_out = model.state()
         solver.step(state_in, state_out, control=None, contacts=None, dt=1e-3)
-        body_q = state_out.body_q.numpy()
-        body_qd = state_out.body_qd.numpy()
-        self.assertTrue(np.all(np.isfinite(body_q)))
-        self.assertTrue(np.all(np.isfinite(body_qd)))
+        self.assertTrue(np.all(np.isfinite(state_out.body_q.numpy())))
+        self.assertTrue(np.all(np.isfinite(state_out.body_qd.numpy())))
         self.assertIsInstance(solver._solver_kamino.solver_fd, SCCSolver)
+        self.assertIsInstance(solver._solver_kamino.solver_fd._bilateral_solver, LDLBlockSparseSolver)
+        self.assertIsNone(solver._solver_kamino.solver_fd.data.bilateral_operator.mat)
         self.assertFalse(solver._solver_kamino.config.dynamics.preconditioning)
         self.assertIsNotNone(solver._solver_kamino.solver_fd.data.info)
+
+        for sparse, metrics in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(sparse=sparse, metrics=metrics):
+                config = SolverKamino.Config(
+                    dynamics_solver="scc",
+                    scc=kamino_config.SCCSolverConfig(
+                        max_alternating_iterations=500,
+                        inequality_sweeps_per_iteration=1,
+                        tolerance=1e-5,
+                    ),
+                    collect_solver_info=True,
+                    sparse_dynamics=sparse,
+                    sparse_jacobian=sparse,
+                    compute_solution_metrics=metrics,
+                )
+                solver = SolverKamino(model, config=config)
+                state_in = model.state()
+                state_out = model.state()
+                solver.step(state_in, state_out, control=None, contacts=None, dt=1e-3)
+                body_q = state_out.body_q.numpy()
+                body_qd = state_out.body_qd.numpy()
+                self.assertTrue(np.all(np.isfinite(body_q)))
+                self.assertTrue(np.all(np.isfinite(body_qd)))
+                self.assertIsInstance(solver._solver_kamino.solver_fd, SCCSolver)
+                self.assertFalse(solver._solver_kamino.config.dynamics.preconditioning)
+                self.assertIsNotNone(solver._solver_kamino.solver_fd.data.info)
+
+                if not sparse:
+                    self.assertIsNone(solver._solver_kamino.problem_fd.delassus._solver)
+                self.assertIsNotNone(solver._solver_kamino.solver_fd._bilateral_solver)
+                if metrics:
+                    values = solver._solver_kamino.metrics.data
+                    for name in ("r_eom", "r_v_plus", "r_ncp_primal", "r_ncp_dual", "r_ncp_compl", "r_vi_natmap"):
+                        self.assertTrue(np.isfinite(getattr(values, name).numpy()).all(), name)
 
     def test_02a_public_solver_reset_accepts_global_mask_slot(self):
         """Accept a global reset slot as a no-op for Kamino state."""
@@ -996,6 +1054,8 @@ class TestSCCSolver(NewtonTestCase):
                     int32_array([6]),  # transpose_max_cols
                     column_major,  # transpose_column_major
                     0,  # world_start
+                    # No decoupled joint rows
+                    *SparseDecoupledRows(self.device).disabled_inputs(float_array([1.0])),
                 ],
                 device=self.device,
                 block_dim=threads_per_world,
@@ -1409,6 +1469,12 @@ class TestSCCSolver(NewtonTestCase):
 
     def test_03d1_sparse_scc_honors_per_world_bilateral_intervals(self):
         """Restrict sparse bilateral re-solves to each world's configured interval."""
+        for backend, ordering in (("LLTB", None), ("LDL", "meca"), ("LDL", "rcm")):
+            with self.subTest(backend=backend, ordering=ordering):
+                self._check_sparse_bilateral_intervals(backend, ordering)
+
+    def _check_sparse_bilateral_intervals(self, backend, ordering):
+        """Compare batched bilateral solve intervals against independent worlds for the selected backend."""
         builder = newton.ModelBuilder()
         builder.replicate(builder=basics.build_boxes_hinged(), copy_count=2)
         model = ModelKamino.from_newton(builder.finalize(device=self.device))
@@ -1430,10 +1496,14 @@ class TestSCCSolver(NewtonTestCase):
             kamino_config.SCCSolverConfig(
                 max_alternating_iterations=3,
                 bilateral_solve_interval=1,
+                bilateral_solver_type=backend,
+                bilateral_solver_kwargs={"ordering": ordering} if ordering else {},
             ),
             kamino_config.SCCSolverConfig(
                 max_alternating_iterations=3,
                 bilateral_solve_interval=99,
+                bilateral_solver_type=backend,
+                bilateral_solver_kwargs={"ordering": ordering} if ordering else {},
             ),
         ]
         solver = SCCSolver(
@@ -1446,6 +1516,9 @@ class TestSCCSolver(NewtonTestCase):
             config=configs,
             warmstart=WarmStartMode.NONE,
         )
+        self.assertIsInstance(solver._bilateral_solver, LDLBlockSparseSolver if backend == "LDL" else LLTBlockedSolver)
+        if ordering is not None:
+            self.assertEqual(solver._bilateral_solver.ordering, ordering)
         active_dim_updates = []
         set_bilateral_active_dim = solver._sparse_path.set_bilateral_active_dim
 
@@ -1467,8 +1540,8 @@ class TestSCCSolver(NewtonTestCase):
         # Sweeps stay fused; only the final solution matvec applies J^T separately.
         self.assertEqual(body_products.call_count, 1)
         self.assertIs(body_products.call_args.args[1], problem.delassus._vec_temp_body_space)
-        # CUDA prepares the RHS and scatters the result in the same solve CTA.
-        self.assertEqual(separate_bilateral_solves.call_count, 0 if self.device.is_cuda else 4)
+        # LLTB fuses the CUDA solve; LDL uses its level-scheduled triangular solves.
+        self.assertEqual(separate_bilateral_solves.call_count, 0 if self.device.is_cuda and backend == "LLTB" else 4)
 
         joint_dims = problem.data.njc.numpy()
         self.assertEqual([block_iteration for block_iteration, _ in active_dim_updates], [0, 1, -1])
@@ -1512,11 +1585,56 @@ class TestSCCSolver(NewtonTestCase):
             ):
                 fallback.solve(problem)
         self.assertEqual(fallback.data.state.bilateral_coupling.size, 1)
-        # CUDA fuses RHS construction; CPU adds four products to the final matvec.
-        self.assertEqual(body_products.call_count, 1 if self.device.is_cuda else 5)
+        # The LLTB CUDA inverse fuses RHS construction; other paths add four products.
+        self.assertEqual(body_products.call_count, 1 if self.device.is_cuda and backend == "LLTB" else 5)
         self.assertIs(body_products.call_args.args[1], problem.delassus._vec_temp_body_space)
         np.testing.assert_array_equal(fallback.data.state.bilateral_active_dim.numpy(), joint_dims)
         np.testing.assert_allclose(fallback.data.solution.lambdas.numpy(), expected, atol=2e-5, rtol=2e-5)
+
+    def test_03d1b_sparse_scc_rcm_honors_per_world_bilateral_intervals(self):
+        """Restrict bilateral re-solves to each world's interval with the default RCM solver."""
+        builder = newton.ModelBuilder()
+        builder.replicate(builder=basics.build_boxes_hinged(), copy_count=2)
+        model = ModelKamino.from_newton(builder.finalize(device=self.device))
+        model, data, state, limits, detector, jacobians = make_containers(
+            model=model,
+            max_world_contacts=8,
+            sparse=True,
+        )
+        update_containers(model=model, data=data, state=state, limits=limits, detector=detector, jacobians=jacobians)
+        problem = _make_sparse_dual_problem(model, data, limits, detector.contacts, jacobians)
+        configs = [
+            kamino_config.SCCSolverConfig(max_alternating_iterations=3, bilateral_solve_interval=1),
+            kamino_config.SCCSolverConfig(max_alternating_iterations=3, bilateral_solve_interval=99),
+        ]
+        self.assertEqual(configs[0].bilateral_solver_type, "LLTBRCM")
+        solver = SCCSolver(
+            model=model,
+            data=data,
+            limits=limits,
+            contacts=detector.contacts,
+            jacobians=jacobians,
+            problem=problem,
+            config=configs,
+            warmstart=WarmStartMode.NONE,
+        )
+        self.assertIsInstance(solver._bilateral_solver, LLTBlockedRCMSolver)
+        active_dim_updates = []
+        set_bilateral_active_dim = solver._sparse_path.set_bilateral_active_dim
+
+        def record_bilateral_active_dim(problem: DualProblem, block_iteration: int) -> None:
+            set_bilateral_active_dim(problem, block_iteration)
+            active_dim_updates.append((block_iteration, solver.data.state.bilateral_active_dim.numpy().copy()))
+
+        solver._sparse_path.set_bilateral_active_dim = record_bilateral_active_dim
+        solver.coldstart()
+        solver.solve(problem)
+        joint_dims = problem.data.njc.numpy()
+        self.assertEqual([block_iteration for block_iteration, _ in active_dim_updates], [0, 1, -1])
+        np.testing.assert_array_equal(active_dim_updates[0][1], np.array([joint_dims[0], 0], dtype=np.int32))
+        np.testing.assert_array_equal(active_dim_updates[1][1], active_dim_updates[0][1])
+        np.testing.assert_array_equal(active_dim_updates[2][1], joint_dims)
+        self.assertTrue(np.all(np.isfinite(solver.data.solution.lambdas.numpy())))
 
     def test_03d2_scc_direct_block_finishes_with_bilateral_solve(self):
         """Recover a consistent bilateral solution after fused inequality iterations."""
@@ -1565,8 +1683,8 @@ class TestSCCSolver(NewtonTestCase):
         self.assertLess(float(status["r_b"]), 1e-6)
 
         ncts = int(problem.data.dim.numpy()[0])
-        original = problem.data.D.numpy()[: ncts * ncts].reshape(ncts, ncts)
-        projected = solver.data.state.projected_D.numpy()[: ncts * ncts].reshape(ncts, ncts)
+        original = get_matrix_block(0, problem.data.D.numpy(), [ncts])
+        projected = get_matrix_block(0, solver.data.state.projected_D.numpy(), [ncts])
         self.assertGreater(float(np.max(np.abs(projected[njc:, njc:] - original[njc:, njc:]))), 1e-6)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "requires CUDA device")
@@ -1755,6 +1873,7 @@ class TestSCCSolver(NewtonTestCase):
                 problem_nc,
                 problem_uio,
                 contact_bid_ab,
+                wp.array(np.arange(body_color_masks.shape[0], dtype=np.int32), device=self.device),
                 body_color_masks,
                 inequality_colors,
                 inequality_num_colors,
@@ -1803,6 +1922,7 @@ class TestSCCSolver(NewtonTestCase):
                 problem_nc,
                 problem_uio,
                 inequality_bodies,
+                wp.array(np.arange(body_color_masks.shape[0], dtype=np.int32), device=self.device),
                 body_color_masks,
                 inequality_colors,
                 inequality_num_colors,
@@ -1849,6 +1969,7 @@ class TestSCCSolver(NewtonTestCase):
                 problem_nc,
                 problem_uio,
                 inequality_bodies,
+                wp.array(np.arange(body_color_masks.shape[0], dtype=np.int32), device=self.device),
                 body_color_masks,
                 inequality_colors,
                 inequality_num_colors,
@@ -1931,6 +2052,7 @@ class TestSCCSolver(NewtonTestCase):
                 problem_nc,
                 problem_uio,
                 inequality_bodies,
+                wp.array(np.arange(body_color_masks.shape[0], dtype=np.int32), device=self.device),
                 body_color_masks,
                 inequality_colors,
                 inequality_num_colors,
@@ -1979,7 +2101,7 @@ class TestSCCSolver(NewtonTestCase):
 
     def test_03i_scc_coldstart_is_repeatable(self):
         """Repeat cold starts without clearing overwritten Schur workspace."""
-        for sparse, schur in ((False, False), (True, False), (True, True)):
+        for sparse, schur in ((False, False), (False, True), (True, False), (True, True)):
             with self.subTest(sparse=sparse, schur=schur):
                 test = TestSetup(
                     builder_fn=basics.build_boxes_hinged,
@@ -2007,9 +2129,9 @@ class TestSCCSolver(NewtonTestCase):
                 if schur:
                     state = solver.data.state
                     response_arrays = (
-                        state.bilateral_coupling,
-                        state.bilateral_response_factor,
-                        state.bilateral_response,
+                        (state.bilateral_coupling, state.bilateral_response_factor, state.bilateral_response)
+                        if sparse
+                        else (state.projected_D,)
                     )
                     before_reset = tuple(array.numpy().copy() for array in response_arrays)
                 solver.reset()
@@ -2034,6 +2156,158 @@ class TestSCCSolver(NewtonTestCase):
                 np.testing.assert_array_equal(status["iterations"], first_status["iterations"])
                 for residual in ("r_p", "r_d", "r_c", "r_b"):
                     np.testing.assert_allclose(status[residual], first_status[residual], rtol=1e-5, atol=1e-8)
+
+    def test_03i2_dense_ldl_response_solves_only_coupling_columns(self):
+        """Solve only the bilateral-unilateral coupling columns read by the dense projected operator."""
+        test = TestSetup(
+            builder_fn=basics.build_boxes_hinged,
+            max_world_contacts=8,
+            gravity=True,
+            perturb=True,
+            device=self.device,
+            sparse=False,
+        )
+        test.build()
+        calls = []
+        solve_matrix = LDLBlockSparseSolver.solve_matrix
+
+        def record(solver, b, x, **layout):
+            calls.append(
+                (b, {key: value.numpy().copy() for key, value in layout.items() if isinstance(value, wp.array)})
+            )
+            solve_matrix(solver, b, x, **layout)
+
+        config = kamino_config.SCCSolverConfig(
+            max_alternating_iterations=4, bilateral_solver_type="LDL", use_schur_complement=True
+        )
+        with mock.patch.object(LDLBlockSparseSolver, "solve_matrix", autospec=True, side_effect=record):
+            solver = _solve_scc(test.model, test.problem, config=config, setup=test)
+
+        state = solver.data.state
+        response_calls = [layout for b, layout in calls if b is state.projected_D]
+        self.assertEqual(len(response_calls), 1)
+        layout = response_calls[0]
+        dim, njc = test.problem.data.dim.numpy(), test.problem.data.njc.numpy()
+        self.assertTrue(np.any((njc > 0) & (dim > njc)))
+        np.testing.assert_array_equal(layout["offsets"], njc)
+        np.testing.assert_array_equal(layout["strides"], dim)
+        np.testing.assert_array_equal(layout["columns"], dim - njc)
+
+    def test_03i3_sparse_ldl_response_skips_discarded_passes(self):
+        """Match mixed compact/full LDL responses to dense references, including reuse and graph replay."""
+        rng = np.random.default_rng(4925)
+        basis = rng.normal(size=(8, 8))
+        matrices = [
+            (basis @ basis.T + 2.0 * np.eye(8)).astype(np.float32),
+            np.array([[3.0, 0.7], [0.7, 2.5]], dtype=np.float32),
+        ]
+        right_hand_sides = [[rng.normal(size=shape).astype(np.float32) for shape in ((8, 2), (2, 4))] for _ in range(2)]
+        # World 0 fits compact Schur; the coupled two-row world 1 must use a
+        # full response. World 2 is inactive, with a reserved sentinel entry.
+        njc, nu, capacity = [8, 2, 0], [2, 4, 0], [3, 4, 1]
+        offsets = [0, 24, 32]
+        block_rows = [[[0, 2, 5], [1, 3], [4, 6, 7]], [[0], [1]], [[0]]]
+        block_edges = [[(0, 1), (1, 2), (0, 2)], [(0, 1)], []]
+        for device in (wp.get_device("cpu"), *wp.get_cuda_devices()[:1]):
+
+            def i32(values, device=device):
+                """Copy the response layout to the selected device."""
+                return wp.array(values, dtype=wp.int32, device=device)
+
+            info = DenseSquareMultiLinearInfo()
+            info.finalize([8, 2, 1], dtype=wp.float32, device=device)
+            info.dim.assign(njc)
+            scale = np.linspace(0.5, 1.6, info.total_vec_size).astype(np.float32)
+            normalized = [
+                a * scale[o : o + n, None] * scale[None, o : o + n]
+                for a, o, n in zip(matrices, (0, 8), njc[:2], strict=True)
+            ]
+            matrix_rows = np.zeros(info.matrix_shape, dtype=np.float32)
+            for world, a in enumerate(normalized):
+                matrix_rows[world, : a.size] = a.ravel()
+            matrix = wp.array(matrix_rows, device=device)
+            state = SCCState()
+            state.bilateral_response_mio = i32(offsets)
+            state.bilateral_response_stride = i32(capacity)
+            state.bilateral_preconditioner = wp.array(scale, device=device)
+            state.bilateral_coupling = wp.zeros(33, device=device)
+            state.bilateral_response_factor = wp.zeros(33, device=device)
+            state.bilateral_response = wp.zeros(33, device=device)
+            sparse_factor.allocate_response(state, 3, device)
+            problem = SimpleNamespace(data=SimpleNamespace(dim=i32([10, 6, 0]), njc=i32(njc)))
+            for ordering in ("meca", "rcm"):
+                solver = LDLBlockSparseSolver(
+                    operator=DenseLinearOperatorData(info=info, mat=matrix),
+                    block_rows=block_rows,
+                    block_edges=block_edges,
+                    ordering=ordering,
+                )
+                solver.compute(matrix)
+                path = SimpleNamespace(
+                    bilateral_solver=solver,
+                    data=SimpleNamespace(state=state),
+                    size=SimpleNamespace(num_worlds=3, max_of_num_bilateral_joint_cts=max(njc)),
+                    unilateral_strides_host=capacity,
+                    device=device,
+                )
+                # Observe pass selection while every call performs the real solve.
+                with (
+                    mock.patch.object(solver, "solve_triangular", wraps=solver.solve_triangular) as triangular,
+                    mock.patch.object(solver, "solve_diagonal", wraps=solver.solve_diagonal) as diagonal,
+                ):
+                    for compact in (False, True):
+                        graph = None
+                        triangular.reset_mock()
+                        diagonal.reset_mock()
+                        full_columns = [0 if compact else 2, 4, 0]
+                        whitened_columns = [2 if compact else 0, 0, 0]
+                        for rhs_index, rhs in enumerate(right_hand_sides):
+                            with self.subTest(device=device, ordering=ordering, compact=compact, rhs=rhs_index):
+                                strides = [2 if compact else capacity[0], capacity[1]]
+                                coupling = np.full(33, -123.0, dtype=np.float32)
+                                written = np.zeros(33, dtype=bool)
+                                for b, offset, stride in zip(rhs, offsets[:2], strides, strict=True):
+                                    rows, columns = b.shape
+                                    coupling[offset : offset + rows * stride].reshape(rows, stride)[:, :columns] = b
+                                    written[offset : offset + rows * stride].reshape(rows, stride)[:, :columns] = True
+                                state.bilateral_coupling.assign(coupling)
+                                state.bilateral_response.fill_(-321.0)
+                                if graph is not None:
+                                    wp.capture_launch(graph)
+                                else:
+                                    sparse_factor.response_sparse(path, problem, compact)
+                                if device.is_cuda and graph is None:
+                                    with wp.ScopedCapture(device=device) as capture:
+                                        sparse_factor.response_sparse(path, problem, compact)
+                                    graph = capture.graph
+                                    wp.capture_launch(graph)
+                                response = state.bilateral_response.numpy()
+                                for world, (a, b, offset, stride) in enumerate(
+                                    zip(matrices, rhs, offsets[:2], strides, strict=True)
+                                ):
+                                    actual = response[offset : offset + len(a) * stride].reshape(len(a), stride)[
+                                        :, : b.shape[1]
+                                    ]
+                                    expected = np.linalg.solve(a.astype(np.float64), b)
+                                    if compact and world == 0:
+                                        actual, expected = actual.T @ actual, b.T @ expected
+                                    np.testing.assert_allclose(actual, expected, atol=3e-6, rtol=3e-6)
+                                np.testing.assert_array_equal(response[~written], -321.0)
+                                np.testing.assert_array_equal(state.bilateral_response_columns.numpy(), nu)
+                                np.testing.assert_array_equal(
+                                    state.bilateral_response_full_columns.numpy(), full_columns
+                                )
+                                np.testing.assert_array_equal(
+                                    state.bilateral_response_whitened_columns.numpy(), whitened_columns
+                                )
+                                for call in triangular.call_args_list:
+                                    expected_columns = nu if call.kwargs["forward"] else full_columns
+                                    np.testing.assert_array_equal(call.kwargs["columns"].numpy(), expected_columns)
+                                for call in diagonal.call_args_list:
+                                    expected_columns = (
+                                        whitened_columns if call.kwargs.get("inverse_sqrt") else full_columns
+                                    )
+                                    np.testing.assert_array_equal(call.kwargs["columns"].numpy(), expected_columns)
 
     def test_04_scc_solve_active_joint_limit(self):
         """Resolve an active joint limit through the inequality solver."""
@@ -2153,16 +2427,22 @@ class TestSCCSolver(NewtonTestCase):
         self.assertIsInstance(solver._solver_kamino.solver_fd, SCCSolver)
 
     def test_08a_public_solver_heterogeneous_contact_rollout_with_scc(self):
-        """Use Cholesky for heterogeneous dense and sparse SCC rollouts."""
+        """Exercise bilateral backends in heterogeneous dense and sparse SCC rollouts."""
         builder = newton.ModelBuilder()
         SolverKamino.register_custom_attributes(builder)
         basics.make_basics_heterogeneous_builder(builder=builder, ground=True)
         model = builder.finalize(device=self.device, skip_validation_joints=True)
 
-        for sparse in (False, True):
-            with self.subTest(sparse=sparse):
+        for sparse, (bilateral_solver_type, ordering) in product(
+            (False, True), (("LLTB", None), ("LLTBRCM", None), ("LDL", "meca"), ("LDL", "rcm"))
+        ):
+            with self.subTest(sparse=sparse, bilateral_solver_type=bilateral_solver_type, ordering=ordering):
                 config = SolverKamino.Config(
                     dynamics_solver="scc",
+                    scc=kamino_config.SCCSolverConfig(
+                        bilateral_solver_type=bilateral_solver_type,
+                        bilateral_solver_kwargs={"ordering": ordering} if ordering else {},
+                    ),
                     sparse_dynamics=sparse,
                     sparse_jacobian=True,
                     use_collision_detector=True,
@@ -2194,14 +2474,23 @@ class TestSCCSolver(NewtonTestCase):
                 self.assertTrue(np.all(np.isfinite(status["r_d"])))
                 self.assertLess(float(np.max(np.abs(state_in.body_qd.numpy()))), 100.0)
                 self.assertIsInstance(scc_solver, SCCSolver)
-                self.assertIsInstance(scc_solver._bilateral_solver, (LLTBlockedSolver, LLTBlockedRCMSolver))
+                backend_type = {
+                    "LLTB": LLTBlockedSolver,
+                    "LLTBRCM": LLTBlockedRCMSolver,
+                    "LDL": LDLBlockSparseSolver,
+                }[bilateral_solver_type]
+                self.assertIsInstance(scc_solver._bilateral_solver, backend_type)
+                if ordering is not None:
+                    self.assertEqual(scc_solver._bilateral_solver.ordering, ordering)
                 joint_dims = solver._solver_kamino._model.info.num_joint_bilateral_cts.numpy()
                 self.assertTrue(np.any(joint_dims == 0))
                 self.assertTrue(np.any(joint_dims > 0))
-                np.testing.assert_array_equal(
-                    scc_solver.data.bilateral_operator.info.dimensions,
-                    np.maximum(joint_dims, 1),
-                )
+                if bilateral_solver_type != "LLTBRCM":
+                    # LLTB pads joint-free worlds to one row; LLTBRCM uses a shared capacity stride.
+                    np.testing.assert_array_equal(
+                        scc_solver.data.bilateral_operator.info.dimensions,
+                        np.maximum(joint_dims, 1),
+                    )
                 self.assertEqual(config.sparse_dynamics, sparse)
                 self.assertTrue(config.sparse_jacobian)
 
@@ -2982,69 +3271,76 @@ class TestSCCSolver(NewtonTestCase):
         initial_speed = 3.0
         dt = 2.0e-3
         steps = 50
+        frictions = (0.1, 0.3, 0.8)
 
-        for friction in (0.1, 0.3, 0.8):
-            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-            SolverKamino.register_custom_attributes(builder)
+        # One world per friction value, so each solver configuration steps the whole sweep once.
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        bodies = []
+        for friction in frictions:
+            world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            SolverKamino.register_custom_attributes(world)
             shape_cfg = newton.ModelBuilder.ShapeConfig(mu=friction, gap=0.0, margin=0.0)
-            body = builder.add_link(
+            body = world.add_link(
                 xform=wp.transformf((0.0, 0.0, 0.1), wp.quat_identity()),
                 mass=1.0,
             )
-            builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1, cfg=shape_cfg)
-            joint = builder.add_joint_free(parent=-1, child=body)
-            builder.add_articulation([joint])
-            builder.add_ground_plane(cfg=shape_cfg)
-            model = builder.finalize(device=self.device)
+            # Kamino names materials after shape labels, so they must differ between worlds.
+            world.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1, cfg=shape_cfg, label=f"box_mu_{friction}")
+            joint = world.add_joint_free(parent=-1, child=body)
+            world.add_articulation([joint])
+            world.add_ground_plane(cfg=shape_cfg)
+            bodies.append(builder.body_count)
+            builder.add_world(world)
+        model = builder.finalize(device=self.device)
 
-            expected_speed = initial_speed - friction * 9.81 * dt * steps
-            expected_distance = initial_speed * dt * steps - friction * 9.81 * dt * dt * steps * (steps + 1) / 2.0
-            for sparse, unilateral_solver in product((False, True), ("pgs", "apgd")):
-                with self.subTest(friction=friction, sparse=sparse, unilateral_solver=unilateral_solver):
-                    config = SolverKamino.Config(
-                        dynamics_solver="scc",
-                        scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
-                        use_collision_detector=True,
-                        sparse_dynamics=sparse,
-                        sparse_jacobian=sparse,
-                        collision_detector=kamino_config.CollisionDetectorConfig(
-                            max_contacts=16,
-                            max_contacts_per_world=16,
-                            max_contacts_per_pair=8,
-                        ),
-                    )
-                    # Resolve the correction for the analytical velocity/distance checks.
-                    config.scc.apgd.max_nonlinear_corrections = 8
-                    solver = SolverKamino(model, config=config)
-                    state_0 = model.state()
-                    state_1 = model.state()
-                    joint_qd = state_0.joint_qd.numpy()
-                    joint_qd[0] = initial_speed
-                    state_0.joint_qd.assign(joint_qd)
-                    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        for sparse, unilateral_solver in product((False, True), ("pgs", "apgd")):
+            with self.subTest(sparse=sparse, unilateral_solver=unilateral_solver):
+                config = SolverKamino.Config(
+                    dynamics_solver="scc",
+                    scc=kamino_config.SCCSolverConfig(unilateral_solver=unilateral_solver),
+                    use_collision_detector=True,
+                    sparse_dynamics=sparse,
+                    sparse_jacobian=sparse,
+                    collision_detector=kamino_config.CollisionDetectorConfig(
+                        max_contacts=16 * len(frictions),
+                        max_contacts_per_world=16,
+                        max_contacts_per_pair=8,
+                    ),
+                )
+                # Resolve the correction for the analytical velocity/distance checks.
+                config.scc.apgd.max_nonlinear_corrections = 8
+                solver = SolverKamino(model, config=config)
+                state_0 = model.state()
+                state_1 = model.state()
+                joint_qd = state_0.joint_qd.numpy().reshape(len(frictions), -1).copy()
+                joint_qd[:, 0] = initial_speed
+                state_0.joint_qd.assign(joint_qd.reshape(-1))
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
 
-                    for _ in range(steps):
-                        solver.step(state_0, state_1, control=None, contacts=None, dt=dt)
-                        state_0, state_1 = state_1, state_0
+                for _ in range(steps):
+                    solver.step(state_0, state_1, control=None, contacts=None, dt=dt)
+                    state_0, state_1 = state_1, state_0
 
-                    self.assertGreater(int(solver._contacts_kamino.world_active_contacts.numpy()[0]), 0)
-                    self.assertAlmostEqual(
-                        float(state_0.body_qd.numpy()[body, 0]),
-                        expected_speed,
-                        delta=1.0e-4,
-                    )
-                    self.assertAlmostEqual(
-                        float(state_0.body_q.numpy()[body, 0]),
-                        expected_distance,
-                        delta=1.0e-5,
-                    )
+                active_contacts = solver._contacts_kamino.world_active_contacts.numpy()
+                positions = state_0.body_q.numpy()
+                velocities = state_0.body_qd.numpy()
+                for world_index, (friction, body) in enumerate(zip(frictions, bodies, strict=True)):
+                    with self.subTest(friction=friction):
+                        expected_speed = initial_speed - friction * 9.81 * dt * steps
+                        expected_distance = (
+                            initial_speed * dt * steps - friction * 9.81 * dt * dt * steps * (steps + 1) / 2.0
+                        )
+                        self.assertGreater(int(active_contacts[world_index]), 0)
+                        self.assertAlmostEqual(float(velocities[body, 0]), expected_speed, delta=1.0e-4)
+                        self.assertAlmostEqual(float(positions[body, 0]), expected_distance, delta=1.0e-5)
 
     def test_08d3_scc_friction_propagates_through_fixed_joint(self):
         """Converge articulated contact friction at a 2 kHz step rate."""
         friction = 0.2
         initial_speed = 3.0
         dt = 5.0e-4
-        steps = 200
+        steps = 50
 
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         SolverKamino.register_custom_attributes(builder)
@@ -3112,23 +3408,268 @@ class TestSCCSolver(NewtonTestCase):
                     velocities[[contact_body, carried_body], 0],
                     expected_speed,
                     rtol=0.0,
-                    atol=2.0e-4,
+                    atol=5.0e-5,
                 )
                 np.testing.assert_allclose(
                     positions[[contact_body, carried_body], 0],
                     expected_distance,
                     rtol=0.0,
-                    atol=2.0e-5,
+                    atol=1.25e-6,
                 )
                 self.assertAlmostEqual(
                     float(positions[carried_body, 2] - positions[contact_body, 2]),
                     0.1,
-                    delta=1.0e-5,
+                    delta=2.5e-6,
                 )
                 self.assertLess(
                     float(np.linalg.norm(velocities[carried_body] - velocities[contact_body])),
-                    1.0e-4,
+                    2.5e-5,
                 )
+
+    def test_08d3a_dense_schur_matches_alternation_on_articulated_contacts(self):
+        """Match converged alternation when friction acts on Schur-coupled contacts.
+
+        Each sphere link touches the ground on its own, so its friction load must
+        come from the Delassus normal diagonal, not from the Schur complement's.
+        """
+        shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane(cfg=shape_cfg)
+        parent = builder.add_link(
+            mass=0.1,
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.018), wp.quat_identity()),
+            inertia=wp.mat33(np.eye(3) * 1.0e-3),
+            lock_inertia=True,
+        )
+        builder.add_shape_sphere(parent, radius=0.02, cfg=shape_cfg)
+        joints = [builder.add_joint_free(parent)]
+        for index in range(6):
+            body = builder.add_link(
+                mass=0.01, com=wp.vec3(0.05, 0.0, 0.0), inertia=wp.mat33(np.eye(3) * 1.0e-3), lock_inertia=True
+            )
+            builder.add_shape_sphere(
+                body, xform=wp.transform(wp.vec3(0.05, 0.0, 0.0), wp.quat_identity()), radius=0.02, cfg=shape_cfg
+            )
+            joints.append(
+                builder.add_joint_revolute(
+                    parent,
+                    body,
+                    parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity()),
+                    axis=(newton.Axis.Z, newton.Axis.Y, newton.Axis.X)[index % 3],
+                    armature=0.1,
+                    friction=0.05,
+                    effort_limit=1.0,
+                    target_ke=100.0,
+                    target_kd=10.0,
+                    actuator_mode=newton.JointTargetMode.POSITION,
+                )
+            )
+            parent = body
+        builder.add_articulation(joints)
+        model = builder.finalize(device=self.device)
+        rng = np.random.default_rng(0)
+        targets = rng.uniform(-0.3, 0.3, model.joint_coord_count)
+        initial_qd = rng.uniform(-0.5, 0.5, model.joint_dof_count)
+
+        def step(use_schur_complement: bool, max_alternating_iterations: int) -> np.ndarray:
+            config = SolverKamino.Config(
+                dynamics_solver="scc",
+                use_fk_solver=False,
+                sparse_jacobian=False,
+                sparse_dynamics=False,
+                use_collision_detector=True,
+                scc=kamino_config.SCCSolverConfig(
+                    use_schur_complement=use_schur_complement,
+                    max_alternating_iterations=max_alternating_iterations,
+                    tolerance=0.0,
+                ),
+            )
+            solver = SolverKamino(model, config=config)
+            state_in, state_out = model.state(), model.state()
+            state_in.joint_qd.assign(initial_qd)
+            newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+            control = model.control()
+            control.joint_target_q.assign(targets)
+            solver.step(state_in, state_out, control=control, contacts=None, dt=0.005)
+            self.assertGreater(int(solver._contacts_kamino.world_active_contacts.numpy()[0]), 0)
+            return state_out.joint_qd.numpy()
+
+        reference = step(use_schur_complement=False, max_alternating_iterations=1000)
+        schur = step(use_schur_complement=True, max_alternating_iterations=30)
+        scale = np.max(np.abs(reference))
+        np.testing.assert_allclose(schur / scale, reference / scale, rtol=0.0, atol=1.0e-3)
+
+    def _step_articulated_bar_on_ground(
+        self, use_schur_complement: bool, max_alternating_iterations: int, sparse: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, dict[int, list[int]]]:
+        """Step a falling 4-sphere revolute bar and a free sphere once.
+
+        Every bar contact carries the whole bar through the eliminated joint
+        rows, although no two contacts share a body. Returns the joint
+        velocities, the SCC body coloring nodes, and the dense contact colors
+        keyed by body.
+        """
+        shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane(cfg=shape_cfg)
+        parent = -1
+        joints = []
+        for index in range(4):
+            body = builder.add_link(
+                mass=0.1,
+                xform=wp.transform(wp.vec3(0.1 * index, 0.0, 0.018), wp.quat_identity()),
+                inertia=wp.mat33(np.eye(3) * 1.0e-3),
+                lock_inertia=True,
+            )
+            builder.add_shape_sphere(body, radius=0.02, cfg=shape_cfg)
+            if parent < 0:
+                joints.append(builder.add_joint_free(body))
+            else:
+                joints.append(
+                    builder.add_joint_revolute(
+                        parent,
+                        body,
+                        parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity()),
+                        axis=newton.Axis.Z,
+                        effort_limit=1.0,
+                    )
+                )
+            parent = body
+        builder.add_articulation(joints)
+        free_body = builder.add_body(
+            mass=0.1,
+            xform=wp.transform(wp.vec3(0.0, 1.0, 0.018), wp.quat_identity()),
+            inertia=wp.mat33(np.eye(3) * 1.0e-3),
+            lock_inertia=True,
+        )
+        builder.add_shape_sphere(free_body, radius=0.02, cfg=shape_cfg)
+        model = builder.finalize(device=self.device)
+        initial_qd = np.zeros(model.joint_dof_count)
+        initial_qd[2] = -0.5
+        initial_qd[model.joint_qd_start.numpy()[model.joint_count - 1] + 2] = -0.5
+
+        config = SolverKamino.Config(
+            dynamics_solver="scc",
+            use_fk_solver=False,
+            sparse_jacobian=sparse,
+            sparse_dynamics=sparse,
+            use_collision_detector=True,
+            scc=kamino_config.SCCSolverConfig(
+                use_schur_complement=use_schur_complement,
+                max_alternating_iterations=max_alternating_iterations,
+                tolerance=0.0,
+            ),
+        )
+        solver = SolverKamino(model, config=config)
+        state_in, state_out = model.state(), model.state()
+        state_in.joint_qd.assign(initial_qd)
+        newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+        solver.step(state_in, state_out, control=model.control(), contacts=None, dt=0.005)
+        self.assertGreaterEqual(int(solver._contacts_kamino.world_active_contacts.numpy()[0]), 5)
+        scc = solver._solver_kamino.solver_fd
+        contact_colors: dict[int, list[int]] = {}
+        if not sparse:
+            # Ground contacts pair one body with the world (-1).
+            colors = scc._data.state.inequality_colors.numpy()
+            for (body_a, body_b), color in zip(scc._data.state.inequality_bodies.numpy(), colors, strict=True):
+                if color >= 0 and min(body_a, body_b) < 0 <= max(body_a, body_b):
+                    contact_colors.setdefault(int(max(body_a, body_b)), []).append(int(color))
+        return state_out.joint_qd.numpy(), scc._body_color_nodes.numpy(), contact_colors
+
+    def test_08d3b_dense_schur_colors_articulations_as_one_node(self):
+        """Stop a falling articulated bar whose contacts share no body.
+
+        Body coloring would place the bar contacts in one color and update
+        them against stale velocities. Coloring each articulation as one node
+        keeps them apart, while the free sphere may still share a color.
+        """
+        reference, body_nodes, _ = self._step_articulated_bar_on_ground(False, 300)
+        schur, schur_nodes, contact_colors = self._step_articulated_bar_on_ground(True, 30)
+        np.testing.assert_allclose(schur, reference, rtol=0.0, atol=1.0e-4)
+        np.testing.assert_array_equal(body_nodes, np.arange(5))
+        np.testing.assert_array_equal(schur_nodes, [0, 0, 0, 0, 4])
+        bar_colors = [color for body in range(4) for color in contact_colors[body]]
+        self.assertEqual(len(bar_colors), len(set(bar_colors)))
+        self.assertTrue(set(contact_colors[4]) & set(bar_colors))
+
+    def test_08d3c_sparse_schur_colors_articulations_as_one_node(self):
+        """Stop the articulated bar with sparse Schur sweeps.
+
+        Sparse PGS updates the contact groups of one color in parallel, so its
+        coloring must also treat each articulation as one node.
+        """
+        reference, _, _ = self._step_articulated_bar_on_ground(False, 300)
+        schur, _, _ = self._step_articulated_bar_on_ground(True, 30, sparse=True)
+        np.testing.assert_allclose(schur, reference, rtol=0.0, atol=1.0e-4)
+
+    def test_08d3d_dense_schur_keeps_arms_on_kinematic_base_apart(self):
+        """Color two arms on one kinematic base as separate nodes.
+
+        The base is immovable, so the Schur complement does not couple the arms
+        through it and their contacts may share colors.
+        """
+        shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane(cfg=shape_cfg)
+        base = builder.add_link(
+            mass=1.0,
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()),
+            inertia=wp.mat33(np.eye(3) * 1.0e-2),
+            is_kinematic=True,
+        )
+        joints = [builder.add_joint_free(base)]
+        for side in (1.0, -1.0):
+            parent = base
+            for index in range(2):
+                body = builder.add_link(
+                    mass=0.1,
+                    xform=wp.transform(wp.vec3(0.1 * (index + 1), 0.1 * side, 0.018), wp.quat_identity()),
+                    inertia=wp.mat33(np.eye(3) * 1.0e-3),
+                    lock_inertia=True,
+                )
+                builder.add_shape_sphere(body, radius=0.02, cfg=shape_cfg)
+                offset = (0.1, 0.1 * side, -0.082) if index == 0 else (0.1, 0.0, 0.0)
+                joints.append(
+                    builder.add_joint_revolute(
+                        parent,
+                        body,
+                        parent_xform=wp.transform(wp.vec3(*offset), wp.quat_identity()),
+                        axis=newton.Axis.Z,
+                    )
+                )
+                parent = body
+        builder.add_articulation(joints)
+        model = builder.finalize(device=self.device)
+
+        config = SolverKamino.Config(
+            dynamics_solver="scc",
+            use_fk_solver=False,
+            sparse_jacobian=False,
+            sparse_dynamics=False,
+            use_collision_detector=True,
+            scc=kamino_config.SCCSolverConfig(use_schur_complement=True, max_alternating_iterations=1),
+        )
+        solver = SolverKamino(model, config=config)
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+        solver.step(state_in, state_out, control=model.control(), contacts=None, dt=0.005)
+        self.assertGreaterEqual(int(solver._contacts_kamino.world_active_contacts.numpy()[0]), 4)
+        scc = solver._solver_kamino.solver_fd
+        np.testing.assert_array_equal(scc._body_color_nodes.numpy(), [0, 1, 1, 3, 3])
+
+        # Ground contacts pair one body with the world (-1).
+        contact_colors: dict[int, list[int]] = {}
+        colors = scc._data.state.inequality_colors.numpy()
+        for (body_a, body_b), color in zip(scc._data.state.inequality_bodies.numpy(), colors, strict=True):
+            if color >= 0 and min(body_a, body_b) < 0 <= max(body_a, body_b):
+                contact_colors.setdefault(int(max(body_a, body_b)), []).append(int(color))
+        arm_colors = [contact_colors[1] + contact_colors[2], contact_colors[3] + contact_colors[4]]
+        for arm in arm_colors:
+            self.assertEqual(len(arm), len(set(arm)))
+        self.assertTrue(set(arm_colors[0]) & set(arm_colors[1]))
 
     def test_08d4_scc_incline_friction_threshold(self):
         """Hold or slide according to the Coulomb incline threshold."""
@@ -3261,7 +3802,9 @@ class TestSCCSolver(NewtonTestCase):
                 # Coulomb friction only opposes sliding, so the speed never rises.
                 self.assertLessEqual(float(np.max(np.diff(speeds))), 1.0e-5)
 
+    @requires("git", "pxr.Usd")
     def test_08b_dr_legs_contact_capacity_scales_with_world_count(self):
+        """Scale DR Legs contact capacity with the replicated world count."""
         if not self.device.is_cuda:
             self.skipTest("Dr Legs multi-world capacity regression uses the CUDA graph path")
 
@@ -3283,10 +3826,17 @@ class TestSCCSolver(NewtonTestCase):
         self.assertEqual(example.contacts.rigid_contact_max, expected_capacity)
         self.assertEqual(example.collision_pipeline.rigid_contact_max, expected_capacity)
 
+    @requires("git", "pxr.Usd")
     def test_09_dr_legs_scc_first_contact_remains_finite(self):
+        """Verify DR Legs remains finite at first contact with LLTBRCM and both LDL orderings."""
         if not self.device.is_cuda:
             self.skipTest("Dr Legs SCC first-contact regression uses the CUDA graph path")
+        for backend, ordering in (("LLTBRCM", None), ("LDL", "meca"), ("LDL", "rcm")):
+            with self.subTest(backend=backend, ordering=ordering):
+                self._check_dr_legs_first_contact(backend, ordering)
 
+    def _check_dr_legs_first_contact(self, backend, ordering):
+        """Exercise the first DR Legs contact with the requested bilateral backend and ordering."""
         from types import SimpleNamespace  # noqa: PLC0415
 
         from newton.examples.kamino.example_kamino_robot_dr_legs import Example  # noqa: PLC0415
@@ -3296,6 +3846,8 @@ class TestSCCSolver(NewtonTestCase):
             world_count=1,
             use_kamino_contacts=True,
             dynamics_solver="scc",
+            bilateral_solver_type=backend,
+            ldl_ordering=ordering,
         )
         example = Example(ViewerNull(num_frames=1), args)
 
@@ -3335,6 +3887,7 @@ class TestSCCSolver(NewtonTestCase):
         self.assertTrue(contact_seen)
         self.assertTrue(color_checked)
 
+    @requires("git", "pxr.Usd")
     def test_10_dr_legs_scc_tipped_contact_does_not_creep(self):
         """Keep tipped contacts stable and release the reset example's graph safely."""
         if not self.device.is_cuda:
@@ -3394,6 +3947,7 @@ class TestSCCSolver(NewtonTestCase):
         values = wp.array([[1.0, 2.0], [3.0, 4.0]], dtype=wp.float32, device=self.device)
         np.testing.assert_array_equal(wp.clone(values[:, 0]).numpy(), [1.0, 3.0])
 
+    @requires("git", "pxr.Usd")
     def test_11_dr_legs_scc_contact_force_balances_weight(self):
         if not self.device.is_cuda:
             self.skipTest("Dr Legs SCC contact-force regression uses the CUDA graph path")
@@ -3638,6 +4192,7 @@ class TestSCCSolver(NewtonTestCase):
                 problem_nc,
                 problem_uio,
                 inequality_bodies,
+                wp.array(np.arange(body_color_masks.shape[0], dtype=np.int32), device=self.device),
                 body_color_masks,
                 inequality_colors,
                 inequality_num_colors,
@@ -3695,11 +4250,10 @@ class TestSCCSolver(NewtonTestCase):
             inputs=[
                 i32([4]),
                 i32([2]),
-                i32([0]),
                 i32([2]),
                 i32([0]),
                 wp.array(scaling, dtype=wp.float32, device=self.device),
-                wp.array(factor.ravel(), dtype=wp.float32, device=self.device),
+                wp.array(factor.reshape(1, -1), dtype=wp.float32, device=self.device),
                 i32(permutation),
                 True,
                 i32([0]),
@@ -3767,6 +4321,7 @@ class TestSCCSolver(NewtonTestCase):
                 problem_nc,
                 problem_uio,
                 inequality_bodies,
+                wp.array(np.arange(body_color_masks.shape[0], dtype=np.int32), device=self.device),
                 body_color_masks,
                 inequality_colors,
                 inequality_num_colors,
@@ -3909,6 +4464,7 @@ class TestSCCSolver(NewtonTestCase):
                 sorter.sorted_to_unsorted_map,
                 cids,
                 bodies,
+                wp.array(np.arange(3, dtype=np.int32), device=self.device),
                 wp.zeros(3, dtype=wp.uint64, device=self.device),
                 group_starts,
                 scratch,
@@ -4020,6 +4576,7 @@ class TestSCCSolver(NewtonTestCase):
                     sorter.sorted_to_unsorted_map,
                     cids,
                     bodies,
+                    wp.array(np.arange(body_masks.shape[0], dtype=np.int32), device=self.device),
                     body_masks,
                     group_starts,
                     group_colors,
@@ -4162,6 +4719,7 @@ class TestSCCSolver(NewtonTestCase):
                 problem_nc,
                 problem_uio,
                 inequality_bodies,
+                wp.array(np.arange(body_color_masks.shape[0], dtype=np.int32), device=self.device),
                 body_color_masks,
                 inequality_colors,
                 inequality_num_colors,
@@ -4425,10 +4983,11 @@ class TestSCCSolver(NewtonTestCase):
         workspace = wp.zeros(len(couplings), dtype=wp.float32, device=self.device)
         response = wp.zeros_like(workspace)
         row_start = wp.zeros(len(scaling), dtype=wp.int32, device=self.device)
+        factor_rows = f32(make_row_storage(np.asarray(factors), matrix_offsets, np.square(joint_counts)))
         wp.launch(
             _find_bilateral_factor_row_start,
             dim=(5, max(joint_counts)),
-            inputs=[joints, i32(matrix_offsets), joints, i32(vector_offsets), f32(factors), row_start],
+            inputs=[joints, joints, i32(vector_offsets), factor_rows, row_start],
             device=self.device,
         )
         expected_starts = []
@@ -4442,11 +5001,10 @@ class TestSCCSolver(NewtonTestCase):
             inputs=[
                 dims,
                 joints,
-                i32(matrix_offsets),
                 joints,
                 i32(vector_offsets),
                 f32(scaling),
-                f32(factors),
+                factor_rows,
                 i32(permutations),
                 True,
                 offsets,
@@ -4529,5 +5087,401 @@ class TestSCCSolver(NewtonTestCase):
                 )
 
 
+@wp.kernel
+def _eval_bilateral_diagonal_shift(
+    kinematic_cts_offset: wp.array[wp.int32], shifts: wp.array2d[wp.float32], out: wp.array2d[wp.float32]
+):
+    wid, row = wp.tid()
+    out[wid, row] = bilateral_diagonal_shift(wid, row, kinematic_cts_offset, shifts)
+
+
+class TestSCCRedundantKinematics(NewtonTestCase):
+    def setUp(self):
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.device = wp.get_device(test_context.device)
+        setup_test_output(self)
+
+    def _make_solver(self, test: TestSetup, sparse: bool, **kwargs) -> SCCSolver:
+        """Create an SCC solver of the bilateral four-bar problem."""
+        config = kamino_config.SCCSolverConfig(
+            max_alternating_iterations=300, inequality_sweeps_per_iteration=1, tolerance=1e-5, **kwargs
+        )
+        return SCCSolver(
+            model=test.model,
+            data=test.data,
+            limits=test.limits,
+            contacts=test.contacts,
+            jacobians=test.jacobians if sparse else None,
+            problem=test.problem,
+            config=config,
+        )
+
+    def _solve(self, test: TestSetup, solver: SCCSolver):
+        test.build()
+        solver.coldstart()
+        solver.solve(test.problem)
+
+    def test_00_redundant_rows_bound_internal_stress(self):
+        """Check that dropping the redundant joint rows bounds the internal stress of a free velocity leaking into
+        the null space, and keeps the solution velocities."""
+        for sparse, solver_type in product((False, True), ("LLTB", "LLTBRCM", "LDL")):
+            with self.subTest(sparse=sparse, bilateral_solver_type=solver_type):
+                lambdas, v_plus = {}, {}
+                for detect, leak in product((False, True), (0.0, 1e-3)):
+                    test = make_redundant_fourbar(self.device, sparse)
+                    solver = self._make_solver(
+                        test, sparse, bilateral_solver_type=solver_type, detect_redundant_kinematics=detect
+                    )
+                    test.build()
+                    v_free = np.abs(test.problem.data.v_f.numpy()).max()
+                    bases = delassus_null_bases(test.problem)
+                    add_null_components(test.problem, test.problem.data.v_f, bases, leak)
+                    if detect:
+                        solver.detect_redundant_kinematics(test.problem)
+                    solver.coldstart()
+                    solver.solve(test.problem)
+                    _assert_solution_finite(self, solver)
+                    lambdas[detect, leak] = solver.data.solution.lambdas.numpy()
+                    v_plus[detect, leak] = solver.data.solution.v_plus.numpy()
+
+                # Check that exactly the redundant rows are shifted and carry no impulse
+                shifted = solver.data.state.redundant_shifts.numpy() > 0.0
+                vio = test.problem.data.vio.numpy()
+                offset = test.model.info.joint_kinematic_cts_group_offset.numpy()
+                scale = np.abs(lambdas[True, 0.0]).max()
+                for w, basis in enumerate(bases):
+                    rows = vio[w] + offset[w] + np.flatnonzero(shifted[w])
+                    self.assertEqual(len(rows), basis.shape[1])
+                    np.testing.assert_allclose(lambdas[True, 1e-3][rows], 0.0, atol=1e-3 * scale)
+
+                # Check that the leak changes the impulses much less with the shifts
+                stress = {
+                    detect: np.abs(lambdas[detect, 1e-3] - lambdas[detect, 0.0]).max() for detect in (False, True)
+                }
+                self.assertGreater(stress[False], 100.0 * stress[True])
+
+                # Check that the shifts keep the velocities, up to the diagonal floor that they replace
+                np.testing.assert_allclose(v_plus[True, 0.0], v_plus[False, 0.0], rtol=0.0, atol=1e-4 * v_free)
+
+    def test_01_redundant_kinematics_update(self):
+        """Check that the update modes keep the dropped rows of the detection, also across resets if detected once."""
+        for sparse in (False, True):
+            with self.subTest(sparse=sparse):
+                lambdas, shifted = {}, {}
+                for update in ("always", "checked", "once"):
+                    test = make_redundant_fourbar(self.device, sparse)
+                    solver = self._make_solver(
+                        test, sparse, detect_redundant_kinematics=True, redundant_kinematics_update=update
+                    )
+                    shifts = solver.data.state.redundant_shifts
+                    self.assertEqual(solver.detects_redundant_kinematics_once, update == "once")
+
+                    # Check that only the detection of the `"once"` mode releases its scratch memory
+                    self.assertEqual(solver._redundant_joints is None, update == "once")
+                    if update == "once":
+                        test.build()
+                        num_dropped = solver.detect_redundant_kinematics(test.problem)
+                        np.testing.assert_array_equal(num_dropped, (shifts.numpy() > 0.0).sum(axis=1))
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            solver.detect_redundant_kinematics(test.problem)
+                    for _ in range(2):
+                        self._solve(test, solver)
+                    shifted[update] = shifts.numpy() > 0.0
+                    lambdas[update] = solver.data.solution.lambdas.numpy().copy()
+
+                    # Check that a reset clears the dropped rows, unless they are detected once
+                    solver.reset()
+                    self.assertEqual(bool(np.any(shifts.numpy() > 0.0)), update == "once")
+                    self._solve(test, solver)
+                    np.testing.assert_array_equal(shifts.numpy() > 0.0, shifted[update])
+
+                # Check that all detect the same rows and give the same solution
+                self.assertGreater(int(shifted["always"].sum()), 0)
+                for update in ("checked", "once"):
+                    np.testing.assert_array_equal(shifted[update], shifted["always"])
+                    np.testing.assert_allclose(
+                        lambdas[update], lambdas["always"], rtol=0.0, atol=1e-4 * np.abs(lambdas["always"]).max()
+                    )
+
+    def test_01a_kinematic_rows_skip_floor_with_detection(self):
+        """Check that only the kinematic rows covered by the shifts skip the bilateral floor."""
+        floor = np.float32(BILATERAL_DIAGONAL_FLOOR)
+        offset = wp.array([1, 2], dtype=wp.int32, device=self.device)
+        for shifts, expected in (
+            (np.zeros((2, 0)), [[floor] * 4, [floor] * 4]),
+            (np.array([[0.0, 1.0], [1.0, 0.0]]), [[floor, 0.0, 1.0, floor], [floor, floor, 1.0, 0.0]]),
+        ):
+            with self.subTest(covered_rows=shifts.shape[1]):
+                out = wp.zeros((2, 4), dtype=wp.float32, device=self.device)
+                wp.launch(
+                    _eval_bilateral_diagonal_shift,
+                    dim=out.shape,
+                    inputs=[offset, wp.array(shifts, dtype=wp.float32, device=self.device), out],
+                    device=self.device,
+                )
+                np.testing.assert_array_equal(out.numpy(), np.array(expected, dtype=np.float32))
+
+    def test_02_public_solver_detects_once_at_creation(self):
+        """Check that the public solver detects the redundant rows of models with loops at creation, not in steps,
+        if enabled."""
+        self.assertFalse(kamino_config.SCCSolverConfig().detect_redundant_kinematics)
+        self.assertEqual(kamino_config.SCCSolverConfig().redundant_kinematics_update, "once")
+        for sparse in (False, True):
+            for name, builder_fn, detect, has_loops in (
+                ("fourbar", basics.build_boxes_fourbar, True, True),
+                ("fourbar_default", basics.build_boxes_fourbar, False, True),
+                ("nunchaku", basics.build_boxes_nunchaku, True, False),
+            ):
+                with self.subTest(sparse=sparse, model=name):
+                    model = builder_fn(ground=False).finalize(device=self.device)
+                    config = SolverKamino.Config(dynamics_solver="scc", sparse_dynamics=sparse, sparse_jacobian=sparse)
+                    config.scc.detect_redundant_kinematics = detect
+                    solver = SolverKamino(model, config=config)
+                    solver_fd = solver._solver_kamino.solver_fd
+                    self.assertEqual(solver_fd.detects_redundant_kinematics_once, detect and has_loops)
+                    shifts = solver_fd.data.state.redundant_shifts
+                    self.assertEqual(int(np.count_nonzero(shifts.numpy())) > 0, detect and has_loops)
+
+                    # Check that the shifts cover the kinematic rows, which then skip the floor, if enabled
+                    self.assertEqual(shifts.shape[1] > 0, detect)
+
+                    # Check that the steps do not detect the redundant rows
+                    state_in, state_out = model.state(), model.state()
+                    with mock.patch.object(solver_fd, "_detect_redundant_rows") as detect_rows:
+                        solver.step(state_in, state_out, control=None, contacts=None, dt=1e-3)
+                    detect_rows.assert_not_called()
+                    self.assertTrue(np.all(np.isfinite(state_out.body_q.numpy())))
+
+
+class TestSCCSparseDecoupledJointRows(NewtonTestCase):
+    """Sparse SCC applies the change of variables of decoupled joint rows like dense SCC.
+
+    A chain with 36 joint rows takes the cooperative and compact Schur sparse paths on CUDA, which
+    form row products and matrix entries from the Jacobian blocks themselves.
+    """
+
+    def setUp(self):
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        setup_test_output(self)
+
+    @staticmethod
+    def _build_armature_dominant_chain(num_worlds: int = 1, effort_limit: float = 1.0, ground: bool = False):
+        """Build a 6-joint chain with friction and effort-limited PD on every joint, armature 100x body inertia.
+
+        Args:
+            num_worlds: Number of worlds, each with a copy of the chain.
+            effort_limit: Effort limit of every joint.
+            ground: Whether to rest a sphere on each link on a ground plane, which adds contacts.
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        SolverKamino.register_custom_attributes(builder)
+        shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5, gap=0.0, margin=0.0)
+        radius = 0.02
+        parent, joints = -1, []
+        for k in range(6):
+            # The body inertia about each axis is 1e-3, and the armature 0.1
+            body = builder.add_link(
+                mass=0.01, com=wp.vec3(0.05, 0.0, 0.0), inertia=wp.mat33(np.eye(3) * 1.0e-3), lock_inertia=True
+            )
+            if ground:
+                builder.add_shape_sphere(
+                    body=body, xform=wp.transform(wp.vec3(0.05, 0.0, 0.0)), radius=radius, cfg=shape_cfg
+                )
+            joints.append(
+                builder.add_joint_revolute(
+                    parent,
+                    body,
+                    parent_xform=wp.transform(wp.vec3(0.1 if parent >= 0 else 0.0, 0.0, 0.0), wp.quat_identity()),
+                    axis=(newton.Axis.Z, newton.Axis.Y, newton.Axis.X)[k % 3],
+                    armature=0.1,
+                    friction=0.05,
+                    target_ke=100.0,
+                    target_kd=10.0,
+                    effort_limit=effort_limit,
+                    actuator_mode=newton.JointTargetMode.POSITION,
+                )
+            )
+            parent = body
+        builder.add_articulation(joints)
+        if ground:
+            builder.add_ground_plane(height=-radius, cfg=shape_cfg)
+        if num_worlds > 1:
+            scene = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+            SolverKamino.register_custom_attributes(scene)
+            scene.replicate(builder, num_worlds)
+            builder = scene
+        return builder.finalize(device=test_context.device)
+
+    @staticmethod
+    def _rollout_armature_dominant_chain(
+        model, config, num_worlds: int = 1, steps: int = 3, capture: bool = False, seeds: tuple[int, ...] = (0,)
+    ) -> tuple[SolverKamino, np.ndarray]:
+        """Step the chain from fixed velocities and targets, and return the joint velocities after each step.
+
+        With ``capture``, the steps run in a CUDA graph of two steps, which the joint block solver
+        requires, and the velocities are returned after every second step. A first step on separate
+        states allocates the solver outside the capture.
+
+        Args:
+            seeds: Seeds of the random velocities and targets; world ``w`` uses ``seeds[w % len(seeds)]``.
+        """
+        patterns = []
+        for seed in seeds:
+            rng = np.random.default_rng(seed)
+            targets = rng.uniform(-0.3, 0.3, model.joint_coord_count // num_worlds)
+            patterns.append((targets, rng.uniform(-0.5, 0.5, model.joint_dof_count // num_worlds)))
+        worlds = [patterns[w % len(patterns)] for w in range(num_worlds)]
+        solver = SolverKamino(model, config)
+        model.joint_q.zero_()
+        model.joint_qd.assign(np.concatenate([velocities for _, velocities in worlds]))
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        control = model.control()
+        control.joint_target_q.assign(np.concatenate([targets for targets, _ in worlds]))
+        velocities = []
+        if capture:
+            warmup_in, warmup_out = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, warmup_in)
+            solver.step(warmup_in, warmup_out, control=control, contacts=None, dt=0.005)
+            with wp.ScopedCapture() as graph:
+                solver.step(state_in, state_out, control=control, contacts=None, dt=0.005)
+                solver.step(state_out, state_in, control=control, contacts=None, dt=0.005)
+            for _ in range(steps // 2):
+                wp.capture_launch(graph.graph)
+                velocities.append(state_in.joint_qd.numpy().reshape(num_worlds, -1))
+            return solver, np.array(velocities)
+        for _ in range(steps):
+            solver.step(state_in, state_out, control=control, contacts=None, dt=0.005)
+            state_in, state_out = state_out, state_in
+            velocities.append(state_in.joint_qd.numpy().reshape(num_worlds, -1))
+        return solver, np.array(velocities)
+
+    def test_sparse_matches_dense_on_armature_dominant_chain(self):
+        """Match dense SCC with friction and effort-limited PD on every joint of an armature-dominant chain."""
+        model = self._build_armature_dominant_chain()
+
+        def rollout(config):
+            return self._rollout_armature_dominant_chain(model, config)
+
+        for use_schur_complement, unilateral_solver in product((True, False), ("pgs", "apgd")):
+            configs = []
+            for factory in (make_scc_dense_config, make_scc_sparse_config):
+                config = factory()
+                config.scc.use_schur_complement = use_schur_complement
+                config.scc.unilateral_solver = unilateral_solver
+                configs.append(config)
+            with self.subTest(use_schur_complement=use_schur_complement, unilateral_solver=unilateral_solver):
+                (_, dense), (solver, sparse) = rollout(configs[0]), rollout(configs[1])
+                np.testing.assert_allclose(sparse, dense, rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense)))
+                if use_schur_complement and wp.get_device(test_context.device).is_cuda:
+                    # The chain must keep taking the paths that form row products and matrix
+                    # entries from the Jacobian blocks themselves.
+                    path = solver._solver_kamino._solver_fd._sparse_path
+                    self.assertTrue(_can_use_cooperative_articulation(path))
+                    self.assertGreaterEqual(path.size.max_of_num_bilateral_joint_cts, 32)
+                    self.assertGreaterEqual(path.max_alternating_iterations, 4)
+
+    def test_effort_limit_condensation_with_decoupled_rows(self):
+        """Match dense SCC when the compact PGS solve condenses the decoupled effort rows of the chain.
+
+        The condensation requires contacts and certifies only interior effort rows, so the links
+        rest on the ground and the effort limit stays above the PD effort.
+        """
+        if not wp.get_device(test_context.device).is_cuda:
+            self.skipTest("The effort-limit condensation runs only on CUDA.")
+        model = self._build_armature_dominant_chain(effort_limit=100.0, ground=True)
+        configs = []
+        for factory in (make_scc_dense_config, make_scc_sparse_config):
+            config = factory(
+                collision_detector=kamino_config.CollisionDetectorConfig(
+                    max_contacts=16, max_contacts_per_world=16, max_contacts_per_pair=8
+                )
+            )
+            config.use_collision_detector = True
+            config.scc.use_schur_complement = True
+            config.scc.unilateral_solver = "pgs"
+            configs.append(config)
+        certified = []
+
+        def publish(condensation, compact_inputs, original=EffortLimitCondensation.publish):
+            # Count the worlds whose condensed candidate passed certification and gets published
+            eligible, failure = condensation.eligible.numpy(), condensation.failure.numpy()
+            certified.append(int(np.count_nonzero((eligible != 0) & (failure == 0))))
+            return original(condensation, compact_inputs)
+
+        _, dense = self._rollout_armature_dominant_chain(model, configs[0])
+        with mock.patch.object(EffortLimitCondensation, "publish", autospec=True, side_effect=publish):
+            solver, sparse = self._rollout_armature_dominant_chain(model, configs[1])
+        path = solver._solver_kamino._solver_fd._sparse_path
+        self.assertIsNotNone(solver._solver_kamino._problem_fd.joint_decoupling)
+        self.assertIsNotNone(path.effort_limit_condensation)
+        # With contacts, dense and sparse SCC differ by about 1e-4 of the velocity scale, also with tight
+        # tolerances
+        np.testing.assert_allclose(sparse, dense, rtol=0.0, atol=1.0e-3 * np.max(np.abs(dense)))
+        # Every step publishes the certified candidate, not the ordinary PGS fallback
+        self.assertEqual(certified, [1, 1, 1])
+
+    def test_large_batch_matches_single_world_dense(self):
+        """Match dense SCC in every world of a captured 2048-world batch of armature-dominant chains.
+
+        Captured large batches solve with the joint block solver and the packed bilateral-unilateral
+        coupling, which applies the body share and couplings of decoupled joint rows itself.
+        """
+        if not wp.get_device(test_context.device).is_cuda or not wp.is_conditional_graph_supported():
+            self.skipTest("The joint block solver requires CUDA conditional graphs.")
+        num_worlds, seeds = 2048, (0, 1, 2)
+        config = make_scc_dense_config()
+        config.scc.use_schur_complement = True
+        model = self._build_armature_dominant_chain()
+        # A dense single-world reference for each pattern of velocities and targets, which alternate
+        # across the batch so that results read from the wrong world don't match.
+        references = [
+            self._rollout_armature_dominant_chain(model, config, steps=4, seeds=(seed,))[1][1::2, 0] for seed in seeds
+        ]
+        dense = np.stack([references[w % len(seeds)] for w in range(num_worlds)], axis=1)
+        config = make_scc_sparse_config()
+        config.scc.use_schur_complement = True
+        model = self._build_armature_dominant_chain(num_worlds)
+        solver, sparse = self._rollout_armature_dominant_chain(
+            model, config, num_worlds, steps=4, capture=True, seeds=seeds
+        )
+        self.assertIsNotNone(solver._solver_kamino._problem_fd.joint_decoupling)
+        path = solver._solver_kamino._solver_fd._sparse_path
+        self.assertIsNotNone(path.joint_block_solver)
+        self.assertIsNotNone(path.packed_coupling)
+        np.testing.assert_allclose(sparse, dense, rtol=0.0, atol=1.0e-4 * np.max(np.abs(dense)))
+
+    def test_raw_jacobian_transpose_matches_column_major_with_decoupled_rows(self):
+        """Apply the body Jacobian of decoupled joint rows in the raw transpose product used by large batches."""
+        model = self._build_armature_dominant_chain()
+        config = make_scc_sparse_config()
+        config.scc.use_schur_complement = True
+        solver = SolverKamino(model, config)
+        state_in, state_out = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        solver.step(state_in, state_out, control=model.control(), contacts=None, dt=0.005)
+
+        problem = solver._solver_kamino._problem_fd
+        self.assertIsNotNone(problem.joint_decoupling)
+        delassus = problem.delassus
+        rng = np.random.default_rng(1)
+        impulses = wp.array(rng.uniform(-1.0, 1.0, problem.data.P.shape[0]).astype(np.float32), device=delassus.device)
+        mask = wp.ones(delassus.constraint_jacobian.num_matrices, dtype=wp.bool, device=delassus.device)
+        products = []
+        for raw in (False, True):
+            delassus._set_raw_transpose_enabled(raw)
+            delassus.update()
+            product = wp.zeros_like(delassus._vec_temp_body_space)
+            delassus.apply_jacobian_transpose(impulses, product, mask)
+            products.append(product.numpy())
+        column_major, raw = products
+        np.testing.assert_allclose(raw, column_major, rtol=0.0, atol=1.0e-6 * np.max(np.abs(column_major)))
+
+
 if __name__ == "__main__":
+    newton.utils.setup_console_logging()
+    setup_tests()
     unittest.main()

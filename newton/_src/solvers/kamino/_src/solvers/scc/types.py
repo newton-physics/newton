@@ -10,6 +10,7 @@ import warp as wp
 from ....config import SCCSolverConfig
 from ...core.size import SizeKamino
 from ...linalg import DenseLinearOperatorData
+from ...linalg.core import dense_matrix_layout, validate_dense_matrix_shape
 from ..common import DualSolution
 
 wp.set_module_options({"enable_backward": False})
@@ -108,6 +109,7 @@ class SCCState:
     """Scratch arrays used by the SCC solver."""
 
     def __init__(self, size: SizeKamino | None = None):
+        """Initialize SCC scratch storage and allocate per-world arrays when sizes are supplied."""
         self.sigma: wp.array[vec2f] | None = None
         """Zero proximal terms used when evaluating shared solution metrics."""
         self.v_aug: wp.array[float32] | None = None
@@ -117,6 +119,14 @@ class SCCState:
         self.bilateral_solution: wp.array[float32] | None = None
         self.bilateral_preconditioner: wp.array[float32] | None = None
         self.bilateral_active_dim: wp.array[int32] | None = None
+        self.kinematic_cts_offset: wp.array[int32] | None = None
+        """First kinematic joint row of each world, shape ``(num_worlds,)``."""
+        self.redundant_shifts: wp.array2d[float32] | None = None
+        """Shifts of the dropped redundant kinematic rows, shape ``(num_worlds, max_kinematic_rows)``.
+
+        The covered rows get these shifts instead of the diagonal floor. Empty without the detection of redundant
+        kinematic rows.
+        """
         self.limit_indices: wp.array[int32] | None = None
         self.contact_indices: wp.array[int32] | None = None
         self.inequality_bodies: wp.array[vec2i] | None = None
@@ -128,11 +138,16 @@ class SCCState:
         self.inequality_group_starts: wp.array[int32] | None = None
         self.inequality_tangent_cross: wp.array[float32] | None = None
         self.inequality_projected_diagonal: wp.array[float32] | None = None
-        self.projected_D: wp.array[float32] | None = None
-        self.projected_mio: wp.array[int32] | None = None
+        self.projected_D: wp.array2d[float32] | None = None
+        self.dummy_permutation: wp.array[int32] | None = None
         self.bilateral_coupling: wp.array[float32] | None = None
         self.bilateral_response_mio: wp.array[int32] | None = None
         self.bilateral_response_stride: wp.array[int32] | None = None
+        self.bilateral_response_origin: wp.array[int32] | None = None
+        self.bilateral_response_active_stride: wp.array[int32] | None = None
+        self.bilateral_response_columns: wp.array[int32] | None = None
+        self.bilateral_response_full_columns: wp.array[int32] | None = None
+        self.bilateral_response_whitened_columns: wp.array[int32] | None = None
         self.bilateral_response_factor: wp.array[float32] | None = None
         self.bilateral_response: wp.array[float32] | None = None
         self.bilateral_factor_row_start: wp.array[int32] | None = None
@@ -152,6 +167,8 @@ class SCCState:
         self.bilateral_solution = wp.zeros(size.sum_of_num_bilateral_joint_cts, dtype=float32)
         self.bilateral_preconditioner = wp.zeros(size.sum_of_num_bilateral_joint_cts, dtype=float32)
         self.bilateral_active_dim = wp.zeros(size.num_worlds, dtype=int32)
+        self.kinematic_cts_offset = wp.zeros(size.num_worlds, dtype=int32)
+        self.redundant_shifts = wp.zeros((size.num_worlds, 0), dtype=float32)
         self.limit_indices = wp.full(max(1, size.sum_of_max_limits), -1, dtype=int32)
         self.contact_indices = wp.full(max(1, size.sum_of_max_contacts), -1, dtype=int32)
         self.inequality_bodies = wp.full(max(1, size.sum_of_max_inequalities), vec2i(-1, -1), dtype=vec2i)
@@ -161,24 +178,15 @@ class SCCState:
         self.inequality_ids_by_color = wp.full(max(1, size.sum_of_max_inequalities), -1, dtype=int32)
         self.inequality_color_starts = wp.zeros(max(1, size.sum_of_max_inequalities + size.num_worlds), dtype=int32)
         # Sparse SCC only needs a harmless dummy permutation when RCM is disabled.
-        self.projected_mio = wp.zeros(max(1, size.num_worlds), dtype=int32)
+        self.dummy_permutation = wp.zeros(max(1, size.num_worlds), dtype=int32)
 
     def allocate_dense_projection(self, size: SizeKamino) -> None:
-        """Allocate dense projected Delassus storage once.
-
-        Args:
-            size: Model dimensions that determine the flattened allocation.
-
-        Raises:
-            ValueError: If the flattened allocation exceeds int32 indexing.
-        """
+        """Allocate one projected Delassus matrix row per world."""
         if self.projected_D is None:
-            projected_stride = size.max_of_max_total_cts * size.max_of_max_total_cts
-            projected_size = size.num_worlds * projected_stride
-            if projected_size > 2**31 - 1:
-                raise ValueError("Dense SCC projection exceeds the supported int32 index range.")
-            self.projected_mio = wp.array([world * projected_stride for world in range(size.num_worlds)], dtype=int32)
-            self.projected_D = wp.zeros(max(1, projected_size), dtype=float32)
+            projected_stride = max(1, size.max_of_max_total_cts * size.max_of_max_total_cts)
+            shape = dense_matrix_layout([projected_stride] * size.num_worlds)
+            validate_dense_matrix_shape(shape, float32)
+            self.projected_D = wp.zeros(shape, dtype=float32)
 
     def allocate_sparse_projection(
         self,
@@ -237,7 +245,7 @@ class SCCState:
         """Reset scratch arrays, optionally retaining overwritten response workspace.
 
         Args:
-            clear_response: Whether to clear the three large response matrices.
+            clear_response: Whether to clear the large response matrices.
                 Solves overwrite their active entries before reading them.
         """
         self.sigma.zero_()
@@ -260,7 +268,7 @@ class SCCState:
             self.inequality_group_starts.zero_()
             self.inequality_tangent_cross.zero_()
             self.inequality_projected_diagonal.zero_()
-        if self.projected_D is not None:
+        if self.projected_D is not None and clear_response:
             self.projected_D.zero_()
         if self.bilateral_coupling is not None:
             if clear_response:

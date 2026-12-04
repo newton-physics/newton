@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -72,6 +73,22 @@ class TestExampleRunnerLifecycle(unittest.TestCase):
         """Verify initialization shows the loading splash for a visible GL viewer."""
         viewer = self._run_init(self._args())
         self.assertIn(("show_loading_splash", "Loading..."), viewer.calls)
+
+    def test_init_leaves_configured_logging_alone(self):
+        """Verify initialization keeps the logger levels of a script that configured logging."""
+        main_logger, root = logging.getLogger("__main__"), logging.getLogger()
+        self.addCleanup(setattr, main_logger, "handlers", main_logger.handlers[:])
+        self.addCleanup(main_logger.setLevel, main_logger.level)
+        main_logger.handlers = []
+        main_logger.setLevel(logging.NOTSET)
+        handler = logging.NullHandler()
+        root.addHandler(handler)
+        self.addCleanup(root.removeHandler, handler)
+
+        self._run_init(self._args(headless=True))
+
+        self.assertEqual(main_logger.level, logging.NOTSET)
+        self.assertEqual(main_logger.handlers, [])
 
     def test_init_skips_splash_for_headless(self):
         """Verify initialization skips the loading splash for a headless viewer."""

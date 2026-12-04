@@ -26,6 +26,12 @@ from newton.tests.test_tendon_capstan import (
 from newton.tests.test_tendon_capstan import (
     test_dynamic_route_signed_arc_inventory as _check_dynamic_route_signed_arc_inventory,
 )
+from newton.tests.test_tendon_capstan import (
+    test_routed_damping_during_pull_and_slide as _check_routed_damping,
+)
+from newton.tests.test_tendon_capstan import (
+    test_xpbd_tendon_observables_after_rebound as _check_rebound,
+)
 from newton.tests.test_tendon_material_direct import _reference_taut
 from newton.tests.unittest_utils import NewtonTestCase, add_function_test, get_test_devices
 
@@ -1152,6 +1158,13 @@ add_function_test(
     partial(_check_dynamic_route_signed_arc_inventory, direct=True),
     devices=get_test_devices(),
 )
+
+
+for name, check in (
+    ("test_direct_tendon_observables_after_rebound", _check_rebound),
+    ("test_direct_routed_damping_during_pull_and_slide", _check_routed_damping),
+):
+    add_function_test(TestTendonMaterialTransfer, name, partial(check, direct=True), devices=get_test_devices())
 
 
 if __name__ == "__main__":
