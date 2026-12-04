@@ -489,7 +489,7 @@ def test_mesh_edge_tree_contacts_match_walk(test, device):
         body = builder.add_body(xform=wp.transform(wp.vec3(x, y, z), rotation))
         builder.add_shape_mesh(body, mesh=body_mesh, cfg=cfg)
     model = builder.finalize(device=device)
-    test.assertEqual(model._mesh_edge_trees.shape[0], 1)
+    test.assertEqual(model._mesh_edge_trees.shape[0], 2)
     state = model.state()
 
     def contact_rows():
@@ -1322,6 +1322,73 @@ add_function_test(
 )
 
 
+def _torus_mesh(major: float, minor: float, segments: int = 24, sides: int = 12) -> newton.Mesh:
+    """A closed torus mesh around the z axis."""
+    u, v = np.meshgrid(
+        np.arange(segments) * 2.0 * np.pi / segments, np.arange(sides) * 2.0 * np.pi / sides, indexing="ij"
+    )
+    ring = major + minor * np.cos(v)
+    vertices = np.stack([ring * np.cos(u), ring * np.sin(u), minor * np.sin(v)], axis=-1).reshape(-1, 3)
+    i, j = np.meshgrid(np.arange(segments), np.arange(sides), indexing="ij")
+    a, b = i * sides + j, ((i + 1) % segments) * sides + j
+    c, d = ((i + 1) % segments) * sides + (j + 1) % sides, i * sides + (j + 1) % sides
+    faces = np.concatenate([np.stack([a, b, c], -1).reshape(-1, 3), np.stack([a, c, d], -1).reshape(-1, 3)])
+    return newton.Mesh(vertices.astype(np.float32), faces.astype(np.int32).flatten())
+
+
+def test_mesh_edge_clusters_contacts_match_walk(test, device):
+    """Mesh-mesh pairs walking their edge clusters get exactly the contacts of the full edge walk."""
+    torus = _torus_mesh(0.12, 0.04)
+    torus.build_sdf(max_resolution=32, margin=0.03)
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.02)
+    rng = np.random.default_rng(11)
+    # A loose heap of interlocking, touching, and separated tori, half of them non-uniformly scaled.
+    for k in range(48):
+        axis = rng.normal(size=3)
+        rotation = wp.quat_from_axis_angle(wp.vec3(*(axis / np.linalg.norm(axis))), float(rng.uniform(0.0, np.pi)))
+        position = wp.vec3(*rng.uniform(-0.35, 0.35, 3))
+        scale = (1.0, 1.0, 1.0) if k % 2 == 0 else tuple(float(x) for x in rng.uniform(0.7, 1.3, 3))
+        body = builder.add_body(xform=wp.transform(position, rotation))
+        builder.add_shape_mesh(body, mesh=torus, scale=scale, cfg=cfg)
+    model = builder.finalize(device=device)
+    test.assertEqual(model._mesh_edge_trees.shape[0], 1)
+    state = model.state()
+
+    def contact_rows(reduce_contacts):
+        pipeline = newton.CollisionPipeline(
+            model,
+            deterministic=True,
+            reduce_contacts=reduce_contacts,
+            shape_pairs_max=4096,
+            rigid_contact_max=200000,
+        )
+        contacts = pipeline.contacts()
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state, contacts)
+        wp.capture_launch(capture.graph)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        rows = np.concatenate(
+            [
+                contacts.rigid_contact_shape0.numpy()[:count, None],
+                contacts.rigid_contact_shape1.numpy()[:count, None],
+                contacts.rigid_contact_point0.numpy()[:count],
+                contacts.rigid_contact_point1.numpy()[:count],
+                contacts.rigid_contact_normal.numpy()[:count],
+            ],
+            axis=1,
+        ).astype(np.float64)
+        return rows[np.lexsort(rows.T[::-1])]
+
+    # Both mesh-mesh kernels: the global-reduce one and the unreduced twin.
+    clustered = [contact_rows(True), contact_rows(False)]
+    model._mesh_edge_trees = empty_mesh_edge_trees(device)
+    walked = [contact_rows(True), contact_rows(False)]
+    for clustered_rows, walked_rows in zip(clustered, walked, strict=True):
+        test.assertGreater(len(walked_rows), 500)
+        np.testing.assert_array_equal(clustered_rows, walked_rows)
+
+
 add_function_test(TestSDFContact, "test_flat_witness_metric", test_flat_witness_metric, devices=get_cuda_test_devices())
 add_function_test(
     TestSDFContact,
@@ -1333,6 +1400,12 @@ add_function_test(
     TestSDFContact,
     "test_mesh_edge_tree_contacts_match_walk",
     test_mesh_edge_tree_contacts_match_walk,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSDFContact,
+    "test_mesh_edge_clusters_contacts_match_walk",
+    test_mesh_edge_clusters_contacts_match_walk,
     devices=get_cuda_test_devices(),
 )
 

@@ -164,20 +164,35 @@ class EdgeCullResult:
 
 
 MESH_EDGE_TREE_MIN_EDGES = 8192
-"""Edge sets with at least this many edges get a :class:`MeshEdgeTree`.
+"""Edge sets with at least this many edges get a BVH in their :class:`MeshEdgeTree`.
 
 A pair against a texture SDF then visits only the edges near the SDF box instead
-of walking every edge of the set. Smaller sets keep the block-wide walk, which
-culls ``MESH_SDF_BLOCK_DIM`` edges per pass and beats the serial tree traversal
+of walking every edge of the set. Smaller sets walk their edge clusters, which
+cull ``MESH_SDF_BLOCK_DIM`` clusters per pass and beat the serial tree traversal
 until a set needs many passes."""
+
+MESH_EDGE_CLUSTER_SIZE = 32
+"""Edges per cluster of an edge set (a power of two, see :class:`MeshEdgeTree`)."""
+
+MESH_EDGE_CLUSTER_SHIFT = wp.constant(5)
+assert 1 << MESH_EDGE_CLUSTER_SHIFT == MESH_EDGE_CLUSTER_SIZE
 
 
 @wp.struct
 class MeshEdgeTree:
-    """BVH over the bounding spheres of one packed mesh edge set.
+    """Acceleration data of one packed mesh edge set: spatial edge clusters and, for large sets, a BVH.
 
-    Leaf ``i`` bounds edge ``edge_start + i`` by its unscaled center plus or minus
-    its half-length, both read from the packed edge centers.
+    Leaf ``i`` of the BVH bounds edge ``edge_start + i`` by its unscaled center plus or minus
+    its half-length, both read from the packed edge centers. Sets below
+    :data:`MESH_EDGE_TREE_MIN_EDGES` edges carry an empty tree (``tree.item_count == 0``).
+
+    Every set is also split into clusters of :data:`MESH_EDGE_CLUSTER_SIZE` edges that are
+    close in space. ``cluster_items[edge_start + p]`` is the set-relative index of the edge at
+    position ``p`` of the clustered order, and cluster ``k`` holds positions
+    ``[k * MESH_EDGE_CLUSTER_SIZE, (k + 1) * MESH_EDGE_CLUSTER_SIZE)``. Its unscaled bounding
+    sphere, which contains every bounding sphere of its edges, is
+    ``cluster_bounds[edge_start + k * MESH_EDGE_CLUSTER_SIZE]`` (center xyz, radius w). Both
+    arrays are shared by all sets and run parallel to the packed edge arrays.
     """
 
     tree: ImplicitBvhData
@@ -185,47 +200,102 @@ class MeshEdgeTree:
     """Start of the edge set in the packed edge arrays; ``-1`` marks the empty sentinel."""
     max_radius: wp.float32
     """Largest unscaled edge half-length of the set [m]."""
+    cluster_items: wp.array[wp.int32]
+    cluster_bounds: wp.array[wp.vec4]
 
 
 def empty_mesh_edge_trees(device: wp.DeviceLike = None) -> wp.array[MeshEdgeTree]:
-    """Return a tree table holding only the sentinel, for scenes without tree-backed edge sets."""
+    """Return a table holding only the sentinel, for scenes without edge acceleration data."""
     sentinel = MeshEdgeTree()
     sentinel.edge_start = -1
     return wp.array([sentinel], dtype=MeshEdgeTree, device=device)
 
 
+def _morton_code(points: np.ndarray) -> np.ndarray:
+    """30-bit Morton codes of ``points`` quantized over their bounding box."""
+    lower = points.min(axis=0)
+    extent = np.maximum(points.max(axis=0) - lower, 1.0e-30)
+    q = np.clip(((points - lower) / extent * 1023.0).astype(np.int64), 0, 1023)
+
+    def spread(x: np.ndarray) -> np.ndarray:
+        x = (x | (x << 16)) & 0x030000FF
+        x = (x | (x << 8)) & 0x0300F00F
+        x = (x | (x << 4)) & 0x030C30C3
+        return (x | (x << 2)) & 0x09249249
+
+    return spread(q[:, 0]) | (spread(q[:, 1]) << 1) | (spread(q[:, 2]) << 2)
+
+
+def mesh_edge_clusters(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Group the edges of one set into clusters of :data:`MESH_EDGE_CLUSTER_SIZE` edges along a Morton curve.
+
+    Args:
+        centers: Unscaled edge centers (xyz) and half-lengths (w) [m], shape ``[count, 4]``.
+
+    Returns:
+        The set-relative edge order, shape ``[count]``, and the cluster bounds at the positions
+        of the first edge of each cluster, shape ``[count, 4]`` (other rows are zero): the
+        bounding-box center of the cluster's edge centers and the largest distance from it
+        to a point of an edge's bounding sphere.
+    """
+    count = len(centers)
+    order = np.lexsort((np.arange(count), _morton_code(centers[:, :3].astype(np.float64))))
+    bounds = np.zeros((count, 4), dtype=np.float32)
+    for first in range(0, count, MESH_EDGE_CLUSTER_SIZE):
+        members = centers[order[first : first + MESH_EDGE_CLUSTER_SIZE]].astype(np.float64)
+        center = 0.5 * (members[:, :3].min(axis=0) + members[:, :3].max(axis=0))
+        radius = (np.linalg.norm(members[:, :3] - center, axis=1) + members[:, 3]).max()
+        # Round outward so the float32 sphere still contains every edge sphere.
+        bounds[first, :3] = center
+        bounds[first, 3] = np.nextafter(np.float32(radius * (1.0 + 1.0e-6)), np.float32(np.inf))
+    return order.astype(np.int32), bounds
+
+
 def build_mesh_edge_trees(
-    edge_sets: list[tuple[int, np.ndarray]], device: wp.DeviceLike = None
-) -> tuple[wp.array[MeshEdgeTree], list[ImplicitBvh]]:
-    """Build a :class:`MeshEdgeTree` for every edge set with at least :data:`MESH_EDGE_TREE_MIN_EDGES` edges.
+    edge_sets: list[tuple[int, np.ndarray]], edge_count: int, device: wp.DeviceLike = None
+) -> tuple[wp.array[MeshEdgeTree], list]:
+    """Build a :class:`MeshEdgeTree` for every packed edge set.
+
+    Sets with at least :data:`MESH_EDGE_TREE_MIN_EDGES` edges also get a BVH.
 
     Args:
         edge_sets: ``(start, centers)`` of each packed edge set, where ``centers`` holds the
             unscaled edge centers (xyz) and half-lengths (w) [m], shape ``[count, 4]``.
+        edge_count: Length of the packed edge arrays.
         device: Device to build on.
 
     Returns:
-        The table sorted by edge-set start (the sentinel alone when no set qualifies) and
-        the trees, which the caller keeps alive while the table is in use.
+        The table sorted by edge-set start (the sentinel alone when there is no set) and
+        the objects it references, which the caller keeps alive while the table is in use.
     """
+    edge_sets = [(start, centers) for start, centers in sorted(edge_sets, key=lambda item: item[0]) if len(centers)]
+    if not edge_sets:
+        return empty_mesh_edge_trees(device), []
+    items = np.zeros(max(edge_count, 1), dtype=np.int32)
+    cluster_bounds = np.zeros((max(edge_count, 1), 4), dtype=np.float32)
+    for start, centers in edge_sets:
+        order, bounds = mesh_edge_clusters(centers)
+        items[start : start + len(centers)] = order
+        cluster_bounds[start : start + len(centers)] = bounds
+    items_wp = wp.array(items, dtype=wp.int32, device=device)
+    bounds_wp = wp.array(cluster_bounds, dtype=wp.vec4, device=device)
     entries = []
-    trees = []
-    for start, centers in sorted(edge_sets, key=lambda item: item[0]):
-        if len(centers) < MESH_EDGE_TREE_MIN_EDGES:
-            continue
-        radius = centers[:, 3:4]
-        lowers = wp.array(centers[:, :3] - radius, dtype=wp.vec3, device=device)
-        uppers = wp.array(centers[:, :3] + radius, dtype=wp.vec3, device=device)
-        tree = ImplicitBvh.from_boxes(lowers, uppers, device=device)
+    keep_alive: list = [items_wp, bounds_wp]
+    for start, centers in edge_sets:
         entry = MeshEdgeTree()
-        entry.tree = tree.data
         entry.edge_start = int(start)
-        entry.max_radius = float(radius.max())
+        entry.max_radius = float(centers[:, 3].max())
+        entry.cluster_items = items_wp
+        entry.cluster_bounds = bounds_wp
+        if len(centers) >= MESH_EDGE_TREE_MIN_EDGES:
+            radius = centers[:, 3:4]
+            lowers = wp.array(centers[:, :3] - radius, dtype=wp.vec3, device=device)
+            uppers = wp.array(centers[:, :3] + radius, dtype=wp.vec3, device=device)
+            tree = ImplicitBvh.from_boxes(lowers, uppers, device=device)
+            entry.tree = tree.data
+            keep_alive.append(tree)
         entries.append(entry)
-        trees.append(tree)
-    if not entries:
-        return empty_mesh_edge_trees(device), trees
-    return wp.array(entries, dtype=MeshEdgeTree, device=device), trees
+    return wp.array(entries, dtype=MeshEdgeTree, device=device), keep_alive
 
 
 @wp.func
@@ -314,6 +384,9 @@ def start_mesh_edge_tree_query(
     query.item = -1
     tree_idx = find_mesh_edge_tree(mesh_edge_trees, edge_start)
     if tree_idx >= 0:
+        if mesh_edge_trees[tree_idx].tree.item_count == 0:
+            tree_idx = -1
+    if tree_idx >= 0:
         entry = mesh_edge_trees[tree_idx]
         lower, upper = mesh_edge_tree_query_bounds(
             sdf_lower,
@@ -329,6 +402,56 @@ def start_mesh_edge_tree_query(
         query.upper = upper
         query.node = wp.where(entry.tree.item_count > 0, 1, 0)
     return tree_idx, query
+
+
+@wp.func
+def mesh_edge_cluster_near_sdf_box(
+    bounds: wp.vec4,
+    mesh_scale: wp.vec3,
+    X_mesh_to_sdf: wp.transform,
+    inv_sdf_scale: wp.vec3,
+    edge_radius_scale: float,
+    sdf_lower: wp.vec3,
+    sdf_upper: wp.vec3,
+    threshold: float,
+) -> bool:
+    """Return whether any edge of a cluster can pass the texture-SDF box gate of the edge cull.
+
+    The gate rejects an edge whose sphere, mapped to unscaled SDF coordinates, stays farther
+    than ``threshold`` from the SDF box. The map is ``edge_radius_scale``-Lipschitz, so the
+    mapped cluster sphere (center mapped, radius scaled) contains every mapped edge sphere,
+    and the distance to the box is 1-Lipschitz: when the cluster sphere stays farther than
+    ``threshold`` from the box, so does every edge sphere. A relative margin covers the
+    different rounding of the two computations.
+    """
+    center_local = wp.cw_mul(wp.vec3(bounds[0], bounds[1], bounds[2]), mesh_scale)
+    center = wp.cw_mul(wp.transform_point(X_mesh_to_sdf, center_local), inv_sdf_scale)
+    radius = bounds[3] * edge_radius_scale
+    clamped = wp.min(wp.max(center, sdf_lower), sdf_upper)
+    magnitude = wp.max(wp.max(wp.abs(center[0]), wp.abs(center[1])), wp.abs(center[2])) + radius
+    reach = radius + threshold + 1.0e-4 * magnitude
+    return wp.length_sq(center - clamped) <= reach * reach
+
+
+@wp.func
+def clustered_mesh_edge(
+    cluster_items: wp.array[wp.int32],
+    edge_start: int,
+    num_edges: int,
+    scratch: wp.array[wp.int32],
+    scratch_row: int,
+    virtual_edge: int,
+    valid: bool,
+) -> tuple[int, bool]:
+    """Map virtual edge ``i`` of the compacted clusters to its set-relative edge index."""
+    edge_idx = virtual_edge
+    if valid:
+        cluster = scratch[scratch_row + (virtual_edge >> MESH_EDGE_CLUSTER_SHIFT)]
+        position = (cluster << MESH_EDGE_CLUSTER_SHIFT) + (virtual_edge & wp.static(MESH_EDGE_CLUSTER_SIZE - 1))
+        valid = position < num_edges
+        if valid:
+            edge_idx = cluster_items[edge_start + position]
+    return edge_idx, valid
 
 
 @wp.func
@@ -1400,8 +1523,10 @@ def compute_mesh_mesh_edge_counts(
                 other_sdf = shape_sdf_index[pair[1 - mode]]
                 if not has_hfield and other_sdf >= 0 and other_sdf < texture_sdf_table.shape[0]:
                     if texture_sdf_table[other_sdf].coarse_texture.width > 0:
-                        if find_mesh_edge_tree(mesh_edge_trees, edge_range[0]) >= 0:
-                            edge_count = wp.min(edge_count, MESH_SDF_BLOCK_DIM)
+                        edge_set = find_mesh_edge_tree(mesh_edge_trees, edge_range[0])
+                        if edge_set >= 0:
+                            if mesh_edge_trees[edge_set].tree.item_count > 0:
+                                edge_count = wp.min(edge_count, MESH_SDF_BLOCK_DIM)
                 pair_edges += edge_count
         edge_counts[i] = wp.int32(pair_edges)
         wp.atomic_add(total_edge_count, 0, pair_edges)
@@ -1682,6 +1807,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         mesh_edge_halves: wp.array[wp.vec4],
         shape_edge_range: wp.array[wp.vec2i],
         mesh_edge_trees: wp.array[MeshEdgeTree],
+        edge_cluster_scratch: wp.array[wp.int32],
         writer_data: Any,
         total_num_blocks: int,
     ):
@@ -1848,6 +1974,21 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         edge_radius_scale,
                     )
 
+                # Smaller edge sets against a texture SDF walk only the edges of
+                # their clusters whose bounding spheres pass the SDF box gate of
+                # the cull below (a superset of the edges it accepts).
+                cluster_set = int(-1)
+                if edge_tree_idx < 0 and not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
+                    cluster_set = find_mesh_edge_tree(mesh_edge_trees, edge_range_tri[0])
+                cluster_items = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_items
+                cluster_bounds = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_bounds
+                cluster_window = int(0)
+                cluster_stop = int(0)
+                edge_end = num_edges
+                if cluster_set >= 0:
+                    cluster_stop = (num_edges + wp.static(MESH_EDGE_CLUSTER_SIZE - 1)) >> MESH_EDGE_CLUSTER_SHIFT
+                    edge_end = int(0)
+
                 # Cooperative edge-culling + processing. Each outer
                 # iteration (a) fills the tile stack with up to
                 # ``block_dim`` accepted edges via cooperative pushes,
@@ -1869,9 +2010,38 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 # This block is duplicated in
                 # ``mesh_sdf_collision_global_reduce_kernel`` (different
                 # edge range and contact writer) — keep the two in sync.
-                while wp.tile_extract(progress, 0) < num_edges:
+                while wp.tile_extract(progress, 0) < edge_end or cluster_window < cluster_stop:
                     capacity = wp.block_dim()
-                    while wp.tile_extract(progress, 0) < num_edges and wp.tile_stack_count(edge_stack) < capacity:
+                    if wp.tile_extract(progress, 0) >= edge_end:
+                        # The stack is empty here. Gather the next window's clusters
+                        # that pass the SDF box gate into this block's scratch row;
+                        # survivor ``i // MESH_EDGE_CLUSTER_SIZE`` then backs virtual
+                        # edge ``i``. Keep in sync with the global-reduce twin.
+                        cluster = cluster_window + t
+                        survives = False
+                        if cluster < cluster_stop:
+                            survives = mesh_edge_cluster_near_sdf_box(
+                                cluster_bounds[edge_range_tri[0] + (cluster << MESH_EDGE_CLUSTER_SHIFT)],
+                                mesh_scale_tri,
+                                X_mesh_to_sdf,
+                                inv_sdf_scale,
+                                edge_radius_scale,
+                                sdf_aabb_lower,
+                                sdf_aabb_upper,
+                                contact_threshold_unscaled,
+                            )
+                        cluster_entry = EdgeCullResult()
+                        cluster_entry.edge_idx = cluster
+                        slot = wp.tile_stack_push(edge_stack, cluster_entry, survives)
+                        if slot >= 0:
+                            edge_cluster_scratch[block_id * capacity + slot] = cluster
+                        edge_end = wp.tile_stack_count(edge_stack) << MESH_EDGE_CLUSTER_SHIFT
+                        cluster_window += capacity
+                        # Barrier: the scratch row is visible and every lane has read
+                        # the old progress before it is reset.
+                        wp.tile_stack_clear(edge_stack)
+                        wp.tile_scatter_masked(progress, 0, 0, t == 0)
+                    while wp.tile_extract(progress, 0) < edge_end and wp.tile_stack_count(edge_stack) < capacity:
                         base_edge_idx = wp.tile_extract(progress, 0)
                         edge_idx = base_edge_idx + t
                         next_progress = base_edge_idx + capacity
@@ -1880,10 +2050,21 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 mesh_edge_trees[edge_tree_idx].tree, edge_query, t, capacity, num_edges
                             )
                             next_progress = wp.where(edge_query.item < 0, num_edges, base_edge_idx)
+                        edge_valid = edge_idx < edge_end
+                        if cluster_set >= 0:
+                            edge_idx, edge_valid = clustered_mesh_edge(
+                                cluster_items,
+                                edge_range_tri[0],
+                                num_edges,
+                                edge_cluster_scratch,
+                                block_id * capacity,
+                                edge_idx,
+                                edge_valid,
+                            )
                         add_edge = False
                         midpoint_sdf = float(0.0)
 
-                        if edge_idx < num_edges:
+                        if edge_valid:
                             if wp.static(enable_heightfields):
                                 if tri_type == GeoType.HFIELD:
                                     v0_scaled, v1_scaled = get_edge_from_heightfield(
@@ -2137,6 +2318,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         mesh_edge_halves: wp.array[wp.vec4],
         shape_edge_range: wp.array[wp.vec2i],
         mesh_edge_trees: wp.array[MeshEdgeTree],
+        edge_cluster_scratch: wp.array[wp.int32],
         block_offsets: wp.array[wp.int32],
         flat_blocks: wp.array[int],
         reducer_data: GlobalContactReducerData,
@@ -2320,9 +2502,25 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         mesh_scale_tri,
                         edge_radius_scale,
                     )
+                # Other texture-SDF edge sets walk their edge clusters near the SDF box;
+                # see ``mesh_sdf_collision_kernel``. The pair's blocks split the clusters.
+                cluster_set = int(-1)
+                if edge_tree_idx < 0 and not tri_is_hfield and not sdf_is_hfield and not use_bvh_for_sdf:
+                    cluster_set = find_mesh_edge_tree(mesh_edge_trees, edge_range_tri[0])
+                cluster_items = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_items
+                cluster_bounds = mesh_edge_trees[wp.max(cluster_set, 0)].cluster_bounds
+                cluster_window = int(0)
+                cluster_stop = int(0)
                 if edge_tree_idx >= 0:
                     edge_start = int(0)
                     edge_end = num_edges
+                elif cluster_set >= 0:
+                    num_clusters = (num_edges + wp.static(MESH_EDGE_CLUSTER_SIZE - 1)) >> MESH_EDGE_CLUSTER_SHIFT
+                    cluster_chunk = (num_clusters + blocks_for_pair - 1) // blocks_for_pair
+                    cluster_window = block_in_pair * cluster_chunk
+                    cluster_stop = wp.min(cluster_window + cluster_chunk, num_clusters)
+                    edge_start = int(0)
+                    edge_end = int(0)
                 else:
                     chunk_size = (num_edges + blocks_for_pair - 1) // blocks_for_pair
                     edge_start = block_in_pair * chunk_size
@@ -2339,8 +2537,37 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 # discussion; the drain-until-empty pop is essential so
                 # that edges overflowing the prior push are not silently
                 # dropped. Keep this block in sync with its twin.
-                while wp.tile_extract(progress, 0) < edge_end:
+                while wp.tile_extract(progress, 0) < edge_end or cluster_window < cluster_stop:
                     capacity = wp.block_dim()
+                    if wp.tile_extract(progress, 0) >= edge_end:
+                        # The stack is empty here. Gather the next window's clusters
+                        # that pass the SDF box gate into this block's scratch row;
+                        # survivor ``i // MESH_EDGE_CLUSTER_SIZE`` then backs virtual
+                        # edge ``i``.
+                        cluster = cluster_window + t
+                        survives = False
+                        if cluster < cluster_stop:
+                            survives = mesh_edge_cluster_near_sdf_box(
+                                cluster_bounds[edge_range_tri[0] + (cluster << MESH_EDGE_CLUSTER_SHIFT)],
+                                mesh_scale_tri,
+                                X_mesh_to_sdf,
+                                inv_sdf_scale,
+                                edge_radius_scale,
+                                sdf_aabb_lower,
+                                sdf_aabb_upper,
+                                contact_threshold_unscaled,
+                            )
+                        cluster_entry = EdgeCullResult()
+                        cluster_entry.edge_idx = cluster
+                        slot = wp.tile_stack_push(edge_stack, cluster_entry, survives)
+                        if slot >= 0:
+                            edge_cluster_scratch[block_id * capacity + slot] = cluster
+                        edge_end = wp.tile_stack_count(edge_stack) << MESH_EDGE_CLUSTER_SHIFT
+                        cluster_window += capacity
+                        # Barrier: the scratch row is visible and every lane has read
+                        # the old progress before it is reset.
+                        wp.tile_stack_clear(edge_stack)
+                        wp.tile_scatter_masked(progress, 0, 0, t == 0)
                     while wp.tile_extract(progress, 0) < edge_end and wp.tile_stack_count(edge_stack) < capacity:
                         base_edge_idx = wp.tile_extract(progress, 0)
                         edge_idx = base_edge_idx + t
@@ -2354,10 +2581,21 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 edge_end,
                             )
                             next_progress = wp.where(edge_query.item < 0, edge_end, base_edge_idx)
+                        edge_valid = edge_idx < edge_end
+                        if cluster_set >= 0:
+                            edge_idx, edge_valid = clustered_mesh_edge(
+                                cluster_items,
+                                edge_range_tri[0],
+                                num_edges,
+                                edge_cluster_scratch,
+                                block_id * capacity,
+                                edge_idx,
+                                edge_valid,
+                            )
                         add_edge = False
                         midpoint_sdf = float(0.0)
 
-                        if edge_idx < edge_end:
+                        if edge_valid:
                             if wp.static(enable_heightfields):
                                 if tri_type == GeoType.HFIELD:
                                     v0_scaled, v1_scaled = get_edge_from_heightfield(

@@ -3301,6 +3301,14 @@ class NarrowPhase:
             self.mesh_plane_target_blocks = self.num_tile_blocks
             self.mesh_plane_block_offsets = None
             self.mesh_plane_block_counts = None
+        # One row of compacted edge-cluster ids per mesh-mesh block (see ``MeshEdgeTree``).
+        self._edge_cluster_scratch = wp.empty(
+            max(self.num_mesh_mesh_blocks, self.num_tile_blocks) * self.tile_size_mesh_mesh
+            if self.mesh_mesh_contacts_kernel is not None
+            else 0,
+            dtype=wp.int32,
+            device=device,
+        )
 
     def _launch_generic_convex(
         self,
@@ -4135,6 +4143,7 @@ class NarrowPhase:
                         mesh_edge_halves,
                         shape_edge_range,
                         mesh_edge_trees,
+                        self._edge_cluster_scratch,
                         self.mesh_mesh_block_offsets,
                         self._flat_mesh_blocks,
                         reducer_data,
@@ -4186,6 +4195,7 @@ class NarrowPhase:
                             mesh_edge_halves,
                             shape_edge_range,
                             mesh_edge_trees,
+                            self._edge_cluster_scratch,
                             writer_data,
                             self.num_tile_blocks,
                         ],

@@ -17507,7 +17507,9 @@ class ModelBuilder:
                 if edge_offset > 0
                 else wp.zeros(1, dtype=wp.vec4, device=device)
             )
-            m._mesh_edge_trees, m._mesh_edge_tree_keep_alive = build_mesh_edge_trees(edge_tree_sets, device)
+            m._mesh_edge_trees, m._mesh_edge_tree_keep_alive = build_mesh_edge_trees(
+                edge_tree_sets, edge_offset, device
+            )
 
             # Variant shape rows got their collision data above like shapes; move them to the variant
             # table so that the shape arrays, counts, and labels hold real shapes only.
