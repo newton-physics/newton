@@ -2503,7 +2503,7 @@ class TestSensorCameraModelLights(unittest.TestCase):
     ):
         """Linear color of the center pixel, where the camera ray hits the sphere at (0, 0, -1.25) facing +Z."""
         camera = camera or SensorCamera(model)
-        rays = SensorCamera.compute_camera_rays_pinhole(1, 1, camera_fov=0.8, device=model.device)
+        rays = SensorCamera.compute_camera_rays_pinhole(1, 1, fov=0.8, device=model.device)
         view_count = kwargs.pop("view_count", 1)
         hdr = camera.allocate_image_color_hdr(view_count, 1, 1)
         camera.update(
