@@ -835,15 +835,17 @@ class SensorTactile:
         self._model = model
         self._device = model.device
 
-        points = np.asarray(taxel_points, dtype=np.float32)
-        normals = np.asarray(taxel_normals, dtype=np.float32)
+        with np.errstate(over="ignore"):
+            points = np.asarray(taxel_points, dtype=np.float32)
+            normals = np.asarray(taxel_normals, dtype=np.float32)
         if points.ndim != 2 or points.shape[1] != 3 or len(points) == 0:
             raise ValueError("taxel_points must have shape (taxel_count, 3) with taxel_count > 0")
         if normals.shape != points.shape:
             raise ValueError("taxel_normals must have the same shape as taxel_points")
         if not np.isfinite(points).all() or not np.isfinite(normals).all():
             raise ValueError("taxel_points and taxel_normals must be finite")
-        normal_lengths = np.linalg.norm(normals, axis=1)
+        with np.errstate(over="ignore"):
+            normal_lengths = np.linalg.norm(normals, axis=1)
         if not np.isfinite(normal_lengths).all() or np.any(normal_lengths < 1.0e-8):
             raise ValueError("taxel_normals must be nonzero and of finite length")
         lengths = {"tolerance": tolerance, "reference_search": reference_search}

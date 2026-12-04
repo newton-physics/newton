@@ -26,6 +26,7 @@ from .tendon_kernels import (
     rebaseline_tendon_attachments,
     reset_tendon_state_array,
     save_tendon_history,
+    snapshot_tendon_extension,
     snapshot_tendon_guide_active,
     solve_tendon_material,
     update_tendon_attachments,
@@ -320,6 +321,8 @@ class TendonStateMixin:
             self.tendon_segment_damping_tension = None
             self.tendon_segment_attachment_l = None
             self.tendon_segment_attachment_r = None
+            self._tendon_extension_start = None
+            self._tendon_other_rates = None
             self.tendon_segment_length = None
             self.tendon_segment_attachment_l_local = None
             self.tendon_segment_attachment_r_local = None
@@ -351,6 +354,8 @@ class TendonStateMixin:
         with wp.ScopedDevice(model.device):
             self.tendon_segment_attachment_l = wp.zeros(model.tendon_segment_count, dtype=wp.vec3)
             self.tendon_segment_attachment_r = wp.zeros(model.tendon_segment_count, dtype=wp.vec3)
+            self._tendon_extension_start = wp.zeros(model.tendon_segment_count, dtype=float)
+            self._tendon_other_rates = wp.zeros(model.tendon_segment_count, dtype=wp.vec2)
             self.tendon_segment_length = wp.zeros(model.tendon_segment_count, dtype=float)
             self.tendon_segment_attachment_l_local = wp.zeros(model.tendon_segment_count, dtype=wp.vec3)
             self.tendon_segment_attachment_r_local = wp.zeros(model.tendon_segment_count, dtype=wp.vec3)
@@ -534,6 +539,91 @@ class TendonStateMixin:
             device=model.device,
         )
 
+    def _update_tendon_attachments(
+        self,
+        model: Model,
+        body_q: wp.array[wp.transform],
+        rolling: int,
+        body_qd: wp.array[wp.spatial_vector] | None = None,
+        kinematic_dt: float = 0.0,
+    ) -> None:
+        wp.launch(
+            kernel=update_tendon_attachments,
+            dim=model.tendon_segment_count,
+            inputs=[
+                body_q,
+                model.tendon_start,
+                self.tendon_guide_tendon,
+                model.tendon_guide_body,
+                model.tendon_guide_type,
+                model.tendon_guide_flags,
+                model.tendon_guide_radius,
+                model.tendon_guide_orientation,
+                model.tendon_guide_offset,
+                model.tendon_guide_axis,
+                self.tendon_segment_active,
+                self.tendon_segment_active_guide_l,
+                self.tendon_segment_active_guide_r,
+                self.tendon_guide_active,
+                self.tendon_guide_active_step,
+                self.tendon_segment_attachment_l_local_step,
+                self.tendon_segment_attachment_r_local_step,
+                rolling,
+                kinematic_dt,
+                body_qd,
+                model.body_com,
+                model.body_flags,
+            ],
+            outputs=[
+                self.tendon_segment_attachment_l,
+                self.tendon_segment_attachment_r,
+                self.tendon_segment_attachment_l_local,
+                self.tendon_segment_attachment_r_local,
+                self.tendon_segment_rolling_delta_l,
+                self.tendon_segment_rolling_delta_r,
+                self.tendon_segment_length,
+            ],
+            device=model.device,
+        )
+
+    def _snapshot_tendon_extension(
+        self,
+        body_q: wp.array[wp.transform],
+        body_qd: wp.array[wp.spatial_vector] | None = None,
+        kinematic_dt: float = 0.0,
+    ) -> None:
+        model = self.model
+        self._update_tendon_attachments(model, body_q, 0, body_qd, kinematic_dt)
+        wp.launch(
+            snapshot_tendon_extension,
+            dim=model.tendon_segment_count,
+            inputs=[
+                body_q,
+                model.tendon_guide_body,
+                model.tendon_guide_offset,
+                model.tendon_guide_axis,
+                model.tendon_guide_radius,
+                model.tendon_guide_orientation,
+                self.tendon_guide_active,
+                self.tendon_guide_active_step,
+                self.tendon_segment_active,
+                self.tendon_segment_active_guide_l,
+                self.tendon_segment_active_guide_r,
+                self.tendon_segment_route_rest_length,
+                self.tendon_segment_attachment_l,
+                self.tendon_segment_attachment_r,
+                self.tendon_segment_length,
+                kinematic_dt,
+                body_qd,
+                model.body_com,
+                model.body_flags,
+                model.tendon_guide_flags,
+                self.tendon_segment_active_damping,
+            ],
+            outputs=[self._tendon_extension_start],
+            device=model.device,
+        )
+
     def _rebaseline_tendon_geometry(self, body_q: wp.array[wp.transform]) -> None:
         """Rebaseline reset-selected tangent history from the accepted pose."""
         if self.tendon_segment_rest_length is None:
@@ -712,40 +802,7 @@ class TendonStateMixin:
 
         self._prepare_tendon_route(model, body_q, initialize=True)
 
-        wp.launch(
-            kernel=update_tendon_attachments,
-            dim=model.tendon_segment_count,
-            inputs=[
-                body_q,
-                model.tendon_start,
-                self.tendon_guide_tendon,
-                model.tendon_guide_body,
-                model.tendon_guide_type,
-                model.tendon_guide_flags,
-                model.tendon_guide_radius,
-                model.tendon_guide_orientation,
-                model.tendon_guide_offset,
-                model.tendon_guide_axis,
-                self.tendon_segment_active,
-                self.tendon_segment_active_guide_l,
-                self.tendon_segment_active_guide_r,
-                self.tendon_guide_active,
-                self.tendon_guide_active_step,
-                self.tendon_segment_attachment_l_local_step,
-                self.tendon_segment_attachment_r_local_step,
-                0,
-            ],
-            outputs=[
-                self.tendon_segment_attachment_l,
-                self.tendon_segment_attachment_r,
-                self.tendon_segment_attachment_l_local,
-                self.tendon_segment_attachment_r_local,
-                self.tendon_segment_rolling_delta_l,
-                self.tendon_segment_rolling_delta_r,
-                self.tendon_segment_length,
-            ],
-            device=model.device,
-        )
+        self._update_tendon_attachments(model, body_q, 0)
 
         wp.launch(
             kernel=solve_tendon_material,
@@ -766,6 +823,8 @@ class TendonStateMixin:
                 self.tendon_segment_rest_length_step,
                 self.tendon_segment_route_rest_length,
                 self.tendon_segment_stretch,
+                self._tendon_extension_start,
+                self._tendon_other_rates,
                 self.tendon_segment_damping_tension,
                 self.tendon_segment_active,
                 self.tendon_segment_active_guide_l,

@@ -137,9 +137,12 @@ class RenderContext:
         self._lights_orientation: wp.array[wp.vec3f] | None = None
         self._lights_color: wp.array[wp.vec3f] | None = None
 
-        self._ambient_sky_color = wp.vec3f(*DEFAULT_AMBIENT_SKY_COLOR)
-        self._ambient_ground_color = wp.vec3f(*DEFAULT_AMBIENT_GROUND_COLOR)
-        self._ambient_lighting: wp.array[wp.vec3f] | None = None
+        # Initialize before graph capture so replay cannot upload from temporary host memory.
+        self._ambient_lighting = wp.array(
+            [wp.vec3f(*DEFAULT_AMBIENT_SKY_COLOR), wp.vec3f(*DEFAULT_AMBIENT_GROUND_COLOR), self._up_vector()],
+            dtype=wp.vec3f,
+            device=self.device,
+        )
 
         # Heightfields and convex hulls are triangle meshes (their wp.Mesh lives
         # in shape_source_ptr), so the renderer treats them as meshes: it reuses
@@ -324,15 +327,6 @@ class RenderContext:
         up[int(self.up_axis)] = 1.0
         return wp.vec3f(*up)
 
-    def _get_ambient_lighting(self) -> wp.array[wp.vec3f]:
-        if self._ambient_lighting is None:
-            self._ambient_lighting = wp.array(
-                [self._ambient_sky_color, self._ambient_ground_color, self._up_vector()],
-                dtype=wp.vec3f,
-                device=self.device,
-            )
-        return self._ambient_lighting
-
     def set_ambient_light(
         self,
         sky_color: Sequence[float] | wp.vec3f,
@@ -352,12 +346,7 @@ class RenderContext:
         """
         sky = wp.vec3f(*(float(c) for c in sky_color))
         ground = sky if ground_color is None else wp.vec3f(*(float(c) for c in ground_color))
-        self._ambient_sky_color = sky
-        self._ambient_ground_color = ground
-        if self._ambient_lighting is not None:
-            self._ambient_lighting.assign(
-                np.array([list(sky), list(ground), list(self._up_vector())], dtype=np.float32)
-            )
+        self._ambient_lighting.assign(np.array([list(sky), list(ground), list(self._up_vector())], dtype=np.float32))
 
     def create_default_light(
         self,
@@ -757,7 +746,7 @@ class RenderContext:
                     self._lights_position,
                     self._lights_orientation,
                     self._lights_color,
-                    self._get_ambient_lighting(),
+                    self._ambient_lighting,
                     # Outputs
                     color_image,
                     depth_image,

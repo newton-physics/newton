@@ -304,7 +304,7 @@ class DriveNeuralMLP(DriveBase):
         self._net_input_name: str | None = None
         self._grad_seed: wp.array2d[float] | None = None
 
-    def finalize(self, device: wp.Device, num_actuators: int) -> None:
+    def finalize(self, device: wp.Device, num_actuators: int, requires_grad: bool = False) -> None:
         self._device = device
         self._num_actuators = num_actuators
 
