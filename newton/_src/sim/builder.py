@@ -2030,7 +2030,9 @@ class ModelBuilder:
                 return [self.default] * count
 
             if isinstance(self.default, (list, tuple, np.ndarray)):
-                if wp.types.type_is_vector(self.dtype) or wp.types.type_is_matrix(self.dtype):
+                if (wp.types.type_is_vector(self.dtype) or wp.types.type_is_matrix(self.dtype)) and np.shape(
+                    self.default
+                ) == self.dtype._shape_:
                     return wp.full(
                         count, self.dtype(self.default), dtype=self.dtype, requires_grad=requires_grad, device=device
                     )
