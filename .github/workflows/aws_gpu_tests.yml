@@ -155,6 +155,8 @@ jobs:
     name: Execute GPU Unit Tests on AWS EC2
     needs: start-runner # required to start the main job when the runner is ready
     runs-on: ${{ needs.start-runner.outputs.label }} # run the job on the newly created runner
+    # Leave room for the 90 min test limit below; the runner watchdog terminates instances 120 min after launch.
+    timeout-minutes: 100
     permissions:
       contents: read
     outputs:
