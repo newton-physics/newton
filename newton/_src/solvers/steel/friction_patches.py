@@ -275,13 +275,15 @@ def _prepare(
 def _compatible(frame: _PatchFrame, seed: int, c: int):
     d = frame.center[c] - frame.center[seed]
     r = frame.radius[seed]
+    dn = wp.dot(d, frame.normal[seed])
+    dg = 0.5 * (frame.gap[c] - frame.gap[seed])
     return (
         wp.dot(frame.normal[seed], frame.normal[c]) >= 0.995
         and frame.mu[seed][0] == frame.mu[c][0]
         and frame.mu[seed][1] == frame.mu[c][1]
         and frame.angular[seed][0] == frame.angular[c][0]
         and frame.angular[seed][1] == frame.angular[c][1]
-        and wp.abs(wp.dot(d, frame.normal[seed])) <= 0.02 * r
+        and wp.min(wp.abs(dn + dg), wp.abs(dn - dg)) <= 0.02 * r
         and wp.length_sq(d) <= 4.0 * r * r
     )
 
@@ -417,6 +419,7 @@ _FLOOD_CUDA = """
         const wp::vec3 seed_normal = normal.data[seed];
         const wp::vec2 seed_mu = mu.data[seed];
         const wp::vec2 seed_angular = angular.data[seed];
+        const float seed_gap = gap.data[seed];
         const float r = radius.data[seed];
         int cursor = seed;
         int expanded_a = -2, expanded_b = -2;
@@ -441,10 +444,12 @@ _FLOOD_CUDA = """
                             const wp::vec3 d = wp::sub(position, seed_center);
                             const wp::vec2 cmu = mu.data[c];
                             const wp::vec2 cangular = angular.data[c];
+                            const float dn = wp::dot(d, seed_normal);
+                            const float dg = 0.5f * (gap.data[c] - seed_gap);
                             const bool compatible = wp::dot(seed_normal, normal.data[c]) >= 0.995f
                                 && seed_mu[0] == cmu[0] && seed_mu[1] == cmu[1]
                                 && seed_angular[0] == cangular[0] && seed_angular[1] == cangular[1]
-                                && wp::abs(wp::dot(d, seed_normal)) <= 0.02f * r
+                                && fminf(fabsf(dn + dg), fabsf(dn - dg)) <= 0.02f * r
                                 && wp::length_sq(d) <= 4.0f * r * r;
                             if (compatible && shapes_adjacent(sa, shape_a.data[c]) && shapes_adjacent(sb, shape_b.data[c])) {
                                 accept = true;

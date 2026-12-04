@@ -1939,18 +1939,18 @@ class TestFrictionPatchHistory(unittest.TestCase):
 
     def test_separated_carry_region_ignores_nearer_partner_history(self):
         """Carry a separated region's own anchor history without interpolating a nearer partner anchor's."""
-        model, state, contacts, patches = _patch_fixture([[-0.1, 0, 0], [0.1, 0, 0]])
+        model, state, contacts, patches = _patch_fixture([[-0.1, 0, 0.005], [0.1, 0, 0]])
         patches.store(state)
         displacement = patches.previous.displacement.numpy()
         displacement[:2] = [[1.0e-3, 0, 0], [-1.0e-3, 0, 0]]
         patches.previous.displacement.assign(displacement)
-        # Tilt the body about the touching end, lifting the other end 10 mm, inside and beyond the friction gap limit.
+        # Tilt the body over a stepped ledge so the separated contact sits on a distinct witness plane, inside and beyond the friction gap limit.
         angle = math.asin(0.05)
         pivot = wp.vec3(0.1, 0, 0)
         rotation = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), angle)
-        lifted = wp.quat_rotate(rotation, wp.vec3(-0.2, 0, 0)) + pivot
+        lifted = wp.quat_rotate(rotation, wp.vec3(-0.2, 0, 0.005)) + pivot
         state.body_q.assign([wp.transform(pivot - wp.quat_rotate(rotation, pivot), rotation), wp.transform_identity()])
-        contacts.rigid_contact_point1.assign([[lifted[0], 0, 0], [0.1, 0, 0]])
+        contacts.rigid_contact_point1.assign([[lifted[0], 0, 0.005], [0.1, 0, 0]])
         for friction_gap_limit in (math.inf, 0.005):
             with self.subTest(friction_gap_limit=friction_gap_limit):
                 displacements = []
@@ -2703,6 +2703,33 @@ def test_separated_contacts_of_a_touching_pair_hold_no_anchors(test, device):
         np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0, 1, 0])
 
 
+def test_lifted_contacts_on_same_witness_plane_hold_no_anchors(test, device):
+    """Keep contacts sharing a flat witness surface in one region even when separation exceeds the midpoint band."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder()
+        ground = builder.add_ground_plane()
+        body = builder.add_body()
+        box = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize()
+        solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+        contacts = newton.CollisionPipeline(model, rigid_contact_max=3).contacts()
+        contacts.rigid_contact_count.assign([3])
+        contacts.rigid_contact_shape0.assign([box] * 3)
+        contacts.rigid_contact_shape1.assign([ground] * 3)
+        contacts.rigid_contact_normal.assign([[0, 0, -1]] * 3)
+        # Ends lifted 8 mm (> 0.04 * r) share the z=0 ground witness plane with the touching center contact.
+        contacts.rigid_contact_point0.assign([[-0.08, 0, 0.008], [0, 0, 0], [0.08, 0, 0.008]])
+        contacts.rigid_contact_point1.assign([[-0.08, 0, 0], [0, 0, 0], [0.08, 0, 0]])
+        solver.step(model.state(), model.state(), model.control(), contacts, 0.005)
+        np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0, 1, 0])
+
+        # Contacts on a genuinely stepped witness plane (z=0.02) remain a separate region.
+        contacts.rigid_contact_point0.assign([[-0.08, 0, 0.02], [0, 0, 0], [0.08, 0, 0.02]])
+        contacts.rigid_contact_point1.assign([[-0.08, 0, 0.02], [0, 0, 0], [0.08, 0, 0.02]])
+        solver.step(model.state(), model.state(), model.control(), contacts, 0.005)
+        np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0.5, 1.0, 0.5])
+
+
 def test_separated_contacts_without_touch_keep_nearest_anchors(test, device):
     """Keep friction on the nearest contacts of a region that is only speculatively in contact."""
     with wp.ScopedDevice(device):
@@ -2774,6 +2801,7 @@ class TestSteelFrictionAnchorGaps(unittest.TestCase):
 
 for _fn in (
     test_separated_contacts_of_a_touching_pair_hold_no_anchors,
+    test_lifted_contacts_on_same_witness_plane_hold_no_anchors,
     test_separated_contacts_without_touch_keep_nearest_anchors,
     test_separated_region_leaves_touching_anchor_history,
 ):
