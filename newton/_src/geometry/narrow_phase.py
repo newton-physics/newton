@@ -205,12 +205,8 @@ def _penetration_bounds_half(
     shape_data: wp.array[wp.vec4],
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
-    center: wp.vec3,
 ) -> wp.vec3:
-    """Use current primitive dimensions and cached hull bounds for penetration checks.
-
-    Returns half-extents enclosing the shape around ``center``, which for a hull is its interior point.
-    """
+    """Use current primitive dimensions and cached hull bounds for penetration checks."""
     data = shape_data[shape]
     scale = wp.vec3(data[0], data[1], data[2])
     half = wp.vec3(0.0)
@@ -226,8 +222,25 @@ def _penetration_bounds_half(
             radius += scale[1] * scale[1] / (scale[2] + wp.sqrt(scale[2] * scale[2] - scale[1] * scale[1]))
         half = wp.vec3(radius, radius, scale[1])
     elif shape_type == GeoType.CONVEX_MESH and lower.shape[0] > 0:
-        half = wp.max(upper[shape] - center, center - lower[shape])
+        half = 0.5 * (upper[shape] - lower[shape])
     return half
+
+
+@wp.func
+def _penetration_bounds_center(
+    shape: int,
+    shape_type: int,
+    lower: wp.array[wp.vec3],
+    upper: wp.array[wp.vec3],
+) -> wp.vec3:
+    """Center of the penetration bounds: a hull's cached AABB center, else the shape origin.
+
+    This is independent of the MPR seed, which for a hull is its interior point.
+    """
+    center = wp.vec3(0.0)
+    if shape_type == GeoType.CONVEX_MESH and lower.shape[0] > 0:
+        center = 0.5 * (upper[shape] + lower[shape])
+    return center
 
 
 # Threads per mesh-convex midphase query when there are many queries.
@@ -1301,7 +1314,9 @@ def create_narrow_phase_kernel_gjk_mpr(
                     shape_data,
                     shape_collision_aabb_lower,
                     shape_collision_aabb_upper,
-                    shape_data_a.center,
+                )
+                shape_data_a.bounds_center = _penetration_bounds_center(
+                    shape_a, type_a, shape_collision_aabb_lower, shape_collision_aabb_upper
                 )
                 shape_data_b.bounds_half = _penetration_bounds_half(
                     shape_b,
@@ -1309,7 +1324,9 @@ def create_narrow_phase_kernel_gjk_mpr(
                     shape_data,
                     shape_collision_aabb_lower,
                     shape_collision_aabb_upper,
-                    shape_data_b.center,
+                )
+                shape_data_b.bounds_center = _penetration_bounds_center(
+                    shape_b, type_b, shape_collision_aabb_lower, shape_collision_aabb_upper
                 )
             if wp.static(accelerated_support):
                 data_provider.support_lut = support_lut
@@ -1546,7 +1563,9 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                             shape_data,
                             shape_collision_aabb_lower,
                             shape_collision_aabb_upper,
-                            query.geom_a.center,
+                        )
+                        query.geom_a.bounds_center = _penetration_bounds_center(
+                            query.shape_a, query.type_a, shape_collision_aabb_lower, shape_collision_aabb_upper
                         )
                         query.geom_b.bounds_half = _penetration_bounds_half(
                             query.shape_b,
@@ -1554,7 +1573,9 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                             shape_data,
                             shape_collision_aabb_lower,
                             shape_collision_aabb_upper,
-                            query.geom_b.center,
+                        )
+                        query.geom_b.bounds_center = _penetration_bounds_center(
+                            query.shape_b, query.type_b, shape_collision_aabb_lower, shape_collision_aabb_upper
                         )
                     refine_portal = wp.static(solve_mpr.needs_refine)(
                         query.geom_a,
@@ -1684,7 +1705,9 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                             shape_data,
                             shape_collision_aabb_lower,
                             shape_collision_aabb_upper,
-                            query.geom_a.center,
+                        )
+                        query.geom_a.bounds_center = _penetration_bounds_center(
+                            query.shape_a, query.type_a, shape_collision_aabb_lower, shape_collision_aabb_upper
                         )
                         query.geom_b.bounds_half = _penetration_bounds_half(
                             query.shape_b,
@@ -1692,7 +1715,9 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                             shape_data,
                             shape_collision_aabb_lower,
                             shape_collision_aabb_upper,
-                            query.geom_b.center,
+                        )
+                        query.geom_b.bounds_center = _penetration_bounds_center(
+                            query.shape_b, query.type_b, shape_collision_aabb_lower, shape_collision_aabb_upper
                         )
                     if wp.static(accelerated_support):
                         provider.support_lut = support_lut
@@ -1922,24 +1947,35 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
 
 
 @wp.kernel(enable_backward=False)
-def compute_shape_interior_points_kernel(
+def compute_hull_centroids_kernel(
     shape_types: wp.array[int],
-    shape_data: wp.array[wp.vec4],
     shape_source: wp.array[wp.uint64],
+    # outputs
+    hull_centroid: wp.array[wp.vec3],
+):
+    """Store the unscaled volume centroid of each convex hull, and zero for other shapes."""
+    shape = wp.tid()
+    point = wp.vec3(0.0, 0.0, 0.0)
+    if shape_types[shape] == GeoType.CONVEX_MESH:
+        point = convex_mesh_interior_point(shape_source[shape], wp.vec3(1.0, 1.0, 1.0))
+    hull_centroid[shape] = point
+
+
+@wp.kernel(enable_backward=False)
+def scale_hull_centroids_kernel(
+    hull_centroid: wp.array[wp.vec3],
+    shape_data: wp.array[wp.vec4],
     # outputs
     shape_interior_point: wp.array[wp.vec3],
 ):
-    """Store an interior point of each shape in its scaled local frame.
+    """Store an interior point of each shape in its scaled local frame at the current scale.
 
     Primitive origins are interior. A convex hull's origin and AABB center can
     both lie outside it, so hulls use their volume centroid instead.
     """
     shape = wp.tid()
-    point = wp.vec3(0.0, 0.0, 0.0)
-    if shape_types[shape] == GeoType.CONVEX_MESH:
-        data = shape_data[shape]
-        point = convex_mesh_interior_point(shape_source[shape], wp.vec3(data[0], data[1], data[2]))
-    shape_interior_point[shape] = point
+    data = shape_data[shape]
+    shape_interior_point[shape] = wp.cw_mul(hull_centroid[shape], wp.vec3(data[0], data[1], data[2]))
 
 
 @lru_cache
@@ -3236,11 +3272,11 @@ class NarrowPhase:
 
             self._empty_shape_support_data = wp.full(max(num_shapes, 1), (-1, -1, -1, 0), dtype=wp.vec4i, device=device)
             # Per-shape interior points for convex-hull MPR seeds and mesh/heightfield triangle culling.
-            self._shape_interior_point = (
-                wp.zeros(max(num_shapes, 1), dtype=wp.vec3, device=device)
-                if has_generic_convex_pairs or has_meshes or has_heightfields
-                else None
-            )
+            # Allocated on first use, sized by the shapes passed to ``launch``.
+            self._needs_interior_point = has_generic_convex_pairs or has_meshes or has_heightfields
+            self._shape_interior_point = None
+            self._hull_centroid = None
+            self._hull_centroid_key = None
             self._empty_support_lut = wp.zeros(1, dtype=wp.int32, device=device)
             self._empty_support_vertex_offsets = wp.zeros(1, dtype=wp.int32, device=device)
             self._empty_support_neighbors = wp.zeros(1, dtype=wp.int32, device=device)
@@ -3557,7 +3593,8 @@ class NarrowPhase:
             shape_voxel_resolution: Voxel grid resolution for each shape (for voxel binning)
             shape_interior_point: Optional scaled local-space point inside each shape [m],
                 used to seed convex-hull MPR queries, cull back-facing mesh triangles and seed triangle contacts. If
-                ``None``, convex-mesh volume centroids are computed on each launch.
+                ``None``, convex-mesh volume centroids are integrated once per set of
+                shapes and scaled by the current ``shape_data`` scale on each launch.
             mesh_edge_indices: Packed array of mesh edge vertex pairs for all shapes.
                 Required with ``shape_edge_range`` for mesh edge contacts; omitting these
                 arrays disables mesh edge contacts rather than extracting edges from meshes.
@@ -3776,13 +3813,29 @@ class NarrowPhase:
         )
 
         # Convex hulls seed MPR from an interior point and triangle culling uses it too.
-        if shape_interior_point is None and self._shape_interior_point is not None:
-            if self._shape_interior_point.shape[0] < shape_types.shape[0]:
-                self._shape_interior_point = wp.zeros(shape_types.shape[0], dtype=wp.vec3, device=device)
+        # Without caller-supplied points, integrate each hull's unscaled centroid once per
+        # shape set, then apply the current scale each launch so runtime rescaling stays valid.
+        if shape_interior_point is None and self._needs_interior_point:
+            num_shapes = shape_types.shape[0]
+            key = (shape_types.ptr, shape_source.ptr, num_shapes)
+            if self._hull_centroid is None or self._hull_centroid.shape[0] != num_shapes:
+                self._hull_centroid = wp.zeros(num_shapes, dtype=wp.vec3, device=device)
+                self._shape_interior_point = wp.zeros(num_shapes, dtype=wp.vec3, device=device)
+                self._hull_centroid_key = None
+            if self._hull_centroid_key != key:
+                wp.launch(
+                    kernel=compute_hull_centroids_kernel,
+                    dim=num_shapes,
+                    inputs=[shape_types, shape_source],
+                    outputs=[self._hull_centroid],
+                    device=device,
+                    record_tape=False,
+                )
+                self._hull_centroid_key = key
             wp.launch(
-                kernel=compute_shape_interior_points_kernel,
-                dim=shape_types.shape[0],
-                inputs=[shape_types, shape_data, shape_source],
+                kernel=scale_hull_centroids_kernel,
+                dim=num_shapes,
+                inputs=[self._hull_centroid, shape_data],
                 outputs=[self._shape_interior_point],
                 device=device,
                 record_tape=False,
@@ -4481,7 +4534,8 @@ class NarrowPhase:
             shape_voxel_resolution: Voxel grid resolution for each shape (for voxel binning)
             shape_interior_point: Optional scaled local-space point inside each shape [m],
                 used to seed convex-hull MPR queries, cull back-facing mesh triangles and seed triangle contacts. If
-                ``None``, convex-mesh volume centroids are computed on each launch.
+                ``None``, convex-mesh volume centroids are integrated once per set of
+                shapes and scaled by the current ``shape_data`` scale on each launch.
             mesh_edge_indices: Packed mesh edge vertex pairs, passed through ``kwargs``.
                 Required with ``shape_edge_range`` for mesh edge contacts; omitting either
                 disables mesh edge contacts.

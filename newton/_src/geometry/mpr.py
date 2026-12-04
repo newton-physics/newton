@@ -785,7 +785,7 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
                     retry = True
         else:
             if wp.min(geom_a.bounds_half) > 0.0 and wp.min(geom_b.bounds_half) > 0.0:
-                offset = position_b + wp.quat_rotate(orientation_b, geom_b.center) - geom_a.center
+                offset = position_b + wp.quat_rotate(orientation_b, geom_b.bounds_center) - geom_a.bounds_center
                 bound_normal, bound_depth = _enclosing_box_depth(
                     geom_a.bounds_half, geom_b.bounds_half, orientation_b, offset
                 )
@@ -847,7 +847,7 @@ def create_solve_mpr(support_func: Any, _support_funcs: Any = None, depth_certif
             # portal pass's latency chain for every pair.
             return True
         if wp.min(geom_a.bounds_half) > 0.0 and wp.min(geom_b.bounds_half) > 0.0:
-            offset = position_b + wp.quat_rotate(orientation_b, geom_b.center) - geom_a.center
+            offset = position_b + wp.quat_rotate(orientation_b, geom_b.bounds_center) - geom_a.bounds_center
             _n, bound_depth = _enclosing_box_depth(geom_a.bounds_half, geom_b.bounds_half, orientation_b, offset)
             return penetration > bound_depth + extend + COLLIDE_EPSILON
         return False

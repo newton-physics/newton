@@ -22,7 +22,7 @@ from newton._src.geometry.kernels import (
     mesh_sdf,
     resolve_mesh_sign_method,
 )
-from newton._src.geometry.narrow_phase import _PipelineNarrowPhase
+from newton._src.geometry.narrow_phase import _PipelineNarrowPhase, compute_hull_centroids_kernel
 from newton._src.geometry.sdf_contact import (
     compute_mesh_boundary_flags,
     sample_sdf_grad_using_mesh,
@@ -4214,6 +4214,126 @@ add_function_test(
     TestCollisionPipeline,
     "test_convex_hull_pair_contact_with_aabb_center_outside_split",
     test_convex_hull_pair_contact_with_aabb_center_outside_split,
+    devices=get_test_devices(),
+)
+
+
+def _slab_hulls():
+    """Two flat hulls whose AABB centers are far from their volume centroids."""
+
+    def face(x, y, z, half_y, half_z):
+        return [(x, y + sy * half_y, z + sz * half_z) for sy, sz in itertools.product((-1, 1), repeat=2)]
+
+    verts_a = face(0.10, 0.0, 0.0, 0.15, 0.07) + face(-0.10, 0.06, -0.03, 0.03, 0.02)
+    verts_b = face(-0.10, 0.0, 0.0, 0.075, 0.07) + face(0.10, 0.03, 0.02, 0.02, 0.02)
+    return [newton.Mesh(v, [0, 1, 2], compute_inertia=False).compute_convex_hull() for v in (verts_a, verts_b)]
+
+
+def _hull_pair_model(device, hulls, scales, shift):
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(margin=0.0, gap=0.0)
+    for hull, scale, offset in zip(hulls, scales, ((0.0, 0.0, 0.0), shift), strict=True):
+        body = builder.add_body(xform=wp.transform(wp.vec3(*offset), wp.quat_identity()))
+        builder.add_shape_convex_hull(body, mesh=hull, scale=scale, cfg=cfg)
+    return builder.finalize(device=device)
+
+
+def _contact_distances(model):
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    distances = wp.empty(contacts.rigid_contact_max, dtype=float, device=model.device)
+    newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distances)
+    return distances.numpy()[:count]
+
+
+@requires("scipy")
+def test_convex_hull_pair_penetration_depth_with_aabb_center_outside(test, device):
+    """Report the exact depth for hulls whose interiors separate after a 47 mm shift."""
+    # Both hulls span much more than the 47 mm shift along x, so the enclosing
+    # boxes of the two hulls overlap by far more than the true depth.
+    hulls = _slab_hulls()
+    model = _hull_pair_model(device, hulls, ((1.0, 1.0, 1.0),) * 2, (0.153, 0.150, 0.061))
+    distances = _contact_distances(model)
+    test.assertGreater(len(distances), 0)
+    np.testing.assert_allclose(distances, -0.047, atol=1.0e-4)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_convex_hull_pair_penetration_depth_with_aabb_center_outside",
+    test_convex_hull_pair_penetration_depth_with_aabb_center_outside,
+    devices=get_test_devices(),
+)
+
+
+@requires("scipy")
+def test_convex_hull_pair_contacts_after_runtime_rescale(test, device):
+    """Match a freshly finalized model after rescaling hulls at runtime as documented."""
+    hulls = _slab_hulls()
+    shift = (0.153, 0.150, 0.061)
+    # Finalize x-compressed hulls, then rescale them to unit scale.
+    rescaled = _hull_pair_model(device, hulls, ((0.3, 1.0, 1.0),) * 2, shift)
+    fresh = _hull_pair_model(device, hulls, ((1.0, 1.0, 1.0),) * 2, shift)
+    rescaled.shape_scale.assign(fresh.shape_scale)
+    rescaled.shape_collision_radius.assign(fresh.shape_collision_radius)
+    rescaled.shape_collision_aabb_lower.assign(fresh.shape_collision_aabb_lower)
+    rescaled.shape_collision_aabb_upper.assign(fresh.shape_collision_aabb_upper)
+    expected = _contact_distances(fresh)
+    test.assertGreater(len(expected), 0)
+    np.testing.assert_allclose(_contact_distances(rescaled), expected, atol=1.0e-5)
+    np.testing.assert_allclose(expected, -0.047, atol=1.0e-4)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_convex_hull_pair_contacts_after_runtime_rescale",
+    test_convex_hull_pair_contacts_after_runtime_rescale,
+    devices=get_test_devices(),
+)
+
+
+@requires("scipy")
+def test_convex_hull_centroids_fallback_computed_once(test, device):
+    """Integrate hull centroids once per shape set when no interior points are supplied."""
+    model = _hull_pair_model(device, _slab_hulls(), ((1.0, 1.0, 1.0),) * 2, (0.153, 0.150, 0.061))
+    model._shape_interior_point = None
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    launch = wp.launch
+    with mock.patch("newton._src.geometry.narrow_phase.wp.launch", side_effect=launch) as spy:
+        for _ in range(3):
+            pipeline.collide(state, contacts)
+    centroid_launches = [c for c in spy.call_args_list if c.kwargs.get("kernel") is compute_hull_centroids_kernel]
+    test.assertEqual(len(centroid_launches), 1)
+    test.assertEqual(pipeline.narrow_phase._shape_interior_point.shape[0], model.shape_count)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_convex_hull_centroids_fallback_computed_once",
+    test_convex_hull_centroids_fallback_computed_once,
+    devices=get_test_devices(),
+)
+
+
+@requires("scipy")
+def test_convex_hull_pair_contacts_split(test, device):
+    """Run the fixed-scale depth and runtime-rescale hull tests through the split GJK/MPR kernels."""
+    if not device.is_cuda:
+        test.skipTest("Split collision kernels run only on CUDA")
+    with mock.patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
+        test_convex_hull_pair_penetration_depth_with_aabb_center_outside(test, device)
+        test_convex_hull_pair_contacts_after_runtime_rescale(test, device)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_convex_hull_pair_contacts_split",
+    test_convex_hull_pair_contacts_split,
     devices=get_test_devices(),
 )
 
