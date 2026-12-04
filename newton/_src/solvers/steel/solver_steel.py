@@ -3208,6 +3208,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_preelimination_plan(model)
         self._setup_passive_joint_forces(model)
         self._compute_world_response_dof_mapping(model)
+        # The response setups below allocate sparse rows; the free-body rows must fit before they do.
+        _check_int32_index_range(
+            worlds=self._world_count,
+            dense_rows=0,
+            world_dofs=0,
+            free_body_rows=self._free_body_constraint_max if self._has_free_rigid_bodies else 1,
+        )
         self._parallel_tree = bool(parallel_tree)
         self._use_parallel_streams = bool(use_parallel_streams)
         self._double_buffer = bool(double_buffer)

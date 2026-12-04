@@ -2697,6 +2697,21 @@ class TestSteelSparseSolver(unittest.TestCase):
         for name in STATE_FIELDS:
             self.assertTrue(np.all(np.isfinite(getattr(cases[1][2], name).numpy())), name)
 
+    def test_free_body_rows_are_checked_before_the_sparse_rows_are_allocated(self):
+        """Reject free-body rows past their 32-bit indices before the sparse factor setup allocates its rows."""
+        model = _build_model(free_count=1)
+        options = {"articulation_constraint_max": 64, "free_body_constraint_max": 512}
+        self.assertEqual(_make_solver(model, True, **options)._sparse_mass_matrix_size, 9)
+        # 2 worlds x 512 free-body rows x 6 pass the lowered limit; 2 worlds x 64 rows x support 13 fit it.
+        setup = SolverSteel._setup_sparse_mass_matrix
+        with (
+            mock.patch("newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX", 2 * 512 * 6 - 1),
+            mock.patch.object(SolverSteel, "_setup_sparse_mass_matrix", autospec=True, side_effect=setup) as spy,
+            self.assertRaisesRegex(ValueError, "free-body row Jacobians"),
+        ):
+            _make_solver(model, True, **options)
+        spy.assert_not_called()
+
     def test_free_body_angular_rows_keep_dense_factors(self):
         """Keep dense factors, and solve the angular rows, when a free body has the rolling friction mode."""
         model = _build_model(free_count=1, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)
