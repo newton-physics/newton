@@ -75,6 +75,9 @@ class TestRunnerWorkflowContract(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/aws_gpu_tests.yml").read_text(encoding="utf-8")
         step = workflow[workflow.index("      - name: Select dependency set\n") :]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n      - name:", 1)[0])
+        run_tests = step[step.index("      - name: Run Tests\n") :].split("        run: ", 1)[1].split("\n", 1)[0]
+        self.assertTrue(run_tests.startswith("$UV_RUN -m newton.tests "), run_tests)
+        self.assertIn(" $TEST_ARGS ", run_tests)
         allowlist = "--deprecation-allowlist scripts/ci/deprecation_allowlists/warp_nightly.txt"
         expected = {
             "locked": ([], "uv run --extra dev --extra torch-cu13 --extra rtx", "", False),
