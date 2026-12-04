@@ -236,6 +236,15 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
         # radius 0.5 at z=0
         ("inside_exit_body", wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, 1e-5, body_normal),
         ("inside_exit_base", wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, -1.0), 1.0, 1e-5, (0.0, 0.0, -1.0)),
+        # parallel to the generator from (-1, 0, -1) to the tip, exits the side at (0.25, 0, 0.5)
+        (
+            "inside_exit_parallel",
+            wp.vec3(0.0, 0.0, 0.0),
+            wp.normalize(wp.vec3(1.0, 0.0, 2.0)),
+            np.sqrt(5.0) / 4.0,
+            1e-5,
+            body_normal,
+        ),
         ("miss", wp.vec3(-2.0, 2.0, 0.0), wp.vec3(1.0, 0.0, 0.0), -1.0, 1e-5, None),
     ]
 

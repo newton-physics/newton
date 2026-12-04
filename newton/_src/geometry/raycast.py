@@ -548,17 +548,20 @@ def ray_intersect_cone(
     k0 = m0 * m0 * m5 - m1 * m1 * hy + m0 * ra * (rr * m1 * 2.0 - m0 * ra)
     h = k1 * k1 - k2 * k0
 
-    if h >= 0.0 and wp.abs(k2) >= MINVAL:
-        sqrt_h = wp.sqrt(h)
-        t1 = (-k1 - sqrt_h) / k2
-        y1 = m1 + t1 * m2
-        if t1 >= 0.0 and y1 >= 0.0 and y1 <= m0:
-            min_t = wp.min(min_t, t1)
-
-        t2 = (-k1 + sqrt_h) / k2
-        y2 = m1 + t2 * m2
-        if t2 >= 0.0 and y2 >= 0.0 and y2 <= m0:
-            min_t = wp.min(min_t, t2)
+    # Roots of k2 t^2 + 2 k1 t + k0 = 0 in the cancellation-free form. k2 is
+    # zero for rays parallel to a generator, leaving the single root k0 / q.
+    if h >= 0.0:
+        q = -k1 - wp.sign(k1) * wp.sqrt(h)
+        if wp.abs(k2) >= MINVAL:
+            t1 = q / k2
+            y1 = m1 + t1 * m2
+            if t1 >= 0.0 and y1 >= 0.0 and y1 <= m0:
+                min_t = wp.min(min_t, t1)
+        if wp.abs(q) >= MINVAL:
+            t2 = k0 / q
+            y2 = m1 + t2 * m2
+            if t2 >= 0.0 and y2 >= 0.0 and y2 <= m0:
+                min_t = wp.min(min_t, t2)
 
     if min_t < 1.0e9:
         t_hit = min_t
