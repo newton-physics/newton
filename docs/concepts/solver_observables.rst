@@ -99,7 +99,8 @@ Standard observables
        and :class:`~newton.solvers.SolverStyle3D`
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
-     - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+     - :class:`~newton.solvers.SolverKamino`, :class:`~newton.solvers.SolverVBD`, and
+       :class:`~newton.solvers.SolverMuJoCo`
    * - ``SOLVER_ITERATIONS`` / ``observables.solver_iterations``
      - Per-world iteration count of the step; see :ref:`solver_iterations_observable`
      - :class:`~newton.solvers.SolverMuJoCo`
@@ -209,6 +210,37 @@ dynamic entities, so the global entry stays zero.
 
 The residual components (``r_p`` and ``r_d``, and ``r_c`` for SCC and LOX) and
 the iteration counts remain available through :attr:`~newton.solvers.SolverKamino.status`.
+
+For :class:`~newton.solvers.SolverMuJoCo`, the value of each world is
+
+.. math::
+
+   \frac{\lVert M\,a - f_{\mathrm{smooth}} - f_{\mathrm{constraint}} \rVert}{\operatorname{tr} M},
+
+where :math:`a` is the acceleration returned by the constraint solve, :math:`f_{\mathrm{smooth}}` the
+unconstrained generalized force, :math:`f_{\mathrm{constraint}}` the constraint force in generalized
+coordinates and :math:`M` the joint-space mass matrix. This is the gradient of MuJoCo's constraint-solver
+cost at :math:`a`, scaled by the current trace of :math:`M` as MuJoCo Warp's termination test scales it. The value is absolute and
+dimensionless; it is not divided by the solver tolerance. A world without constraints reports zero up to
+floating-point rounding, which is about ``1e-7`` on MuJoCo Warp for an articulated model and about ``1e-15`` on
+the C backend, so test for values above a small threshold rather than for exact zero.
+
+It measures how well MuJoCo solved its own constraint optimization. It does not measure
+interpenetration or physical plausibility. MuJoCo Warp computes in ``float32`` and raises the solver tolerance
+to at least ``1e-6``, so a solve there that has converged reports values from about ``1e-6`` to ``1e-3``,
+depending on the model, where the C backend (``use_mujoco_cpu=True``) reaches about ``1e-12``. Compare values
+with those a larger iteration budget or the C backend reports for the same model, not with the requested
+tolerance. A value far above ``1e-3``, or a solve that uses its whole iteration limit, indicates an unconverged
+solve. The value is evaluated from ``qfrc_smooth``, because MuJoCo Warp does not compute ``qacc_smooth`` when it
+solves with a warm start. Implicitfast does not change the value; it is evaluated on the acceleration the
+constraint solve returned, before integration.
+
+Entries follow the Newton world each MuJoCo world simulates, as for the overflow observable. A model built without
+:meth:`~newton.ModelBuilder.begin_world` therefore reports in the final (global) entry and leaves entry ``0``
+zero, so read the maximum over all entries instead of indexing ``0``. The
+observable requires the Euler or implicitfast integrator, and on MuJoCo Warp the sparse mass-matrix layout;
+it is unsupported otherwise. The C
+backend simulates a single world and evaluates the value on the host after each step.
 
 For :class:`~newton.solvers.SolverVBD`, each particle or rigid body is one block
 of the implicit Euler equations. A block's residual is

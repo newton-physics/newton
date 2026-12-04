@@ -570,8 +570,10 @@ class TestSolverObservables(unittest.TestCase):
         mujoco.mjw_model = SimpleNamespace(
             opt=SimpleNamespace(run_collision_detection=True, run_qacc_smooth=False, integrator=0)
         )
-        mujoco._mujoco = SimpleNamespace(mjtIntegrator=SimpleNamespace(mjINT_RK4=1))
-        mujoco.mjw_data = SimpleNamespace(naconmax=3)
+        mujoco._mujoco = SimpleNamespace(
+            mjtIntegrator=SimpleNamespace(mjINT_EULER=0, mjINT_RK4=1, mjINT_IMPLICITFAST=3)
+        )
+        mujoco.mjw_data = SimpleNamespace(naconmax=3, M=SimpleNamespace(ndim=3))
         with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
             mujoco.observables(contacts=contacts, kinds=self.kinds)
         # A larger buffer from another pipeline satisfies the budget.
