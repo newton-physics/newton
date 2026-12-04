@@ -8713,7 +8713,7 @@ class ModelBuilder:
             loops or change the guide order during simulation.
 
         Args:
-            route: At least two ordered route guides.
+            route: At least two ordered guides. The first and last must be anchors.
             label: Tendon name; defaults to ``tendon_{index}``.
             custom_attributes: Values of declared ``TENDON``-frequency attributes.
                 Guide and incoming-span attributes are supplied on each :class:`TendonGuide`.
@@ -8780,6 +8780,9 @@ class ModelBuilder:
                 guide_type = TendonGuideType(guide.guide_type)
             except (TypeError, ValueError) as error:
                 raise ValueError(f"Invalid tendon guide type: {guide.guide_type}") from error
+            if guide_type != TendonGuideType.ANCHOR and index in (0, len(route) - 1):
+                end = "first" if index == 0 else "last"
+                raise ValueError(f"The {end} guide of an open tendon must be an ANCHOR, got {guide_type.name}")
             if guide.orientation not in (-1, 1):
                 raise ValueError("Tendon guide orientation must be -1 or 1")
 
@@ -8822,8 +8825,6 @@ class ModelBuilder:
 
             if guide.dynamic and guide_type != TendonGuideType.ROLLER:
                 raise ValueError("dynamic routing is only supported for ROLLER tendon guides")
-            if guide.dynamic and index in (0, len(route) - 1):
-                raise ValueError("A dynamic ROLLER tendon guide must have guides on both sides")
             if guide.dynamic and previous_dynamic:
                 raise ValueError("Consecutive dynamic ROLLER tendon guides are not supported")
             previous_dynamic = guide.dynamic

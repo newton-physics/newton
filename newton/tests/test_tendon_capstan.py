@@ -1392,16 +1392,23 @@ class TestTendonCapstan(unittest.TestCase):
             builder.add_tendon([newton.TendonGuide(body=body)])
         self.assertEqual(builder.tendon_start, [])
 
-    def test_rejects_terminal_dynamic_guide(self):
-        """Reject dynamic rollers at either end of an open route."""
+    def test_open_tendon_requires_endpoint_anchors(self):
+        """Reject pinholes and rollers at either endpoint before appending any route data."""
         builder = newton.ModelBuilder()
         body = builder.add_body(mass=0.0)
         anchor = newton.TendonGuide(body=body)
-        roller = newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1, dynamic=True)
-        for route in ([anchor, roller], [roller, anchor]):
-            with self.assertRaisesRegex(ValueError, "guides on both sides"):
-                builder.add_tendon(route)
-        self.assertEqual(builder.tendon_start, [])
+        for guide in (
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.PINHOLE),
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1),
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1, dynamic=True),
+        ):
+            for end, route in (("first", [guide, anchor]), ("last", [anchor, guide])):
+                with self.subTest(end=end, guide=guide):
+                    with self.assertRaisesRegex(ValueError, f"{end}.*ANCHOR"):
+                        builder.add_tendon(route)
+                    self.assertEqual(builder.tendon_count, 0)
+                    self.assertEqual(builder.tendon_guide_count, 0)
+                    self.assertEqual(builder.tendon_segment_count, 0)
 
     def test_rejects_differentiable_tendon_model(self):
         """Reject unsupported differentiable tendon simulation."""
