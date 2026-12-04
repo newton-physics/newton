@@ -347,8 +347,10 @@ class TestViewerGLGetFrame(unittest.TestCase):
             for variants in (False, True):
                 with self.subTest(device=device, variants=variants):
                     model = (builder if variants else variant).finalize(device=device)
+                    workspace.hide_properties_by_default(model)
                     viewer.set_model(model)
                     workspace.bind()
+                    self.assertFalse(workspace.show_right)
                     for choice in (1, 0, 1) if variants else (0,):
                         if variants:
                             changed = model.select_body_variants(wp.array([choice], dtype=int, device=device))
@@ -362,6 +364,8 @@ class TestViewerGLGetFrame(unittest.TestCase):
                             workspace.select_from_screen(32, 24, lambda x, y: (x, y))
                             expected = ("body", 0) if x == 0 or (variants and choice == 1) else None
                             self.assertEqual(workspace.selected, expected)
+                            if expected is not None:
+                                self.assertTrue(workspace.show_right)
                             workspace._sync_selection_outline()
                             self.assertEqual(bool(viewer.renderer._selection_instances), expected is not None)
 
@@ -491,6 +495,31 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 gui.workspace_enabled = False
                 check((0, 1, 2))
                 gui.workspace_enabled = True
+
+    def test_properties_panel_scene_default(self) -> None:
+        """Scope the initial Properties layout to a model and prefer the user's toggle."""
+        viewer = newton.viewer.ViewerNull()
+        workspace = ViewerWorkspace(SimpleNamespace(_viewer=viewer, ui=None, console_capture=None))
+        arm, other = (newton.ModelBuilder().finalize(device="cpu") for _ in range(2))
+        workspace.hide_properties_by_default(arm)
+        viewer.set_model(arm)
+        self.assertFalse(workspace.show_right)
+        viewer.set_model(other)
+        self.assertTrue(workspace.show_right)
+
+        workspace.show_right = True
+        viewer.set_model(arm)
+        self.assertTrue(workspace.show_right)
+        workspace.show_right = False
+        viewer.set_model(other)
+        self.assertFalse(workspace.show_right)
+
+        workspace._reset_panel_layout()
+        self.assertTrue(workspace.show_right)
+        viewer.set_model(arm)
+        workspace.show_right = True
+        workspace._reset_panel_layout()
+        self.assertFalse(workspace.show_right)
 
     def test_workspace_variant_resource_notification(self) -> None:
         """Keep resource selection and metadata current through the public viewer notification."""
@@ -819,6 +848,9 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 self.skipTest(f"ViewerGL display/backend not available: {exc}")
             raise
         self.addCleanup(viewer.close)
+        # The docked and full-window captures differ in which ground triangles
+        # the software renderer drops behind the camera.
+        _skip_on_software_renderer(self)
         viewer.gui.ui.io.set_ini_filename("")
         viewer.gui.ui.refresh_dpi(1.0)
         model = _make_box_model("cpu")
