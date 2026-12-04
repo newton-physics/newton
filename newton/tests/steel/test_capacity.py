@@ -1554,27 +1554,25 @@ class TestSteelSweepSharedMemory(unittest.TestCase):
 def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
     """The sweep's dense row bases stay exact past 2**31 elements, where the old 32-bit products wrapped.
 
-    ``jy_world_base`` and every declaration derived from it are taken from the generated sweep, including the
-    pair cache, the velocity-limit passes, bisection friction and the Nesterov response update, and evaluated
-    at the first world counts that overflowed int32: the Hoberman flower at resolution 2 (921 rows x 360 DOFs,
-    6,477 worlds) and the SMPL-X humanoid (320 rows x 159 DOFs, 42,207 worlds). Each must have a 64-bit type.
+    ``jy_world_base`` and every integer declaration derived from it, directly or through another one, are taken
+    from the generated sweep, including the pair cache, the velocity-limit passes, bisection friction and the
+    Nesterov response update. Every dense J/Y read must index through one of them. They are evaluated at the first
+    world counts that overflowed int32: the Hoberman flower at resolution 2 (921 rows x 360 DOFs, 6,477 worlds) and
+    the SMPL-X humanoid (320 rows x 159 DOFs, 42,207 worlds). Each must have a 64-bit type.
     """
     from newton._src.solvers.steel.solver_steel import _get_pgs_solve_mf_gs_kernel  # noqa: PLC0415
 
     sweeps = (
-        (
-            {"friction_mode": "fixed_normal", "pair_cache": True, "fuse_vel_limits": True, "has_drive_rows": True},
-            ["next_jy_base", "row_base", "row_base", "row_base", "row_base", "sib_row_base", "sib_row_base"],
-        ),
-        (
-            {"friction_mode": "bisection"},
-            ["n_row_base", "next_jy_base", "row_base", "row_base", "t1_row_base", "t2_row_base"],
-        ),
+        {"friction_mode": "fixed_normal", "pair_cache": True, "fuse_vel_limits": True, "has_drive_rows": True},
+        {"friction_mode": "bisection"},
     )
-    derived = re.compile(r"^\s*((?:const )?(?:long long|int)) (\w+) = ([^;]*\bjy_world_base\b[^;]*);", re.MULTILINE)
+    declaration = re.compile(
+        r"^\s*((?:const )?(?:unsigned )?(?:long long|long|int|auto|size_t|u?int(?:32|64)_t)) (\w+) = ([^;]*);",
+        re.MULTILINE,
+    )
     for rows, dofs, world in ((921, 360, 6477), (320, 159, 42207)):
         base, declarations = None, []
-        for options, names in sweeps:
+        for options in sweeps:
             sweep = _get_pgs_solve_mf_gs_kernel(
                 rows,
                 512,
@@ -1590,8 +1588,22 @@ def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
             test.assertIsNotNone(match)
             test.assertIn(base, (None, match.groups()))
             base = match.groups()
-            found = derived.findall(source)
-            test.assertEqual(sorted(name for _, name, _ in found), names)
+            # Follow the derived names to a fixed point; a value loaded from an array does not derive from its index.
+            names, found = {"jy_world_base"}, []
+            while True:
+                new = [
+                    d
+                    for d in dict.fromkeys(declaration.findall(source))
+                    if d not in found and set(re.findall(r"\w+", re.sub(r"\w+\.data\[[^\]]*\]", "", d[2]))) & names
+                ]
+                if not new:
+                    break
+                found += new
+                names |= {name for _, name, _ in new}
+            reads = re.findall(r"\b[JY]_world\.data\[([^\]]*)\]", source)
+            test.assertTrue(reads)
+            for index in reads:
+                test.assertTrue(set(re.findall(r"\w+", index)) & names, index)
             declarations += [d for d in found if d not in declarations]
 
         row = rows - 3
@@ -1602,12 +1614,14 @@ def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
             'static_assert(sizeof(jy_world_base) == sizeof(long long), "jy_world_base formed in 32 bits");',
             "out.data[0] = jy_world_base;",
         ]
+        # Nested scopes keep earlier declarations visible to the ones derived from them.
         for k, (declared_type, name, expression) in enumerate(declarations, 1):
             lines.append(
                 f"{{ {declared_type} {name} = {expression}; "
                 f'static_assert(sizeof({name}) == sizeof(long long), "{name} formed in 32 bits"); '
-                f"out.data[{k}] = {name}; }}"
+                f"out.data[{k}] = {name};"
             )
+        lines.append("}" * len(declarations))
         values = _evaluate_native_snippet("\n".join(lines), world, row, len(declarations) + 1, device)
 
         jy_world_base = world * rows * dofs
