@@ -119,7 +119,9 @@ class Example:
             self.solver = SolverVBD(model=self.model, **vbd_kwargs)
         elif self.solver_type == "style3d":
             self.solver = SolverStyle3D(self.model)
-            self.solver.config.iterations = 15
+            self.solver.config.iterations = 5
+            self.solver.config.linear_iterations = 5
+            self.solver.collision.enable_contact_off_diagonal = True
         else:
 
             def configure_soft_view(view: ModelView) -> None:
