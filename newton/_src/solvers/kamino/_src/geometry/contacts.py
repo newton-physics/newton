@@ -1326,6 +1326,8 @@ def _convert_active_contacts_kamino_to_newton(
     newton_margin1: wp.array[wp.float32],
     newton_point0: wp.array[wp.vec3f],
     newton_point1: wp.array[wp.vec3f],
+    newton_offset0: wp.array[wp.vec3f],
+    newton_offset1: wp.array[wp.vec3f],
     newton_normal: wp.array[wp.vec3f],
     newton_force: wp.array[wp.spatial_vectorf],
 ):
@@ -1388,6 +1390,9 @@ def _convert_active_contacts_kamino_to_newton(
     newton_normal[cid_out] = wp.vec3f(gapfunc[0], gapfunc[1], gapfunc[2])
     newton_point0[cid_out] = wp.transform_point(X_inv_0, r_0)
     newton_point1[cid_out] = wp.transform_point(X_inv_1, r_1)
+    # NOTE: Kamino positions are already surface points, so offsets must not be added to them.
+    newton_offset0[cid_out] = wp.vec3f(0.0)
+    newton_offset1[cid_out] = wp.vec3f(0.0)
     newton_margin0[cid_out] = margin_0
     newton_margin1[cid_out] = margin_1
 
@@ -1916,6 +1921,8 @@ def convert_contacts_kamino_to_newton(
                 contacts_out.rigid_contact_margin1,
                 contacts_out.rigid_contact_point0,
                 contacts_out.rigid_contact_point1,
+                contacts_out.rigid_contact_offset0,
+                contacts_out.rigid_contact_offset1,
                 contacts_out.rigid_contact_normal,
                 contacts_out_force,
             ],

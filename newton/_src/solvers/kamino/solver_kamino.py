@@ -1419,15 +1419,23 @@ class SolverKamino(SolverBase, CouplingInterface):
             # the input twist until integration completes, including in-place steps.
             wp.copy(body_qdd, state_in.body_qd)
 
-        # Step the physics solver
-        self._solver_kamino.step(
-            state_in=state_in_kamino,
-            state_out=state_out_kamino,
-            control=self._control_kamino,
-            contacts=self._contacts_kamino,
-            detector=midpoint_detector or self._detector,
-            dt=dt,
-        )
+        # Step the physics solver, restoring the input body-frame poses if it raises
+        try:
+            self._solver_kamino.step(
+                state_in=state_in_kamino,
+                state_out=state_out_kamino,
+                control=self._control_kamino,
+                contacts=self._contacts_kamino,
+                detector=midpoint_detector or self._detector,
+                dt=dt,
+            )
+        except BaseException:
+            self._kamino.convert_body_com_to_origin(
+                body_com=self._model_kamino.bodies.i_r_com_i,
+                body_q_com=state_in_kamino.q_i,
+                body_q=state_in_kamino.q_i,
+            )
+            raise
         if midpoint_detector is not None:
             midpoint_detector.rebase_to_input()
 

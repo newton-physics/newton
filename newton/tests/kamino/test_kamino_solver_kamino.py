@@ -1148,6 +1148,32 @@ class TestSolverKaminoOwnedPipeline(NewtonTestCase):
         np.testing.assert_allclose(point_owned, point_native, atol=1e-6)
         np.testing.assert_allclose(wrench_owned, wrench_native, atol=1e-3)
 
+    def test_failed_midpoint_detection_preserves_input_poses(self):
+        """Restore the input body-frame poses when the owned pipeline raises during a Moreau-Jean step."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        body = builder.add_body(
+            xform=wp.transform((0.0, 0.0, 0.3), wp.quat_rpy(0.3, 0.2, 0.1)),
+            mass=1.0,
+            com=wp.vec3(0.02, 0.01, 0.0),
+            inertia=UNIT_INERTIA,
+            lock_inertia=True,
+        )
+        builder.add_shape_sphere(body, radius=0.1)
+        builder.add_ground_plane()
+        model = builder.finalize(device=self.default_device)
+        self.assertGreater(np.linalg.norm(model.body_com.numpy()), 0.0)
+        solver = self._make_solver(model, "moreau", newton.CollisionPipeline(model))
+        state_in, state_out = model.state(), model.state()
+        body_q = state_in.body_q.numpy()
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("detection failed")
+
+        solver._run_rigid_collision = fail
+        with self.assertRaisesRegex(RuntimeError, "detection failed"):
+            solver.step(state_in, state_out, None, None, 0.005)
+        np.testing.assert_allclose(state_in.body_q.numpy(), body_q, atol=1e-6)
+
     def test_contact_capacity_follows_owned_pipeline(self):
         """Size Kamino's contacts from an owned pipeline that does not publish its capacity."""
         model = self._make_model()
