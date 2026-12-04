@@ -185,6 +185,20 @@ def test_ray_intersect_box(test: TestRaycast, device: str):
                 test.assertAlmostEqual(float(out_t.numpy()[0]) * direction_scale, 1.0, delta=2e-6)
                 np.testing.assert_allclose(out_n.numpy()[0], [1.0, 0.0, 0.0], atol=1e-6)
 
+    with test.subTest(thin_x_slab=True):
+        # Both X faces round to the same float32 hit distance, but the ray enters through +X.
+        thin_size = wp.vec3(5e-7, 1.0, 100.0)
+        origin = wp.vec3(20.0, 0.5, 0.0)
+        direction = wp.vec3(-0.75, 0.0, 0.6614378)
+        wp.launch(
+            kernel_test_geom,
+            dim=1,
+            inputs=[out_t, out_n, identity, thin_size, GeoType.BOX, origin, direction, 0],
+            device=device,
+        )
+        test.assertAlmostEqual(float(out_t.numpy()[0]), 20.0 / 0.75, delta=1e-5)
+        np.testing.assert_array_equal(out_n.numpy()[0], [1.0, 0.0, 0.0])
+
     with test.subTest(anisotropic_near_tie=True):
         wp.launch(
             kernel_test_geom,
