@@ -1480,8 +1480,23 @@ def test_hydroelastic_zero_gap_omits_speculative_contacts(test, device, reduce_c
     np.testing.assert_array_equal(contacts.rigid_contact_damping.numpy()[: len(distances)], 0.0)
 
 
+def _speculative_face_areas(pipeline, contact_centers=None):
+    """Measure triangle areas, optionally selecting the faces kept by reduction."""
+    surface = pipeline.hydroelastic_sdf.get_contact_surface()
+    count = int(surface.face_contact_count.numpy()[0])
+    triangles = surface.contact_surface_point.numpy()[: 3 * count].reshape(-1, 3, 3)
+    if contact_centers is not None:
+        centers = triangles.mean(axis=1)
+        indices = [np.argmin(np.linalg.norm(centers - point, axis=1)) for point in contact_centers]
+        np.testing.assert_allclose(centers[indices], contact_centers, atol=1.0e-6)
+        triangles = triangles[indices]
+    edge0 = triangles[:, 1] - triangles[:, 0]
+    edge1 = triangles[:, 2] - triangles[:, 0]
+    return 0.5 * np.linalg.norm(np.cross(edge0, edge1), axis=1)
+
+
 def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contacts):
-    """Give speculative contacts the pair's series stiffness times the fixed activation area."""
+    """Give speculative contacts the pair's series stiffness times each retained triangle's area."""
     model, state, _ = _build_margin_gap_boxes(device)
     pipeline = newton.CollisionPipeline(
         model,
@@ -1491,6 +1506,7 @@ def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contact
             reduce_contacts=reduce_contacts,
             pre_prune_contacts=reduce_contacts,
             buffer_fraction=1.0,
+            output_contact_surface=True,
         ),
     )
     contacts = pipeline.contacts()
@@ -1498,11 +1514,19 @@ def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contact
     count = int(contacts.rigid_contact_count.numpy()[0])
     test.assertGreater(count, 0)
     k_eff = 1.0e8 * 2.0e8 / (1.0e8 + 2.0e8)
-    np.testing.assert_allclose(
-        contacts.rigid_contact_stiffness.numpy()[:count],
-        1.0e-2 * k_eff,
-        rtol=1.0e-5,
-    )
+    centers = None
+    if reduce_contacts:
+        # Both bodies are translated without rotation in this fixture.
+        body = model.shape_body.numpy()
+        xyz = state.body_q.numpy()[:, :3]
+        body0 = body[contacts.rigid_contact_shape0.numpy()[:count]]
+        point0 = contacts.rigid_contact_point0.numpy()[:count] + xyz[body0]
+        body1 = body[contacts.rigid_contact_shape1.numpy()[:count]]
+        point1 = contacts.rigid_contact_point1.numpy()[:count] + xyz[body1]
+        centers = 0.5 * (point0 + point1)
+    areas = _speculative_face_areas(pipeline, centers)
+    stiffness = contacts.rigid_contact_stiffness.numpy()[:count]
+    np.testing.assert_allclose(np.sort(stiffness), k_eff * np.sort(areas), rtol=1.0e-4)
 
 
 @requires(*MUJOCO_MODULES)
@@ -2298,6 +2322,7 @@ def test_exported_margin_stiffness_matches_shape_series_combination(test, device
     config = HydroelasticSDF.Config(
         reduce_contacts=True,
         pre_prune_contacts=False,
+        output_contact_surface=True,
         anchor_contact=False,
         buffer_fraction=1.0,
         buffer_mult_contact=2,
@@ -2342,7 +2367,9 @@ def test_exported_margin_stiffness_matches_shape_series_combination(test, device
     shape_kh = model.shape_material_kh.numpy()
     k_a = shape_kh[shape0[margin_mask]]
     k_b = shape_kh[shape1[margin_mask]]
-    expected_stiffness = 1.0e-2 * (k_a * k_b) / (k_a + k_b)
+    centers = 0.5 * (point0_world[margin_mask] + point1_world[margin_mask])
+    areas = _speculative_face_areas(pipeline, centers)
+    expected_stiffness = areas * (k_a * k_b) / (k_a + k_b)
     np.testing.assert_allclose(
         stiffness[margin_mask],
         expected_stiffness,
