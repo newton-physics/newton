@@ -11,18 +11,15 @@ import warp as wp
 import newton
 from newton._src.geometry.flags import MeshSignMethod
 from newton._src.geometry.hashtable import HASH_MIX_MULTIPLIER
-from newton._src.geometry.implicit_bvh import implicit_bvh_query_aabb_next
 from newton._src.geometry.sdf_contact import (
     MESH_FLAT_EDGE_CAPACITY,
-    MeshEdgeTree,
     _create_sdf_contact_funcs,
     _recover_flat_texture_contact,
     _sdf_rsqrt_rn,
     compute_block_counts_from_weights,
     compute_mesh_boundary_flags,
-    empty_mesh_edge_trees,
+    empty_mesh_edge_clusters,
     mesh_sdf_contact_search_precision,
-    start_mesh_edge_tree_query,
 )
 from newton._src.geometry.sdf_texture import TextureSDFData
 from newton._src.utils.heightfield import HeightfieldData
@@ -340,185 +337,6 @@ def _flat_witness(
 ):
     witness = _recover_flat_texture_contact(mesh, sdf, wp.vec3(), scale, -depth, sign_method, boundary, 0)
     offset[0] = witness
-
-
-def _grid_mesh(cells: int, cell: float = 0.25) -> newton.Mesh:
-    """A square grid mesh centered at the origin with gently varying height."""
-    n = cells + 1
-    xs = (np.arange(n) - cells / 2) * cell
-    x, y = np.meshgrid(xs, xs, indexing="ij")
-    z = 0.01 * np.sin(1.7 * x) * np.cos(1.3 * y)
-    vertices = np.stack([x.ravel(), y.ravel(), z.ravel()], axis=1).astype(np.float32)
-    i, j = np.meshgrid(np.arange(cells), np.arange(cells), indexing="ij")
-    v00, v10 = (i * n + j).ravel(), ((i + 1) * n + j).ravel()
-    v01, v11 = (i * n + j + 1).ravel(), ((i + 1) * n + j + 1).ravel()
-    faces = np.concatenate([np.stack([v00, v10, v11], 1), np.stack([v00, v11, v01], 1)])
-    return newton.Mesh(vertices, faces.astype(np.int32).flatten(), compute_inertia=False)
-
-
-@wp.kernel(enable_backward=False)
-def _mark_edge_tree_hits(
-    trees: wp.array[MeshEdgeTree],
-    edge_start: int,
-    box_lower: wp.vec3,
-    box_upper: wp.vec3,
-    threshold: float,
-    inv_sdf_scales: wp.array[wp.vec3],
-    mesh_to_sdf: wp.array[wp.transform],
-    mesh_scales: wp.array[wp.vec3],
-    hits: wp.array2d[wp.int32],
-    hit_counts: wp.array[wp.int32],
-):
-    pose = wp.tid()
-    inv_sdf_scale = inv_sdf_scales[pose]
-    mesh_scale = mesh_scales[pose]
-    radius_scale = wp.max(wp.max(wp.abs(inv_sdf_scale[0]), wp.abs(inv_sdf_scale[1])), wp.abs(inv_sdf_scale[2]))
-    radius_scale *= wp.max(wp.max(wp.abs(mesh_scale[0]), wp.abs(mesh_scale[1])), wp.abs(mesh_scale[2]))
-    tree_idx, query = start_mesh_edge_tree_query(
-        trees, edge_start, box_lower, box_upper, threshold, inv_sdf_scale, mesh_to_sdf[pose], mesh_scale, radius_scale
-    )
-    if tree_idx < 0:
-        hit_counts[pose] = -1
-        return
-    count = int(0)
-    query = implicit_bvh_query_aabb_next(trees[tree_idx].tree, query)
-    while query.item >= 0:
-        hits[pose, query.item] = 1
-        count += 1
-        query = implicit_bvh_query_aabb_next(trees[tree_idx].tree, query)
-    hit_counts[pose] = count
-
-
-@wp.kernel(enable_backward=False)
-def _count_missed_culled_edges(
-    edge_centers: wp.array[wp.vec4],
-    edge_start: int,
-    box_lower: wp.vec3,
-    box_upper: wp.vec3,
-    threshold: float,
-    inv_sdf_scales: wp.array[wp.vec3],
-    mesh_to_sdf: wp.array[wp.transform],
-    mesh_scales: wp.array[wp.vec3],
-    hits: wp.array2d[wp.int32],
-    accepted: wp.array[wp.int32],
-    missed: wp.array[wp.int32],
-):
-    pose, edge = wp.tid()
-    inv_sdf_scale = inv_sdf_scales[pose]
-    mesh_scale = mesh_scales[pose]
-    radius_scale = wp.max(wp.max(wp.abs(inv_sdf_scale[0]), wp.abs(inv_sdf_scale[1])), wp.abs(inv_sdf_scale[2]))
-    radius_scale *= wp.max(wp.max(wp.abs(mesh_scale[0]), wp.abs(mesh_scale[1])), wp.abs(mesh_scale[2]))
-    # The texture-SDF box gate of the mesh-SDF edge cull.
-    packed = edge_centers[edge_start + edge]
-    center = wp.cw_mul(
-        wp.transform_point(mesh_to_sdf[pose], wp.cw_mul(wp.vec3(packed[0], packed[1], packed[2]), mesh_scale)),
-        inv_sdf_scale,
-    )
-    clamped = wp.min(wp.max(center, box_lower), box_upper)
-    if wp.length(center - clamped) <= packed[3] * radius_scale + threshold:
-        wp.atomic_add(accepted, pose, 1)
-        if hits[pose, edge] == 0:
-            wp.atomic_add(missed, pose, 1)
-
-
-def test_mesh_edge_tree_visits_local_edges(test, device):
-    """Edge trees report a superset of the culled edges, and their work does not grow with the mesh."""
-    rng = np.random.default_rng(7)
-    poses = 64
-    box_lower, box_upper = wp.vec3(-0.2, -0.2, -0.2), wp.vec3(0.2, 0.2, 0.2)
-    threshold = 0.03
-    # Uniform and non-uniform scales; uniform ones leave the tree query no slack.
-    mesh_scales = np.where(np.arange(poses)[:, None] < poses // 2, 1.0, rng.uniform(0.7, 1.4, (poses, 3)))
-    sdf_scales = np.where(np.arange(poses)[:, None] < poses // 2, 1.3, rng.uniform(0.7, 1.4, (poses, 3)))
-    sdf_in_mesh = []
-    for _ in range(poses):
-        axis = rng.normal(size=3)
-        rotation = wp.quat_from_axis_angle(wp.vec3(*(axis / np.linalg.norm(axis))), float(rng.uniform(0.0, np.pi)))
-        position = wp.vec3(*rng.uniform(-1.5, 1.5, 2), float(rng.uniform(0.0, 0.3)))
-        sdf_in_mesh.append(wp.transform_inverse(wp.transform(position, rotation)))
-    mesh_to_sdf = wp.array(sdf_in_mesh, dtype=wp.transform, device=device)
-    mesh_scales = wp.array(mesh_scales.astype(np.float32), dtype=wp.vec3, device=device)
-    inv_sdf_scales = wp.array((1.0 / sdf_scales).astype(np.float32), dtype=wp.vec3, device=device)
-
-    hit_totals = []
-    for cells in (64, 256):
-        builder = newton.ModelBuilder()
-        builder.add_shape_mesh(-1, mesh=_grid_mesh(cells))
-        model = builder.finalize(device=device)
-        start, count = (int(v) for v in model._shape_edge_range.numpy()[0])
-        test.assertGreaterEqual(count, 8192)
-        hits = wp.zeros((poses, count), dtype=wp.int32, device=device)
-        hit_counts = wp.zeros(poses, dtype=wp.int32, device=device)
-        args = [box_lower, box_upper, threshold, inv_sdf_scales, mesh_to_sdf, mesh_scales]
-        wp.launch(
-            _mark_edge_tree_hits,
-            dim=poses,
-            inputs=[model._mesh_edge_trees, start, *args],
-            outputs=[hits, hit_counts],
-            device=device,
-        )
-        accepted = wp.zeros(poses, dtype=wp.int32, device=device)
-        missed = wp.zeros(poses, dtype=wp.int32, device=device)
-        wp.launch(
-            _count_missed_culled_edges,
-            dim=(poses, count),
-            inputs=[model._mesh_edge_centers, start, *args, hits],
-            outputs=[accepted, missed],
-            device=device,
-        )
-        test.assertTrue((hit_counts.numpy() >= 0).all(), "the edge set has no tree")
-        test.assertGreater(int(accepted.numpy().sum()), 0)
-        test.assertEqual(int(missed.numpy().sum()), 0)
-        hit_totals.append(int(hit_counts.numpy().sum()))
-    # Same local geometry around the boxes: the 16x larger grid visits exactly as many edges.
-    test.assertEqual(hit_totals[0], hit_totals[1])
-    test.assertLess(hit_totals[0], poses * 2000)
-
-
-def test_mesh_edge_tree_contacts_match_walk(test, device):
-    """Bodies on a tree-backed static mesh get exactly the contacts of the full edge walk."""
-    body_mesh = newton.Mesh.create_sphere(0.15, num_latitudes=16, num_longitudes=16)
-    body_mesh.build_sdf(max_resolution=16, margin=0.05)
-    builder = newton.ModelBuilder()
-    cfg = newton.ModelBuilder.ShapeConfig(gap=0.02)
-    builder.add_shape_mesh(-1, mesh=_grid_mesh(80), cfg=cfg)
-    rng = np.random.default_rng(3)
-    for k in range(16):
-        x, y = (k % 4 - 1.5) * 0.9, (k // 4 - 1.5) * 0.9
-        z = 0.01 * np.sin(1.7 * x) * np.cos(1.3 * y) + 0.146
-        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(rng.uniform(0.0, 6.28)))
-        body = builder.add_body(xform=wp.transform(wp.vec3(x, y, z), rotation))
-        builder.add_shape_mesh(body, mesh=body_mesh, cfg=cfg)
-    model = builder.finalize(device=device)
-    test.assertEqual(model._mesh_edge_trees.shape[0], 2)
-    state = model.state()
-
-    def contact_rows(reduce_contacts):
-        pipeline = newton.CollisionPipeline(model, deterministic=True, reduce_contacts=reduce_contacts)
-        contacts = pipeline.contacts()
-        with wp.ScopedCapture(device=device) as capture:
-            pipeline.collide(state, contacts)
-        wp.capture_launch(capture.graph)
-        count = int(contacts.rigid_contact_count.numpy()[0])
-        rows = np.concatenate(
-            [
-                contacts.rigid_contact_shape0.numpy()[:count, None],
-                contacts.rigid_contact_shape1.numpy()[:count, None],
-                contacts.rigid_contact_point0.numpy()[:count],
-                contacts.rigid_contact_point1.numpy()[:count],
-                contacts.rigid_contact_normal.numpy()[:count],
-            ],
-            axis=1,
-        ).astype(np.float64)
-        return rows[np.lexsort(rows.T[::-1])]
-
-    # Both mesh-mesh kernels: the global-reduce one and the unreduced twin.
-    with_tree = [contact_rows(True), contact_rows(False)]
-    model._mesh_edge_trees = empty_mesh_edge_trees(device)
-    walked = [contact_rows(True), contact_rows(False)]
-    for tree_rows, walked_rows in zip(with_tree, walked, strict=True):
-        test.assertGreater(len(walked_rows), 16)
-        np.testing.assert_array_equal(tree_rows, walked_rows)
 
 
 def test_flat_witness_metric(test, device):
@@ -1327,6 +1145,69 @@ add_function_test(
 )
 
 
+add_function_test(TestSDFContact, "test_flat_witness_metric", test_flat_witness_metric, devices=get_cuda_test_devices())
+
+
+def _grid_mesh(cells: int, cell: float = 0.25) -> newton.Mesh:
+    """A square grid mesh centered at the origin with gently varying height."""
+    n = cells + 1
+    xs = (np.arange(n) - cells / 2) * cell
+    x, y = np.meshgrid(xs, xs, indexing="ij")
+    z = 0.01 * np.sin(1.7 * x) * np.cos(1.3 * y)
+    vertices = np.stack([x.ravel(), y.ravel(), z.ravel()], axis=1).astype(np.float32)
+    i, j = np.meshgrid(np.arange(cells), np.arange(cells), indexing="ij")
+    v00, v10 = (i * n + j).ravel(), ((i + 1) * n + j).ravel()
+    v01, v11 = (i * n + j + 1).ravel(), ((i + 1) * n + j + 1).ravel()
+    faces = np.concatenate([np.stack([v00, v10, v11], 1), np.stack([v00, v11, v01], 1)])
+    return newton.Mesh(vertices, faces.astype(np.int32).flatten(), compute_inertia=False)
+
+
+def test_mesh_edge_clusters_on_static_mesh_match_walk(test, device):
+    """Bodies on a large static mesh walking its edge clusters get exactly the contacts of the full edge walk."""
+    body_mesh = newton.Mesh.create_sphere(0.15, num_latitudes=16, num_longitudes=16)
+    body_mesh.build_sdf(max_resolution=16, margin=0.05)
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.02)
+    builder.add_shape_mesh(-1, mesh=_grid_mesh(80), cfg=cfg)
+    rng = np.random.default_rng(3)
+    for k in range(16):
+        x, y = (k % 4 - 1.5) * 0.9, (k // 4 - 1.5) * 0.9
+        z = 0.01 * np.sin(1.7 * x) * np.cos(1.3 * y) + 0.146
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(rng.uniform(0.0, 6.28)))
+        body = builder.add_body(xform=wp.transform(wp.vec3(x, y, z), rotation))
+        builder.add_shape_mesh(body, mesh=body_mesh, cfg=cfg)
+    model = builder.finalize(device=device)
+    test.assertEqual(model._mesh_edge_clusters.shape[0], 2)
+    state = model.state()
+
+    def contact_rows(reduce_contacts):
+        pipeline = newton.CollisionPipeline(model, deterministic=True, reduce_contacts=reduce_contacts)
+        contacts = pipeline.contacts()
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state, contacts)
+        wp.capture_launch(capture.graph)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        rows = np.concatenate(
+            [
+                contacts.rigid_contact_shape0.numpy()[:count, None],
+                contacts.rigid_contact_shape1.numpy()[:count, None],
+                contacts.rigid_contact_point0.numpy()[:count],
+                contacts.rigid_contact_point1.numpy()[:count],
+                contacts.rigid_contact_normal.numpy()[:count],
+            ],
+            axis=1,
+        ).astype(np.float64)
+        return rows[np.lexsort(rows.T[::-1])]
+
+    # Both mesh-mesh kernels: the global-reduce one and the unreduced twin.
+    clustered = [contact_rows(True), contact_rows(False)]
+    model._mesh_edge_clusters = empty_mesh_edge_clusters(device)
+    walked = [contact_rows(True), contact_rows(False)]
+    for clustered_rows, walked_rows in zip(clustered, walked, strict=True):
+        test.assertGreater(len(walked_rows), 16)
+        np.testing.assert_array_equal(clustered_rows, walked_rows)
+
+
 def _torus_mesh(major: float, minor: float, segments: int = 24, sides: int = 12) -> newton.Mesh:
     """A closed torus mesh around the z axis."""
     u, v = np.meshgrid(
@@ -1357,7 +1238,7 @@ def test_mesh_edge_clusters_contacts_match_walk(test, device):
         body = builder.add_body(xform=wp.transform(position, rotation))
         builder.add_shape_mesh(body, mesh=torus, scale=scale, cfg=cfg)
     model = builder.finalize(device=device)
-    test.assertEqual(model._mesh_edge_trees.shape[0], 1)
+    test.assertEqual(model._mesh_edge_clusters.shape[0], 1)
     state = model.state()
 
     def contact_rows(reduce_contacts):
@@ -1387,7 +1268,7 @@ def test_mesh_edge_clusters_contacts_match_walk(test, device):
 
     # Both mesh-mesh kernels: the global-reduce one and the unreduced twin.
     clustered = [contact_rows(True), contact_rows(False)]
-    model._mesh_edge_trees = empty_mesh_edge_trees(device)
+    model._mesh_edge_clusters = empty_mesh_edge_clusters(device)
     walked = [contact_rows(True), contact_rows(False)]
     for clustered_rows, walked_rows in zip(clustered, walked, strict=True):
         test.assertGreater(len(walked_rows), 500)
@@ -1468,17 +1349,10 @@ def test_flat_edge_list_matches_block_replay(test, device):
     np.testing.assert_array_equal(listed, replayed)
 
 
-add_function_test(TestSDFContact, "test_flat_witness_metric", test_flat_witness_metric, devices=get_cuda_test_devices())
 add_function_test(
     TestSDFContact,
-    "test_mesh_edge_tree_visits_local_edges",
-    test_mesh_edge_tree_visits_local_edges,
-    devices=get_test_devices(),
-)
-add_function_test(
-    TestSDFContact,
-    "test_mesh_edge_tree_contacts_match_walk",
-    test_mesh_edge_tree_contacts_match_walk,
+    "test_mesh_edge_clusters_on_static_mesh_match_walk",
+    test_mesh_edge_clusters_on_static_mesh_match_walk,
     devices=get_cuda_test_devices(),
 )
 add_function_test(

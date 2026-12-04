@@ -82,7 +82,7 @@ from ..geometry.inertia import (
     verify_and_correct_inertia,
 )
 from ..geometry.rest_shape import _dihedral_angles, _tet_rest_geometry, _triangle_rest_geometry
-from ..geometry.sdf_contact import build_mesh_edge_trees
+from ..geometry.sdf_contact import build_mesh_edge_clusters
 from ..geometry.sdf_utils import _resolve_paired_samples_flag
 from ..geometry.support_function import _CONVEX_HULL_VALID
 from ..geometry.types import Heightfield, _ConvexSupportData, _normalize_texture_input
@@ -17421,7 +17421,7 @@ class ModelBuilder:
             edge_half_chunks = []
             edge_offset = 0
             edge_cache = {}  # mesh python id → (start, count)
-            edge_tree_sets = []  # (start, centers) of each edge set, for the edge trees
+            edge_cluster_sets = []  # (start, centers) of each edge set, for the edge clusters
 
             if n_shapes > 0:
                 edge_candidate_indices = np.flatnonzero(
@@ -17478,7 +17478,7 @@ class ModelBuilder:
                                     np.concatenate((edge_centers, edge_radii), axis=1), dtype=np.float32
                                 )
                             )
-                            edge_tree_sets.append((start, edge_center_chunks[-1]))
+                            edge_cluster_sets.append((start, edge_center_chunks[-1]))
                             edge_half_chunks.append(
                                 np.ascontiguousarray(np.concatenate((edge_halves, corner_ownership), axis=1))
                             )
@@ -17507,8 +17507,8 @@ class ModelBuilder:
                 if edge_offset > 0
                 else wp.zeros(1, dtype=wp.vec4, device=device)
             )
-            m._mesh_edge_trees, m._mesh_edge_tree_keep_alive = build_mesh_edge_trees(
-                edge_tree_sets, edge_offset, device
+            m._mesh_edge_clusters, m._mesh_edge_cluster_keep_alive = build_mesh_edge_clusters(
+                edge_cluster_sets, edge_offset, device
             )
 
             # Variant shape rows got their collision data above like shapes; move them to the variant
