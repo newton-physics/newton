@@ -293,6 +293,120 @@ def test_tet_volume_projection_anisotropic(test, device):
     _check_tet_volume_projection(test, device, np.diag([30, 30, 0.001]), np.eye(3), np.diag([30, 30, 1 / 900]))
 
 
+def test_mesh_contact_off_diagonal_hessian(test, device):
+    """Assemble and multiply a real vertex-face contact Hessian."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_grid(
+        builder,
+        pos=wp.vec3(0.0, 0.0, 1.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0, 0.0, 0.0),
+        dim_x=2,
+        dim_y=2,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+        tri_aniso_ke=wp.vec3(1.0e2, 1.0e2, 1.0e1),
+        edge_aniso_ke=wp.vec3(2.0e-4, 1.0e-4, 5.0e-5),
+    )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(model)
+    collision = solver.collision
+    particle_count = model.particle_count
+    test.assertFalse(collision.enable_contact_off_diagonal)
+
+    positions = model.particle_q.numpy().copy()
+    face = model.tri_indices.numpy()[0]
+    vertex = next(index for index in range(particle_count) if index not in face)
+    positions[vertex] = positions[face].mean(axis=0) + np.array([0.0, 0.0, 0.005], dtype=np.float32)
+    particle_q = wp.array(positions, dtype=wp.vec3, device=device)
+    particle_qd = wp.zeros_like(particle_q)
+    particle_forces = wp.zeros_like(particle_q)
+    particle_stiff = wp.full(particle_count, 100.0, dtype=float, device=device)
+    dt = 1.0 / 60.0
+
+    collision.stiff_ee = 0.0
+    collision.stiff_ef = 0.0
+    collision.frame_begin(particle_q, particle_qd, dt)
+    state = model.state()
+    collision.accumulate_contact_force(
+        dt,
+        0,
+        None,
+        state.body_q,
+        state.body_q,
+        particle_q,
+        particle_forces,
+        particle_q,
+        particle_stiff,
+        include_body_contacts=False,
+    )
+    test.assertGreater(int(collision.broad_phase_vf.numpy()[0].sum()), 0)
+    diagonal_hessians = collision.contact_hessian_diags.numpy().copy()
+    test.assertGreater(np.linalg.norm(diagonal_hessians), 0.0)
+
+    probe = np.zeros((particle_count, 3), dtype=np.float32)
+    probe[:4] = [[0.2, -0.3, 0.5], [-0.4, 0.1, 0.7], [0.6, -0.2, 0.3], [0.8, 0.4, -0.5]]
+    probe_wp = wp.array(probe, dtype=wp.vec3, device=device)
+    diagonal_product = wp.empty_like(probe_wp)
+    collision.hessian_multiply(probe_wp, diagonal_product)
+    expected_diagonal = np.einsum("nij,nj->ni", diagonal_hessians, probe)
+    np.testing.assert_allclose(diagonal_product.numpy(), expected_diagonal, rtol=2e-6, atol=2e-6)
+
+    collision.enable_contact_off_diagonal = True
+    particle_forces.zero_()
+    collision.frame_begin(particle_q, particle_qd, dt)
+    collision.accumulate_contact_force(
+        dt,
+        0,
+        None,
+        state.body_q,
+        state.body_q,
+        particle_q,
+        particle_forces,
+        particle_q,
+        particle_stiff,
+        include_body_contacts=False,
+    )
+    np.testing.assert_allclose(collision.contact_hessian_diags.numpy(), diagonal_hessians, rtol=2e-6, atol=2e-6)
+
+    active_stencils = collision._mesh_contact_hessian_stencils[0]
+    active, indices, stencil_weights, hessians = active_stencils
+    active_np = active.numpy()
+    test.assertGreater(int(active_np.sum()), 0)
+    slot, owner = np.argwhere(active_np)[0]
+    test.assertEqual(int(owner), vertex)
+    np.testing.assert_array_equal(indices.numpy()[slot, owner], np.concatenate(([vertex], face)))
+    np.testing.assert_allclose(stencil_weights.numpy()[slot, owner].sum(), 0.0, atol=1e-6)
+
+    full_product = wp.empty_like(probe_wp)
+    collision.hessian_multiply(probe_wp, full_product)
+
+    expected_matrix = np.zeros((particle_count * 3, particle_count * 3), dtype=np.float32)
+    for particle, hessian in enumerate(diagonal_hessians):
+        row = slice(particle * 3, (particle + 1) * 3)
+        expected_matrix[row, row] += hessian
+    for active, indices, stencil_weights, hessians in collision._mesh_contact_hessian_stencils:
+        active_np = active.numpy()
+        indices_np = indices.numpy()
+        weights_np = stencil_weights.numpy()
+        hessians_np = hessians.numpy()
+        for slot, owner in np.argwhere(active_np):
+            for row, particle_i in enumerate(indices_np[slot, owner]):
+                row_slice = slice(particle_i * 3, (particle_i + 1) * 3)
+                for column, particle_j in enumerate(indices_np[slot, owner]):
+                    if row == column:
+                        continue
+                    column_slice = slice(particle_j * 3, (particle_j + 1) * 3)
+                    expected_matrix[row_slice, column_slice] += (
+                        weights_np[slot, owner, row] * weights_np[slot, owner, column] * hessians_np[slot, owner]
+                    )
+    expected_full = expected_matrix @ probe.reshape(-1)
+    np.testing.assert_allclose(full_product.numpy().reshape(-1), expected_full, rtol=2e-6, atol=2e-6)
+    test.assertGreater(np.linalg.norm(full_product.numpy() - diagonal_product.numpy()), 1.0e-3)
+
+
 def test_usd_tet_matches_builder(test, device):
     """A USD volume and its builder equivalent produce the same Style3D step."""
     try:
@@ -1674,6 +1788,13 @@ add_function_test(
 )
 add_function_test(
     TestSolverStyle3D, "test_tet_volume_projection_anisotropic", test_tet_volume_projection_anisotropic, devices=devices
+)
+add_function_test(
+    TestSolverStyle3D,
+    "test_mesh_contact_off_diagonal_hessian",
+    test_mesh_contact_off_diagonal_hessian,
+    devices=devices,
+    check_output=False,
 )
 
 
