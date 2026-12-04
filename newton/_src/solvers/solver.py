@@ -347,6 +347,18 @@ class SolverBase:
         SOLVER_RESIDUAL = "solver_residual"
         """Per-world convergence residual of the most recent step; see :ref:`solver_residual_observable`."""
 
+        TENDON_SEGMENT_TENSION = "tendon_segment_tension"
+        """Total transmitted axial tension [N], including damping; zero under compression."""
+
+        TENDON_SEGMENT_LENGTH = "tendon_segment_length"
+        """Length of the straight segment between its current attachment points [m]."""
+
+        TENDON_SEGMENT_ELONGATION = "tendon_segment_elongation"
+        """Straight segment length minus its current material rest length [m]; negative when slack."""
+
+        TENDON_SEGMENT_ACTIVE = "tendon_segment_active"
+        """Whether the authored segment slot represents a segment on the current route."""
+
         def __init_subclass__(cls, **kwargs: Any) -> None:
             """Reject invalid or conflicting kind declarations when a subclass is defined."""
             super().__init_subclass__(**kwargs)
@@ -445,6 +457,26 @@ class SolverBase:
             dtype=wp.spatial_vector, frequency=Model.AttributeFrequency.CONTACT
         )
         """Contact forces [N, N·m], shape ``(rigid_contact_max + soft_contact_max,)`` of the allocation contacts."""
+
+        tendon_segment_tension: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Total transmitted axial tension [N], including damping; zero under compression. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_length: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Length of the straight segment between its current attachment points [m]. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_elongation: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Straight segment length minus its current material rest length [m]; negative when slack. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_active: wp.array[wp.bool] | None = field(  # noqa: RUF009
+            dtype=wp.bool, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Whether the authored segment slot represents a segment on the current route. Shape ``(tendon_segment_count,)``."""
 
         solver_residual: wp.array[wp.float32] | None = field(  # noqa: RUF009
             dtype=wp.float32, frequency=Model.AttributeFrequency.WORLD
