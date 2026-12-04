@@ -1353,6 +1353,29 @@ def test_speculative_mesh_sweep_rejects_flyby(test, device):
         test.assertEqual(count > 0, side_speed == 0.0, f"Wall-tangent speed {side_speed} m/s")
 
 
+def test_speculative_mesh_sweep_preserves_scaled_bvh_contacts(test, device):
+    """Preserve contacts admitted by the BVH distance for a nonuniformly scaled mesh."""
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.005, margin=0.0)
+    # Rotate the scene so the world bounds overlap while the target-local bounds are separated.
+    rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.61086524)
+    start = wp.quat_rotate(rotation, wp.vec3(0.0, 1.075, 0.0))
+    body = builder.add_body(xform=wp.transform(start, rotation))
+    velocity = wp.quat_rotate(rotation, wp.vec3(10.0, 0.0, 0.0))
+    builder.body_qd[body] = (velocity[0], velocity[1], velocity[2], 0.0, 0.0, 0.0)
+    probe = newton.Mesh.create_box(0.025, duplicate_vertices=False)
+    target = newton.Mesh.create_box(1.0, duplicate_vertices=False)
+    builder.add_shape_mesh(body, mesh=probe, cfg=cfg)
+    builder.add_shape_mesh(-1, xform=wp.transform(wp.vec3(0.0), rotation), mesh=target, scale=(0.1, 1.0, 1.0), cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+    # The geometric Y gap is 0.05 m, while the BVH admission distance is 0.005 m.
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.5)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts, dt=0.03)
+    test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+
 def test_speculative_mesh_sweep_keeps_opening_clear(test, device, *, field="bvh"):
     """Reject flybys through mesh openings while honoring independently supplied fields."""
     box = newton.Mesh.create_box(0.025, duplicate_vertices=False)
@@ -1967,6 +1990,12 @@ add_function_test(
     "test_speculative_mesh_sweep_rejects_flyby",
     test_speculative_mesh_sweep_rejects_flyby,
     devices=get_test_devices(),
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sweep_preserves_scaled_bvh_contacts",
+    test_speculative_mesh_sweep_preserves_scaled_bvh_contacts,
+    devices=["cpu"],
 )
 add_function_test(
     TestSpeculativeMeshContacts,

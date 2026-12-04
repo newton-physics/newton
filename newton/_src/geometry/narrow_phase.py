@@ -158,8 +158,11 @@ def _append_pair_compacted(
 
 @wp.func
 def _mesh_sdf_matches_sweep_geometry(index: int, properties: int, scale: wp.vec3) -> bool:
-    return index < 0 or (
-        (properties & MeshProperties.SDF_FROM_MESH) != 0 and wp.min(scale) == 1.0 and wp.max(scale) == 1.0
+    """Check whether mesh distances can be culled using geometric clearance."""
+    return (
+        wp.min(scale) == 1.0
+        and wp.max(scale) == 1.0
+        and (index < 0 or (properties & MeshProperties.SDF_FROM_MESH) != 0)
     )
 
 
@@ -809,10 +812,8 @@ def create_narrow_phase_primitive_kernel(
                         and wp.length_sq(shape_angular_velocity[shape_b]) == 0.0
                     ):
                         probe, target = shape_a, shape_b
-                        target_scale = scale_b
                         if shape_edge_range[probe][1] > shape_edge_range[target][1]:
                             probe, target = shape_b, shape_a
-                            target_scale = scale_a
                         target_mesh = shape_source[target]
                         displacement = (
                             shape_linear_velocity[probe] - shape_linear_velocity[target]
@@ -822,7 +823,6 @@ def create_narrow_phase_primitive_kernel(
                         )
                         if (
                             target_mesh != wp.uint64(0)
-                            and wp.min(target_scale) > 0.0
                             and wp.length_sq(displacement) > 0.0
                             and not _mesh_sweep_may_contact(
                                 shape_transform[probe],
@@ -834,7 +834,6 @@ def create_narrow_phase_primitive_kernel(
                                 displacement,
                                 clearance,
                                 target_mesh,
-                                target_scale,
                             )
                         ):
                             continue

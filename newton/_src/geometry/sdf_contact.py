@@ -1345,9 +1345,8 @@ def _mesh_sweep_may_contact(
     displacement: wp.vec3,
     clearance: float,
     target_mesh: wp.uint64,
-    target_scale: wp.vec3,
 ) -> bool:
-    """Check a translating mesh bound against a closed target's box and triangles."""
+    """Check a translating unit-scale mesh bound against a closed unit-scale target."""
     relative = _mesh_to_sdf_transform(probe_pose, target_pose)
     center = wp.transform_point(relative, 0.5 * (probe_lower + probe_upper))
     half = 0.5 * (probe_upper - probe_lower)
@@ -1370,8 +1369,8 @@ def _mesh_sweep_may_contact(
         return True
     if not check_aabb_sweep(lower, upper, target_lower, target_upper, padding, local_displacement):
         return False
-    box_lower = wp.cw_div(wp.min(lower, lower + local_displacement) - wp.vec3(padding), target_scale)
-    box_upper = wp.cw_div(wp.max(upper, upper + local_displacement) + wp.vec3(padding), target_scale)
+    box_lower = wp.min(lower, lower + local_displacement) - wp.vec3(padding)
+    box_upper = wp.max(upper, upper + local_displacement) + wp.vec3(padding)
     query = wp.mesh_query_aabb(target_mesh, box_lower, box_upper)
     face = int(0)
     return wp.mesh_query_aabb_next(query, face)
