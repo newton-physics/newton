@@ -44,6 +44,31 @@ def hessian_multiply_kernel(
 
 
 @wp.kernel
+def hessian_contact_off_diagonal_multiply_kernel(
+    vertex_count: int,
+    active: wp.array2d[int],
+    indices: wp.array3d[int],
+    weights: wp.array3d[float],
+    hessians: wp.array2d[wp.mat33],
+    x: wp.array[wp.vec3],
+    # outputs
+    Hx: wp.array[wp.vec3],  # H*x
+):
+    """Add H_ij = w_i w_j H for distinct vertices without duplicating diagonal blocks."""
+    slot, owner = wp.tid()
+    if active[slot, owner] == 0:
+        return
+
+    hessian = hessians[slot, owner]
+    for i in range(vertex_count):
+        relative = wp.vec3(0.0)
+        for j in range(vertex_count):
+            if i != j:
+                relative += weights[slot, owner, j] * x[indices[slot, owner, j]]
+        wp.atomic_add(Hx, indices[slot, owner, i], weights[slot, owner, i] * (hessian * relative))
+
+
+@wp.kernel
 def eval_body_contact_kernel(
     # inputs
     dt: float,
@@ -121,6 +146,10 @@ def handle_vertex_triangle_contacts_kernel(
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
+    contact_stencil_active: wp.array2d[int],
+    contact_stencil_indices: wp.array3d[int],
+    contact_stencil_weights: wp.array3d[float],
+    contact_stencil_hessians: wp.array2d[wp.mat33],
 ):
     vid = wp.tid()
 
@@ -153,6 +182,18 @@ def handle_vertex_triangle_contacts_kernel(
         force = stiff * tri_normal * (thickness - wp.abs(dist)) * wp.sign(dist)
         hess = stiff * wp.outer(tri_normal, tri_normal)
 
+        if contact_stencil_active:
+            contact_stencil_indices[i, vid, 0] = vid
+            contact_stencil_indices[i, vid, 1] = face[0]
+            contact_stencil_indices[i, vid, 2] = face[1]
+            contact_stencil_indices[i, vid, 3] = face[2]
+            contact_stencil_weights[i, vid, 0] = 1.0
+            contact_stencil_weights[i, vid, 1] = -bary_coord[0]
+            contact_stencil_weights[i, vid, 2] = -bary_coord[1]
+            contact_stencil_weights[i, vid, 3] = -bary_coord[2]
+            contact_stencil_hessians[i, vid] = hess
+            contact_stencil_active[i, vid] = 1
+
         force0 += force
         wp.atomic_add(forces, face[0], -force * bary_coord[0])
         wp.atomic_add(forces, face[1], -force * bary_coord[1])
@@ -180,6 +221,10 @@ def handle_edge_edge_contacts_kernel(
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
+    contact_stencil_active: wp.array2d[int],
+    contact_stencil_indices: wp.array3d[int],
+    contact_stencil_weights: wp.array3d[float],
+    contact_stencil_hessians: wp.array2d[wp.mat33],
 ):
     eid = wp.tid()
     edge0 = wp.vec4i(edge_indices[eid, 2], edge_indices[eid, 3], edge_indices[eid, 0], edge_indices[eid, 1])
@@ -232,6 +277,18 @@ def handle_edge_edge_contacts_kernel(
             force = stiff * dir * (limited_thickness - dist)
             hess = stiff * wp.outer(dir, dir)
 
+            if contact_stencil_active:
+                contact_stencil_indices[i, eid, 0] = edge0[0]
+                contact_stencil_indices[i, eid, 1] = edge0[1]
+                contact_stencil_indices[i, eid, 2] = edge1[0]
+                contact_stencil_indices[i, eid, 3] = edge1[1]
+                contact_stencil_weights[i, eid, 0] = 1.0 - s
+                contact_stencil_weights[i, eid, 1] = s
+                contact_stencil_weights[i, eid, 2] = -(1.0 - t)
+                contact_stencil_weights[i, eid, 3] = -t
+                contact_stencil_hessians[i, eid] = hess
+                contact_stencil_active[i, eid] = 1
+
             force0 += force * (1.0 - s)
             force1 += force * s
             wp.atomic_add(forces, edge1[0], -force * (1.0 - t))
@@ -279,6 +336,10 @@ def solve_untangling_kernel(
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
+    contact_stencil_active: wp.array2d[int],
+    contact_stencil_indices: wp.array3d[int],
+    contact_stencil_weights: wp.array3d[float],
+    contact_stencil_hessians: wp.array2d[wp.mat33],
 ):
     eid = wp.tid()
     edge = wp.vec4i(edge_indices[eid, 2], edge_indices[eid, 3], edge_indices[eid, 0], edge_indices[eid, 1])
@@ -363,6 +424,20 @@ def solve_untangling_kernel(
         force = stiff * G * disp
         hess = stiff * wp.outer(G, G)
         edge_bary = wp.vec2(d2, d1) / (d1 + d2)
+
+        if contact_stencil_active:
+            contact_stencil_indices[i, eid, 0] = edge[0]
+            contact_stencil_indices[i, eid, 1] = edge[1]
+            contact_stencil_indices[i, eid, 2] = face[0]
+            contact_stencil_indices[i, eid, 3] = face[1]
+            contact_stencil_indices[i, eid, 4] = face[2]
+            contact_stencil_weights[i, eid, 0] = edge_bary[0]
+            contact_stencil_weights[i, eid, 1] = edge_bary[1]
+            contact_stencil_weights[i, eid, 2] = -bary_coord[0]
+            contact_stencil_weights[i, eid, 3] = -bary_coord[1]
+            contact_stencil_weights[i, eid, 4] = -bary_coord[2]
+            contact_stencil_hessians[i, eid] = hess
+            contact_stencil_active[i, eid] = 1
 
         force0 += force * edge_bary[0]
         force1 += force * edge_bary[1]
