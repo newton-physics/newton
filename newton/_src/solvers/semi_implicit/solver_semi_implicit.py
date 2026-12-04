@@ -147,6 +147,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
         # State.body_f and State.particle_f are read-only step inputs; internal forces accumulate in
         # these solver-owned work buffers instead. Differentiable steps allocate their own buffers.
         self._body_f_work, self._particle_f_work = self._allocate_force_work(requires_grad=False)
+        self._allocate_particle_qd_force_work()
 
     def _allocate_force_work(self, requires_grad: bool) -> tuple[wp.array | None, wp.array | None]:
         model = self.model
@@ -222,17 +223,20 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
 
             body_f, particle_f = self._force_work(state_in)
 
+            # Particle forces see the velocity that integration imposes on kinematic particles this step.
+            particle_state = self._particle_force_state(state_in, control, dt)
+
             # damped springs
-            eval_spring_forces(model, state_in, particle_f)
+            eval_spring_forces(model, particle_state, particle_f)
 
             # triangle elastic and lift/drag forces
-            eval_triangle_forces(model, state_in, control, particle_f)
+            eval_triangle_forces(model, particle_state, control, particle_f)
 
             # triangle bending
-            eval_bending_forces(model, state_in, particle_f)
+            eval_bending_forces(model, particle_state, particle_f)
 
             # tetrahedral FEM
-            eval_tetrahedra_forces(model, state_in, control, particle_f)
+            eval_tetrahedra_forces(model, particle_state, control, particle_f)
 
             # body joints
             eval_body_joint_forces(
@@ -255,11 +259,11 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
                 search_radius = model.particle_max_radius * 2.0 + model.particle_cohesion
                 with wp.ScopedDevice(model.device):
                     model.particle_grid.build(state_in.particle_q, radius=search_radius)
-            eval_particle_contact_forces(model, state_in, particle_f)
+            eval_particle_contact_forces(model, particle_state, particle_f)
 
             # triangle/triangle contacts
             if self.enable_tri_contact:
-                eval_triangle_contact_forces(model, state_in, particle_f)
+                eval_triangle_contact_forces(model, particle_state, particle_f)
 
             # body contacts
             eval_body_contact_forces(
@@ -267,7 +271,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
             )
 
             # particle shape contact
-            eval_particle_body_contact_forces(model, state_in, contacts, particle_f, body_f)
+            eval_particle_body_contact_forces(model, particle_state, contacts, particle_f, body_f)
 
             self.integrate_particles(model, state_in, state_out, dt, control=control, particle_f=particle_f)
             self.integrate_bodies(model, state_in, state_out, dt, self.angular_damping, body_f=body_f)
