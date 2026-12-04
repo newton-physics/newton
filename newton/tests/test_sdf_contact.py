@@ -12,6 +12,7 @@ import newton
 from newton._src.geometry.flags import MeshSignMethod
 from newton._src.geometry.hashtable import HASH_MIX_MULTIPLIER
 from newton._src.geometry.sdf_contact import (
+    MESH_FLAT_EDGE_CAPACITY,
     MeshEdgeTree,
     _create_sdf_contact_funcs,
     _recover_flat_texture_contact,
@@ -1389,6 +1390,80 @@ def test_mesh_edge_clusters_contacts_match_walk(test, device):
         np.testing.assert_array_equal(clustered_rows, walked_rows)
 
 
+def test_flat_edge_list_matches_block_replay(test, device):
+    """The flat pass revisiting only listed edges yields the contacts of replaying whole blocks."""
+    # A thick slab with a narrow band keeps its midplane on the coarse grid, where the stored
+    # distance has a flat gradient (see ``test_mesh_sdf_normal_at_slab_midplane``).
+    half_thickness = 0.0146484375
+    slab = newton.Mesh.create_box(half_thickness, 0.03125, 0.03125, duplicate_vertices=False)
+    slab.build_sdf(
+        target_voxel_size=0.000244140625,
+        narrow_band_range=(-0.000244140625, 0.000244140625),
+        margin=0.001953125,
+    )
+    # Closed tetrahedra crossing the midplane, so both flat and ordinary samples occur.
+    probe = newton.Mesh(
+        np.array(
+            [
+                [-0.00390625, 0.0, 0.0],
+                [-0.00390625, 0.00390625, 0.0],
+                [-0.00390625, 0.0, 0.00390625],
+                [0.00390625, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        ),
+        np.array([0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3], dtype=np.int32),
+        compute_inertia=False,
+    )
+    probe.build_sdf(target_voxel_size=0.000244140625, narrow_band_range=(-0.001953125, 0.001953125), margin=0.001953125)
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(density=0.0, margin=0.0, gap=0.00025)
+    builder.add_shape_mesh(-1, mesh=slab, cfg=cfg)
+    for i in range(6):
+        for j in range(6):
+            body = builder.add_body(
+                xform=wp.transform((0.0, -0.022 + 0.008 * i, -0.022 + 0.008 * j), wp.quat_identity()),
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3)),
+            )
+            builder.add_shape_mesh(body, mesh=probe, cfg=cfg)
+    model = builder.finalize(device=device)
+    state = model.state()
+
+    def contact_rows(list_capacity):
+        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        narrow_phase = pipeline.narrow_phase
+        test.assertTrue(len(narrow_phase._flat_mesh_kernels) > 0)
+        narrow_phase._flat_mesh_edges = wp.empty(
+            narrow_phase.num_mesh_mesh_blocks * list_capacity, dtype=wp.vec3i, device=device
+        )
+        contacts = pipeline.contacts()
+        with wp.ScopedCapture(device=device) as capture:
+            pipeline.collide(state, contacts)
+        wp.capture_launch(capture.graph)
+        flat_blocks = narrow_phase._flat_mesh_blocks.numpy()
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        rows = np.concatenate(
+            [
+                contacts.rigid_contact_shape0.numpy()[:count, None],
+                contacts.rigid_contact_shape1.numpy()[:count, None],
+                contacts.rigid_contact_point0.numpy()[:count],
+                contacts.rigid_contact_point1.numpy()[:count],
+                contacts.rigid_contact_normal.numpy()[:count],
+            ],
+            axis=1,
+        ).astype(np.float64)
+        return rows[np.lexsort(rows.T[::-1])], flat_blocks
+
+    listed, flat_blocks = contact_rows(MESH_FLAT_EDGE_CAPACITY)
+    replayed, _ = contact_rows(0)
+    # Some blocks found flat samples, and the default list held them.
+    test.assertGreater(int((flat_blocks > 0).sum()), 0)
+    test.assertLessEqual(int(flat_blocks.max()), MESH_FLAT_EDGE_CAPACITY)
+    test.assertGreater(len(replayed), 36)
+    np.testing.assert_array_equal(listed, replayed)
+
+
 add_function_test(TestSDFContact, "test_flat_witness_metric", test_flat_witness_metric, devices=get_cuda_test_devices())
 add_function_test(
     TestSDFContact,
@@ -1400,6 +1475,12 @@ add_function_test(
     TestSDFContact,
     "test_mesh_edge_tree_contacts_match_walk",
     test_mesh_edge_tree_contacts_match_walk,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSDFContact,
+    "test_flat_edge_list_matches_block_replay",
+    test_flat_edge_list_matches_block_replay,
     devices=get_cuda_test_devices(),
 )
 add_function_test(

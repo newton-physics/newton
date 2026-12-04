@@ -171,6 +171,11 @@ of walking every edge of the set. Smaller sets walk their edge clusters, which
 cull ``MESH_SDF_BLOCK_DIM`` clusters per pass and beat the serial tree traversal
 until a set needs many passes."""
 
+MESH_FLAT_EDGE_CAPACITY = 256
+"""Flat samples listed per mesh-mesh block for the flat pass; a block with more replays all its edges.
+
+The kernels derive the capacity from the length of the list array."""
+
 MESH_EDGE_CLUSTER_SIZE = 32
 """Edges per cluster of an edge set (a power of two, see :class:`MeshEdgeTree`)."""
 
@@ -2321,6 +2326,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         edge_cluster_scratch: wp.array[wp.int32],
         block_offsets: wp.array[wp.int32],
         flat_blocks: wp.array[int],
+        flat_edges: wp.array[wp.vec3i],
         reducer_data: GlobalContactReducerData,
         total_num_blocks: int,
     ):
@@ -2335,14 +2341,21 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         - Tri-shape AABB for voxel computation (alternates per mode)
         """
         block_id, t = wp.tid()
+        # Flat samples: the ordinary pass lists them per block as (combo, mode, edge), and
+        # the flat pass revisits only the listed edges; a block whose list overflows
+        # replays all of its edges.
+        flat_count = int(0)
         if wp.static(flat_pass is True):
-            if flat_blocks[block_id] == 0:
+            flat_count = flat_blocks[block_id]
+            if flat_count == 0:
                 return
         elif wp.static(flat_pass is False):
             # The first cooperative edge-stack clear synchronizes the block
             # before any lane can mark it for replay.
             if t == 0:
                 flat_blocks[block_id] = 0
+        flat_capacity = flat_edges.shape[0] // total_num_blocks
+        flat_list_mode = flat_count > 0 and flat_count <= flat_capacity
         pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
         total_combos = block_offsets[pair_count]
 
@@ -2525,6 +2538,13 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                     chunk_size = (num_edges + blocks_for_pair - 1) // blocks_for_pair
                     edge_start = block_in_pair * chunk_size
                     edge_end = wp.min(edge_start + chunk_size, num_edges)
+                if flat_list_mode:
+                    # Walk this block's flat list; entries of other combos and modes are skipped.
+                    edge_tree_idx = -1
+                    cluster_set = -1
+                    cluster_stop = 0
+                    edge_start = 0
+                    edge_end = flat_count
 
                 # Barrier before the reset; see ``mesh_sdf_collision_kernel``.
                 wp.tile_stack_clear(edge_stack)
@@ -2592,6 +2612,10 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 edge_idx,
                                 edge_valid,
                             )
+                        if flat_list_mode and edge_valid:
+                            entry = flat_edges[block_id * flat_capacity + edge_idx]
+                            edge_valid = entry[0] == combo_idx and entry[1] == mode
+                            edge_idx = entry[2]
                         add_edge = False
                         midpoint_sdf = float(0.0)
 
@@ -2772,7 +2796,11 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     X_sdf_ws,
                                 )
                                 if wp.static(flat_pass is False) and flat:
-                                    wp.atomic_or(flat_blocks, block_id, 1)
+                                    flat_slot = wp.atomic_add(flat_blocks, block_id, 1)
+                                    if flat_slot < flat_capacity:
+                                        flat_edges[block_id * flat_capacity + flat_slot] = wp.vec3i(
+                                            combo_idx, mode, my_edge_idx
+                                        )
                                 if wp.static(flat_pass is None) or flat == wp.static(flat_pass is True):
                                     contact_normal = -direction_world if mode == 0 else direction_world
                                     contact_center = point_world - 0.5 * dist * direction_world
