@@ -847,8 +847,7 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 self.skipTest(f"ViewerGL display/backend not available: {exc}")
             raise
         self.addCleanup(viewer.close)
-        # Apple's software renderer draws the sky dome with holes in some frames,
-        # so the box alone shows the framing: no sky and a close camera.
+        # No sky, which Apple's software renderer draws with holes; the close box shows the framing instead.
         viewer.renderer.draw_sky = False
         viewer.gui.ui.io.set_ini_filename("")
         viewer.gui.ui.refresh_dpi(1.0)
