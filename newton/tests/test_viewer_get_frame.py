@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ctypes
+import json
 import logging
+import os
 import sys
+import time
 import unittest
 from importlib import import_module
 from types import ModuleType, SimpleNamespace
@@ -88,6 +91,149 @@ def _skip_on_software_renderer(test: unittest.TestCase) -> None:
     renderer = ctypes.cast(gl.glGetString(gl.GL_RENDERER), ctypes.c_char_p).value.decode()
     if "software" in renderer.lower():
         test.skipTest(f"{renderer} drops triangles that pass behind the camera")
+
+
+def _diag_state(viewer) -> dict:
+    r, cam, gui = viewer.renderer, viewer.camera, viewer.gui
+    ws = gui.workspace
+    return {
+        "rect": r._workspace_rect,
+        "screen": (r._screen_width, r._screen_height),
+        "window": tuple(r.window.get_size()),
+        "framebuffer": tuple(r.window.get_framebuffer_size()),
+        "camera": {
+            "pos": [float(x) for x in cam.pos],
+            "pitch": float(cam.pitch),
+            "yaw": float(cam.yaw),
+            "fov": float(cam.fov),
+            "near": float(cam.near),
+            "far": float(cam.far),
+            "size": (cam.width, cam.height),
+        },
+        "show_ui": viewer.show_ui,
+        "scene_rendered": viewer._scene_rendered,
+        "splash": gui._loading_splash_active,
+        "console_open": None if ws is None else ws.console.open,
+        "viewport_visible": None if ws is None else ws.dockspace.viewport_visible,
+        "selection": None if ws is None else sorted(map(str, ws.selection)),
+        "selection_instances": len(r._selection_instances),
+        "joint_triangles": r._joint_triangles is not None,
+        "contact_labels": len(r._contact_labels),
+        "msaa": (getattr(r, "msaa_samples", None), r._frame_msaa_fbo is not None),
+        "flags": {
+            name: getattr(r, name, None)
+            for name in (
+                "draw_sky",
+                "draw_shadows",
+                "draw_edges",
+                "draw_wireframe",
+                "_physics_xray",
+                "_surface_grid_enabled",
+            )
+        },
+        "objects": {name: bool(obj.hidden) for name, obj in viewer.objects.items()},
+        "lines": len(viewer.lines or ()),
+        "arrows": len(viewer.arrows or ()),
+        "wireframe_shapes": len(viewer.wireframe_shapes or ()),
+    }
+
+
+def _diag_docked_capture(viewer, frame, images: dict, states: dict, times: list) -> None:
+    """Temporary diagnostic: report and dump the captures of the docked capture test."""
+    out = os.environ.get("NEWTON_DIAG_DIR")
+    if not out:
+        return
+    from pyglet import gl
+
+    def count(a, b):
+        return int(np.any(np.abs(a.astype(np.int16) - b) > 3, axis=-1).sum())
+
+    docked, full = images["docked"], images["full"]
+    differs = np.any(np.abs(full.astype(np.int16) - docked) > 3, axis=-1)
+    info = {
+        "pid": os.getpid(),
+        "n": int(differs.sum()),
+        "shape": docked.shape,
+        "renderer": ctypes.cast(gl.glGetString(gl.GL_RENDERER), ctypes.c_char_p).value.decode(),
+        "version": ctypes.cast(gl.glGetString(gl.GL_VERSION), ctypes.c_char_p).value.decode(),
+        "frame_seconds": times,
+        "states": states,
+    }
+    ys, xs = np.nonzero(differs)
+    if len(xs):
+        info["bbox"] = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+        for name in ("docked", "full"):
+            colors, counts = np.unique(images[name][differs].reshape(-1, 3), axis=0, return_counts=True)
+            top = np.argsort(-counts)[:8]
+            info[f"{name}_colors"] = [(colors[i].tolist(), int(counts[i])) for i in top]
+
+    # Is each capture stable when repeated?
+    frame()
+    images["full2"] = viewer.get_frame().numpy().copy()
+    viewer.show_ui = True
+    for _ in range(3):
+        frame()
+    states["docked2"] = _diag_state(viewer)
+    images["docked2"] = viewer.get_frame().numpy().copy()
+    images["docked3"] = viewer.get_frame().numpy().copy()
+    viewer.show_ui = False
+    frame()
+    states["full3"] = _diag_state(viewer)
+    images["full3"] = viewer.get_frame().numpy().copy()
+    info["pairs"] = {
+        f"{a}-{b}": count(images[a], images[b])
+        for a, b in (
+            ("docked", "full"),
+            ("full", "full2"),
+            ("full", "full3"),
+            ("docked", "docked2"),
+            ("docked2", "docked3"),
+            ("docked2", "full3"),
+            ("docked", "full3"),
+            ("docked2", "full"),
+        )
+    }
+    # Does the difference come back, and does it need the sky dome on the far plane?
+    r = viewer.renderer
+    clear = np.array([round(x * 255) for x in r.sky_upper])
+    update = r._sky_shader.update
+
+    def half_far(**kwargs):
+        kwargs["camera_far"] *= 0.5
+        update(**kwargs)
+
+    def holes(image):
+        return int(np.all(np.abs(image.astype(np.int16) - clear) <= 3, axis=-1).sum())
+
+    info["holes"] = {name: holes(image) for name, image in images.items() if name != "displayed"}
+    cycles = []
+    try:
+        for _ in range(6):
+            for variant in ("normal", "no_sky", "half_sky"):
+                r.draw_sky = variant != "no_sky"
+                r._sky_shader.update = half_far if variant == "half_sky" else update
+                viewer.show_ui = True
+                for _ in range(3):
+                    frame()
+                a = viewer.get_frame().numpy().copy()
+                viewer.show_ui = False
+                frame()
+                b = viewer.get_frame().numpy().copy()
+                n = count(a, b)
+                cycles.append((variant, n, holes(a), holes(b)))
+                if n and f"{variant}_docked" not in images:
+                    images[f"{variant}_docked"], images[f"{variant}_full"] = a, b
+    finally:
+        r.draw_sky = True
+        del r._sky_shader.update
+    info["cycles"] = cycles
+    os.makedirs(out, exist_ok=True)
+    tag = f"{os.getpid()}_{time.time_ns()}"
+    print("DIAG " + json.dumps(info, default=str), file=sys.stderr, flush=True)
+    with open(os.path.join(out, f"{tag}.json"), "w") as f:
+        json.dump(info, f, indent=1, default=str)
+    if any(info["pairs"].values()) or any(n for _, n, _, _ in cycles):
+        np.savez_compressed(os.path.join(out, f"{tag}.npz"), **images)
 
 
 def _make_box_model(device: wp.DeviceLike):
@@ -830,10 +976,16 @@ class TestViewerGLGetFrame(unittest.TestCase):
             viewer.log_state(state)
             viewer.end_frame()
 
+        diag = bool(os.environ.get("NEWTON_DIAG_DIR"))
+        diag_states, diag_times = {}, []
         for _ in range(3):
+            start = time.perf_counter()
             frame()
+            diag_times.append(time.perf_counter() - start)
         _, _, width, height = viewer.renderer._workspace_rect
         self.assertLess(width * height, 0.8 * 800 * 600)
+        if diag:
+            diag_states["before_docked"] = _diag_state(viewer)
         docked = viewer.get_frame().numpy().copy()
         # The window as displayed, captured after the scene-only capture,
         # still shows the scene inside the docked viewport.
@@ -843,9 +995,16 @@ class TestViewerGLGetFrame(unittest.TestCase):
 
         # Without the workspace the scene fills the window; both captures match.
         viewer.show_ui = False
+        start = time.perf_counter()
         frame()
+        diag_times.append(time.perf_counter() - start)
+        if diag:
+            diag_states["before_full"] = _diag_state(viewer)
         full = viewer.get_frame().numpy().copy()
         differs = np.any(np.abs(full.astype(np.int16) - docked) > 3, axis=-1)
+        if diag:
+            images = {"docked": docked, "displayed": displayed, "full": full}
+            _diag_docked_capture(viewer, frame, images, diag_states, diag_times)
         self.assertLess(np.mean(differs), 0.01)
 
     def test_gui_mode_and_legacy_callbacks(self) -> None:

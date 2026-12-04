@@ -1,0 +1,101 @@
+# Temporary diagnostic for test_workspace_scene_capture_fills_frame on macOS.
+# Lives only on a fork branch; not for merging.
+name: diag-docked-capture
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - adenzler/diag-docked-capture
+
+jobs:
+  # The CI command on a cold kernel cache, where the test fails about every second run.
+  shard:
+    name: shard ${{ matrix.shard }}/2, copy ${{ matrix.copy }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+        copy: [1, 2, 3]
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+        with:
+          version: "0.13.5"
+          prune-cache: true
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version-file: ".python-version"
+      - name: Run tests
+        continue-on-error: true
+        env:
+          PYTHONFAULTHANDLER: "1"
+          COVERAGE_CORE: "sysmon"
+          NEWTON_DIAG_DIR: ${{ runner.temp }}/diag
+        run: >
+          uv run --extra dev -m newton.tests
+          --strict-warnings
+          --parallel-timeout 6900
+          --max-tasks-per-child 10
+          --no-cache-clear
+          --shard-count 2
+          --shard-index ${{ matrix.shard }}
+      - name: Report
+        if: always()
+        run: cat "$RUNNER_TEMP"/diag/*.json 2>/dev/null || echo "test not in this shard"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: diag-shard${{ matrix.shard }}-copy${{ matrix.copy }}
+          path: ${{ runner.temp }}/diag
+          if-no-files-found: ignore
+
+  # The test alone, its class alone, and three copies of the class competing for the CPU.
+  isolated:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      PYTHONFAULTHANDLER: "1"
+      NEWTON_DIAG_DIR: ${{ runner.temp }}/diag
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+        with:
+          version: "0.13.5"
+          prune-cache: true
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version-file: ".python-version"
+      - run: uv sync --extra dev
+      - name: Test alone, cold cache first
+        run: |
+          for i in $(seq 6); do
+            echo "== alone $i"
+            uv run --no-sync -m unittest newton.tests.test_viewer_get_frame.TestViewerGLGetFrame.test_workspace_scene_capture_fills_frame 2>&1 | grep -E "^DIAG|^Ran|^OK|^FAILED|AssertionError" || true
+          done
+      - name: Whole class
+        run: |
+          for i in $(seq 3); do
+            echo "== class $i"
+            uv run --no-sync -m unittest newton.tests.test_viewer_get_frame.TestViewerGLGetFrame 2>&1 | grep -E "^DIAG|^Ran|^OK|^FAILED|AssertionError" || true
+          done
+      - name: Three classes at once, each compiling its kernels
+        run: |
+          for i in $(seq 3); do
+            echo "== parallel $i"
+            for j in 1 2 3; do
+              WARP_CACHE_PATH="$RUNNER_TEMP/cache-$i-$j" uv run --no-sync -m unittest newton.tests.test_viewer_get_frame.TestViewerGLGetFrame > "$RUNNER_TEMP/par-$i-$j.log" 2>&1 &
+            done
+            wait
+            grep -hE "^DIAG|^Ran|^OK|^FAILED|AssertionError" "$RUNNER_TEMP"/par-$i-*.log || true
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: diag-isolated
+          path: ${{ runner.temp }}/diag
+          if-no-files-found: ignore
