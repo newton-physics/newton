@@ -533,6 +533,9 @@ class Model:
         "tendon_start": AttributeSpec(
             AttributeFrequency.TENDON, references=AttributeFrequency.TENDON_GUIDE, compaction_policy="start"
         ),
+        "tendon_segment_start": AttributeSpec(
+            AttributeFrequency.TENDON, references=AttributeFrequency.TENDON_SEGMENT, compaction_policy="start"
+        ),
         "tendon_guide_body": AttributeSpec(AttributeFrequency.TENDON_GUIDE, references=AttributeFrequency.BODY),
         "tendon_guide_type": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_radius": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
@@ -1405,6 +1408,8 @@ class Model:
         """Total number of tendon segments (= tendon_guide_count - tendon_count)."""
         self.tendon_start: wp.array[wp.int32] | None = None
         """Start index into guide arrays for each tendon, shape [tendon_count + 1], int."""
+        self.tendon_segment_start: wp.array[wp.int32] | None = None
+        """Start offsets into segment arrays, shape (tendon_count + 1,); the final offset is tendon_segment_count."""
         self.tendon_guide_body: wp.array[wp.int32] | None = None
         """Body index for each tendon guide, shape [tendon_guide_count], int."""
         self.tendon_guide_type: wp.array[wp.int32] | None = None
