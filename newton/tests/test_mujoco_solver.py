@@ -15243,7 +15243,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 np.testing.assert_array_equal(solimp[:, 0], solimp[:, 1])
 
     def test_hydroelastic_patch_subdivision(self):
-        """Preserve patch response and friction across subdivision, worlds, and captured timesteps."""
+        """Preserve patch response and friction across subdivision, worlds, integrators, and captured timesteps."""
         if not wp.is_cuda_available():
             self.skipTest("Requires CUDA")
         with wp.ScopedDevice("cuda:0"):
@@ -15260,16 +15260,17 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             builder = newton.ModelBuilder()
             builder.replicate(world, 2)
             model = builder.finalize()
-            solver = SolverMuJoCo(
-                model,
-                use_mujoco_contacts=False,
-                cone="elliptic",
-                impratio=100.0,
-                nconmax=16,
-                njmax=64,
-                iterations=30,
-                deterministic=wp.DeterministicMode.RUN_TO_RUN,
-            )
+            options = {
+                "use_mujoco_contacts": False,
+                "cone": "elliptic",
+                "impratio": 100.0,
+                "nconmax": 16,
+                "njmax": 64,
+                "iterations": 30,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            }
+            solver = SolverMuJoCo(model, **options)
+            discrete = SolverMuJoCo(model, integrator="discrete", **options)
             state, output = model.state(), model.state()
             newton.eval_fk(model, model.joint_q, model.joint_qd, state)
             contacts = newton.Contacts(10, 0, per_contact_shape_properties=True)
@@ -15298,6 +15299,11 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             for dt, velocity in zip((0.001, 0.05), expected, strict=True):
                 speed = dt * 50.0 / (1.0 + dt * 200.0 + dt * dt * 1.0e4)
                 np.testing.assert_allclose(velocity[:, 2], speed, rtol=2.0e-4)
+            # Discrete integration adds the impedance floor's inertia for each pressure row.
+            rows = np.array([1.0, 3.0, 1.0, 3.0])
+            discrete.step(state, output, None, contacts, 0.001)
+            speed = 0.001 * 50.0 / (1.21 + 1.0e-4 * rows)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 2], speed, rtol=2.0e-5)
             for index in (0, 1, 0):
                 wp.capture_launch(graphs[index])
                 np.testing.assert_allclose(output.body_qd.numpy(), expected[index], rtol=2.0e-4, atol=1.0e-7)
@@ -15325,16 +15331,16 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             # Rebind the original buffer with refreshed collision data before replaying its old graph.
             contacts.contact_generation.fill_(2)
             solver.step(state, output, None, contacts, 0.001)
-            # Replaying the first capture must not reinterpret reused activation rows as pressure.
+            # Changing the timestep at a moved pose must not reclassify held activation rows.
             moved = pose.copy()
             moved[:, 2] -= 0.1
             state.body_q.assign(moved)
-            solver.mjw_data.qacc_warmstart.zero_()
-            wp.capture_launch(graphs[0])
-            distance = solver.mjw_data.contact.dist.numpy()[:10]
-            activation = distance > -0.09
-            self.assertEqual(np.count_nonzero(activation), 2)
-            np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1][activation], 0.95)
+            for graph in (graphs[1], graphs[0]):
+                solver.mjw_data.qacc_warmstart.zero_()
+                wp.capture_launch(graph)
+                activation = solver.mjw_data.contact.dist.numpy()[:10] > -0.09
+                self.assertEqual(np.count_nonzero(activation), 2)
+                np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1][activation], 0.95)
             reused_velocity = output.body_qd.numpy().copy()
             solver.mjw_data.qacc_warmstart.zero_()
             solver.step(state, output, None, alias, 0.001)
@@ -15380,6 +15386,15 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                     normal_impulse = 0.001 * 50.0 + body_velocity[:, 2]
                     speed = 5.0e-4 + 0.001 * force - 0.5 * normal_impulse
                     np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
+
+            load[:, 0] = 10.0
+            state.body_f.assign(load)
+            discrete.mjw_data.qacc_warmstart.zero_()
+            discrete.step(state, output, None, contacts, 0.001)
+            # Discrete friction retains the floor's inertia and a small damping residual.
+            weight = 100.0 * (1.0e-4 * rows + 0.001 * (200.0 + 0.001 * 1.0e4))
+            speed = (5.0e-4 * (1.0 + 1.0e-4 * weight) + 0.001 * 10.0) / (1.0 + weight)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 0], speed, rtol=2.0e-5)
 
             # At the impedance floor, friction must still balance the load at 0.5 mm/s.
             load[:, 0] = 10.0

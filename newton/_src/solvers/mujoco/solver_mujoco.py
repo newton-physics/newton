@@ -78,6 +78,7 @@ from .equality import (
 from .geometry import build_shape_layout, compile_layout_collision_masks
 from .joint_springs import finalize_springref, finalize_stiffness
 from .kernels import (
+    ConvertedContactSet,
     _sync_nacon_count,
     apply_mjc_body_f_kernel,
     apply_mjc_control_kernel,
@@ -4865,20 +4866,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Import and cache MuJoCo modules (only happens once per class)
         mujoco, _ = self.import_mujoco()
         mujoco_attrs = getattr(model, "mujoco", None)
-        solref_mode = getattr(mujoco_attrs, "solref_mode", None)
-        self._hydroelastic_shape_enabled = None
-        if not use_mujoco_cpu and not use_mujoco_contacts and solref_mode is not None:
-            required_flags = ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES
-            enabled = ((model.shape_flags.numpy() & required_flags) == required_flags) & (
-                solref_mode.numpy() == SOLREF_MODE_FORCE_SPACE
-            )
-            if np.count_nonzero(enabled) >= 2:
-                self._hydroelastic_shape_enabled = wp.array(enabled, dtype=bool, device=model.device)
-        self._hydroelastic_pressure = None
-        self._hydroelastic_epoch = None
-        self._hydroelastic_contact_state = None
-        self._last_contact_timestep = None
-
         if enable_sleeping is None:
             if mujoco_attrs is not None and hasattr(mujoco_attrs, "enable_sleeping"):
                 enable_sleeping = bool(mujoco_attrs.enable_sleeping.numpy()[0])
@@ -5184,6 +5171,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # notify_model_changed() may invalidate them during conversion. The
         # contact map is allocated below once the converted capacity is known.
         self._contact_tid_to_cid: wp.array[wp.int32] | None = None
+        # Hydroelastic patch response; see _init_hydroelastic_patch_response.
+        self._hydroelastic_shape_enabled: wp.array[bool] | None = None
+        self._hydroelastic_pressure: wp.array[bool] | None = None
+        self._converted_contact_set: wp.array[ConvertedContactSet] | None = None
         self._mjw_qfrc_frictionloss: wp.array2d[wp.float32] | None = None
         self._last_contact_generation = wp.full(1, _GENERATION_SENTINEL, dtype=wp.int32, device=self.device)
         self._last_nacon_count = wp.zeros(1, dtype=wp.int32, device=self.device)
@@ -5289,12 +5280,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 source_size = model.rigid_contact_max
                 map_size = max(map_size, _estimate_rigid_contact_max(model) if source_size is None else source_size)
             self._contact_tid_to_cid = wp.full(map_size, -1, dtype=wp.int32, device=self.device)
-            if self._hydroelastic_shape_enabled is not None:
-                self._hydroelastic_pressure = wp.empty(map_size, dtype=bool, device=self.device)
-                self._hydroelastic_epoch = wp.full(map_size, _GENERATION_SENTINEL, dtype=int, device=self.device)
-                # Buffer identity, source generation, and the epoch of valid row classifications.
-                self._hydroelastic_contact_state = wp.zeros(3, dtype=wp.int64, device=self.device)
-                self._last_contact_timestep = wp.zeros(1, dtype=float, device=self.device)
+            if not use_mujoco_cpu:
+                self._init_hydroelastic_patch_response(map_size)
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
         self._step = 0
@@ -5855,6 +5842,34 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 logger.info("Setting model.opt.run_rne_postconstraint True")
             m.opt.run_rne_postconstraint = True
 
+    def _init_hydroelastic_patch_response(self, map_size: int):
+        """Allocate the contact row state of the hydroelastic patch response if the model selects it.
+
+        Args:
+            map_size: Capacity of the contact map, in input contact rows.
+        """
+        solref_mode = getattr(getattr(self.model, "mujoco", None), "solref_mode", None)
+        opt = self.mjw_model.opt
+        integrator = self._mujoco.mjtIntegrator
+        supported = (
+            integrator.mjINT_EULER,
+            integrator.mjINT_IMPLICIT,
+            integrator.mjINT_IMPLICITFAST,
+            integrator.mjINT_DISCRETE,
+        )
+        if solref_mode is None or opt.cone != self._mujoco.mjtCone.mjCONE_ELLIPTIC or opt.integrator not in supported:
+            return
+        required_flags = ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES
+        enabled = ((self.model.shape_flags.numpy() & required_flags) == required_flags) & (
+            solref_mode.numpy() == SOLREF_MODE_FORCE_SPACE
+        )
+        if np.count_nonzero(enabled) < 2:
+            return
+        self._hydroelastic_shape_enabled = wp.array(enabled, dtype=bool, device=self.device)
+        # Whether each input row of the converted contact set is a pressure contact.
+        self._hydroelastic_pressure = wp.zeros(map_size, dtype=bool, device=self.device)
+        self._converted_contact_set = wp.zeros(1, dtype=ConvertedContactSet, device=self.device)
+
     def _invalidate_contact_fast_path(self):
         """Force the next contact conversion to take the full path.
 
@@ -6030,13 +6045,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 raise RuntimeError("Run an eager solver step with the larger contact buffer before CUDA graph capture.")
             self._contact_tid_to_cid = wp.empty(launch_dim, dtype=wp.int32, device=model.device)
             if self._hydroelastic_pressure is not None:
-                pressure, generation = self._hydroelastic_pressure, self._hydroelastic_epoch
-                self._hydroelastic_pressure = wp.empty(launch_dim, dtype=bool, device=model.device)
-                self._hydroelastic_epoch = wp.full(launch_dim, _GENERATION_SENTINEL, dtype=int, device=model.device)
-                # Late recovery binding can grow the map while the same contact generation is held.
-                wp.copy(self._hydroelastic_pressure, pressure, count=pressure.shape[0])
-                wp.copy(self._hydroelastic_epoch, generation, count=generation.shape[0])
-            self._invalidate_contact_fast_path()
+                # Convert the contact set as a new one, which classifies its rows again.
+                self._hydroelastic_pressure = wp.zeros(launch_dim, dtype=bool, device=model.device)
+                self._converted_contact_set.zero_()
         # Small blocks distribute short contact lists across more SMs. For
         # large capacities, retain the default block size to avoid excessive
         # scheduling work when most reserved contact slots are empty. Limit
@@ -6060,19 +6071,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         bodies_per_world = self.model.body_count // self.model.world_count
         mujoco_attrs = getattr(model, "mujoco", None)
         shape_mjc_solref_mode = getattr(mujoco_attrs, "solref_mode", None) if mujoco_attrs is not None else None
-        hydroelastic = (
-            self._hydroelastic_shape_enabled is not None
-            and contacts.rigid_contact_stiffness is not None
-            and self.mjw_model.opt.cone == self._mujoco_warp.ConeType.ELLIPTIC
-            and self.mjw_model.opt.integrator
-            in (
-                self._mujoco_warp.IntegratorType.EULER,
-                self._mujoco_warp.IntegratorType.IMPLICIT,
-                self._mujoco_warp.IntegratorType.IMPLICITFAST,
-                self._mujoco_warp.IntegratorType.DISCRETE,
-            )
-        )
         recovery = recovery_contacts or self._empty_mesh_recovery
+        is_discrete = self.mjw_model.opt.integrator == self._mujoco.mjtIntegrator.mjINT_DISCRETE
         # MuJoCo Warp applies contact.surfacevel only with this flag.
         self.mjw_model.flg_surfacevel = contacts.rigid_contact_surface_velocity is not None
         wp.launch(
@@ -6141,18 +6141,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 contacts.contact_generation,
                 self._last_contact_generation,
                 self._contact_tid_to_cid,
-                self._hydroelastic_pressure if hydroelastic else None,
-                self._hydroelastic_epoch,
                 contacts_id,
-                self._hydroelastic_contact_state,
-                self._hydroelastic_shape_enabled if hydroelastic else None,
-                hydroelastic,
-                self.mjw_model.opt.integrator == self._mujoco_warp.IntegratorType.DISCRETE,
+                self._converted_contact_set,
+                self._hydroelastic_shape_enabled,
+                self._hydroelastic_pressure,
+                is_discrete,
                 recovery,
                 self.mjw_model.opt.timestep,
-                self._last_contact_timestep,
-                self.mjw_model.opt.integrator != self._mujoco.mjtIntegrator.mjINT_DISCRETE
-                and not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE,
+                not is_discrete and not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE,
                 compact_stale,
             ],
             device=model.device,
@@ -6174,11 +6170,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._last_nacon_count,
                 contacts.contact_generation,
                 self._last_contact_generation,
-                hydroelastic,
-                self.mjw_model.opt.timestep,
-                self._last_contact_timestep,
                 contacts_id,
-                self._hydroelastic_contact_state,
+                self._converted_contact_set,
+                self.mjw_model.opt.timestep,
                 recovery,
                 compact_stale,
                 naconmax,

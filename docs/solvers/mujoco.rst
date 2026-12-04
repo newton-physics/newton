@@ -508,11 +508,11 @@ combine, with the same three states as joint limits. The names below are
 internal constants; use the documented integer mode to select the
 :ref:`hydroelastic patch response <mujoco-hydroelastic-patch-response>`:
 
-* ``SOLREF_MODE_FORCE_SPACE`` — Newton force-space gains; the per-contact
+* ``SOLREF_MODE_FORCE_SPACE`` (``0``) — Newton force-space gains; the per-contact
   factor above applies, with the hydroelastic exception below.
-* ``SOLREF_MODE_RAW`` — forward the authored ``mujoco.solref`` (e.g.
+* ``SOLREF_MODE_RAW`` (``1``) — forward the authored ``mujoco.solref`` (e.g.
   from an MJCF/USD import) unchanged.
-* ``SOLREF_MODE_MJCF_DEFAULT`` — registered default; preserves MuJoCo's
+* ``SOLREF_MODE_MJCF_DEFAULT`` (``2``) — registered default; preserves MuJoCo's
   compile-time contact dynamics and the legacy unit-mass numerical
   ``convert_solref(ke, kd, 1, 1)`` round-trip in ``geom_solref``.
 
@@ -530,8 +530,8 @@ the settings below enable a per-contact spring-damper response. Stiffness comes
 from the pressure law and contact geometry. Damping comes from
 :attr:`Contacts.rigid_contact_damping`. Enable
 ``HydroelasticSDF.Config(generate_damping=True)`` to populate it from the shapes'
-``kd / ke`` ratios. Otherwise these pressure contacts have zero damping unless
-the buffer is set explicitly. The solver maps these gains through native
+``kd / ke`` ratios. Otherwise these pressure contacts have zero material damping
+unless the buffer is set explicitly. The solver maps these gains through native
 MuJoCo contact parameters. Contact frames stay orthonormal, so native sensors
 and contact visualization need no rescaling.
 
@@ -548,14 +548,25 @@ USD assets cannot select this mode directly. For imported shapes, set
 ``mujoco:solref_mode`` in the builder after import and before finalization.
 
 Use MuJoCo-Warp with Newton contacts (``use_mujoco_contacts=False``),
-``cone="elliptic"``, and Euler, implicit, implicitfast, or discrete integration.
-Recreate the solver and CUDA graphs after changing which shapes select this
-mode. Default, raw, and mixed pairs keep the existing solver mapping; so do
-other solver settings. Existing force-space hydroelastic scenes may need retuning.
+``cone="elliptic"``, and Euler, implicit, implicitfast, or discrete integration::
 
-Classification is retained for the currently bound contact buffer. Refresh
-collision detection when switching back to an older buffer after body motion.
-After contact buffers grow, recreate CUDA graphs following an eager solver step.
+    model = builder.finalize()
+    solver = newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False, cone="elliptic")
+    pipeline = newton.CollisionPipeline(
+        model,
+        sdf_hydroelastic_config=newton.geometry.HydroelasticSDF.Config(
+            reduce_contacts=False, generate_damping=True
+        ),
+    )
+
+Recreate the solver and CUDA graphs after changing which shapes select this
+mode, the cone, or the integrator. Default, raw, and mixed pairs keep the existing
+solver mapping; so do other solver settings. Existing force-space hydroelastic scenes may need retuning.
+
+Speculative rows keep their activation mapping until collision detection replaces them.
+Classification is retained for the currently bound contact buffer and generation.
+Refresh collision detection when switching back to an older buffer after body
+motion or after buffers grow. Run an eager solver step before recapturing CUDA graphs.
 
 Tune ``kh`` for stiffness with the default pressure law. Per-contact damping
 overrides are honored, including zero; see
@@ -566,7 +577,8 @@ spring-damper law while the requested impedance lies within MuJoCo's limits.
 The lower limit adds artificial inertia at small contact stiffnesses or timesteps.
 For a flat patch with identical contact Jacobians, its upper bound is about
 ``0.0001 * N`` times the body mass for ``N`` contacts. This error does not vanish
-with smaller timesteps. The upper limit can make part of the response explicit.
+with smaller timesteps. Above the upper limit, Euler, implicit, and implicitfast
+can over-correct; discrete integration caps stiffness and gives a softer response.
 Discrete integration retains the lower-limit error; articulated systems with
 joint damping also depend on MuJoCo's effective-mass scaling. Exact continuum
 convergence is not guaranteed.
