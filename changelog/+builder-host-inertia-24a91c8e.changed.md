@@ -1,1 +1,1 @@
-Speed up adding several shapes to one body in `ModelBuilder` by accumulating mass and inertia with less host overhead.
+Reduce Python overhead when `ModelBuilder` accumulates mass and inertia for multiple shapes on one body. No migration is required.

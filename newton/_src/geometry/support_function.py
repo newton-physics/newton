@@ -135,12 +135,21 @@ class GenericShapeData:
 
 
 @wp.func
-def triangle_smooth_edges(metadata: wp.vec4i, topology: wp.array[int], triangle: int, scale: wp.vec3) -> int:
-    mask = int(0)
-    if metadata[3] & _MESH_COPLANAR_EDGES:
-        mask = topology[metadata[2] + triangle]
-        if scale[0] * scale[1] * scale[2] < 0.0:
-            mask = ((mask & 1) << 2) | (mask & 2) | ((mask & 4) >> 2)
+def triangle_smooth_edges(
+    shape_metadata: wp.array[wp.vec4i], topology: wp.array[int], shape: int, triangle: int, scale: wp.vec3
+) -> int:
+    """Read the triangle's coplanar edge mask when support metadata is available."""
+    if shape >= shape_metadata.shape[0]:
+        return 0
+    metadata = shape_metadata[shape]
+    if (metadata[3] & _MESH_COPLANAR_EDGES) == 0:
+        return 0
+    index = metadata[2] + triangle
+    if index < 0 or index >= topology.shape[0]:
+        return 0
+    mask = topology[index]
+    if scale[0] * scale[1] * scale[2] < 0.0:
+        mask = ((mask & 1) << 2) | (mask & 2) | ((mask & 4) >> 2)
     return mask
 
 

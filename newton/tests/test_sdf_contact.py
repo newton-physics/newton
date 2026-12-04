@@ -978,7 +978,9 @@ class TestSDFContact(unittest.TestCase):
                     body = builder.add_body(xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
                     builder.add_shape_mesh(body, mesh=mesh)
                 model = builder.finalize(device=device)
-                pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+                pipeline = newton.CollisionPipeline(
+                    model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN
+                )
                 state, contacts = model.state(), pipeline.contacts()
                 pipeline.collide(state, contacts)
                 narrow = pipeline.narrow_phase
@@ -1014,7 +1016,9 @@ class TestSDFContact(unittest.TestCase):
                 builder.add_shape_mesh(body, mesh=newton.Mesh(vertices, indices))
                 builder.add_ground_plane()
                 model = builder.finalize(device=device)
-                pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+                pipeline = newton.CollisionPipeline(
+                    model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN
+                )
                 state, contacts = model.state(), pipeline.contacts()
                 pipeline.collide(state, contacts)
                 narrow = pipeline.narrow_phase

@@ -1542,7 +1542,7 @@ def test_model_mesh_properties_track_watertight(test, device):
 
 
 def test_model_mesh_properties_shared_source(test, device):
-    """Verify that shapes sharing one mesh get their properties by shape type, and the shapes between keep theirs."""
+    """Preserve shared surface velocities on collidable meshes and hulls without flagging other shapes."""
     closed_vertices, closed_faces = _make_watertight_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
     open_vertices, open_faces = _make_open_square()
     # The box has no duplicate vertices, so its convex hulls collide against this same mesh object.
@@ -1561,13 +1561,9 @@ def test_model_mesh_properties_shared_source(test, device):
     model = builder.finalize(device=device)
 
     mesh_properties = model._shape_mesh_properties.numpy()
-    test.assertEqual(int(mesh_properties[mesh_first]), MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY)
-    test.assertEqual(int(mesh_properties[hull_first]), MeshProperties.WATERTIGHT)
-    test.assertEqual(int(mesh_properties[sphere]), 0)
-    test.assertEqual(int(mesh_properties[hull_again]), MeshProperties.WATERTIGHT)
-    test.assertEqual(int(mesh_properties[visual_shape]), 0)
-    test.assertEqual(int(mesh_properties[open_shape]), 0)
-    test.assertEqual(int(mesh_properties[mesh_again]), MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY)
+    moving_properties = MeshProperties.WATERTIGHT | MeshProperties.SURFACE_VELOCITY
+    np.testing.assert_array_equal(mesh_properties[[mesh_first, hull_first, hull_again, mesh_again]], moving_properties)
+    np.testing.assert_array_equal(mesh_properties[[sphere, visual_shape, open_shape]], 0)
 
 
 def test_visual_only_mesh_properties_skip_watertight_query(test, device):

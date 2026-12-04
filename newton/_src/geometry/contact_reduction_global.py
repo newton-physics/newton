@@ -3119,7 +3119,7 @@ def mesh_triangle_contacts_to_reducer_kernel(
             X_ws_a = shape_transform[shape_a]
             shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
             shape_data_a.smooth_edges = triangle_smooth_edges(
-                shape_support_data[shape_a], support_neighbors, tri_idx, mesh_scale_a
+                shape_support_data, support_neighbors, shape_a, tri_idx, mesh_scale_a
             )
 
         # Extract shape B data

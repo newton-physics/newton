@@ -2963,7 +2963,7 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
         inds = np.array([0, 1, 2, 0, 2, 3], dtype=np.int32)
         return verts, inds
 
-    def _run_mesh_vs_sphere(self, mesh_scale, sphere_pos, sphere_radius=0.3, gap=0.02):
+    def _run_mesh_vs_sphere(self, mesh_scale, sphere_pos, sphere_radius=0.3, gap=0.02, *, mesh_last=False):
         """Drop a sphere onto a unit quad with the given mesh_scale and return contact count.
 
         Returns a tuple ``(contact_count, normals, penetrations)`` for further validation.
@@ -2989,6 +2989,9 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
                     "cutoff": gap,
                 },
             ]
+
+            if mesh_last:
+                geom_list.reverse()
 
             (
                 geom_types,
@@ -3061,6 +3064,17 @@ class TestMeshNonUniformScaling(_NarrowPhaseSetupMixin, unittest.TestCase):
     def test_uniform_scale_sanity(self):
         """Sanity: uniform mesh scale (1, 1, 1) must produce contacts (regression baseline)."""
         self._assert_sphere_above_quad_contacts((1.0, 1.0, 1.0), (0.0, 0.0), "uniform 1x1x1")
+
+    def test_mesh_shape_index_can_exceed_pair_capacity_without_support_metadata(self):
+        """Produce contacts without support metadata for a mesh beyond the candidate pair capacity."""
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                self.narrow_phase = NarrowPhase(
+                    max_candidate_pairs=1, max_triangle_pairs=2, reduce_contacts=reduce_contacts, device="cpu"
+                )
+                count, normals, _ = self._run_mesh_vs_sphere((1.0, 1.0, 1.0), (0.25, -0.25, 0.25), mesh_last=True)
+                self.assertGreater(count, 0)
+                np.testing.assert_allclose(normals[:, 2], 1.0, atol=1.0e-6)
 
     def test_sphere_on_coplanar_triangle_seam_has_single_contact(self):
         """Merge duplicate triangle contacts for a sphere on a coplanar seam."""
