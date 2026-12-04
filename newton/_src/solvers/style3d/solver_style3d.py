@@ -607,10 +607,10 @@ class SolverStyle3D(SolverBase):
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
 
-        if self.dynamics == SolverStyle3D.Dynamics.NONE:
-            return
         if self.config.iterations < 1:
             raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
+        if self.dynamics == SolverStyle3D.Dynamics.NONE:
+            return
         if self._dof_block_count == 0:
             return
 
