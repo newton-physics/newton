@@ -104,8 +104,10 @@ def _reference_inverse_weights(model: Model, dofs: np.ndarray, free_joints: np.n
             np.diagonal(matrices, axis1=1, axis2=2), axis=1
         )
         result = np.full((len(indices), rhs.shape[2]), np.nan)
-        solved = np.linalg.solve(factors[valid], rhs[valid])
-        result[valid] = np.sum(solved * solved, axis=1)
+        for count in np.unique(counts[valid]):
+            selected = valid & (counts == count)
+            solved = np.linalg.solve(factors[selected], rhs[selected, :, :count])
+            result[selected, :count] = np.sum(solved * solved, axis=1)
         values = result[rows, columns]
         weights[requested] = np.where(np.isfinite(values) & (values > 0), values, np.nan)
     return weights

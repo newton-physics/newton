@@ -694,19 +694,21 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
     def test_damping_finalization_mixed_rank(self):
         template = newton.ModelBuilder()
         template.add_mjcf_native("""<mujoco><worldbody><body>
-            <joint name="j" type="slide" axis="0 1 0"/><joint type="slide" axis="1 0 0"/>
+            <joint name="j" type="slide" axis="0 1 0"/><joint name="k" type="slide" axis="1 0 0"/>
             <geom type="box" size=".1 .2 .3" mass="1"/></body></worldbody>
-            <actuator><position joint="j" kp="20" dampratio=".7"/></actuator></mujoco>""")
+            <actuator><position joint="j" kp="20" dampratio=".7"/>
+                <position joint="k" kp="20" dampratio=".7"/></actuator></mujoco>""")
         builder = newton.ModelBuilder()
-        builder.replicate(template, 2)
+        builder.replicate(template, 3)
         builder.joint_axis[1] = wp.vec3(0, 1, 0)
+        builder.joint_target_kd[5] = 0
         model = builder.finalize()
         kd = model.joint_target_kd.numpy()
-        self.assertEqual(kd[0], 0)
-        self.assertAlmostEqual(kd[2], 2 * 0.7 * np.sqrt(20), places=5)
+        gain = 2 * 0.7 * np.sqrt(20)
+        np.testing.assert_allclose(kd, [0, 0, gain, gain, gain, 0], rtol=1e-6)
         bias = model.mujoco.actuator_biasprm.numpy()[:, 2]
-        self.assertGreater(bias[0], 0)
-        self.assertAlmostEqual(bias[1], -kd[2])
+        np.testing.assert_array_less(0, bias[:2])
+        np.testing.assert_allclose(bias[2:], -kd[2:])
 
     def test_native_custom_attribute_rows(self):
         """Map custom-frequency and option values through repeated imports and composition."""
