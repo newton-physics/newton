@@ -263,7 +263,8 @@ class TestSolverStyle3D(unittest.TestCase):
             mass=0.1,
         )
         model = builder.finalize(device="cpu")
-        solver = newton.solvers.SolverStyle3D(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
+        solver = newton.solvers.SolverStyle3D(model, config=config, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
         style_options = wp.get_module_options(module=style3d_kernels)
         self.assertEqual(style_options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
@@ -272,16 +273,22 @@ class TestSolverStyle3D(unittest.TestCase):
         self.assertEqual(collision_options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
         self.assertEqual(collision_options["deterministic_max_records"], 95)
 
-        default_solver = newton.solvers.SolverStyle3D(model, deterministic=wp.DeterministicMode.NOT_GUARANTEED)
+        default_solver = newton.solvers.SolverStyle3D(
+            model, config=config, deterministic=wp.DeterministicMode.NOT_GUARANTEED
+        )
+        contacts = newton.CollisionPipeline(model).contacts()
+        control = model.control()
+        default_state_in, default_state_out = model.state(), model.state()
+        default_solver.step(default_state_in, default_state_out, control, contacts, 1.0 / 60.0)
         self.assertEqual(wp.get_module_options(module=style3d_kernels)["deterministic_max_records"], 0)
         self.assertEqual(wp.get_module_options(module=collision_kernels)["deterministic_max_records"], 0)
 
-        solver._apply_module_options()
+        state_in, state_out = model.state(), model.state()
+        solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
         self.assertEqual(
             wp.get_module_options(module=style3d_kernels)["deterministic"], wp.DeterministicMode.RUN_TO_RUN
         )
         self.assertEqual(wp.get_module_options(module=collision_kernels)["deterministic_max_records"], 95)
-        default_solver._apply_module_options()
 
     def test_capacity_matches_repeated_vertex_assembly(self):
         """Count self-target slots from repeated stencil positions as the kernels do."""
