@@ -1,1 +1,1 @@
-Apply registered joint custom attributes authored on a USD cable curve, including VBD material parameters, to every rod joint generated from the curve.
+Import registered joint custom attributes from USD cable curves. A welded graph uses the first curve in sorted prim-path order and warns if its members specify different values.

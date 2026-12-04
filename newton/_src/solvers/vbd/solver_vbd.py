@@ -100,13 +100,10 @@ from .rigid_vbd_kernels import (
     init_body_body_contacts_alm,
     init_body_particle_contacts,
     init_rod_rest_bend_twist,
-    prepare_rod_visco_step,
     refresh_body_structural_k,
     refresh_joint_material_params,
-    relax_rod_visco_history,
     reset_particle_body_attachment_state,
     reset_rigid_state,
-    reset_rod_visco_history,
     select_variant_bounding_radius,
     snapshot_body_body_contact_history,
     step_body_body_contact_C0_lambda,
@@ -116,6 +113,11 @@ from .rigid_vbd_kernels import (
     update_duals_joint,
     update_duals_particle_body_attachments,
     update_rod_dahl_state,
+)
+from .rod_relaxation_kernels import (
+    prepare_rod_visco_step,
+    relax_rod_visco_history,
+    reset_rod_visco_history,
     update_rod_visco_history,
 )
 from .tendon_kernels import (
@@ -1099,6 +1101,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Pack relaxation only after canonical rod DOF and material validation in _init_rigid_system.
         relaxation = self._rod_relaxation_values()
         self._enable_rod_visco: bool = relaxation is not None
+        if self._enable_rod_visco:
+            self._set_module_options(options, module=prepare_rod_visco_step.module)
         self._joint_visco = (
             wp.empty(0, dtype=wp.mat44, device=self.device)
             if relaxation is None
@@ -2657,9 +2661,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         - ``visco_*_ke`` sets branch stiffness directly [N·m/rad for bend and twist, N/m for stretch],
           including when the equilibrium stiffness is zero.
 
-        State attributes store per-joint branch viscous deformations ``visco_history``
-        (``wp.mat44d`` rows ``(bend_x, bend_y, twist, axial_extension)`` [dimensionless, dimensionless,
-        rad, m]) and the previous principal twist angle ``visco_twist_reference`` [rad].
+        State stores viscous deformation in ``visco_history[joint][branch, component]`` (``wp.mat44d``).
+        Columns 0 through 3 hold bend x and y [dimensionless], twist [rad], and axial extension [m], respectively.
+        ``visco_twist_reference`` stores the previous principal twist angle [rad] per joint.
         To enable relaxation, set a positive time and stiffness on at least one branch before
         constructing the solver; apply later material edits with
         ``notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``.

@@ -9,13 +9,12 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.vbd.rigid_vbd_kernels import (
-    visco_step_fraction,
+from newton._src.solvers.vbd.rod_relaxation_kernels import (
     visco_step_stiffness,
     visco_update_history,
 )
 from newton.solvers.experimental.coupled import SolverCoupled, SolverCoupledProxy
-from newton.tests._usd_deformable_test_utils import _add_cable_curve, _deformable_stage
+from newton.tests._usd_deformable_test_utils import _add_cable_curve, _bind_deformable_material, _deformable_stage
 from newton.tests.unittest_utils import add_function_test, get_test_devices, requires
 
 _BEND, _TWIST, _AXIAL = slice(0, 2), 2, 3
@@ -160,7 +159,7 @@ def _visco_primitives_kernel(
             deformation = 0.0
             dt = 0.025
         force = p[0] * deformation + visco_step_stiffness(p[0] * p[1], p[2], dt) * (deformation - history)
-        history = visco_update_history(deformation, history, visco_step_fraction(p[2], dt))
+        history = visco_update_history(deformation, history, p[2], dt)
         energy = 0.5 * p[0] * (deformation * deformation + p[1] * (deformation - history) ** 2.0)
         response[material, step] = wp.vec3(force, history, energy)
 
@@ -168,12 +167,18 @@ def _visco_primitives_kernel(
 def test_visco_primitives(test, device):
     """Verify constitutive hold/unload forces, energy decay, and coordinate scaling."""
     parameters = wp.array(
-        [(1000.0, 3.0, 0.4, 1.0), (100.0, 3.0, 0.4, 10.0), (1000.0, 0.0, 0.4, 1.0), (1000.0, 3.0, 0.0, 1.0)],
+        [
+            (1000.0, 3.0, 0.4, 1.0),
+            (100.0, 3.0, 0.4, 10.0),
+            (1000.0, 0.0, 0.4, 1.0),
+            (1000.0, 3.0, 0.0, 1.0),
+            (1000.0, 3.0, 0.0001, 1.0),
+        ],
         dtype=wp.vec4,
         device=device,
     )
-    response = wp.empty((4, 16), dtype=wp.vec3, device=device)
-    wp.launch(_visco_primitives_kernel, dim=4, inputs=[parameters], outputs=[response], device=device)
+    response = wp.empty((len(parameters), 16), dtype=wp.vec3, device=device)
+    wp.launch(_visco_primitives_kernel, dim=len(parameters), inputs=[parameters], outputs=[response], device=device)
     values = response.numpy()
     n = np.arange(1, 9)
     a, b = 0.4 / 0.41, 0.4 / 0.425
@@ -186,6 +191,9 @@ def test_visco_primitives(test, device):
     np.testing.assert_allclose(values[1, :, 0], values[0, :, 0], atol=5.0e-5)
     np.testing.assert_allclose(values[1, :, 1], 10.0 * values[0, :, 1], atol=2.0e-7)
     np.testing.assert_allclose(0.1 * values[1, :, 2], values[0, :, 2], atol=1.0e-6)
+    # The first unloaded step retains a small part of a rapidly relaxing branch's previous strain.
+    expected = values[4, 7, 1] * (0.0001 / (0.0001 + 0.025))
+    np.testing.assert_allclose(values[4, 8, 1], expected, rtol=1.0e-6, atol=0.0)
     for inactive in (2, 3):
         np.testing.assert_allclose(values[inactive, :, 0], np.repeat([20.0, 0.0], 8), atol=1.0e-6)
 
@@ -354,6 +362,42 @@ def test_rod_creep_matches_backward_euler(test, device):
     model, link = _axial_rod(device, gravity=9810.0, parent_body=True, **pure_maxwell)
     u_maxwell = _creep(model, link, newton.solvers.SolverVBD(model, iterations=6), 30, 0.02, load=9.81, **pure_maxwell)
     test.assertGreater(u_maxwell, 2.0 * 9.81 / 4.0e3)
+
+
+def test_rod_relaxation_after_load_reversal(test, device):
+    # A load reversal leaves opposing branch histories. Both step stiffnesses are 128 N/m at release,
+    # so a 1 nm displacement near equilibrium exercises a small but resolvable net force.
+    hold_dt, release_dt, preload = 1 / 512, 27 / 512, 0.125
+    mass = 256.0 * release_dt**2
+    for direction in (1, -1):
+        tau = hold_dt * np.array([0.5, 2.0])[::direction]
+        stiffness = 128.0 * (1.0 + release_dt / tau)
+        model, link = _axial_rod(
+            device, stiffness=0.0, damping=0.0, mass=mass, ratio=0.0, ke=stiffness, tau=tau, gravity=0.0
+        )
+        model.joint_X_p.fill_(wp.transform_identity())
+        solver = newton.solvers.SolverVBD(model, iterations=1)
+        state_0, state_1 = model.state(), model.state()
+        state_0.body_q.fill_(wp.transform((0.0, 0.0, preload), wp.quat_identity()))
+        solver.relax_rod_history(state_0)
+        state_0.body_q.fill_(wp.transform((0.0, 0.0, -preload), wp.quat_identity()))
+        decay = tau / (tau + hold_dt)
+        hold_force = -2.0 * preload * np.sum(stiffness * decay)
+        state_0.body_f.fill_(wp.spatial_vector(0.0, 0.0, hold_force, 0.0, 0.0, 0.0))
+        solver.step(state_0, state_1, None, None, hold_dt)
+        accepted = float(state_1.body_q.numpy()[link, 2])
+        history = state_1.vbd.visco_history.numpy()[0, :2, _AXIAL]
+        np.testing.assert_allclose(history - accepted, (preload - accepted) * decay, rtol=1.0e-9, atol=0.0)
+
+        displacement = 1.0e-9
+        state_1.body_q.fill_(wp.transform((0.0, 0.0, displacement), wp.quat_identity()))
+        state_1.body_qd.zero_()
+        state_1.body_f.zero_()
+        solver.step(state_1, state_0, None, None, release_dt)
+        gains = stiffness * tau / (tau + release_dt)
+        inertial_stiffness = mass / release_dt**2
+        expected = (inertial_stiffness * displacement + np.dot(gains, history)) / (inertial_stiffness + np.sum(gains))
+        np.testing.assert_allclose(state_0.body_q.numpy()[link, 2], expected, rtol=2.0e-6, atol=0.0)
 
 
 def test_relaxation_restarts_from_a_state_copy(test, device):
@@ -720,6 +764,20 @@ def test_twist_relaxation_across_principal_angle_and_bodies(test, device):
         np.testing.assert_allclose(state_1.body_q.numpy()[link], pose[link], atol=2.0e-6)
         np.testing.assert_allclose(state_1.vbd.visco_twist_reference.numpy(), sign * (3.15 - 2 * np.pi), atol=1.0e-6)
 
+    # Returning from two radians to near zero stays in the same twist chart.
+    model.vbd.visco_twist_ke.fill_(_branches(1.0e8))
+    solver = newton.solvers.SolverVBD(model, iterations=8)
+    state_0, state_1 = model.state(), model.state()
+    pose = state_0.body_q.numpy().copy()
+    pose[link, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 2.0))
+    state_0.body_q.assign(pose)
+    solver.step(state_0, state_1, None, None, 0.5)
+    # Inertial torque I * (2 - angle) / dt**2 balances the Maxwell torque K * angle / 2.
+    angle = float(state_1.vbd.visco_twist_reference.numpy()[0])
+    expected = 0.4 * 2.0 / (0.4 + 5.0e7)
+    np.testing.assert_allclose(angle, expected, rtol=2.0e-6, atol=0.0)
+    np.testing.assert_allclose(state_1.vbd.visco_history.numpy()[0, 0, _TWIST], 0.5 * angle, rtol=2.0e-6, atol=0.0)
+
     # Accumulate > pi of elastic twist on a slow branch across multiple turns.
     tau, branch_ke, dt = np.array([4.0, 0.5]), np.array([2.0, 1.0]), 0.05
     model.vbd.visco_tau.fill_(_branches(*tau))
@@ -995,8 +1053,9 @@ def test_usd_cable_curve_authors_relaxation(test, device):
     stage = _deformable_stage()
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     points = [(0.0, 0.0, 1.0), (0.1, 0.0, 1.0), (0.25, 0.0, 1.0), (0.3, 0.0, 1.0)]
-    prim = _add_cable_curve(stage, "/World/Cable", points).GetPrim()
-    _add_cable_curve(stage, "/World/Control", points)
+    radius, youngs, poissons = 0.01, 1.0e6, 0.3
+    prim = _add_cable_curve(stage, "/World/Cable", points, thickness=2.0 * radius).GetPrim()
+    _bind_deformable_material(stage, prim, "/World/Material", youngsModulus=youngs, poissonsRatio=poissons)
     authored = {
         "visco_tau": (3.5, 0.5, 0.0, 0.0),
         "visco_bend_ratio": (9.9, 0.0, 0.0, 0.0),
@@ -1023,7 +1082,9 @@ def test_usd_cable_curve_authors_relaxation(test, device):
     )
     cables = builder.add_usd(stage, return_deformable_results=True)["path_cable_map"]
     bodies, joints = cables["/World/Cable"]
-    control_bodies, control_joints = cables["/World/Control"]
+    control_bodies, control_joints = builder.add_rod(
+        rod=newton.Rod(points, radius=radius, youngs_modulus=youngs, poissons_ratio=poissons)
+    )
     for name, value in authored.items():
         builder.custom_attributes[f"vbd:{name}"].values.update(dict.fromkeys(control_joints, wp.vec4(*value)))
     builder.color()
@@ -1033,19 +1094,20 @@ def test_usd_cable_curve_authors_relaxation(test, device):
         np.testing.assert_allclose(getattr(model.vbd, name).numpy()[joints], [value, value], rtol=1.0e-6)
     np.testing.assert_array_equal(model.test.wildcard.numpy()[joints], 0.0)
 
-    # Give both rods the same bend and axial displacement. A free fall would leave the branches unloaded.
+    # Give both rods the same bend, twist and axial displacement. Free fall alone would leave the branches unloaded.
     solver = newton.solvers.SolverVBD(model, iterations=2)
     state_in, state_out = model.state(), model.state()
     pose = state_in.body_q.numpy()
     children = model.joint_child.numpy()
-    bend = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.1)
+    rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 1.0, 0.0)), 0.1)
     for child in children[[joints[0], control_joints[0]]]:
         pose[child, 0] += 0.01
-        pose[child, 3:] = bend * wp.quat(*pose[child, 3:])
+        pose[child, 3:] = rotation * wp.quat(*pose[child, 3:])
     state_in.body_q.assign(pose)
     solver.step(state_in, state_out, None, None, 0.001)
     history = state_out.vbd.visco_history.numpy()
     test.assertGreater(np.max(np.abs(history[joints, 0, _BEND])), 1.0e-6)
+    test.assertGreater(np.max(np.abs(history[joints, 0, _TWIST])), 1.0e-6)
     test.assertGreater(np.max(np.abs(history[joints, 1, _AXIAL])), 1.0e-7)
     np.testing.assert_allclose(history[joints], history[control_joints], atol=1.0e-7)
     poses = state_out.body_q.numpy()
@@ -1068,6 +1130,12 @@ add_function_test(
     TestVBDRelaxation,
     "test_rod_creep_matches_backward_euler",
     test_rod_creep_matches_backward_euler,
+    devices=devices,
+)
+add_function_test(
+    TestVBDRelaxation,
+    "test_rod_relaxation_after_load_reversal",
+    test_rod_relaxation_after_load_reversal,
     devices=devices,
 )
 add_function_test(

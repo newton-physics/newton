@@ -239,15 +239,16 @@ with ``tau = wp.vec4(0.5, 0.0, 0.0, 0.0)``, use
 Apply the same pattern to the stiffness attribute and omit the model-wide
 ``fill_()`` calls above.
 
-USD cable curves accept the same attributes as ``newton:vbd:visco_*``
-``float4`` tuples such as ``(0.5, 0.0, 0.0, 0.0)``, once the builder has
-registered them as above. A scalar fills all four components. To enable just
-one branch, set its time and stiffness in the same component and leave the
-other components zero. Author ``visco_*_ke`` in N·m/rad for bend and twist, or
-N/m for stretch. The importer does not rescale these values. Curves welded into
-one graph all take the values of the first curve in sorted path order, as for
-the material, also when that curve authors none, and the importer warns when
-the members differ. Author the same values on every welded curve.
+After registering the attributes on the builder, author them as custom
+``newton:vbd:visco_*`` properties on the USD cable curve. Use ``float4``
+tuples such as ``(0.5, 0.0, 0.0, 0.0)``. A scalar fills all four components.
+To enable just one branch, set its time and stiffness in the same component
+and leave the other components zero. Author ``visco_*_ke`` in N·m/rad for bend
+and twist, or N/m for stretch. The importer does not rescale these values.
+Curves welded into one graph all take the values of the first curve in sorted
+path order, as for the material, also when that curve authors none, and the
+importer warns when the members differ. Author the same values on every welded
+curve.
 
 After editing an enabled model, call
 ``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
@@ -262,10 +263,12 @@ For a cable already relaxed in a deformed pose, set the pose and call
 :meth:`~newton.solvers.SolverVBD.relax_rod_history` before stepping. To resume
 the relaxation of a standalone VBD run, restore the full State, including the
 branch history and twist reference, after any
-:meth:`~newton.solvers.SolverVBD.reset`. Dahl hysteresis keeps its history in
-the solver, so a rod that also uses Dahl friction does not resume exactly
-from a State alone. Twist changes
-between sampled poses and within a step must stay below half a turn per joint.
+:meth:`~newton.solvers.SolverVBD.reset`. Each joint and each independent State
+needs its own writable history storage. Allocate States with ``model.state()``
+and copy values with ``state.assign(source)``. Dahl hysteresis keeps its
+history in the solver, so a rod that also uses Dahl friction does not resume
+exactly from a State alone. Twist changes between sampled poses and within a
+step must stay below half a turn per joint.
 The transient branches can track crossings of :math:`\pm\pi`. The equilibrium
 twist spring uses the principal angle.
 
