@@ -1139,7 +1139,7 @@ class TestPADMMSolver(NewtonTestCase):
 
     def test_11b_padmm_stops_linear_solves_of_converged_worlds(self):
         """Run the direct linear solves of a world until it converges, while the other worlds continue."""
-        budget = 40  # the loop is unrolled to the budget, past the convergence of both worlds
+        budget = 40  # the unrolled loop runs past the convergence of both worlds
 
         def builder_fn():
             builder = ModelBuilder()
@@ -1149,37 +1149,25 @@ class TestPADMMSolver(NewtonTestCase):
         for use_acceleration in (False, True):
             with self.subTest(use_acceleration=use_acceleration):
                 test = TestSetup(builder_fn=builder_fn, max_world_contacts=1, device=self.default_device)
-                # The first world converges before the second one
-                configs = [
-                    PADMMSolver.Config(
-                        primal_tolerance=tolerance,
-                        dual_tolerance=tolerance,
-                        max_iterations=budget,
-                        unpenalized_bilateral_rows=False,
-                    )
-                    for tolerance in (1e-3, 0.0)
-                ]
                 test.build()
+                # The first world converges before the second one
+                options = {"max_iterations": budget, "unpenalized_bilateral_rows": False}
+                configs = [PADMMSolver.Config(primal_tolerance=t, dual_tolerance=t, **options) for t in (1e-3, 0.0)]
                 solver = PADMMSolver(
                     model=test.model,
                     problem=test.problem,
                     config=configs,
-                    warmstart=PADMMWarmStartMode.NONE,
                     use_acceleration=use_acceleration,
                     use_graph_conditionals=False,
                 )
 
                 # Count the linear solves that each world takes part in
                 linear_solver = test.problem.delassus.solver
-                solve = linear_solver.solve
                 solves = np.zeros(2, dtype=np.int64)
 
-                def counting_solve(b, x, active_dim=None, solve=solve, solves=solves):
-                    solves[:] += 1 if active_dim is None else active_dim.numpy() > 0
-                    if active_dim is None:
-                        solve(b=b, x=x)
-                    else:
-                        solve(b=b, x=x, active_dim=active_dim)
+                def counting_solve(b, x, active_dim, solve=linear_solver.solve, solves=solves):
+                    solves[:] += active_dim.numpy() > 0
+                    solve(b=b, x=x, active_dim=active_dim)
 
                 linear_solver.solve = counting_solve
                 solver.coldstart()
