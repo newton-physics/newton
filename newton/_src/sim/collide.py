@@ -1249,8 +1249,11 @@ def _count_routed_pairs(
     routed = (mesh_like_mask[shape_a] | mesh_like_mask[shape_b]) & ~(heightfield[shape_a] & heightfield[shape_b])
     routed |= planar_sdf_mask[shape_a] & planar_sdf_mask[shape_b] & ~(box[shape_a] & box[shape_b])
     if hydroelastic:
-        hydro = (model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0
-        routed &= ~(hydro[shape_a] & hydro[shape_b])
+        flags = model.shape_flags.numpy()
+        hydro = (flags & int(ShapeFlags.HYDROELASTIC)) != 0
+        # Rigid-rigid pairs take ordinary contact.
+        rigid = hydro & ((flags & int(ShapeFlags.HYDROELASTIC_RIGID)) != 0)
+        routed &= ~(hydro[shape_a] & hydro[shape_b]) | (rigid[shape_a] & rigid[shape_b])
     shape_a = shape_a[routed].astype(np.int64)
     shape_b = shape_b[routed].astype(np.int64)
     if len(shape_a) == 0:
@@ -2249,6 +2252,9 @@ class CollisionPipeline:
                     f"(required at least {self.shape_pairs_max}, got {narrow_phase.max_candidate_pairs})"
                 )
             self.narrow_phase = narrow_phase
+            if narrow_phase.hydroelastic_sdf is not None:
+                narrow_phase.hydroelastic_sdf._check_rigid_support(model.shape_flags)
+                narrow_phase.hydroelastic_sdf._check_rigid_pairs(model, self.shape_pairs_filtered)
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
         else:
             self.broad_phase_mode = mode_from_broad_phase if mode_from_broad_phase is not None else "explicit"
@@ -2312,6 +2318,15 @@ class CollisionPipeline:
                     hydroelastic_pair_count = _shape_contact_pair_count_for_mask(
                         model, is_hydroelastic, shape_pairs=self.shape_pairs_filtered
                     )
+                # Rigid-rigid pairs take ordinary contact.
+                rigid_mask = is_hydroelastic & ((shape_flags_np & int(ShapeFlags.HYDROELASTIC_RIGID)) != 0)
+                if np.any(rigid_mask):
+                    if self.shape_pairs_filtered is None:
+                        hydroelastic_pair_count -= int(topology.count_pairs(rigid_mask).sum())
+                    else:
+                        hydroelastic_pair_count -= _shape_contact_pair_count_for_mask(
+                            model, rigid_mask, shape_pairs=self.shape_pairs_filtered
+                        )
                 if np.count_nonzero(is_hydroelastic) > 1 and hydroelastic_pair_count:
                     raise NotImplementedError(
                         "Speculative contact generation does not yet support hydroelastic SDF contacts"

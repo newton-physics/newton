@@ -519,6 +519,7 @@ def create_narrow_phase_primitive_kernel(
     sparse_gjk_pairs: bool = False,
     hydroelastic_enabled: bool = False,
     _tetrahedron_separation: bool = False,
+    hydroelastic_rigid: bool = False,
 ):
     """
     Create a kernel for fast analytical collision detection of primitive shapes.
@@ -534,6 +535,9 @@ def create_narrow_phase_primitive_kernel(
         sparse_gjk_pairs: Preserve broad-phase pair indices in the GJK buffer.
         hydroelastic_enabled: Route hydroelastic pairs to the SDF-SDF pipeline.
         _tetrahedron_separation: Reject distant four-vertex hulls using padded local bounds.
+        hydroelastic_rigid: Route pairs of one :attr:`ShapeFlags.HYDROELASTIC_RIGID` shape and one
+            compliant hydroelastic shape to the rigid-compliant buffer as ``(rigid, compliant)``,
+            and rigid-rigid pairs to ordinary contact.
 
     Returns:
         A warp kernel for primitive collision detection
@@ -541,6 +545,8 @@ def create_narrow_phase_primitive_kernel(
     _module = f"narrow_phase_primitive_{writer_func.__name__}_{speculative}_{sparse_gjk_pairs}_{hydroelastic_enabled}"
     if _tetrahedron_separation:
         _module += "_tetrahedra"
+    if hydroelastic_rigid:
+        _module += "_rigid"
 
     @wp.func(module=_module)
     def _check_unit_scale_sdf(
@@ -621,6 +627,9 @@ def create_narrow_phase_primitive_kernel(
         # Output: sdf-sdf hydroelastic collision pairs
         shape_pairs_sdf_sdf: wp.array[wp.vec2i],
         shape_pairs_sdf_sdf_count: wp.array[int],
+        # Output: rigid-compliant hydroelastic pairs, stored as (rigid, compliant)
+        shape_pairs_rigid_hydro: wp.array[wp.vec2i],
+        shape_pairs_rigid_hydro_count: wp.array[int],
         unit_scale_sdf_rescaled: wp.array[wp.int32],
     ):
         """
@@ -663,7 +672,23 @@ def create_narrow_phase_primitive_kernel(
             if wp.static(hydroelastic_enabled):
                 is_hydro_a = (shape_flags[shape_a] & ShapeFlags.HYDROELASTIC) != 0
                 is_hydro_b = (shape_flags[shape_b] & ShapeFlags.HYDROELASTIC) != 0
-                if is_hydro_a and is_hydro_b and shape_pairs_sdf_sdf:
+                is_hydro_pair = is_hydro_a and is_hydro_b
+                if wp.static(hydroelastic_rigid):
+                    if is_hydro_pair:
+                        is_rigid_a = (shape_flags[shape_a] & ShapeFlags.HYDROELASTIC_RIGID) != 0
+                        is_rigid_b = (shape_flags[shape_b] & ShapeFlags.HYDROELASTIC_RIGID) != 0
+                        if is_rigid_a != is_rigid_b:
+                            idx = wp.atomic_add(shape_pairs_rigid_hydro_count, 0, 1)
+                            if idx < shape_pairs_rigid_hydro.shape[0]:
+                                if is_rigid_a:
+                                    shape_pairs_rigid_hydro[idx] = wp.vec2i(shape_a, shape_b)
+                                else:
+                                    shape_pairs_rigid_hydro[idx] = wp.vec2i(shape_b, shape_a)
+                            continue
+                        if is_rigid_a:
+                            # Rigid-rigid pairs take ordinary contact.
+                            is_hydro_pair = False
+                if is_hydro_pair and shape_pairs_sdf_sdf:
                     idx = wp.atomic_add(shape_pairs_sdf_sdf_count, 0, 1)
                     if idx < shape_pairs_sdf_sdf.shape[0]:
                         shape_pairs_sdf_sdf[idx] = wp.vec2i(shape_a, shape_b)
@@ -2947,6 +2972,7 @@ class NarrowPhase:
             sparse_gjk_pairs=self.sparse_gjk_pairs,
             hydroelastic_enabled=hydroelastic_sdf is not None,
             _tetrahedron_separation=self._tetrahedron_separation,
+            hydroelastic_rigid=hydroelastic_sdf is not None and hydroelastic_sdf._has_rigid_shapes,
         )
         # GJK/MPR kernel handles remaining convex-convex pairs. Only models with cooked
         # support data select the accelerated support function; other models
@@ -3104,6 +3130,9 @@ class NarrowPhase:
             n += 3 if has_meshes else 0  # mesh_plane, mesh_plane_vtx, mesh_mesh
             mesh_weight_idx = n if has_meshes and self.reduce_contacts else None
             n += 2 if mesh_weight_idx is not None else 0  # mesh-plane vertices, mesh-mesh edges
+            has_rigid_hydro = hydroelastic_sdf is not None and hydroelastic_sdf._has_rigid_shapes
+            rigid_hydro_idx = n if has_rigid_hydro else None
+            n += 1 if has_rigid_hydro else 0
             c = wp.zeros(n, dtype=wp.int32, device=device)
             self._counter_array = c
 
@@ -3129,6 +3158,17 @@ class NarrowPhase:
                 c[mesh_weight_idx + 1 : mesh_weight_idx + 2] if mesh_weight_idx is not None else None
             )
             self.shape_pairs_mesh_mesh_count = c[mesh_only_idx + 2 : mesh_only_idx + 3] if has_meshes else None
+            self.shape_pairs_rigid_hydro_count = c[rigid_hydro_idx : rigid_hydro_idx + 1] if has_rigid_hydro else None
+            """Number of rigid-compliant hydroelastic pairs routed this pass, shape [1], or None.
+
+            None unless the narrow phase has a hydroelastic stage built for a model with rigid hydroelastic shapes.
+            May exceed the capacity of :attr:`shape_pairs_rigid_hydro`; pairs past it are dropped.
+
+            .. experimental::
+
+                Rigid-versus-compliant hydroelastic contact may change without a
+                formal deprecation cycle.
+            """
 
             # Pair and work buffers
             self.gjk_candidate_pairs = wp.zeros(max_candidate_pairs, dtype=wp.vec2i, device=device)
@@ -3220,6 +3260,21 @@ class NarrowPhase:
             else:
                 # Empty arrays for when hydroelastic is disabled
                 self.shape_pairs_sdf_sdf = None
+            self.shape_pairs_rigid_hydro = (
+                wp.zeros(hydroelastic_sdf._rigid_pair_capacity, dtype=wp.vec2i, device=device)
+                if has_rigid_hydro
+                else None
+            )
+            """Rigid-compliant hydroelastic pairs routed this pass as ``(rigid, compliant)``, or None.
+
+            None unless the narrow phase has a hydroelastic stage built for a model with rigid hydroelastic shapes.
+            Sized by the rigid-compliant candidate pairs of the model the hydroelastic stage was built from.
+
+            .. experimental::
+
+                Rigid-versus-compliant hydroelastic contact may change without a
+                formal deprecation cycle.
+            """
 
         # Fixed thread count for kernel launches
         # Use a reasonable minimum for GPU occupancy (256 blocks = 32K threads)
@@ -3635,6 +3690,9 @@ class NarrowPhase:
     ) -> None:
         if device is None:
             device = self.device if self.device is not None else candidate_pair.device
+        if self.hydroelastic_sdf is not None and not self.hydroelastic_sdf._rigid_support_checked:
+            # Only a directly constructed HydroelasticSDF reaches this; it reads the flags once.
+            self.hydroelastic_sdf._check_rigid_support(shape_flags)
         mesh_recovery = _mesh_recovery or self._empty_mesh_recovery
         if _mesh_recovery is not None:
             shape_count = shape_types.shape[0]
@@ -3735,6 +3793,8 @@ class NarrowPhase:
                 self.shape_pairs_mesh_mesh_count,
                 self.shape_pairs_sdf_sdf,
                 self.shape_pairs_sdf_sdf_count,
+                self.shape_pairs_rigid_hydro,
+                self.shape_pairs_rigid_hydro_count,
                 self._unit_scale_sdf_rescaled,
             ],
             device=device,
@@ -4241,6 +4301,8 @@ class NarrowPhase:
                 self.shape_pairs_sdf_sdf_count,
                 writer_data,
                 hydroelastic_shape_sdf_data_prepared,
+                shape_pairs_rigid_hydro=self.shape_pairs_rigid_hydro,
+                shape_pairs_rigid_hydro_count=self.shape_pairs_rigid_hydro_count,
             )
 
         if main_stream is not None:

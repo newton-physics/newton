@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -587,6 +587,31 @@ def _shape_contact_pairs_for_mask(
         return np.empty((0, 2), dtype=np.int32)
     pairs = pairs.numpy().reshape((-1, 2))
     return pairs[shape_mask[pairs[:, 0]] & shape_mask[pairs[:, 1]]]
+
+
+def _hydroelastic_rigid_mask(model: Model | ModelView, is_hydroelastic: np.ndarray) -> np.ndarray:
+    """Hydroelastic shapes with the :attr:`ShapeFlags.HYDROELASTIC_RIGID` role."""
+    return is_hydroelastic & ((model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC_RIGID)) != 0)
+
+
+def _hydroelastic_pair_kind_mask(
+    model: Model | ModelView,
+    is_hydroelastic: np.ndarray,
+    pairs: np.ndarray,
+    kind: Literal["compliant", "rigid"],
+) -> np.ndarray:
+    """Select ``(N, 2)`` hydroelastic ``pairs`` by route.
+
+    ``"compliant"`` keeps pairs with no rigid shape (the marching-cubes route);
+    ``"rigid"`` keeps pairs of one rigid and one compliant hydroelastic shape.
+    """
+    rigid = _hydroelastic_rigid_mask(model, is_hydroelastic)
+    rigid_a = rigid[pairs[:, 0]]
+    rigid_b = rigid[pairs[:, 1]]
+    if kind == "compliant":
+        return ~(rigid_a | rigid_b)
+    compliant = is_hydroelastic & ~rigid
+    return (rigid_a & compliant[pairs[:, 1]]) | (rigid_b & compliant[pairs[:, 0]])
 
 
 def _shape_contact_pair_count_for_mask(

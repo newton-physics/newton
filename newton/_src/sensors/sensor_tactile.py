@@ -19,10 +19,12 @@ import warp as wp
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_common import check_aabb_overlap
 from ..geometry.flags import ShapeFlags
+from ..geometry.hydroelastic_rigid import face_weight
 from ..geometry.sdf_hydroelastic import cache_shape_texture_sdf_data_kernel
 from ..geometry.sdf_texture import (
     TextureSDFData,
     texture_sample_sdf,
+    texture_sample_sdf_grad,
     texture_sdf_segment_bounds,
     texture_sdf_segment_monotonicity,
 )
@@ -55,6 +57,18 @@ _STACK_SIZE = 32
 # The interval sets work per taxel, not the thinnest feature that is detected.
 _SCAN_STEP = 1.0e-4
 _MAX_INTERVALS = 4096
+
+# Rigid readout: hits examined per ray and counterpart, and the smallest step past a rejected hit [m].
+_RIGID_MAX_HITS = 16
+_RIGID_HIT_STEP = 1.0e-7
+# Float32 ulps of the restart point's coordinate along the ray that the ray also steps past a
+# rejected hit, so the restart point moves even far from the mesh's origin.
+_RIGID_HIT_STEP_ULPS = 4.0
+
+# Rigid readout result codes (internal).
+_RIGID_NONE = 0
+_RIGID_HIT = 1
+_RIGID_EXHAUSTED = 2
 
 _stack_vec = wp.types.vector(length=_STACK_SIZE, dtype=wp.float32)
 
@@ -100,6 +114,67 @@ def _shape_world_transform(
     if body >= 0:
         return wp.transform_multiply(body_q[body], local)
     return local
+
+
+@wp.func
+def _rigid_crossing(
+    mesh: wp.uint64,
+    scale: wp.vec3,
+    frame: wp.transform,
+    sensor_sdf: TextureSDFData,
+    origin: wp.vec3,
+    inward: wp.vec3,
+    max_depth: float,
+) -> wp.vec2:
+    """Find the first admissible outward crossing of a rigid mesh along an inward taxel ray.
+
+    ``frame`` maps the sensor frame to the rigid shape's frame. A hit is
+    accepted where the ray leaves the mesh material (outward normal along the
+    ray), inside the sensor, on a face the force stage weights (its
+    :func:`face_weight`, evaluated with the sensor field's gradient). Entries
+    and rejected faces are stepped past, by at least ``_RIGID_HIT_STEP`` and
+    by a few float32 ulps of the restart point, so the step stays effective
+    far from the mesh's origin. The undeformed point need not lie inside the
+    mesh. After ``_RIGID_MAX_HITS`` rejected hits the ray is exhausted if
+    another hit lies within ``max_depth``.
+
+    Returns:
+        ``(distance [m], code)`` with a ``_RIGID_*`` code.
+    """
+    # The ray is cast in unscaled mesh coordinates; the direction is not
+    # renormalized, so ray parameters stay metric distances.
+    inv_scale = wp.cw_div(wp.vec3(1.0), scale)
+    start = wp.cw_mul(wp.transform_point(frame, origin), inv_scale)
+    direction = wp.cw_mul(wp.transform_vector(frame, inward), inv_scale)
+    rotation = wp.transform_get_rotation(frame)
+    traveled = float(0.0)
+    for _hit in range(wp.static(_RIGID_MAX_HITS)):
+        query = wp.mesh_query_ray(mesh, start + direction * traveled, direction, max_depth - traveled)
+        if not query.result:
+            return wp.vec2(0.0, wp.static(float(_RIGID_NONE)))
+        t = traveled + query.t
+        # Outward face normal, mapped through the inverse-transpose of the scale.
+        normal = wp.quat_rotate_inv(rotation, wp.normalize(wp.cw_mul(query.normal, inv_scale)))
+        phi, grad = texture_sample_sdf_grad(sensor_sdf, origin + inward * t)
+        if t > 0.0 and wp.dot(normal, inward) > 1.0e-6 and phi < -1.0e-8:
+            # The force stage's face rule, with the sensor field's gradient.
+            if face_weight(normal, grad) > 0.0:
+                return wp.vec2(t, wp.static(float(_RIGID_HIT)))
+        # The smallest step that moves the restart point along some axis the ray travels on.
+        hit = start + direction * t
+        reach = float(1.0e30)
+        for axis in range(3):
+            rate = wp.abs(direction[axis])
+            if rate > 1.0e-3 * wp.length(direction):
+                reach = wp.min(reach, wp.abs(hit[axis]) / rate)
+        ulps = wp.static(_RIGID_HIT_STEP_ULPS * float(np.finfo(np.float32).eps)) * reach
+        traveled = t + wp.max(wp.static(_RIGID_HIT_STEP), ulps)
+        if traveled >= max_depth:
+            return wp.vec2(0.0, wp.static(float(_RIGID_NONE)))
+    # The budget is exhausted only if a further crossing exists within range.
+    if wp.mesh_query_ray(mesh, start + direction * traveled, direction, max_depth - traveled).result:
+        return wp.vec2(0.0, wp.static(float(_RIGID_EXHAUSTED)))
+    return wp.vec2(0.0, wp.static(float(_RIGID_NONE)))
 
 
 @functools.cache
@@ -461,12 +536,17 @@ def _counterpart_frames_kernel(
     counterpart_shapes: wp.array2d[wp.int32],
     skin_lower: wp.vec3,
     skin_upper: wp.vec3,
-    sdfs: wp.array[TextureSDFData],
+    shape_lower: wp.array[wp.vec3],
+    shape_upper: wp.array[wp.vec3],
     margin: float,
     out_frames: wp.array2d[wp.transform],
     out_active: wp.array2d[wp.int32],
 ):
-    """Cache sensor-to-counterpart transforms and cull counterparts the skin cannot reach."""
+    """Cache sensor-to-counterpart transforms and cull counterparts the skin cannot reach.
+
+    ``shape_lower`` and ``shape_upper`` bound each counterpart in its frame: the
+    SDF domain of a compliant shape, the scaled mesh of a rigid one.
+    """
     sensor, k = wp.tid()
     counterpart = counterpart_shapes[sensor, k]
     if counterpart < 0:
@@ -491,19 +571,20 @@ def _counterpart_frames_kernel(
         p = wp.transform_point(x, wp.vec3(cx, cy, cz))
         bmin = wp.min(bmin, p)
         bmax = wp.max(bmax, p)
-    sdf = sdfs[counterpart]
-    if check_aabb_overlap(bmin, bmax, 0.0, sdf.sdf_box_lower, sdf.sdf_box_upper, margin):
+    if check_aabb_overlap(bmin, bmax, 0.0, shape_lower[counterpart], shape_upper[counterpart], margin):
         out_active[sensor, k] = 1
     else:
         out_active[sensor, k] = 0
 
 
 @functools.cache
-def _make_tactile_kernel(pressure_func: Any) -> Any:
+def _make_tactile_kernel(pressure_func: Any, read_rigid: bool) -> Any:
     """Specialize the per-taxel kernel on the collision pipeline's pressure law.
 
     Cached per specialization, and each kernel gets its own module, so a second
     sensor compiles nothing and does not invalidate the shared sensor module.
+    Only with ``read_rigid`` does the kernel contain the rigid readout, so
+    sensors without rigid counterparts run the compliant code alone.
     """
     search_crossing = _make_crossing_search(pressure_func)
 
@@ -515,6 +596,9 @@ def _make_tactile_kernel(pressure_func: Any) -> Any:
         outward: wp.array[wp.vec3],
         sensor_shapes: wp.array[wp.int32],
         counterpart_shapes: wp.array2d[wp.int32],
+        counterpart_rigid: wp.array2d[wp.int32],
+        counterpart_mesh: wp.array2d[wp.uint64],
+        shape_scale: wp.array[wp.vec3],
         frames: wp.array2d[wp.transform],
         active: wp.array2d[wp.int32],
         sdfs: wp.array[TextureSDFData],
@@ -544,6 +628,23 @@ def _make_tactile_kernel(pressure_func: Any) -> Any:
             other = counterpart_shapes[s, k]
             if other < 0:
                 continue
+            if wp.static(read_rigid):
+                if counterpart_rigid[s, k] != 0:
+                    if active[s, k] == 0:
+                        continue
+                    x = frames[s, k]
+                    # No overlap gate: past a thin wall the undeformed skin
+                    # point lies outside the object, yet the wall still indents it.
+                    rigid = _rigid_crossing(
+                        counterpart_mesh[s, k], shape_scale[other], x, sensor_sdf, origin, inward, max_depth
+                    )
+                    code = int(rigid[1])
+                    if code == wp.static(_RIGID_HIT):
+                        best = wp.max(best, rigid[0])
+                        status = status | wp.static(_HIT)
+                    elif code == wp.static(_RIGID_EXHAUSTED):
+                        status = status | wp.static(_UNRESOLVED)
+                    continue
             object_sdf = sdfs[other]
             x = frames[s, k]
             if active[s, k] == 0:
@@ -683,10 +784,22 @@ class SensorTactile:
     an elastic skin or shear model, and it does not need contact surfaces from
     the collision pipeline.
 
-    Objects a sensor can read are the hydroelastic shapes with an SDF that form
-    a pair with it that the collision pipeline routes to hydroelastic contact,
-    other sensing shapes included; ``counterpart_shapes`` restricts them. Pairs
+    Objects a sensor can read are the hydroelastic shapes with an SDF, and the
+    rigid hydroelastic meshes, that form a pair with it that the collision
+    pipeline routes to hydroelastic contact, other sensing shapes included; ``counterpart_shapes`` restricts them. Pairs
     whose partner is not hydroelastic are not readable.
+
+    A rigid object (:attr:`~newton.ShapeFlags.HYDROELASTIC_RIGID`) is read by
+    casting the taxel's inward ray from its reference point against the
+    object's mesh, up to ``max_depth``. The reading is the distance to the
+    first crossing where the ray leaves the mesh, inside the undeformed sensor,
+    on a face the rigid contact stage counts. The reference point need not lie
+    inside the object, so a thin wall the undeformed skin has passed through
+    still reads its near face. If 16 crossings are rejected and another lies
+    within ``max_depth``, the object sets :attr:`Status.UNRESOLVED`; a ray with
+    no accepted crossing sets no flag. The ray is not checked to stay inside
+    the sensor before the crossing, and a wall thinner than the float32
+    resolution of its mesh coordinates may not be read.
 
     Every taxel has a :attr:`status` made of :class:`Status` flags. With
     :attr:`Status.HIT` alone a reading is within ``tolerance`` of the true
@@ -696,12 +809,15 @@ class SensorTactile:
     flags; the example below shows two masks.
 
     The ``sensing_shapes`` and ``counterpart_shapes`` parameters accept label patterns; see
-    :ref:`label-matching`. Sensor and object shapes need texture SDFs, the
-    hydroelastic flag and zero ``margin``, and the collision pipeline must have
-    a hydroelastic stage. The model's shapes, SDFs, contact pairs and the
+    :ref:`label-matching`. Sensor and object shapes need the hydroelastic flag
+    and zero ``margin``; sensors and compliant objects also need texture SDFs,
+    and sensors cannot be rigid. The collision pipeline must have a
+    hydroelastic stage. The model's shapes, SDFs, contact pairs and the
     pipeline's pressure law are captured at construction; rebuild the sensor if
     they change. Poses and pressure-law material arrays are read live and are
     not checked: non-finite poses or SDF values give undefined readings.
+    A rigid shape's scale is also fixed at construction: rebuild the pipeline
+    and the sensor after changing it.
 
     Example:
 
@@ -734,7 +850,7 @@ class SensorTactile:
         """No contact; the deformation is a valid zero."""
 
         HIT = _HIT
-        """A pressure balance was resolved for at least one object."""
+        """A pressure balance, or a rigid object's crossing, was resolved for at least one object."""
 
         NO_REFERENCE = _NO_REFERENCE
         """The taxel has no reference point. Fixed at construction; the reading is zero."""
@@ -743,7 +859,8 @@ class SensorTactile:
         """The pressure balance could not be isolated to ``tolerance``; the reading is a lower bound.
 
         This includes overlaps smaller than the reference projection error,
-        about ``tolerance / 10``.
+        about ``tolerance / 10``. For a rigid object it means the ray ran out
+        of crossings to examine.
         """
 
         GEOMETRIC_MISS = _GEOMETRIC_MISS
@@ -819,6 +936,8 @@ class SensorTactile:
                 restricting the objects a sensor can read.
             max_depth: Maximum inward search distance [m]. Defaults to the largest
                 sensor SDF domain diagonal, so a search ends by leaving the sensor.
+                It also bounds the ray cast against rigid objects; with rigid
+                objects, set it to the sensor's physical range.
             tolerance: Accuracy of resolved readings [m]. With :attr:`Status.HIT`
                 alone, a reading lies within ``tolerance`` of the true deformation.
             reference_search: Distance [m] each taxel point is searched, along its
@@ -979,6 +1098,30 @@ class SensorTactile:
 
         self._sensing_shapes = wp.array(self.sensing_indices, dtype=wp.int32, device=self._device)
         self._counterpart_shapes = wp.array(self._counterpart_table, dtype=wp.int32, device=self._device)
+        # Rigid counterparts are read from their mesh and culled by its scaled bounds.
+        flags = model.shape_flags.numpy()
+        shape_rigid = (flags & int(ShapeFlags.HYDROELASTIC_RIGID)) != 0
+        counterparts = self._counterpart_table
+        has_counterpart = counterparts >= 0
+        rigid = np.where(has_counterpart, shape_rigid[np.maximum(counterparts, 0)], False)
+        mesh_ptr = model.shape_source_ptr.numpy()
+        # Per counterpart slot: 1 for a rigid mesh, and its Warp mesh id (0 for compliant counterparts).
+        self._counterpart_rigid = wp.array(rigid.astype(np.int32), dtype=wp.int32, device=self._device)
+        self._counterpart_mesh = wp.array(
+            np.where(rigid, mesh_ptr[np.maximum(counterparts, 0)], 0).astype(np.uint64),
+            dtype=wp.uint64,
+            device=self._device,
+        )
+        scales = model.shape_scale.numpy()
+        box_lower = box_lower.copy()
+        box_upper = box_upper.copy()
+        for shape in np.unique(counterparts[rigid]):
+            mesh = model.shape_source[shape]
+            scaled = np.asarray(mesh.vertices, dtype=np.float64) * scales[shape]
+            box_lower[shape] = scaled.min(axis=0)
+            box_upper[shape] = scaled.max(axis=0)
+        self._shape_lower = wp.array(box_lower, dtype=wp.vec3, device=self._device)
+        self._shape_upper = wp.array(box_upper, dtype=wp.vec3, device=self._device)
         max_counterparts = self._counterpart_table.shape[1]
         self._frames = wp.zeros((self.sensor_count, max_counterparts), dtype=wp.transform, device=self._device)
         self._active = wp.zeros((self.sensor_count, max_counterparts), dtype=wp.int32, device=self._device)
@@ -986,7 +1129,7 @@ class SensorTactile:
         self.status = wp.zeros((self.sensor_count, self.taxel_count), dtype=wp.int32, device=self._device)
 
         self._pressure_data = hydro.pressure_data
-        self._kernel = _make_tactile_kernel(hydro.pressure_func)
+        self._kernel = _make_tactile_kernel(hydro.pressure_func, bool(rigid.any()))
 
         if self._verbose:
             logger.info(
@@ -1026,7 +1169,8 @@ class SensorTactile:
         # Each pair read from both ends: (sensor, partner).
         sensor = np.concatenate([pairs[:, 0], pairs[:, 1]])
         other = np.concatenate([pairs[:, 1], pairs[:, 0]])
-        keep = is_sensor[sensor] & is_hydro[other] & (sdf_index[other] >= 0)
+        is_rigid = is_hydro & ((flags & int(ShapeFlags.HYDROELASTIC_RIGID)) != 0)
+        keep = is_sensor[sensor] & is_hydro[other] & ((sdf_index[other] >= 0) | is_rigid[other])
         if not explicit:
             # An explicit pair list may pair worlds on purpose; otherwise one side is global or both share a world.
             keep &= (world[other] == -1) | (world[sensor] == -1) | (world[other] == world[sensor])
@@ -1060,10 +1204,21 @@ class SensorTactile:
             raise ValueError("Sensor shape index is out of range")
         flags = model.shape_flags.numpy()
         sdf_index = model._shape_sdf_index.numpy()
+        is_rigid = (flags & int(ShapeFlags.HYDROELASTIC_RIGID)) != 0
+        rigid_sensors = [int(s) for s in self.sensing_indices if is_rigid[s]]
+        if rigid_sensors:
+            raise ValueError(
+                f"Sensing shapes {rigid_sensors} are rigid hydroelastic shapes; a rigid shape can only be "
+                "read as a counterpart, sensing shapes must be compliant shapes with a texture SDF"
+            )
+        # Rigid objects are read by ray casting their mesh and need no SDF.
+        mesh_ptr = model.shape_source_ptr.numpy()
         required = int(ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES)
-        bad = [int(s) for s in used if (int(flags[s]) & required) != required]
+        bad = [int(s) for s in used if (int(flags[s]) & required) != required or (is_rigid[s] and mesh_ptr[s] == 0)]
         if bad:
-            raise ValueError(f"Shapes {bad} must be collidable and hydroelastic")
+            raise ValueError(
+                f"Shapes {bad} must be collidable and hydroelastic, and rigid hydroelastic shapes need a mesh"
+            )
         # The reference surface and overlap gate use the raw SDF zero set; a
         # nonzero margin shifts the pipeline's pressure interface away from it.
         margins = model.shape_margin.numpy()[used]
@@ -1072,6 +1227,8 @@ class SensorTactile:
         # HydroelasticSDF already rejects a missing texture SDF and an unbaked non-unit scale.
         descriptors = model._texture_sdf_data.numpy()
         for shape in used:
+            if is_rigid[shape]:
+                continue  # Rays are cast in unscaled mesh coordinates.
             sdf = descriptors[sdf_index[shape]]
             lower, upper = np.asarray(sdf["sdf_box_lower"]), np.asarray(sdf["sdf_box_upper"])
             if not (np.isfinite(lower).all() and np.isfinite(upper).all() and np.all(lower < upper)):
@@ -1097,7 +1254,8 @@ class SensorTactile:
                 self._counterpart_shapes,
                 self._skin_lower,
                 self._skin_upper,
-                self._shape_sdf,
+                self._shape_lower,
+                self._shape_upper,
                 self.max_depth,
             ],
             outputs=[self._frames, self._active],
@@ -1113,6 +1271,9 @@ class SensorTactile:
                 self._normals,
                 self._sensing_shapes,
                 self._counterpart_shapes,
+                self._counterpart_rigid,
+                self._counterpart_mesh,
+                model.shape_scale,
                 self._frames,
                 self._active,
                 self._shape_sdf,

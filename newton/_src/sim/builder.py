@@ -71,6 +71,7 @@ from ..geometry import (
 )
 from ..geometry.deformable_visual import DeformableVisualMesh, _DeformableVisualSkinBatches
 from ..geometry.flags import MeshProperties
+from ..geometry.hydroelastic_rigid import check_rigid_scale, validate_rigid_mesh
 from ..geometry.inertia import (
     _INERTIA_ABS_ADJUSTMENT,
     _INERTIA_ABS_FLOOR,
@@ -1425,6 +1426,17 @@ class ModelBuilder:
             Hydroelastic collision handling only works with volumetric shapes and in particular will not work for shapes like flat meshes or cloth.
             This flag will be automatically set to False for planes and heightfields in :meth:`ModelBuilder.add_shape`.
         """
+        hydroelastic_rigid: bool = False
+        """Whether this hydroelastic mesh is rigid rather than compliant. Defaults to False.
+
+        A rigid mesh contributes only its surface to contacts with compliant hydroelastic shapes; it needs no
+        :attr:`~newton.Mesh.sdf` and :attr:`kh` is ignored for it. Requires :attr:`is_hydroelastic` and a closed
+        mesh whose connected components are wound outward. The shape's scale may mirror the mesh.
+
+        .. experimental::
+
+            Rigid-versus-compliant hydroelastic contact may change without a formal deprecation cycle.
+        """
         kh: float = 1.0e10
         """Hydroelastic contact stiffness coefficient [N/m^3].
 
@@ -1561,6 +1573,10 @@ class ModelBuilder:
                         f"sdf_max_resolution must be divisible by 8 (got {self.sdf_max_resolution}). "
                         "This is required because SDF volumes are allocated in 8x8x8 tiles."
                     )
+            if self.hydroelastic_rigid and not self.is_hydroelastic:
+                raise ValueError("hydroelastic_rigid requires is_hydroelastic=True.")
+            if self.hydroelastic_rigid and shape_type is not None and shape_type != GeoType.MESH:
+                raise ValueError("hydroelastic_rigid is only supported for mesh shapes.")
             hydroelastic_supported = shape_type not in (GeoType.PLANE, GeoType.HFIELD)
             hydroelastic_requires_configured_sdf = shape_type in (
                 GeoType.SPHERE,
@@ -1631,6 +1647,7 @@ class ModelBuilder:
             shape_flags |= ShapeFlags.COLLIDE_PARTICLES if self.has_particle_collision else 0
             shape_flags |= ShapeFlags.SITE if self.is_site else 0
             shape_flags |= ShapeFlags.HYDROELASTIC if self.is_hydroelastic else 0
+            shape_flags |= ShapeFlags.HYDROELASTIC_RIGID if self.hydroelastic_rigid else 0
             return shape_flags
 
         @flags.setter
@@ -1639,6 +1656,7 @@ class ModelBuilder:
 
             self.is_visible = bool(value & ShapeFlags.VISIBLE)
             self.is_hydroelastic = bool(value & ShapeFlags.HYDROELASTIC)
+            self.hydroelastic_rigid = bool(value & ShapeFlags.HYDROELASTIC_RIGID)
 
             # Check if SITE flag is being set
             is_site_flag = bool(value & ShapeFlags.SITE)
@@ -10329,7 +10347,15 @@ class ModelBuilder:
                     "Mesh-backed shapes do not use cfg.sdf_* for SDF generation. "
                     "Build and attach an SDF on the mesh via mesh.build_sdf()."
                 )
-            if cfg.is_hydroelastic and (src is None or getattr(src, "sdf", None) is None):
+            if cfg.hydroelastic_rigid:
+                if src is None:
+                    raise ValueError("hydroelastic_rigid requires a mesh source.")
+                validate_rigid_mesh(src.vertices, src.indices, label or f"shape_{self.shape_count}")
+            if (
+                cfg.is_hydroelastic
+                and not cfg.hydroelastic_rigid
+                and (src is None or getattr(src, "sdf", None) is None)
+            ):
                 raise ValueError(
                     "Hydroelastic mesh-backed shapes require mesh.sdf. "
                     "Call mesh.build_sdf() before adding a mesh-backed hydroelastic shape."
@@ -10385,6 +10411,9 @@ class ModelBuilder:
                     f"Heightfield shape requires non-negative scale; got {tuple(float(s) for s in scale)}. "
                     "Mirroring of heightfields is not yet supported."
                 )
+        if cfg.hydroelastic_rigid:
+            # A mirroring scale is supported; a zero component would collapse the closed surface.
+            check_rigid_scale(scale, label or f"shape_{self.shape_count}")
 
         if cfg.is_site:
             cfg._validate_site(label or f"shape_{self.shape_count}")
