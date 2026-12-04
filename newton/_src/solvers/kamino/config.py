@@ -325,8 +325,7 @@ class ConstraintStabilizationConfig(ConfigBase):
     the two shape materials. Compliance is added only to the normal row as
     ``1 / (dt * (k * position_dt + c))``, where ``position_dt`` is ``dt`` for
     Euler and ``dt / 2`` for Moreau's remaining pose update. Moreau evaluates the
-    violation at the midpoint and requires the internal collision detector or a
-    solver-owned collision pipeline.
+    violation at the midpoint and requires a solver-owned collision pipeline.
     Non-positive or infinite stiffness retains hard contact.
     Compliant contacts obtain their bounce from the spring-damper and ignore
     material restitution. Tangential rows retain the existing Coulomb law.
@@ -504,8 +503,9 @@ class ConstrainedDynamicsConfig(ConfigBase):
     :attr:`ConstraintStabilizationConfig.delta`, that cannot close their gap within the step.
 
     A contact is kept if its gap beyond :attr:`ConstraintStabilizationConfig.delta` is at most
-    ``dt * (2 * v_a + 1 m/s)``, where ``v_a`` is the normal approach velocity of its points at the start
-    of the step. The others would carry no impulse, but their large gap-closing velocity can prevent
+    ``dt * (2 * v_a + 1 m/s)``, where ``v_a`` is the normal approach velocity of its points at the poses
+    where it was detected, i.e. the start poses, or the midpoint poses with the ``"moreau"`` integrator.
+    The others would carry no impulse, but their large gap-closing velocity can prevent
     PADMM from converging. To ignore all speculative contacts instead, set the contact gap of the shapes
     to zero.
 
@@ -1584,9 +1584,8 @@ class LOXSolverConfig:
     [N/m] become implicit spring-dampers with the damping ``d`` [N s/m] of
     :attr:`~newton.Contacts.rigid_contact_damping`: they add ``1 / (dt (k dt + d))``
     to their normal contact operator, recover the fraction ``k dt / (k dt + d)`` of
-    their penetration per step, and ignore restitution. Other contacts, and contacts
-    detected by Kamino's own collision pipelines, remain hard. :class:`~newton.CollisionPipeline`
-    provides per-contact stiffness only for hydroelastic contacts.
+    their penetration per step, and ignore restitution. Other contacts remain hard.
+    :class:`~newton.CollisionPipeline` provides per-contact stiffness only for hydroelastic contacts.
     This option requires the LOX backend. For PADMM and SCC, use
     ``constraints.contact_compliance``, which also falls back to shape materials.
     """
@@ -1642,7 +1641,7 @@ class LOXSolverConfig:
         regardless of the shapes' friction modes.
 
     Uses shape ``mu_torsional`` and ``mu_rolling`` coefficients [m], mixed between the two
-    shapes like the sliding friction for Newton contacts, and averaged for Kamino's unified pipeline.
+    shapes like the sliding friction.
     All friction components share one elliptic friction budget. Zero angular coefficients
     retain the 3D path.
     """

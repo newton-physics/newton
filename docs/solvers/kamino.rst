@@ -444,9 +444,8 @@ friction, which follows the shapes' friction modes.
   ``1 / (dt (k dt + d))`` to the normal contact operator and recover the fraction
   ``k dt / (k dt + d)`` of existing penetration per step. Their bounce comes from
   the spring-damper, so they ignore restitution. Contacts without a positive
-  stiffness, and contacts detected by Kamino's own collision pipelines, remain
-  hard. :class:`newton.CollisionPipeline` provides per-contact stiffness only for
-  hydroelastic contacts.
+  stiffness remain hard. :class:`newton.CollisionPipeline` provides per-contact
+  stiffness only for hydroelastic contacts.
 * ``contact_implicit_restitution=True`` decides the restitution of speculative
   impacts inside each local contact update, from its current reaction-free normal
   velocity, which better preserves energy in speculative impacts. Restitution

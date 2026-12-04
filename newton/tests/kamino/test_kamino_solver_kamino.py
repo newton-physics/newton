@@ -1023,10 +1023,33 @@ class TestSolverKaminoOwnedPipeline(NewtonTestCase):
         actual = observables.contact_f.numpy()
         self.assertGreater(np.linalg.norm(actual[0][3:]), 0.1)
 
-        # Re-export from the input poses
-        expected = wp.zeros_like(observables.contact_f)
-        solver._populate_contact_observables(contacts, state_in, expected)
-        np.testing.assert_allclose(actual, expected.numpy(), atol=1e-5)
+        # Detect independently at the midpoint poses
+        state_mid = model.state()
+        wp.copy(state_mid.body_q, solver._pipeline_detector._state.body_q)
+        self.assertFalse(np.allclose(state_mid.body_q.numpy(), state_in.body_q.numpy(), atol=1e-3))
+        pipeline = newton.CollisionPipeline(model)
+        contacts_mid = pipeline.contacts()
+        pipeline.collide(state_mid, contacts_mid)
+        self.assertEqual(int(contacts_mid.rigid_contact_count.numpy()[0]), 1)
+
+        # Compare the world-space witnesses of the exported and midpoint contacts
+        def world_witnesses(contacts, body_q):
+            shape_body = model.shape_body.numpy()
+            points = []
+            for shape, point in (
+                (contacts.rigid_contact_shape0, contacts.rigid_contact_point0),
+                (contacts.rigid_contact_shape1, contacts.rigid_contact_point1),
+            ):
+                q = body_q[shape_body[int(shape.numpy()[0])]]
+                pose = wp.transform(wp.vec3(*q[:3]), wp.quat(*q[3:]))
+                points.append(np.array(wp.transform_point(pose, wp.vec3(*point.numpy()[0]))))
+            return np.array(points)
+
+        np.testing.assert_allclose(
+            world_witnesses(contacts, state_in.body_q.numpy()),
+            world_witnesses(contacts_mid, state_mid.body_q.numpy()),
+            atol=1e-6,
+        )
 
     def test_failed_midpoint_detection_preserves_input_poses(self):
         """Restore the input body-frame poses when the owned pipeline raises during a Moreau-Jean step."""
