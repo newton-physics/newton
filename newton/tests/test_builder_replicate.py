@@ -12,7 +12,7 @@ import warp as wp
 from newton import Axis, Mesh, Model, ModelBuilder, NewtonDeprecationWarning, NewtonWarning, Rod
 from newton._src.geometry.contact_reduction import NUM_VOXEL_DEPTH_SLOTS, compute_voxel_resolution_from_aabb
 from newton._src.sim.builder import _ARRAY_BACKED_ATTRIBUTE_DTYPES, _materialize_array_backed_list
-from newton.actuators import BatteryConstantResistance, DriveOutputSpace, DrivePD, MotorDC
+from newton.actuators import DriveOutputSpace, DrivePD, MotorDC, PowerSupplyDCSource
 from newton.tests.unittest_utils import HOST_TRANSFORMS_BIT_EXACT, add_function_test, get_test_devices
 from newton.utils import compute_world_offsets
 
@@ -207,7 +207,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         self.assertEqual(set(expected._actuator_entries), set(actual._actuator_entries))
         for key, expected_entry in expected._actuator_entries.items():
             actual_entry = actual._actuator_entries[key]
-            for field in ("indices", "pos_indices", "drive_args", "input_processor_args", "clamping_args"):
+            for field in ("indices", "pos_indices", "drive_args", "command_interface_args", "clamping_args"):
                 self.assertEqual(getattr(expected_entry, field), getattr(actual_entry, field))
 
     def test_finalize_shape_arrays_mixed_geometries_and_empty(self):
@@ -681,6 +681,70 @@ class TestModelBuilderReplicate(unittest.TestCase):
 
         with mock.patch.object(builder, "add_world", side_effect=AssertionError("unexpected scalar merge")):
             builder.replicate(source, 2)
+
+    def test_world_parent_filters_across_copies(self):
+        """Filter a copied root against existing static shapes and vice versa, without restoring edited pairs."""
+        # Copied fixed roots should avoid existing planes but still collide with their own explicitly unfiltered plane.
+        source = ModelBuilder()
+        root = source.add_link()
+        source.add_joint_fixed(-1, root)
+        source.add_shape_sphere(root, radius=0.1)
+        source.add_ground_plane()
+        source.shape_collision_filter_pairs.clear()  # Keep this copy's own root and plane colliding.
+
+        for separate in (True, False):
+            with self.subTest(separate=separate):
+                scene = ModelBuilder()
+                scene.add_ground_plane()
+                scene.replicate(source, 2, separate_worlds=separate)
+                expected = [(0, 1), (0, 3)]
+                if not separate:
+                    expected += [(2, 3), (1, 4)]  # Each root also filters the *other* copy's plane.
+                pairs = scene.shape_collision_filter_pairs
+                self.assertCountEqual(pairs, expected)
+                contacts = [(1, 2), (3, 4)] if separate else [(1, 2), (1, 3), (3, 4)]
+                self.assertCountEqual(map(tuple, scene.finalize(device="cpu").shape_contact_pairs.numpy()), contacts)
+
+                # A copied plane in the global scope sees both existing roots.
+                floor = ModelBuilder()
+                floor.add_ground_plane()
+                scene.add_builder(floor)
+                self.assertCountEqual(pairs, [*expected, (1, 5), (3, 5)])
+                late = ModelBuilder()
+                late.replicate(source, 2, separate_worlds=separate)
+                # Copy into compact storage before reading the public pair list, unlike `scene` above.
+                self.assertNotIsInstance(late._shape_collision_filter_pairs, list)
+                late.add_builder(floor)
+                late.add_ground_plane()
+                self.assertCountEqual(
+                    map(tuple, late.finalize(device="cpu").shape_contact_pairs.numpy()),
+                    [(a - 1, b - 1) for a, b in contacts],
+                )
+
+    def test_flatten_world_parent_filters(self):
+        """Add newly applicable exclusions when a multi-world source is copied into a single world."""
+        # Copying into one world should filter the root against the plane that was in a different source world.
+        source = ModelBuilder()
+        source.begin_world()
+        source.add_ground_plane()
+        source.end_world()
+        source.begin_world()
+        root = source.add_link()
+        source.add_joint_revolute(-1, root, collision_filter_parent=True)
+        source.add_shape_sphere(root, radius=0.1)
+        source.add_shape_sphere(root, radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_filter_parent=False))
+        source.end_world()
+        self.assertEqual(source.shape_collision_filter_pairs, [])
+        for authored in ([[1, 2]], [[1, 2], [1, 0]]):
+            with self.subTest(authored=authored):
+                source.shape_collision_filter_pairs = authored
+                scene = ModelBuilder()
+                scene.add_world(source)
+                scene.replicate(source, 2)
+                expected = [(a + start, b + start) for start in (0, 3, 6) for a, b in ((0, 1), (1, 2))]
+                self.assertCountEqual([tuple(sorted(p)) for p in scene.shape_collision_filter_pairs], expected)
+                model = scene.finalize(device="cpu")
+                self.assertCountEqual(map(tuple, model.shape_contact_pairs.numpy()), [(0, 2), (3, 5), (6, 8)])
 
     def test_replicated_worlds_cache_contact_pairs_without_filters(self):
         """Reuse one contact-pair template when replicated worlds have no filters."""
@@ -1324,28 +1388,23 @@ class TestModelBuilderReplicate(unittest.TestCase):
                 scalar_dtype = getattr(warp_dtype, "_wp_scalar_type_", warp_dtype)
                 self.assertIsNotNone(wp.dtype_to_numpy(scalar_dtype))
 
-    def test_battery_after_builder_without_batteries(self):
-        """Batteries work after merging a builder whose actuators predate any battery."""
+    def test_power_supply_after_builder_without_power_supplies(self):
+        """Power supplies work after merging a builder whose actuators predate any power supply."""
 
-        def robot(with_battery: bool) -> ModelBuilder:
+        def robot(with_power_supply: bool) -> ModelBuilder:
             builder = ModelBuilder()
             link = builder.add_link()
             joint = builder.add_joint_revolute(parent=-1, child=link, axis=Axis.Z)
             builder.add_articulation([joint])
             dof = builder.joint_qd_start[joint]
-            if with_battery:
+            if with_power_supply:
                 actuator = builder.add_actuator(
                     DrivePD,
                     output_space=DriveOutputSpace.DUTY,
                     index=dof,
-                    motor=(
-                        MotorDC,
-                        {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "supply_from_battery": True},
-                    ),
+                    motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "use_power_supply": True}),
                 )
-                builder.add_battery(
-                    BatteryConstantResistance, [actuator], nominal_voltage=12.0, resistance=0.5, min_voltage=9.0
-                )
+                builder.add_power_supply(PowerSupplyDCSource, [actuator], nominal_voltage=12.0, resistance=0.5)
             else:
                 builder.add_actuator(DrivePD, index=dof, kp=1.0)
             return builder
@@ -1356,10 +1415,10 @@ class TestModelBuilderReplicate(unittest.TestCase):
         builder.add_world(robot(True))
         model = builder.finalize()
 
-        (batteries,) = model.batteries
-        np.testing.assert_array_equal(batteries.actuators.numpy(), [1, 2])
-        np.testing.assert_array_equal(batteries.actuator_start.numpy(), [0, 1, 2])
-        np.testing.assert_array_equal(batteries.world.numpy(), [1, 2])
+        (supplies,) = model.power_supplies
+        np.testing.assert_array_equal(supplies.loads.numpy(), [1, 2])
+        np.testing.assert_array_equal(supplies.load_start.numpy(), [0, 1, 2])
+        np.testing.assert_array_equal(supplies.world.numpy(), [1, 2])
 
 
 @wp.kernel

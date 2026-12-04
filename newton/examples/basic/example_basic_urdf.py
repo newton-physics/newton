@@ -87,11 +87,11 @@ class Example:
 
         # use "scene" for the entire set of worlds
         scene = newton.ModelBuilder()
+        scene.add_ground_plane(cfg=quadruped.default_shape_cfg)
 
         # use the builder.replicate() function to create N copies of the world
         scene.replicate(quadruped, self.world_count)
 
-        scene.add_ground_plane(cfg=quadruped.default_shape_cfg)
         if self.solver_type == "vbd":
             scene.color()
 

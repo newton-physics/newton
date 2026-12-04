@@ -35,8 +35,9 @@ int32 = wp.int32
 vec3f = wp.vec3f
 
 _FUSED_INEQUALITY_BLOCK = -2
-# Diagonal floor added to the unit-scaled bilateral block. Smaller floors reduce
-# the equality residual, but closed-loop robots lose contact below this.
+# Diagonal floor added to the unit-scaled bilateral block, except on the kinematic
+# rows covered by the redundancy detection. Smaller floors reduce the equality
+# residual, but closed-loop robots lose contact below this without the detection.
 BILATERAL_DIAGONAL_FLOOR = 7.0e-7
 
 # Extra diagonal shift for bilateral blocks whose factorization fails. Float32
@@ -44,6 +45,22 @@ BILATERAL_DIAGONAL_FLOOR = 7.0e-7
 BILATERAL_FAILED_PIVOT_SHIFT = 1.0e-5
 
 _FUSED_BILATERAL_BLOCK = -3
+
+
+@wp.func
+def bilateral_diagonal_shift(
+    wid: int32, row: int32, kinematic_cts_offset: wp.array[int32], shifts: wp.array2d[float32]
+) -> float32:
+    """Return the diagonal shift of a bilateral row of the unit-scaled block.
+
+    The kinematic rows covered by ``shifts`` get one if dropped as redundant, else zero. Other rows get the floor.
+    """
+    i = row - kinematic_cts_offset[wid]
+    if i >= 0 and i < shifts.shape[1]:
+        if shifts[wid, i] > float32(0.0):
+            return float32(1.0)
+        return float32(0.0)
+    return float32(BILATERAL_DIAGONAL_FLOOR)
 
 
 @wp.func
@@ -123,6 +140,8 @@ def _copy_bilateral_block(
     problem_D_storage: wp.array2d[float32],
     bilateral_ld: wp.array[int32],
     bilateral_vio: wp.array[int32],
+    kinematic_cts_offset: wp.array[int32],
+    redundant_shifts: wp.array2d[float32],
     # Outputs:
     bilateral_D_storage: wp.array2d[float32],
     bilateral_P: wp.array[float32],
@@ -152,7 +171,7 @@ def _copy_bilateral_block(
 
     val = p_row * problem_D[ncts * row + col] * p_col
     if row == col:
-        val += float32(BILATERAL_DIAGONAL_FLOOR)
+        val += bilateral_diagonal_shift(wid, row, kinematic_cts_offset, redundant_shifts)
         bilateral_P[bvio + row] = p_row
     bilateral_D[bilateral_ld[wid] * row + col] = val
 

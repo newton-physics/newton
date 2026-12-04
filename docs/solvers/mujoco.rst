@@ -96,7 +96,7 @@ contact-conversion kernels use the requested mode.
 Downstream callers must account for the following boundaries:
 
 * With ``use_mujoco_contacts=False``, also construct
-  ``newton.CollisionPipeline(model, deterministic=True)`` and pass its contacts
+  ``newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)`` and pass its contacts
   to the solver. The solver flag does not configure collision generation.
 * Keep the device, backend/Warp versions, world count/order, solver settings,
   initial state, and control sequence fixed when testing repeatability.
@@ -1502,10 +1502,7 @@ is the body of
 :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`
 itself.
 See :doc:`/concepts/custom_attributes` for how Newton's
-custom-attribute system works in general. Source body and shape provenance
-is also recorded in ``model.mujoco.body_label`` and ``model.mujoco.shape_label``
-(unsanitized MJCF ``name`` attributes for bodies, geoms, and sites, or ``""``
-when unnamed; USD prim paths for USD imports).
+custom-attribute system works in general.
 
 **Direct mapping to Newton built-ins.** Some MuJoCo-specific
 attributes are mapped onto Newton's built-in properties during import

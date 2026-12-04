@@ -35,8 +35,8 @@ def _build_g1(world_count: int) -> tuple[newton.Model, int]:
         g1.joint_target_kd[i] = 0.0
         g1.joint_target_mode[i] = int(newton.JointTargetMode.POSITION)
     builder = newton.ModelBuilder()
-    builder.replicate(g1, world_count)
     builder.add_ground_plane()
+    builder.replicate(g1, world_count)
     return builder.finalize(), g1.joint_dof_count
 
 
