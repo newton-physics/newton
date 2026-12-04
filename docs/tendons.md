@@ -108,6 +108,19 @@ T_tight / T_slack <= exp(mu * theta)
 where `theta` is the current wrap angle. A zero coefficient permits free slip;
 larger values increasingly resist material transfer.
 
+For a roller, `initial_wraps=0` selects the arc from the incoming
+to the outgoing tangent in the authored winding direction, from 0 to just
+under 360 degrees. Each extra turn adds a circumference: if the tangents are
+opposite, `initial_wraps=1` starts at 540 degrees. Omitting the option
+keeps the original short-arc initialization. As the tendon moves, the solver
+tracks the wrap continuously, including when it unwinds through a full turn.
+For both fixed and dynamic rollers, each tangent point must move less than
+180 degrees around the roller in its local frame per substep. At 180 degrees
+or more, the starting and ending poses alone do not determine which way it moved.
+Spinning the roller under stationary tangent points does not change the wrap.
+All turns lie in the same plane; layer buildup and the elasticity of the
+wrapped material are not modeled.
+
 ## Dynamic routing
 
 Setting `dynamic=True` on an internal roller guide lets the solver activate or
@@ -115,6 +128,12 @@ bypass that roller from the accepted route geometry at the start of each time
 step. `orientation` determines which signed side of the neighboring bypass
 span engages the roller. `tendon_activation_tol` on the solver adds a
 radius-relative activation gap to prevent state chattering near tangency.
+
+An explicit `initial_wraps` starts a dynamic roller engaged. While engaged,
+it winds and unwinds like a fixed roller: passing from 370 to 350 degrees
+does not release it. Once the last turn unwinds to zero and the bypass is
+clear, the tendon detaches. Later contact starts a new wrap, with no turns
+carried over.
 
 A candidate can cross zero wrap during a step before the next routing update
 bypasses it. Material bookkeeping uses signed wrap arcs during this transition
@@ -229,7 +248,7 @@ to transient integer body indices. A possible property layout is:
 | --- | --- |
 | Tendon prim | Ordered `newton:tendon:guides` relationship to guide prims. |
 | Guide prim | `body` relationship; type token `anchor`, `pinhole`, or `roller`; body-local offset and axis. |
-| Roller guide | Radius, orientation, friction coefficient, dynamic flag; optional source-geometry relationship. |
+| Roller guide | Radius, orientation, friction coefficient, dynamic flag, optional initial wrap count; optional source-geometry relationship. |
 | Pinhole guide | Friction coefficient. |
 | Guide after the first | Incoming span rest length, compliance, and damping, matching `TendonGuide`. |
 
@@ -299,9 +318,8 @@ and reject unsupported semantics rather than silently discard them.
   have not converged. The diagnostic also runs during CUDA graph replay, without
   host synchronization. It does not stop the simulation or repair the material
   budget; reported rest lengths and tensions are invalid after this error.
-- Fixed roller wraps must remain in `[0, pi]`. Zero wrap is a valid tangent
-  boundary; crossing below zero or beyond pi is unsupported and emits a
-  diagnostic from the accepted pose. The diagnostic does not repair the route.
+- Fixed roller wraps must remain nonnegative. Crossing below zero emits a
+  diagnostic from the accepted pose.
 - Dynamic candidates cannot change their authored order or attach between
   non-neighboring guides.
 - Circular neighbors with parallel axes use an exact common tangent, including
@@ -336,7 +354,8 @@ into partial `ModelView`s. These operations reject tendon-bearing models rather
 than exposing unremapped references. Use a complete model with XPBD or VBD.
 
 Persistent tendon history belongs to {class}`~newton.State`: material rest-length
-distribution, active guides, and previous body-local attachment points. Copying
+distribution, active guides, body-local attachment points, and the accumulated
+wrap angle of each roller (`tendon_guide_wrap_angle`, in radians). Copying
 a state with `State.assign()` copies this history too. The first solver step
 initializes a new state's tendon history from the authored route. Solver-owned
 tensions, multipliers, and temporary routing arrays are diagnostics/workspace,

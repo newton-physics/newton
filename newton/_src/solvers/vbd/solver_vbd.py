@@ -2794,7 +2794,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._load_tendon_history(state_in)
             self._snapshot_tendon_step_state()
             self._update_tendon_guide_active(self.model, state_in.body_q)
-            self._prepare_tendon_route(self.model, state_in.body_q, 1.0e-8)
+            self._prepare_tendon_route(self.model, 1.0e-8)
             self._rebaseline_tendon_geometry(state_in.body_q)
             self.tendon_segment_material_tension.zero_()
             if self.iterations == 0 or self.integrate_with_external_rigid_solver:
@@ -4449,7 +4449,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 model.tendon_guide_body,
                 model.tendon_guide_type,
                 model.tendon_guide_radius,
-                model.tendon_guide_orientation,
+                self.tendon_guide_wrap_angle,
                 model.tendon_guide_offset,
                 model.tendon_guide_axis,
                 self.tendon_segment_rest_length,
