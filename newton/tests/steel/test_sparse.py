@@ -2658,6 +2658,60 @@ class TestSteelSparseSolver(unittest.TestCase):
         # Persistent friction patches, the default friction, take the sparse factors too.
         self.assertEqual(SolverSteel(_build_model())._sparse_mass_matrix_size, 9)
 
+    def test_sparse_rows_past_the_32_bit_index_range_keep_dense_factors(self):
+        """Keep dense factors when the sparse contact rows of all worlds would pass their 32-bit indices."""
+        sparse = _case(True, free_count=1)
+        rows = sparse[1]._sparse_row_dof.size
+        limit = "newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX"
+        with mock.patch(limit, rows):
+            self.assertEqual(_case(True, free_count=1)[1]._sparse_mass_matrix_size, 9)
+        with mock.patch(limit, rows - 1):
+            dense = _case(True, free_count=1)
+        self.assertIsNone(dense[1]._sparse_mass_matrix_size)
+        self.assertGreater(dense[1]._J_by_size[9].size, 1)
+        for _ in range(4):
+            for case in (sparse, dense):
+                _step(case)
+            self.assert_states_close(sparse[2], dense[2])
+        for name in STATE_FIELDS:
+            self.assertTrue(np.all(np.isfinite(getattr(dense[2], name).numpy())), name)
+
+    def test_dense_row_bound_leaves_out_the_sparse_factor_group(self):
+        """Admit sparse rows that fit their 32-bit indices although the group's articulations x rows would not."""
+        # 40 tripods in two worlds: 40 x 512 dense rows pass the lowered limit, 2 worlds x 512 rows x support 14 fit it.
+        cases = []
+        for limit in (2**31 - 1, 16_000):
+            model = _build_model(robot_count=20)
+            with mock.patch("newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX", limit):
+                solver = _make_solver(model, True, articulation_constraint_max=512)
+            self.assertEqual(solver._sparse_mass_matrix_size, 9)
+            state, out = model.state(), model.state()
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            pipeline = newton.CollisionPipeline(model, rigid_contact_max=256)
+            cases.append((model, solver, state, out, model.control(), pipeline, pipeline.contacts()))
+        self.assertEqual(cases[1][1]._sparse_row_dof.size, 14_336)
+        for _ in range(4):
+            for case in cases:
+                _step(case)
+        self.assert_states_close(cases[0][2], cases[1][2])
+        for name in STATE_FIELDS:
+            self.assertTrue(np.all(np.isfinite(getattr(cases[1][2], name).numpy())), name)
+
+    def test_free_body_rows_are_checked_before_the_sparse_rows_are_allocated(self):
+        """Reject free-body rows past their 32-bit indices before the sparse factor setup allocates its rows."""
+        model = _build_model(free_count=1)
+        options = {"articulation_constraint_max": 64, "free_body_constraint_max": 512}
+        self.assertEqual(_make_solver(model, True, **options)._sparse_mass_matrix_size, 9)
+        # 2 worlds x 512 free-body rows x 6 pass the lowered limit; 2 worlds x 64 rows x support 13 fit it.
+        setup = SolverSteel._setup_sparse_mass_matrix
+        with (
+            mock.patch("newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX", 2 * 512 * 6 - 1),
+            mock.patch.object(SolverSteel, "_setup_sparse_mass_matrix", autospec=True, side_effect=setup) as spy,
+            self.assertRaisesRegex(ValueError, "free-body row Jacobians"),
+        ):
+            _make_solver(model, True, **options)
+        spy.assert_not_called()
+
     def test_free_body_angular_rows_keep_dense_factors(self):
         """Keep dense factors, and solve the angular rows, when a free body has the rolling friction mode."""
         model = _build_model(free_count=1, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)
