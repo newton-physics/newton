@@ -9,6 +9,7 @@ import math
 from time import perf_counter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
+from weakref import WeakSet
 
 import numpy as np
 import warp as wp
@@ -185,7 +186,9 @@ class ViewerWorkspace:
         self.console_height = 250.0
         self._console_pixels = 0.0
         self.show_left = True
-        self.show_right = True
+        self._show_right: bool | None = None
+        self._properties_revealed = False
+        self._properties_closed_models: WeakSet[Model] = WeakSet()
         self.rect = (0, 0, 1, 1)
         self.dockspace = ViewerDockspace(self)
         self._cache = {}
@@ -253,6 +256,31 @@ class ViewerWorkspace:
             self._bindings_components = components
         return self._bindings
 
+    def hide_properties_by_default(self, model: Model) -> None:
+        """Start this model with Properties closed unless the user has chosen a layout."""
+        self._properties_closed_models.add(model)
+
+    @property
+    def show_right(self) -> bool:
+        """A viewport pick reveals Properties for the current model only."""
+        if self._properties_revealed and self.model is self.viewer.model:
+            return True
+        if self._show_right is not None:
+            return self._show_right
+        return self.viewer.model not in self._properties_closed_models
+
+    @show_right.setter
+    def show_right(self, visible: bool) -> None:
+        self._properties_revealed = False
+        self._show_right = visible
+
+    def _reset_panel_layout(self) -> None:
+        self.left_width, self.right_width, self.timeline_height = 280, 350, TimelineView.default_height
+        self.show_left = True
+        self._show_right = None
+        self._properties_revealed = False
+        self.dockspace.reset()
+
     def save_preferences(self) -> None:
         """Retain BVH and timeline display options across example or history rebinding in this workspace."""
         if self.tree is not None:
@@ -271,6 +299,7 @@ class ViewerWorkspace:
         self.gui.ui.section_errors.clear()
         self._set_history(None)
         self.model = self.tree = None
+        self._properties_revealed = False
         self._bindings = self._bindings_components = None
         if self.property_inspector is not None:
             self.property_inspector.clear()
@@ -319,6 +348,7 @@ class ViewerWorkspace:
             if self.tree is not None:
                 self.tree.resources.bvhs.close(self.viewer)
             self.model = self.viewer.model
+            self._properties_revealed = False
             self._selection_ray = None
             for rotation in getattr(self.gui, "_physics_rotations", {}).values():
                 rotation.update(q=None, values=None, error="")
@@ -901,7 +931,7 @@ class ViewerWorkspace:
             self.tree.expanded.add(parent)
         self.tree.rebuild()
         self._reveal_selection = self._focus_scene = self._focus_properties = True
-        self.show_right = True
+        self._properties_revealed = True
 
     def _window(self, name: str, x: float, y: float, w: float, h: float, *, flags: int = 0) -> bool:
         """Begin a fixed-position workspace window; the caller must call ImGui end() even when it returns False."""
@@ -1232,9 +1262,7 @@ class ViewerWorkspace:
             self.select(None)
         ui.same_line()
         if self.widgets.icon_button("##reset_layout", "grid", "Reset panel layout", size=22):
-            self.left_width, self.right_width, self.timeline_height = 280, 350, TimelineView.default_height
-            self.show_left = self.show_right = True
-            self.dockspace.reset()
+            self._reset_panel_layout()
         ui.same_line()
         self.dockspace.menu()
         reset = getattr(self.viewer, "_reset_callback", None)
