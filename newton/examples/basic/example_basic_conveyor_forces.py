@@ -23,6 +23,7 @@ Runs:
 - `python -m newton.examples basic_conveyor_forces --solver kamino`
 - `python -m newton.examples basic_conveyor_forces --solver mujoco`
 - `python -m newton.examples basic_conveyor_forces --solver vbd`
+- `python -m newton.examples basic_conveyor_forces --solver style3d`
 """
 
 import math
@@ -444,7 +445,7 @@ class ConveyorForceModel:
 
     def __init__(self, model: newton.Model, solver_type: str = "xpbd"):
         """Initialize a conveyor driver for a model and solver type."""
-        if solver_type not in {"xpbd", "vbd", "mujoco", "kamino"}:
+        if solver_type not in {"xpbd", "vbd", "mujoco", "kamino", "style3d"}:
             raise ValueError(f"Unsupported solver type: {solver_type!r}")
 
         self.model = model
@@ -937,7 +938,7 @@ class Example:
                     builder.shape_material_mu[shape] = 0.0
                     builder.shape_material_mu_torsional[shape] = 0.0
                     builder.shape_material_mu_rolling[shape] = 0.0
-        elif self.solver_type == "vbd":
+        elif self.solver_type in ("vbd", "style3d"):
             for shape in range(len(builder.shape_material_ke)):
                 builder.shape_material_ke[shape] = VBD_RIGID_CONTACT_KE
                 builder.shape_material_kd[shape] = VBD_RIGID_CONTACT_KD
@@ -969,6 +970,11 @@ class Example:
             solver_config.scc.max_alternating_iterations = 4
             solver_config.scc.bilateral_solve_interval = 4
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model, iterations=XPBD_ITERATIONS)
 
@@ -1255,7 +1261,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--solver",
         type=str,
-        choices=["xpbd", "vbd", "mujoco", "kamino"],
+        choices=["xpbd", "vbd", "mujoco", "kamino", "style3d"],
         default="xpbd",
         help="Solver backend to use.",
     )
