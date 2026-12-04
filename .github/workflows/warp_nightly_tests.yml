@@ -93,8 +93,8 @@ jobs:
     needs: start-runner
     if: ${{ !cancelled() && needs.start-runner.result == 'success' }}
     runs-on: ${{ needs.start-runner.outputs.label }}
-    # Stay below the 90 min runner watchdog.
-    timeout-minutes: 80
+    # Leave room for the 90 min test limit below; the runner watchdog terminates instances 120 min after launch.
+    timeout-minutes: 100
     permissions:
       contents: read
     env:
@@ -132,7 +132,8 @@ jobs:
         run: >
           uv run --extra dev --extra torch-cu13 -m newton.tests
           --strict-warnings
-          --parallel-timeout 4500
+          --parallel-timeout 5400
+          --max-tasks-per-child 10
           --deprecation-allowlist scripts/ci/deprecation_allowlists/warp_nightly.txt
           --junit-report-xml rspec.xml
 
