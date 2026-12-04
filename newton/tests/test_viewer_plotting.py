@@ -138,6 +138,12 @@ class _ViewerPlottingTests:
             state = self.logger._array_textures["observations"]
             self.assertEqual(state["size"], (119, 1))
             self.assertEqual(state["value_max"] > 0.0, shows_last)
+        # Both widths average 256 values in threes, so the wider one needs no upload.
+        self.viewer.log_array("observations", np.zeros(256))
+        array = self.logger._array_buffers["observations"]
+        for width in (258.0, 381.0):
+            self.logger._render_array_heatmap(self.imgui, "observations", array, width)
+        self.assertEqual(self.gl.glTexSubImage2D.call_count, 3)
 
     def test_empty_heatmap(self):
         """Display empty array metadata without allocating invalid GL textures."""

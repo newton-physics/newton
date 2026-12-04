@@ -310,7 +310,7 @@ class PlotLogger:
             "texture_id": texture_id[0],
             "size": (width, height),
             "source_shape": None,
-            "target_shape": None,
+            "group_shape": None,
             "value_min": 0.0,
             "value_max": 0.0,
         }
@@ -349,17 +349,18 @@ class PlotLogger:
         display_array = self._downsample_heatmap(array, target_rows, target_cols)
         display_rows, display_cols = display_array.shape
         texture_state = self._ensure_array_texture(name, display_cols, display_rows)
+        # Source cells per displayed cell; other group sizes can give a display array of the same shape.
+        group_shape = (-(-rows // target_rows), -(-cols // target_cols))
 
         if (
             name in self._array_dirty
             or texture_state["source_shape"] != array.shape
-            # Other targets can average other cells into a display array of the same shape.
-            or texture_state["target_shape"] != (target_rows, target_cols)
+            or texture_state["group_shape"] != group_shape
         ):
             rgba, value_min, value_max = self._colorize_heatmap(display_array)
             self._update_array_texture(texture_state["texture_id"], rgba)
             texture_state["source_shape"] = array.shape
-            texture_state["target_shape"] = (target_rows, target_cols)
+            texture_state["group_shape"] = group_shape
             texture_state["value_min"] = value_min
             texture_state["value_max"] = value_max
             self._array_dirty.discard(name)
