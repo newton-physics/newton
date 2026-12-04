@@ -41,7 +41,7 @@ from ...utils import is_graph_capture_allocation_enabled
 from ...utils.mesh import build_vertex_adjacency_with_warp
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
-from ..tendon_kernels import solve_tendon_material, update_tendon_attachments
+from ..tendon_kernels import solve_tendon_material
 from ..tendon_state import TendonStateMixin
 from ..xpbd import kernels as xpbd_kernels
 from ..xpbd.kernels import apply_joint_forces
@@ -283,7 +283,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         - Angular winding is retained for REVOLUTE joints and D6 joints with
           exactly one angular DOF. Tracking requires less than ``pi`` radians
           of relative rotation per solver step, including prediction and
-          solver corrections.
+          solver corrections. The first step after construction or
+          :meth:`reset` starts from the pose-equivalent angle nearest the rest
+          coordinate (the joint's :attr:`~newton.Model.joint_q` value at
+          solver construction). If the joint's limits span less than a full
+          turn (beyond float32 rounding) and :attr:`~newton.Model.joint_limit_ke` is positive, it starts
+          from the equivalent with the least limit violation instead (counting
+          up to 0.1 rad past a bound as resting on that bound, and breaking
+          ties toward the rest coordinate).
         - :attr:`~newton.Control.joint_f` (feedforward forces) is supported,
           including six-component world-frame wrenches for ROD joints.
         - Not supported: :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
@@ -311,7 +318,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         - Attachments are compliant-ALM rows with a limit-row penalty: a finite
           ``stiffness`` keeps its physical spring offset under load, while infinite
           stiffness is the hard limit of the same row and ignores ``damping``.
-          Multipliers are retained across steps with ``rigid_avbd_gamma``. Finite
+          Multipliers are retained across steps, scaled by 0.999 per step by default. Finite
           iterations can leave residual error, especially for conflicting constraints.
         - Both endpoints must be integrated by this solver. Attachments are not supported
           with ``integrate_with_external_rigid_solver=True``.
@@ -467,7 +474,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_avbd_alpha: float | None = None,  # Shared alpha override; None uses zero
         rigid_avbd_joint_alpha: float | None = None,  # Joint alpha override
         rigid_avbd_contact_alpha: float | None = None,  # Body-body contact alpha override
-        rigid_avbd_gamma: float = 0.999,  # Per-step decay for persisted lambda
+        rigid_avbd_gamma: float | None = None,  # Per-step decay for persisted lambda; None uses 0.999
         # Rigid body - contacts
         rigid_contact_history: bool | None = None,  # Body-body contact numeric warm-start
         rigid_contact_damping_bidirectional: bool = False,  # Body-body contact damping also while separating
@@ -575,19 +582,32 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 ``None`` raises :class:`TypeError`.
 
                 .. deprecated:: 1.9
-            rigid_avbd_alpha: C0 stabilization strength (``C_stab = C - alpha * C0``). Range: [0, 1].
-                Controls both joints and body-body contacts when neither class-specific
+            rigid_avbd_alpha: Deprecated; omit it. C0 stabilization strength (``C_stab = C - alpha * C0``).
+                Range: [0, 1]. Controls both joints and body-body contacts when neither class-specific
                 override (``rigid_avbd_joint_alpha`` / ``rigid_avbd_contact_alpha``) is set.
                 ``None`` uses ``0.0`` for both constraint classes (the raw material residual).
-            rigid_avbd_joint_alpha: Joint-specific alpha override. ``None`` falls back to
+                An explicit value is still applied and emits a :class:`~newton.NewtonDeprecationWarning`.
+
+                .. deprecated:: 1.9
+            rigid_avbd_joint_alpha: Deprecated; omit it. Joint-specific alpha override. ``None`` falls back to
                 ``rigid_avbd_alpha`` when set, otherwise to ``0.0``.
-            rigid_avbd_contact_alpha: Body-body contact alpha override. ``None`` falls back
+                An explicit value is still applied and emits a :class:`~newton.NewtonDeprecationWarning`.
+
+                .. deprecated:: 1.9
+            rigid_avbd_contact_alpha: Deprecated; omit it. Body-body contact alpha override. ``None`` falls back
                 to ``rigid_avbd_alpha`` when set, otherwise ``0.0`` (authored
                 contact stiffness applies to the raw residual).
                 Alpha is stabilization only; retention is set separately by
                 ``rigid_avbd_gamma``.
-            rigid_avbd_gamma: Per-step retention factor for persisted lambda in joints,
+                An explicit value is still applied and emits a :class:`~newton.NewtonDeprecationWarning`.
+
+                .. deprecated:: 1.9
+            rigid_avbd_gamma: Deprecated; omit it. Per-step retention factor for persisted lambda in joints,
                 particle-body attachments, and validated contacts. Lower values discard history faster.
+                ``None`` uses ``0.999``.
+                An explicit value is still applied and emits a :class:`~newton.NewtonDeprecationWarning`.
+
+                .. deprecated:: 1.9
             rigid_contact_history: Whether to persist body-body numeric contact state
                 across steps using ``Contacts.rigid_contact_match_index``. Matched rows
                 restore their normal multiplier. With latest
@@ -1116,6 +1136,19 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 NewtonDeprecationWarning,
                 stacklevel=_external_warning_stacklevel(),
             )
+        for name, value in (
+            ("rigid_avbd_alpha", rigid_avbd_alpha),
+            ("rigid_avbd_joint_alpha", rigid_avbd_joint_alpha),
+            ("rigid_avbd_contact_alpha", rigid_avbd_contact_alpha),
+            ("rigid_avbd_gamma", rigid_avbd_gamma),
+        ):
+            if value is not None:
+                warnings.warn(
+                    f"SolverVBD({name}=...) is deprecated as of Newton 1.9 and will be removed in a "
+                    "future release; omit the argument.",
+                    NewtonDeprecationWarning,
+                    stacklevel=_external_warning_stacklevel(),
+                )
 
     def _init_particle_system(
         self,
@@ -1230,7 +1263,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self,
         model: Model,
         rigid_avbd_alpha: float | None,
-        rigid_avbd_gamma: float,
+        rigid_avbd_gamma: float | None,
         rigid_avbd_joint_alpha: float | None,
         rigid_avbd_contact_alpha: float | None,
         rigid_contact_history: bool,
@@ -1254,7 +1287,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             raise ValueError(f"rigid_avbd_joint_alpha must be in [0, 1], got {rigid_avbd_joint_alpha}")
         if rigid_avbd_contact_alpha is not None and not (0.0 <= rigid_avbd_contact_alpha <= 1.0):
             raise ValueError(f"rigid_avbd_contact_alpha must be in [0, 1], got {rigid_avbd_contact_alpha}")
-        if not (0.0 <= rigid_avbd_gamma <= 1.0):
+        if rigid_avbd_gamma is None:
+            rigid_avbd_gamma = 0.999
+        elif not (0.0 <= rigid_avbd_gamma <= 1.0):
             raise ValueError(f"rigid_avbd_gamma must be in [0, 1], got {rigid_avbd_gamma}")
         if rigid_joint_linear_ke < 0:
             raise ValueError(f"rigid_joint_linear_ke must be >= 0, got {rigid_joint_linear_ke}")
@@ -2748,6 +2783,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.tendon_segment_lambda.zero_()
 
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
+        if self.tendon_segment_lambda is not None and self.iterations and not self.integrate_with_external_rigid_solver:
+            self._snapshot_tendon_extension(self.body_q_prev if self.model.body_count else state_in.body_q)
         self._initialize_particles(state_in, state_out, contacts, dt)
         if self.model.attachment_particle_body_count > 0:
             self._initialize_particle_body_attachments(state_in, dt)
@@ -2862,8 +2899,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         Mutable tendon material and routing state is restored to its initialized
         values regardless of *flags*.
         REVOLUTE and one-axis-D6 winding re-anchors to the pose-equivalent angle
-        nearest the authored rest coordinate; a pose alone cannot restore an
-        independently intended multi-turn coordinate.
+        nearest the authored rest coordinate or, when positive-stiffness limits
+        span less than a full turn (beyond float32 rounding), to the one with the least limit violation
+        (counting up to 0.1 rad past a bound as resting on it, then nearest
+        rest); a pose alone cannot restore an independently intended multi-turn
+        coordinate.
         Selected-world contact warm-start is cold-started when fresh rigid contacts
         are next processed. Internal rigid history is reset regardless of *flags*.
         When an external solver integrates the bodies, reset performs no rigid
@@ -4378,40 +4418,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if model.tendon_segment_count == 0:
             return
 
-        wp.launch(
-            kernel=update_tendon_attachments,
-            dim=model.tendon_segment_count,
-            inputs=[
-                state_in.body_q,
-                model.tendon_start,
-                self.tendon_guide_tendon,
-                model.tendon_guide_body,
-                model.tendon_guide_type,
-                model.tendon_guide_flags,
-                model.tendon_guide_radius,
-                model.tendon_guide_orientation,
-                model.tendon_guide_offset,
-                model.tendon_guide_axis,
-                self.tendon_segment_active,
-                self.tendon_segment_active_guide_l,
-                self.tendon_segment_active_guide_r,
-                self.tendon_guide_active,
-                self.tendon_guide_active_step,
-                self.tendon_segment_attachment_l_local_step,
-                self.tendon_segment_attachment_r_local_step,
-                1,
-            ],
-            outputs=[
-                self.tendon_segment_attachment_l,
-                self.tendon_segment_attachment_r,
-                self.tendon_segment_attachment_l_local,
-                self.tendon_segment_attachment_r_local,
-                self.tendon_segment_rolling_delta_l,
-                self.tendon_segment_rolling_delta_r,
-                self.tendon_segment_length,
-            ],
-            device=self.device,
-        )
+        self._update_tendon_attachments(model, state_in.body_q, 1)
 
         self._update_tendon_cone_rows(model, state_in.body_q, report_diagnostics)
 
@@ -4434,6 +4441,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.tendon_segment_rest_length_step,
                 self.tendon_segment_route_rest_length,
                 self.tendon_segment_stretch,
+                self._tendon_extension_start,
+                self._tendon_other_rates,
                 self.tendon_segment_damping_tension,
                 self.tendon_segment_active,
                 self.tendon_segment_active_guide_l,
@@ -4509,6 +4518,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.tendon_segment_rest_length,
                 self.tendon_segment_active_compliance,
                 self.tendon_segment_active_damping,
+                self._tendon_extension_start,
+                self._tendon_other_rates,
                 self.tendon_segment_active,
                 self.tendon_segment_active_guide_l,
                 self.tendon_segment_active_guide_r,
@@ -4785,6 +4796,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.tendon_segment_attachment_r_local,
                     self.tendon_segment_active_compliance,
                     self.tendon_segment_active_damping,
+                    self._tendon_extension_start,
+                    self._tendon_other_rates,
                     self.tendon_segment_active,
                     self.tendon_segment_active_guide_l,
                     self.tendon_segment_active_guide_r,

@@ -137,9 +137,12 @@ class RenderContext:
         self._lights_orientation: wp.array[wp.vec3f] | None = None
         self._lights_color: wp.array[wp.vec3f] | None = None
 
-        self._ambient_sky_color = wp.vec3f(*DEFAULT_AMBIENT_SKY_COLOR)
-        self._ambient_ground_color = wp.vec3f(*DEFAULT_AMBIENT_GROUND_COLOR)
-        self._ambient_lighting: wp.array[wp.vec3f] | None = None
+        # Initialize before graph capture so replay cannot upload from temporary host memory.
+        self._ambient_lighting = wp.array(
+            [wp.vec3f(*DEFAULT_AMBIENT_SKY_COLOR), wp.vec3f(*DEFAULT_AMBIENT_GROUND_COLOR), self._up_vector()],
+            dtype=wp.vec3f,
+            device=self.device,
+        )
 
         # Heightfields and convex hulls are triangle meshes (their wp.Mesh lives
         # in shape_source_ptr), so the renderer treats them as meshes: it reuses
@@ -324,15 +327,6 @@ class RenderContext:
         up[int(self.up_axis)] = 1.0
         return wp.vec3f(*up)
 
-    def _get_ambient_lighting(self) -> wp.array[wp.vec3f]:
-        if self._ambient_lighting is None:
-            self._ambient_lighting = wp.array(
-                [self._ambient_sky_color, self._ambient_ground_color, self._up_vector()],
-                dtype=wp.vec3f,
-                device=self.device,
-            )
-        return self._ambient_lighting
-
     def set_ambient_light(
         self,
         sky_color: Sequence[float] | wp.vec3f,
@@ -352,12 +346,7 @@ class RenderContext:
         """
         sky = wp.vec3f(*(float(c) for c in sky_color))
         ground = sky if ground_color is None else wp.vec3f(*(float(c) for c in ground_color))
-        self._ambient_sky_color = sky
-        self._ambient_ground_color = ground
-        if self._ambient_lighting is not None:
-            self._ambient_lighting.assign(
-                np.array([list(sky), list(ground), list(self._up_vector())], dtype=np.float32)
-            )
+        self._ambient_lighting.assign(np.array([list(sky), list(ground), list(self._up_vector())], dtype=np.float32))
 
     def create_default_light(
         self,
@@ -422,6 +411,7 @@ class RenderContext:
         if self._checkerboard_texture_id is None:
             self._checkerboard_texture_id = len(self._texture_data_source)
         texture_ids[shape_indices] = self._checkerboard_texture_id
+        self._render_state.has_shape_textures = len(shape_indices) > 0
 
         checkerboard_data = TextureData()
         checkerboard_data.texture = wp.Texture2D(
@@ -756,7 +746,7 @@ class RenderContext:
                     self._lights_position,
                     self._lights_orientation,
                     self._lights_color,
-                    self._get_ambient_lighting(),
+                    self._ambient_lighting,
                     # Outputs
                     color_image,
                     depth_image,
@@ -829,8 +819,8 @@ class RenderContext:
         """Load mesh UV/normal data and textures from *model*.
 
         Populates mesh data, texture data, and the
-        per-shape texture/mesh-data index arrays. Textures and mesh
-        data are deduplicated by hash/identity.
+        per-shape texture/mesh-data index arrays. Textures are shared
+        by content hash, and mesh data by source object.
 
         Args:
             model: Newton simulation model containing shape sources.
@@ -879,19 +869,27 @@ class RenderContext:
                 self._texture_data_source.append(data)
             return texture_hashes[texture_hash]
 
-        def ids(sources: Sequence, shape_types: Sequence) -> tuple[list[int], list[int]]:
+        def ids(sources: Sequence, shape_types: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             """Texture and mesh-data ids of each source, loading data that is not loaded yet."""
-            texture_data_ids = []
-            mesh_data_ids = []
-            for shape, shape_type in zip(sources, shape_types, strict=True):
+            # Shapes that share a source object, such as the copies of a replicated world, share
+            # their ids, so look them up once per source. A convex hull takes no mesh data: it
+            # groups apart from the mesh shapes of its source, under the complement of the key.
+            source_keys = np.fromiter(map(id, sources), dtype=np.int64, count=len(sources))
+            is_hull = shape_types == int(GeoType.CONVEX_MESH)
+            _, first_shapes, groups = np.unique(
+                np.where(is_hull, ~source_keys, source_keys), return_index=True, return_inverse=True
+            )
+            group_texture_ids = np.full(first_shapes.shape[0], -1, dtype=np.int32)
+            group_mesh_data_ids = np.full(first_shapes.shape[0], -1, dtype=np.int32)
+            # Visit the groups in shape order: ids number the data in the order shapes first use it.
+            for group in np.argsort(first_shapes).tolist():
+                shape = sources[first_shapes[group]]
                 if not isinstance(shape, Mesh):
-                    texture_data_ids.append(-1)
-                    mesh_data_ids.append(-1)
                     continue
-                texture_data_ids.append(texture_id(shape.texture, shape.texture_hash))
+                group_texture_ids[group] = texture_id(shape.texture, shape.texture_hash)
                 # A convex hull renders its collision mesh, whose vertices may be deduplicated, so
                 # the per-vertex UVs and normals of its source mesh do not match the hit faces.
-                if shape_type != GeoType.CONVEX_MESH and (shape.uvs is not None or shape.normals is not None):
+                if not is_hull[first_shapes[group]] and (shape.uvs is not None or shape.normals is not None):
                     if shape not in mesh_hashes:
                         mesh_hashes[shape] = len(self._mesh_data_source)
 
@@ -905,13 +903,12 @@ class RenderContext:
                             data.normals = wp.array(shape.normals, dtype=wp.vec3f, device=self.device)
                         self._mesh_data_source.append(data)
 
-                    mesh_data_ids.append(mesh_hashes[shape])
-                else:
-                    mesh_data_ids.append(-1)
-            return texture_data_ids, mesh_data_ids
+                    group_mesh_data_ids[group] = mesh_hashes[shape]
+            return group_texture_ids[groups], group_mesh_data_ids[groups]
 
-        shape_types = model.shape_type.numpy() if model.shape_type is not None else ()
+        shape_types = model.shape_type.numpy() if model.shape_type is not None else np.empty(0, dtype=np.int32)
         texture_data_ids, mesh_data_ids = ids(model.shape_source, shape_types)
+        variant_texture_ids = []
         if self._variant_rows is not None:
             variant_types = model._variant_shape_geometry["shape_type"].numpy()
             variant_texture_ids, variant_mesh_data_ids = ids(model._variant_shape_source, variant_types)
@@ -927,12 +924,12 @@ class RenderContext:
             else -1
             for mesh in deformable_visual_meshes
         ]
+        # Without textures to sample, the render kernel compiles texture sampling out.
+        self._render_state.has_shape_textures = any(i >= 0 for i in (*texture_data_ids, *variant_texture_ids))
         self._render_state.has_triangle_mesh_textures = any(i >= 0 for i in skin_texture_ids)
 
         self._texture_data = wp.array(self._texture_data_source, dtype=TextureData, device=self.device)
-        self._shape_texture_ids = wp.array(
-            np.asarray(texture_data_ids, dtype=np.int32), dtype=wp.int32, device=self.device
-        )
+        self._shape_texture_ids = wp.array(texture_data_ids, dtype=wp.int32, device=self.device)
 
         self._mesh_data = wp.array(self._mesh_data_source, dtype=MeshData, device=self.device)
         self._shape_mesh_data_ids = wp.array(mesh_data_ids, dtype=wp.int32, device=self.device)

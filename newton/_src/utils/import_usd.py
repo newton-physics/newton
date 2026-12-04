@@ -211,7 +211,7 @@ def _import_usd_cameras(
     path_body_map: dict[str, int],
     path_body_relative_transform: dict[str, wp.transform],
     path_camera_map: dict[str, int],
-    get_world_mat,
+    incoming_world_xform: wp.transform,
     xform_cache,
     linear_unit: float,
     verbose: bool,
@@ -220,8 +220,9 @@ def _import_usd_cameras(
 
     A camera is attached to its nearest imported rigid-body ancestor, with its pose taken relative to
     that body's world frame (composed with the merge transform if the body was collapsed into its
-    parent). Cameras without a rigid-body ancestor are fixed in the world and use the static-shape
-    transform pipeline (``get_world_mat``), which applies the import ``xform`` and up-axis rotation.
+    parent). Cameras without a rigid-body ancestor are fixed in the world, with their world pose mapped
+    through ``incoming_world_xform`` (the import ``xform`` and up-axis rotation). Camera frames are built
+    from the authored view and up axes, so a camera under a mirrored parent keeps its view direction.
     Cameras below a rigid body that was not imported are skipped.
 
     USD authors focal length and apertures in tenths of a scene unit and the clipping range in scene
@@ -231,7 +232,9 @@ def _import_usd_cameras(
     """
     from pxr import Usd, UsdGeom, UsdPhysics
 
-    resolutions = _usd_render_product_resolutions(stage)
+    # Scanning the stage for render products is deferred until a camera is found, so importing a
+    # camera-free subtree of a large stage does not pay for the whole stage.
+    resolutions = None
     custom_attrs = builder.get_custom_attributes_by_frequency([AttributeFrequency.CAMERA])
     lens_unit = 0.1 * linear_unit
 
@@ -265,19 +268,14 @@ def _import_usd_cameras(
 
         body = path_body_map[body_path] if body_path is not None else -1
         if body >= 0:
-            body_prim = stage.GetPrimAtPath(body_path)
-            body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
-            body_world_inv = wp.transform_inverse(body_world)
-            body_inv_mat = wp.transform_compose(body_world_inv.p, body_world_inv.q, wp.vec3(1.0))
-            rel_mat = body_inv_mat @ usd.get_transform_matrix(prim, local=False, xform_cache=xform_cache)
-            pos, rot, _scale = wp.transform_decompose(rel_mat)
-            camera_xform = wp.transform(pos, rot)
+            camera_xform = usd._get_camera_transform(
+                prim, xform_cache=xform_cache, body_prim=stage.GetPrimAtPath(body_path)
+            )
             merge_xform = path_body_relative_transform.get(body_path)
             if merge_xform is not None:
                 camera_xform = merge_xform * camera_xform
         else:
-            pos, rot, _scale = wp.transform_decompose(get_world_mat(prim))
-            camera_xform = wp.transform(pos, rot)
+            camera_xform = incoming_world_xform * usd._get_camera_transform(prim, xform_cache=xform_cache)
 
         clipping_attr = camera.GetClippingRangeAttr()
         near, far = clipping_attr.Get()
@@ -287,6 +285,8 @@ def _import_usd_cameras(
         horizontal = float(camera.GetHorizontalApertureAttr().Get())
         vertical = float(camera.GetVerticalApertureAttr().Get())
         pixel_aspect = 1.0
+        if resolutions is None:
+            resolutions = _usd_render_product_resolutions(stage)
         image_format = resolutions.get(path)
         if image_format is not None:
             resolution, policy, product_pixel_aspect = image_format
@@ -3000,7 +3000,7 @@ def parse_usd(
             path_body_map=path_body_map,
             path_body_relative_transform=path_body_relative_transform,
             path_camera_map=path_camera_map,
-            get_world_mat=lambda prim: _get_prim_world_mat(prim, None, incoming_world_xform),
+            incoming_world_xform=incoming_world_xform,
             xform_cache=xform_cache,
             linear_unit=linear_unit,
             verbose=verbose,
@@ -3011,7 +3011,7 @@ def parse_usd(
     # that couples a follower joint to a leader (reference) joint with a gearing ratio.
     # PhysX convention: jointPos + gearing * refJointPos + offset = 0
     # Newton/URDF convention: joint0 = coef0 + coef1 * joint1
-    # Therefore: coef1 = -gearing, coef0 = -offset
+    # Therefore: coef1 = -gearing, coef0 = -offset, with PhysX degrees converted to radians.
     for joint_path, joint_idx in path_joint_map.items():
         joint_prim = stage.GetPrimAtPath(joint_path)
         if not joint_prim or not joint_prim.IsValid():
@@ -3072,7 +3072,15 @@ def parse_usd(
             offset_attr = joint_prim.GetAttribute(f"physxMimicJoint:{axis_instance}:offset")
             offset = float(offset_attr.Get()) if offset_attr and offset_attr.HasValue() else 0.0
 
-            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(-offset, -gearing))
+            # PhysX authors angular coordinates in degrees. Only prismatic joints are linear:
+            # PhysX accepts a generic joint in a mimic only with all translations locked.
+            # Scale the equation into Newton coordinates: gearing * follower_scale / leader_scale.
+            follower_scale = 1.0 if joint_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            leader_prim = stage.GetPrimAtPath(leader_path)
+            leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
+
+            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
 
             if verbose:
                 logger.info(
@@ -3137,12 +3145,10 @@ def parse_usd(
         builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(coef0, coef1))
 
     # Parse Newton actuator prims from the USD stage.
-    from ..actuators.input_processors.base import InputProcessorBase  # noqa: PLC0415
-    from ..actuators.motor_dc import MotorDC  # noqa: PLC0415
-    from ..actuators.usd_parser import BatteryParsed, _parse_actuator_prim, parse_battery_prim  # noqa: PLC0415
+    from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
+    from ..actuators.sensors.base import ActuatorSensorBase  # noqa: PLC0415
+    from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
 
-    batteries: dict[str, BatteryParsed] = {}
-    battery_actuators: dict[str, list[int]] = {}
     actuator_count = 0
     add_actuator_params = set(inspect.signature(builder.add_actuator).parameters) - {"kwargs"}
     path_to_dof = {
@@ -3155,15 +3161,11 @@ def parse_usd(
         for path, idx in path_joint_map.items()
         if idx < len(builder.joint_q_start)
     }
-    # Include instance proxies so actuators and batteries under instanceable prims are imported
+    # Include instance proxies so actuators under instanceable prims are imported
     # together with the joints they drive, which the joint traversal above also reaches.
     for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()):
         prim_path = str(prim.GetPath())
         if any(re.match(pattern, prim_path) for pattern in ignore_paths):
-            continue
-        battery = parse_battery_prim(prim)
-        if battery is not None:
-            batteries[prim_path] = battery
             continue
         parsed = _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints)
         if parsed is None:
@@ -3189,65 +3191,46 @@ def parse_usd(
         coord_index = path_to_coord.get(target_path)
         pos_index = coord_index if coord_index is not None and coord_index != dof_index else None
 
-        input_processor_specs = []
+        command_interface_spec = None
         clamping_specs = []
-        motor_spec = None
+        sensor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
-            if issubclass(comp_class, InputProcessorBase):
-                proc_kwargs = dict(comp_kwargs)
+            if issubclass(comp_class, ActuatorSensorBase):
+                sensor_kwargs = dict(comp_kwargs)
                 for name in comp_class.JOINT_PARAMS:
-                    path = proc_kwargs.get(name)
+                    path = sensor_kwargs.get(name)
                     if isinstance(path, str):
                         if path not in path_joint_map:
                             raise ValueError(
                                 f"Actuator prim {prim.GetPath()}: '{name}' references '{path}', "
                                 "which is not a known joint"
                             )
-                        proc_kwargs[name] = path_joint_map[path]
-                input_processor_specs.append((comp_class, proc_kwargs))
-            elif issubclass(comp_class, MotorDC):
-                motor_spec = (comp_class, dict(comp_kwargs))
+                        sensor_kwargs[name] = path_joint_map[path]
+                resolved_sensor = comp_class.resolve_arguments(sensor_kwargs)
+                sensor_spec = (comp_class, {k: v for k, v in sensor_kwargs.items() if k in resolved_sensor})
+            elif issubclass(comp_class, CommandInterfaceBase):
+                if command_interface_spec is not None:
+                    raise ValueError(
+                        f"Actuator prim {prim.GetPath()} applies more than one command interface schema "
+                        f"({command_interface_spec[0].__name__} and {comp_class.__name__}); an actuator has at most one"
+                    )
+                command_interface_spec = (comp_class, dict(comp_kwargs))
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
         drive_kwargs = {name: value for name, value in parsed.drive_kwargs.items() if name not in add_actuator_params}
-        battery_path = parsed.battery_path
-        if battery_path is not None:
-            if motor_spec is None:
-                raise ValueError(
-                    f"Actuator prim {prim.GetPath()} draws from battery '{battery_path}' but has no motor; "
-                    "apply a motor schema such as NewtonDCMotorAPI"
-                )
-            motor_spec[1]["supply_from_battery"] = True
-        if motor_spec is not None:
-            motor_class, motor_kwargs = motor_spec
-            resolved_motor = motor_class.resolve_arguments(motor_kwargs)
-            motor_spec = (motor_class, {k: v for k, v in motor_kwargs.items() if k in resolved_motor})
-        actuator = builder.add_actuator(
+        builder.add_actuator(
             parsed.drive_class,
             index=dof_index,
             clamping=clamping_specs if clamping_specs else None,
             pos_index=pos_index,
-            input_processors=input_processor_specs,
-            motor=motor_spec,
+            command_interface=command_interface_spec,
+            sensor=sensor_spec,
             **drive_kwargs,
         )
-        if battery_path is not None:
-            battery_actuators.setdefault(battery_path, []).append(actuator)
         actuator_count += 1
     if verbose and actuator_count > 0:
         logger.info("Added %s actuator(s) from USD", actuator_count)
-    for battery_path in battery_actuators.keys() - batteries.keys():
-        # A battery may sit outside root_path, e.g. shared by several robots.
-        battery = None
-        if not any(re.match(pattern, battery_path) for pattern in ignore_paths):
-            battery = parse_battery_prim(stage.GetPrimAtPath(battery_path))
-        if battery is None:
-            raise ValueError(f"Actuators reference '{battery_path}' in 'newton:supply', which is not a battery prim")
-        batteries[battery_path] = battery
-    for path, battery in batteries.items():
-        if path in battery_actuators:
-            builder.add_battery(battery.battery_class, battery_actuators[path], **battery.battery_kwargs)
 
     result = {
         "fps": stage.GetFramesPerSecond(),

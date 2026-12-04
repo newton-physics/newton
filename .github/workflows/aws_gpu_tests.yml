@@ -245,7 +245,7 @@ jobs:
         run: df -h
 
       # The first OVRTX renderer otherwise spends minutes compiling Vulkan shaders
-      # in the driver. OVRTX 0.6 moved the writable cache out of its installed package.
+      # in the driver.
       - name: Locate OVRTX shader cache
         id: ovrtx-shader-cache
         if: env.DEPENDENCY_SET == 'locked'
@@ -258,17 +258,12 @@ jobs:
           from importlib.metadata import version
           from pathlib import Path
 
-          import ovrtx
-
           renderer_version = version("ovrtx")
-          if renderer_version.startswith("0.5."):
-              shader_cache = Path(ovrtx.__file__).parent / "bin/cache/nv_shadercache"
-          else:
-              cache_root = Path(os.environ.get("XDG_CACHE_HOME", ""))
-              if not cache_root.is_absolute():
-                  cache_root = Path.home() / ".cache"
-              release = ".".join(renderer_version.split(".")[:3])
-              shader_cache = cache_root / "ovrtx" / release / "nv_shadercache"
+          cache_root = Path(os.environ.get("XDG_CACHE_HOME", ""))
+          if not cache_root.is_absolute():
+              cache_root = Path.home() / ".cache"
+          release = ".".join(renderer_version.split(".")[:3])
+          shader_cache = cache_root / "ovrtx" / release / "nv_shadercache"
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
               print(f"OVRTX_SHADER_CACHE={shader_cache}", file=output)

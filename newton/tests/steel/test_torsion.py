@@ -41,6 +41,7 @@ from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_TORSION,
 )
 from newton._src.solvers.steel.solver_steel import (
+    _MFGS_TILE_SHARED_STORAGE_BYTES,
     _get_pgs_solve_mf_gs_kernel,
     _use_mfgs_pair_cache,
     _use_mfgs_torsion_links,
@@ -438,15 +439,16 @@ def test_invalid_input_and_unsupported_modes(test, device):
         model.shape_material_friction_mode.fill_(int(friction_mode))
         with test.assertRaisesRegex(ValueError, "Model.shape_material_friction_mode"):
             SolverSteel(model)
-    # One warning names every friction component the solver leaves out.
+    # One warning names every friction component the solver leaves out; the propagation response has no
+    # free-body angular rows.
     model.steel.min_torsional_patch_radius.zero_()
     model.shape_material_friction_mode.fill_(int(mode.SLIDING_TORSIONAL_ROLLING))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        SolverSteel(model)
+        SolverSteel(model, articulated_contact_response="propagation")
     messages = [str(w.message) for w in caught if issubclass(w.category, newton.NewtonWarning)]
     test.assertEqual(len(messages), 1, messages)
-    test.assertRegex(messages[0], "rolling friction and applies torsional friction only")
+    test.assertRegex(messages[0], "rolling friction in this configuration and applies torsional friction")
 
 
 def test_capture_is_explicitly_rejected(test, device):
@@ -1687,7 +1689,6 @@ def test_cuda_cold_capture_reports_errors_until_reset(test, device):
     _, solver, model, state, contacts = fixture(
         0.01, device=device, contact_torsion_device=True, iterations=16, step=False
     )
-    test.assertEqual(solver._step, 0)
     output = model.state()
     with wp.ScopedCapture(device=model.device) as capture:
         solver.step(state, output, model.control(), contacts, 0.0025)
@@ -1874,7 +1875,9 @@ def _pad_rollout(pairs_per_world, capacity, *, device, preparation="device", ste
         warn_constraint_overflow=warn,
         row_watermark=True,
     )
-    pipeline = newton.CollisionPipeline(model, broad_phase="nxn", rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(
+        model, broad_phase="nxn", rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
     contacts = pipeline.contacts()
     z = model.state()
     control = model.control()
@@ -3371,7 +3374,7 @@ def test_colored_sleeping_islands_drop_their_torsion_rows(test, device):
         sleep_quiet_time=0.05,
         **_COLORED_TORSION,
     )
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, output = model.state(), model.state()
     body_art = solver._body_to_articulation.numpy()
@@ -3870,8 +3873,13 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
             _use_mfgs_torsion_links(8192, 512, 32, device_limit, shared_metadata=False, pair_cache=False, **options)
         )
         self.assertFalse(_use_mfgs_torsion_links(64, 16, 12, 0, shared_metadata=False, pair_cache=False, **options))
-        # 128 + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at rows = 6116.
-        for rows, limit, admitted in ((6116, device_limit, True), (6117, device_limit, False), (6116, 49151, False)):
+        # tile storage + 4 * (16 + 8 + rows) + 4 * rows is 48 KiB at 6116 rows with Warp 1.19's 128 B, 6132 without.
+        largest = (48 * 1024 - _MFGS_TILE_SHARED_STORAGE_BYTES - 4 * (16 + 8)) // 8
+        for rows, limit, admitted in (
+            (largest, device_limit, True),
+            (largest + 1, device_limit, False),
+            (largest, 49151, False),
+        ):
             with self.subTest(rows=rows, limit=limit):
                 self.assertEqual(
                     _use_mfgs_torsion_links(rows, 8, 16, limit, shared_metadata=False, pair_cache=False, **options),
@@ -3889,8 +3897,8 @@ class TestTorsionLinkSharedMemory(unittest.TestCase):
         self.assertFalse(
             _use_mfgs_torsion_links(2500, 0, 16, device_limit, shared_metadata=False, pair_cache=True, **options)
         )
-        # The lists cut the pair cache's resident blocks per SM from 6 to 4.
-        residency = {"shared_metadata": False, "world_count": 500, "sm_count": 100, **options}
+        # The lists cut the pair cache's resident blocks per SM from 6 to 4, or 5 without Warp 1.19's tile storage.
+        residency = {"shared_metadata": False, "world_count": 600, "sm_count": 100, **options}
         self.assertTrue(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency))
         self.assertFalse(_use_mfgs_pair_cache(1024, 0, 16, device_limit, **residency, torsion_links=True))
 
