@@ -28,7 +28,7 @@ the solver, which consumes them.
 
    import newton
 
-   pipeline = newton.CollisionPipeline(model, deterministic=True)
+   pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
    solver = newton.solvers.SolverXPBD(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
    contacts = pipeline.contacts()
@@ -38,16 +38,16 @@ the solver, which consumes them.
        solver.step(state_0, state_1, control, contacts, dt)
        state_0, state_1 = state_1, state_0
 
-A solver's ``deterministic`` argument defaults to ``None``, which inherits
-``wp.config.deterministic`` at construction. Prefer the per-object arguments
-over setting ``wp.config.deterministic = wp.DeterministicMode.RUN_TO_RUN``
-process-wide: the global setting is also Warp's default for every module that
-does not set its own option, so it additionally compiles the collision
-pipeline's kernels, other Newton utility kernels, and your own kernels with
-recorded atomics. That costs speed and memory and can overflow the record
-buffers of kernels with many atomics per thread. It does not enable the
-collision pipeline's contact sorting, which follows only the pipeline's own
-``deterministic`` flag.
+The ``deterministic`` argument of the collision pipeline and of the solvers
+defaults to ``None``, which inherits ``wp.config.deterministic`` at
+construction. Prefer the per-object arguments over setting
+``wp.config.deterministic = wp.DeterministicMode.RUN_TO_RUN`` process-wide: the
+global setting is also Warp's default for every module that does not set its
+own option, so it additionally compiles other Newton utility kernels and your
+own kernels with recorded atomics. That costs speed and memory and can overflow
+the record buffers of kernels with many atomics per thread. The collision
+pipeline's kernels opt out of it and rely on the pipeline's own deterministic
+mode.
 
 Sources of nondeterminism
 -------------------------
@@ -76,12 +76,16 @@ thread are already deterministic and cost nothing extra.
 Collision pipeline
 ------------------
 
-``CollisionPipeline(deterministic=True)`` sorts contacts into a canonical order
-after the narrow phase, breaks contact-reduction ties with geometry-derived
-fingerprints, and accumulates hydroelastic aggregates in fixed point; see
-:ref:`Deterministic Contacts`. Contact matching (``contact_matching`` other than
-``"disabled"``) implies ``deterministic=True``. Deterministic mode disables
-hydroelastic pre-pruning, so its contact set differs from the default.
+``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)`` sorts
+contacts into a canonical order after the narrow phase, breaks
+contact-reduction ties with geometry-derived fingerprints, and accumulates
+hydroelastic aggregates in fixed point; see :ref:`Deterministic Contacts`.
+Contact matching (``contact_matching`` other than ``"disabled"``) implies
+``RUN_TO_RUN``. Deterministic mode disables hydroelastic pre-pruning, so its
+contact set differs from the default. The pipeline does not support
+``GPU_TO_GPU``: passing it raises :class:`ValueError`, and inheriting it from
+``wp.config.deterministic`` emits a :class:`~newton.NewtonWarning` and runs
+``RUN_TO_RUN``. Passing a ``bool`` is deprecated.
 
 Solver support
 --------------
@@ -101,14 +105,17 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
      - Notes
    * - :class:`~solvers.SolverXPBD`
      - Yes
-     - Warp deterministic mode on the solver's atomic kernels.
+     - Warp deterministic mode on the solver's atomic kernels; rigid-contact
+       corrections are summed per body in contact order instead.
    * - :class:`~solvers.SolverSemiImplicit`
      - Yes
-     - Warp deterministic mode. With triangle contact enabled, large meshes
+     - Warp deterministic mode; rigid-contact forces are summed per body in
+       contact order instead. With triangle contact enabled, large meshes
        cannot be graph-captured in this mode (see `Performance`_).
    * - :class:`~solvers.SolverFeatherstone`
      - Yes
-     - Warp deterministic mode on the solver's atomic kernels.
+     - Warp deterministic mode on the solver's atomic kernels; rigid-contact
+       forces are summed per body in contact order instead.
    * - :class:`~solvers.SolverVBD`
      - Yes
      - Warp deterministic mode; body-particle contacts are gathered per
@@ -126,9 +133,10 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
      - CPU; partial GPU
      - The CPU backend (``use_mujoco_cpu=True``) is deterministic. Native
        MuJoCo Warp backends receive ``DeterminismType.ALL`` before constants
-       are initialized, and select their supported deterministic kernels.
-       MuJoCo Warp 4.0.0 still lacks contact and constraint sorting, so this
-       is not a bitwise trajectory guarantee. See
+       are initialized, select their supported deterministic kernels, and
+       sort contacts and constraint rows canonically. MuJoCo Warp does not
+       promise complete stepping determinism, so this is not a bitwise
+       guarantee for every model. See
        :ref:`mujoco-determinism` for configuration and downstream limits.
    * - :class:`~solvers.SolverStyle3D`
      - No
@@ -167,10 +175,20 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   the launch size times the per-thread record bound. Contact kernels launch over
   the whole contact buffer, so under graph replay their cost follows the buffer
   size rather than the number of contacts.
+- **Per-body contact sums.** :class:`~solvers.SolverXPBD`,
+  :class:`~solvers.SolverSemiImplicit`, and :class:`~solvers.SolverFeatherstone`
+  avoid recorded atomics for rigid contacts: each contact stores its result for
+  both bodies in its own slots, and a second kernel sums each body's slots in
+  contact order. The contacts are grouped by body with one integer sort per
+  step, so the rigid-contact cost no longer includes sorting worst-case record
+  buffers. Particle contacts and joints still use recorded atomics.
 - **Memory.** Record buffers are sized for the worst case and stay allocated for
   the lifetime of a captured graph.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
+  MuJoCo Warp also sorts its contacts and constraint rows itself, but its
+  deterministic reductions cost far more than that sorting; see
+  :ref:`mujoco-determinism`.
 
 Some combinations currently hit record-buffer limits:
 
@@ -181,6 +199,9 @@ Some combinations currently hit record-buffer limits:
   launches one thread per triangle-particle pair, so for large meshes its
   worst-case record buffer exceeds Warp's 32-bit array limit during graph
   capture. Step eagerly or pass ``enable_tri_contact=False``.
+- :class:`~solvers.SolverMuJoCo` sizes MuJoCo Warp's deterministic record
+  buffers by ``njmax``, ``nconmax``, and the world count, so larger models with
+  many worlds can exceed device memory or Warp's 32-bit array limit.
 
 In practice:
 

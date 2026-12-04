@@ -16,8 +16,8 @@ from newton._src.solvers.kamino._src.core.data import DataKamino
 from newton._src.solvers.kamino._src.core.math import quat_exp
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.kinematics.joints import JointActuationType, compute_joints_data
-from newton._src.solvers.kamino._src.utils.logger import reset_log_level, set_log_level
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils.testing import build_unary_revolute_joint_test
 
 logger = logging.getLogger(__name__)
@@ -141,24 +141,14 @@ def set_joint_follower_body_state(model: ModelKamino, data: DataKamino):
 ###
 
 
-class TestKinematicsJoints(unittest.TestCase):
+class TestKinematicsJoints(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True to enable verbose output
 
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
+        setup_test_output(self, verbose=self.verbose)
 
     def test_01_single_revolute_joint(self):
         # Construct the model description
@@ -311,8 +301,7 @@ class TestKinematicsJoints(unittest.TestCase):
             q_j_np = data.joints.q_j.numpy().copy()
             dq_j_np = data.joints.dq_j.numpy().copy()
             m_j_np = data.joints.m_j.numpy().copy()
-            inv_m_j_np = data.joints.inv_m_j.numpy().copy()
-            dq_b_j_np = data.joints.dq_b_j.numpy().copy()
+            h_j_np = data.joints.h_j.numpy().copy()
             tau_j_np = data.joints.tau_j.numpy().copy()
             q_j_ref_np = data.joints.q_j_ref.numpy().copy()
             dq_j_ref_np = data.joints.dq_j_ref.numpy().copy()
@@ -322,8 +311,7 @@ class TestKinematicsJoints(unittest.TestCase):
             logger.debug("[measured]:  q_j: %s", q_j_np)
             logger.debug("[measured]: dq_j: %s\n", dq_j_np)
             logger.debug("[measured]: m_j: %s", m_j_np)
-            logger.debug("[measured]: inv_m_j: %s", inv_m_j_np)
-            logger.debug("[measured]: dq_b_j: %s\n", dq_b_j_np)
+            logger.debug("[measured]: h_j: %s\n", h_j_np)
             logger.debug("[measured]: tau_j: %s\n", tau_j_np)
             logger.debug("[measured]: q_j_ref: %s", q_j_ref_np)
             logger.debug("[measured]: dq_j_ref: %s\n", dq_j_ref_np)
@@ -359,9 +347,7 @@ class TestKinematicsJoints(unittest.TestCase):
                     + k_p_j_np[0] * (q_j_ref_np[0] - q_j_np[0])
                     + k_d_j_np[0] * dq_j_ref_np[0]
                 )
-            inv_m_j_exp_val = 1.0 / m_j_exp_val
             h_j_exp_val = a_j_np[0] * dq_j_np[0] + dt * tau_j_exp_val
-            dq_b_j_exp_val = inv_m_j_exp_val * h_j_exp_val
 
             # Construct expected joint data
             r_j_expected = np.array([J_DR_J[0], J_DR_J[1], J_DR_J[2], ROT_RES[1], ROT_RES[2]], dtype=np.float32)
@@ -371,17 +357,13 @@ class TestKinematicsJoints(unittest.TestCase):
             m_j_expected = np.array([m_j_exp_val], dtype=np.float32)
             tau_j_expected = np.array([tau_j_exp_val], dtype=np.float32)
             h_j_expected = np.array([h_j_exp_val], dtype=np.float32)
-            inv_m_j_expected = np.array([inv_m_j_exp_val], dtype=np.float32)
-            dq_b_j_expected = np.array([dq_b_j_exp_val], dtype=np.float32)
             logger.debug("[expected]:  r_j: %s", r_j_expected)
             logger.debug("[expected]: dr_j: %s", dr_j_expected)
             logger.debug("[expected]:  q_j: %s", q_j_expected)
             logger.debug("[expected]: dq_j: %s\n", dq_j_expected)
             logger.debug("[expected]: m_j: %s", m_j_expected)
             logger.debug("[expected]: tau_j: %s", tau_j_expected)
-            logger.debug("[expected]: h_j: %s", h_j_expected)
-            logger.debug("[expected]: inv_m_j: %s", inv_m_j_expected)
-            logger.debug("[expected]: dq_b_j: %s\n", dq_b_j_expected)
+            logger.debug("[expected]: h_j: %s\n", h_j_expected)
 
             # Check the joint data values
             np.testing.assert_allclose(r_j_np, r_j_expected, atol=1e-6)
@@ -389,8 +371,7 @@ class TestKinematicsJoints(unittest.TestCase):
             np.testing.assert_allclose(q_j_np, q_j_expected, atol=1e-6)
             np.testing.assert_allclose(dq_j_np, dq_j_expected, atol=1e-6)
             np.testing.assert_allclose(m_j_np, m_j_expected, atol=1e-6)
-            np.testing.assert_allclose(inv_m_j_np, inv_m_j_expected, atol=1e-6)
-            np.testing.assert_allclose(dq_b_j_np, dq_b_j_expected, atol=1e-6)
+            np.testing.assert_allclose(h_j_np, h_j_expected, atol=1e-6)
 
     def test_04_multiple_dynamic_revolute_joints(self):
         # Construct the model description, without effort limits to ensure we're
@@ -443,8 +424,7 @@ class TestKinematicsJoints(unittest.TestCase):
         q_j_np = data.joints.q_j.numpy().copy()
         dq_j_np = data.joints.dq_j.numpy().copy()
         m_j_np = data.joints.m_j.numpy().copy()
-        inv_m_j_np = data.joints.inv_m_j.numpy().copy()
-        dq_b_j_np = data.joints.dq_b_j.numpy().copy()
+        h_j_np = data.joints.h_j.numpy().copy()
         tau_j_np = data.joints.tau_j.numpy().copy()
         q_j_ref_np = data.joints.q_j_ref.numpy().copy()
         dq_j_ref_np = data.joints.dq_j_ref.numpy().copy()
@@ -454,8 +434,7 @@ class TestKinematicsJoints(unittest.TestCase):
         logger.debug("[measured]:  q_j: %s", q_j_np)
         logger.debug("[measured]: dq_j: %s\n", dq_j_np)
         logger.debug("[measured]: m_j: %s", m_j_np)
-        logger.debug("[measured]: inv_m_j: %s", inv_m_j_np)
-        logger.debug("[measured]: dq_b_j: %s\n", dq_b_j_np)
+        logger.debug("[measured]: h_j: %s\n", h_j_np)
         logger.debug("[measured]: tau_j: %s\n", tau_j_np)
         logger.debug("[measured]: q_j_ref: %s", q_j_ref_np)
         logger.debug("[measured]: dq_j_ref: %s\n", dq_j_ref_np)
@@ -469,12 +448,10 @@ class TestKinematicsJoints(unittest.TestCase):
         k_p_j_np = model.joints.k_p_j.numpy().copy()
         k_d_j_np = model.joints.k_d_j.numpy().copy()
         m_j_exp_val = a_j_np[0] + dt * (b_j_np[0] + k_d_j_np[0]) + dt * dt * k_p_j_np[0]
-        inv_m_j_exp_val = 1.0 / m_j_exp_val
         tau_j_exp_val = (
             tau_j_np[0] + tau_j_ref_np[0] + k_p_j_np[0] * (q_j_ref_np[0] - q_j_np[0]) + k_d_j_np[0] * dq_j_ref_np[0]
         )
         h_j_exp_val = a_j_np[0] * dq_j_np[0] + dt * tau_j_exp_val
-        dq_b_j_exp_val = inv_m_j_exp_val * h_j_exp_val
 
         # Construct expected joint data
         r_j_expected = np.array([J_DR_J[0], J_DR_J[1], J_DR_J[2], ROT_RES[1], ROT_RES[2]], dtype=np.float32)
@@ -483,8 +460,6 @@ class TestKinematicsJoints(unittest.TestCase):
         dq_j_expected = np.array([J_DOMEGA_J[0]], dtype=np.float32)
         m_j_expected = np.array([m_j_exp_val], dtype=np.float32)
         h_j_expected = np.array([h_j_exp_val], dtype=np.float32)
-        inv_m_j_expected = np.array([inv_m_j_exp_val], dtype=np.float32)
-        dq_b_j_expected = np.array([dq_b_j_exp_val], dtype=np.float32)
 
         # Tile expected values for all joints
         r_j_expected = np.tile(r_j_expected, builder.world_count)
@@ -493,16 +468,12 @@ class TestKinematicsJoints(unittest.TestCase):
         dq_j_expected = np.tile(dq_j_expected, builder.world_count)
         m_j_expected = np.tile(m_j_expected, builder.world_count)
         h_j_expected = np.tile(h_j_expected, builder.world_count)
-        inv_m_j_expected = np.tile(inv_m_j_expected, builder.world_count)
-        dq_b_j_expected = np.tile(dq_b_j_expected, builder.world_count)
         logger.debug("[expected]:  r_j: %s", r_j_expected)
         logger.debug("[expected]: dr_j: %s", dr_j_expected)
         logger.debug("[expected]:  q_j: %s", q_j_expected)
         logger.debug("[expected]: dq_j: %s\n", dq_j_expected)
         logger.debug("[expected]: m_j: %s", m_j_expected)
-        logger.debug("[expected]: h_j: %s", h_j_expected)
-        logger.debug("[expected]: inv_m_j: %s", inv_m_j_expected)
-        logger.debug("[expected]: dq_b_j: %s\n", dq_b_j_expected)
+        logger.debug("[expected]: h_j: %s\n", h_j_expected)
 
         # Check the joint data values
         np.testing.assert_allclose(r_j_np, r_j_expected, atol=1e-6)
@@ -510,8 +481,7 @@ class TestKinematicsJoints(unittest.TestCase):
         np.testing.assert_allclose(q_j_np, q_j_expected, atol=1e-6)
         np.testing.assert_allclose(dq_j_np, dq_j_expected, atol=1e-6)
         np.testing.assert_allclose(m_j_np, m_j_expected, atol=1e-6)
-        np.testing.assert_allclose(inv_m_j_np, inv_m_j_expected, atol=1e-6)
-        np.testing.assert_allclose(dq_b_j_np, dq_b_j_expected, atol=1e-6)
+        np.testing.assert_allclose(h_j_np, h_j_expected, atol=1e-6)
 
     def test_05_implicit_dynamics_minimum_mass(self):
         # Construct the model description with implicit actuator dynamics
@@ -538,11 +508,12 @@ class TestKinematicsJoints(unittest.TestCase):
         compute_joints_data(model=model, data=data, q_j_p=wp.zeros_like(data.joints.q_j))
 
         # Check that effective inertia is clamped to a small positive value, and
-        # the inverse of it is a valid number
+        # the inverse of it is a finite number
         m_j_np = data.joints.m_j.numpy().copy()
-        inv_m_j_np = data.joints.inv_m_j.numpy().copy()
         self.assertTrue(m_j_np[0] > 0, "Internal effective inertia should be positive.")
-        self.assertFalse(math.isnan(inv_m_j_np[0]), "Inverse internal effective inertia should be valid number.")
+        self.assertTrue(
+            math.isfinite(np.float32(1.0) / m_j_np[0]), "Inverse internal effective inertia should be finite."
+        )
 
 
 ###

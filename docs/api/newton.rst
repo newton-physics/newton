@@ -30,6 +30,7 @@ newton
 
    Axis
    BodyFlags
+   CameraLensType
    CollisionPipeline
    CollisionSubstepScheduler
    Contacts
@@ -50,6 +51,7 @@ newton
    Rod
    SDF
    ShapeFlags
+   ShapeFrictionMode
    State
    StateFlags
    TendonGuide
@@ -84,4 +86,4 @@ newton
    * - ``MAXVAL``
      - ``10000000000.0``
    * - ``__version__``
-     - ``1.9.0.dev0``
+     - ``1.10.0.dev0``

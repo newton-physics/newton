@@ -6,21 +6,23 @@
 Use the translation gizmo to move the plug toward the socket.
 Click an axis arrow to slide along one axis, or a plane square
 for two-axis motion. The latch deflects on entry and locks
-the plug once fully inserted.
+the plug once fully inserted. Right-drag the latch down and back
+to unplug.
 
 Success criteria:
 - A cable-attached RJ45 plug and matching socket appear.
 - Drag the translation gizmo along the insertion axis: the latch deflects and the plug seats in the
   socket.
 - The seated latch prevents simply withdrawing the plug.
-- Depress the latch and withdraw the plug using the gizmo; the plug releases without passing through
-  the socket walls.
+- Right-drag the latch down and pull back, with or without the gizmo: the plug releases without
+  passing through the socket walls.
 
 Runs:
 - `python -m newton.examples contacts_rj45_plug`
 """
 
 import dataclasses
+import logging
 
 import numpy as np
 import warp as wp
@@ -31,6 +33,8 @@ import newton.examples
 import newton.usd
 from newton.math import quat_between_vectors_robust
 from newton.solvers import SolverVBD
+
+logger = logging.getLogger(__name__)
 
 CONTACT_KE = 1.0e5
 CONTACT_KD = 0.0
@@ -44,6 +48,11 @@ SHAPE_CFG = newton.ModelBuilder.ShapeConfig(
     mu_torsional=0.0,
     mu_rolling=0.0,
 )
+
+# Picking commands an acceleration, so its force on the latch scales with the latch's inertia. A
+# denser latch gets a press strong enough to hold it down against its return spring while the plug
+# is pulled out.
+LATCH_SHAPE_CFG = dataclasses.replace(SHAPE_CFG, density=30.0 * SHAPE_CFG.density)
 
 MESH_SDF_MAX_RESOLUTION = 128
 MESH_SDF_NARROW_BAND_RANGE = (-2.0 * SHAPE_CFG.gap, 2.0 * SHAPE_CFG.gap)
@@ -79,13 +88,12 @@ def _apply_gizmo_force(
     latch_idx: int,
     gravity: wp.vec3,
 ):
-    """Apply forces based on interaction mode.
+    """Apply the gizmo spring to the plug and latch, and cancel their gravity.
 
-    ``pick_body[0]`` encodes the mode:
-      * ``>= 0`` -- viewer is picking that body index (damping only on others)
-      * ``< 0``  -- spring toward ``pick_target[0]``
-
-    Also cancels gravity for the plug and latch so only the cable sags.
+    The spring pulls the plug toward ``pick_target[0]``, and gives the latch the same acceleration so
+    it moves with the plug. The body the viewer picks, ``pick_body[0]``, gets no gizmo force: the pick
+    drives it, while the gizmo keeps driving the other body. Gravity is canceled on both bodies, so
+    only the cable sags.
     """
     # Cancel gravity for plug and latch unconditionally.
     anti_g0 = -gravity * body_mass[plug_idx]
@@ -96,32 +104,21 @@ def _apply_gizmo_force(
     target = pick_target[0]
     picked_body = pick_body[0]
 
-    if picked_body >= 0:
-        if picked_body != plug_idx:
-            vel0 = wp.spatial_top(body_qd[plug_idx])
-            mass0 = body_mass[plug_idx]
-            f0 = -(10.0 + mass0) * damping * vel0
-            wp.atomic_add(body_f, plug_idx, wp.spatial_vector(f0, wp.vec3(0.0)))
-        if picked_body != latch_idx:
-            vel1 = wp.spatial_top(body_qd[latch_idx])
-            mass1 = body_mass[latch_idx]
-            f1 = -(10.0 + mass1) * damping * vel1
-            wp.atomic_add(body_f, latch_idx, wp.spatial_vector(f1, wp.vec3(0.0)))
-        return
-
     pos0 = wp.transform_get_translation(body_q[plug_idx])
-    vel0 = wp.spatial_top(body_qd[plug_idx])
     mass0 = body_mass[plug_idx]
     mult0 = 10.0 + mass0
 
-    f0 = mult0 * (stiffness * (target - pos0) - damping * vel0)
-    wp.atomic_add(body_f, plug_idx, wp.spatial_vector(f0, wp.vec3(0.0)))
+    if picked_body != plug_idx:
+        vel0 = wp.spatial_top(body_qd[plug_idx])
+        f0 = mult0 * (stiffness * (target - pos0) - damping * vel0)
+        wp.atomic_add(body_f, plug_idx, wp.spatial_vector(f0, wp.vec3(0.0)))
 
-    vel1 = wp.spatial_top(body_qd[latch_idx])
-    mass1 = body_mass[latch_idx]
-    spring_accel = (target - pos0) * (mult0 * stiffness / mass0)
-    f1 = spring_accel * mass1 - vel1 * ((10.0 + mass1) * damping)
-    wp.atomic_add(body_f, latch_idx, wp.spatial_vector(f1, wp.vec3(0.0)))
+    if picked_body != latch_idx:
+        vel1 = wp.spatial_top(body_qd[latch_idx])
+        mass1 = body_mass[latch_idx]
+        spring_accel = (target - pos0) * (mult0 * stiffness / mass0)
+        f1 = spring_accel * mass1 - vel1 * ((10.0 + mass1) * damping)
+        wp.atomic_add(body_f, latch_idx, wp.spatial_vector(f1, wp.vec3(0.0)))
 
 
 @wp.kernel
@@ -283,7 +280,7 @@ class Example:
         latch_shape = builder.add_shape_mesh(
             self._latch_body,
             mesh=latch_mesh,
-            cfg=SHAPE_CFG,
+            cfg=LATCH_SHAPE_CFG,
         )
         connector_shapes = (socket_shape, plug_shape, latch_shape)
 
@@ -498,7 +495,9 @@ class Example:
         if len(overflow):
             for i in overflow:
                 label = self.model.body_label[i] if hasattr(self.model, "body_label") else i
-                print(f"[contact overflow] body {label} (idx={i}): {counts[i]} contacts (buffer={buf})")
+                logger.warning(
+                    "Contact overflow on body %s (idx=%d): %d contacts (buffer=%d)", label, i, counts[i], buf
+                )
 
         # Snap gizmo to the plug when the user isn't dragging it.
         gizmo_active = bool(getattr(self.viewer, "gizmo_is_using", False))

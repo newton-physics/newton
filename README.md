@@ -19,9 +19,7 @@ Newton was initiated by [Disney Research](https://www.disneyresearch.com/), [Goo
 
 - **Python** 3.11+
 - **OS:** Linux (x86-64, aarch64), Windows (x86-64), or macOS (CPU only)
-- **GPU:** Since Warp 1.18, standard Warp wheels require an NVIDIA Turing GPU (compute capability 7.5+) and driver R580+ for CUDA acceleration.
-  On an R545–R579 driver or an older supported GPU, install with `warp-lang==1.17.0` (see the installation guide).
-  No local CUDA Toolkit is required; macOS runs on CPU.
+- **GPU:** NVIDIA GPU (Turing or newer), driver R580 or newer (CUDA 13). No local CUDA Toolkit installation required. macOS runs on CPU.
 
 For detailed system requirements, see the [installation guide](https://newton-physics.github.io/newton/latest/guide/installation.html). For tested configurations and Newton's versioning and deprecation policies, see the [compatibility guide](https://newton-physics.github.io/newton/latest/guide/compatibility.html).
 
@@ -736,6 +734,26 @@ python -m newton.examples --describe robot_omniwheel
     </td>
   </tr>
   <tr>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/sensors/example_sensor_tactile.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_sensor_tactile.jpg" alt="Sensor Tactile">
+      </a>
+    </td>
+    <td align="center" width="33%">
+    </td>
+    <td align="center" width="33%">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <code>python -m newton.examples sensor_tactile</code>
+    </td>
+    <td align="center" width="33%">
+    </td>
+    <td align="center" width="33%">
+    </td>
+  </tr>
+  <tr>
     <td colspan="3"><h3>Selection Examples</h3></td>
   </tr>
   <tr>
@@ -843,6 +861,18 @@ python -m newton.examples --describe robot_omniwheel
     </td>
     <td align="center" width="33%">
       <code>python -m newton.examples diffsim_bear</code>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/diffsim/example_diffsim_anymal_backflip.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_diffsim_anymal_backflip.jpg" alt="DiffSim Anymal Backflip">
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <code>python -m newton.examples diffsim_anymal_backflip</code>
     </td>
   </tr>
   <tr>
@@ -1137,6 +1167,9 @@ python -m newton.examples --describe robot_omniwheel
       </a>
     </td>
     <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/mujoco/example_mujoco_flex.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_mujoco_flex.jpg" alt="MuJoCo Flex">
+      </a>
     </td>
     <td align="center" width="33%">
     </td>
@@ -1146,6 +1179,7 @@ python -m newton.examples --describe robot_omniwheel
       <code>python -m newton.examples mujoco_sleeping</code>
     </td>
     <td align="center" width="33%">
+      <code>python -m newton.examples mujoco_flex</code>
     </td>
     <td align="center" width="33%">
     </td>

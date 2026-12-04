@@ -52,7 +52,7 @@ class ClampingBase:
 
         Args:
             device: Warp device to use.
-            num_actuators: Number of actuators (DOFs) this clamping manages.
+            num_actuators: Number of actuators this clamping manages.
         """
 
     evaluate_clamp: ClassVar[wp.Function | None] = None
@@ -104,10 +104,14 @@ class ClampingBase:
         Args:
             src_forces: Input effort buffer [N or N·m] to read. Shape ``(N,)``.
             dst_forces: Output effort buffer [N or N·m] to write. Shape ``(N,)``.
-            positions: Joint positions [m or rad].
-            velocities: Joint velocities [m/s or rad/s].
-            pos_indices: Indices into *positions* for each DOF.
-            vel_indices: Indices into *velocities* for each DOF.
+            positions: Actuator positions [m or rad], measured by the
+                sensor if the actuator has one, see
+                :meth:`TransmissionBase.compute_state <newton.actuators.TransmissionBase.compute_state>`.
+            velocities: Actuator velocities [m/s or rad/s] of the simulated
+                joints, see
+                :meth:`TransmissionBase.compute_velocity <newton.actuators.TransmissionBase.compute_velocity>`.
+            pos_indices: Index of each actuator into *positions*.
+            vel_indices: Index of each actuator into *velocities*.
             device: Warp device for kernel launches.
             supply_voltage: Supply voltage [V], shape (N,), passed to DUTY clamps
                 when the actuator has a motor.

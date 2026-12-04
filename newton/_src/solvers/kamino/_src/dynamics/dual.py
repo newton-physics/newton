@@ -242,13 +242,6 @@ class DualProblemData:
     Shape of `(num_worlds,)`.
     """
 
-    mio: wp.array[wp.int32] | None = None
-    """
-    The matrix index offset of each Delassus matrix block.
-    This is applicable to `D` as well as to its (optional) factorizations.
-    Shape of `(num_worlds,)`.
-    """
-
     vio: wp.array[wp.int32] | None = None
     """
     The vector index offset of each constraint dimension vector block.
@@ -256,11 +249,10 @@ class DualProblemData:
     Shape of `(num_worlds,)`.
     """
 
-    D: wp.array[wp.float32] | None = None
+    D: wp.array2d[wp.float32] | None = None
     """
-    The flat array of Delassus matrix blocks (constraint-space apparent inertia).
+    Delassus matrix blocks stored in one row per world.
     Includes physical compliance when enabled, before numerical regularization.
-    Shape of `(sum_of_max_total_delassus_size,)`.
     """
 
     P: wp.array[wp.float32] | None = None
@@ -814,10 +806,15 @@ def _build_free_velocity_bias_contacts(
     contacts_gapfunc: wp.array[wp.vec4f],
     contacts_material: wp.array[wp.vec2f],
     contacts_gid: wp.array[wp.vec2i],
+    contacts_bid: wp.array[wp.vec2i],
+    contacts_position_A: wp.array[wp.vec3f],
+    contacts_position_B: wp.array[wp.vec3f],
     contacts_stiffness: wp.array[wp.float32],
     contacts_damping: wp.array[wp.float32],
     shape_stiffness: wp.array[wp.float32],
     shape_damping: wp.array[wp.float32],
+    data_bodies_q_i: wp.array[wp.transformf],
+    data_bodies_u_i: wp.array[wp.spatial_vectorf],
     problem_config: wp.array[DualProblemConfigStruct],
     problem_vio: wp.array[wp.int32],
     # Outputs:
@@ -901,6 +898,24 @@ def _build_free_velocity_bias_contacts(
     xi = inv_dt * penetration_k
     xi_relaxed = wp.max(-config.contact_recovery_speed, coefficient * wp.min(0.0, penetration_k)) + wp.max(0.0, xi)
 
+    # Apply restitution to a separated contact only if it closes within the step, as an impact without
+    # the gap allowance; otherwise it would rebound before reaching the surface
+    if epsilon_k > 0.0 and penetration_k > 0.0:
+        bids = contacts_bid[tid]
+        u_B = data_bodies_u_i[bids[1]]
+        r_B = contacts_position_B[tid] - wp.transform_get_translation(data_bodies_q_i[bids[1]])
+        v_c = wp.spatial_top(u_B) + wp.cross(wp.spatial_bottom(u_B), r_B)
+        if bids[0] >= 0:
+            u_A = data_bodies_u_i[bids[0]]
+            r_A = contacts_position_A[tid] - wp.transform_get_translation(data_bodies_q_i[bids[0]])
+            v_c -= wp.spatial_top(u_A) + wp.cross(wp.spatial_bottom(u_A), r_A)
+        normal = contacts_gapfunc[tid]
+        v_n = wp.dot(wp.vec3f(normal[0], normal[1], normal[2]), v_c)
+        if v_n + xi >= 0.0:
+            epsilon_k = 0.0
+        else:
+            xi_relaxed = 0.0
+
     # Gate contact stabilization for restitutive impacts with
     # critical restitution coefficients (i.e. epsilon_k >= 1.0)
     # NOTE: Otherwise the bias would be too large and destabilize the solver
@@ -930,8 +945,7 @@ def _build_free_velocity(
     # Inputs:
     model_info_bodies_offset: wp.array[wp.int32],
     data_bodies_u_i: wp.array[wp.spatial_vectorf],
-    jacobians_J_cts_offsets: wp.array[wp.int32],
-    jacobians_J_cts_data: wp.array[wp.float32],
+    jacobians_J_cts_data_storage: wp.array2d[wp.float32],
     problem_dim: wp.array[wp.int32],
     problem_vio: wp.array[wp.int32],
     problem_u_f: wp.array[wp.spatial_vectorf],
@@ -942,6 +956,7 @@ def _build_free_velocity(
 ):
     # Retrieve the thread index
     wid, tid = wp.tid()
+    jacobians_J_cts_data = jacobians_J_cts_data_storage[wid]
 
     # Retrieve the problem dimensions and matrix block index offset
     ncts = problem_dim[wid]
@@ -953,7 +968,6 @@ def _build_free_velocity(
     # Retrieve the world-specific data
     bio = model_info_bodies_offset[wid]
     nb = model_info_bodies_offset[wid + 1] - bio
-    cjmio = jacobians_J_cts_offsets[wid]
     vio = problem_vio[wid]
 
     # Compute the number of Jacobian rows, i.e. the number of body DoFs
@@ -962,8 +976,8 @@ def _build_free_velocity(
     # Compute the thread-specific index offset
     cts_offset = vio + tid
 
-    # Append the column offset to the Jacobian index
-    cjmio += nbd * tid
+    # Compute the Jacobian row offset
+    cjmio = nbd * tid
 
     # Extract the cached impact bias scaling (i.e. restitution coefficient)
     # NOTE: This is a quick hack to avoid multiple kernels. The
@@ -1064,17 +1078,17 @@ def _build_dual_preconditioner_all_constraints(
     # Inputs:
     problem_config: wp.array[DualProblemConfigStruct],
     problem_dim: wp.array[wp.int32],
-    problem_mio: wp.array[wp.int32],
     problem_vio: wp.array[wp.int32],
     problem_njc: wp.array[wp.int32],
     problem_nbc: wp.array[wp.int32],
     problem_nl: wp.array[wp.int32],
-    problem_D: wp.array[wp.float32],
+    problem_D_storage: wp.array2d[wp.float32],
     # Outputs:
     problem_P: wp.array[wp.float32],
 ):
     # Retrieve the thread index
     wid, tid = wp.tid()
+    problem_D = problem_D_storage[wid]
 
     # Retrieve the world-specific problem config
     config = problem_config[wid]
@@ -1085,9 +1099,6 @@ def _build_dual_preconditioner_all_constraints(
     # Skip if row index exceed the problem size
     if tid >= ncts or not config.preconditioning:
         return
-
-    # Retrieve the matrix index offset of the world
-    mio = problem_mio[wid]
 
     # Retrieve the vector index offset of the world
     vio = problem_vio[wid]
@@ -1102,7 +1113,7 @@ def _build_dual_preconditioner_all_constraints(
         tid,
         njlc,
         problem_D,
-        mio,
+        0,
         ncts + 1,
         vio,
         problem_P,
@@ -1158,14 +1169,14 @@ def _build_dual_preconditioner_all_constraints_sparse(
 def _apply_dual_preconditioner_to_matrix(
     # Inputs:
     problem_dim: wp.array[wp.int32],
-    problem_mio: wp.array[wp.int32],
     problem_vio: wp.array[wp.int32],
     problem_P: wp.array[wp.float32],
     # Outputs:
-    X: wp.array[wp.float32],
+    X_storage: wp.array2d[wp.float32],
 ):
     # Retrieve the thread index
     wid, tid = wp.tid()
+    X = X_storage[wid]
 
     # Retrieve the number of active constraints in the world
     ncts = problem_dim[wid]
@@ -1182,14 +1193,11 @@ def _apply_dual_preconditioner_to_matrix(
     if i >= ncts or j >= ncts:
         return
 
-    # Retrieve the matrix index offset of the world
-    mio = problem_mio[wid]
-
     # Retrieve the vector index offset of the world
     vio = problem_vio[wid]
 
-    # Compute the global index of the matrix entry
-    m_ij = mio + ncts * i + j
+    # Compute the index within the world row
+    m_ij = ncts * i + j
 
     # Retrieve the i,j-th entry of the target matrix
     X_ij = X[m_ij]
@@ -1595,7 +1603,6 @@ class DualProblem:
                     # Capture references to arrays already create by the Delassus operator
                     maxdim=self._delassus.info.maxdim,
                     dim=self._delassus.info.dim,
-                    mio=None,
                     vio=self._delassus.info.vio,
                     D=None,
                     # Allocate new memory for the remaining dual problem quantities
@@ -1634,7 +1641,6 @@ class DualProblem:
                     # Capture references to arrays already create by the Delassus operator
                     maxdim=self._delassus.info.maxdim,
                     dim=self._delassus.info.dim,
-                    mio=self._delassus.info.mio,
                     vio=self._delassus.info.vio,
                     D=self._delassus.D,
                     # Allocate new memory for the remaining dual problem quantities
@@ -1709,6 +1715,7 @@ class DualProblem:
 
         # Build the dense Delassus operator if applicable
         # NOTE: We build this first since it will update the arrays of active constraints
+        # and bound the compliance of the joint dynamic and effort rows read by later steps
         if not self._sparse:
             self._delassus.build(
                 model=model,
@@ -1716,6 +1723,8 @@ class DualProblem:
                 jacobians=jacobians,
                 reset_to_zero=reset_to_zero,
             )
+        else:
+            self._delassus.bound_joint_compliance()
 
         # Optionally also build the non-linear generalized force vector
         if self._compute_h:
@@ -1767,7 +1776,6 @@ class DualProblem:
                     # Inputs:
                     model.info.bodies_offset,
                     data.bodies.u_i,
-                    jacobians.data.J_cts_offsets,
                     jacobians.data.J_cts_data,
                     self._data.dim,
                     self._data.vio,
@@ -1845,15 +1853,13 @@ class DualProblem:
         """
         decoupling = self._joint_decoupling
         if self._sparse:
-            self._delassus.update_joint_decoupling()
+            self._delassus.update_joint_decoupling(reuse_diagonal=True)
         else:
             problem = self._data
-            decoupling.compute_body_share_dense(data.joints.inv_m_j, problem.dim, problem.mio, problem.vio, problem.D)
-            decoupling.scale_rows_dense(
-                problem.dim, problem.mio, problem.vio, self._size.max_of_max_total_cts, problem.D
-            )
+            decoupling.compute_body_share_dense(data.joints.inv_m_j, problem.dim, problem.vio, problem.D)
+            decoupling.scale_rows_dense(problem.dim, problem.vio, self._size.max_of_max_total_cts, problem.D)
             decoupling.add_joint_terms_dense(
-                data.joints.inv_m_j, data.joints.inv_m_a, problem.dim, problem.mio, problem.vio, problem.D
+                data.joints.inv_m_j, data.joints.inv_m_a, problem.dim, problem.vio, problem.D
             )
         decoupling.decouple_free_velocity(self._data.v_f)
 
@@ -2051,10 +2057,15 @@ class DualProblem:
                     contacts.gapfunc,
                     contacts.material,
                     contacts.gid_AB,
+                    contacts.bid_AB,
+                    contacts.position_A,
+                    contacts.position_B,
                     contacts.stiffness,
                     contacts.damping,
                     model.geoms.stiffness,
                     model.geoms.damping,
+                    data.bodies.q_i,
+                    data.bodies.u_i,
                     self._data.config,
                     self._data.vio,
                     # Outputs:
@@ -2078,7 +2089,6 @@ class DualProblem:
                 # Inputs:
                 model.info.bodies_offset,
                 data.bodies.u_i,
-                jacobians.data.J_cts_offsets,
                 jacobians.data.J_cts_data,
                 self._data.dim,
                 self._data.vio,
@@ -2121,7 +2131,6 @@ class DualProblem:
                     # Inputs:
                     self._data.config,
                     self._data.dim,
-                    self._data.mio,
                     self._data.vio,
                     self._data.njc,
                     self._data.nbc,
@@ -2148,7 +2157,6 @@ class DualProblem:
                 inputs=[
                     # Inputs:
                     self._data.dim,
-                    self._data.mio,
                     self._data.vio,
                     self._data.P,
                     # Outputs:
@@ -2181,7 +2189,6 @@ class DualProblem:
             inputs=[
                 # Inputs:
                 self._data.dim,
-                self._data.mio,
                 self._data.vio,
                 self._data.P,
                 # Outputs:
