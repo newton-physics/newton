@@ -978,6 +978,24 @@ class TestGeometryContactConversions(NewtonTestCase):
                 err_msg=f"Contact {i}: torque must be zero when body0 is static",
             )
 
+    def test_02b_kamino_to_newton_active_resets_offsets(self):
+        """K->N active path zeroes the offsets of reused Newton contacts, since its points are surface points."""
+        model, state, newton_contacts = self._setup_newton_scene()
+        nc = int(newton_contacts.rigid_contact_count.numpy()[0])
+        offsets = np.concatenate(
+            (newton_contacts.rigid_contact_offset0.numpy()[:nc], newton_contacts.rigid_contact_offset1.numpy()[:nc])
+        )
+        self.assertGreater(np.max(np.abs(offsets)), 0.0)
+
+        kamino = ContactsKamino(capacity=newton_contacts.rigid_contact_max, device=self.default_device)
+        convert_contacts_newton_to_kamino(model, state, newton_contacts, kamino)
+        convert_contacts_kamino_to_newton(model, state, kamino, newton_contacts, clear_output=True)
+
+        nc_out = int(newton_contacts.rigid_contact_count.numpy()[0])
+        self.assertGreater(nc_out, 0)
+        np.testing.assert_array_equal(newton_contacts.rigid_contact_offset0.numpy()[:nc_out], 0.0)
+        np.testing.assert_array_equal(newton_contacts.rigid_contact_offset1.numpy()[:nc_out], 0.0)
+
     ###
     # K->N (existing path)
     ###
