@@ -4877,6 +4877,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._hydroelastic_pressure = None
         self._hydroelastic_epoch = None
         self._hydroelastic_contact_state = None
+        self._last_contact_timestep = None
 
         if enable_sleeping is None:
             if mujoco_attrs is not None and hasattr(mujoco_attrs, "enable_sleeping"):
@@ -5293,6 +5294,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._hydroelastic_epoch = wp.full(map_size, _GENERATION_SENTINEL, dtype=int, device=self.device)
                 # Buffer identity, source generation, and the epoch of valid row classifications.
                 self._hydroelastic_contact_state = wp.zeros(3, dtype=wp.int64, device=self.device)
+                self._last_contact_timestep = wp.zeros(1, dtype=float, device=self.device)
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
         self._step = 0
@@ -6148,6 +6150,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.opt.integrator == self._mujoco_warp.IntegratorType.DISCRETE,
                 recovery,
                 self.mjw_model.opt.timestep,
+                self._last_contact_timestep,
                 self.mjw_model.opt.integrator != self._mujoco.mjtIntegrator.mjINT_DISCRETE
                 and not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE,
                 compact_stale,
@@ -6172,6 +6175,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 contacts.contact_generation,
                 self._last_contact_generation,
                 hydroelastic,
+                self.mjw_model.opt.timestep,
+                self._last_contact_timestep,
                 contacts_id,
                 self._hydroelastic_contact_state,
                 recovery,

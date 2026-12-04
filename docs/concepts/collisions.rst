@@ -2336,9 +2336,10 @@ For a pair, the material slope is the series combination
 
 **Hydroelastic damping:**
 
-Hydroelastic contacts generate zero damping by default, preserving each
-solver's fallback. MuJoCo selects damping automatically; SemiImplicit and
-Featherstone use the shape damping. Opt in when constructing the pipeline:
+Hydroelastic contacts generate zero damping by default. MuJoCo normally
+selects damping automatically; its opted-in :ref:`mujoco-hydroelastic-patch-response`
+preserves zero damping. SemiImplicit and Featherstone use the shape damping.
+Opt in when constructing the pipeline:
 
 .. code-block:: python
 
@@ -2364,10 +2365,11 @@ for stiffness and ``kd / ke`` for damping. Custom pressure laws and reduced
 contacts use their exported stiffness; this does not establish their solver
 convergence or preserve all damping moments after reduction.
 
-With MuJoCo's Euler, RK4, implicit, or implicitfast integration and ``refsafe``
-enabled, the adapter caps excessive damping to preserve stiffness when the
-timestep can resolve it. Contacts that are too stiff for the timestep can
-still soften. See :ref:`mujoco-contact-solref-conversion` for details.
+Outside the :ref:`mujoco-hydroelastic-patch-response`, MuJoCo's Euler, RK4,
+implicit, and implicitfast paths cap excessive damping when ``refsafe`` is
+enabled, preserving stiffness when the timestep can resolve it. Contacts that
+are too stiff for the timestep can still soften. See
+:ref:`mujoco-contact-solref-conversion` for details.
 
 SemiImplicit and Featherstone apply the generated damping explicitly. Large
 coefficients can cause excessive rebound unless the timestep is reduced.

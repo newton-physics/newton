@@ -614,8 +614,9 @@ reduce the step passed to :meth:`~newton.solvers.SolverMuJoCo.step` instead. See
 MuJoCo's `refsafe option
 <https://mujoco.readthedocs.io/en/stable/XMLreference.html#option-flag-refsafe>`__.
 
-For overdamped Newton contacts with per-contact stiffness and damping, the
-adapter caps damping when the requested time constant falls below this floor.
+For overdamped Newton contacts with per-contact stiffness and damping, except
+the :ref:`mujoco-hydroelastic-patch-response`, the adapter caps damping when the
+requested time constant falls below this floor.
 It adjusts the damping ratio to preserve stiffness. Underdamped contacts keep
 their existing conversion. If the critical-damping time constant is below the
 floor, MuJoCo can still soften the contact. Use a smaller timestep to retain

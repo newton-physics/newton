@@ -15350,6 +15350,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
 
             # An explicit zero damping must remain undamped, without a critical-damping fallback.
             contacts.rigid_contact_damping.zero_()
+            contacts.contact_generation.fill_(4)
             solver.mjw_data.qacc_warmstart.zero_()
             solver.step(state, output, None, contacts, 0.001)
             self.assertAlmostEqual(float(output.body_qd.numpy()[0, 2]), 0.05 / 1.01, delta=1.0e-5)
@@ -15357,7 +15358,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
 
             # Preload N=50 N: hold below mu * N = 25 N, and slide under a larger load.
             contacts.rigid_contact_count.fill_(10)
-            contacts.contact_generation.fill_(4)
+            contacts.contact_generation.fill_(5)
             initial_velocity = np.zeros(model.joint_dof_count, dtype=np.float32)
             initial_velocity[::6] = 5.0e-4
             state.joint_qd.assign(initial_velocity)
@@ -15368,13 +15369,17 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 state.body_f.assign(load)
                 solver.mjw_data.qacc_warmstart.zero_()
                 solver.step(state, output, None, contacts, 0.001)
-                velocity = output.body_qd.numpy()[:, 0]
+                body_velocity = output.body_qd.numpy()
+                velocity = body_velocity[:, 0]
                 if held:
                     # Native tangential regularization leaves a small residual velocity.
                     speed = (5.0e-4 + 0.001 * force) / (1.0 + 100.0 * 0.001 * (200.0 + 0.001 * 1.0e4))
                     np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
                 else:
-                    self.assertGreater(float(velocity.min()), 1.0e-3)
+                    # The cone can increase normal force while sliding; use the solved normal impulse.
+                    normal_impulse = 0.001 * 50.0 + body_velocity[:, 2]
+                    speed = 5.0e-4 + 0.001 * force - 0.5 * normal_impulse
+                    np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
 
     def _simulate_sphere_contact(
         self,

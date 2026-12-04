@@ -597,6 +597,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     is_discrete: bool,
     recovery: MeshRecoveryData,
     world_timestep: wp.array[float],
+    last_contact_timestep: wp.array[float],
     refsafe: bool,
     compact_stale: bool,
 ):
@@ -625,11 +626,15 @@ def convert_newton_contacts_to_mjwarp_kernel(
         epoch = int(hydroelastic_contact_state[2])
         if buffer_changed or hydroelastic_contact_state[1] != wp.int64(gen):
             epoch += 1
-    # Selected patches refresh timestep-dependent parameters on every substep.
+    # step() supplies the same timestep to every world.
+    timestep_changed = hydroelastic and world_timestep[0] != last_contact_timestep[0]
     # An expired recovery row must release its slot even when the detection
     # generation is held. Actuators also consume the packed table directly.
     needs_full = (
-        gen != last_gen or hydroelastic or buffer_changed or (compact_stale and has_recovery_contacts(recovery, gen))
+        gen != last_gen
+        or timestep_changed
+        or buffer_changed
+        or (compact_stale and has_recovery_contacts(recovery, gen))
     )
 
     if needs_full:
@@ -987,7 +992,9 @@ def _sync_nacon_count(
     last_nacon_count: wp.array[wp.int32],
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
-    force_full: bool,
+    hydroelastic: bool,
+    world_timestep: wp.array[float],
+    last_contact_timestep: wp.array[float],
     contact_buffer_id: wp.int64,
     hydroelastic_contact_state: wp.array[wp.int64],
     recovery: MeshRecoveryData,
@@ -1001,12 +1008,14 @@ def _sync_nacon_count(
         buffer_changed = hydroelastic_contact_state[0] != contact_buffer_id
     if (
         gen != last_contact_generation[0]
-        or force_full
+        or (hydroelastic and world_timestep[0] != last_contact_timestep[0])
         or buffer_changed
         or (compact_stale and has_recovery_contacts(recovery, gen))
     ):
         last_nacon_count[0] = contact_count[0]
         last_contact_generation[0] = gen
+        if hydroelastic:
+            last_contact_timestep[0] = world_timestep[0]
         if compact_stale and contact_count[0] > naconmax:
             wp.printf(
                 "Number of eligible Newton contacts (%d) exceeded MJWarp limit (%d). Increase nconmax.\n",
