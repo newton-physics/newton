@@ -204,7 +204,7 @@ formulation.
   :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverKamino`,
   :class:`~newton.solvers.SolverStyle3D`, and
   :class:`~newton.solvers.SolverImplicitMPM`.
-- :ref:`Material pair friction`: :class:`~newton.solvers.SolverKamino` and
+- :ref:`Material pair friction` (experimental): :class:`~newton.solvers.SolverKamino` and
   :class:`~newton.solvers.SolverXPBD`. :class:`~newton.solvers.SolverMuJoCo`
   does not consume this table. It uses explicit geometry pairs keyed by shape
   and world, including ``mujoco:pair_friction``, ``mujoco:pair_solref``, and
