@@ -98,3 +98,5 @@ class TendonGuide:
     """Values of declared TENDON_GUIDE-frequency custom attributes."""
     segment_custom_attributes: dict[str, Any] | None = None
     """Values of declared TENDON_SEGMENT-frequency attributes for the incoming span; empty on the first guide."""
+    initial_wraps: int | None = None
+    """Extra turns on the initial forward arc; ``None`` uses the signed short arc and automatic routing."""
