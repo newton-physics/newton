@@ -35,12 +35,14 @@ from newton._src.solvers.kamino._src.solvers.scc import SCCSolver, sparse_factor
 from newton._src.solvers.kamino._src.solvers.scc.decoupling import SparseDecoupledRows
 from newton._src.solvers.kamino._src.solvers.scc.effort_limit_condensation import EffortLimitCondensation
 from newton._src.solvers.kamino._src.solvers.scc.kernels import (
+    BILATERAL_DIAGONAL_FLOOR,
     BILATERAL_FAILED_PIVOT_SHIFT,
     _find_bilateral_factor_row_start,
     _initialize_scc_status,
     _solve_bilateral_unilateral_response,
     _solve_bilateral_unilateral_response_cooperative,
     _solve_scc_inequalities_colored_pgs,
+    bilateral_diagonal_shift,
 )
 from newton._src.solvers.kamino._src.solvers.scc.projections import (
     contact_friction_normal_load as _contact_friction_normal_load,
@@ -77,7 +79,12 @@ from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
 from newton._src.solvers.kamino._src.solvers.scc.types import SCCConfigStruct, SCCState, convert_config_to_struct
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton.tests.kamino import expect_contact_capacity_warning, setup_test_output, setup_tests, test_context
-from newton.tests.kamino.test_kamino_solvers_padmm import TestSetup
+from newton.tests.kamino.test_kamino_solvers_padmm import (
+    TestSetup,
+    add_null_components,
+    delassus_null_bases,
+    make_redundant_fourbar,
+)
 from newton.tests.kamino.utils.extract import extract_delassus, extract_problem_vector, get_matrix_block
 from newton.tests.kamino.utils.make import (
     make_containers,
@@ -5078,6 +5085,174 @@ class TestSCCSolver(NewtonTestCase):
                     atol=2.0e-6,
                     rtol=2.0e-6,
                 )
+
+
+@wp.kernel
+def _eval_bilateral_diagonal_shift(
+    kinematic_cts_offset: wp.array[wp.int32], shifts: wp.array2d[wp.float32], out: wp.array2d[wp.float32]
+):
+    wid, row = wp.tid()
+    out[wid, row] = bilateral_diagonal_shift(wid, row, kinematic_cts_offset, shifts)
+
+
+class TestSCCRedundantKinematics(NewtonTestCase):
+    def setUp(self):
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.device = wp.get_device(test_context.device)
+        setup_test_output(self)
+
+    def _make_solver(self, test: TestSetup, sparse: bool, **kwargs) -> SCCSolver:
+        """Create an SCC solver of the bilateral four-bar problem."""
+        config = kamino_config.SCCSolverConfig(
+            max_alternating_iterations=300, inequality_sweeps_per_iteration=1, tolerance=1e-5, **kwargs
+        )
+        return SCCSolver(
+            model=test.model,
+            data=test.data,
+            limits=test.limits,
+            contacts=test.contacts,
+            jacobians=test.jacobians if sparse else None,
+            problem=test.problem,
+            config=config,
+        )
+
+    def _solve(self, test: TestSetup, solver: SCCSolver):
+        test.build()
+        solver.coldstart()
+        solver.solve(test.problem)
+
+    def test_00_redundant_rows_bound_internal_stress(self):
+        """Check that dropping the redundant joint rows bounds the internal stress of a free velocity leaking into
+        the null space, and keeps the solution velocities."""
+        for sparse, solver_type in product((False, True), ("LLTB", "LLTBRCM", "LDL")):
+            with self.subTest(sparse=sparse, bilateral_solver_type=solver_type):
+                lambdas, v_plus = {}, {}
+                for detect, leak in product((False, True), (0.0, 1e-3)):
+                    test = make_redundant_fourbar(self.device, sparse)
+                    solver = self._make_solver(
+                        test, sparse, bilateral_solver_type=solver_type, detect_redundant_kinematics=detect
+                    )
+                    test.build()
+                    v_free = np.abs(test.problem.data.v_f.numpy()).max()
+                    bases = delassus_null_bases(test.problem)
+                    add_null_components(test.problem, test.problem.data.v_f, bases, leak)
+                    if detect:
+                        solver.detect_redundant_kinematics(test.problem)
+                    solver.coldstart()
+                    solver.solve(test.problem)
+                    _assert_solution_finite(self, solver)
+                    lambdas[detect, leak] = solver.data.solution.lambdas.numpy()
+                    v_plus[detect, leak] = solver.data.solution.v_plus.numpy()
+
+                # Check that exactly the redundant rows are shifted and carry no impulse
+                shifted = solver.data.state.redundant_shifts.numpy() > 0.0
+                vio = test.problem.data.vio.numpy()
+                offset = test.model.info.joint_kinematic_cts_group_offset.numpy()
+                scale = np.abs(lambdas[True, 0.0]).max()
+                for w, basis in enumerate(bases):
+                    rows = vio[w] + offset[w] + np.flatnonzero(shifted[w])
+                    self.assertEqual(len(rows), basis.shape[1])
+                    np.testing.assert_allclose(lambdas[True, 1e-3][rows], 0.0, atol=1e-3 * scale)
+
+                # Check that the leak changes the impulses much less with the shifts
+                stress = {
+                    detect: np.abs(lambdas[detect, 1e-3] - lambdas[detect, 0.0]).max() for detect in (False, True)
+                }
+                self.assertGreater(stress[False], 100.0 * stress[True])
+
+                # Check that the shifts keep the velocities, up to the diagonal floor that they replace
+                np.testing.assert_allclose(v_plus[True, 0.0], v_plus[False, 0.0], rtol=0.0, atol=1e-4 * v_free)
+
+    def test_01_redundant_kinematics_update(self):
+        """Check that the update modes keep the dropped rows of the detection, also across resets if detected once."""
+        for sparse in (False, True):
+            with self.subTest(sparse=sparse):
+                lambdas, shifted = {}, {}
+                for update in ("always", "checked", "once"):
+                    test = make_redundant_fourbar(self.device, sparse)
+                    solver = self._make_solver(
+                        test, sparse, detect_redundant_kinematics=True, redundant_kinematics_update=update
+                    )
+                    shifts = solver.data.state.redundant_shifts
+                    self.assertEqual(solver.detects_redundant_kinematics_once, update == "once")
+
+                    # Check that only the detection of the `"once"` mode releases its scratch memory
+                    self.assertEqual(solver._redundant_joints is None, update == "once")
+                    if update == "once":
+                        test.build()
+                        num_dropped = solver.detect_redundant_kinematics(test.problem)
+                        np.testing.assert_array_equal(num_dropped, (shifts.numpy() > 0.0).sum(axis=1))
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            solver.detect_redundant_kinematics(test.problem)
+                    for _ in range(2):
+                        self._solve(test, solver)
+                    shifted[update] = shifts.numpy() > 0.0
+                    lambdas[update] = solver.data.solution.lambdas.numpy().copy()
+
+                    # Check that a reset clears the dropped rows, unless they are detected once
+                    solver.reset()
+                    self.assertEqual(bool(np.any(shifts.numpy() > 0.0)), update == "once")
+                    self._solve(test, solver)
+                    np.testing.assert_array_equal(shifts.numpy() > 0.0, shifted[update])
+
+                # Check that all detect the same rows and give the same solution
+                self.assertGreater(int(shifted["always"].sum()), 0)
+                for update in ("checked", "once"):
+                    np.testing.assert_array_equal(shifted[update], shifted["always"])
+                    np.testing.assert_allclose(
+                        lambdas[update], lambdas["always"], rtol=0.0, atol=1e-4 * np.abs(lambdas["always"]).max()
+                    )
+
+    def test_01a_kinematic_rows_skip_floor_with_detection(self):
+        """Check that only the kinematic rows covered by the shifts skip the bilateral floor."""
+        floor = np.float32(BILATERAL_DIAGONAL_FLOOR)
+        offset = wp.array([1, 2], dtype=wp.int32, device=self.device)
+        for shifts, expected in (
+            (np.zeros((2, 0)), [[floor] * 4, [floor] * 4]),
+            (np.array([[0.0, 1.0], [1.0, 0.0]]), [[floor, 0.0, 1.0, floor], [floor, floor, 1.0, 0.0]]),
+        ):
+            with self.subTest(covered_rows=shifts.shape[1]):
+                out = wp.zeros((2, 4), dtype=wp.float32, device=self.device)
+                wp.launch(
+                    _eval_bilateral_diagonal_shift,
+                    dim=out.shape,
+                    inputs=[offset, wp.array(shifts, dtype=wp.float32, device=self.device), out],
+                    device=self.device,
+                )
+                np.testing.assert_array_equal(out.numpy(), np.array(expected, dtype=np.float32))
+
+    def test_02_public_solver_detects_once_at_creation(self):
+        """Check that the public solver detects the redundant rows of models with loops at creation, not in steps,
+        if enabled."""
+        self.assertFalse(kamino_config.SCCSolverConfig().detect_redundant_kinematics)
+        self.assertEqual(kamino_config.SCCSolverConfig().redundant_kinematics_update, "once")
+        for sparse in (False, True):
+            for name, builder_fn, detect, has_loops in (
+                ("fourbar", basics.build_boxes_fourbar, True, True),
+                ("fourbar_default", basics.build_boxes_fourbar, False, True),
+                ("nunchaku", basics.build_boxes_nunchaku, True, False),
+            ):
+                with self.subTest(sparse=sparse, model=name):
+                    model = builder_fn(ground=False).finalize(device=self.device)
+                    config = SolverKamino.Config(dynamics_solver="scc", sparse_dynamics=sparse, sparse_jacobian=sparse)
+                    config.scc.detect_redundant_kinematics = detect
+                    solver = SolverKamino(model, config=config)
+                    solver_fd = solver._solver_kamino.solver_fd
+                    self.assertEqual(solver_fd.detects_redundant_kinematics_once, detect and has_loops)
+                    shifts = solver_fd.data.state.redundant_shifts
+                    self.assertEqual(int(np.count_nonzero(shifts.numpy())) > 0, detect and has_loops)
+
+                    # Check that the shifts cover the kinematic rows, which then skip the floor, if enabled
+                    self.assertEqual(shifts.shape[1] > 0, detect)
+
+                    # Check that the steps do not detect the redundant rows
+                    state_in, state_out = model.state(), model.state()
+                    with mock.patch.object(solver_fd, "_detect_redundant_rows") as detect_rows:
+                        solver.step(state_in, state_out, control=None, contacts=None, dt=1e-3)
+                    detect_rows.assert_not_called()
+                    self.assertTrue(np.all(np.isfinite(state_out.body_q.numpy())))
 
 
 class TestSCCSparseDecoupledJointRows(NewtonTestCase):

@@ -318,7 +318,7 @@ def _make_pipeline(model, reduce_body_pairs, *, reduce_mesh_contacts=True, body_
     pipeline = newton.CollisionPipeline(
         model,
         broad_phase="nxn",
-        deterministic=deterministic,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
         reduce_contacts=reduce_mesh_contacts,
         body_pair_reduction=(
             newton.CollisionPipeline.BodyPairReductionConfig(**config_kwargs) if reduce_body_pairs else None
@@ -745,7 +745,10 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
 
         def mesh_and_other_rows(body_pair_reduction):
             pipeline = newton.CollisionPipeline(
-                model, broad_phase="nxn", deterministic=True, body_pair_reduction=body_pair_reduction
+                model,
+                broad_phase="nxn",
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                body_pair_reduction=body_pair_reduction,
             )
             contacts = pipeline.contacts()
             pipeline.collide(state, contacts)
@@ -776,7 +779,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
             pipeline = newton.CollisionPipeline(
                 model,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 reduce_contacts=False,
                 body_pair_reduction=body_pair_reduction,
             )
@@ -828,7 +831,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
             pipeline = newton.CollisionPipeline(
                 model,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 rigid_contact_max=rigid_contact_max,
                 reduce_contacts=reduce_contacts,
                 body_pair_reduction=body_pair_reduction,
@@ -901,7 +904,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         pipeline = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
             sdf_hydroelastic_config=HydroelasticSDF.Config(),
         )
@@ -954,7 +957,7 @@ class TestBodyPairReductionGuarantees(unittest.TestCase):
         pipeline = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=False,
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
             body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
         )
         contacts = pipeline.contacts()
@@ -1521,8 +1524,8 @@ class TestBodyPairReductionGrouping(unittest.TestCase):
     def test_material_attributes_select_the_split(self):
         """Split groups on exactly the per-shape attributes the config names.
 
-        ``None`` uses every per-shape custom attribute the model registers, so
-        the Steel torsion pad stays separate; an empty tuple merges it back into
+        ``None`` uses every per-shape custom array attribute the model registers,
+        so the Steel torsion pad stays separate; an empty tuple merges it back into
         the body's group; an unknown name is rejected.
         """
         model, state, pad = self._torsion_pad_model(0.05)
@@ -1570,6 +1573,33 @@ class TestBodyPairReductionGrouping(unittest.TestCase):
             )
         merged = _collide_once(model, state, True, body_pair_cell_size=10.0, body_pair_material_attributes=())
         self.assertEqual(self._pad_contact_count(merged, inner), 0, "the scene does not exercise the split")
+
+    def test_string_attribute_keeps_groups(self):
+        """Merge shapes that differ only in a string attribute, such as a name, unless it is named."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="shape_label",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=str,
+                default="",
+                namespace="test",
+            )
+        )
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0195), wp.quat_identity()), mass=1.0)
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.02, custom_attributes={"test:shape_label": "outer"})
+        inner = builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.02, custom_attributes={"test:shape_label": "inner"})
+        builder.add_ground_plane()
+        model = builder.finalize(device=wp.get_device())
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        merged = _collide_once(model, state, True, body_pair_cell_size=10.0)
+        self.assertEqual(self._pad_contact_count(merged, inner), 0, "a string attribute split the group")
+        named = _collide_once(
+            model, state, True, body_pair_cell_size=10.0, body_pair_material_attributes=("test:shape_label",)
+        )
+        self.assertGreater(self._pad_contact_count(named, inner), 0, "the scene does not exercise the split")
 
     def test_swapped_endpoints_share_one_group(self):
         """Merge one physical patch whose contacts arrive with both endpoint orders.
@@ -1636,7 +1666,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
             reduced = newton.CollisionPipeline(
                 model,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 rigid_contact_max=8,
                 # Keep all eight admitted candidates in one cell so this tests
                 # overflow reporting and actual reduction of the partial stage.
@@ -1694,7 +1724,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         model = builder.finalize(device=wp.get_device())
         state = model.state()
 
-        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts_base = base.contacts()
         base.collide(state, contacts_base)
         n_base = int(contacts_base.rigid_contact_count.numpy()[0])
@@ -1826,7 +1856,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         model = builder.finalize(device=wp.get_device())
         state = model.state()
 
-        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts_base = base.contacts()
         base.collide(state, contacts_base)
         n_base = int(contacts_base.rigid_contact_count.numpy()[0])
@@ -1860,7 +1890,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         model = builder.finalize(device=wp.get_device())
         state = model.state()
 
-        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        base = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts_base = base.contacts()
         base.collide(state, contacts_base)
         n_base = int(contacts_base.rigid_contact_count.numpy()[0])
@@ -1894,7 +1924,7 @@ class TestBodyPairReductionSafety(unittest.TestCase):
         state = model.state()
         pipeline = _make_pipeline(model, True)
         contacts = pipeline.contacts()
-        raw = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        raw = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         raw_contacts = raw.contacts()
         observed_in = 0
         observed_kept = 0
@@ -1978,7 +2008,7 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
             newton.CollisionPipeline(
                 model,
                 broad_phase="nxn",
-                deterministic=True,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN,
                 contact_matching="sticky",
                 body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
             )
@@ -2129,7 +2159,7 @@ class TestBodyPairReductionRobustness(unittest.TestCase):
         pipeline = newton.CollisionPipeline(
             model,
             broad_phase="nxn",
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             body_pair_reduction=newton.CollisionPipeline.BodyPairReductionConfig(),
             requires_grad=True,
         )

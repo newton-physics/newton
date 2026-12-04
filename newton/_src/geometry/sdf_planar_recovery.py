@@ -12,6 +12,11 @@ from .contact_data import SHAPE_PAIR_HFIELD_BIT, ContactData
 from .flags import MeshProperties
 from .hashtable import HASHTABLE_EMPTY_KEY, HashTable, hashtable_find, hashtable_insert
 from .sdf_texture import TextureSDFData, texture_sample_sdf_hw
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # A crowded table falls back to ordinary mesh contacts, with bounded lookup work.
 _RECOVERY_MAX_PROBES = wp.constant(32)
@@ -487,6 +492,8 @@ def active_recovery_contact(
 def get_compute_planar_recovery_contacts(writer_func):
     """Build the prepass that replaces an eligible manifold with one verified exit."""
     module = f"sdf_planar_recovery_{writer_func.__name__}"
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=module)
 
     @wp.kernel(enable_backward=False, module=module)
     def compute_planar_recovery_contacts(
