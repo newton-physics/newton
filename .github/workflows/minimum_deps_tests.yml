@@ -94,8 +94,8 @@ jobs:
     needs: start-runner
     if: ${{ !cancelled() && needs.start-runner.result == 'success' }}
     runs-on: ${{ needs.start-runner.outputs.label }}
-    # Stay below the 90 min runner watchdog.
-    timeout-minutes: 80
+    # Leave room for the 90 min test limit below; the runner watchdog terminates instances 120 min after launch.
+    timeout-minutes: 100
     permissions:
       contents: read
     env:
@@ -135,7 +135,7 @@ jobs:
           PYTHONFAULTHANDLER: "1"
           # GPU hosts skip CPU example variants by default; keep them against the minimum versions.
           NEWTON_TEST_CPU_EXAMPLES: "1"
-        run: uv run --no-sync -m newton.tests --strict-warnings --parallel-timeout 4500 --junit-report-xml rspec.xml
+        run: uv run --no-sync -m newton.tests --strict-warnings --parallel-timeout 5400 --max-tasks-per-child 10 --junit-report-xml rspec.xml
 
       - name: Test Summary
         if: ${{ !cancelled() }}

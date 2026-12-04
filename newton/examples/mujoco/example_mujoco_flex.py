@@ -122,8 +122,8 @@ class Example:
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
         builder.default_shape_cfg.gap = 0.0
-        builder.replicate(build_world(), self.world_count, spacing=(2.0, 2.0, 0.0))
         builder.add_ground_plane()
+        builder.replicate(build_world(), self.world_count, spacing=(2.0, 2.0, 0.0))
         self.model = builder.finalize()
 
         # CG avoids factorizing the dense Hessian that flex DOFs make large.

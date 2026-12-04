@@ -460,8 +460,20 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             SolverBase.ObservableKind.CONTACT_F,
             SolverBase.ObservableKind.SOLVER_RESIDUAL,
             ObservableKind.SOLVER_RESIDUAL_HISTORY,
+            *TendonStateMixin._TENDON_OBSERVABLES,
         }
     )
+
+    @property
+    def _solves_tendon_material(self) -> bool:
+        return self.iterations > 0 and not self.integrate_with_external_rigid_solver
+
+    @property
+    @override
+    def supported_observables(self) -> frozenset[str]:
+        if not self._solves_tendon_material:
+            return self.SUPPORTED_OBSERVABLES - self._TENDON_OBSERVABLES
+        return self.SUPPORTED_OBSERVABLES
 
     def __init__(
         self,
@@ -3004,6 +3016,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
+        if (
+            observables is not None
+            and not self._TENDON_OBSERVABLES.isdisjoint(observables.kinds)
+            and not self._solves_tendon_material
+        ):
+            raise ValueError("Tendon observables require VBD to solve the rigid bodies with at least one iteration.")
         if observables is not None and observables.is_requested(self.ObservableKind.SOLVER_RESIDUAL_HISTORY):
             history_rows = observables.solver_residual_history.shape[0]
             if history_rows != self.iterations:
@@ -3119,11 +3137,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if residual_history is not None and world_residual is not None and self.iterations > 0:
             wp.copy(world_residual, residual_history[self.iterations - 1])
 
-        update_tendon_diagnostics = (
-            self.iterations > 0
-            and self.tendon_segment_lambda is not None
-            and not self.integrate_with_external_rigid_solver
-        )
+        update_tendon_diagnostics = self.tendon_segment_lambda is not None and self._solves_tendon_material
         if update_tendon_diagnostics:
             # The final body update changes tendon geometry after the last
             # in-iteration material solve. Accept its route state before
@@ -3143,6 +3157,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._finalize_rigid_bodies(state_in, state_out, dt)
         if update_tendon_diagnostics:
             self._update_tendon_segment_diagnostics(state_out, dt)
+            self._export_tendon_observables(observables)
         if self.iterations == 0 and self.model.particle_count > 0:
             wp.copy(state_out.particle_q, state_in.particle_q)
         self._finalize_particles(state_out, dt)
