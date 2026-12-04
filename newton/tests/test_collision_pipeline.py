@@ -4134,6 +4134,90 @@ add_function_test(
 )
 
 
+@requires("scipy")
+def test_convex_hull_pair_contact_with_aabb_center_outside(test, device):
+    """Check no contact for separated, and contact for overlapping, thin slanted hulls with exterior AABB centers."""
+    # Two thin slabs, about 9.5 mm apart, tilted in their local frames. The local
+    # AABB center of each hull lies 7.1 mm and 5.7 mm outside it. Moved onto each
+    # other they overlap by about 6.1 mm.
+    hull_a = [
+        [0.0705, 0.0474, -0.0309],
+        [-0.062, -0.0771, 0.0386],
+        [0.031, -0.0166, 0.0128],
+        [-0.0496, -0.037, 0.0051],
+        [-0.0794, -0.0194, -0.0208],
+        [-0.0466, -0.0274, -0.0001],
+        [0.1165, 0.0751, -0.0348],
+        [-0.0365, -0.011, -0.0178],
+        [-0.0614, -0.0694, 0.0344],
+        [-0.1226, -0.0662, 0.0031],
+        [0.0355, 0.0283, -0.0213],
+    ]
+    hull_b = [
+        [0.0439, 0.0535, -0.0294],
+        [-0.0551, -0.0048, -0.0081],
+        [-0.0989, -0.016, -0.0121],
+        [-0.0464, -0.0062, 0.0029],
+        [0.0406, -0.0007, 0.0272],
+        [0.0371, -0.0033, 0.0317],
+        [-0.0087, 0.0078, 0.0062],
+        [0.1269, 0.0556, 0.0052],
+        [-0.1237, -0.0547, 0.0172],
+        [-0.0535, -0.0196, 0.011],
+        [-0.0736, -0.0195, 0.0055],
+    ]
+    hulls = [
+        newton.Mesh(vertices, [0, 1, 2], compute_inertia=False).compute_convex_hull() for vertices in (hull_a, hull_b)
+    ]
+    cfg = newton.ModelBuilder.ShapeConfig(margin=0.0, gap=0.0)
+    # Cover the separated pair and the same pair with the second hull moved onto the first.
+    overlap = np.mean(hull_a, axis=0) - np.mean(hull_b, axis=0)
+    for name, offset, expected_count in (("separated", (0.0, 0.0, 0.0), 0), ("overlapping", overlap, None)):
+        builder = newton.ModelBuilder()
+        for hull, shift in zip(hulls, ((0.0, 0.0, 0.0), offset), strict=True):
+            body = builder.add_body(xform=wp.transform(wp.vec3(*shift), wp.quat_identity()))
+            builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+        model = builder.finalize(device=device)
+        state = model.state()
+        interior_point = model._shape_interior_point
+        for precomputed in (True, False):
+            with test.subTest(case=name, precomputed=precomputed):
+                model._shape_interior_point = interior_point if precomputed else None
+                pipeline = newton.CollisionPipeline(model)
+                contacts = pipeline.contacts()
+                pipeline.collide(state, contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                if expected_count is not None:
+                    test.assertEqual(count, expected_count)
+                else:
+                    test.assertGreater(count, 0)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_convex_hull_pair_contact_with_aabb_center_outside",
+    test_convex_hull_pair_contact_with_aabb_center_outside,
+    devices=get_test_devices(),
+)
+
+
+@requires("scipy")
+def test_convex_hull_pair_contact_with_aabb_center_outside_split(test, device):
+    """Run the exterior-AABB-center hull pair test through the split GJK/MPR kernels."""
+    if not device.is_cuda:
+        test.skipTest("Split collision kernels run only on CUDA")
+    with mock.patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
+        test_convex_hull_pair_contact_with_aabb_center_outside(test, device)
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_convex_hull_pair_contact_with_aabb_center_outside_split",
+    test_convex_hull_pair_contact_with_aabb_center_outside_split,
+    devices=get_test_devices(),
+)
+
+
 def test_mesh_convex_midphase_queries_margin_shell(test, device):
     margin = 0.02
     gap = 0.005
