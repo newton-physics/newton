@@ -13,7 +13,6 @@ from ..geometry.sdf_texture import (
     _texture_sample_sdf_hw_clamped,
     _texture_sample_sdf_hw_pair,
     _texture_sdf_cell_radius,
-    texture_sample_sdf,
     texture_sample_sdf_grad_only_hw,
     texture_sample_sdf_hw,
 )
@@ -27,7 +26,11 @@ from .contact_reduction_global import (
 from .flags import MeshSignMethod
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
-from .utils import scan_with_total
+from .utils import WARP_DETERMINISM_OFF, scan_with_total
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # Upper bound (mesh-local units) on the closest-point search for the mesh sign
 # queries below. It is not a physical contact range: culling uses the tight
@@ -104,18 +107,17 @@ def mesh_sdf_contact_passes_inner_cull_consistency(
     distance_world: float,
     inner_contact_threshold: float,
     midpoint_sdf: float,
-    edge_start: wp.vec3,
-    edge_end: wp.vec3,
+    bsphere_center: wp.vec3,
+    bsphere_radius: float,
     sdf_aabb_lower: wp.vec3,
     sdf_aabb_upper: wp.vec3,
     min_sdf_scale: float,
     use_texture_bounds: bool,
 ) -> bool:
-    """Reject gap-found penetrations using the final contact distance."""
+    """Reject gap-found penetrations that fail the inner edge cull."""
     if distance_world >= inner_contact_threshold:
         return True
 
-    bsphere_center, bsphere_radius = get_edge_bounding_sphere(edge_start, edge_end)
     inner_threshold_unscaled = inner_contact_threshold / min_sdf_scale
     culling_radius = bsphere_radius + inner_threshold_unscaled
     if use_texture_bounds:
@@ -1449,9 +1451,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 sdf_boundary_start,
             )
         else:
-            # Resolve accepted distances without the hardware filter's
-            # quantized interpolation weights. Keep the normal-recovery path.
-            dist_unscaled = texture_sample_sdf(texture_sdf, point_unscaled)
             direction_unscaled = wp.static(sample_grad)(texture_sdf, point_unscaled)
         if wp.static(use_identity_sdf_scale):
             dist = dist_unscaled
@@ -1505,6 +1504,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         f"{speculative}_{use_precomputed_edge_data}_{use_texture_sdf_only}_{use_identity_sdf_scale}_"
         f"{deterministic_reduction}_{flat_pass}"
     )
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def mesh_sdf_collision_kernel(
@@ -1662,12 +1663,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 elif not use_bvh_for_sdf:
                     use_texture_sdf_for_search = True
                     texture_voxel_radius = texture_sdf.voxel_radius
-                # The coarse grid has the largest texel spacing. A hardware
-                # interpolation weight has eight fractional bits, so allow one
-                # weight increment per axis when screening a distance.
-                filter_error = float(0.0)
-                if use_texture_sdf_for_search:
-                    filter_error = wp.dot(texture_sdf.voxel_size, wp.vec3(1.0)) * texture_sdf.subgrid_size_f / 256.0
                 search_precision_unscaled = mesh_sdf_contact_search_precision(
                     margin_sum,
                     min_sdf_scale,
@@ -1781,12 +1776,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     if aabb_dist_sq > 0.0:
                                         diff_mag = wp.sqrt(aabb_dist_sq)
                                     midpoint_sdf = wp.static(sample_clamped)(texture_sdf, clamped, diff_mag)
-                                    inner_radius = bsphere_radius + margin_sum / min_sdf_scale
-                                    if (
-                                        wp.abs(midpoint_sdf - culling_radius) <= filter_error
-                                        or wp.abs(midpoint_sdf - inner_radius) <= filter_error
-                                    ):
-                                        midpoint_sdf = texture_sample_sdf(texture_sdf, bsphere_center)
                                     add_edge = midpoint_sdf <= culling_radius
 
                         cull_result = EdgeCullResult()
@@ -1867,10 +1856,22 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                             # contact must still pass the inner cull implied
                             # by a 1-Lipschitz signed distance field.
                             dist_approx = dist_unscaled * min_sdf_scale
+                            bsphere_center_inner, bsphere_radius_inner = get_edge_bounding_sphere(v0, v1)
+                            inner_cull_consistent = mesh_sdf_contact_passes_inner_cull_consistency(
+                                dist_approx,
+                                margin_sum,
+                                cached_sdf_val,
+                                bsphere_center_inner,
+                                bsphere_radius_inner,
+                                sdf_aabb_lower,
+                                sdf_aabb_upper,
+                                min_sdf_scale,
+                                use_texture_sdf_for_search,
+                            )
                             owns_endpoint = (
                                 best_endpoint == 0 or corner_ownership == 0 or (corner_ownership & best_endpoint) != 0
                             )
-                            if dist_approx <= contact_threshold + filter_error * min_sdf_scale and owns_endpoint:
+                            if dist_approx <= contact_threshold and inner_cull_consistent and owns_endpoint:
                                 dist, point_world, direction_world, _flat = contact_geometry(
                                     dist_unscaled,
                                     point_unscaled,
@@ -1909,21 +1910,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     contact_data.gap_sum = gap_sum
                                 contact_data.sort_sub_key = (my_edge_idx << 2) | (mode << 1)
 
-                                inner_cull_consistent = mesh_sdf_contact_passes_inner_cull_consistency(
-                                    dist,
-                                    margin_sum,
-                                    cached_sdf_val,
-                                    v0,
-                                    v1,
-                                    sdf_aabb_lower,
-                                    sdf_aabb_upper,
-                                    min_sdf_scale,
-                                    use_texture_sdf_for_search,
-                                )
-                                if inner_cull_consistent and (
-                                    not use_texture_sdf_for_search or dist <= contact_threshold
-                                ):
-                                    writer_func(contact_data, writer_data, -1)
+                                writer_func(contact_data, writer_data, -1)
 
                     # Cooperative reset before the next outer iteration.
                     # The drain loop above already left the stack empty,
@@ -1948,6 +1935,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
 
     # The tiled launch provides exactly ``total_num_blocks`` blocks and the
     # kernel strides those blocks over all active combinations itself.
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, launch_bounds=(MESH_SDF_BLOCK_DIM, 4), grid_stride=False, module=_module)
     def mesh_sdf_collision_global_reduce_kernel(
         shape_data: wp.array[wp.vec4],
@@ -2131,12 +2120,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 elif not use_bvh_for_sdf:
                     use_texture_sdf_for_search = True
                     texture_voxel_radius = texture_sdf.voxel_radius
-                # The coarse grid has the largest texel spacing. A hardware
-                # interpolation weight has eight fractional bits, so allow one
-                # weight increment per axis when screening a distance.
-                filter_error = float(0.0)
-                if use_texture_sdf_for_search:
-                    filter_error = wp.dot(texture_sdf.voxel_size, wp.vec3(1.0)) * texture_sdf.subgrid_size_f / 256.0
                 search_precision_unscaled = mesh_sdf_contact_search_precision(
                     margin_sum,
                     min_sdf_scale,
@@ -2234,12 +2217,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     if aabb_dist_sq > 0.0:
                                         diff_mag = wp.sqrt(aabb_dist_sq)
                                     midpoint_sdf = wp.static(sample_clamped)(texture_sdf, clamped, diff_mag)
-                                    inner_radius = bsphere_radius + margin_sum / min_sdf_scale
-                                    if (
-                                        wp.abs(midpoint_sdf - culling_radius) <= filter_error
-                                        or wp.abs(midpoint_sdf - inner_radius) <= filter_error
-                                    ):
-                                        midpoint_sdf = texture_sample_sdf(texture_sdf, bsphere_center)
                                     add_edge = midpoint_sdf <= culling_radius
 
                         cull_result = EdgeCullResult()
@@ -2317,10 +2294,22 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                             # contact must still pass the inner cull implied
                             # by a 1-Lipschitz signed distance field.
                             dist_approx = dist_unscaled * min_sdf_scale
+                            bsphere_center_inner, bsphere_radius_inner = get_edge_bounding_sphere(v0, v1)
+                            inner_cull_consistent = mesh_sdf_contact_passes_inner_cull_consistency(
+                                dist_approx,
+                                margin_sum,
+                                cached_sdf_val,
+                                bsphere_center_inner,
+                                bsphere_radius_inner,
+                                sdf_aabb_lower,
+                                sdf_aabb_upper,
+                                min_sdf_scale,
+                                use_texture_sdf_for_search,
+                            )
                             owns_endpoint = (
                                 best_endpoint == 0 or corner_ownership == 0 or (corner_ownership & best_endpoint) != 0
                             )
-                            if dist_approx <= contact_threshold + filter_error * min_sdf_scale and owns_endpoint:
+                            if dist_approx <= contact_threshold and inner_cull_consistent and owns_endpoint:
                                 X_tri_ws = shape_transform[tri_shape]
                                 X_sdf_ws = shape_transform[sdf_shape]
                                 dist, point_world, direction_world, flat = contact_geometry(
@@ -2341,25 +2330,9 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                     min_sdf_scale,
                                     X_sdf_ws,
                                 )
-                                inner_cull_consistent = mesh_sdf_contact_passes_inner_cull_consistency(
-                                    dist,
-                                    margin_sum,
-                                    cached_sdf_val,
-                                    v0,
-                                    v1,
-                                    sdf_aabb_lower,
-                                    sdf_aabb_upper,
-                                    min_sdf_scale,
-                                    use_texture_sdf_for_search,
-                                )
-                                inner_cull_consistent = inner_cull_consistent and (
-                                    not use_texture_sdf_for_search or dist <= contact_threshold
-                                )
-                                if inner_cull_consistent and wp.static(flat_pass is False) and flat:
+                                if wp.static(flat_pass is False) and flat:
                                     wp.atomic_or(flat_blocks, block_id, 1)
-                                if inner_cull_consistent and (
-                                    wp.static(flat_pass is None) or flat == wp.static(flat_pass is True)
-                                ):
+                                if wp.static(flat_pass is None) or flat == wp.static(flat_pass is True):
                                     contact_normal = -direction_world if mode == 0 else direction_world
                                     contact_center = point_world - 0.5 * dist * direction_world
                                     position_local_tri = wp.quat_rotate_inv(

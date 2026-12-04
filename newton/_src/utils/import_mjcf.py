@@ -15,7 +15,6 @@ import numpy as np
 import warp as wp
 
 from ..core import quat_between_axes
-from ..core._warnings import _external_warning_stacklevel
 from ..core.types import Axis, AxisType, Sequence, Transform, vec10
 from ..exceptions import NewtonWarning
 from ..geometry import GeoType, Mesh, ShapeFlags, compute_inertia_shape
@@ -37,9 +36,7 @@ from ..solvers.mujoco.equality import _add_equality_constraint
 from ..solvers.mujoco.solver_mujoco import SolverMuJoCo
 from ..solvers.mujoco.utils import (
     mjc_add_equality_loop_joint,
-    mjc_add_equality_mimic,
     mjc_parse_polycoef,
-    mjc_polycoef_has_higher_order,
     solref_invalid_mask,
 )
 from ..usd.schemas import solref_to_stiffness_damping
@@ -89,6 +86,8 @@ _MJCF_PARTIAL_VECTORS = {
     "tendon": _SOLVER_LIMIT_VECTORS,
     "pair": frozenset({"friction", "solref", "solreffriction", "solimp"}),
     "equality": frozenset({"solref", "solimp"}),
+    # An empty value keeps the inherited one, as MuJoCo reads an empty attribute as unset.
+    "camera": frozenset({"focal", "focalpixel", "principal", "principalpixel"}),
     "general": _ACTUATOR_VECTORS | {"dynprm", "gainprm", "biasprm"},
     **dict.fromkeys(
         ("motor", "position", "velocity", "intvelocity", "pid", "damper", "cylinder", "muscle", "dcmotor"),
@@ -719,14 +718,12 @@ def parse_mjcf(
         collapse_massless_fixed_root: If True, collapse only the massless fixed-joint chain below an imported free root body. Ignored when ``collapse_fixed_joints`` is True.
         verbose: If True, log additional information about parsing the MJCF.
         skip_equality_constraints: Whether <equality> tags should be parsed. If True, equality constraints are ignored.
-        convert_mjc_equality_constraints: Whether MuJoCo equality constraints should be converted to Newton loop
-            joints or mimic constraints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld
-            becomes a FIXED loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds
-            and MuJoCo welds" in the articulation docs). If False, equality constraints are preserved in the
+        convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality constraints should be converted to
+            Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
+            loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
+            welds" in the articulation docs). If False, they are preserved only in the
             ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-            ``model.mujoco.equality_constraint_*``. Joint equalities that omit ``joint2`` or target a multi-DoF
-            joint (such as joints sharing a body) are preserved this way even when True, with a
-            :class:`~newton.NewtonWarning`; only SolverMuJoCo enforces them.
+            ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
         convert_3d_hinge_to_ball_joints: If True, series of three hinge joints are converted to a single ball joint.
             Nonzero scalar spring rest coordinates cannot be preserved by this conversion; it warns and uses
             an identity rest orientation. Default is False.
@@ -2390,7 +2387,7 @@ def parse_mjcf(
             if any(re.match(pattern, camera_name) for pattern in ignore_names):
                 continue
 
-            if camera_attrib.get("orthographic", "false").lower() == "true":
+            if camera_attrib.get("projection", "perspective") == "orthographic":
                 logger.warning("MJCF camera '%s' is orthographic, which is not supported; skipping.", camera_name)
                 continue
             if camera_attrib.get("mode", "fixed") != "fixed":
@@ -2401,42 +2398,35 @@ def parse_mjcf(
             if incoming_xform is not None:
                 camera_xform = incoming_xform * camera_xform
 
-            resolution = None
+            # MuJoCo's resolution defaults to 1 1.
+            resolution = (1, 1)
+            resolution_authored = False
             if "resolution" in camera_attrib:
                 res = np.array(camera_attrib["resolution"].split(), dtype=float)
                 if len(res) >= 2 and res[0] > 0 and res[1] > 0:
                     resolution = (int(res[0]), int(res[1]))
+                    resolution_authored = True
 
             # MuJoCo switches to intrinsic parameters when a sensor size is authored; fovy is
             # then ignored. Pixel-valued intrinsics convert through the sensor pixel pitch.
             intrinsics: dict[str, Any] = {}
             sensorsize = np.array(camera_attrib.get("sensorsize", "0 0").split(), dtype=float)
             if len(sensorsize) >= 2 and sensorsize[0] > 0.0 and sensorsize[1] > 0.0:
-                pitch = sensorsize[:2] / np.array(resolution, dtype=float) if resolution is not None else None
-                focal = None
-                if "focal" in camera_attrib:
-                    focal = np.array(camera_attrib["focal"].split(), dtype=float)[:2]
-                elif "focalpixel" in camera_attrib:
-                    if pitch is None:
-                        logger.warning(
-                            "MJCF camera '%s' sets focalpixel without a resolution; using fovy.", camera_name
-                        )
-                    else:
-                        focal = np.array(camera_attrib["focalpixel"].split(), dtype=float)[:2] * pitch
-                if focal is None or len(focal) < 2 or focal[0] <= 0.0 or focal[1] <= 0.0:
+                pitch = sensorsize[:2] / np.array(resolution, dtype=float)
+                # An attribute that is empty and has no inherited value reads as zero.
+                pairs = {}
+                for attr in ("focal", "focalpixel", "principal", "principalpixel"):
+                    values = np.array(camera_attrib.get(attr, "").split(), dtype=float)[:2]
+                    pairs[attr] = np.pad(values, (0, 2 - len(values)))
+                # MuJoCo takes each pixel-valued component that is nonzero over its length-valued twin.
+                focal, focal_pixel = pairs["focal"], pairs["focalpixel"]
+                focal = np.where(focal_pixel != 0.0, focal_pixel * pitch, focal)
+                if focal[0] <= 0.0 or focal[1] <= 0.0:
                     fovy = float(camera_attrib.get("fovy", 45.0))
                     fy = 0.5 * sensorsize[1] / np.tan(0.5 * np.radians(fovy))
                     focal = np.array([fy, fy])
-                principal = np.zeros(2)
-                if "principal" in camera_attrib:
-                    principal = np.array(camera_attrib["principal"].split(), dtype=float)[:2]
-                elif "principalpixel" in camera_attrib:
-                    if pitch is None:
-                        logger.warning(
-                            "MJCF camera '%s' sets principalpixel without a resolution; ignoring it.", camera_name
-                        )
-                    else:
-                        principal = np.array(camera_attrib["principalpixel"].split(), dtype=float)[:2] * pitch
+                principal, principal_pixel = pairs["principal"], pairs["principalpixel"]
+                principal = np.where(principal_pixel != 0.0, principal_pixel * pitch, principal)
                 # add_camera takes one focal length; fold an anisotropic fx into the horizontal
                 # aperture and offset so their ratios to the focal length are preserved.
                 x_to_y = focal[1] / focal[0]
@@ -2445,14 +2435,18 @@ def parse_mjcf(
                     "horizontal_aperture": float(sensorsize[0] * x_to_y) * scale,
                     "vertical_aperture": float(sensorsize[1]) * scale,
                     "horizontal_aperture_offset": float(principal[0] * x_to_y) * scale,
-                    "vertical_aperture_offset": float(principal[1]) * scale,
+                    # MuJoCo's principal point moves down the image as y grows; Newton's offset moves up.
+                    "vertical_aperture_offset": -float(principal[1]) * scale,
                 }
-                if resolution is not None:
-                    # The aperture spans the authored resolution exactly, which fixes the pixel shape.
-                    intrinsics["pixel_aspect_ratio"] = float(
-                        (intrinsics["horizontal_aperture"] * resolution[1])
-                        / (intrinsics["vertical_aperture"] * resolution[0])
-                    )
+                # The aperture spans the resolution exactly, which fixes the pixel shape. MuJoCo's
+                # renderer ignores the 1 1 default and fits the frustum to the viewport, so without an
+                # authored resolution take square sensor pixels; renders at the sensor's aspect ratio
+                # then reproduce the authored frustum.
+                pixel_grid = resolution if resolution_authored else sensorsize[:2]
+                intrinsics["pixel_aspect_ratio"] = float(
+                    (intrinsics["horizontal_aperture"] * pixel_grid[1])
+                    / (intrinsics["vertical_aperture"] * pixel_grid[0])
+                )
             else:
                 # fovy is in degrees regardless of the compiler angle setting.
                 intrinsics = {"fov": float(np.radians(float(camera_attrib.get("fovy", 45.0))))}
@@ -3640,7 +3634,6 @@ def parse_mjcf(
                             common["name"],
                         )
 
-        mujoco_only_joint_equalities = []
         for joint in equality.findall("joint"):
             attribs = resolve_element_attrib(joint, "equality")
             common = parse_common_attributes(attribs)
@@ -3676,55 +3669,16 @@ def parse_mjcf(
                 s1 = scale if sanitize_name(joint1_name) in mjcf_slide_joint_names else 1.0
                 s2 = scale if joint2_name and sanitize_name(joint2_name) in mjcf_slide_joint_names else 1.0
                 polycoef_values = [c * s1 / s2**k for k, c in enumerate(polycoef_values)]
-                # Newton mimic constraints couple two whole scalar joints; other
-                # endpoints stay MuJoCo equality rows resolved per DoF.
-                scalar_pair = joint2_idx >= 0 and all(
-                    sum(builder.joint_dof_dim[index]) == 1 for index in (joint1_idx, joint2_idx)
+                _add_equality_constraint(
+                    builder,
+                    constraint_type=EqType.JOINT,
+                    joint1=joint1_idx,
+                    joint2=joint2_idx,
+                    polycoef=polycoef_values,
+                    label=equality_label(common),
+                    enabled=common["active"],
+                    custom_attributes=custom_attrs,
                 )
-
-                if convert_mjc_equality_constraints and scalar_pair:
-                    if mjc_polycoef_has_higher_order(polycoef_values):
-                        warnings.warn(
-                            f"Joint equality '{common['name']}' uses higher-order polycoef terms. "
-                            "They are preserved for SolverMuJoCo, but generic Newton mimic constraints use "
-                            "only coef0/coef1.",
-                            NewtonWarning,
-                            stacklevel=2,
-                        )
-                    mjc_add_equality_mimic(
-                        builder,
-                        joint1_idx,
-                        joint2_idx,
-                        polycoef_values,
-                        equality_label(common),
-                        common["active"],
-                        custom_attrs,
-                    )
-                else:
-                    if convert_mjc_equality_constraints:
-                        mujoco_only_joint_equalities.append(common["name"] or f"joint1={joint1_name}")
-                    _add_equality_constraint(
-                        builder,
-                        constraint_type=EqType.JOINT,
-                        joint1=joint1_idx,
-                        joint2=joint2_idx,
-                        polycoef=polycoef_values,
-                        label=equality_label(common),
-                        enabled=common["active"],
-                        custom_attributes=custom_attrs,
-                    )
-
-        if mujoco_only_joint_equalities:
-            shown = ", ".join(mujoco_only_joint_equalities[:5])
-            if len(mujoco_only_joint_equalities) > 5:
-                shown += ", ..."
-            warnings.warn(
-                f"{len(mujoco_only_joint_equalities)} joint equalities omit joint2 or target a multi-DoF joint, "
-                f"such as joints sharing a body ({shown}), so they stay MuJoCo equality constraints instead of "
-                "mimic constraints. SolverMuJoCo enforces them; other solvers ignore them.",
-                NewtonWarning,
-                stacklevel=_external_warning_stacklevel(),
-            )
 
         # Tendon equalities are parsed after tendons by parse_tendon_equality_constraints().
         # TODO: add support for equality constraint type "flex" once Newton supports it
