@@ -50,9 +50,8 @@ class Example:
         # Create the model from the builder
         self.model = builder.finalize()
 
-        # Create and configure settings for SolverKamino and the collision detector
+        # Create and configure settings for SolverKamino
         solver_config = newton.solvers.SolverKamino.Config.from_model(self.model)
-        solver_config.use_collision_detector = True
         solver_config.padmm.primal_tolerance = 1e-6
         solver_config.padmm.dual_tolerance = 1e-6
         solver_config.padmm.max_iterations = 200
@@ -96,6 +95,7 @@ class Example:
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
+            self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(
                 self.state_0, self.state_1, self.control, self.contacts, self.sim_dt, observables=self.observables
             )

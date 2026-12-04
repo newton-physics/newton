@@ -13,7 +13,7 @@ Success criteria:
 Runs:
 - `python -m newton.examples kamino_robot_dr_legs`
 - `python -m newton.examples kamino_robot_dr_legs --world-count 16`
-- `python -m newton.examples kamino_robot_dr_legs --no-use-kamino-contacts --integrator moreau`
+- `python -m newton.examples kamino_robot_dr_legs --integrator moreau`
 """
 
 import numpy as np
@@ -48,14 +48,13 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
         self.world_count = args.world_count if args else 1
-        self.use_kamino_contacts = args.use_kamino_contacts if args else False
         self.dynamics_solver = getattr(args, "dynamics_solver", "padmm") if args else "padmm"
         _reject_ignored_options(args, self.dynamics_solver)
         self.integrator = getattr(args, "integrator", None) if args else None
         if self.integrator is None:
-            self.integrator = "moreau" if self.dynamics_solver == "scc" and self.use_kamino_contacts else "euler"
+            self.integrator = "moreau" if self.dynamics_solver == "scc" else "euler"
         # Moreau-Jean detects Newton contacts at the step midpoint, inside the solver
-        self.solver_owns_pipeline = self.integrator == "moreau" and not self.use_kamino_contacts
+        self.solver_owns_pipeline = self.integrator == "moreau"
         self.linear_solver_type = getattr(args, "linear_solver_type", None) or "LLTB"
         self.linear_solver_kwargs = getattr(args, "linear_solver_kwargs", {}) if args else {}
         target_sim_dt = self.frame_dt / 12 if self.dynamics_solver == "scc" else 0.01
@@ -141,7 +140,6 @@ class Example:
             sparse_jacobian=self.dynamics_solver in ("scc", "lox"),
         )
         self.config.use_fk_solver = True
-        self.config.use_collision_detector = self.use_kamino_contacts
         self.config.integrator = self.integrator
         self.config.dynamics.linear_solver_type = self.linear_solver_type
         self.config.dynamics.linear_solver_kwargs = self.linear_solver_kwargs
@@ -178,16 +176,13 @@ class Example:
         self.state_1 = self.model.state()
         self.control = self.model.control()
 
-        # Configure CD components based on whether we want to use Kamino's internal contact
-        # solver, or Newton's collision pipeline run by the example or by the solver
+        # Run Newton's collision pipeline in the example, unless the solver owns it
         self.collision_pipeline = None
         if self.solver_owns_pipeline:
             self.contacts = self.solver.contacts
-        elif not self.use_kamino_contacts:
+        else:
             self.collision_pipeline = newton.CollisionPipeline(self.model)
             self.contacts = self.collision_pipeline.contacts()
-        else:
-            self.contacts = newton.CollisionPipeline(self.model).contacts()
         self.solver_observables = self.solver.observables(
             contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F}
         )
@@ -377,7 +372,6 @@ class Example:
         parser = newton.examples.create_parser()
         add_ldl_arguments(parser)
         newton.examples.add_world_count_arg(parser)
-        newton.examples.add_kamino_contacts_arg(parser)
         parser.add_argument(
             "--dynamics-solver",
             choices=("padmm", "scc", "lox"),
@@ -388,8 +382,8 @@ class Example:
             "--integrator",
             choices=("euler", "moreau"),
             default=None,
-            help="Kamino time integrator (default: moreau for SCC with Kamino contacts, euler otherwise). "
-            "With Newton contacts, moreau lets the solver run the collision pipeline at the step midpoint.",
+            help="Kamino time integrator (default: moreau for SCC, euler otherwise). "
+            "Moreau lets the solver run the collision pipeline at the step midpoint.",
         )
         parser.add_argument(
             "--unilateral-solver",
@@ -436,7 +430,6 @@ class Example:
             help="Override effort limit for all joint DOFs (default: use USD values).",
         )
         parser.set_defaults(world_count=1)
-        parser.set_defaults(use_kamino_contacts=True)
         parser.set_defaults(use_graph_conditionals=None)
         return parser
 

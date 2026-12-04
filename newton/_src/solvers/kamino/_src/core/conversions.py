@@ -1003,7 +1003,6 @@ def geometry_conversion_kernel(
             geom_gid[shape_id] = shape_id - model_shape_world_start[-2]
 
     # Determine if this shape is collidable and update collidable geom count
-    # for the world.
     shape_flags = model_shape_flags[shape_id]
     if (shape_flags & ShapeFlags.COLLIDE_SHAPES) != 0 and model_shape_collision_groups[shape_id] > 0:
         wp.atomic_add(model_num_collidable_geoms, 0, 1)
@@ -1116,8 +1115,6 @@ def compute_required_contact_capacity(
     model: Model | ModelView,
     max_contacts_per_pair: int | None = None,
     max_contacts_per_world: int | None = None,
-    *,
-    include_shape_contact_pairs: bool = False,
 ) -> tuple[int, list[int]]:
     """
     Computes the required contact capacity for a given Newton model.
@@ -1132,7 +1129,6 @@ def compute_required_contact_capacity(
         max_contacts_per_world: Optional maximum number of contacts to allocate per world.
             If `None`, no per-world limit is applied, otherwise caps the computed
             per-world requirements at this value.
-        include_shape_contact_pairs: Whether geometry conversion also requires the pair array.
 
     Returns:
         (model_required_contacts, world_required_contacts):
@@ -1154,11 +1150,7 @@ def compute_required_contact_capacity(
     shape_world = model.shape_world
     # Single-world conversion folds global shapes into world zero without changing pairs.
     normalized_worlds = topology is not None and model.world_count == 1 and np.all(shape_world.numpy() == 0)
-    if (
-        include_shape_contact_pairs
-        or supplied_pairs
-        or (isinstance(model, Model) and model._shape_contact_pairs is not None)
-    ):
+    if supplied_pairs or (isinstance(model, Model) and model._shape_contact_pairs is not None):
         if topology is not None and not normalized_worlds:
             shape_world = wp.array(topology.shape_world, dtype=wp.int32, device=model.device)
         world_max_contacts_wp = wp.zeros(model.world_count, dtype=wp.int64, device=model.device)
@@ -2180,8 +2172,6 @@ def convert_geometries(
     model: Model | ModelView,
     model_size: SizeKamino,
     model_bodies: RigidBodiesModel,
-    *,
-    include_shape_contact_pairs: bool = True,
 ) -> GeometriesModel:
     # Convert shapes to the Kamino data structure
     with wp.ScopedDevice(model.device):
@@ -2210,9 +2200,7 @@ def convert_geometries(
         min_contacts_per_world = model.rigid_contact_max // model.world_count
         world_min_contacts = [min_contacts_per_world] * model.world_count
     else:
-        model_min_contacts, world_min_contacts = compute_required_contact_capacity(
-            model, include_shape_contact_pairs=include_shape_contact_pairs
-        )
+        model_min_contacts, world_min_contacts = compute_required_contact_capacity(model)
 
     # Convert shape offsets from body-frame-relative to COM-relative
     offset = wp.zeros_like(model.shape_transform)
@@ -2223,15 +2211,9 @@ def convert_geometries(
         offset,
     )
 
-    # Create additional collision detection meta-data
-    sorted_excluded_pairs = model.shape_collision_filter_pairs_array()
-    excluded_pairs = wp.array(sorted_excluded_pairs, dtype=wp.vec2i, device=model.device)
-
     return GeometriesModel(
         num_geoms=model.shape_count,
         num_collidable=model_num_collidable_geoms.numpy()[0],
-        num_collidable_pairs=model.shape_contact_pair_count,
-        num_excluded_pairs=len(sorted_excluded_pairs),
         model_minimum_contacts=model_min_contacts,
         world_minimum_contacts=world_min_contacts,
         label=model.shape_label,
@@ -2249,20 +2231,6 @@ def convert_geometries(
         rolling_friction=model.shape_material_mu_rolling,
         friction_mode=_restricting_friction_modes(model),
         group=model.shape_collision_group,
-        gap=model.shape_gap,
-        margin=model.shape_margin,
-        collidable_pairs=model.shape_contact_pairs if include_shape_contact_pairs else None,
-        excluded_pairs=excluded_pairs,
-        heightfield_index=model.shape_heightfield_index,
-        heightfield_data=model.heightfield_data,
-        heightfield_elevations=model.heightfield_elevations,
-        collision_aabb_lower=model.shape_collision_aabb_lower,
-        collision_aabb_upper=model.shape_collision_aabb_upper,
-        interior_point=model._shape_interior_point,
-        mesh_boundary_flags=model._mesh_boundary_flags,
-        mesh_boundary_start=model._shape_mesh_boundary_start,
-        voxel_resolution=model._shape_voxel_resolution,
-        collision_radius=model.shape_collision_radius,
     )
 
 

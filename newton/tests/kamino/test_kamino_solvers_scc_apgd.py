@@ -957,13 +957,12 @@ class TestSCCAPGDDynamics(NewtonTestCase):
                     model = _build_five_box_stack().finalize(device=device)
                     config = SolverKamino.Config(
                         dynamics_solver="scc",
-                        use_collision_detector=True,
                         sparse_jacobian=sparse,
                         sparse_dynamics=sparse,
                     )
                     config.scc.unilateral_solver = "apgd"
                     config.scc.apgd.tolerance = 1e-6
-                    solver = SolverKamino(model, config=config)
+                    solver = SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
                     state_0, state_1 = model.state(), model.state()
                     initial = state_0.body_q.numpy()[:, :3].copy()
                     dt = 1e-3
@@ -1006,7 +1005,6 @@ class TestSCCAPGDDynamics(NewtonTestCase):
         with wp.ScopedDevice("cuda:0"):
             args = SimpleNamespace(
                 world_count=1,
-                use_kamino_contacts=True,
                 dynamics_solver="scc",
                 unilateral_solver="apgd",
                 use_schur_complement=True,

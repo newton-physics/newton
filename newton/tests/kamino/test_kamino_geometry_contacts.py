@@ -28,8 +28,6 @@ from newton._src.solvers.kamino._src.geometry.contacts import (
     make_contact_frame_znorm,
 )
 from newton._src.solvers.kamino._src.geometry.keying import KeySorter
-from newton._src.solvers.kamino._src.geometry.primitive.pipeline import CollisionPipelinePrimitive
-from newton._src.solvers.kamino._src.geometry.unified import CollisionPipelineUnifiedKamino
 from newton._src.solvers.kamino._src.solvers.warmstart import (
     _count_current_contacts_by_cached_pair,
     warmstart_contacts_by_matched_geom_pair_key_and_position_with_net_force_backup,
@@ -1827,7 +1825,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         self.assertLess(np.min(heights_touch), radius - 1.0e-2)
 
     def test_14_angular_friction_transport(self):
-        """Transport angular friction through the unified and external paths, ignoring it in the primitive path."""
+        """Transport and mix angular friction from Newton contacts."""
         with wp.ScopedDevice(self.default_device):
             builder = ModelBuilder()
             body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.49), wp.quat_identity()))
@@ -1845,10 +1843,7 @@ class TestGeometryContactConversions(NewtonTestCase):
             model = builder.finalize(device=self.default_device)
             kamino = ModelKamino.from_newton(model)
             contacts = ContactsKamino(model=kamino, device=self.default_device, remappable=True)
-            detector = CollisionPipelineUnifiedKamino(kamino)
-            primitive = CollisionPipelinePrimitive(kamino)
             state = model.state()
-            data = kamino.data()
             external_pipeline = newton.CollisionPipeline(model, rigid_contact_max=contacts.model_max_contacts_host)
             external = external_pipeline.contacts()
 
@@ -1856,39 +1851,23 @@ class TestGeometryContactConversions(NewtonTestCase):
                 model.shape_material_mu_torsional.assign(np.asarray(torsion, dtype=np.float32))
                 model.shape_material_mu_rolling.assign(np.asarray(rolling, dtype=np.float32))
                 expected = np.asarray([np.mean(torsion), np.mean(rolling)], dtype=np.float32)
-                for route in ("unified", "primitive", "external"):
-                    with self.subTest(route=route, expected=expected):
-                        if route == "unified":
-                            detector.collide(data, contacts)
-                        elif route == "primitive":
-                            primitive.collide(data, contacts)
-                        else:
-                            external_pipeline.collide(state, external)
-                            convert_contacts_newton_to_kamino(model, state, external, contacts)
-                        count = int(contacts.model_active_contacts.numpy()[0])
-                        self.assertGreater(count, 0)
-                        np.testing.assert_allclose(
-                            contacts.angular_friction.numpy()[:count],
-                            np.tile(0.0 * expected if route == "primitive" else expected, (count, 1)),
-                            rtol=1.0e-6,
-                        )
+                with self.subTest(expected=expected):
+                    external_pipeline.collide(state, external)
+                    convert_contacts_newton_to_kamino(model, state, external, contacts)
+                    count = int(contacts.model_active_contacts.numpy()[0])
+                    self.assertGreater(count, 0)
+                    np.testing.assert_allclose(
+                        contacts.angular_friction.numpy()[:count], np.tile(expected, (count, 1)), rtol=1.0e-6
+                    )
 
-            # The external route mixes angular friction like sliding friction
+            # Angular friction mixes like sliding friction
             convert_contacts_newton_to_kamino(model, state, external, contacts, friction_mix_mode="max")
             count = int(contacts.model_active_contacts.numpy()[0])
             self.assertGreater(count, 0)
             np.testing.assert_allclose(contacts.angular_friction.numpy()[:count], np.tile([0.3, 0.6], (count, 1)))
 
-            # Native geometries without angular material arrays get zero friction
-            kamino.geoms.torsional_friction = None
-            kamino.geoms.rolling_friction = None
-            CollisionPipelineUnifiedKamino(kamino).collide(data, contacts)
-            count = int(contacts.model_active_contacts.numpy()[0])
-            self.assertGreater(count, 0)
-            np.testing.assert_array_equal(contacts.angular_friction.numpy()[:count], 0.0)
-
     def test_15_contact_stiffness_transport(self):
-        """Transport per-contact stiffness and damping from Newton contacts; Kamino's own pipelines leave contacts hard."""
+        """Transport per-contact stiffness and damping from Newton contacts, and keep contacts without them hard."""
         with wp.ScopedDevice(self.default_device):
             builder = ModelBuilder()
             body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.49), wp.quat_identity()))
@@ -1897,33 +1876,23 @@ class TestGeometryContactConversions(NewtonTestCase):
             model = builder.finalize(device=self.default_device)
             kamino = ModelKamino.from_newton(model)
             contacts = ContactsKamino(model=kamino, device=self.default_device, remappable=True)
-            detector = CollisionPipelineUnifiedKamino(kamino)
-            primitive = CollisionPipelinePrimitive(kamino)
             state = model.state()
-            data = kamino.data()
             external_pipeline = newton.CollisionPipeline(model, rigid_contact_max=contacts.model_max_contacts_host)
             external = external_pipeline.contacts()
 
-            # Alternate the routes so each one overwrites the stiffness of the previous one
-            for route, expected in (("external", 1234.0), ("unified", 0.0), ("external", 0.0), ("primitive", 0.0)):
-                with self.subTest(route=route, expected=expected):
-                    if route == "unified":
-                        detector.collide(data, contacts)
-                    elif route == "primitive":
-                        contacts.stiffness.fill_(1.0)
-                        contacts.damping.fill_(1.0)
-                        primitive.collide(data, contacts)
-                    else:
-                        external_pipeline.collide(state, external)
-                        # Allocate the per-contact properties together, as hydroelastic contacts do
-                        for name, value in (
-                            ("rigid_contact_stiffness", expected),
-                            ("rigid_contact_damping", 0.5 * expected),
-                            ("rigid_contact_friction", 0.0),
-                        ):
-                            array = wp.full(external.rigid_contact_max, value, dtype=wp.float32)
-                            setattr(external, name, array if expected > 0.0 else None)
-                        convert_contacts_newton_to_kamino(model, state, external, contacts)
+            # Alternate the properties so each conversion overwrites the stiffness of the previous one
+            for expected in (1234.0, 0.0, 1234.0, 0.0):
+                with self.subTest(expected=expected):
+                    external_pipeline.collide(state, external)
+                    # Allocate the per-contact properties together, as hydroelastic contacts do
+                    for name, value in (
+                        ("rigid_contact_stiffness", expected),
+                        ("rigid_contact_damping", 0.5 * expected),
+                        ("rigid_contact_friction", 0.0),
+                    ):
+                        array = wp.full(external.rigid_contact_max, value, dtype=wp.float32)
+                        setattr(external, name, array if expected > 0.0 else None)
+                    convert_contacts_newton_to_kamino(model, state, external, contacts)
                     count = int(contacts.model_active_contacts.numpy()[0])
                     self.assertGreater(count, 0)
                     np.testing.assert_array_equal(contacts.stiffness.numpy()[:count], expected)

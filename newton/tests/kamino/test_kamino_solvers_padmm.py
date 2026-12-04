@@ -1674,7 +1674,7 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
             view.body_flags = wp.array(flags, dtype=wp.int32, device=model.device)
 
             # The two parallel hinges of the middle body have 10 rows of rank 6
-            solver = SolverKamino(view, config=SolverKamino.Config(use_collision_detector=False))
+            solver = SolverKamino(view, config=SolverKamino.Config())
             detection = solver._solver_kamino.solver_fd._redundant_joints
             self.assertIsNotNone(detection)
             state_in, state_out = view.state(), view.state()
