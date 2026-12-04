@@ -60,8 +60,8 @@ jobs:
     timeout-minutes: 120
     env:
       PYTHONFAULTHANDLER: "1"
-      NEWTON_DIAG_DIR: ${{ runner.temp }}/diag
     steps:
+      - run: echo "NEWTON_DIAG_DIR=$RUNNER_TEMP/diag" >> "$GITHUB_ENV"
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
         with:
