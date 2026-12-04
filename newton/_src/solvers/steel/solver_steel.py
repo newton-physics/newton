@@ -6608,7 +6608,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             worlds=self._world_count,
             dense_rows=self._articulation_constraint_max,
             world_dofs=self._max_world_dofs,
-            dense_group_articulations=max(self._n_arts_by_size.values(), default=0),
+            # The sparse factor group launches no dense rows.
+            dense_group_articulations=max(
+                (n for size, n in self._n_arts_by_size.items() if size != self._sparse_mass_matrix_size), default=0
+            ),
             dense_gather_dofs=max((n * size for size, n in self._n_arts_by_size.items()), default=0) if gather else 0,
             sparse_diagonal=self._sparse_diagonal_contact_solve,
             free_body_rows=self._free_body_constraint_max if self._has_free_rigid_bodies else 1,
