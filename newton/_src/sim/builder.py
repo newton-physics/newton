@@ -2030,6 +2030,10 @@ class ModelBuilder:
                 return [self.default] * count
 
             if isinstance(self.default, (list, tuple, np.ndarray)):
+                if wp.types.type_is_vector(self.dtype) or wp.types.type_is_matrix(self.dtype):
+                    return wp.full(
+                        count, self.dtype(self.default), dtype=self.dtype, requires_grad=requires_grad, device=device
+                    )
                 arr = [self.default] * count
                 return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
 
@@ -6825,6 +6829,14 @@ class ModelBuilder:
 
         for full_key, attr in attributes.items():
             freq_key = attr.frequency
+            if (
+                freq_key == Model.AttributeFrequency.ONCE
+                and attr.references is None
+                and attr.reference_value_transformer is None
+            ):
+                merged = ensure_merged_attr(full_key, attr, False)
+                merged.values.update(attr.values)
+                continue
             if (
                 attr.reference_value_transformer is not None
                 or freq_key in (Model.AttributeFrequency.ONCE, Model.AttributeFrequency.WORLD)

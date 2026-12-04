@@ -38,22 +38,22 @@ def _native_inertia_exclusions(model: Model) -> set[int]:
     return excluded
 
 
-def _reference_inverse_weights(model: Model, dofs: set[int], free_joints: list[int]) -> np.ndarray:
+def _reference_inverse_weights(model: Model, dofs: np.ndarray, free_joints: np.ndarray) -> np.ndarray:
     from ...sim.articulation import _iter_mass_matrix_blocks, eval_fk  # noqa: PLC0415
     from ...sim.state import State  # noqa: PLC0415
 
     weights = np.full(model.joint_dof_count, np.nan)
-    if not dofs or model._fk_articulation_level_start is None:
+    if not len(dofs) or model._fk_articulation_level_start is None:
         return weights
     starts = model.joint_qd_start.numpy()
     owners = model.joint_articulation.numpy()
     excluded = _native_inertia_exclusions(model)
-    pending = {}
-    for dof in sorted(dofs):
-        joint = int(np.searchsorted(starts, dof, side="right") - 1)
-        articulation = int(owners[joint])
-        if articulation >= 0 and articulation not in excluded:
-            pending.setdefault(articulation, []).append(dof)
+    articulations = owners[np.searchsorted(starts, dofs, side="right") - 1]
+    valid = (articulations >= 0) & ~np.isin(articulations, list(excluded))
+    dofs, articulations = dofs[valid], articulations[valid]
+    order = np.argsort(articulations, kind="stable")
+    keys, offsets = np.unique(articulations[order], return_index=True)
+    pending = dict(zip(keys, np.split(dofs[order], offsets[1:]), strict=True)) if len(keys) else {}
     if not pending:
         return weights
     state = State()
@@ -62,7 +62,7 @@ def _reference_inverse_weights(model: Model, dofs: set[int], free_joints: list[i
     state.body_qd = wp.empty(model.body_count, dtype=wp.spatial_vector, device=model.device)
     eval_fk(model, state.joint_q, model.joint_qd, state)
     origin_rows = {}
-    if free_joints:
+    if len(free_joints):
         poses, coms = state.body_q.numpy(), model.body_com.numpy()
         parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
         anchors = model.joint_X_p.numpy()
@@ -78,34 +78,47 @@ def _reference_inverse_weights(model: Model, dofs: set[int], free_joints: list[i
                 origin_rows[int(starts[joint]) + axis] = (int(starts[joint]) + 3, cross[axis])
     articulation_starts = model.articulation_start.numpy()
     for indices, matrices in _iter_mass_matrix_blocks(model, state, list(pending)):
-        for articulation, matrix in zip(indices, matrices, strict=True):
-            requested = pending[articulation]
-            offset = starts[articulation_starts[articulation]]
-            columns = np.array(requested) - offset
-            rhs = np.zeros((len(matrix), len(columns)))
-            rhs[columns, np.arange(len(columns))] = 1
-            for column, dof in enumerate(requested):
+        counts = np.array([len(pending[a]) for a in indices])
+        requested = np.concatenate([pending[a] for a in indices])
+        rows = np.repeat(np.arange(len(indices)), counts)
+        columns = np.arange(len(requested)) - np.repeat(np.cumsum(counts) - counts, counts)
+        offsets = starts[articulation_starts[indices]]
+        rhs = np.zeros((len(indices), matrices.shape[1], int(counts.max())))
+        rhs[rows, requested - offsets[rows], columns] = 1
+        if origin_rows:
+            for row, column, dof in zip(rows, columns, requested, strict=True):
                 if dof in origin_rows:
                     angular, cross = origin_rows[dof]
-                    rhs[angular - offset : angular - offset + 3, column] += cross
-            try:
-                factor = np.linalg.cholesky(matrix.astype(np.float64))
-                if np.min(np.diag(factor)) ** 2 <= 1e-6 * np.max(np.diag(matrix)):
-                    continue
-                solved = np.linalg.solve(factor, rhs)
-            except np.linalg.LinAlgError:
-                continue
-            result = np.sum(solved * solved, axis=0)
-            weights[requested] = np.where(np.isfinite(result) & (result > 0), result, np.nan)
+                    rhs[row, angular - offsets[row] : angular - offsets[row] + 3, column] += cross
+        try:
+            factors = np.linalg.cholesky(matrices.astype(np.float64))
+        except np.linalg.LinAlgError:
+            # One singular articulation must not prevent resolving the others.
+            factors = np.full(matrices.shape, np.nan, dtype=np.float64)
+            for row, matrix in enumerate(matrices):
+                try:
+                    factors[row] = np.linalg.cholesky(matrix.astype(np.float64))
+                except np.linalg.LinAlgError:
+                    pass
+        valid = np.min(np.diagonal(factors, axis1=1, axis2=2), axis=1) ** 2 > 1e-6 * np.max(
+            np.diagonal(matrices, axis1=1, axis2=2), axis=1
+        )
+        result = np.full((len(indices), rhs.shape[2]), np.nan)
+        solved = np.linalg.solve(factors[valid], rhs[valid])
+        result[valid] = np.sum(solved * solved, axis=1)
+        values = result[rows, columns]
+        weights[requested] = np.where(np.isfinite(values) & (values > 0), values, np.nan)
     return weights
 
 
-def _spring_gains(springdamper: np.ndarray, inverse_weights: np.ndarray) -> tuple[float, float]:
-    inertia = len(inverse_weights) / max(MJ_MINVAL, np.sum(inverse_weights))
-    timeconst, ratio = map(float, springdamper)
+def _spring_gains(
+    springdamper: np.ndarray, inverse_weights: np.ndarray
+) -> tuple[float | np.ndarray, float | np.ndarray]:
+    inertia = inverse_weights.shape[-1] / np.maximum(MJ_MINVAL, np.sum(inverse_weights, axis=-1))
+    timeconst, ratio = np.asarray(springdamper, dtype=np.float64).T
     return (
-        inertia / max(MJ_MINVAL, timeconst * timeconst * ratio * ratio),
-        2 * inertia / max(MJ_MINVAL, timeconst),
+        inertia / np.maximum(MJ_MINVAL, timeconst * timeconst * ratio * ratio),
+        2 * inertia / np.maximum(MJ_MINVAL, timeconst),
     )
 
 
@@ -120,57 +133,57 @@ def _finalize_native_core_parameters(builder: ModelBuilder, model: Model) -> Non
     stiffness, damping = model.joint_stiffness.numpy(), model.joint_damping.numpy()
     ke, kd = model.joint_target_ke.numpy(), model.joint_target_kd.numpy()
     modes = model.joint_target_mode.numpy()
-    spring_rows = []
-    target_rows = []
-    requested = set()
-    free_joints = []
-    for dof in np.flatnonzero(np.all(springs > 0, axis=1)):
-        width = _joint_dof_count(native_types[dof])
-        span = slice(dof, dof + width)
-        auto_ke = stiffness[span] == baseline[span, 0]
-        auto_kd = damping[span] == baseline[span, 1]
-        spring_rows.append((dof, width, auto_ke, auto_kd))
-        if np.any(auto_ke) or np.any(auto_kd):
-            requested.update(range(dof, dof + width))
-            if native_types[dof] == _JointType.FREE:
-                free_joints.append(int(np.searchsorted(starts, dof, side="right") - 1))
+    spring_groups = []
+    target_groups = []
+    requested = np.zeros(model.joint_dof_count, dtype=bool)
+    spring_dofs = np.flatnonzero(np.all(springs > 0, axis=1))
+    for kind in np.unique(native_types[spring_dofs]):
+        rows = spring_dofs[native_types[spring_dofs] == kind]
+        axes = rows[:, None] + np.arange(_joint_dof_count(kind))
+        auto_ke = stiffness[axes] == baseline[axes, 0]
+        auto_kd = damping[axes] == baseline[axes, 1]
+        spring_groups.append((rows, axes, auto_ke, auto_kd))
+        automatic = np.any(auto_ke | auto_kd, axis=1)
+        requested[axes[automatic]] = True
+    free_dofs = spring_dofs[(native_types[spring_dofs] == _JointType.FREE) & requested[spring_dofs]]
+    free_joints = np.searchsorted(starts, free_dofs, side="right") - 1
     bias = None
     overrides = attrs.native_target_kd_override.numpy()
     if model.custom_frequency_counts.get("mujoco:actuator", 0):
         target_baseline = attrs.native_actuator_target_kd.numpy()
         targets, sources = attrs.actuator_trnid.numpy()[:, 0], attrs.ctrl_source.numpy()
         bias = attrs.actuator_biasprm.numpy()
-        for row in np.flatnonzero(target_baseline >= 0):
-            dof = int(targets[row])
-            if sources[row] != CtrlSource.JOINT_TARGET or dof < 0 or bias[row, 2] <= 0:
-                continue
-            width = _joint_dof_count(native_types[dof])
-            axes = np.arange(dof, dof + width)
-            if np.any(modes[axes] != JointTargetMode.POSITION):
-                continue
-            automatic = kd[axes] == target_baseline[row]
+        candidates = np.flatnonzero(
+            (target_baseline >= 0) & (sources == CtrlSource.JOINT_TARGET) & (targets >= 0) & (bias[:, 2] > 0)
+        )
+        for kind in np.unique(native_types[targets[candidates]]):
+            rows = candidates[native_types[targets[candidates]] == kind]
+            axes = targets[rows, None] + np.arange(_joint_dof_count(kind))
+            eligible = np.all(modes[axes] == JointTargetMode.POSITION, axis=1)
+            rows, axes = rows[eligible], axes[eligible]
+            automatic = kd[axes] == target_baseline[rows, None]
             overrides[axes] = ~automatic
-            target_rows.append((row, axes, automatic))
-            requested.update(map(int, axes[automatic]))
-    weights = _reference_inverse_weights(model, requested, free_joints)
-    for dof, width, auto_ke, auto_kd in spring_rows:
-        axes = np.arange(dof, dof + width)
-        if not np.any(auto_ke) and not np.any(auto_kd):
-            springs[dof] = 0
-        elif np.all(np.isfinite(weights[axes])):
-            resolved_ke, resolved_kd = _spring_gains(springs[dof], weights[axes])
-            stiffness[axes[auto_ke]] = resolved_ke
-            damping[axes[auto_kd]] = resolved_kd
-            springs[dof] = 0
-    for row, axes, automatic in target_rows:
-        pending = axes[automatic]
-        valid = np.isfinite(weights[pending]) & np.isfinite(ke[pending]) & (ke[pending] >= 0)
-        kd[pending] = 0
-        resolved = pending[valid]
+            target_groups.append((rows, axes, automatic))
+            requested[axes[automatic]] = True
+    weights = _reference_inverse_weights(model, np.flatnonzero(requested), free_joints)
+    for rows, axes, auto_ke, auto_kd in spring_groups:
+        automatic = np.any(auto_ke | auto_kd, axis=1)
+        springs[rows[~automatic]] = 0
+        resolved = automatic & np.all(np.isfinite(weights[axes]), axis=1)
+        resolved_rows, resolved_axes = rows[resolved], axes[resolved]
+        resolved_ke, resolved_kd = _spring_gains(springs[resolved_rows], weights[resolved_axes])
+        stiffness[resolved_axes] = np.where(auto_ke[resolved], resolved_ke[:, None], stiffness[resolved_axes])
+        damping[resolved_axes] = np.where(auto_kd[resolved], resolved_kd[:, None], damping[resolved_axes])
+        springs[resolved_rows] = 0
+    for rows, axes, automatic in target_groups:
+        valid = np.isfinite(weights[axes]) & np.isfinite(ke[axes]) & (ke[axes] >= 0)
+        kd[axes[automatic]] = 0
+        row, axis = np.nonzero(automatic & valid)
+        resolved = axes[row, axis]
         inertia = np.divide(1.0, weights[resolved], out=np.zeros(len(resolved)), where=weights[resolved] > FLOAT64_EPS)
-        kd[resolved] = 2 * bias[row, 2] * np.sqrt(ke[resolved] * inertia)
-        if np.all(valid):
-            bias[row, 2] = -kd[axes[0]]
+        kd[resolved] = 2 * bias[rows[row], 2] * np.sqrt(ke[resolved] * inertia)
+        consumed = np.all(~automatic | valid, axis=1)
+        bias[rows[consumed], 2] = -kd[axes[consumed, 0]]
     model.joint_stiffness.assign(stiffness)
     model.joint_damping.assign(damping)
     model.joint_target_kd.assign(kd)

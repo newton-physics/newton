@@ -190,7 +190,7 @@ class TestImportMjcfNative(unittest.TestCase):
         xml = """<mujoco><compiler settotalmass="10"/><worldbody><body name="b" euler="20 30 40">
             <joint/><geom type="box" size=".1 .2 .3" pos=".1 .2 .3" euler="10 20 30"
                 friction=".4 .03 .002" margin=".01" gap=".003" priority="3" condim="4"
-                solref=".01 1" solimp=".8 .9 .002 .4 3" solmix=".3"/>
+                solref=".01 1" solimp=".8 .9 .002 .4 3"/>
             <geom type="sphere" size=".1" pos=".4 0 0"/>
             <geom type="capsule" size=".02" fromto="0 0 0 .4 .2 .3"/>
             <geom type="cylinder" size=".1 .2"/><geom type="ellipsoid" size=".1 .2 .3"/>
@@ -223,7 +223,6 @@ class TestImportMjcfNative(unittest.TestCase):
             "geom_condim",
             "geom_solref",
             "geom_solimp",
-            "geom_solmix",
         ):
             with self.subTest(field=field):
                 np.testing.assert_allclose(getattr(solver.mj_model, field), getattr(reference, field), atol=1e-6)

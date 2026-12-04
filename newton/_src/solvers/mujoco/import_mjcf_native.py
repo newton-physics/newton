@@ -72,7 +72,15 @@ def _attributes(builder: ModelBuilder, **values: Any) -> dict[str, Any]:
     result = {}
     for name, value in values.items():
         key = f"mujoco:{name}"
-        dtype = builder.custom_attributes[key].dtype
+        attr = builder.custom_attributes[key]
+        if (
+            name.startswith("native_")
+            and not attr.is_custom_frequency
+            and attr.frequency not in (Model.AttributeFrequency.ONCE, Model.AttributeFrequency.WORLD)
+            and np.array_equal(value, np.asarray(attr.default, dtype=np.float64), equal_nan=True)
+        ):
+            continue
+        dtype = attr.dtype
         result[key] = dtype(*value) if np.ndim(value) else value
     return result
 
@@ -1458,7 +1466,6 @@ def parse_mjcf(
                 geom_priority=int(model.geom_priority[i]),
                 geom_group=int(model.geom_group[i]),
                 **_read_native_parameters("geom", spec.geoms[i]),
-                geom_solmix=model.geom_solmix[i],
                 solref=model.geom_solref[i],
                 geom_solimp=model.geom_solimp[i],
                 solref_mode=SOLREF_MODE_RAW,

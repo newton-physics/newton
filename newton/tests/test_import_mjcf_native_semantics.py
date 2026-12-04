@@ -674,7 +674,9 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                     <geom type="box" size=".1 .2 .3" mass="1"/></body></worldbody>{tendon}
                     <actuator><position joint="j" kp="20" dampratio=".7" {armature}/></actuator></mujoco>"""
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(xml)
+                warning = self.assertWarnsRegex(UserWarning, "Inertia matrix") if extra_joint else nullcontext()
+                with warning:
+                    builder.add_mjcf_native(xml)
                 model = builder.finalize()
                 self.assertEqual(model.joint_target_kd.numpy()[0], 0)
                 self.assertGreater(model.mujoco.actuator_biasprm.numpy()[0, 2], 0)
@@ -688,6 +690,23 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
                     model = builder.finalize()
                     self.assertGreater(model.joint_target_kd.numpy()[1], 0)
                     self.assertLess(model.mujoco.actuator_biasprm.numpy()[1, 2], 0)
+
+    def test_damping_finalization_mixed_rank(self):
+        template = newton.ModelBuilder()
+        template.add_mjcf_native("""<mujoco><worldbody><body>
+            <joint name="j" type="slide" axis="0 1 0"/><joint type="slide" axis="1 0 0"/>
+            <geom type="box" size=".1 .2 .3" mass="1"/></body></worldbody>
+            <actuator><position joint="j" kp="20" dampratio=".7"/></actuator></mujoco>""")
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        builder.joint_axis[1] = wp.vec3(0, 1, 0)
+        model = builder.finalize()
+        kd = model.joint_target_kd.numpy()
+        self.assertEqual(kd[0], 0)
+        self.assertAlmostEqual(kd[2], 2 * 0.7 * np.sqrt(20), places=5)
+        bias = model.mujoco.actuator_biasprm.numpy()[:, 2]
+        self.assertGreater(bias[0], 0)
+        self.assertAlmostEqual(bias[1], -kd[2])
 
     def test_native_custom_attribute_rows(self):
         """Map custom-frequency and option values through repeated imports and composition."""
@@ -927,11 +946,11 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
         import mujoco
 
         xml = """<mujoco><compiler angle="radian"/>
-            <default><geom condim="4" priority="5" solmix="2" gap=".01"/>
+            <default><geom condim="4" priority="5" gap=".01"/>
                 <joint damping="3" stiffness="2" ref=".3" springref=".4" actuatorgravcomp="true"/>
                 <general gainprm="100" biasprm="0 -100 -10" biastype="affine"
                     dyntype="filter" dynprm=".5" ctrlrange="-2 2" forcerange="-100 100"/>
-                <default class="special"><geom condim="6" solmix="5"/>
+                <default class="special"><geom condim="6"/>
                     <joint damping="30" stiffness="20"/>
                     <general gainprm="200" biasprm="0 -200 -20"/>
                     <default class="child"><geom priority="99" gap=".05"/></default>
@@ -957,7 +976,6 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
             (model.mujoco.gravcomp, reference.body_gravcomp[1:]),
             (model.shape_material_friction_mode, [{1: 0, 3: 1, 4: 3, 6: 7}[c] for c in reference.geom_condim]),
             (model.mujoco.geom_priority, reference.geom_priority),
-            (model.mujoco.geom_solmix, reference.geom_solmix),
             (model.mujoco.dof_ref, reference.qpos0),
             (model.joint_rest_q, reference.qpos_spring - reference.qpos0),
             (model.joint_stiffness, reference.jnt_stiffness),
@@ -1292,7 +1310,9 @@ class TestImportMjcfNativeSemantics(unittest.TestCase):
             "actuator_forcelimited",
             "actuator_actlimited",
         ):
-            self.assertEqual(int(builder.custom_attributes[f"mujoco:{name}"].values[0]), 2, name)
+            attr = builder.custom_attributes[f"mujoco:{name}"]
+            value = attr.values[0] if attr.is_custom_frequency else attr.values.get(0, attr.default)
+            self.assertEqual(int(value), 2, name)
         self.assertEqual(builder.custom_attributes["mujoco:actuator_actdim"].values[0], 1)
 
     def test_limit_range_matrix(self):
