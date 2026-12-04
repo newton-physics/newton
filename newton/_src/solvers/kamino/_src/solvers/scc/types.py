@@ -119,6 +119,14 @@ class SCCState:
         self.bilateral_solution: wp.array[float32] | None = None
         self.bilateral_preconditioner: wp.array[float32] | None = None
         self.bilateral_active_dim: wp.array[int32] | None = None
+        self.kinematic_cts_offset: wp.array[int32] | None = None
+        """First kinematic joint row of each world, shape ``(num_worlds,)``."""
+        self.redundant_shifts: wp.array2d[float32] | None = None
+        """Shifts of the dropped redundant kinematic rows, shape ``(num_worlds, max_kinematic_rows)``.
+
+        The covered rows get these shifts instead of the diagonal floor. Empty without the detection of redundant
+        kinematic rows.
+        """
         self.limit_indices: wp.array[int32] | None = None
         self.contact_indices: wp.array[int32] | None = None
         self.inequality_bodies: wp.array[vec2i] | None = None
@@ -159,6 +167,8 @@ class SCCState:
         self.bilateral_solution = wp.zeros(size.sum_of_num_bilateral_joint_cts, dtype=float32)
         self.bilateral_preconditioner = wp.zeros(size.sum_of_num_bilateral_joint_cts, dtype=float32)
         self.bilateral_active_dim = wp.zeros(size.num_worlds, dtype=int32)
+        self.kinematic_cts_offset = wp.zeros(size.num_worlds, dtype=int32)
+        self.redundant_shifts = wp.zeros((size.num_worlds, 0), dtype=float32)
         self.limit_indices = wp.full(max(1, size.sum_of_max_limits), -1, dtype=int32)
         self.contact_indices = wp.full(max(1, size.sum_of_max_contacts), -1, dtype=int32)
         self.inequality_bodies = wp.full(max(1, size.sum_of_max_inequalities), vec2i(-1, -1), dtype=vec2i)

@@ -42,7 +42,7 @@ from newton._src.core.types import MAXVAL, Devicelike
 from ..exceptions import NewtonWarning
 from ..sim.builder import ShapeFlags
 from ..sim.model import Model
-from ..sim.shape_contact_pairs import _shape_contact_pairs_for_mask
+from ..sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology, _shape_contact_pairs_for_mask
 from .collision_core import sat_box_intersection
 from .contact_data import ContactData
 from .contact_reduction import get_slot
@@ -58,6 +58,7 @@ from .contact_reduction_hydroelastic import (
     SPECULATIVE_CONTACT_AREA,
     HydroelasticContactReduction,
     HydroelasticReductionConfig,
+    _hydroelastic_damping,
     export_hydroelastic_contact_to_buffer,
 )
 from .hashtable import hashtable_find_or_insert
@@ -77,7 +78,11 @@ from .sdf_texture import (
     _texture_sample_sdf_scalar,
     _texture_sample_sdf_zfiltered,
 )
-from .utils import _scan_scratch_size, scan_with_total
+from .utils import WARP_DETERMINISM_OFF, _scan_scratch_size, resolve_deterministic_mode, scan_with_total
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 vec8f = wp.types.vector(length=8, dtype=wp.float32)
 PRE_PRUNE_MAX_PENETRATING = 2
@@ -383,14 +388,28 @@ class HydroelasticSDF:
         total_num_active_tiles: Total number of narrow-band SDF blocks across
             the same traversal grids, used to size refinement buffers.
         shape_material_kh: Hydroelastic stiffness coefficient for each shape.
+        shape_material_ke: Shape stiffness [N/m], paired with ``shape_material_kd`` for damping.
+        shape_material_kd: Shape damping [N s/m]. Used when ``config.generate_damping`` is True.
+            Omitting either material array generates zero damping.
         n_shapes: Total number of shapes in the simulation.
         config: Configuration options controlling buffer sizes, contact reduction,
             and other behavior. Defaults to :class:`HydroelasticSDF.Config`.
         device: Warp device for GPU computation.
         writer_func: Callback for writing decoded contact data.
-        deterministic: Whether to make hydroelastic accumulation and contact
-            allocation reproducible across runs on the same GPU architecture.
-            Must be chosen at construction because it changes code generation.
+        deterministic: Run-to-run determinism of hydroelastic accumulation and
+            contact allocation. Pass a :class:`warp.DeterministicMode`, or
+            ``None`` (default) to inherit ``wp.config.deterministic``.
+            ``RUN_TO_RUN`` makes them reproducible across runs on the same GPU
+            architecture. Must be chosen at construction because it changes
+            code generation. ``GPU_TO_GPU`` is not supported: passing it raises
+            :class:`ValueError`, and an inherited one emits a
+            :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``. The
+            ``deterministic`` attribute holds the mode that runs.
+
+            .. deprecated:: 1.9
+                Passing a ``bool`` is deprecated; pass
+                ``wp.DeterministicMode.RUN_TO_RUN`` for ``True`` and
+                ``wp.DeterministicMode.NOT_GUARANTEED`` for ``False``.
 
     Note:
         Instances are typically created internally when constructing a
@@ -516,6 +535,14 @@ class HydroelasticSDF:
         threading-style scenarios like ``nut_bolt_hydro`` where the surface
         bias measurably damps the contact response."""
 
+        generate_damping: bool = False
+        """Whether to generate hydroelastic contact damping from shape ``kd / ke``.
+
+        False preserves each solver's damping fallback. Set this when constructing
+        the pipeline; explicit penalty solvers may need smaller timesteps when enabled.
+        See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
+        """
+
         def __post_init__(self):
             # NaN fails both bounds (NaN comparisons return False) and lands here too.
             if not (0.0 <= float(self.mc_edge_clamp_min) <= 0.5):
@@ -558,11 +585,16 @@ class HydroelasticSDF:
         config: HydroelasticSDF.Config | None = None,
         device: Devicelike | None = None,
         writer_func: Any = None,
-        deterministic: bool = False,
+        deterministic: wp.DeterministicMode | None = None,
         paired_samples: bool = True,
+        *,
+        shape_material_ke: wp.array[wp.float32] | None = None,
+        shape_material_kd: wp.array[wp.float32] | None = None,
     ) -> None:
         if config is None:
             config = HydroelasticSDF.Config()
+        self.deterministic = resolve_deterministic_mode(deterministic, "HydroelasticSDF")
+        deterministic = self.deterministic != wp.DeterministicMode.NOT_GUARANTEED
         if deterministic and config.pre_prune_contacts:
             # Pre-pruning keeps a per-thread top-K of faces, so which faces reach
             # the contact buffer depends on how voxels are distributed over threads.
@@ -575,12 +607,13 @@ class HydroelasticSDF:
             config.pre_prune_contacts = False
 
         self.config = config
-        self.deterministic = deterministic
         if device is None:
             device = wp.get_device()
         self.device = device
 
         self.shape_material_kh = shape_material_kh
+        self.shape_material_ke = shape_material_ke if config.generate_damping else None
+        self.shape_material_kd = shape_material_kd if config.generate_damping else None
         self.paired_samples = paired_samples
 
         self.n_shapes = n_shapes
@@ -708,7 +741,7 @@ class HydroelasticSDF:
                 output_vertices=self.config.output_contact_surface,
                 pre_prune=self.config.reduce_contacts and self.config.pre_prune_contacts,
                 reduce_contacts=self.config.reduce_contacts,
-                deterministic_reduction=self.deterministic and self.config.reduce_contacts,
+                deterministic_reduction=bool(self.deterministic) and self.config.reduce_contacts,
                 pressure_func=self.pressure_func,
                 mc_edge_clamp_min=self.config.mc_edge_clamp_min,
                 paired_samples=self.paired_samples,
@@ -728,7 +761,7 @@ class HydroelasticSDF:
                     device=device,
                     writer_func=writer_func,
                     config=reduction_config,
-                    deterministic=self.deterministic,
+                    deterministic=bool(self.deterministic),
                 )
                 self.decode_contacts_kernel = None
             else:
@@ -740,7 +773,7 @@ class HydroelasticSDF:
                     config=HydroelasticReductionConfig(
                         hashtable_size_factor=self.config.contact_reduction_hashtable_size_factor,
                     ),
-                    deterministic=self.deterministic,
+                    deterministic=bool(self.deterministic),
                     enable_reduction=False,
                 )
                 self.decode_contacts_kernel = get_decode_contacts_kernel(writer_func)
@@ -761,7 +794,7 @@ class HydroelasticSDF:
             record_tape=False,
         )
 
-    def _validate_deterministic(self, deterministic: bool) -> None:
+    def _validate_deterministic(self, deterministic: wp.DeterministicMode) -> None:
         """Raise if ``deterministic`` disagrees with the mode chosen at construction.
 
         Lets :class:`~newton.geometry.NarrowPhase` reject a pre-built instance
@@ -779,7 +812,7 @@ class HydroelasticSDF:
         model: Model,
         config: HydroelasticSDF.Config | None = None,
         writer_func: Any = None,
-        deterministic: bool = False,
+        deterministic: wp.DeterministicMode | None = None,
         *,
         shape_pairs_filtered: wp.array[wp.vec2i] | None = None,
     ) -> HydroelasticSDF | None:
@@ -789,7 +822,7 @@ class HydroelasticSDF:
             model: The simulation model.
             config: Optional configuration for hydroelastic collision handling.
             writer_func: Optional writer function for decoding contacts.
-            deterministic: Whether to enable deterministic hydroelastic kernels.
+            deterministic: Determinism mode; ``None`` inherits ``wp.config.deterministic``.
             shape_pairs_filtered: Explicit candidate pairs, when provided by the pipeline.
 
         Returns:
@@ -802,7 +835,12 @@ class HydroelasticSDF:
         if np.count_nonzero(is_hydroelastic) < 2:
             return None
 
-        hydroelastic_pairs = _shape_contact_pairs_for_mask(model, is_hydroelastic, shape_pairs=shape_pairs_filtered)
+        if shape_pairs_filtered is None:
+            # NXN and SAP do not read model.shape_contact_pairs, so size from the pairs
+            # they can emit. An assigned array must not shrink the buffer.
+            hydroelastic_pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydroelastic)
+        else:
+            hydroelastic_pairs = _shape_contact_pairs_for_mask(model, is_hydroelastic, shape_pairs=shape_pairs_filtered)
         num_hydroelastic_pairs = len(hydroelastic_pairs)
 
         if num_hydroelastic_pairs == 0:
@@ -862,6 +900,8 @@ class HydroelasticSDF:
             total_num_tiles=total_num_tiles,
             total_num_active_tiles=total_num_active_tiles,
             shape_material_kh=model.shape_material_kh,
+            shape_material_ke=model.shape_material_ke,
+            shape_material_kd=model.shape_material_kd,
             n_shapes=model.shape_count,
             config=config,
             device=model.device,
@@ -1235,6 +1275,8 @@ class HydroelasticSDF:
                 self.grid_size,
                 self.contact_reduction.contact_count,
                 self.shape_material_kh,
+                self.shape_material_ke,
+                self.shape_material_kd,
                 shape_transform,
                 shape_gap,
                 self.contact_reduction.reducer.position_depth,
@@ -1275,6 +1317,8 @@ class HydroelasticSDF:
         )
         self.contact_reduction.export(
             shape_material_k_hydro=self.shape_material_kh,
+            shape_material_ke=self.shape_material_ke,
+            shape_material_kd=self.shape_material_kd,
             shape_gap=shape_gap,
             shape_transform=shape_transform,
             writer_data=writer_data,
@@ -1448,7 +1492,7 @@ def create_count_iso_voxels_block_kernel(pressure_func: Any, integer_center: boo
     sample_sdf = _texture_sample_sdf_zfiltered if paired_samples else _texture_sample_sdf_scalar
     sample_sdf_at_voxel = _texture_sample_sdf_at_voxel_paired if paired_samples else _texture_sample_sdf_at_voxel_scalar
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def count_iso_voxels_block(
         grid_size: int,
         in_buffer_collide_count: wp.array[int],
@@ -1566,7 +1610,7 @@ def create_count_iso_voxel_children_kernel(pressure_func: Any, integer_center: b
     sample_sdf = _texture_sample_sdf_zfiltered if paired_samples else _texture_sample_sdf_scalar
     sample_sdf_at_voxel = _texture_sample_sdf_at_voxel_paired if paired_samples else _texture_sample_sdf_at_voxel_scalar
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def count_iso_voxel_children(
         grid_size: int,
         in_buffer_collide_count: wp.array[int],
@@ -1804,11 +1848,13 @@ def get_decode_contacts_kernel(writer_func: Any = None):
         A warp kernel that can be launched to decode all contacts.
     """
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def decode_contacts_kernel(
         grid_size: int,
         contact_count: wp.array[int],
         shape_material_kh: wp.array[wp.float32],
+        shape_material_ke: wp.array[wp.float32],
+        shape_material_kd: wp.array[wp.float32],
         shape_transform: wp.array[wp.transform],
         shape_gap: wp.array[wp.float32],
         position_depth: wp.array[wp.vec4],
@@ -1898,6 +1944,10 @@ def get_decode_contacts_kernel(writer_func: Any = None):
             contact_data.shape_b = shape_b
             contact_data.gap_sum = gap_sum
             contact_data.contact_stiffness = c_stiffness
+            if depth < 0.0:
+                contact_data.contact_damping = _hydroelastic_damping(
+                    c_stiffness, shape_material_ke, shape_material_kd, shape_a, shape_b
+                )
             # ``tid`` is a buffer slot handed out by an atomic during generation,
             # so it varies between runs; the fingerprint is the marching-cubes
             # voxel and face index and is stable.
@@ -1965,7 +2015,7 @@ def get_generate_contacts_kernel(
     edge_clamp_min = float(mc_edge_clamp_min)
     edge_clamp_max = float(1.0 - mc_edge_clamp_min)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def generate_contacts_kernel(
         grid_size: int,
         iso_voxel_count: wp.array[wp.int32],

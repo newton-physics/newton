@@ -1,0 +1,1 @@
+Draw `ViewerGL.register_ui_callback()` callbacks in the default inspection workspace: `"panel"` and then `"side"` callbacks in the inspector's **Controls** tab, `"stats"` callbacks in the viewport statistics overlay, and `"rendering"` callbacks in the viewport display settings. Pass `ViewerGL(legacy_gui=True)` to keep the sidebar placement.

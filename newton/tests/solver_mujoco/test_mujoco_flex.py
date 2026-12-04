@@ -95,6 +95,21 @@ class TestMuJoCoFlex(unittest.TestCase):
         with self.assertWarnsRegex(newton.NewtonWarning, "without stiffness"):
             self.assertEqual(SolverMuJoCo(model).mj_model.neq, 1)
 
+    def test_flexes_keep_a_mask_bit_beside_many_collision_groups(self):
+        """Build flexes beside collision groups that fill all 32 mask bits on their own."""
+        builder = _builder()
+        for group in range(1, 33):
+            body = builder.add_body()
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(9):
+                builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+        _add_rope(builder, 2.0)
+
+        mj_model = SolverMuJoCo(builder.finalize()).mj_model
+
+        self.assertNotEqual(mj_model.flex_contype[0], 0)
+        self.assertFalse(np.any(mj_model.geom_contype & mj_model.flex_contype[0]))
+
     def test_cloth_falls_onto_ground_in_each_world(self):
         """Replicated cloths rest on the ground while a massless particle stays pinned."""
         cloth = _builder()
@@ -164,20 +179,48 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_allclose(state_0.particle_q.numpy()[:, 2], 0.02, atol=5.0e-3)
 
     def test_particle_forces_accelerate_flex_particles(self):
-        """``State.particle_f`` accelerates the particle it is applied to."""
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        _add_rope(builder, 0.0)
-        model = builder.finalize()
-        solver = SolverMuJoCo(model)
+        """``State.particle_f`` and the gravity of global world ``-1`` accelerate global flex particles."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                builder = newton.ModelBuilder()
+                _add_rope(builder, 0.0)
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                model.set_gravity((0.0, 0.0, -2.0), world=-1)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
 
-        state_0, state_1 = model.state(), model.state()
-        state_0.particle_f.assign(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32))
-        dt = 1.0e-3
-        solver.step(state_0, state_1, model.control(), None, dt)
-        # The spring is at rest, so only the applied force accelerates the last particle.
-        np.testing.assert_allclose(
-            state_1.particle_qd.numpy(), [[0.0, 0.0, 0.0]] * 2 + [[0.0, 0.0, dt / 0.01]], atol=1.0e-6
-        )
+                state_0, state_1 = model.state(), model.state()
+                state_0.particle_f.assign(
+                    np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+                )
+                dt = 1.0e-3
+                solver.step(state_0, state_1, model.control(), None, dt)
+                # The springs are at rest and the first particle is pinned, so the applied force accelerates
+                # only the last particle.
+                gravity_qd = -2.0 * dt
+                np.testing.assert_allclose(
+                    state_1.particle_qd.numpy(),
+                    [[0.0, 0.0, 0.0], [0.0, 0.0, gravity_qd], [0.0, 0.0, gravity_qd + dt / 0.01]],
+                    atol=1.0e-6,
+                )
+
+    def test_global_flex_gravity_mismatch_fails(self):
+        """Reject different gravity for dynamic global flex particles and world 0 in one MuJoCo world."""
+
+        def make_model(world_gravity, pinned=False):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, -2.0))
+            _add_rope(builder, 0.0)
+            if pinned:
+                builder.particle_mass[:] = [0.0] * builder.particle_count
+            builder.begin_world(gravity=world_gravity)
+            _add_rope(builder, 1.0)
+            builder.end_world()
+            return builder.finalize(device="cpu")
+
+        with self.assertRaisesRegex(ValueError, "one gravity"):
+            SolverMuJoCo(make_model((0.0, 0.0, -5.0)), use_mujoco_cpu=True)
+        # Equal gravity, and a global world without dynamic flex particles, stay supported.
+        SolverMuJoCo(make_model((0.0, 0.0, -2.0)), use_mujoco_cpu=True)
+        SolverMuJoCo(make_model((0.0, 0.0, -5.0), pinned=True), use_mujoco_cpu=True)
 
     def test_authored_flexes_keep_settings_in_each_world(self):
         """Authored flexes keep their settings per world, and the remaining elements are grouped automatically."""

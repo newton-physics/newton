@@ -16,6 +16,7 @@ import newton.tests.kamino.utils.checks as test_util_checks
 from newton import Control, Model, ModelBuilder, State
 from newton._src.solvers.kamino._src.core import ControlKamino, ModelKamino, StateKamino
 from newton._src.solvers.kamino._src.core.bodies import convert_body_com_to_origin, convert_body_origin_to_com
+from newton._src.solvers.kamino._src.core.conversions import gather_joint_multipliers, scatter_joint_multipliers
 from newton._src.solvers.kamino._src.core.joints import (
     JOINT_TAUMAX,
     DofActuationPath,
@@ -1000,7 +1001,9 @@ class TestStateControlConversions(NewtonTestCase):
         self.assertIs(state_kamino.dq_j, state_newton.joint_qd)
         self.assertIs(state_kamino.q_j_p, state_newton.joint_q_prev)
         self.assertIs(state_kamino.lambda_kin_j, state_newton.joint_lambdas)
-        self.assertIsNot(state_kamino.lambda_dyn_j, state_newton.joint_lambdas)
+        self.assertIs(state_kamino.lambda_dyn_j, state_newton.joint_lambdas_dyn)
+        self.assertIs(state_kamino.lambda_f_j, state_newton.joint_lambdas_f)
+        self.assertIs(state_kamino.lambda_tau_j, state_newton.joint_lambdas_tau)
 
         state_newton_converted: State = StateKamino.to_newton(model_newton, state_kamino)
         self.assertIsInstance(state_newton_converted.body_q, wp.array)
@@ -1018,6 +1021,78 @@ class TestStateControlConversions(NewtonTestCase):
         self.assertIs(state_newton_converted.joint_lambdas_dyn, state_kamino.lambda_dyn_j)
         self.assertIs(state_newton_converted.joint_lambdas_f, state_kamino.lambda_f_j)
         self.assertIs(state_newton_converted.joint_lambdas_tau, state_kamino.lambda_tau_j)
+
+    def test_02_joint_multiplier_dof_layout(self):
+        """
+        Test that per-DoF Newton multipliers map to the Kamino constraint rows of the matching DoF.
+        """
+        # Two worlds with two revolute joints each. Effort-limit rows sit on DoFs 0 and 3,
+        # friction rows on DoFs 1 and 3, so the rows of world 1 are not its leading DoFs.
+        builder = ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        # (effort-limited actuator, friction) per joint, per world
+        worlds = (((True, False), (False, True)), ((False, False), (True, True)))
+        for world_joints in worlds:
+            builder.begin_world()
+            parent, joints = -1, []
+            for actuated, has_friction in world_joints:
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-2), lock_inertia=True)
+                drive = {"effort_limit": 0.5, "target_ke": 10.0, "target_kd": 1.0} if actuated else {}
+                joints.append(
+                    builder.add_joint_revolute(
+                        parent,
+                        body,
+                        axis=newton.Axis.Y,
+                        armature=0.01,
+                        friction=0.01 if has_friction else 0.0,
+                        actuator_mode=newton.JointTargetMode.POSITION if actuated else None,
+                        **drive,
+                    )
+                )
+                parent = body
+            builder.add_articulation(joints)
+            builder.end_world()
+        model_newton: Model = builder.finalize(device=self.default_device)
+        model_kamino: ModelKamino = ModelKamino.from_newton(model_newton)
+        self.assertEqual(model_newton.joint_dof_count, 4)
+        self.assertEqual(model_kamino.size.sum_of_num_effort_joint_cts, 2)
+        self.assertEqual(model_kamino.size.sum_of_num_friction_joint_cts, 2)
+
+        state_newton: State = model_newton.state()
+        values = {
+            name: np.arange(4, dtype=np.float32) + offset
+            for name, offset in (("joint_lambdas_dyn", 10.0), ("joint_lambdas_f", 20.0), ("joint_lambdas_tau", 30.0))
+        }
+        for name, array in values.items():
+            getattr(state_newton, name).assign(array)
+
+        # Gather: each row takes the value of its own DoF.
+        state_kamino = StateKamino.from_newton(model_kamino.size, model_newton, state_newton)
+        rows = model_kamino.data().joints
+        gather_joint_multipliers(model_kamino, state_kamino, rows)
+        np.testing.assert_array_equal(rows.lambda_tau_j.numpy(), values["joint_lambdas_tau"][[0, 3]])
+        np.testing.assert_array_equal(rows.lambda_f_j.numpy(), values["joint_lambdas_f"][[1, 3]])
+
+        # Scatter: each DoF gets its row's value, or zero without a row.
+        for name in values:
+            getattr(state_newton, name).fill_(-1.0)
+        scatter_joint_multipliers(model_kamino, rows, state_kamino)
+        np.testing.assert_array_equal(state_newton.joint_lambdas_tau.numpy(), [30.0, 0.0, 0.0, 33.0])
+        np.testing.assert_array_equal(state_newton.joint_lambdas_f.numpy(), [0.0, 21.0, 0.0, 23.0])
+        dyn = state_newton.joint_lambdas_dyn.numpy()
+        self.assertTrue(np.all((dyn == 0.0) | (dyn == values["joint_lambdas_dyn"])))
+        self.assertEqual(np.count_nonzero(dyn), model_kamino.size.sum_of_num_dynamic_joint_cts)
+
+        # A solver step reports saturated actuator efforts on the actuated DoFs of both worlds.
+        model_newton.set_gravity((0.0, 0.0, 0.0))
+        solver = SolverKamino(model_newton, SolverKamino.Config(use_collision_detector=False))
+        state_0, state_1 = model_newton.state(), model_newton.state()
+        control = model_newton.control()
+        control.joint_target_q.assign([2.0, 0.0, 0.0, 2.0])
+        solver.step(state_0, state_1, control, None, 0.002)
+        efforts = state_1.joint_lambdas_tau.numpy()
+        np.testing.assert_array_equal(efforts[[1, 2]], [0.0, 0.0])
+        self.assertTrue(np.all(np.abs(efforts[[0, 3]]) > 0.0))
 
     def test_10_control_conversions(self):
         """

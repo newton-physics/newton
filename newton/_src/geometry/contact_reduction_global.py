@@ -93,6 +93,11 @@ from .support_function import (
     support_map_accelerated,
 )
 from .types import GeoType
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # Fixed beta threshold for contact reduction - small positive value to avoid flickering
 # from numerical noise while effectively selecting only near-penetrating contacts for
@@ -1124,6 +1129,7 @@ class GlobalContactReducer:
             self.group_contact_pos2d = wp.zeros(buffer_size, dtype=wp.vec2, device=device)
             self.group_frame_state = wp.zeros(GROUP_FRAME_STATE_COUNT, dtype=wp.int32, device=device)
             self.group_stats = wp.zeros(GROUP_STAT_COUNT, dtype=wp.int64, device=device)
+            self.group_fallback = wp.zeros(2, dtype=wp.int32, device=device)
             # Re-checks every discarded contact against its slots; for tests and debugging.
             self.verify = False
 
@@ -1252,6 +1258,7 @@ class GlobalContactReducer:
         data.contact_pos2d = self.group_contact_pos2d
         data.frame_state = self.group_frame_state
         data.stats = self.group_stats
+        data.fallback = self.group_fallback
         data.verify = 1 if self.verify else 0
         return data
 
@@ -2299,7 +2306,7 @@ GROUP_VALUES_PER_KEY = GROUP_SHALLOWEST_SLOT + 1
 # noise in flat-patch probes. Varying-depth cells conservatively keep their rows.
 GROUP_DEPTH_TOLERANCE = 1.0e-5
 # A probe chain this long means the table is saturated for this frame; the whole
-# frame then keeps every contact rather than let scheduling pick which groups fit.
+# frame then writes its staged contacts unreduced, so scheduling never picks which groups fit.
 GROUP_PROBE_BUDGET = 128
 
 # Staged-contact markers in ``GroupReductionData.contact_entry``.
@@ -2352,6 +2359,8 @@ class GroupReductionData:
     contact_pos2d: wp.array[wp.vec2]
     frame_state: wp.array[wp.int32]
     stats: wp.array[wp.int64]
+    # [0] this pass skipped reduction; [1] the saturation warning was printed.
+    fallback: wp.array[wp.int32]
     verify: int
 
 
@@ -2736,7 +2745,10 @@ def _group_contact_won(
 def create_export_group_contacts_kernel(writer_func: Any):
     """Create the kernel that writes every staged contact that won a slot of its group."""
 
-    @wp.kernel(enable_backward=False, module=f"export_group_contacts_{writer_func.__name__}")
+    kernel_module = f"export_group_contacts_{writer_func.__name__}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def export_group_contacts_kernel(
         reducer_data: GlobalContactReducerData,
         group_data: GroupReductionData,
@@ -2807,6 +2819,16 @@ def finish_group_frame_kernel(
         stats[wp.static(GROUP_STAT_INPUT_OVERFLOW_FRAMES)] = stats[
             wp.static(GROUP_STAT_INPUT_OVERFLOW_FRAMES)
         ] + wp.int64(1)
+    fell_back = frame[wp.static(GROUP_FRAME_FALLBACK)]
+    group_data.fallback[0] = fell_back
+    if fell_back != 0 and group_data.fallback[1] == 0:
+        group_data.fallback[1] = 1
+        wp.printf(
+            "Warning: body-pair contact reduction table saturated (%d of %d entries); the frame writes its "
+            "staged contacts unreduced. Increase BodyPairReductionConfig.hashtable_size_factor.\n",
+            ht_active_slots[ht_capacity],
+            ht_capacity,
+        )
     for i in range(wp.static(GROUP_FRAME_STATE_COUNT)):
         frame[i] = 0
 
@@ -2853,8 +2875,9 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
     One thread block processes each active hashtable entry. Its first 21 lanes
     compare the seven possible winner pairs in parallel, preserving the
     lower-fingerprint representative for roundoff-equivalent geometry. CUDA
-    lanes export the seven surviving slots concurrently in fast mode; CPU and
-    deterministic paths stream them serially from lane zero.
+    lanes export the seven surviving slots concurrently in fast mode and the
+    CPU streams them serially from lane zero. Deterministic mode only marks them
+    in ``exported_flags`` for :func:`create_export_marked_contacts_kernel`.
     """
     _module = f"export_reduced_contacts_{writer_func.__name__}"
 
@@ -2898,6 +2921,8 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
         contact_data.gap_sum = gap_sum
         contact_data.sort_sub_key = contact_fingerprints[contact_id]
         writer_func(contact_data, writer_data, -1)
+
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
     @wp.kernel(enable_backward=False, module=_module)
     def export_reduced_contacts_kernel(
@@ -2983,6 +3008,10 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
                     contact_id = unpack_contact_id(value, deterministic)
                     if contact_id == 0:
                         continue
+                    if deterministic != 0:
+                        # Slots race for a contact and their inlined writers may round differently.
+                        wp.atomic_max(exported_flags, contact_id, 1)
+                        continue
                     # The global flag also suppresses repeated winners within
                     # this entry, so no per-entry ID list is needed.
                     export_contact_id(
@@ -3005,7 +3034,33 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
     return export_reduced_contacts_kernel
 
 
-@wp.kernel(enable_backward=False, module="unique")
+def create_export_marked_contacts_kernel(writer_func: Any):
+    """Create the kernel that writes every contact the deterministic reduced export marked."""
+
+    kernel_module = f"export_marked_contacts_{writer_func.__name__}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
+    def export_marked_contacts_kernel(
+        reducer_data: GlobalContactReducerData,
+        shape_types: wp.array[int],
+        shape_data: wp.array[wp.vec4],
+        shape_gap: wp.array[float],
+        writer_data: Any,
+        total_num_threads: int,
+    ):
+        tid = wp.tid()
+        num_contacts = wp.min(reducer_data.contact_count[0], reducer_data.capacity)
+        for i in range(tid, num_contacts, total_num_threads):
+            contact_id = i + 1
+            if reducer_data.exported_flags[contact_id] != 0:
+                contact_data = _staged_contact_data(contact_id, reducer_data, shape_types, shape_data, shape_gap)
+                writer_func(contact_data, writer_data, -1)
+
+    return export_marked_contacts_kernel
+
+
+@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
 def mesh_triangle_contacts_to_reducer_kernel(
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],

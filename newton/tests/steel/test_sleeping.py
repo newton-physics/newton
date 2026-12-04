@@ -4,7 +4,6 @@
 """Experimental passive-island sleeping of SolverSteel."""
 
 import contextlib
-import functools
 import inspect
 import sys
 import unittest
@@ -1352,8 +1351,8 @@ def test_solver_body_attribute_notification_wakes_its_island(test, device):
 
 def test_mimic_articulation_stays_awake(test, device):
     """Keep an articulation with mimic rows awake while an independent box sleeps."""
-    for legacy in (False, True):
-        with test.subTest(legacy_constraint_mimic=legacy):
+    for equality in (False, True):
+        with test.subTest(joint_equality=equality):
             builder = newton.ModelBuilder()
             builder.add_ground_plane()
             base = builder.add_link(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
@@ -1370,13 +1369,8 @@ def test_mimic_articulation_stays_awake(test, device):
                     )
                 )
             builder.add_articulation(joints)
-            if legacy:
-                _expect_one_warning(
-                    test,
-                    newton.NewtonDeprecationWarning,
-                    r"add_constraint_mimic\(\) is deprecated",
-                    functools.partial(builder.add_constraint_mimic, joint0=joints[2], joint1=joints[1]),
-                )
+            if equality:
+                newton.solvers.mujoco.add_equality_joint(builder, joints[2], joints[1])
             else:
                 builder.set_joint_mimic(joints[2], joints[1])
             box = builder.add_body(xform=wp.transform((2.0, 0.0, 0.1), wp.quat_identity()))
@@ -1398,7 +1392,7 @@ def _two_world_boxes(device):
     builder.add_ground_plane()
     builder.replicate(box, 2)
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **PROFILE)
     return model, pipeline, solver, [model.state(), model.state()]
 
@@ -1420,7 +1414,7 @@ def test_stiffness_without_a_spring_lets_articulations_sleep(test, device):
             )
         builder.joint_stiffness = [stiffness] * builder.joint_dof_count
         model = builder.finalize(device=device)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         # Construction warns that the FREE and BALL stiffness is ignored.
         with (
             test.assertWarnsRegex(newton.NewtonWarning, "stiffness on 18 DOF")
@@ -1457,7 +1451,7 @@ def _add_fixed_support(builder):
 def _expect_support_move_wakes(builder, support, sleepers, world_mask, device):
     """Let ``sleepers`` sleep on ``support``, slide it, reset with ``world_mask``, and require them awake a step later."""
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **PROFILE)
     states = [model.state(), model.state()]
     for state in states:
@@ -2755,7 +2749,7 @@ class _Heap:
         # Tests that compare joint wrenches set this to the solver's observables.
         self.observables = None
         self.pipeline = newton.CollisionPipeline(
-            self.model, rigid_contact_max=self.model.rigid_contact_max, deterministic=True
+            self.model, rigid_contact_max=self.model.rigid_contact_max, deterministic=wp.DeterministicMode.RUN_TO_RUN
         )
         self.contacts = self.pipeline.contacts()
         self.compliance_stiffness = compliance_stiffness

@@ -1448,10 +1448,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
         real_joint_order = [joint for joint in joint_order if joint not in free_root_cuts]
         body_set = set(body_order)
         joint_set = set(real_joint_order)
-        joint_global_to_local = {
-            global_id: local_id for local_id, global_id in enumerate(joint_order) if global_id not in free_root_cuts
-        }
-
         joint_parent = model.joint_parent.numpy() if model.joint_count else np.empty(0, dtype=np.int32)
         joint_child = model.joint_child.numpy() if model.joint_count else np.empty(0, dtype=np.int32)
         for joint in real_joint_order:
@@ -1472,10 +1468,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
         articulation_order = self._compact_articulation_order(view, real_joint_order, joint_set)
         if articulation_order is None:
             return None, "the selected joints do not contain complete enabled articulations"
-
-        mimic_order = self._compact_mimic_constraint_order(joint_global_to_local)
-        if mimic_order is None:
-            return None, "the selected mimic constraints are not grouped by world"
 
         joint_q_start = model.joint_q_start.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
@@ -1558,7 +1550,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
             model.AttributeFrequency.JOINT_CONSTRAINT: joint_constraint_order,
             model.AttributeFrequency.SHAPE: shape_order,
             model.AttributeFrequency.ARTICULATION: articulation_order,
-            model.AttributeFrequency.CONSTRAINT_MIMIC: mimic_order,
             model.AttributeFrequency.PARTICLE: particle_order,
             model.AttributeFrequency.EDGE: list(range(model.edge_count)) if keep_deformables else [],
             model.AttributeFrequency.TRIANGLE: list(range(model.tri_count)) if keep_deformables else [],
@@ -1603,7 +1594,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         frequency = model.AttributeFrequency
         orders = {}
         range_maps = {}
-        for family_frequency in (frequency.CURVE, frequency.SURFACE, frequency.VOLUME):
+        for family_frequency in (frequency.CURVE, frequency.SURFACE, frequency.VOLUME, frequency.POINT_SET):
             count = model._attribute_frequency_count(family_frequency)
             keep = np.ones(count, dtype=bool)
             if count:
@@ -1870,25 +1861,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
             return None
         return getattr(namespace, attr_name, None)
 
-    def _compact_mimic_constraint_order(self, joint_global_to_local: dict[int, int]) -> list[int] | None:
-        model = self.model
-        if model.constraint_mimic_count == 0:
-            return []
-        joint0 = model.constraint_mimic_joint0.numpy()
-        joint1 = model.constraint_mimic_joint1.numpy()
-        selected = {
-            constraint
-            for constraint in range(model.constraint_mimic_count)
-            if int(joint0[constraint]) in joint_global_to_local and int(joint1[constraint]) in joint_global_to_local
-        }
-        return self._ordered_world_subset(
-            selected,
-            model.constraint_mimic_world,
-            None,
-            model.constraint_mimic_count,
-            "mimic constraints",
-        )
-
     def _body_particle_attachment_rows(
         self,
         body_set: set[int],
@@ -1973,7 +1945,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
         visible_shape_order = compact.order(frequency.SHAPE)
         shape_order = list(range(model.shape_count))
         articulation_order = compact.order(frequency.ARTICULATION)
-        mimic_order = compact.order(frequency.CONSTRAINT_MIMIC)
         edge_order = compact.order(frequency.EDGE)
         tri_order = compact.order(frequency.TRIANGLE)
         tet_order = compact.order(frequency.TETRAHEDRON)
@@ -1989,16 +1960,20 @@ class SolverCoupled(SolverBase, CouplingInterface):
         view.joint_constraint_count = len(joint_constraint_order)
         view.shape_count = model.shape_count
         view.articulation_count = len(articulation_order)
-        view.constraint_mimic_count = len(mimic_order)
         view.spring_count = len(spring_order)
         view.attachment_particle_body_count = len(attachment_order)
         view.tri_count = len(tri_order)
         view.edge_count = len(edge_order)
         view.tet_count = len(tet_order)
         view.muscle_count = 0
+        # Compact views have no cameras: their body indices no longer match the model's cameras, and
+        # sensors render from the full model.
+        view.camera_count = 0
+        view.camera_label = []
         view.curve_count = len(compact.order(frequency.CURVE))
         view.surface_count = len(compact.order(frequency.SURFACE))
         view.volume_count = len(compact.order(frequency.VOLUME))
+        view.point_set_count = len(compact.order(frequency.POINT_SET))
 
         projections_by_frequency = self._compact_projections_by_frequency(compact, shape_order=shape_order)
         self._set_compact_custom_frequency_counts(view, projections_by_frequency)
@@ -2905,7 +2880,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
     ) -> None:
         """Apply particle mass to the destination model view."""
         entry.view.set_particle_mass(particle_indices, particle_mass)
-        entry.solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+        entry.solver.notify_model_changed(ModelFlags.PARTICLE_PROPERTIES)
 
     # ------------------------------------------------------------------
     # Sub-solver access
@@ -3866,6 +3841,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
             ):
                 entry.view.disable_joints(entry.joint_dynamics_disabled_local_indices)
 
+            if flags & int(ModelFlags.PARTICLE_PROPERTIES):
+                self._refresh_particle_view_overrides(entry)
+
             if flags & int(ModelFlags.SHAPE_PROPERTIES):
                 cfg = self._entry_configs_by_name[entry.name]
                 self._apply_entry_shape_visibility(
@@ -3881,7 +3859,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
     def _attribute_matches_model_flags(self, attribute: _AttributeProjection, flags: int) -> bool:
         """Return whether a projected model attribute is covered by change flags.
 
-        An attribute matches the flags it declares (see :meth:`Model.get_attribute_update_flags`).
+        An attribute matches the flags it declares (see :meth:`Model.get_attribute_notify_flags`).
         Entry views hold copies, so attributes that declare no flag, including those solvers read at
         every step, match the flags of their entity frequency.
         """
@@ -3892,8 +3870,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
             )
         spec = self.model._attribute_spec(attribute.name)
-        if spec is not None and spec.update_flags:
-            return bool(flags & int(spec.update_flags))
+        if spec is not None and spec.notify_flags:
+            return bool(flags & int(spec.notify_flags))
         model_frequency = self.model.AttributeFrequency
         frequency_flags = {
             model_frequency.BODY: ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES,
@@ -3901,9 +3879,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
             model_frequency.JOINT_COORD: ModelFlags.JOINT_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES,
             model_frequency.JOINT_DOF: ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
             model_frequency.SHAPE: ModelFlags.SHAPE_PROPERTIES,
+            model_frequency.PARTICLE: ModelFlags.PARTICLE_PROPERTIES,
             model_frequency.ONCE: ModelFlags.MODEL_PROPERTIES,
             model_frequency.WORLD: ModelFlags.MODEL_PROPERTIES,
-            model_frequency.CONSTRAINT_MIMIC: ModelFlags.CONSTRAINT_PROPERTIES,
             model_frequency.ATTACHMENT_PARTICLE_BODY: ModelFlags.CONSTRAINT_PROPERTIES,
         }
         return bool(flags & int(frequency_flags.get(attribute.frequency, 0)))
@@ -3914,6 +3892,28 @@ class SolverCoupled(SolverBase, CouplingInterface):
             entry.view._refresh_body_inertial_properties(entry.body_local_to_global)
         if entry.body_dynamics_disabled_local_indices.shape[0] > 0:
             entry.view.disable_body_dynamics(entry.body_dynamics_disabled_local_indices)
+
+    def _refresh_particle_view_overrides(self, entry: SolverEntry) -> None:
+        """Re-apply the entry's particle overrides after the parent particle attributes were projected.
+
+        Zeroes the masses of particles the entry does not own, gathers the
+        parent flags into the view-local ``particle_flags`` copy, then
+        re-applies the entry's disabled and proxy particle marks.
+        """
+        entry.view.zero_particle_mass(entry.particle_dynamics_disabled_local_indices)
+        view_flags = object.__getattribute__(entry.view, "_overrides").get("particle_flags")
+        if view_flags is None or view_flags.shape[0] == 0:
+            # Views without an override read the parent flags directly.
+            return
+        wp.launch(
+            _gather_particle_flags_kernel,
+            dim=view_flags.shape[0],
+            inputs=[entry.particle_local_to_global, self.model.particle_flags],
+            outputs=[view_flags],
+            device=self.model.device,
+        )
+        entry.view.disable_particles(entry.particle_dynamics_disabled_local_indices)
+        entry.view.mark_proxy_particles(entry.proxy_particle_local_indices)
 
     def notify_model_changed(self, flags: int) -> None:
         """Forward model change notifications to all sub-solvers."""
@@ -3936,7 +3936,8 @@ def _entry_has_kinematic_particles(entry: SolverEntry) -> bool:
     flags = view.particle_flags.numpy()
     owned = np.ones(flags.shape[0], dtype=bool)
     owned[entry.particle_dynamics_disabled_local_indices.numpy()] = False
-    return bool(np.any(flags[owned] & int(ParticleFlags.KINEMATIC)))
+    kinematic = int(ParticleFlags.ACTIVE | ParticleFlags.KINEMATIC)
+    return bool(np.any((flags[owned] & kinematic) == kinematic))
 
 
 def _entry_control(view: ModelView) -> Control:
@@ -4485,6 +4486,20 @@ def _add_mapped_body_forces_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def _gather_particle_flags_kernel(
+    particle_local_to_global: wp.array[int],
+    src_flags: wp.array[wp.int32],
+    dst_flags: wp.array[wp.int32],
+):
+    local_id = wp.tid()
+    global_id = particle_local_to_global[local_id]
+    if global_id < 0:
+        return
+
+    dst_flags[local_id] = src_flags[global_id]
+
+
+@wp.kernel(enable_backward=False)
 def _add_mapped_particle_forces_kernel(
     particle_local_to_global: wp.array[int],
     src_f: wp.array[wp.vec3],
@@ -4548,6 +4563,9 @@ def _prepare_filtered_contact_update_kernel(
         # entry lost contacts, so every filtered buffer mirrors the source flag, refreshed or cached.
         if counter_count > 2:
             dst_counters[2] = src_counters[2]
+        # Slot 4 flags a body-pair reduction fallback, also a whole-pass property.
+        if counter_count > 4:
+            dst_counters[4] = src_counters[4]
         # Packing truncates the source count to its stored prefix. Preserve overflow
         # provenance (including an upstream coupled copy) for the force consumer.
         if soft_update != 0 and counter_count > 3:
