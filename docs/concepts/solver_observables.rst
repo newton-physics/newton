@@ -142,6 +142,12 @@ Standard observables
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+   * - ``TENDON_SEGMENT_TENSION``, ``TENDON_SEGMENT_LENGTH``,
+       ``TENDON_SEGMENT_ELONGATION``, ``TENDON_SEGMENT_ACTIVE``
+     - Axial tension [N], straight length [m], signed elongation [m], or activity,
+       indexed by authored tendon segment. The fields use the lowercase kind names.
+     - :class:`~newton.solvers.SolverXPBD` and :class:`~newton.solvers.SolverVBD`
+       (with at least one VBD iteration and native rigid-body integration)
 
 :class:`~newton.solvers.SolverKamino` computes acceleration as the discrete
 step-average ``(body_qd_out - body_qd_in) / dt``. Across an impact, this includes
@@ -164,10 +170,11 @@ inertia, without joint armature, so a dynamic joint's projected wrench is its ge
 dynamics at zero joint acceleration instead.
 
 :class:`~newton.solvers.SolverSteel` reports only the linear part of each rigid
-contact force; the torque part is zero. Contacts without solved rows, such as rows
-dropped for capacity or skipped for sleeping islands, report zero. A sleeping body's
-contacts therefore read as unloaded even though they still support it; use
-``sleep_skip_constraints=False`` or disable sleeping when consumers rely on these forces.
+contact force; the torque part is zero. Contacts whose rows were dropped for capacity
+report zero. Contacts of sleeping islands whose rows are skipped report the force from the
+previous solver step on the same contacts buffer, when every step requests ``CONTACT_F``
+and each collision pass matches to the preceding step's recorded contact set; otherwise they
+report zero until their island wakes. See :ref:`steel_sleep_observable`.
 
 Kamino exports contact points in the step's input body frames and world-frame
 wrenches about the input centers of mass.
@@ -215,7 +222,7 @@ host synchronization, including during graph replay. Other steps and
 each world relative to its stopping tolerance, so the value is dimensionless
 and at most one when the world satisfies every tolerance:
 
-- PADMM: ``max(r_p / primal_tolerance, r_d / dual_tolerance, r_c / compl_tolerance)``.
+- PADMM: ``max(r_p / primal_tolerance, r_d / dual_tolerance)``.
   PADMM additionally requires more than one iteration before it reports
   ``converged``.
 - SCC: ``max(r_p, r_d, r_c) / tolerance``, where ``r_d`` includes the bilateral
@@ -230,8 +237,8 @@ residual infinity. Non-finite residuals in
 :attr:`~newton.solvers.SolverKamino.status` report infinity. Kamino does not simulate global
 dynamic entities, so the global entry stays zero.
 
-The residual components ``r_p``, ``r_d``, and ``r_c`` and the iteration counts
-remain available through :attr:`~newton.solvers.SolverKamino.status`.
+The residual components (``r_p`` and ``r_d``, and ``r_c`` for SCC and LOX) and
+the iteration counts remain available through :attr:`~newton.solvers.SolverKamino.status`.
 
 For :class:`~newton.solvers.SolverVBD`, each particle or rigid body is one block
 of the implicit Euler equations. A block's residual is
@@ -364,6 +371,29 @@ receives one reports the result. Bodies of articulations with no responding
 degrees of freedom, such as a body welded to the world, always read ``True``.
 Without sleeping the kind is unsupported and requesting it raises.
 
+With ``sleep_skip_constraints=True`` (the default), a sleeping island gets no contact
+rows. In :attr:`~newton.solvers.SolverBase.Observables.contact_f`, each of its contacts
+reports the force it reported on the previous solver step, so a resting body keeps its
+last solved support force while it sleeps. The force carries from one solver step to the
+next when all of these hold:
+
+- both steps request ``CONTACT_F`` and receive the same :class:`~newton.Contacts` buffer;
+- the contact set is the one the previous step recorded, or comes from a single collision
+  pass whose :attr:`~newton.Contacts.rigid_contact_match_index` refers to that set
+  (:attr:`~newton.Contacts.rigid_contact_match_generation` equals the recorded generation),
+  which needs a :class:`~newton.CollisionPipeline` created with
+  ``contact_matching="latest"`` (or ``"sticky"``).
+
+Each step records the forces it reports, carried ones included, so a sleeping contact
+keeps its force across any number of consecutive steps.
+
+A step that does not request ``CONTACT_F``, a second collision pass between two solver
+steps, a collision pass without matching, or a different contacts buffer breaks the
+chain, even when match indices are valid: these contacts then report zero until their
+island wakes, and a later sleep carries the newly solved force. With
+``sleep_skip_constraints=False`` the rows of sleeping islands are solved and their forces
+are reported directly, with or without matching.
+
 .. _mujoco_overflow_observable:
 
 MuJoCo overflow diagnostics
@@ -373,8 +403,8 @@ MuJoCo overflow diagnostics
 :attr:`~newton.solvers.SolverMuJoCo.ObservableKind.OVERFLOW` through
 ``observables.overflow``, an ``int32`` array with shape ``(model.world_count + 1,)``.
 Entries follow the Newton world whose options each MuJoCo world uses. A single
-MuJoCo world reports in entry ``0`` when world ``0`` owns bodies, also if it
-simulates global bodies too, and otherwise in the final entry for global world
+MuJoCo world reports in entry ``0`` when world ``0`` owns bodies or flex particles,
+also if it simulates global entities too, and otherwise in the final entry for global world
 ``-1``, as in models built without :meth:`~newton.ModelBuilder.begin_world`.
 Separate MuJoCo worlds leave the final entry zero.
 It reports capacity overflow after a step without synchronizing the device in
@@ -501,11 +531,16 @@ container, and pass it through the step:
    imu.update(state_out, observables=observables)
    contact_sensor.update(state_in, contacts, observables=observables)
 
-The viewer follows the same pattern:
+The viewer follows the same pattern—pass ``observables`` to
+:meth:`~newton.viewer.ViewerBase.log_contacts` for contact rendering and
+inspection, or to :meth:`~newton.viewer.ViewerBase.log_observables` to expose
+requested observables in the inspection workspace without logging contacts:
 
 .. code-block:: python
 
    viewer.log_contacts(contacts, state_in, observables=observables)
+   # Or, when not logging contacts:
+   viewer.log_observables(observables)
 
 Substep scheduling
 ------------------
@@ -562,8 +597,7 @@ forces are not frame-averaged forces; averaging or integration requires sampling
 the relevant substeps. Contact rows may change between collision updates.
 
 Selection controls observable writes and optional diagnostic work, not calculations
-needed by the dynamics or other requested fields. Legacy extended attributes
-can still request their own work. MuJoCo currently keeps its post-constraint RNE
+needed by the dynamics or other requested fields. MuJoCo currently keeps its post-constraint RNE
 stage enabled after its first request, so omitting those observables does not
 necessarily avoid that internal computation on subsequent steps.
 
@@ -666,21 +700,22 @@ Pass the container as ``sensor.update(state_out, contacts, observables=observabl
 
    True True 1 True True
 
-Deprecated extended attributes
-------------------------------
+Migrating from extended attributes
+----------------------------------
 
-.. deprecated:: 1.7
+.. versionchanged:: 1.9
 
-   Request solver-produced arrays from the solver instead of extending
-   ``State`` or ``Contacts``.
+   The extended ``State`` and ``Contacts`` attributes deprecated in Newton 1.7
+   were removed.
 
-The following compatibility paths remain available for a deprecation period:
+Solver-produced arrays are no longer allocated on ``State`` or ``Contacts``.
+Replace each removed API as follows:
 
 .. list-table::
    :header-rows: 1
    :widths: 37 63
 
-   * - Deprecated destination
+   * - Removed API
      - Replacement
    * - ``State.body_qdd``
      - ``SolverBase.ObservableKind.BODY_QDD`` and ``observables.body_qdd``
@@ -697,25 +732,16 @@ The following compatibility paths remain available for a deprecation period:
    * - ``Model.request_contact_attributes()`` and
        ``ModelBuilder.request_contact_attributes()``
      - ``solver.observables(kinds={...}, contacts=contacts)``
-   * - ``solver.update_contacts()``
+   * - Force export through ``solver.update_contacts()``
      - Pass contact observables to ``solver.step(..., observables=observables)``
+   * - ``SensorIMU(request_state_attributes=...)`` and
+       ``SensorContact(request_contact_attributes=...)``
+     - Omit the argument and pass ``observables=`` to the sensor's ``update()``
 
-The request methods and legacy force export via ``update_contacts()`` emit
-:class:`DeprecationWarning`. MuJoCo and Kamino keep geometry-only ``update_contacts()``
-supported without a warning when ``contacts.force`` is ``None``.
-``SensorIMU`` and ``SensorContact`` read solver observables by default.
-Setting ``request_state_attributes=True`` or ``request_contact_attributes=True``
-is deprecated in Newton 1.7 and emits one sensor-specific warning at the caller's
-location. Omit both arguments; they will be removed together with the legacy fields.
+MuJoCo and Kamino keep geometry-only ``update_contacts()`` for their native
+contact detection.
 
-``Contacts.EXTENDED_ATTRIBUTES`` and direct ``requested_attributes={"force"}``
-remain compatibility APIs. New integrations should not allocate
-``Contacts.force``.
-
-``State.EXTENDED_ATTRIBUTES`` remains a compatibility registry for the three
-deprecated state destinations listed above.
-
-This deprecation does not affect custom attributes registered with
+This removal does not affect custom attributes registered with
 :meth:`ModelBuilder.add_custom_attribute <newton.ModelBuilder.add_custom_attribute>`.
 Existing custom model, state, and control data remain supported; the migration
 only covers built-in solver-produced diagnostics. The new ``CONTACT*`` frequencies

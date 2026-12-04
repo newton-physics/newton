@@ -147,6 +147,139 @@ class TestModelAttributeSpecs(unittest.TestCase):
                     f"{attribute_frequency.name} through Model.{count_attribute}.",
                 )
 
+    def test_attribute_notify_flags(self):
+        """Report the notify flags of built-in, solver-registered, and user custom model attributes."""
+        flags = newton.ModelFlags
+        assignment = newton.Model.AttributeAssignment
+        builder = ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        for name, attribute_assignment, notify_flags in (
+            ("stiffness", assignment.MODEL, flags.SHAPE_PROPERTIES),
+            ("label_id", assignment.MODEL, None),
+            ("heat", assignment.STATE, None),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    dtype=wp.float32,
+                    frequency=newton.Model.AttributeFrequency.SHAPE,
+                    assignment=attribute_assignment,
+                    namespace="user",
+                    notify_flags=notify_flags,
+                )
+            )
+        # A redeclaration must declare the same flags.
+        with self.assertRaisesRegex(ValueError, "incompatible spec"):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="stiffness",
+                    dtype=wp.float32,
+                    frequency=newton.Model.AttributeFrequency.SHAPE,
+                    namespace="user",
+                    notify_flags=flags.NONE,
+                )
+            )
+        # Only model attributes declare notify flags.
+        with self.assertRaisesRegex(ValueError, "only model-assigned"):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="velocity",
+                    dtype=wp.float32,
+                    frequency=newton.Model.AttributeFrequency.SHAPE,
+                    assignment=assignment.STATE,
+                    namespace="user",
+                    notify_flags=flags.NONE,
+                )
+            )
+        builder.add_shape_sphere(builder.add_body(), radius=0.1)
+        model = builder.finalize(device="cpu")
+
+        for name, expected in (
+            ("shape_material_mu", flags.SHAPE_PROPERTIES),
+            ("joint_armature", flags.JOINT_DOF_INERTIAL_PROPERTIES),
+            ("gravity", flags.MODEL_PROPERTIES),
+            ("body_q", flags.BODY_PROPERTIES | flags.JOINT_REFERENCE_POSE_PROPERTIES),
+            ("mujoco:solref", flags.SHAPE_PROPERTIES),
+            ("mujoco:gravcomp", flags.BODY_INERTIAL_PROPERTIES),
+            ("mujoco:eq_solref", flags.CONSTRAINT_PROPERTIES),
+            ("user:stiffness", flags.SHAPE_PROPERTIES),
+            # Read at every step: no flag needed.
+            ("joint_target_q", flags.NONE),
+            # Read only at construction: no flag refreshes them.
+            ("shape_type", None),
+            ("shape_material_friction_mode", None),
+            ("user:label_id", None),
+        ):
+            with self.subTest(attribute=name):
+                result = model.get_attribute_notify_flags(name)
+                self.assertEqual(result, expected)
+                if expected is not None:
+                    self.assertIs(type(result), type(expected))
+        # A deprecated alias reports its target's flags without warning.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertEqual(
+                model.get_attribute_notify_flags("mujoco:dof_passive_stiffness"), flags.JOINT_DOF_FORCE_PROPERTIES
+            )
+        # State, control, and contacts attributes are not covered.
+        for name in ("user:missing", "user:heat", "body_qdd", "rigid_contact_normal"):
+            with self.subTest(missing=name):
+                with self.assertRaises(KeyError):
+                    model.get_attribute_notify_flags(name)
+
+        # Built-in flags name model attributes.
+        blank = newton.Model(device="cpu")
+        specs = newton.Model._CORE_ATTRIBUTE_SPECS
+        self.assertEqual(
+            [name for name, spec in specs.items() if spec.notify_flags is not None and not hasattr(blank, name)], []
+        )
+
+    def test_redeclaration_without_notify_flags_keeps_declared_flags(self):
+        """Accept a solver attribute redeclared without flags, in either order, and keep the solver's flags."""
+        flags = newton.ModelFlags
+
+        def plain_gravcomp():
+            return ModelBuilder.CustomAttribute(
+                name="gravcomp",
+                namespace="mujoco",
+                frequency=newton.Model.AttributeFrequency.BODY,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+            )
+
+        def finalized_flags(builder):
+            builder.add_body()
+            return builder.finalize(device="cpu").get_attribute_notify_flags("mujoco:gravcomp")
+
+        for plain_first in (True, False):
+            with self.subTest(plain_first=plain_first):
+                builder = ModelBuilder()
+                if plain_first:
+                    builder.add_custom_attribute(plain_gravcomp())
+                newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                if not plain_first:
+                    builder.add_custom_attribute(plain_gravcomp())
+                self.assertEqual(finalized_flags(builder), flags.BODY_INERTIAL_PROPERTIES)
+
+        # Replicating an asset that declares the attribute without flags.
+        for plain_scene in (True, False):
+            with self.subTest(plain_scene=plain_scene):
+                plain, registered = ModelBuilder(), ModelBuilder()
+                plain.add_custom_attribute(plain_gravcomp())
+                plain.add_body()
+                newton.solvers.SolverMuJoCo.register_custom_attributes(registered)
+                scene, asset = (plain, registered) if plain_scene else (registered, plain)
+                scene.replicate(asset, 2)
+                self.assertEqual(finalized_flags(scene), flags.BODY_INERTIAL_PROPERTIES)
+
+        # Two different declared flags still conflict.
+        builder = ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        conflicting = plain_gravcomp()
+        conflicting.notify_flags = flags.SHAPE_PROPERTIES
+        with self.assertRaisesRegex(ValueError, "incompatible spec"):
+            builder.add_custom_attribute(conflicting)
+
     def test_core_attribute_specs_cover_entity_indexed_storage(self):
         """Require metadata for entity-indexed storage, excluding lazy implementation details."""
         model = newton.Model(device="cpu")
@@ -1213,13 +1346,18 @@ class TestModelMesh(unittest.TestCase):
         with patch_sys_module("coacd", fake_coacd):
             builder.approximate_meshes(method="coacd", shape_indices=[shape])
         self.assertEqual(captured["threshold"], 0.5)
+        self.assertEqual(
+            {key: captured[key] for key in ("mcts_nodes", "mcts_iterations", "mcts_max_depth", "merge")},
+            {"mcts_nodes": 20, "mcts_iterations": 20, "mcts_max_depth": 2, "merge": False},
+        )
 
-        # an explicit argument overrides the builder default
+        # explicit arguments override the builder and search defaults
         captured.clear()
         shape = builder.add_shape_mesh(body=-1, mesh=box)
         with patch_sys_module("coacd", fake_coacd):
-            builder.approximate_meshes(method="coacd", shape_indices=[shape], threshold=0.2)
+            builder.approximate_meshes(method="coacd", shape_indices=[shape], threshold=0.2, mcts_max_depth=1)
         self.assertEqual(captured["threshold"], 0.2)
+        self.assertEqual(captured["mcts_max_depth"], 1)
 
     @requires("scipy")
     def test_mesh_approximation_coacd_limits_hull_vertices(self):
@@ -1242,9 +1380,9 @@ class TestModelMesh(unittest.TestCase):
             mesh = builder.shape_source[shape]
             self.assertEqual(len(mesh.vertices), mesh.maxhullvert)
 
-    @requires("coacd")
+    @requires("coacd", "scipy")
     def test_mesh_approximation_coacd_is_repeatable(self):
-        """Decompose a nonconvex mesh with CoACD repeatedly and get identical hulls."""
+        """Decompose a torus with CoACD into few accurate hulls, identically across runs."""
         # A torus is nonconvex, so CoACD's parallel tree search has several cuts to choose from.
         rings, sides = 32, 12
         u, v = np.meshgrid(
@@ -1264,14 +1402,36 @@ class TestModelMesh(unittest.TestCase):
             builder = ModelBuilder()
             builder.add_shape_mesh(body=-1, mesh=torus)
             builder.approximate_meshes(method="coacd", raise_on_failure=True)
-            return [np.concatenate((m.vertices.ravel(), m.indices.ravel())) for m in builder.shape_source]
+            return builder.shape_source
 
         first = decompose()
         for _ in range(2):
             again = decompose()
             self.assertEqual(len(again), len(first))
             for part, expected in zip(again, first, strict=True):
-                np.testing.assert_array_equal(part, expected)
+                np.testing.assert_array_equal(part.vertices, expected.vertices)
+                np.testing.assert_array_equal(part.indices, expected.indices)
+
+        # A one-level cut search needs 20 to 66 parts for this torus; a two-level search needs 10 to 12.
+        self.assertLessEqual(len(first), 16)
+
+        from scipy.spatial import ConvexHull
+
+        planes = [ConvexHull(part.vertices).equations for part in first]
+
+        def outside_distance(points):
+            """Return each point's largest plane distance to its nearest part, which is negative inside a part."""
+            return np.min([(points @ eq[:, :3].T + eq[:, 3]).max(axis=1) for eq in planes], axis=0)
+
+        rng = np.random.default_rng(0)
+        samples = rng.uniform((-0.07, -0.07, -0.02), (0.07, 0.07, 0.02), (100000, 3))
+        in_torus = (np.hypot(samples[:, 0], samples[:, 1]) - 0.05) ** 2 + samples[:, 2] ** 2 < 0.015**2
+        in_parts = outside_distance(samples) <= 0.0
+        self.assertGreater(np.sum(in_torus & in_parts) / np.sum(in_torus | in_parts), 0.9)
+        # The parts leave the hole open.
+        angles = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
+        hole = np.stack((0.025 * np.cos(angles), 0.025 * np.sin(angles), np.zeros_like(angles)), axis=-1)
+        self.assertTrue(np.all(outside_distance(hole) > 0.0))
 
     @requires("scipy")
     def test_mesh_approximation_coacd_unavailable_falls_back_to_convex_hull(self):
@@ -2417,6 +2577,46 @@ class TestModelMesh(unittest.TestCase):
         pair = (min(mesh_shape, ground_shape), max(mesh_shape, ground_shape))
         self.assertNotIn(pair, builder.shape_collision_filter_pairs)
 
+    def test_collision_filter_collapsed_base_joint_to_world(self):
+        """A joint moved onto the world by collapse_fixed_joints() does not filter its link against static shapes,
+        whether they are added before or after the collapse, or before copying."""
+
+        def robot(kept_fixed, plane=False):
+            b = ModelBuilder()
+            if plane:
+                b.add_ground_plane()
+            base = b.add_link()
+            b.add_shape_box(base, hx=0.2, hy=0.2, hz=0.1)
+            link = b.add_link()
+            b.add_shape_sphere(link, radius=0.1)
+            root = b.add_joint_fixed(-1, base)
+            if kept_fixed:
+                joint = b.add_joint_fixed(base, link, collision_filter_parent=True, label="keep")
+            else:
+                joint = b.add_joint_revolute(base, link, axis=newton.Axis.Y)
+            b.add_articulation([root, joint])
+            b.collapse_fixed_joints(joints_to_keep=["keep"])
+            return b
+
+        for kept_fixed in (False, True):
+            plane_after = ModelBuilder()
+            plane_after.add_builder(robot(kept_fixed))
+            plane_after.add_ground_plane()
+            plane_before = ModelBuilder()
+            plane_before.add_ground_plane()
+            plane_before.replicate(robot(kept_fixed), 2)
+            cases = {
+                "plane before collapse": robot(kept_fixed, plane=True),
+                "plane after collapse": plane_after,
+                "plane before replicate": plane_before,
+            }
+            for case, builder in cases.items():
+                with self.subTest(kept_fixed=kept_fixed, case=case):
+                    plane = builder.shape_type.index(newton.GeoType.PLANE)
+                    for s, b in enumerate(builder.shape_body):
+                        if b >= 0:
+                            self.assertNotIn((min(s, plane), max(s, plane)), builder.shape_collision_filter_pairs)
+
     def test_validate_structure_invalid_shape_body(self):
         """Test that _validate_structure catches invalid shape_body references."""
         builder = ModelBuilder()
@@ -2529,7 +2729,71 @@ class TestModelMesh(unittest.TestCase):
                 builder._validate_structure()
 
 
+class TestShapePlaneEquation(unittest.TestCase):
+    def _check_plane(self, plane):
+        builder = newton.ModelBuilder()
+        shape = builder.add_shape_plane(plane=plane)
+        xform = builder.shape_transform[shape]
+        normal = np.array(plane[:3], dtype=np.float64)
+        norm = np.linalg.norm(normal)
+        normal /= norm
+        collision_normal = wp.quat_rotate(xform.q, wp.vec3(0.0, 0.0, 1.0))
+        assert_np_equal(np.array(collision_normal), normal, tol=1.0e-5)
+        assert_np_equal(np.array(xform.p), -plane[3] / norm * normal, tol=1.0e-5)
+
+    def test_plane_equation_sets_collision_normal_and_offset(self):
+        """The plane's local +Z is the equation normal and the plane passes through -d/|n| * n/|n|."""
+        cases = [
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, -1.0, 0.0),
+            (0.0, 0.0, -1.0, 2.0),
+            (0.0, 0.0, -3.0, 6.0),
+            (0.0, -1.0, 0.0, 1.0),
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, -0.05, -1.0, 0.0),
+            (1.0e-4, 0.0, 1.0, 0.0),
+        ]
+        for plane in cases:
+            with self.subTest(plane=plane):
+                self._check_plane(plane)
+
+    def test_plane_equation_accepts_integers(self):
+        """A plane equation given as integers is accepted."""
+        for plane in [(0, 0, 1, 0), (0, 0, -1, 2), (0, 1, 0, -1)]:
+            with self.subTest(plane=plane):
+                self._check_plane(plane)
+
+
 class TestShapeConfigValidation(unittest.TestCase):
+    def test_shape_config_rejects_invalid_friction_mode(self):
+        """Reject friction modes outside ShapeFrictionMode."""
+        for friction_mode in (-1, 2, 4):
+            with self.subTest(friction_mode=friction_mode):
+                cfg = newton.ModelBuilder.ShapeConfig(friction_mode=friction_mode)
+
+                with self.assertRaisesRegex(ValueError, "friction_mode must be a ShapeFrictionMode value"):
+                    cfg.validate(shape_type=newton.GeoType.SPHERE)
+
+    def test_shape_friction_mode_propagates_to_model(self):
+        """Carry shape friction modes through add_builder() and replicate() into the model."""
+        mode = newton.ShapeFrictionMode
+        self.assertEqual(newton.ModelBuilder.ShapeConfig().friction_mode, mode.SLIDING)
+
+        source = newton.ModelBuilder()
+        body = source.add_body()
+        source.add_shape_sphere(body, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(friction_mode=mode.NONE))
+        source.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        source.add_shape_capsule(
+            body, cfg=newton.ModelBuilder.ShapeConfig(friction_mode=mode.SLIDING_TORSIONAL_ROLLING)
+        )
+
+        builder = newton.ModelBuilder()
+        builder.add_builder(source)
+        builder.replicate(source, 2)
+        model = builder.finalize(device="cpu")
+
+        np.testing.assert_array_equal(model.shape_material_friction_mode.numpy(), [0, 1, 7] * 3)
+
     def test_shape_config_rejects_invalid_density(self):
         """Reject negative and non-finite density values."""
         for density in (-1.0, float("nan"), float("inf"), float("-inf")):
@@ -3923,76 +4187,6 @@ class TestModelJoints(unittest.TestCase):
 
         self.assertIn("DFS topological order", str(cm.warning))
 
-    def test_mimic_constraint_programmatic(self):
-        """Test programmatic creation of mimic constraints."""
-        builder = newton.ModelBuilder()
-
-        # Create three links without implicit FREE joints.
-        b0 = builder.add_link()
-        b1 = builder.add_link()
-        b2 = builder.add_link()
-
-        j1 = builder.add_joint_revolute(
-            parent=-1,
-            child=b0,
-            axis=(0, 0, 1),
-            label="j1",
-        )
-        j2 = builder.add_joint_revolute(
-            parent=-1,
-            child=b1,
-            axis=(0, 0, 1),
-            label="j2",
-        )
-        j3 = builder.add_joint_revolute(
-            parent=-1,
-            child=b2,
-            axis=(0, 0, 1),
-            label="j3",
-        )
-        builder.add_articulation([j1])
-        builder.add_articulation([j2])
-        builder.add_articulation([j3])
-
-        # Add mimic constraints
-        with self.assertWarnsRegex(DeprecationWarning, "set_joint_mimic"):
-            _c1 = builder.add_constraint_mimic(
-                joint0=j2,
-                joint1=j1,
-                coef0=-0.25,
-                coef1=1.5,
-                label="mimic1",
-            )
-        with self.assertWarnsRegex(DeprecationWarning, "set_joint_mimic"):
-            _c2 = builder.add_constraint_mimic(
-                joint0=j3,
-                joint1=j1,
-                coef0=0.0,
-                coef1=-1.0,
-                enabled=False,
-                label="mimic2",
-            )
-
-        model = builder.finalize()
-
-        self.assertEqual(model.constraint_mimic_count, 2)
-
-        # Check first constraint
-        self.assertEqual(model.constraint_mimic_joint0.numpy()[0], j2)
-        self.assertEqual(model.constraint_mimic_joint1.numpy()[0], j1)
-        self.assertAlmostEqual(model.constraint_mimic_coef0.numpy()[0], -0.25)
-        self.assertAlmostEqual(model.constraint_mimic_coef1.numpy()[0], 1.5)
-        self.assertTrue(model.constraint_mimic_enabled.numpy()[0])
-        self.assertEqual(model.constraint_mimic_label[0], "mimic1")
-
-        # Check second constraint
-        self.assertEqual(model.constraint_mimic_joint0.numpy()[1], j3)
-        self.assertEqual(model.constraint_mimic_joint1.numpy()[1], j1)
-        self.assertAlmostEqual(model.constraint_mimic_coef0.numpy()[1], 0.0)
-        self.assertAlmostEqual(model.constraint_mimic_coef1.numpy()[1], -1.0)
-        self.assertFalse(model.constraint_mimic_enabled.numpy()[1])
-        self.assertEqual(model.constraint_mimic_label[1], "mimic2")
-
     def test_joint_mimic_metadata_and_evaluation(self):
         """Verify joint-owned mimic metadata evaluates scalar coordinates."""
         builder = newton.ModelBuilder()
@@ -4015,7 +4209,6 @@ class TestModelJoints(unittest.TestCase):
             model.joint_mimic_coeffs.numpy(),
             [(0.0, 1.0), (0.5, 2.0)],
         )
-        self.assertEqual(model.constraint_mimic_count, 0)
 
         state_in = model.state()
         state_out = model.state()
@@ -4201,6 +4394,111 @@ class TestModelJoints(unittest.TestCase):
         np.testing.assert_allclose(
             np.asarray(builder.body_inv_inertia[0]).reshape(3, 3), np.linalg.inv(expected), atol=1e-6
         )
+
+
+class TestParticleInputTypes(unittest.TestCase):
+    POSITIONS = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.2), (0.3, 0.4, 1.0))
+
+    @staticmethod
+    def _build(convert):
+        builder = newton.ModelBuilder()
+        for position in TestParticleInputTypes.POSITIONS:
+            builder.add_particle(convert(position), convert((0.0, 0.0, 0.0)), 1.0)
+        builder.add_triangle(0, 1, 2)
+        builder.add_edge(0, 1, 2, 3)
+        return builder
+
+    def test_triangle_and_edge_after_cloth_grid(self):
+        """Triangles and edges can be added on particles created by add_cloth_grid."""
+        builder = newton.ModelBuilder()
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0, 0.0, 0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=1.0,
+            cell_y=1.0,
+            mass=1.0,
+        )
+        self.assertAlmostEqual(builder.add_triangle(0, 2, 6), 2.0)
+        edge = builder.add_edge(0, 8, 2, 6)
+        self.assertAlmostEqual(builder.edge_rest_length[edge], math.sqrt(8.0), places=6)
+
+    def test_triangle_and_edge_accept_any_vec3_particle_positions(self):
+        """Triangles and edges built on tuple, list, or NumPy particle positions match the wp.vec3 result."""
+        reference = self._build(lambda v: wp.vec3(*v))
+        converters = {
+            "tuple": tuple,
+            "list": list,
+            "numpy float32": lambda v: np.array(v, dtype=np.float32),
+            "numpy float64": lambda v: np.array(v, dtype=np.float64),
+        }
+        for name, convert in converters.items():
+            with self.subTest(positions=name):
+                builder = self._build(convert)
+                assert_np_equal(np.array(builder.tri_poses), np.array(reference.tri_poses), tol=1.0e-6)
+                assert_np_equal(np.array(builder.tri_areas), np.array(reference.tri_areas), tol=1.0e-6)
+                assert_np_equal(np.array(builder.edge_rest_angle), np.array(reference.edge_rest_angle), tol=1.0e-6)
+                assert_np_equal(np.array(builder.edge_rest_length), np.array(reference.edge_rest_length), tol=1.0e-6)
+
+    def test_grid_and_mesh_helpers_accept_any_vec3_and_quat(self):
+        """Particle grid and mesh helpers accept tuple, list, and NumPy pos/vel/rot and match the Warp-typed result."""
+        rot = (0.0, 0.0, math.sin(0.3), math.cos(0.3))
+        pos = (1.0, 2.0, 3.0)
+        vel = (0.1, 0.2, 0.3)
+        tet_vertices = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        tet_indices = [0, 1, 2, 3]
+
+        def cloth_grid(b, pos, rot, vel):
+            b.add_cloth_grid(pos=pos, rot=rot, vel=vel, dim_x=2, dim_y=2, cell_x=0.5, cell_y=0.5, mass=1.0)
+
+        def cloth_mesh(b, pos, rot, vel):
+            b.add_cloth_mesh(
+                pos=pos, rot=rot, scale=2.0, vel=vel, vertices=tet_vertices[:3], indices=[0, 1, 2], density=1.0
+            )
+
+        def particle_grid(b, pos, rot, vel):
+            b.add_particle_grid(
+                pos=pos,
+                rot=rot,
+                vel=vel,
+                dim_x=2,
+                dim_y=2,
+                dim_z=2,
+                cell_x=0.5,
+                cell_y=0.5,
+                cell_z=0.5,
+                mass=1.0,
+                jitter=0.0,
+            )
+
+        def soft_grid(b, pos, rot, vel):
+            b.add_soft_grid(
+                pos=pos, rot=rot, vel=vel, dim_x=1, dim_y=1, dim_z=1, cell_x=0.5, cell_y=0.5, cell_z=0.5,
+                density=1.0, k_mu=1.0, k_lambda=1.0, k_damp=0.0,
+            )  # fmt: skip
+
+        def soft_mesh(b, pos, rot, vel):
+            b.add_soft_mesh(
+                pos=pos, rot=rot, scale=2.0, vel=vel, vertices=tet_vertices, indices=tet_indices, density=1.0,
+                k_mu=1.0, k_lambda=1.0, k_damp=0.0,
+            )  # fmt: skip
+
+        converters = {
+            "tuple": tuple,
+            "list": list,
+            "numpy": lambda v: np.array(v, dtype=np.float64),
+        }
+        for helper in (cloth_grid, cloth_mesh, particle_grid, soft_grid, soft_mesh):
+            reference = newton.ModelBuilder()
+            helper(reference, wp.vec3(*pos), wp.quat(*rot), wp.vec3(*vel))
+            for name, convert in converters.items():
+                with self.subTest(helper=helper.__name__, inputs=name):
+                    builder = newton.ModelBuilder()
+                    helper(builder, convert(pos), convert(rot), convert(vel))
+                    assert_np_equal(np.array(builder.particle_q), np.array(reference.particle_q), tol=1.0e-6)
+                    assert_np_equal(np.array(builder.particle_qd), np.array(reference.particle_qd), tol=1.0e-6)
 
 
 class TestModelWorld(unittest.TestCase):

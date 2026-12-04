@@ -20,11 +20,15 @@ Runs:
 - `python -m newton.examples pyramid --solver kamino`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_NUM_PYRAMIDS = 20
 DEFAULT_PYRAMID_SIZE = 20
@@ -93,7 +97,7 @@ class Example:
 
         self.box_count = box_count
         self.top_body_indices = top_body_indices
-        print(f"Built {num_pyramids} pyramids x {pyramid_size} rows = {box_count} boxes")
+        logger.info("Built %d pyramids x %d rows = %d boxes", num_pyramids, pyramid_size, box_count)
 
         if not self.test_mode:
             # Wrecking ball
@@ -149,7 +153,6 @@ class Example:
                 self.model.rigid_contact_max,
                 0,
                 device=self.model.device,
-                requested_attributes=self.model.get_requested_contact_attributes(),
             )
         else:
             self.collision_pipeline = newton.CollisionPipeline(

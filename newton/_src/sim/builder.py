@@ -32,6 +32,7 @@ from ..core.host_transform import (
     join_warp_values,
     pack_transforms,
     pack_warp_values,
+    quat_multiply_rows,
     quat_rotate_rows,
     store_transform_rows,
     transform_inverse,
@@ -83,11 +84,12 @@ from ..geometry.inertia import (
 from ..geometry.rest_shape import _dihedral_angles, _tet_rest_geometry, _triangle_rest_geometry
 from ..geometry.sdf_utils import _resolve_paired_samples_flag
 from ..geometry.support_function import _CONVEX_HULL_VALID
-from ..geometry.types import Heightfield, _normalize_texture_input
+from ..geometry.types import Heightfield, _ConvexSupportData, _normalize_texture_input
 from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex_hull, remesh_mesh
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
+from ..utils.deprecation import deprecate_nonkeyword_arguments, warn_deprecation
 from ..utils.mesh import MeshAdjacency, split_mesh_components
 from .body_variants import (
     _BodyVariants,
@@ -97,10 +99,12 @@ from .body_variants import (
     _VariantShape,
     _VariantShapeRows,
 )
+from .camera import CAMERA_DEFAULT_VERTICAL_APERTURE, CameraLensType
 from .enums import (
     BodyFlags,
     JointTargetMode,
     JointType,
+    ShapeFrictionMode,
 )
 from .graph_coloring import (
     ColoringAlgorithm,
@@ -118,11 +122,13 @@ from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
 if TYPE_CHECKING:
     from pxr import Usd
 
-    from ..actuators.batteries.base import BatteryBase
     from ..actuators.clamping.base import ClampingBase
+    from ..actuators.command_interfaces.base import CommandInterfaceBase
     from ..actuators.drives.base import DriveBase
-    from ..actuators.input_processors.base import InputProcessorBase
     from ..actuators.motor_dc import MotorDC
+    from ..actuators.power_supplies.base import PowerSupplyBase
+    from ..actuators.sensors.base import ActuatorSensorBase
+    from ..actuators.transmissions.base import TransmissionBase
     from ..geometry.types import TetMesh
 
     UsdStage = Usd.Stage
@@ -159,6 +165,37 @@ def _convex_hull_interior_point(vertices: np.ndarray, indices: np.ndarray | None
     if not np.isfinite(total) or total <= 0.0:
         return mean
     return mean + (volumes[:, None] * tris.sum(axis=1)).sum(axis=0) / (4.0 * total)
+
+
+def _as_vec3(value: Vec3) -> wp.vec3:
+    """Return ``value`` as a ``wp.vec3``, skipping the conversion if it already is one."""
+    return value if isinstance(value, wp.vec3) else wp.vec3(*value)
+
+
+def _as_quat(value: Quat) -> wp.quat:
+    """Return ``value`` as a ``wp.quat``, skipping the conversion if it already is one."""
+    return value if isinstance(value, wp.quat) else wp.quat(*value)
+
+
+def _group_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Group the rows that hold equal values in every column.
+
+    Args:
+        *columns: One-dimensional arrays of equal length, one entry per row.
+
+    Returns:
+        The index of the first row of each group, shape [group_count], and the
+        group of each row, shape [row_count].
+    """
+    order = np.lexsort(columns)
+    starts_group = np.zeros(len(order), dtype=bool)
+    starts_group[:1] = True
+    for column in columns:
+        sorted_column = column[order]
+        starts_group[1:] |= sorted_column[1:] != sorted_column[:-1]
+    groups = np.empty(len(order), dtype=np.intp)
+    groups[order] = np.cumsum(starts_group) - 1
+    return order[starts_group], groups
 
 
 def _validate_opacity(value: Any, value_name: str) -> float:
@@ -214,12 +251,63 @@ def _broadcast_triangle_opacities(value: Any, triangle_count: int) -> np.ndarray
 
 _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
     "ModelBuilder.add_actuator(delay_steps=...) is deprecated in Newton 1.9; "
-    "use input_processors=[(InputProcessorDelay, {'delay_steps': ...})] instead."
+    "use command_interface=(CommandInterfaceDelay, {'delay_steps': ...}) instead."
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
-    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; use input_processor_args instead."
+    "ModelBuilder.ActuatorEntry.delay_args is deprecated in Newton 1.9; "
+    "use ModelBuilder.add_actuator(command_interface=(CommandInterfaceDelay, {'delay_steps': ...})) instead."
 )
+_ACTUATOR_ENTRY_DEPRECATION_MSG = (
+    "ModelBuilder.ActuatorEntry is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
+)
+_ACTUATOR_ENTRIES_DEPRECATION_MSG = (
+    "ModelBuilder.actuator_entries is deprecated in Newton 1.9; it is internal bookkeeping of the builder. "
+    "Add actuators with ModelBuilder.add_actuator() and read them from Model.actuators instead."
+)
+
+
+def _joint_tuple(index: Any) -> tuple[int, ...]:
+    """Return an actuator's joint indices as a tuple: one index, or one per driven joint."""
+    if isinstance(index, (int, np.integer)):
+        return (int(index),)
+    return (int(index),) if np.ndim(index) == 0 else tuple(int(i) for i in index)
+
+
+def _entry_index(indices: tuple[int, ...]) -> int | tuple[int, ...]:
+    """Return an actuator's joint indices as stored in an ActuatorEntry: an int for a single joint."""
+    return indices[0] if len(indices) == 1 else indices
+
+
+def _all_int(values: list[Any]) -> bool:
+    """Return whether every entry is a Python int, i.e. each actuator drives one joint."""
+    return set(map(type, values)) <= {int}
+
+
+def _offset_entry_indices(values: list[Any], offset: int) -> list[int | tuple[int, ...]]:
+    """Return the joint indices of an ActuatorEntry shifted by *offset*."""
+    if _all_int(values):
+        return [value + offset for value in values]
+    return [_entry_index(tuple(i + offset for i in _joint_tuple(value))) for value in values]
+
+
+def _check_actuator_index_range(
+    name: str, values: list[Any], count: int, kind: str, actuator_indices: list[int]
+) -> None:
+    """Raise ValueError when an index of an ActuatorEntry lies outside ``[0, count)``."""
+    if not values:
+        return
+    flat = values if _all_int(values) else [i for value in values for i in _joint_tuple(value)]
+    if min(flat) >= 0 and max(flat) < count:
+        return
+    for k, row in enumerate(values):
+        for value in _joint_tuple(row):
+            if not 0 <= value < count:
+                actuator = actuator_indices[k] if k < len(actuator_indices) else k
+                raise ValueError(f"Actuator {actuator}: {name} {value} is out of range, the model has {count} {kind}")
+
+
 _ADD_MUSCLE_DEPRECATION_MSG = (
     "ModelBuilder.add_muscle() is deprecated in Newton 1.9 and will be removed in a future release. "
     "Legacy muscles ignore their parameters and are only evaluated by SolverSemiImplicit. "
@@ -459,6 +547,33 @@ def _build_convex_support_acceleration(
         neighbors.extend(sorted(values))
         offsets[vertex + 1] = len(neighbors)
     return lut, offsets, np.asarray(neighbors, dtype=np.int32)
+
+
+def _build_convex_support_data(source: Mesh) -> _ConvexSupportData | None:
+    """Pack hull certificates and acceleration tables using mesh-local offsets."""
+    topology = _convex_hull_adjacency(source)
+    adjacent = None
+    flags = 0
+    if topology is not None:
+        adjacent, edges = topology
+        flags = _CONVEX_HULL_VALID
+        # Verified hulls lead the neighbor block with their edge count and faces.
+        edge_block = np.empty(1 + edges.size, dtype=np.int32)
+        edge_block[0] = len(edges)
+        edge_block[1:] = edges.ravel()
+
+    acceleration = _build_convex_support_acceleration(source, adjacency=adjacent)
+    if acceleration is None:
+        if topology is None:
+            return None
+        empty = np.empty(0, dtype=np.int32)
+        return _ConvexSupportData(flags, empty, empty, edge_block)
+
+    lut, offsets, neighbors = acceleration
+    if topology is not None:
+        offsets += len(edge_block)
+        neighbors = np.concatenate((edge_block, neighbors))
+    return _ConvexSupportData(flags | _CONVEX_SUPPORT_LUT_RESOLUTION, lut, offsets, neighbors)
 
 
 def _build_joint_ancestor(
@@ -868,6 +983,10 @@ class ModelBuilder:
             "tet_start": Model.AttributeFrequency.TETRAHEDRON,
             "tet_end": Model.AttributeFrequency.TETRAHEDRON,
         },
+        "point_set": {
+            "particle_start": Model.AttributeFrequency.PARTICLE,
+            "particle_end": Model.AttributeFrequency.PARTICLE,
+        },
     }
 
     # Lazy snapshots of a plain ModelBuilder's attribute names; see _base_builder_attributes().
@@ -964,20 +1083,23 @@ class ModelBuilder:
         )
 
     @dataclass
-    class BatteryEntry:
-        """Stores accumulated specs for the batteries of one battery class."""
+    class _PowerSupplyEntry:
+        """Stores accumulated specs for the power supplies of one power supply class."""
 
-        battery_class: type  # BatteryBase subclass (e.g. BatteryConstantResistance)
-        args: list[dict[str, Any]] = field(default_factory=list)  # Per-battery array params
-        actuators: list[list[int]] = field(default_factory=list)  # Per-battery actuators
-        world: list[int] = field(default_factory=list)  # Per-battery world
+        power_supply_class: type  # PowerSupplyBase subclass (e.g. PowerSupplyDCSource)
+        args: list[dict[str, Any]] = field(default_factory=list)  # Per-supply array params
+        actuators: list[list[int]] = field(default_factory=list)  # Per-supply actuators
+        world: list[int] = field(default_factory=list)  # Per-supply world
 
     @dataclass(init=False)
-    class ActuatorEntry:
+    class _ActuatorEntry:
         """Stores accumulated specs for one group of compatible composed actuators.
 
-        Each element in ``indices`` is a single DOF index.  The entry key is
-        ``(drive_class, input_processor_key, clamping_key, drive_shared_key, motor_key)``
+        Each element in ``indices`` and ``pos_indices`` is
+        the DOF index of the actuator's joint, or a tuple holding one DOF index
+        per driven joint when the actuator drives several.  The entry key is
+        ``(drive_class, command_interface_key, clamping_key, drive_shared_key, motor_key,
+        sensor_key, transmission_key, joint_count)``
         where shared params (e.g. ``model_path``, lookup tables) must
         be identical across all actuators in a group.  Per-actuator params
         such as delay step values may differ within a group.
@@ -987,17 +1109,25 @@ class ModelBuilder:
         clamping_classes: tuple  # Tuple of Clamping subclass types (in order)
         clamping_shared_kwargs: tuple  # Tuple of dicts: shared kwargs per clamping class
         drive_shared_kwargs: dict  # Shared drive kwargs (e.g. model_path)
-        indices: list[int]  # Per-actuator DOF indices (joint_qd layout)
-        pos_indices: list[int]  # Per-actuator position indices (joint_q layout)
+        indices: list[int | tuple[int, ...]]  # Per-actuator DOF indices (joint_qd layout)
+        pos_indices: list[int | tuple[int, ...]]  # Per-actuator position indices (joint_q layout)
         drive_args: list[dict[str, Any]]  # Per-actuator drive array params
         clamping_args: list[list[dict[str, Any]]]  # Per-actuator per-clamping array params
-        input_processor_classes: tuple = ()  # Tuple of InputProcessorBase subclass types (in order)
-        input_processor_shared_kwargs: tuple = ()  # Tuple of dicts: shared kwargs per input processor class
-        input_processor_args: list[list[dict[str, Any]]] = field(default_factory=list)  # Per-actuator params
+        command_interface_class: type | None = None  # Command interface class (e.g. CommandInterfaceDelay), or None
+        command_interface_shared_kwargs: dict = field(default_factory=dict)  # Shared command interface kwargs
+        command_interface_args: list[dict[str, Any]] = field(
+            default_factory=list
+        )  # Per-actuator command interface params
         actuator_indices: list[int] = field(default_factory=list)  # Per-actuator rows of per-actuator arrays
         motor_class: type | None = None  # Motor class (e.g. MotorDC), or None
         motor_shared_kwargs: dict = field(default_factory=dict)  # Shared motor kwargs
         motor_args: list[dict[str, Any]] = field(default_factory=list)  # Per-actuator motor array params
+        sensor_class: type | None = None  # Sensor class (e.g. ActuatorSensorEncoder), or None
+        sensor_shared_kwargs: dict = field(default_factory=dict)  # Shared sensor kwargs
+        sensor_args: list[dict[str, Any]] = field(default_factory=list)  # Per-actuator sensor params
+        transmission_class: type | None = None  # Transmission class (e.g. TransmissionFixed), or None
+        transmission_shared_kwargs: dict = field(default_factory=dict)  # Shared transmission kwargs
+        transmission_args: list[dict[str, list]] = field(default_factory=list)  # Per-actuator per-joint params
 
         def __init__(
             self,
@@ -1005,107 +1135,149 @@ class ModelBuilder:
             clamping_classes: tuple,
             clamping_shared_kwargs: tuple,
             drive_shared_kwargs: dict,
-            indices: list[int],
-            pos_indices: list[int],
+            indices: list[int | tuple[int, ...]],
+            pos_indices: list[int | tuple[int, ...]],
             drive_args: list[dict[str, Any]],
             delay_args: list[dict[str, Any]] | object = _ACTUATOR_ENTRY_DELAY_ARGS_UNSET,
             clamping_args: list[list[dict[str, Any]]] | None = None,
             *,
-            input_processor_classes: tuple = (),
-            input_processor_shared_kwargs: tuple = (),
-            input_processor_args: list[list[dict[str, Any]]] | None = None,
+            command_interface_class: type | None = None,
+            command_interface_shared_kwargs: dict | None = None,
+            command_interface_args: list[dict[str, Any]] | None = None,
             actuator_indices: list[int] | None = None,
             motor_class: type | None = None,
             motor_shared_kwargs: dict | None = None,
             motor_args: list[dict[str, Any]] | None = None,
+            sensor_class: type | None = None,
+            sensor_shared_kwargs: dict | None = None,
+            sensor_args: list[dict[str, Any]] | None = None,
+            transmission_class: type | None = None,
+            transmission_shared_kwargs: dict | None = None,
+            transmission_args: list[dict[str, list]] | None = None,
+            _internal: bool = False,
         ):
             """Initialize an actuator entry.
 
             Args:
-                delay_args: Deprecated in Newton 1.9; pass an
-                    :class:`~newton.actuators.InputProcessorDelay` in
-                    *input_processor_classes* and its per-actuator params in
-                    *input_processor_args* instead.
+                delay_args: Deprecated in Newton 1.9; pass
+                    :class:`~newton.actuators.CommandInterfaceDelay` as
+                    *command_interface_class* and its per-actuator params in
+                    *command_interface_args* instead.
                 actuator_indices: Index of each actuator in per-actuator
                     arrays, as returned by :meth:`ModelBuilder.add_actuator`.
                     Entries built by hand without it get no per-actuator
                     arrays.
+                indices: One DOF index, or a tuple of one per driven joint,
+                    per actuator; *pos_indices* likewise.
+                sensor_args: Per-actuator sensor params; a joint parameter
+                    ``<name>`` of the sensor is stored as ``<name>_indices``
+                    and ``<name>_pos_indices``.
+                transmission_args: Per-actuator dicts of per-joint
+                    transmission params, one list of values per param.
+                _internal: Whether the builder creates the entry; any
+                    other caller gets a deprecation warning.
             """
+            if not _internal:
+                warn_deprecation(_ACTUATOR_ENTRY_DEPRECATION_MSG)
             self.drive_class = drive_class
             self.clamping_classes = clamping_classes
             self.clamping_shared_kwargs = clamping_shared_kwargs
             self.drive_shared_kwargs = drive_shared_kwargs
-            self.indices = indices
-            self.pos_indices = pos_indices
+            self.indices = [_entry_index(_joint_tuple(i)) for i in indices]
+            self.pos_indices = [_entry_index(_joint_tuple(i)) for i in pos_indices]
             self.drive_args = drive_args
             self.clamping_args = clamping_args if clamping_args is not None else []
-            self.input_processor_classes = input_processor_classes
-            self.input_processor_shared_kwargs = input_processor_shared_kwargs
-            self.input_processor_args = input_processor_args if input_processor_args is not None else []
+            self.command_interface_class = command_interface_class
+            self.command_interface_shared_kwargs = (
+                command_interface_shared_kwargs if command_interface_shared_kwargs is not None else {}
+            )
+            self.command_interface_args = command_interface_args if command_interface_args is not None else []
             self.actuator_indices = actuator_indices if actuator_indices is not None else []
             self.motor_class = motor_class
             self.motor_shared_kwargs = motor_shared_kwargs if motor_shared_kwargs is not None else {}
             self.motor_args = motor_args if motor_args is not None else []
+            self.transmission_class = transmission_class
+            self.transmission_shared_kwargs = (
+                transmission_shared_kwargs if transmission_shared_kwargs is not None else {}
+            )
+            self.transmission_args = transmission_args if transmission_args is not None else []
+            self.sensor_class = sensor_class
+            self.sensor_shared_kwargs = sensor_shared_kwargs if sensor_shared_kwargs is not None else {}
+            self.sensor_args = sensor_args if sensor_args is not None else []
             if delay_args is _ACTUATOR_ENTRY_DELAY_ARGS_UNSET:
                 return
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
             if not delay_args:
                 return
-            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
+            if command_interface_class is not None:
+                raise TypeError("Specify only one of 'command_interface_class' and deprecated 'delay_args'.")
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
-            self.input_processor_classes = (InputProcessorDelay, *self.input_processor_classes)
-            self.input_processor_shared_kwargs = ({}, *self.input_processor_shared_kwargs)
-            others = self.input_processor_args or [[] for _ in delay_args]
-            self.input_processor_args = [[dict(delay), *rest] for delay, rest in zip(delay_args, others, strict=True)]
+            self.command_interface_class = CommandInterfaceDelay
+            self.command_interface_args = [dict(delay) for delay in delay_args]
 
         @property
         def delay_args(self) -> list[dict[str, Any]]:
-            """Deprecated alias for the delay entries of :attr:`input_processor_args`.
+            """Deprecated alias for :attr:`command_interface_args` when the command interface is a delay.
 
-            The returned list is a new list holding the per-actuator delay
-            dicts: changing a dict changes the entry, but appending to the
-            list does not. Assign a new list to replace the delay entries.
+            The returned list is the entry's :attr:`command_interface_args`; reading
+            it on an entry without a command interface makes the command interface an
+            :class:`~newton.actuators.CommandInterfaceDelay`, so appending to it adds
+            delays, as in Newton 1.8. A delay without entries means no delay.
+            Assign a new list to replace the delay entries, or an empty list
+            to remove the delay.
 
             .. deprecated:: 1.9
-                Use :attr:`input_processor_args` instead.
+                Use :attr:`command_interface_args` instead.
             """
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            slot = self._delay_slot()
-            if slot is None:
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
+
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
+            if self.command_interface_class is None:
+                self.command_interface_class = CommandInterfaceDelay
+            elif not issubclass(self.command_interface_class, CommandInterfaceDelay):
                 return []
-            return [per_actuator[slot] for per_actuator in self.input_processor_args]
+            return self.command_interface_args
 
         @delay_args.setter
         def delay_args(self, value: list[dict[str, Any]]) -> None:
-            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
-            warnings.warn(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            value = [dict(delay) for delay in value]
-            if not self.input_processor_args:
-                self.input_processor_args = [[] for _ in value]
-            if len(value) != len(self.input_processor_args):
+            warn_deprecation(_ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG)
+            if self.command_interface_class is not None and not issubclass(
+                self.command_interface_class, CommandInterfaceDelay
+            ):
                 raise ValueError(
-                    f"delay_args has {len(value)} entries but the entry has {len(self.input_processor_args)} actuators"
+                    f"delay_args cannot replace the command interface {self.command_interface_class.__name__} of this entry"
                 )
-            slot = self._delay_slot()
-            if slot is None:
-                self.input_processor_classes = (InputProcessorDelay, *self.input_processor_classes)
-                self.input_processor_shared_kwargs = ({}, *self.input_processor_shared_kwargs)
-                self.input_processor_args = [
-                    [delay, *rest] for delay, rest in zip(value, self.input_processor_args, strict=True)
-                ]
+            if not value:
+                self.command_interface_class = None
+                self.command_interface_shared_kwargs = {}
+                self.command_interface_args = []
                 return
-            for per_actuator, delay in zip(self.input_processor_args, value, strict=True):
-                per_actuator[slot] = delay
+            if self.indices and len(value) != len(self.indices):
+                raise ValueError(f"delay_args has {len(value)} entries for {len(self.indices)} actuators")
+            if self.command_interface_class is None:
+                self.command_interface_class = CommandInterfaceDelay
+            self.command_interface_args = [dict(delay) for delay in value]
 
-        def _delay_slot(self) -> int | None:
-            """Return the position of the delay among the input processors, or ``None``."""
-            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
+    ActuatorEntry = _ActuatorEntry
 
-            for i, proc_class in enumerate(self.input_processor_classes):
-                if issubclass(proc_class, InputProcessorDelay):
-                    return i
-            return None
+    @property
+    def actuator_entries(self) -> dict[tuple, Any]:
+        """Deprecated actuator entries of the builder.
+
+        .. deprecated:: 1.9
+            Add actuators with :meth:`add_actuator` and read them from
+            :attr:`Model.actuators <newton.Model.actuators>` instead.
+        """
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        return self._actuator_entries
+
+    @actuator_entries.setter
+    def actuator_entries(self, value: dict[tuple, Any]) -> None:
+        warn_deprecation(_ACTUATOR_ENTRIES_DEPRECATION_MSG)
+        self._actuator_entries = value
 
     @dataclass
     class BvhConfig:
@@ -1152,7 +1324,12 @@ class ModelBuilder:
         ke: float = 2.5e3
         """The normal contact stiffness [N/m]."""
         kd: float = 100.0
-        """The normal contact damping coefficient [N·s/m]."""
+        """The normal contact damping coefficient [N·s/m].
+
+        With ``HydroelasticSDF.Config(generate_damping=True)``, hydroelastic
+        contacts use ``kd / ke`` as a shape relaxation time;
+        see :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
+        """
         kf: float = 1000.0
         """The contact friction gain [N·s/m].
 
@@ -1192,6 +1369,13 @@ class ModelBuilder:
         """The coefficient of torsional friction [m] (resistance to spinning at contact point)."""
         mu_rolling: float = 0.0001
         """The coefficient of rolling friction [m] (resistance to rolling motion)."""
+        friction_mode: ShapeFrictionMode = ShapeFrictionMode.SLIDING
+        """The friction components the shape enables in rigid contacts, see :class:`~newton.ShapeFrictionMode`.
+
+        :attr:`mu_torsional` and :attr:`mu_rolling` only act in contacts whose
+        mode includes them. Solvers and the collision pipeline may read the mode
+        only when they are constructed: in a finalized model, set it before
+        constructing them; changing it afterwards is not supported."""
         margin: float = 0.0
         """Outward offset from the shape's surface [m] for collision detection.
         Extends the effective collision surface outward by this amount. When two shapes collide,
@@ -1339,6 +1523,12 @@ class ModelBuilder:
                         f"mu_static must be >= mu (got mu_static={self.mu_static}, mu={self.mu}). "
                         "Leave mu_static as None for a single friction coefficient."
                     )
+            try:
+                ShapeFrictionMode(self.friction_mode)
+            except ValueError:
+                raise ValueError(
+                    f"friction_mode must be a ShapeFrictionMode value (got {self.friction_mode!r})."
+                ) from None
 
             if self.sdf_target_voxel_size is not None and (
                 not math.isfinite(self.sdf_target_voxel_size) or self.sdf_target_voxel_size <= 0.0
@@ -1636,12 +1826,13 @@ class ModelBuilder:
 
         Built-in string names are also supported (values are offset by entity count):
             - ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``, ``"joint_coord"``, ``"articulation"``,
-              ``"constraint_mimic"``, ``"particle"``, ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
+              ``"particle"``, ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
               ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``
 
         For experimental deformable object types, use ``Model.AttributeFrequency.CURVE``,
-        ``SURFACE``, or ``VOLUME``. The strings ``"curve"``, ``"surface"``, and ``"volume"``
-        refer to custom frequencies, regardless of registration order.
+        ``SURFACE``, ``VOLUME``, or ``POINT_SET``. The strings ``"curve"``, ``"surface"``,
+        ``"volume"``, and ``"point_set"`` refer to custom frequencies, regardless of
+        registration order.
         Registration preserves the supplied value of this field.
 
         Special handling:
@@ -1655,6 +1846,18 @@ class ModelBuilder:
 
         default: Any = None
         """Default value for the attribute. If None, the default value is determined based on the dtype."""
+
+        notify_flags: int | None = field(default=None, kw_only=True)
+        """:class:`~newton.ModelFlags` announcing an edit of a model-assigned attribute in a finalized
+        :class:`~newton.Model`, to pass to :meth:`~newton.solvers.SolverBase.notify_model_changed`, or
+        ``None`` when no flag covers it, for example because solvers read the attribute only at
+        construction. :attr:`ModelFlags.NONE <newton.ModelFlags.NONE>` declares that solvers read the
+        attribute at every step. Only attributes assigned to :attr:`Model.AttributeAssignment.MODEL`
+        declare it. Solvers set it for the custom attributes they register.
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns it.
+
+        A redeclaration of the attribute without flags, for example from an imported asset, is
+        compatible with the declared flags and keeps them; two different non-``None`` flags conflict."""
 
         values: dict[int, Any] | list[Any] | None = None
         """Storage for specific values (overrides).
@@ -1716,8 +1919,8 @@ class ModelBuilder:
           entities. Keys are ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``,
           ``"joint_coord"``, ``"joint_constraint"``, ``"articulation"``, ``"particle"``,
           ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
-          ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``,
-          ``"constraint_mimic"``, and ``"attachment_particle_body"``.
+          ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``, and
+          ``"attachment_particle_body"``.
         - ``"custom_frequency_offsets"`` (``dict[str, int]``): Destination row counts
           before this copy's custom attributes are merged, keyed by full frequency name
           (for example, ``"mujoco:tendon"``). Missing keys have offset zero.
@@ -2289,6 +2492,8 @@ class ModelBuilder:
         """Torsional friction coefficients accumulated for :attr:`Model.shape_material_mu_torsional`."""
         self.shape_material_mu_rolling: list[float] = []
         """Rolling friction coefficients accumulated for :attr:`Model.shape_material_mu_rolling`."""
+        self.shape_material_friction_mode: list[int] = []
+        """Friction modes accumulated for :attr:`Model.shape_material_friction_mode`."""
         self.shape_material_kh: list[float] = []
         """Hydroelastic stiffness values accumulated for :attr:`Model.shape_material_kh`."""
         self.shape_gap: list[float] = []
@@ -2327,11 +2532,6 @@ class ModelBuilder:
         self._custom_schema_epoch: int = 0
         """Bumped whenever the custom attribute/frequency registry changes; keys the merge-validation cache."""
 
-        self._requested_contact_attributes: set[str] = set()
-        """Optional contact attributes requested via :meth:`request_contact_attributes`."""
-        self._requested_state_attributes: set[str] = set()
-        """Optional state attributes requested via :meth:`request_state_attributes`."""
-
         # particle-body attachments
         self.attachment_particle_body_body: list[int] = []
         """Rigid body indices accumulated for :attr:`Model.attachment_particle_body_body`."""
@@ -2359,6 +2559,28 @@ class ModelBuilder:
         """Spring damping values accumulated for :attr:`Model.spring_damping`."""
         self.spring_control: list[float] = []
         """Spring control activations accumulated for :attr:`Model.spring_control`."""
+
+        # cameras
+        self.camera_label: list[str] = []
+        """Labels accumulated for :attr:`Model.camera_label`."""
+        self.camera_world: list[int] = []
+        """World indices accumulated for :attr:`Model.camera_world`."""
+        self.camera_body: list[int] = []
+        """Parent body indices accumulated for :attr:`Model.camera_body`."""
+        self.camera_transform: list[Transform] = []
+        """Camera mount transforms accumulated for :attr:`Model.camera_transform`."""
+        self.camera_lens_type: list[CameraLensType] = []
+        """Lens types accumulated for :attr:`Model.camera_lens_type`."""
+        self.camera_focal_length: list[float] = []
+        """Focal lengths [m] accumulated for :attr:`Model.camera_focal_length`."""
+        self.camera_aperture: list[tuple[float, float]] = []
+        """Apertures [m] accumulated for :attr:`Model.camera_aperture`."""
+        self.camera_aperture_offset: list[tuple[float, float]] = []
+        """Aperture offsets [m] accumulated for :attr:`Model.camera_aperture_offset`."""
+        self.camera_clipping_range: list[tuple[float, float]] = []
+        """Clip ranges [m] accumulated for :attr:`Model.camera_clipping_range`."""
+        self.camera_pixel_aspect_ratio: list[float] = []
+        """Pixel aspect ratios accumulated for :attr:`Model.camera_pixel_aspect_ratio`."""
 
         # tendons (cable-driven mechanisms)
         self.tendon_label: list[str] = []
@@ -2591,7 +2813,8 @@ class ModelBuilder:
         # Applications may edit labels; the builder assigns worlds during construction
         # and cloning. Private [start, end) ranges locate simulation data in builder
         # arrays: rod-backed curves use bodies/joints, triangle surfaces use
-        # particles/triangles/edges, and tetrahedral volumes use particles/tets.
+        # particles/triangles/edges, tetrahedral volumes use particles/tets, and
+        # point sets use particles only.
         self.curve_label: list[str] = []
         """Labels of rod-backed deformable objects, aligned with :attr:`curve_world`.
 
@@ -2690,6 +2913,33 @@ class ModelBuilder:
         self._volume_tet_end: list[int] = []
         """Exclusive tetrahedron-range end of each deformable volume."""
 
+        self.point_set_label: list[str] = []
+        """Labels of particle-only deformable objects, aligned with :attr:`point_set_world`.
+
+        :meth:`add_particle_grid` records one point set per call, and
+        :meth:`add_particles` records one when it receives a ``label``.
+        USD imports record one entry per simulation ``Points`` prim.
+        See :ref:`deformable-objects` for builder-time identity updates.
+
+        .. experimental::
+
+           Builder-time deformable object identities may change without notice.
+        """
+        self.point_set_world: list[int] = []
+        """World index corresponding to each entry in :attr:`point_set_label`.
+
+        Assigned by the builder during construction and cloning. Do not edit this list;
+        use the world-assignment methods described in :ref:`deformable-objects`.
+
+        .. experimental::
+
+           Builder-time deformable object identities may change without notice.
+        """
+        self._point_set_particle_start: list[int] = []
+        """Inclusive particle-range start of each deformable point set."""
+        self._point_set_particle_end: list[int] = []
+        """Exclusive particle-range end of each deformable point set."""
+
         self.joint_dof_count: int = 0
         """Total joint DoF count propagated to :attr:`Model.joint_dof_count`."""
         self.joint_coord_count: int = 0
@@ -2720,22 +2970,6 @@ class ModelBuilder:
 
         self.num_rigid_contacts_per_world: int | None = None
         """Optional per-world rigid-contact allocation budget used to set :attr:`Model.rigid_contact_max`."""
-
-        # deprecated sparse mimic constraints
-        self.constraint_mimic_joint0: list[int] = []
-        """Follower joint indices accumulated for :attr:`Model.constraint_mimic_joint0`."""
-        self.constraint_mimic_joint1: list[int] = []
-        """Leader joint indices accumulated for :attr:`Model.constraint_mimic_joint1`."""
-        self.constraint_mimic_coef0: list[float] = []
-        """Offset coefficients accumulated for :attr:`Model.constraint_mimic_coef0`."""
-        self.constraint_mimic_coef1: list[float] = []
-        """Scale coefficients accumulated for :attr:`Model.constraint_mimic_coef1`."""
-        self.constraint_mimic_enabled: list[bool] = []
-        """Enabled flags accumulated for :attr:`Model.constraint_mimic_enabled`."""
-        self.constraint_mimic_label: list[str] = []
-        """Mimic constraint labels accumulated for :attr:`Model.constraint_mimic_label`."""
-        self.constraint_mimic_world: list[int] = []
-        """World indices accumulated for :attr:`Model.constraint_mimic_world`."""
 
         # per-world entity start indices
         self.particle_world_start: list[int] = []
@@ -2773,13 +3007,13 @@ class ModelBuilder:
         """Running counts for custom string frequencies used to size custom attribute arrays."""
         self._custom_frequency_owner_resolved_counts: dict[str, int] = {}
         """Row counts covered by the latest custom-frequency owner resolution."""
+        self._placement_filled_attribute_keys: set[str] = set()
+        """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
-        # Actuator entries (accumulated during add_actuator calls)
-        # Key is (drive_class, delay is not None, clamping_key, drive_shared_key) to group compatible actuators
-        self.actuator_entries: dict[tuple, ModelBuilder.ActuatorEntry] = {}
+        self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
         """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
-        self.battery_entries: dict[type, ModelBuilder.BatteryEntry] = {}
-        """Battery entry groups accumulated from :meth:`add_battery`, keyed by battery class."""
+        self._power_supply_entries: dict[type, ModelBuilder._PowerSupplyEntry] = {}
+        """Power supply entry groups accumulated from :meth:`add_power_supply`, keyed by power supply class."""
 
         # Equality constraints are canonical MuJoCo custom attributes and must be available
         # independently of SolverMuJoCo. Lazy import avoids a module-level solver dependency.
@@ -2845,6 +3079,11 @@ class ModelBuilder:
         return self._custom_frequency_counts.get("mujoco:equality_constraint", 0)
 
     @property
+    def camera_count(self) -> int:
+        """Number of declared cameras."""
+        return len(self.camera_label)
+
+    @property
     def tendon_count(self) -> int:
         """Number of authored tendon routes."""
         return len(self.tendon_start)
@@ -2905,9 +3144,43 @@ class ModelBuilder:
             return joint_type == JointType.FIXED
         return True
 
-    def _shape_filters_parent(self, shape: int) -> bool:
-        """Whether a shape takes part in parent-child filtering: it collides and its config did not opt out."""
-        return bool(self.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES) and self.shape_collision_filter_parent[shape]
+    def _shape_filters_parent(self, shape: int, world: int = -1) -> bool:
+        """Whether a colliding shape participates in parent filtering in the given world."""
+        return (
+            bool(self.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES)
+            and self.shape_collision_filter_parent[shape]
+            and (world < 0 or self.shape_world[shape] in (-1, world))
+        )
+
+    def _world_filter_shapes(self, world: int, *, static: bool) -> list[int]:
+        """Return participating static or world-joint child shapes visible to an incoming copy.
+
+        A shape is visible if its world matches the copy's world or either world is global (``-1``).
+        """
+        roots = self.joint_children.get(-1, ())
+        candidates = self.body_shapes[-1] if static else roots
+        if not candidates:
+            return []
+        shape_world = self.shape_world
+        if world >= 0 and len(shape_world) and 0 <= shape_world[-1] < world:
+            # Fresh world, no global tail: only the global prefix can pair. Avoid walking
+            # roots/static shapes from every previous add_world() to find that small prefix.
+            if shape_world[0] >= 0:
+                return []
+            stop = bisect_left(shape_world, 0)
+            if stop < len(candidates):
+                result = []
+                for shape in range(stop):
+                    body = self.shape_body[shape]
+                    if (body == -1) != static or not self._shape_filters_parent(shape):
+                        continue
+                    if static or any(
+                        p == -1 and self.joint_collision_filter_parent[j] for p, j in self.joint_parents.get(body, ())
+                    ):
+                        result.append(shape)
+                return result
+        bodies = (-1,) if static else (b for b, j in roots if self.joint_collision_filter_parent[j])
+        return [s for b in bodies for s in self.body_shapes[b] if self._shape_filters_parent(s, world)]
 
     @staticmethod
     def _custom_attribute_specs_match(existing: CustomAttribute, incoming: CustomAttribute) -> bool:
@@ -2919,7 +3192,19 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
+            # A declaration without notify flags is compatible with any flags.
+            and (
+                existing.notify_flags is None
+                or incoming.notify_flags is None
+                or existing.notify_flags == incoming.notify_flags
+            )
         )
+
+    def _adopt_custom_attribute_notify_flags(self, existing: CustomAttribute, incoming: CustomAttribute) -> None:
+        """Keep the notify flags of a matching redeclaration when ``existing`` declares none."""
+        if existing.notify_flags is None and incoming.notify_flags is not None:
+            existing.notify_flags = incoming.notify_flags
+            self._custom_schema_epoch += 1
 
     @staticmethod
     def _custom_frequency_specs_match(existing: CustomFrequency, incoming: CustomFrequency) -> bool:
@@ -2947,6 +3232,7 @@ class ModelBuilder:
             ValueError: If the attribute key already exists with incompatible specification,
                 if the attribute uses a custom string frequency that hasn't been registered,
                 if the attribute uses a contact frequency (reserved for solver observables),
+                if it declares ``notify_flags`` without being assigned to the model,
                 or if ``usd_attribute_name`` is ``"*"`` without a ``usd_value_transformer``.
 
         Example:
@@ -2980,12 +3266,15 @@ class ModelBuilder:
             raise ValueError(
                 "Contact frequencies are only supported by SolverBase.Observables, not builder custom attributes."
             )
+        if attribute.notify_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
+            raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare notify flags")
         key = attribute.key
 
         existing = self.custom_attributes.get(key)
         if existing:
             if not self._custom_attribute_specs_match(existing, attribute):
                 raise ValueError(f"Custom attribute '{key}' already exists with incompatible spec")
+            self._adopt_custom_attribute_notify_flags(existing, attribute)
             self._index_custom_world_reference_attribute(existing)
             return
 
@@ -3580,20 +3869,23 @@ class ModelBuilder:
     def add_actuator(
         self,
         drive_class: type[DriveBase] | None = None,
-        index: int | None = None,
+        index: int | Sequence[int] | None = None,
         clamping: list[tuple[type[ClampingBase], dict[str, Any]]] | None = None,
         delay_steps: int | None = None,
-        pos_index: int | None = None,
+        pos_index: int | Sequence[int] | None = None,
         *,
-        input_processors: list[tuple[type[InputProcessorBase], dict[str, Any]]] | None = None,
+        command_interface: tuple[type[CommandInterfaceBase], dict[str, Any]] | None = None,
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
+        sensor: tuple[type[ActuatorSensorBase], dict[str, Any]] | None = None,
+        transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> int:
-        """Add an external actuator for a single DOF.
+        """Add an external actuator.
 
         External actuators apply forces computed outside the physics engine.
-        Multiple calls with the same *drive_class*, *clamping*, input
-        processor and *motor* types, and identical shared parameters are
+        Multiple calls with the same *drive_class*, *clamping*, *command_interface*,
+        *motor*, *sensor* and *transmission* types, the same number of driven
+        joints, and identical shared parameters are
         accumulated into one
         :class:`~newton.actuators.Actuator` instance during
         :meth:`finalize <ModelBuilder.finalize>`.  Per-actuator parameters,
@@ -3601,61 +3893,142 @@ class ModelBuilder:
 
         Args:
             drive_class: Drive class (e.g. :class:`~newton.actuators.DrivePD`).
-            index: DOF index into ``joint_qd``-shaped arrays (velocities,
-                velocity targets, feedforward, forces).
+            index: DOF index of the driven joint into ``joint_qd``-shaped
+                arrays (velocities; also velocity targets and feedforward with
+                the default transmission, and forces), or a sequence with one DOF per driven joint. With more
+                than one, a *transmission* other than
+                :class:`~newton.actuators.TransmissionDirect` must map them
+                onto one actuator coordinate.
             clamping: Optional list of ``(ClampingClass, kwargs)`` tuples applied
                 post-drive. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
                 Clamps must accept the drive output space. DUTY clamps run
                 before the motor; EFFORT clamps require an actuator without a motor.
             delay_steps: Deprecated in Newton 1.9; use
-                ``input_processors=[(InputProcessorDelay, {"delay_steps": ...})]`` instead.
-            pos_index: DOF index into ``joint_q``-shaped arrays (positions,
-                position targets). Defaults to *index*. Differs from
+                ``command_interface=(CommandInterfaceDelay, {"delay_steps": ...})`` instead.
+            pos_index: DOF index into ``joint_q``-shaped arrays (positions;
+                also position targets with the default transmission). Defaults
+                to *index*. Differs from
                 *index* for floating-base or ball-joint articulations
-                where ``joint_q`` and ``joint_qd`` have different layouts.
-            input_processors: Optional list of ``(InputProcessorClass, kwargs)``
-                tuples applied in order before the drive. E.g.
-                ``[(InputProcessorDelay, {"delay_steps": 3})]``. Parameters listed in the
-                class's :attr:`~newton.actuators.InputProcessorBase.JOINT_PARAMS`
-                take a joint index or a joint label; ``None`` selects the
-                actuated joint.
+                where ``joint_q`` and ``joint_qd`` have different layouts. Takes
+                one index per driven joint, like *index*.
+            command_interface: Optional ``(CommandInterfaceClass, kwargs)`` tuple that
+                transforms the targets and feedforward before the drive.
+                E.g. ``(CommandInterfaceDelay, {"delay_steps": 3})``.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
-                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "vin": 12.0})``.
-            **kwargs: Per-DOF drive parameters (e.g. ``kp``, ``kd``).
+                clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
+            sensor: Optional ``(ActuatorSensorClass, kwargs)`` tuple that measures
+                the joint positions before the *transmission* maps them, e.g.
+                ``(ActuatorSensorEncoder, {"output_joint": "backlash"})`` behind a
+                backlash joint. Parameters listed in the class's
+                :attr:`~newton.actuators.ActuatorSensorBase.JOINT_PARAMS` take a joint
+                index or a joint label.
+            transmission: Optional ``(TransmissionClass, kwargs)`` tuple that
+                maps the joints of *index* onto one actuator coordinate, and
+                the actuator effort back onto them. Its
+                parameters, except its ``SHARED_PARAMS``, take one value per
+                driven joint or one for all of them. E.g.
+                ``(TransmissionFixed, {"gear": [0.5, 0.5]})`` for a gripper.
+                With a transmission other than
+                :class:`~newton.actuators.TransmissionDirect`, the targets and
+                feedforward are per actuator, in
+                ``Control.actuator_target_pos``, ``actuator_target_vel`` and
+                ``actuator_feedforward``, which :meth:`finalize` registers;
+                drive gains, targets and clamp limits are then in actuator
+                units.
+            **kwargs: Per-actuator drive parameters (e.g. ``kp``, ``kd``).
 
         Returns:
             The index of the actuator in per-actuator arrays, e.g. for
-            :meth:`add_battery`.
+            :meth:`add_power_supply`.
 
         Raises:
-            ValueError: *index* belongs to another world than the current
-                one, a joint parameter of an input
-                processor does not identify a single-DOF joint of the current
-                world or a global joint, of the same type as the actuated joint,
-                or the
-                drive and clamps do not match the modeling path: DUTY with
-                a motor, EFFORT without one.
+            ValueError: *index* is empty; a DOF of *index*, or a coordinate of *pos_index*, belongs to another world than
+                the current one; the sensor or transmission gets an unknown
+                parameter; *index* names
+                several joints without a transmission other than
+                :class:`~newton.actuators.TransmissionDirect`; *pos_index*
+                or a transmission parameter does not have one
+                value per driven joint; a joint parameter of the sensor
+                does not name a single-DOF joint of the current
+                world or a global joint, of the type of the first joint of
+                *index*; or the drive and clamps do not match the modeling
+                path: DUTY with a motor, EFFORT without one.
         """
         if drive_class is None:
             raise TypeError("add_actuator() requires 'drive_class'")
 
         if index is None:
             raise TypeError("add_actuator() missing required argument: 'index'")
-        if 0 <= index < self.joint_dof_count:
-            dof_world = self.joint_world[bisect_right(self.joint_qd_start, index) - 1]
-            if dof_world not in (-1, self.current_world):
+        input_dofs = _joint_tuple(index)
+        if not input_dofs:
+            raise ValueError("add_actuator: index needs at least one DOF")
+        if pos_index is None:
+            input_pos = input_dofs
+        else:
+            input_pos = _joint_tuple(pos_index)
+            if len(input_pos) != len(input_dofs):
                 raise ValueError(
-                    f"add_actuator: DOF index {index} belongs to world {dof_world}, "
-                    f"but the actuator is added to world {self.current_world}"
+                    f"add_actuator: pos_index has {len(input_pos)} indices for {len(input_dofs)} joint(s) of index"
                 )
+        for dof in input_dofs:
+            if 0 <= dof < self.joint_dof_count:
+                dof_world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
+                if dof_world not in (-1, self.current_world):
+                    raise ValueError(
+                        f"add_actuator: DOF index {dof} belongs to world {dof_world}, "
+                        f"but the actuator is added to world {self.current_world}"
+                    )
+        for coord in input_pos if pos_index is not None else ():
+            if 0 <= coord < self.joint_coord_count:
+                coord_world = self.joint_world[bisect_right(self.joint_q_start, coord) - 1]
+                if coord_world not in (-1, self.current_world):
+                    raise ValueError(
+                        f"add_actuator: position index {coord} belongs to world {coord_world}, "
+                        f"but the actuator is added to world {self.current_world}"
+                    )
+        from ..actuators.transmissions.transmission_direct import TransmissionDirect  # noqa: PLC0415
+
+        if len(input_dofs) > 1 and (transmission is None or issubclass(transmission[0], TransmissionDirect)):
+            raise ValueError(
+                f"add_actuator: index has {len(input_dofs)} joints; add a transmission that maps them onto one "
+                "actuator coordinate, e.g. TransmissionFixed"
+            )
+
+        def _resolve_transmission(component: tuple[type, dict[str, Any]] | None, count: int):
+            """Split a transmission spec into its class, shared params and per-joint params."""
+            if component is None:
+                return None, {}, {}
+            component_class, component_kwargs = component
+            resolved = component_class.resolve_arguments(component_kwargs)
+            unrecognized = set(component_kwargs) - set(resolved)
+            if unrecognized:
+                raise ValueError(
+                    f"add_actuator: {component_class.__name__} got unknown parameter(s): "
+                    f"{', '.join(sorted(unrecognized))}"
+                )
+            shared_names = getattr(component_class, "SHARED_PARAMS", set())
+            shared, per_joint = {}, {}
+            for name, value in resolved.items():
+                if name in shared_names:
+                    shared[name] = value
+                    continue
+                values = [value] * count if np.ndim(value) == 0 else list(value)
+                if len(values) != count:
+                    raise ValueError(
+                        f"add_actuator: {component_class.__name__} '{name}' has {len(values)} value(s) "
+                        f"for {count} joint(s)"
+                    )
+                per_joint[name] = values
+            return component_class, shared, per_joint
 
         clamping = clamping or []
-        input_processors = list(input_processors or [])
         if delay_steps is not None:
-            from ..actuators.input_processors.input_processor_delay import InputProcessorDelay  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
+            if command_interface is not None:
+                raise TypeError("add_actuator: specify only one of 'command_interface' and deprecated 'delay_steps'")
             warnings.warn(_ACTUATOR_DELAY_STEPS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            input_processors.insert(0, (InputProcessorDelay, {"delay_steps": delay_steps}))
+            command_interface = (CommandInterfaceDelay, {"delay_steps": delay_steps})
 
         # --- Resolve drive kwargs and separate shared from per-DOF ---
         resolved_drive = drive_class.resolve_arguments(kwargs)
@@ -3685,35 +4058,22 @@ class ModelBuilder:
 
         clamping_shared_kwargs = tuple(clamping_shared_list)
 
-        # --- Resolve per-input-processor kwargs and separate shared from per-DOF ---
-        input_processor_classes = tuple(pc for pc, _ in input_processors)
-        input_processor_shared_list = []
-        input_processor_array_params_list = []
-        for proc_class, proc_kwargs in input_processors:
-            resolved_proc = proc_class.resolve_arguments(proc_kwargs)
-            for name in proc_class.JOINT_PARAMS:
-                joint = resolved_proc.pop(name)
-                if joint is None:
-                    resolved_proc[f"{name}_indices"] = index
-                    resolved_proc[f"{name}_pos_indices"] = pos_index if pos_index is not None else index
-                    continue
-                joint = self._resolve_actuator_joint(joint, proc_class.__name__, name, world=self.current_world)
-                if index < self.joint_dof_count:
-                    actuated = bisect_right(self.joint_qd_start, index) - 1
-                    if self.joint_type[joint] != self.joint_type[actuated]:
-                        raise ValueError(
-                            f"{proc_class.__name__}: '{name}' joint '{self.joint_label[joint]}' must have the type "
-                            f"of the actuated joint '{self.joint_label[actuated]}'"
-                        )
-                resolved_proc[f"{name}_indices"] = self.joint_qd_start[joint]
-                resolved_proc[f"{name}_pos_indices"] = self.joint_q_start[joint]
-            proc_shared_names = getattr(proc_class, "SHARED_PARAMS", set())
-            proc_shared = {k: resolved_proc[k] for k in proc_shared_names if k in resolved_proc}
-            proc_array = {k: v for k, v in resolved_proc.items() if k not in proc_shared_names}
-            input_processor_shared_list.append(proc_shared)
-            input_processor_array_params_list.append(proc_array)
-
-        input_processor_shared_kwargs = tuple(input_processor_shared_list)
+        # --- Resolve command interface kwargs and separate shared from per-DOF ---
+        command_interface_class = None
+        command_interface_shared = {}
+        command_interface_array_params = {}
+        if command_interface is not None:
+            command_interface_class, command_interface_kwargs = command_interface
+            resolved_command_interface = command_interface_class.resolve_arguments(command_interface_kwargs)
+            command_interface_shared_names = getattr(command_interface_class, "SHARED_PARAMS", set())
+            command_interface_shared = {
+                k: resolved_command_interface[k]
+                for k in command_interface_shared_names
+                if k in resolved_command_interface
+            }
+            command_interface_array_params = {
+                k: v for k, v in resolved_command_interface.items() if k not in command_interface_shared_names
+            }
 
         # --- Resolve motor kwargs and separate shared from per-DOF ---
         motor_class = None
@@ -3733,6 +4093,40 @@ class ModelBuilder:
             motor_shared_names = getattr(motor_class, "SHARED_PARAMS", set())
             motor_shared = {k: resolved_motor[k] for k in motor_shared_names if k in resolved_motor}
             motor_array_params = {k: v for k, v in resolved_motor.items() if k not in motor_shared_names}
+        # --- Resolve sensor kwargs into shared and per-actuator params ---
+        sensor_class = None
+        sensor_shared = {}
+        sensor_array_params = {}
+        if sensor is not None:
+            sensor_class, sensor_kwargs = sensor
+            resolved_sensor = sensor_class.resolve_arguments(sensor_kwargs)
+            unrecognized = set(sensor_kwargs) - set(resolved_sensor)
+            if unrecognized:
+                raise ValueError(
+                    f"add_actuator: {sensor_class.__name__} got unknown parameter(s): {', '.join(sorted(unrecognized))}"
+                )
+            for name in sensor_class.JOINT_PARAMS:
+                joint = resolved_sensor.pop(name, None)
+                if joint is None:
+                    raise ValueError(f"{sensor_class.__name__}: '{name}' requires a joint index or label")
+                joint = self._resolve_actuator_joint(joint, sensor_class.__name__, name, world=self.current_world)
+                if input_dofs[0] < self.joint_dof_count:
+                    actuated = bisect_right(self.joint_qd_start, input_dofs[0]) - 1
+                    if self.joint_type[joint] != self.joint_type[actuated]:
+                        raise ValueError(
+                            f"{sensor_class.__name__}: '{name}' joint '{self.joint_label[joint]}' must have the type "
+                            f"of the actuated joint '{self.joint_label[actuated]}'"
+                        )
+                resolved_sensor[f"{name}_indices"] = self.joint_qd_start[joint]
+                resolved_sensor[f"{name}_pos_indices"] = self.joint_q_start[joint]
+            sensor_shared_names = getattr(sensor_class, "SHARED_PARAMS", set())
+            sensor_shared = {k: resolved_sensor[k] for k in sensor_shared_names if k in resolved_sensor}
+            sensor_array_params = {k: v for k, v in resolved_sensor.items() if k not in sensor_shared_names}
+        # --- Resolve transmission kwargs into shared and per-joint params ---
+        transmission_class, transmission_shared, transmission_joint_params = _resolve_transmission(
+            transmission, len(input_dofs)
+        )
+
         from ..actuators.space import _validate_spaces  # noqa: PLC0415
 
         _validate_spaces(
@@ -3742,9 +4136,10 @@ class ModelBuilder:
         )
 
         # --- Build entry key: identifies a group of compatible actuators ---
-        # Groups differ when drive class, input processor types/shared-params,
-        # clamping types/shared-params, drive shared params, or motor
-        # type/shared-params differ.
+        # Groups differ when drive class, command interface type/shared-params,
+        # clamping types/shared-params, drive shared params, motor
+        # type/shared-params, sensor type/shared-params, transmission
+        # type/shared-params or the number of driven joints differ.
         def _make_hashable(v: Any) -> Any:
             if isinstance(v, list):
                 return tuple(v)
@@ -3755,16 +4150,30 @@ class ModelBuilder:
             (cc, tuple(sorted((k, _make_hashable(v)) for k, v in shared.items())))
             for cc, shared in zip(clamping_classes, clamping_shared_list, strict=True)
         )
-        input_processor_key = tuple(
-            (pc, tuple(sorted((k, _make_hashable(v)) for k, v in shared.items())))
-            for pc, shared in zip(input_processor_classes, input_processor_shared_list, strict=True)
+        command_interface_key = (
+            command_interface_class,
+            tuple(sorted((k, _make_hashable(v)) for k, v in command_interface_shared.items())),
         )
         motor_key = (motor_class, tuple(sorted((k, _make_hashable(v)) for k, v in motor_shared.items())))
-        entry_key = (drive_class, input_processor_key, clamping_key, drive_shared_key, motor_key)
+        sensor_key = (sensor_class, tuple(sorted((k, _make_hashable(v)) for k, v in sensor_shared.items())))
+        transmission_key = (
+            transmission_class,
+            tuple(sorted((k, _make_hashable(v)) for k, v in transmission_shared.items())),
+        )
+        entry_key = (
+            drive_class,
+            command_interface_key,
+            clamping_key,
+            drive_shared_key,
+            motor_key,
+            sensor_key,
+            transmission_key,
+            len(input_dofs),
+        )
 
-        entry = self.actuator_entries.setdefault(
+        entry = self._actuator_entries.setdefault(
             entry_key,
-            ModelBuilder.ActuatorEntry(
+            ModelBuilder._ActuatorEntry(
                 drive_class=drive_class,
                 clamping_classes=clamping_classes,
                 clamping_shared_kwargs=clamping_shared_kwargs,
@@ -3773,85 +4182,103 @@ class ModelBuilder:
                 pos_indices=[],
                 drive_args=[],
                 clamping_args=[],
-                input_processor_classes=input_processor_classes,
-                input_processor_shared_kwargs=input_processor_shared_kwargs,
-                input_processor_args=[],
+                command_interface_class=command_interface_class,
+                command_interface_shared_kwargs=command_interface_shared,
                 motor_class=motor_class,
                 motor_shared_kwargs=motor_shared,
+                transmission_class=transmission_class,
+                transmission_shared_kwargs=transmission_shared,
+                sensor_class=sensor_class,
+                sensor_shared_kwargs=sensor_shared,
+                _internal=True,
             ),
         )
 
         actuator = self.actuator_count
         self.actuator_count += 1
-        entry.indices.append(index)
-        entry.pos_indices.append(pos_index if pos_index is not None else index)
+        entry.indices.append(_entry_index(input_dofs))
+        entry.pos_indices.append(_entry_index(input_pos))
         entry.drive_args.append(drive_array_params)
         entry.clamping_args.append(clamping_array_params_list)
-        entry.input_processor_args.append(input_processor_array_params_list)
+        if command_interface_class is not None:
+            entry.command_interface_args.append(command_interface_array_params)
         entry.actuator_indices.append(actuator)
         if motor_class is not None:
             entry.motor_args.append(motor_array_params)
+        if sensor_class is not None:
+            entry.sensor_args.append(sensor_array_params)
+        if transmission_class is not None:
+            entry.transmission_args.append(transmission_joint_params)
         return actuator
 
-    def add_battery(self, battery_class: type[BatteryBase], actuators: Sequence[int], **kwargs: Any) -> None:
-        """Add a battery shared by several actuators of the current world.
+    def add_power_supply(
+        self, power_supply_class: type[PowerSupplyBase], actuators: Sequence[int], **kwargs: Any
+    ) -> None:
+        """Add a power supply shared by several actuators of the current world.
 
-        Multiple calls with the same *battery_class* are accumulated into one
-        :class:`~newton.actuators.BatteryBase` instance during
-        :meth:`finalize <ModelBuilder.finalize>`.  Per-battery parameters,
+        Multiple calls with the same *power_supply_class* are accumulated into one
+        :class:`~newton.actuators.PowerSupplyBase` instance during
+        :meth:`finalize <ModelBuilder.finalize>`.  Per-supply parameters,
         such as the nominal voltage, may differ within the same group.
+        :meth:`finalize <ModelBuilder.finalize>` stacks the parameters of the
+        group with the class's
+        :meth:`~newton.actuators.PowerSupplyBase.stack` class method.
 
         Args:
-            battery_class: Battery class (e.g. :class:`~newton.actuators.BatteryConstantResistance`).
+            power_supply_class: Power supply class (e.g. :class:`~newton.actuators.PowerSupplyDCSource`).
             actuators: Actuator indices returned by :meth:`add_actuator`. At
                 least one is required, and each must belong to the current
-                world and have a motor that draws from a battery (e.g.
-                :class:`~newton.actuators.MotorDC` with ``supply_from_battery=True``).
-            **kwargs: Per-battery parameters (e.g. ``nominal_voltage``, ``resistance``).
+                world and have a motor that draws from a power supply (e.g.
+                :class:`~newton.actuators.MotorDC` with ``use_power_supply=True``).
+            **kwargs: Per-supply parameters (e.g. ``nominal_voltage``, ``resistance``).
 
         Raises:
             ValueError: *actuators* is empty or lists an actuator twice, an
                 actuator does not exist, belongs to another world, does not
-                draw from a battery or already has a battery, or a battery
+                draw from a power supply or already has a power supply, or a power supply
                 parameter is invalid.
         """
-        args = battery_class.resolve_arguments(kwargs)
+        args = power_supply_class.resolve_arguments(kwargs)
         actuators = [int(actuator) for actuator in actuators]
         if not actuators:
-            raise ValueError("add_battery: at least one actuator is required")
+            raise ValueError("add_power_supply: at least one actuator is required")
         if len(set(actuators)) != len(actuators):
-            raise ValueError("add_battery: an actuator is listed more than once")
-        with_battery = self._actuators_with_battery()
+            raise ValueError("add_power_supply: an actuator is listed more than once")
+        with_power_supply = self._actuators_with_power_supply()
         rows = {
             row: (dof, entry.motor_args[i] if entry.motor_args else {})
-            for entry in self.actuator_entries.values()
-            for i, (row, dof) in enumerate(zip(entry.actuator_indices, entry.indices, strict=False))
+            for entry in self._actuator_entries.values()
+            for i, (row, (dof, *_)) in enumerate(
+                zip(entry.actuator_indices, map(_joint_tuple, entry.indices), strict=False)
+            )
         }
         for actuator in actuators:
             if not 0 <= actuator < self.actuator_count:
-                raise ValueError(f"add_battery: actuator {actuator} does not exist")
+                raise ValueError(f"add_power_supply: actuator {actuator} does not exist")
             dof, motor_args = rows.get(actuator, (None, {}))
             if dof is not None:
                 world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
                 if world != self.current_world:
-                    raise ValueError(f"add_battery: actuator {actuator} belongs to world {world}")
-            if not motor_args.get("supply_from_battery"):
+                    raise ValueError(f"add_power_supply: actuator {actuator} belongs to world {world}")
+            if not motor_args.get("use_power_supply"):
                 raise ValueError(
-                    f"add_battery: actuator {actuator} does not draw from a battery; "
-                    "add it with a motor with supply_from_battery=True"
+                    f"add_power_supply: actuator {actuator} does not draw from a power supply; "
+                    "add it with a motor with use_power_supply=True"
                 )
-            if actuator in with_battery:
-                raise ValueError(f"add_battery: actuator {actuator} already draws from a battery")
-        entry = self.battery_entries.setdefault(battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class))
+            if actuator in with_power_supply:
+                raise ValueError(f"add_power_supply: actuator {actuator} already draws from a power supply")
+        entry = self._power_supply_entries.setdefault(
+            power_supply_class, ModelBuilder._PowerSupplyEntry(power_supply_class=power_supply_class)
+        )
         entry.args.append(args)
         entry.actuators.append(actuators)
         entry.world.append(self.current_world)
 
-    def _actuators_with_battery(self) -> set[int]:
-        """Return the actuators that draw from a battery added with :meth:`add_battery`."""
+    def _actuators_with_power_supply(self) -> set[int]:
+        """Return the actuators that draw from a power supply added with :meth:`add_power_supply`."""
         return {
             actuator
-            for entry in self.battery_entries.values()
+            for entry in self._power_supply_entries.values()
             for actuators in entry.actuators
             for actuator in actuators
         }
@@ -3928,6 +4355,23 @@ class ModelBuilder:
                 result[key] = wp.array(values, dtype=wp.float32, device=device, requires_grad=requires_grad)
 
         return result
+
+    @staticmethod
+    def _stack_joint_args_to_array(
+        values: list[list[float]], device: Devicelike, requires_grad: bool
+    ) -> wp.array2d[float]:
+        """Stack one list of per-joint values per actuator into a ``(joints, N)`` float array."""
+        return wp.array(
+            np.asarray(values, dtype=np.float32).T.copy(), dtype=wp.float32, device=device, requires_grad=requires_grad
+        )
+
+    @staticmethod
+    def _build_joint_index_array(indices: list[int | tuple[int, ...]], device: Devicelike) -> wp.array2d[wp.uint32]:
+        """Build a ``(joints, N)`` warp index array from the DOF indices of each actuator."""
+        if _all_int(indices):
+            return wp.array(np.asarray(indices, dtype=np.uint32).reshape(1, -1), device=device)
+        rows = [_joint_tuple(i) for i in indices]
+        return wp.array(np.asarray(rows, dtype=np.uint32).reshape(len(rows), -1).T.copy(), device=device)
 
     @staticmethod
     def _build_index_array(indices: list[int], device: Devicelike) -> wp.array[wp.uint32]:
@@ -4187,6 +4631,12 @@ class ModelBuilder:
             approximating afterwards produces the same shared result but processes
             every replicated shape.
 
+        .. tip::
+            Add global entities (world ``-1``), such as a ground plane, before calling this method, and set attribute
+            values shared by all copies on ``builder``. Adding entities or accessing per-entity attributes afterward
+            converts each attribute it touches to a Python list, which slows down model building. Values that differ
+            between copies must still be set on this builder after replication.
+
         Args:
             builder: The builder to replicate. All entities from this builder will be copied.
             copy_count: The number of copies to add.
@@ -4198,8 +4648,9 @@ class ModelBuilder:
                 copies to the current world context (see :attr:`current_world`) instead. Like
                 :meth:`add_builder`, this then also replaces the current world's gravity, or this
                 builder's gravity outside a world context, with the gravity of ``builder``.
-            xforms: Optional sequence of transforms, one per copy.
-                When provided, its length must equal ``copy_count``.
+            xforms: Optional sequence of transforms, one per copy, each applied as
+                ``xform`` in :meth:`add_builder`. When provided, its length must equal
+                ``copy_count``.
             label_prefixes: Optional prefix prepended to all labels from the source builder,
                 one per copy, applied as :meth:`add_builder` applies its
                 ``label_prefix``. Labels are joined with ``/``. A ``None`` entry leaves that
@@ -4266,6 +4717,61 @@ class ModelBuilder:
             if gc_was_enabled:
                 gc.enable()
 
+    def _copy_shape_filters(self, builder: ModelBuilder, worlds: np.ndarray, starts: np.ndarray) -> None:
+        """Copy source exclusions and filter static shapes against world-joint child shapes across the merge."""
+        template = builder._materialized_filter_template() if builder._shape_collision_filter_pairs else ()
+        shared = len(worlds) > 1 and worlds[0] == worlds[-1]
+        within_batch = shared or builder.world_count > 1
+        with self._raw_array_access(), builder._raw_array_access():
+            src_static = (
+                builder._world_filter_shapes(-1, static=True) if within_batch or self.joint_children.get(-1) else []
+            )
+            src_children = (
+                builder._world_filter_shapes(-1, static=False) if within_batch or self.body_shapes[-1] else []
+            )
+            world = int(worlds[0])
+            static = self._world_filter_shapes(world, static=True) if src_children else []
+            children = self._world_filter_shapes(world, static=False) if src_static else []
+            extra = set()
+            if builder.world_count > 1 and src_static and src_children:
+                shape_world = builder.shape_world
+                # Flattening source worlds makes previously disjoint shapes neighbors. Leave
+                # previously compatible pairs alone: the caller may have removed them.
+                extra = {
+                    (min(a, b), max(a, b))
+                    for a in src_static
+                    if shape_world[a] >= 0
+                    for b in src_children
+                    if shape_world[b] not in (-1, shape_world[a])
+                }
+                if extra:
+                    extra.difference_update((min(a, b), max(a, b)) for a, b in template)
+
+        # Replay the flattening delta as a second block. The original template keeps its
+        # identity across merges; every copy in this batch shares the same delta tuple.
+        templates = tuple(t for t in (template, tuple(sorted(extra))) if t)
+        shared = shared and bool(src_static and src_children)
+        if not (templates or static or children or shared):
+            return
+        pairs = self._shape_collision_filter_pairs
+        for world, start in zip(worlds.tolist(), starts.tolist(), strict=True):
+            for local in templates:
+                if isinstance(pairs, _BuilderShapeCollisionFilterPairs):
+                    pairs.extend_offset(
+                        local, start, world=world if world >= 0 else None, shape_count=builder.shape_count
+                    )
+                else:
+                    pairs.extend((a + start, b + start) for a, b in local)
+            for a in static:
+                for b in src_children:
+                    pairs.append((a, start + b))
+            for a in children:
+                for b in src_static:
+                    pairs.append((a, start + b))
+            if shared:
+                static.extend(start + s for s in src_static)
+                children.extend(start + s for s in src_children)
+
     def _merge_builder_copies(
         self,
         builder: ModelBuilder,
@@ -4320,6 +4826,13 @@ class ModelBuilder:
             t = 2.0 * np.cross(xyz, vectors)
             vectors += np.cross(xyz, t) + w * t
 
+        def rotate_copies(values: np.ndarray) -> None:
+            # Rotate the (..., 3) rows of each rotated copy in place, in float32 like Warp.
+            rows = values.reshape((copy_count, -1, 3))
+            rotated_copies = moved_copies[rotated]
+            rotated_rows = rows[rotated_copies].astype(np.float32, copy=False)
+            rows[rotated_copies] = quat_rotate_rows(moved_xforms[rotated, None, 3:], rotated_rows)
+
         counts = self._builder_merge_counts(builder)
         self._validate_builder_merge(builder, set(counts))
         # Values can change without a schema change, so check them before copying entities.
@@ -4328,6 +4841,9 @@ class ModelBuilder:
                 self._check_merged_world_values(full_key, attr.values)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
+        copy_range = np.arange(copy_count, dtype=np.int64)
+        start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
+        self._copy_shape_filters(builder, worlds, start_arrays["shape"])
 
         array_starts = {}
         if array_backed:
@@ -4365,8 +4881,6 @@ class ModelBuilder:
                 self._set_array_backed_attribute(attr, values, descriptor)
                 array_starts[attr] = len(prefix)
 
-        copy_range = np.arange(copy_count, dtype=np.int64)
-        start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
         muscle_point_base = array_starts.get("muscle_bodies", len(self.muscle_bodies))
         start_arrays["muscle_point"] = muscle_point_base + copy_range * len(builder.muscle_bodies)
 
@@ -4423,18 +4937,38 @@ class ModelBuilder:
             translated = np.where(tiled >= 0, tiled + offsets, tiled)
             dst.extend(translated.tolist())
 
-        self._requested_contact_attributes.update(builder._requested_contact_attributes)
-        self._requested_state_attributes.update(builder._requested_state_attributes)
-
         attribute_specs.pop("particle_q")
         if counts["particle"]:
             self.particle_max_velocity = builder.particle_max_velocity
             particle_q = np.tile(np.asarray(builder.particle_q, dtype=np.float32), (copy_count, 1))
+            if not translations_only:
+                rotate_copies(particle_q)
             particle_q += np.repeat(offsets, counts["particle"], axis=0)
             if "particle_q" in array_starts:
                 self.particle_q[array_starts["particle_q"] :] = particle_q
             else:
                 self.particle_q.extend(particle_q.tolist())
+
+        if not translations_only:
+            # tet_poses stores inverse(Dm), which becomes inverse(Dm) R^T: its rows rotate like vectors.
+            for attr, warp_type in (("particle_qd", wp.vec3f), ("tet_poses", wp.mat33f)):
+                source = getattr(builder, attr)
+                if len(source) == 0:
+                    continue
+                attribute_specs.pop(attr)
+                # Python floats stay float64 so copies that are not rotated keep them exact.
+                packed = join_warp_values(source, warp_type)
+                if packed is None:
+                    packed = np.asarray(source, dtype=np.float64).reshape((-1, *warp_type._shape_))
+                values = np.tile(packed, (copy_count, *(1,) * len(warp_type._shape_)))
+                rotate_copies(values)
+                # Keep the source element shape, e.g. Mat33 rows given as 9 flat floats.
+                values = values.reshape((-1, *np.shape(source[0])))
+                if attr in array_starts:
+                    getattr(self, attr)[array_starts[attr] :] = values
+                else:
+                    descriptor = _describe_array_backed_list(source[0])
+                    getattr(self, attr).extend(_materialize_array_backed_list(values, descriptor))
 
         shape_starts = starts("shape")
         body_starts = starts("body")
@@ -4450,6 +4984,18 @@ class ModelBuilder:
                 transformed = transform_multiply_rows(moved_xforms[:, None], source[None])
                 targets = shape_transform_start + moved_copies[:, None] * counts["shape"] + static_shapes[None]
                 store_transform_rows(self.shape_transform, targets.ravel(), transformed.reshape(-1, 7))
+
+        # Fixed cameras move with their copy, like static shapes.
+        attribute_specs.pop("camera_transform")
+        camera_transform_start = len(self.camera_transform)
+        self.camera_transform.extend(source_list("camera_transform") * copy_count)
+        if counts["camera"] and len(moved_copies):
+            fixed_cameras = np.flatnonzero(np.asarray(builder.camera_body, dtype=np.int64) == -1)
+            if len(fixed_cameras):
+                source = pack_transforms([builder.camera_transform[camera] for camera in fixed_cameras.tolist()])
+                transformed = transform_multiply_rows(moved_xforms[:, None], source[None])
+                targets = camera_transform_start + moved_copies[:, None] * counts["camera"] + fixed_cameras[None]
+                store_transform_rows(self.camera_transform, targets.ravel(), transformed.reshape(-1, 7))
 
         # World guides carry their own frame; body-local guides follow the placed body.
         world_guides = np.flatnonzero(np.asarray(builder.tendon_guide_body, dtype=np.int64) == -1)
@@ -4492,6 +5038,8 @@ class ModelBuilder:
         attribute_specs.pop("joint_X_p")
         attribute_specs.pop("joint_q")
         attribute_specs.pop("joint_qd")
+        attribute_specs.pop("joint_target_q")
+        attribute_specs.pop("joint_target_qd")
         joint_X_p_start = array_starts.get("joint_X_p", int(bases["joint"]))
         if "joint_X_p" not in array_starts:
             self.joint_X_p.extend(source_list("joint_X_p") * copy_count)
@@ -4501,6 +5049,10 @@ class ModelBuilder:
         # (xform conjugated by joint_X_p). Other joint velocities are unchanged.
         joint_qd_source = np.asarray(builder.joint_qd, dtype=np.float32)
         joint_qd = np.tile(joint_qd_source, copy_count)
+        # float64 keeps the targets of joints that are not moved exact.
+        joint_target_q_source = np.asarray(builder.joint_target_q, dtype=np.float64)
+        joint_target_q = np.tile(joint_target_q_source, copy_count)
+        joint_target_qd = np.tile(np.asarray(builder.joint_target_qd, dtype=np.float64), copy_count)
         if counts["joint"] and len(moved_copies):
             joint_types = np.asarray(builder.joint_type, dtype=np.int64)
             joint_parents = np.asarray(builder.joint_parent, dtype=np.int64)
@@ -4524,20 +5076,26 @@ class ModelBuilder:
                 )
                 coord_base = moved_copies[:, None, None] * counts["joint_coord"]
                 joint_q[coord_base + q_index[None]] = transform_multiply_rows(xform_local, xform_prev[None])
+                # Targets are parent-frame poses and twists, like the state.
+                target_prev = joint_target_q_source[q_index].astype(np.float32)
+                joint_target_q[coord_base + q_index[None]] = transform_multiply_rows(xform_local, target_prev[None])
                 if np.any(rotated):
                     qd_targets = moved_copies[rotated, None, None] * len(joint_qd_source) + qd_index[None]
-                    twist = joint_qd[qd_targets].reshape((*qd_targets.shape[:2], 2, 3))
-                    rotate_vectors(xform_local[rotated, :, None, 3:], twist)
-                    joint_qd[qd_targets] = twist.reshape(qd_targets.shape)
+                    for values in (joint_qd, joint_target_qd):
+                        twist = values[qd_targets].reshape((*qd_targets.shape[:2], 2, 3))
+                        rotate_vectors(xform_local[rotated, :, None, 3:], twist)
+                        values[qd_targets] = twist.reshape(qd_targets.shape)
 
-        if "joint_q" in array_starts:
-            self.joint_q[array_starts["joint_q"] :] = joint_q
-        else:
-            self.joint_q.extend(joint_q.tolist())
-        if "joint_qd" in array_starts:
-            self.joint_qd[array_starts["joint_qd"] :] = joint_qd
-        elif len(joint_qd):
-            self.joint_qd.extend(joint_qd.tolist())
+        for attr, values in (
+            ("joint_q", joint_q),
+            ("joint_qd", joint_qd),
+            ("joint_target_q", joint_target_q),
+            ("joint_target_qd", joint_target_qd),
+        ):
+            if attr in array_starts:
+                getattr(self, attr)[array_starts[attr] :] = values
+            elif len(values):
+                getattr(self, attr).extend(values.tolist())
 
         for copy_index, joint_start in enumerate(joint_starts.tolist()):
             body_start = int(body_starts[copy_index])
@@ -4582,22 +5140,6 @@ class ModelBuilder:
                 self.body_qd[array_starts["body_qd"] :] = body_qd
             else:
                 self.body_qd.extend(wp.spatial_vector.from_buffer_copy(row) for row in body_qd)
-
-        source_filter_pairs = builder._shape_collision_filter_pairs
-        if source_filter_pairs:
-            template_pairs = builder._materialized_filter_template()
-            for world, shape_start in zip(worlds.tolist(), shape_starts.tolist(), strict=True):
-                if isinstance(self._shape_collision_filter_pairs, _BuilderShapeCollisionFilterPairs):
-                    self._shape_collision_filter_pairs.extend_offset(
-                        template_pairs,
-                        shape_start,
-                        world=world if world >= 0 else None,
-                        shape_count=builder.shape_count,
-                    )
-                else:
-                    self._shape_collision_filter_pairs.extend(
-                        (shape_a + shape_start, shape_b + shape_start) for shape_a, shape_b in template_pairs
-                    )
 
         for attr, spec in attribute_specs.items():
             if spec.compaction_policy in {"world_start", "passthrough"}:
@@ -4656,17 +5198,17 @@ class ModelBuilder:
         self.joint_constraint_count += copy_count * counts["joint_constraint"]
 
         custom_attributes = self._prepare_builder_custom_attributes(builder)
-        has_actuators = bool(builder.actuator_entries)
-        has_batteries = bool(builder.battery_entries)
-        # Transformers can observe actuators and batteries merged by earlier copies.
-        needs_ordered_merge = (has_actuators or has_batteries) and any(
+        has_actuators = bool(builder._actuator_entries)
+        has_power_supplies = bool(builder._power_supply_entries)
+        # Transformers can observe actuators and power supplies merged by earlier copies.
+        needs_ordered_merge = (has_actuators or has_power_supplies) and any(
             attr.values and attr.reference_value_transformer is not None for attr in custom_attributes.values()
         )
         if copy_count > 1 and not needs_ordered_merge:
             self._merge_builder_custom_attributes_copies(
                 builder, counts, starts, worlds, label_prefixes, custom_attributes
             )
-            if has_actuators or has_batteries:
+            if has_actuators or has_power_supplies:
                 actuator_starts = starts("actuator").tolist()
                 joint_dof_starts_list = joint_dof_starts.tolist()
                 joint_coord_starts_list = joint_coord_starts.tolist()
@@ -4679,8 +5221,8 @@ class ModelBuilder:
                             joint_coord_starts_list[copy_index],
                             act_offset,
                         )
-                    if has_batteries:
-                        self._merge_builder_batteries(builder, act_offset, world)
+                    if has_power_supplies:
+                        self._merge_builder_power_supplies(builder, act_offset, world)
         else:
             kinds = tuple(counts)
             offset_rows = np.stack([starts(kind) for kind in kinds], axis=1).tolist()
@@ -4696,9 +5238,62 @@ class ModelBuilder:
                         int(joint_coord_starts[copy_index]),
                         entity_offsets["actuator"],
                     )
-                if has_batteries:
-                    self._merge_builder_batteries(builder, entity_offsets["actuator"], world)
+                if has_power_supplies:
+                    self._merge_builder_power_supplies(builder, entity_offsets["actuator"], world)
         self.actuator_count += copy_count * counts["actuator"]
+
+        self._placement_filled_attribute_keys |= builder._placement_filled_attribute_keys
+        eq_count = builder._equality_constraint_count
+        if eq_count and len(moved_copies):
+            eq_base = self._equality_constraint_count - copy_count * eq_count
+            self._transform_world_equalities(builder, eq_base + moved_copies * eq_count, moved_xforms)
+
+    def _transform_world_equalities(self, builder: ModelBuilder, starts: np.ndarray, xforms: np.ndarray) -> None:
+        """Place the world-side equality frames of the copies of ``builder`` whose rows begin at ``starts``."""
+        # Import locally to avoid a cycle while the public simulation package initializes.
+        from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
+        from ..solvers.mujoco.equality import MJC_OBJ_BODY, MJC_OBJ_UNKNOWN  # noqa: PLC0415
+
+        def source(name: str) -> list:
+            return builder._eq_list(f"equality_constraint_{name}")
+
+        def destination(name: str, targets: np.ndarray) -> list:
+            attr = self._eq_attr(f"equality_constraint_{name}")
+            if attr.values is None:
+                attr.values = []
+            if targets.max() >= len(attr.values):
+                # Rows past the authored column get values, so one added later without this frame is no missed row.
+                attr.values.extend([None] * (self._equality_constraint_count - len(attr.values)))
+                self._placement_filled_attribute_keys.add(attr.key)
+            return attr.values
+
+        # Rows are selected once in the source; arrays below are shaped (moved copy, row, ...).
+        kind, body1, body2 = (np.asarray(source(name)) for name in ("type", "body1", "body2"))
+        on_bodies = np.isin(source("objtype"), (MJC_OBJ_UNKNOWN, MJC_OBJ_BODY))
+        weld = on_bodies & (kind == EqType.WELD)
+        world_first = np.flatnonzero(weld & (body1 < 0))
+        world_second = np.flatnonzero(weld & (body1 >= 0) & (body2 < 0))
+        anchored = np.concatenate((np.flatnonzero(on_bodies & (kind == EqType.CONNECT) & (body1 < 0)), world_second))
+
+        if len(anchored):
+            anchors = source("anchor")
+            points = pack_warp_values([anchors[row] for row in anchored.tolist()], wp.vec3)
+            points = quat_rotate_rows(xforms[:, None, 3:], points[None]) + xforms[:, None, :3]
+            targets = starts[:, None] + anchored[None]
+            values = destination("anchor", targets)
+            for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
+                values[target] = wp.vec3.from_buffer_copy(point)
+        welded = np.concatenate((world_first, world_second))
+        if len(welded):
+            relposes = source("relpose")
+            poses = pack_transforms([relposes[row] for row in welded.tolist()])
+            first = transform_multiply_rows(xforms[:, None], poses[None, : len(world_first)])
+            # Match collapse_fixed_joints: body2's anchor moves, but relpose.p stays in body1.
+            second = np.tile(poses[len(world_first) :], (len(xforms), 1, 1))
+            second[..., 3:] = quat_multiply_rows(second[..., 3:], transform_inverse_rows(xforms)[:, None, 3:])
+            targets = starts[:, None] + welded[None]
+            placed = np.concatenate((first, second), axis=1)
+            store_transform_rows(destination("relpose", targets), targets.ravel(), placed.reshape(-1, 7))
 
     def _model_value_key(self, attribute: CustomAttribute) -> int:
         """Return the value key of a ``ONCE`` or ``WORLD`` attribute in the current world context.
@@ -4735,8 +5330,6 @@ class ModelBuilder:
             count = getattr(builder, count_attr, None)
             if count is not None:
                 counts[key] = count
-            elif frequency == Model.AttributeFrequency.CONSTRAINT_MIMIC:
-                counts[key] = len(builder.constraint_mimic_joint0)
             elif key in cls._BUILDER_GROUP_REFERENCES:
                 counts[key] = len(getattr(builder, f"{key}_label"))
         return counts
@@ -4854,6 +5447,7 @@ class ModelBuilder:
             if merged is not None:
                 if not self._custom_attribute_specs_match(merged, attr):
                     raise ValueError(f"Custom attribute '{full_key}' already exists with incompatible spec")
+                self._adopt_custom_attribute_notify_flags(merged, attr)
                 if not self._custom_attribute_defaults_match(merged.default, attr.default):
                     raise ValueError(
                         f"Custom attribute '{full_key}' default mismatch when merging builders: "
@@ -5074,6 +5668,14 @@ class ModelBuilder:
         self._volume_tet_start.append(tet_range[0])
         self._volume_tet_end.append(tet_range[1])
 
+    def _record_point_set_deformable_object(self, label: str | None, particle_range: tuple[int, int]) -> None:
+        """Register a point set as an addressable, world-tagged deformable object."""
+        label = label or f"point_set_{len(self.point_set_label)}"
+        self.point_set_label.append(label)
+        self.point_set_world.append(self.current_world)
+        self._point_set_particle_start.append(particle_range[0])
+        self._point_set_particle_end.append(particle_range[1])
+
     # region importers
     def add_urdf(
         self,
@@ -5259,6 +5861,7 @@ class ModelBuilder:
         bodies_follow_joint_ordering: bool = True,
         skip_mesh_approximation: bool = False,
         load_sites: bool = True,
+        load_cameras: bool = True,
         load_visual_shapes: bool = True,
         load_static_visual_shapes: bool = True,
         hide_collision_shapes: bool = False,
@@ -5270,6 +5873,7 @@ class ModelBuilder:
         convert_mjc_equality_constraints: bool = True,
         override_root_xform: bool = False,
         legacy_margin_gap: bool = False,
+        legacy_ignore_paths: bool = False,
         return_deformable_results: bool = False,
         allow_unsafe_torch_checkpoints: bool = False,
     ) -> dict[str, Any]:
@@ -5360,17 +5964,29 @@ class ModelBuilder:
             only_load_enabled_joints: If True, only joints which do not have `physics:jointEnabled` set to False are loaded.
             joint_drive_gains_scaling: The default scaling of the PD control gains (stiffness and damping), if not set in the PhysicsScene with as "newton:joint_drive_gains_scaling".
             verbose: If True, log additional information about the parsed USD file. Default is False.
-            ignore_paths: A list of regular expressions matching prim paths to ignore.
+            ignore_paths: A list of regular expressions matched against the start of each prim path (:func:`re.match`).
+                Rigid bodies and joints are imported as if the matching prims were not on the stage. A joint to an
+                ignored body is dropped, and bodies that lose their connection to the rest of an articulation stay
+                in the model with their own base joint, chosen by ``floating`` and ``base_joint`` as for any body
+                without a joint. Add their paths to ``ignore_paths`` to drop them as well.
             collapse_fixed_joints: If True, fixed joints are removed and the respective bodies are merged. Only considered if not set on the PhysicsScene as "newton:collapse_fixed_joints".
             enable_self_collisions: Default for whether self-collisions are enabled for all shapes within an articulation. Resolved via the schema resolver from ``newton:selfCollisionEnabled`` (NewtonArticulationRootAPI) or ``physxArticulation:enabledSelfCollisions`` on the articulation root, or on the cable ``BasisCurves`` prim for cable-owned articulations; if neither is authored, this value takes precedence.
             apply_up_axis_from_stage: If True, the up axis of the stage will be used to set :attr:`newton.ModelBuilder.up_axis`. Otherwise, the stage will be rotated such that its up axis aligns with the builder's up axis. Default is False.
             root_path: The USD path to import, defaults to "/". Bound physics materials
                 outside this subtree are resolved without importing unrelated bodies
                 or shapes.
-            joint_ordering: The ordering of the joints in the simulation. Can be either "bfs" or "dfs" for breadth-first or depth-first search, or ``None`` to keep joints in the order in which they appear in the USD. Default is "dfs".
+            joint_ordering: The ordering of the joints in the simulation. Can be either "bfs" or "dfs" for breadth-first or depth-first search, or ``None`` to keep joints in the order in which they appear in the USD; an articulation that is split into several parts lists its joints part by part, the part attached to the world first. Default is "dfs".
             bodies_follow_joint_ordering: If True, the bodies are added to the builder in the same order as the joints (parent then child body). Otherwise, bodies are added in the order they appear in the USD. Default is True.
             skip_mesh_approximation: If True, mesh approximation is skipped. Otherwise, meshes are approximated according to the ``physics:approximation`` attribute defined on the UsdPhysicsMeshCollisionAPI (if it is defined), using the settings from :attr:`~newton.ModelBuilder.default_mesh_approximation_cfg`. Default is False.
             load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
+            load_cameras: If True, perspective ``UsdGeom.Camera`` prims are added as model cameras
+                (see :meth:`~newton.ModelBuilder.add_camera`), attached to their nearest imported rigid-body
+                ancestor or fixed in the world. A camera rendered by one ``UsdRender.Product`` has its aperture
+                conformed to the product's image format and takes its pixel aspect ratio (the resolution
+                itself stays with the sensor); a camera rendered by several products with different image
+                formats keeps its authored aperture with square pixels. An unauthored ``clippingRange`` uses the USD fallback of ``(1, 1000000)`` scene
+                units, a 1 m near plane in meter-scale stages. Orthographic cameras are skipped and logged.
+                Default is True.
             load_visual_shapes: If True, non-physics visual geometry is loaded. If False, visual-only shapes are ignored (sites are still controlled by ``load_sites``). Default is True.
                 Also imports experimental deformable visual meshes; see :ref:`usd-deformable-visual-import`.
             load_static_visual_shapes: If True, supported visual-only geometry outside
@@ -5384,12 +6000,12 @@ class ModelBuilder:
                 ``hide_collision_shapes=True`` still suppresses the VISIBLE flag for
                 colliders on bodies with visual-only geometry. Default is False.
             parse_mujoco_options: Whether MuJoCo solver options from the PhysicsScene should be parsed. If False, solver options are not loaded and custom attributes retain their default values; the scene's ``mjc:flag:filterparent``, which sets ``collision_filter_parent`` on imported joints that do not author ``physics:collisionEnabled``, is then ignored as well. Default is True.
-            convert_mjc_equality_constraints: Whether MuJoCo equality schemas should be converted to Newton loop
-                joints or mimic constraints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld
-                becomes a FIXED loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds
-                and MuJoCo welds" in the articulation docs). If False, equality constraints are preserved in the
+            convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
+                Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
+                loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
+                welds" in the articulation docs). If False, they are preserved only in the
                 ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-                ``model.mujoco.equality_constraint_*``.
+                ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
             mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
             schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
                 Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -5414,6 +6030,19 @@ class ModelBuilder:
                 where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
                 Use for USD files authored against MuJoCo <= 3.8. Defaults to
                 False (identity translation matching MuJoCo 3.9 semantics).
+            legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
+                articulation is handled as in earlier releases: a joint to a body ignored by
+                a path without ``.*`` is attached to the world instead of being dropped, and with
+                ``bodies_follow_joint_ordering=True`` a body left without joints is not imported when its
+                articulation keeps other joints. With ``bodies_follow_joint_ordering=False`` such a body is
+                imported in an articulation labeled like the articulation root, without the root's custom
+                attributes, instead of one labeled with the body path. Defaults to False.
+
+                .. deprecated:: 1.9
+                    Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Add the bodies
+                    that should be dropped to ``ignore_paths``, and use ``floating=False`` or ``base_joint`` to
+                    attach the remaining bodies to the world.
+
             return_deformable_results: If True, include the experimental deformable entries in the
                 returned mapping (``path_cable_map`` / ``path_cloth_map`` / ``path_soft_map`` / ``path_deformable_visual_map`` /
                 ``path_attachment_map`` and the matching ``path_*_attrs``). Off by default, so the
@@ -5502,6 +6131,8 @@ class ModelBuilder:
                   - Mapping from prim path (str) of the UsdGeom to the respective shape index in :class:`~newton.ModelBuilder`
                 * - ``"path_shape_scale"``
                   - Mapping from prim path (str) of the UsdGeom to its respective 3D world scale
+                * - ``"path_camera_map"``
+                  - Mapping from prim path (str) of an imported ``UsdGeom.Camera`` to the respective camera index in :class:`~newton.ModelBuilder`
                 * - ``"path_particle_map"``
                   - Mapping from an imported particle-simulation ``UsdGeom.Points`` prim path to its half-open ``(particle_start, particle_end)`` builder range
                 * - ``"path_cable_map"``
@@ -5569,6 +6200,7 @@ class ModelBuilder:
             bodies_follow_joint_ordering=bodies_follow_joint_ordering,
             skip_mesh_approximation=skip_mesh_approximation,
             load_sites=load_sites,
+            load_cameras=load_cameras,
             load_visual_shapes=load_visual_shapes,
             load_static_visual_shapes=load_static_visual_shapes,
             hide_collision_shapes=hide_collision_shapes,
@@ -5580,6 +6212,7 @@ class ModelBuilder:
             convert_mjc_equality_constraints=convert_mjc_equality_constraints,
             override_root_xform=override_root_xform,
             legacy_margin_gap=legacy_margin_gap,
+            legacy_ignore_paths=legacy_ignore_paths,
             return_deformable_results=return_deformable_results,
             allow_unsafe_torch_checkpoints=allow_unsafe_torch_checkpoints,
         )
@@ -5598,6 +6231,7 @@ class ModelBuilder:
         parse_visuals_as_colliders: bool = False,
         parse_meshes: bool = True,
         parse_sites: bool = True,
+        parse_cameras: bool = True,
         parse_visuals: bool = True,
         parse_mujoco_options: bool = True,
         up_axis: AxisType = Axis.Z,
@@ -5636,6 +6270,9 @@ class ModelBuilder:
         mesh-file appearance and primitive palette colors are retained for compatibility.
         Other PBR texture layers are not imported.
 
+        A body's hinge and slide joints are merged into one Newton joint. See the
+        :ref:`limitations of merged MJCF joints <mjcf-merged-joints>` for anchor selection, warnings, and deprecations.
+
         Args:
             source: The filename of the MuJoCo file to parse, or the MJCF XML string content.
             xform: The transform to apply to the imported mechanism.
@@ -5652,7 +6289,8 @@ class ModelBuilder:
                 - ``None`` (default): Uses format-specific default (honors ``<freejoint>`` tags in MJCF,
                   otherwise creates a FIXED joint).
                 - ``True``: Creates a FREE joint with 6 DOF (3 translation + 3 rotation). Only valid when
-                  ``parent_body == -1`` since FREE joints must connect to world frame.
+                  ``parent_body == -1`` since FREE joints must connect to world frame. A root that already
+                  has an MJCF free joint keeps that joint's parameters.
                 - ``False``: Creates a FIXED joint (0 DOF).
 
                 Cannot be specified together with ``base_joint``.
@@ -5719,11 +6357,16 @@ class ModelBuilder:
             parse_visuals_as_colliders: If True, the geometry defined under the `visual_classes` tags is used for collision handling instead of the `collider_classes` geometries.
             parse_meshes: Whether geometries of type `"mesh"` should be parsed. If False, geometries of type `"mesh"` are ignored.
             parse_sites: Whether sites (non-colliding reference points) should be parsed. If False, sites are ignored.
+            parse_cameras: Whether ``<camera>`` elements should be added as model cameras (see
+                :meth:`~newton.ModelBuilder.add_camera`). Tracking cameras (``track``, ``trackcom``,
+                ``targetbody``, ``targetbodycom``) are imported as fixed mounts on their body, which match
+                MuJoCo only at the initial pose, and are logged at debug level. Orthographic cameras are
+                skipped and logged. Default is True.
             parse_visuals: Whether visual geometries (non-collision shapes) should be loaded. If False, visual shapes are not loaded (different from `hide_visuals` which loads but hides them). Default is True.
             parse_mujoco_options: Whether solver options from the MJCF `<option>` tag should be parsed. If False, solver options are not loaded and custom attributes retain their default values; the ``gravity`` and ``filterparent`` flags, which change the Newton model rather than a solver option, are then ignored as well. Default is True.
             up_axis: The up axis of the MuJoCo scene. The default is Z up.
-            ignore_names: A list of regular expressions. Bodies and joints with a name matching one of the regular expressions will be ignored.
-            ignore_classes: A list of regular expressions. Bodies and joints with a class matching one of the regular expressions will be ignored.
+            ignore_names: A list of regular expressions. Geoms and sites with a name matching one of the regular expressions will be ignored.
+            ignore_classes: A list of regular expressions. Geoms and sites with a ``class`` matching one of the regular expressions will be ignored, as will bodies with a matching ``childclass`` and everything nested in them.
             visual_classes: A list of regular expressions. Visual geometries with a class matching one of the regular expressions will be parsed.
             collider_classes: A list of regular expressions. Collision geometries with a class matching one of the regular expressions will be parsed.
             no_class_as_colliders: If True, geometries without a class are parsed as collision geometries. If False, geometries without a class are parsed as visual geometries.
@@ -5738,14 +6381,12 @@ class ModelBuilder:
             collapse_massless_fixed_root: If True, collapse only the massless fixed-joint chain below an imported free root body. Ignored when ``collapse_fixed_joints`` is True.
             verbose: If True, log additional information about parsing the MJCF.
             skip_equality_constraints: Whether <equality> tags should be parsed. If True, equality constraints are ignored.
-            convert_mjc_equality_constraints: Whether MuJoCo equality constraints should be converted to Newton loop
-                joints or mimic constraints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld
-                becomes a FIXED loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds
-                and MuJoCo welds" in the articulation docs). If False, equality constraints are preserved in the
+            convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality constraints should be converted to
+                Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
+                loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
+                welds" in the articulation docs). If False, they are preserved only in the
                 ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-                ``model.mujoco.equality_constraint_*``. Joint equalities that omit ``joint2`` or target a multi-DoF
-                joint (such as joints sharing a body) are preserved this way even when True, with a
-                :class:`~newton.NewtonWarning`; only SolverMuJoCo enforces them.
+                ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
             convert_3d_hinge_to_ball_joints: If True, series of three hinge joints are converted to a single ball joint.
                 Nonzero scalar spring rest coordinates cannot be preserved by this conversion; it warns and uses
                 an identity rest orientation. Default is False.
@@ -5790,6 +6431,7 @@ class ModelBuilder:
             parse_visuals_as_colliders=parse_visuals_as_colliders,
             parse_meshes=parse_meshes,
             parse_sites=parse_sites,
+            parse_cameras=parse_cameras,
             parse_visuals=parse_visuals,
             parse_mujoco_options=parse_mujoco_options,
             up_axis=up_axis,
@@ -5923,8 +6565,8 @@ class ModelBuilder:
 
         Args:
             builder: The builder containing entities to add as a new world.
-            xform: Optional transform to apply to all root bodies
-                in the builder. Useful for spacing out worlds visually.
+            xform: Optional transform that places the world, applied as in
+                :meth:`add_builder`. Useful for spacing out worlds visually.
             label_prefix: Optional prefix prepended to all entity labels
                 from the source builder. Useful for distinguishing multiple instances
                 of the same model (e.g., ``"left_arm"`` vs ``"right_arm"``).
@@ -6421,8 +7063,6 @@ class ModelBuilder:
 
                     if target_kind == 1:
                         return target + entity_offsets["joint"]
-                    if target_kind == 2:
-                        return target + entity_offsets["constraint_mimic"]
                     return value
 
                 def transform_value(
@@ -6591,10 +7231,10 @@ class ModelBuilder:
         for key, finalizer in builder._custom_attribute_model_finalizers.items():
             self._add_custom_attribute_model_finalizer(key, finalizer)
 
-    def _merge_builder_batteries(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
-        for battery_class, sub_entry in builder.battery_entries.items():
-            entry = self.battery_entries.setdefault(
-                battery_class, ModelBuilder.BatteryEntry(battery_class=battery_class)
+    def _merge_builder_power_supplies(self, builder: ModelBuilder, actuator_offset: int, world: int) -> None:
+        for power_supply_class, sub_entry in builder._power_supply_entries.items():
+            entry = self._power_supply_entries.setdefault(
+                power_supply_class, ModelBuilder._PowerSupplyEntry(power_supply_class=power_supply_class)
             )
             entry.args.extend(sub_entry.args)
             entry.actuators.extend([idx + actuator_offset for idx in actuators] for actuators in sub_entry.actuators)
@@ -6607,10 +7247,10 @@ class ModelBuilder:
         joint_coord_offset: int,
         actuator_offset: int,
     ) -> None:
-        for entry_key, sub_entry in builder.actuator_entries.items():
-            entry = self.actuator_entries.setdefault(
+        for entry_key, sub_entry in builder._actuator_entries.items():
+            entry = self._actuator_entries.setdefault(
                 entry_key,
-                ModelBuilder.ActuatorEntry(
+                ModelBuilder._ActuatorEntry(
                     drive_class=sub_entry.drive_class,
                     clamping_classes=sub_entry.clamping_classes,
                     clamping_shared_kwargs=sub_entry.clamping_shared_kwargs,
@@ -6619,28 +7259,36 @@ class ModelBuilder:
                     pos_indices=[],
                     drive_args=[],
                     clamping_args=[],
-                    input_processor_classes=sub_entry.input_processor_classes,
-                    input_processor_shared_kwargs=sub_entry.input_processor_shared_kwargs,
-                    input_processor_args=[],
+                    command_interface_class=sub_entry.command_interface_class,
+                    command_interface_shared_kwargs=sub_entry.command_interface_shared_kwargs,
                     motor_class=sub_entry.motor_class,
                     motor_shared_kwargs=sub_entry.motor_shared_kwargs,
+                    transmission_class=sub_entry.transmission_class,
+                    transmission_shared_kwargs=sub_entry.transmission_shared_kwargs,
+                    sensor_class=sub_entry.sensor_class,
+                    sensor_shared_kwargs=sub_entry.sensor_shared_kwargs,
+                    _internal=True,
                 ),
             )
-            entry.indices.extend(idx + joint_dof_offset for idx in sub_entry.indices)
+            for name, values, count, kind in (
+                ("index", sub_entry.indices, builder.joint_dof_count, "DOFs"),
+                ("pos_index", sub_entry.pos_indices, builder.joint_coord_count, "joint coordinates"),
+            ):
+                _check_actuator_index_range(name, values, count, kind, sub_entry.actuator_indices)
+            entry.indices.extend(_offset_entry_indices(sub_entry.indices, joint_dof_offset))
             entry.actuator_indices.extend(idx + actuator_offset for idx in sub_entry.actuator_indices)
-            entry.pos_indices.extend(idx + joint_coord_offset for idx in sub_entry.pos_indices)
+            entry.pos_indices.extend(_offset_entry_indices(sub_entry.pos_indices, joint_coord_offset))
             entry.drive_args.extend(sub_entry.drive_args)
             entry.clamping_args.extend(sub_entry.clamping_args)
             entry.motor_args.extend(sub_entry.motor_args)
-            for per_actuator in sub_entry.input_processor_args:
-                offset_args = []
-                for proc_class, sub_args in zip(sub_entry.input_processor_classes, per_actuator, strict=True):
-                    proc_args = dict(sub_args)
-                    for name in proc_class.JOINT_PARAMS:
-                        proc_args[f"{name}_indices"] += joint_dof_offset
-                        proc_args[f"{name}_pos_indices"] += joint_coord_offset
-                    offset_args.append(proc_args)
-                entry.input_processor_args.append(offset_args)
+            entry.transmission_args.extend(sub_entry.transmission_args)
+            entry.command_interface_args.extend(dict(sub_args) for sub_args in sub_entry.command_interface_args)
+            for sub_args in sub_entry.sensor_args:
+                sensor_args = dict(sub_args)
+                for name in sub_entry.sensor_class.JOINT_PARAMS:
+                    sensor_args[f"{name}_indices"] += joint_dof_offset
+                    sensor_args[f"{name}_pos_indices"] += joint_coord_offset
+                entry.sensor_args.append(sensor_args)
 
     def add_builder(
         self,
@@ -6687,7 +7335,13 @@ class ModelBuilder:
 
         Args:
             builder: The model builder to copy data from.
-            xform: Optional offset transform applied to root bodies.
+            xform: Optional transform that places the copy. It moves the root bodies and
+                root joint frames, static shapes, particles, tetrahedral rest poses, and
+                free-root joint state and targets, and rotates their world-frame velocities.
+                It also moves the world-side ``mujoco:equality_constraint_anchor`` and
+                ``mujoco:equality_constraint_relpose`` frames of ``CONNECT`` and ``WELD``
+                equality constraints between a body and the world. Other world-frame data,
+                such as other custom attributes, is copied unchanged.
             label_prefix: Optional prefix prepended to all entity labels
                 from the source builder. Labels are joined with ``/``
                 (e.g., ``"left/panda/base_link"``).
@@ -6901,8 +7555,9 @@ class ModelBuilder:
 
         A row takes everything authored on the variant shape it holds: geometry, flags, color,
         opacity, materials, and model-assigned shape custom attributes. It keeps its label, world,
-        collision group, and filter pairs, so the i-th colliders of all variants must share a
-        collision group. An
+        collision group, friction mode, and filter pairs, so the i-th colliders of all variants must
+        share a collision group and a :attr:`~ShapeConfig.friction_mode`, as must shapes that
+        collide with particles only. An
         empty row has its collision and visibility flags cleared, so it neither collides nor
         renders. Variant shapes are expressed in the variant body's frame, which maps onto
         ``body``'s frame; the variant body's pose, joints, and other entities are ignored, as are
@@ -6928,7 +7583,7 @@ class ModelBuilder:
         Raises:
             IndexError: If ``body`` or ``initial`` is out of range.
             ValueError: If ``body`` already has variants, ``labels`` does not match ``variants``,
-                colliders held by the same row have different collision groups, a shape custom
+                colliders held by the same row have different collision groups or friction modes, a shape custom
                 attribute is declared differently than here or in another variant, shapes of a later
                 world or trailing global shapes were added after ``body``'s world, or a variant
                 builder is this builder, declares variants itself, uses a different up axis, does
@@ -6964,20 +7619,25 @@ class ModelBuilder:
             _validate_variant_builder(self, variant)
         variant_set = _snapshot_variants(variants, labels, self._shape_row_attributes())
         rows = _plan_variant_rows(variant_set, initial, self.body_label[body])
-        declarations = dict(self.custom_attributes)
+        # Merge the declarations into copies, so the variants' own declarations keep their notify flags.
+        declarations: dict[str, ModelBuilder.CustomAttribute] = {}
         for row in rows:
             for candidate in row.candidates:
                 for key, declaration, _ in candidate.custom:
-                    if not self._custom_attribute_specs_match(declarations.setdefault(key, declaration), declaration):
+                    merged = declarations.get(key)
+                    if merged is None:
+                        merged = declarations[key] = copy.copy(self.custom_attributes.get(key, declaration))
+                    if not self._custom_attribute_specs_match(merged, declaration):
                         raise ValueError(
                             f"Variant shape custom attribute '{key}' is declared differently than in this "
                             "builder or another variant."
                         )
+                    if merged.notify_flags is None:
+                        merged.notify_flags = declaration.notify_flags
         # Declare every variant's attributes now, so later declarations are checked against them and
-        # finalize() declares nothing.
-        for key, declaration in declarations.items():
-            if key not in self.custom_attributes:
-                self.add_custom_attribute(declaration)
+        # finalize() declares nothing. This also adopts flags for attributes declared without them.
+        for declaration in declarations.values():
+            self.add_custom_attribute(declaration)
 
         # A row's builder flags are the union over the shapes it can hold, which all have the row's
         # role, so contact pairs and joint filters include every one of them.
@@ -6988,6 +7648,7 @@ class ModelBuilder:
             for candidate in row.candidates:
                 flags |= int(candidate.values["shape_flags"])
             self.shape_flags[shape] = flags
+            self.shape_material_friction_mode[shape] = row.friction_mode
             self.body_shapes[body].append(shape)
             if flags & ShapeFlags.COLLIDE_SHAPES:
                 self._add_joint_collision_filter_pairs(shape, body)
@@ -7307,8 +7968,9 @@ class ModelBuilder:
             for child_shape in self.body_shapes[child]:
                 if not self._shape_filters_parent(child_shape):
                     continue
+                world = self.shape_world[child_shape] if parent == -1 else -1
                 for parent_shape in self.body_shapes[parent]:
-                    if not self._shape_filters_parent(parent_shape):
+                    if not self._shape_filters_parent(parent_shape, world):
                         continue
                     self.add_shape_collision_filter_pair(parent_shape, child_shape)
 
@@ -7784,7 +8446,9 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance joints are currently only supported in :class:`newton.solvers.SolverXPBD`.
+        .. note:: Distance limits are currently enforced only by :class:`newton.solvers.SolverXPBD` and,
+            on a joint that roots its articulation with ``enable_joint_limits=True``,
+            :class:`newton.solvers.SolverSteel`.
 
         """
 
@@ -8381,8 +9045,8 @@ class ModelBuilder:
 
         Raises:
             ValueError: If an index is invalid, either joint type is unsupported,
-                the joint dimensions differ, the
-                joints belong to different worlds or articulations, the
+                a D6 joint has more than three angular axes, the joint dimensions
+                differ, the joints belong to different worlds or articulations, the
                 coefficients are not finite, or the relationship creates a mimic
                 chain.
         """
@@ -8409,6 +9073,15 @@ class ModelBuilder:
                 f"Mimic followers and references only support {supported_types} joints. "
                 f"Follower joint {joint} has type {self.joint_type[joint].name}; "
                 f"reference joint {reference_joint} has type {self.joint_type[reference_joint].name}."
+            )
+
+        follower_angular_count = self.joint_dof_dim[joint][1]
+        reference_angular_count = self.joint_dof_dim[reference_joint][1]
+        if max(follower_angular_count, reference_angular_count) > 3:
+            raise ValueError(
+                "Mimic D6 joints support at most 3 angular axes; "
+                f"follower joint {joint} has {follower_angular_count}, "
+                f"reference joint {reference_joint} has {reference_angular_count}."
             )
 
         follower_dimensions = self.joint_type[joint].dof_count(sum(self.joint_dof_dim[joint]))
@@ -8455,78 +9128,6 @@ class ModelBuilder:
 
         self.joint_mimic_joint[joint] = reference_joint
         self.joint_mimic_coeffs[joint] = (offset, multiplier)
-
-    def add_constraint_mimic(
-        self,
-        joint0: int,
-        joint1: int,
-        coef0: float = 0.0,
-        coef1: float = 1.0,
-        enabled: bool = True,
-        label: str | None = None,
-        custom_attributes: dict[str, Any] | None = None,
-    ) -> int:
-        """Adds a mimic constraint to the model.
-
-        .. deprecated:: 1.7
-            Use :meth:`set_joint_mimic` for joints with matching dimensions.
-            Mimic metadata is now stored per joint rather than as a separate
-            constraint.
-
-        A mimic constraint enforces that ``joint0 = coef0 + coef1 * joint1``,
-        following URDF mimic joint semantics. Both scalar (prismatic, revolute) and
-        multi-DOF joints are supported. For multi-DOF joints, the mimic behavior is
-        applied equally to all degrees of freedom.
-
-        Args:
-            joint0: Index of the follower joint (the one being constrained)
-            joint1: Index of the leader joint (the one being mimicked)
-            coef0: Offset added after scaling
-            coef1: Scale factor applied to joint1's position/angle
-            enabled: Whether constraint is active
-            label: Optional constraint label
-            custom_attributes: Custom attributes to set on the constraint
-
-        Returns:
-            Constraint index
-        """
-        warnings.warn(
-            "ModelBuilder.add_constraint_mimic() is deprecated in Newton 1.7; "
-            "use set_joint_mimic() for joints with matching dimensions instead.",
-            NewtonDeprecationWarning,
-            stacklevel=_external_warning_stacklevel(),
-        )
-        joint_count = self.joint_count
-        if joint0 < 0 or joint0 >= joint_count:
-            raise ValueError(f"Invalid follower joint index {joint0}; expected 0..{joint_count - 1}")
-        if joint1 < 0 or joint1 >= joint_count:
-            raise ValueError(f"Invalid leader joint index {joint1}; expected 0..{joint_count - 1}")
-        if self.joint_world[joint0] != self.current_world or self.joint_world[joint1] != self.current_world:
-            raise ValueError(
-                "Mimic constraint joints must belong to the current world. "
-                f"joint0_world={self.joint_world[joint0]}, joint1_world={self.joint_world[joint1]}, "
-                f"current_world={self.current_world}."
-            )
-
-        self.constraint_mimic_joint0.append(joint0)
-        self.constraint_mimic_joint1.append(joint1)
-        self.constraint_mimic_coef0.append(coef0)
-        self.constraint_mimic_coef1.append(coef1)
-        self.constraint_mimic_enabled.append(enabled)
-        self.constraint_mimic_label.append(label or "")
-        self.constraint_mimic_world.append(self.current_world)
-
-        constraint_idx = len(self.constraint_mimic_joint0) - 1
-
-        # Process custom attributes
-        if custom_attributes:
-            self._process_custom_attributes(
-                entity_index=constraint_idx,
-                custom_attrs=custom_attributes,
-                expected_frequency=Model.AttributeFrequency.CONSTRAINT_MIMIC,
-            )
-
-        return constraint_idx
 
     # endregion
 
@@ -8795,6 +9396,7 @@ class ModelBuilder:
                 "mimic_joint": self.joint_mimic_joint[i],
                 "mimic_coeffs": self.joint_mimic_coeffs[i],
                 "parent": parent,
+                "original_parent": parent,
                 "child": child,
                 "original_id": i,
             }
@@ -9371,9 +9973,14 @@ class ModelBuilder:
         self.joint_mimic_joint.clear()
         self.joint_mimic_coeffs.clear()
         for joint in retained_joints:
+            parent = body_remap[joint["parent"]]
+            filter_parent = joint["collision_filter_parent"]
+            if parent == -1 and joint["original_parent"] != -1:
+                # Bodies merged into the world filter nothing (see below), so neither may later static shapes.
+                filter_parent = False
             self.joint_label.append(joint["label"])
             self.joint_type.append(joint["type"])
-            self.joint_parent.append(body_remap[joint["parent"]])
+            self.joint_parent.append(parent)
             self.joint_child.append(body_remap[joint["child"]])
             self.joint_q_start.append(len(self.joint_q))
             self.joint_qd_start.append(len(self.joint_qd))
@@ -9387,7 +9994,7 @@ class ModelBuilder:
             self.joint_cts.extend(joint["cts"])
             self.joint_armature.extend(joint["armature"])
             self.joint_enabled.append(joint["enabled"])
-            self.joint_collision_filter_parent.append(joint["collision_filter_parent"])
+            self.joint_collision_filter_parent.append(filter_parent)
             self.joint_X_p.append(joint["parent_xform"])
             self.joint_X_c.append(joint["child_xform"])
             self.joint_dof_dim.append(joint["axis_dim"])
@@ -9538,25 +10145,6 @@ class ModelBuilder:
                     enabled_values.append(None)
                 enabled_values[i] = False
 
-        # Remap mimic constraint joint indices
-        for i in range(len(self.constraint_mimic_joint0)):
-            old_joint0 = self.constraint_mimic_joint0[i]
-            old_joint1 = self.constraint_mimic_joint1[i]
-
-            if old_joint0 in joint_remap:
-                self.constraint_mimic_joint0[i] = joint_remap[old_joint0]
-            elif old_joint0 != -1:
-                if verbose:
-                    logger.warning("Mimic constraint references removed joint %s, disabling constraint", old_joint0)
-                self.constraint_mimic_enabled[i] = False
-
-            if old_joint1 in joint_remap:
-                self.constraint_mimic_joint1[i] = joint_remap[old_joint1]
-            elif old_joint1 != -1:
-                if verbose:
-                    logger.warning("Mimic constraint references removed joint %s, disabling constraint", old_joint1)
-                self.constraint_mimic_enabled[i] = False
-
         target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
         target_attr = self.custom_attributes.get("mujoco:equality_constraint_target")
         if target_kind_attr is not None and target_attr is not None and target_attr.values:
@@ -9582,9 +10170,6 @@ class ModelBuilder:
                     else:
                         target_attr.values[eq_idx] = -1
                         target_kind_attr.values[eq_idx] = 0
-                elif target_kind == 2 and old_target >= len(self.constraint_mimic_joint0):
-                    target_attr.values[eq_idx] = -1
-                    target_kind_attr.values[eq_idx] = 0
 
         # Remap particle-body attachments onto the reindexed bodies. When the anchored body was
         # merged into its parent, the local anchor must be re-expressed in the surviving parent's
@@ -9596,6 +10181,15 @@ class ModelBuilder:
                 self.attachment_particle_body_body_point[i] = wp.transform_point(
                     merge_xform, self.attachment_particle_body_body_point[i]
                 )
+
+        # Remap cameras like shapes: a camera on a merged body moves to the surviving parent (or the
+        # world) with its mount re-expressed in that frame.
+        for camera, old_body in enumerate(self.camera_body):
+            if old_body in body_merged_parent:
+                self.camera_transform[camera] = body_merged_transform[old_body] * self.camera_transform[camera]
+                self.camera_body[camera] = body_remap[body_merged_parent[old_body]]
+            else:
+                self.camera_body[camera] = body_remap[old_body]
 
         # Generic entity-reference remap for any custom attribute that points at bodies or joints
         # (e.g. ``mujoco:equality_constraint_body1/joint1`` and MuJoCo tendon joint references).
@@ -9883,6 +10477,12 @@ class ModelBuilder:
             resolved_opacity = 1.0
         resolved_opacity = _validate_opacity(resolved_opacity, "Shape opacity")
 
+        # Compute mass properties before mutating the builder so that an invalid shell
+        # thickness raises without leaving a partially added shape behind.
+        shape_mass_props = None
+        if not is_static and cfg.density > 0.0 and body >= 0 and not self.body_lock_inertia[body]:
+            shape_mass_props = compute_inertia_shape(type, scale, src, cfg.density, cfg.is_solid, cfg.margin)
+
         self.shape_body.append(body)
         shape = self.shape_count
         self.body_shapes[body].append(shape)
@@ -9918,6 +10518,7 @@ class ModelBuilder:
         self.shape_material_restitution.append(cfg.restitution)
         self.shape_material_mu_torsional.append(cfg.mu_torsional)
         self.shape_material_mu_rolling.append(cfg.mu_rolling)
+        self.shape_material_friction_mode.append(int(cfg.friction_mode))
         self.shape_material_kh.append(cfg.kh)
         self.shape_gap.append(cfg.gap if cfg.gap is not None else self.rigid_gap)
         self.shape_collision_group.append(cfg.collision_group)
@@ -9934,8 +10535,8 @@ class ModelBuilder:
         if cfg.has_shape_collision and cfg.collision_filter_parent:
             self._add_joint_collision_filter_pairs(shape, body)
 
-        if not is_static and cfg.density > 0.0 and body >= 0 and not self.body_lock_inertia[body]:
-            (m, c, inertia) = compute_inertia_shape(type, scale, src, cfg.density, cfg.is_solid, cfg.margin)
+        if shape_mass_props is not None:
+            m, c, inertia = shape_mass_props
             com_body = wp.transform_point(xform, c)
             self._update_body_mass(body, m, inertia, com_body, xform.q)
 
@@ -9960,15 +10561,17 @@ class ModelBuilder:
         for parent_body, joint_idx in self.joint_parents.get(body, ()):
             if not self.joint_collision_filter_parent[joint_idx]:
                 continue
+            world = self.shape_world[shape] if parent_body == -1 else -1
             for parent_shape in self.body_shapes[parent_body]:
-                if not self._shape_filters_parent(parent_shape):
+                if not self._shape_filters_parent(parent_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(parent_shape, shape)
         for child_body, joint_idx in self.joint_children.get(body, ()):
             if not self.joint_collision_filter_parent[joint_idx]:
                 continue
+            world = self.shape_world[shape] if body == -1 else -1
             for child_shape in self.body_shapes[child_body]:
-                if not self._shape_filters_parent(child_shape):
+                if not self._shape_filters_parent(child_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(shape, child_shape)
 
@@ -10019,11 +10622,12 @@ class ModelBuilder:
             # -(d/||n||) * (n/||n||), so the signed offset along the normalized normal is -d/||n||.
             normal = np.array(plane[:3])
             norm = np.linalg.norm(normal)
-            normal /= norm
+            normal = normal / norm
             d_normalized = plane[3] / norm
             pos = -d_normalized * normal
-            # compute rotation from local +Z axis to plane normal
-            rot = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal))
+            # compute rotation from local +Z axis to plane normal; eps=0 special-cases only an exactly
+            # anti-parallel (-Z) normal, for which wp.quat_between_vectors returns the identity
+            rot = quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal), 0.0)
             xform = wp.transform(pos, rot)
         if cfg is None:
             cfg = self.default_shape_cfg
@@ -10716,6 +11320,140 @@ class ModelBuilder:
             custom_attributes=custom_attributes,
         )
 
+    def add_camera(
+        self,
+        body: int,
+        *,
+        xform: Transform | None = None,
+        lens_type: CameraLensType | int = CameraLensType.PINHOLE,
+        fov: float | None = None,
+        focal_length: float | None = None,
+        horizontal_aperture: float | None = None,
+        vertical_aperture: float | None = None,
+        horizontal_aperture_offset: float = 0.0,
+        vertical_aperture_offset: float = 0.0,
+        clipping_range: tuple[float, float] = (0.01, 1.0e6),
+        pixel_aspect_ratio: float = 1.0,
+        label: str | None = None,
+        custom_attributes: dict[str, Any] | None = None,
+    ) -> int:
+        """Add a camera rigidly attached to a body or fixed in the current world.
+
+        The camera looks along its local ``-Z`` axis with ``+Y`` up and ``+X``
+        right (USD, OpenGL and MuJoCo convention). Cameras added inside a world
+        context belong to that world. Cameras added at global scope (world ``-1``)
+        are rendered once in every world by :class:`~newton.sensors.SensorCamera`,
+        just as global shapes such as the ground appear in every world.
+
+        Args:
+            body: Parent body index (an integer), or ``-1`` for a fixed camera.
+            xform: Camera frame relative to the parent body [m, unitless
+                quaternion]; the world pose for ``body == -1``. Defaults to identity.
+            lens_type: Lens model. :attr:`~newton.CameraLensType.PINHOLE` projects
+                with the intrinsics below. A rendering sensor may replace a camera's
+                rays with its own (see :meth:`~newton.sensors.SensorCamera.set_camera_rays`).
+            fov: Vertical field of view [rad], in ``(0, pi)``, like MJCF ``fovy``
+                (in radians). Mutually exclusive with ``focal_length``. The horizontal
+                extent follows the image aspect ratio. Defaults to 45 degrees when no
+                intrinsics are given.
+            focal_length: Focal length [m]. Requires at least one positive
+                aperture; only its ratio to the aperture affects the projection.
+            horizontal_aperture: Sensor width [m]. ``None`` or 0 derives it from the
+                vertical aperture and the image aspect ratio.
+            vertical_aperture: Sensor height [m]. ``None`` or 0 derives it from the
+                horizontal aperture and the image aspect ratio. When both apertures
+                are set and the image aspect ratio differs, the aperture is expanded
+                to it, like USD's default ``expandAperture`` conform policy.
+            horizontal_aperture_offset: Horizontal principal-point offset [m].
+            vertical_aperture_offset: Vertical principal-point offset [m].
+            clipping_range: Near and far clip distance [m]. For rays projected
+                from the camera's intrinsics they are depths along the camera's ``-Z``
+                axis (planar clipping, as in USD and MJCF); for rays a sensor gives
+                the camera explicitly they are distances along each ray. Hits outside
+                the range are misses.
+            pixel_aspect_ratio: Pixel width over pixel height [unitless]; 1 for
+                square pixels. The image resolution is chosen by the sensor that
+                renders the camera.
+            label: Unique label; defaults to ``camera_{index}``.
+            custom_attributes: Values of declared ``CAMERA``-frequency custom
+                attributes.
+
+        Returns:
+            The camera index.
+        """
+        if not self._is_integer_scalar(body):
+            raise TypeError(f"Camera body must be an integer index, got {type(body).__name__}")
+        body = int(body)
+        if body < -1 or body >= self.body_count:
+            raise ValueError(f"Camera body {body} is out of range for a builder with {self.body_count} bodies")
+        lens_type = CameraLensType(lens_type)
+
+        if fov is not None and focal_length is not None:
+            raise ValueError("fov and focal_length are mutually exclusive")
+        if focal_length is None:
+            if horizontal_aperture is not None or vertical_aperture is not None:
+                raise ValueError("Apertures require focal_length")
+            fov = math.radians(45.0) if fov is None else float(fov)
+            if not 0.0 < fov < math.pi:
+                raise ValueError(f"fov must be in (0, pi) radians, got {fov}")
+            vertical = CAMERA_DEFAULT_VERTICAL_APERTURE
+            horizontal = 0.0
+            focal_length = 0.5 * vertical / math.tan(0.5 * fov)
+        else:
+            focal_length = float(focal_length)
+            horizontal = float(horizontal_aperture or 0.0)
+            vertical = float(vertical_aperture or 0.0)
+            if focal_length <= 0.0:
+                raise ValueError("focal_length must be positive")
+            if horizontal < 0.0 or vertical < 0.0 or (horizontal == 0.0 and vertical == 0.0):
+                raise ValueError("Apertures must be non-negative and at least one must be positive")
+
+        camera_xform = wp.transform() if xform is None else wp.transform(*xform)
+        aperture_offset = (float(horizontal_aperture_offset), float(vertical_aperture_offset))
+        near, far = (float(v) for v in clipping_range)
+        pixel_aspect_ratio = float(pixel_aspect_ratio)
+        if not pixel_aspect_ratio > 0.0:
+            raise ValueError(f"pixel_aspect_ratio must be positive, got {pixel_aspect_ratio}")
+        # Camera data is stored as float32: reject values that would overflow or underflow there.
+        float32_max = float(np.finfo(np.float32).max)
+        values = (focal_length, horizontal, vertical, *aperture_offset, near, far, pixel_aspect_ratio)
+        if not all(math.isfinite(v) and abs(v) <= float32_max for v in values):
+            raise ValueError("Camera intrinsics and clipping_range must be finite float32 values")
+        if any(v > 0.0 and np.float32(v) == 0.0 for v in (focal_length, horizontal, vertical, pixel_aspect_ratio)):
+            raise ValueError("Camera focal length, apertures and pixel aspect ratio are too small for float32")
+        if not 0.0 <= near < far or not np.float32(near) < np.float32(far):
+            raise ValueError(f"clipping_range must satisfy 0 <= near < far, got {clipping_range}")
+
+        # Validate custom attributes before changing any camera array.
+        for name in custom_attributes or {}:
+            attribute = self.custom_attributes.get(name)
+            if attribute is None:
+                raise AttributeError(
+                    f"Custom attribute '{name}' is not defined; declare it with add_custom_attribute()"
+                )
+            if attribute.frequency != Model.AttributeFrequency.CAMERA:
+                frequency = getattr(attribute.frequency, "name", attribute.frequency)
+                raise ValueError(f"Custom attribute '{name}' has frequency {frequency}, expected CAMERA")
+
+        camera = self.camera_count
+        self.camera_label.append(label or f"camera_{camera}")
+        self.camera_world.append(self.body_world[body] if body >= 0 else self.current_world)
+        self.camera_body.append(body)
+        self.camera_transform.append(camera_xform)
+        self.camera_lens_type.append(lens_type)
+        self.camera_focal_length.append(focal_length)
+        self.camera_aperture.append((horizontal, vertical))
+        self.camera_aperture_offset.append(aperture_offset)
+        self.camera_clipping_range.append((near, far))
+        self.camera_pixel_aspect_ratio.append(pixel_aspect_ratio)
+        if custom_attributes:
+            self._process_custom_attributes(
+                entity_index=camera,
+                custom_attrs=custom_attributes,
+                expected_frequency=Model.AttributeFrequency.CAMERA,
+            )
+        return camera
+
     def approximate_meshes(
         self,
         method: Literal["coacd", "vhacd", "bounding_sphere", "bounding_box"] | RemeshingMethod = "convex_hull",
@@ -10754,6 +11492,11 @@ class ModelBuilder:
             is decomposed separately and may produce one or more convex shapes,
             each limited to the source mesh's ``maxhullvert`` vertices.
             CoACD decompositions repeat across runs; pass CoACD's ``seed`` through ``remeshing_kwargs`` to change it.
+            CoACD searches cuts with ``mcts_nodes=20``, ``mcts_iterations=20``, ``mcts_max_depth=2``, and
+            ``merge=False`` unless overridden through ``remeshing_kwargs``. This search produces few, large parts,
+            so on dense, smooth meshes the ``maxhullvert`` cap can trim noticeable surface detail; raise the
+            source mesh's ``maxhullvert`` to keep it, or pass ``mcts_iterations=5`` and ``mcts_max_depth=1``
+            for more, smaller parts.
 
         The ``raise_on_failure`` parameter controls the behavior when the remeshing fails:
             - If `True`, an exception is raised when the remeshing fails.
@@ -10930,9 +11673,11 @@ class ModelBuilder:
                         settings = (
                             {
                                 "threshold": self.default_mesh_approximation_cfg.coacd_threshold,
+                                # A two-level cut search finds cuts that need about a third as many
+                                # parts as a greedy one-level search at similar accuracy.
                                 "mcts_nodes": 20,
-                                "mcts_iterations": 5,
-                                "mcts_max_depth": 1,
+                                "mcts_iterations": 20,
+                                "mcts_max_depth": 2,
                                 "merge": False,
                             }
                             if method == "coacd"
@@ -11009,6 +11754,7 @@ class ModelBuilder:
                             restitution=self.shape_material_restitution[shape],
                             mu_torsional=self.shape_material_mu_torsional[shape],
                             mu_rolling=self.shape_material_mu_rolling[shape],
+                            friction_mode=ShapeFrictionMode(self.shape_material_friction_mode[shape]),
                             kh=self.shape_material_kh[shape],
                             margin=self.shape_margin[shape],
                             is_solid=self.shape_is_solid[shape],
@@ -12156,11 +12902,13 @@ class ModelBuilder:
     # endregion
 
     # particles
+    @deprecate_nonkeyword_arguments
     def add_particle(
         self,
         pos: Vec3,
         vel: Vec3,
         mass: float,
+        *,
         radius: float | None = None,
         flags: int = ParticleFlags.ACTIVE,
         custom_attributes: dict[str, Any] | None = None,
@@ -12176,7 +12924,9 @@ class ModelBuilder:
             custom_attributes: Dictionary of custom attribute names to values.
 
         Note:
-            Set the mass equal to zero to create a 'kinematic' particle that is not subject to dynamics.
+            Set the mass equal to zero to create a fixed particle that is not subject to dynamics.
+            To drive a particle to prescribed positions, set :attr:`~newton.ParticleFlags.KINEMATIC`
+            in ``flags`` and write :attr:`~newton.Control.particle_target_q`.
 
         Returns:
             The index of the particle in the system.
@@ -12202,14 +12952,17 @@ class ModelBuilder:
 
         return particle_id
 
+    @deprecate_nonkeyword_arguments
     def add_particles(
         self,
         pos: list[Vec3],
         vel: list[Vec3],
         mass: list[float],
+        *,
         radius: list[float] | None = None,
         flags: list[int] | None = None,
         custom_attributes: dict[str, Any] | None = None,
+        label: str | None = None,
     ):
         """Adds a group of particles to the model.
 
@@ -12220,9 +12973,19 @@ class ModelBuilder:
             radius: The radius of the particles used in collision handling. If None, the radius is set to the default value (:attr:`default_particle_radius`).
             flags: The flags that control the dynamical behavior of the particles, see :class:`newton.ParticleFlags`.
             custom_attributes: Dictionary of custom attribute names to lists of values (one value for each particle).
+            label: Optional name that records the added particles as one point set in
+                :attr:`point_set_label`. If None, no point set is recorded, so other
+                constructors can add particles without creating one.
+                See :ref:`deformable-objects`.
+
+                .. experimental::
+
+                   Point-set recording may change without notice.
 
         Note:
-            Set the mass equal to zero to create a 'kinematic' particle that is not subject to dynamics.
+            Set the mass equal to zero to create a fixed particle that is not subject to dynamics.
+            To drive a particle to prescribed positions, set :attr:`~newton.ParticleFlags.KINEMATIC`
+            in ``flags`` and write :attr:`~newton.Control.particle_target_q`.
 
         Raises:
             ValueError: If a particle input or custom attribute list has a mismatched length.
@@ -12270,6 +13033,9 @@ class ModelBuilder:
                 custom_attrs=custom_attributes,
                 expected_frequency=Model.AttributeFrequency.PARTICLE,
             )
+
+        if label is not None:
+            self._record_point_set_deformable_object(label, (particle_start, self.particle_count))
 
     def add_attachment_particle_body(
         self,
@@ -12356,6 +13122,7 @@ class ModelBuilder:
             )
         return attachment
 
+    @deprecate_nonkeyword_arguments
     def add_spring(
         self,
         i: int,
@@ -12363,6 +13130,7 @@ class ModelBuilder:
         ke: float,
         kd: float,
         control: float,
+        *,
         custom_attributes: dict[str, Any] | None = None,
     ):
         """Adds a spring between two particles in the system
@@ -12456,9 +13224,9 @@ class ModelBuilder:
         resolved_opacity = _validate_opacity(1.0 if opacity is None else opacity, "Triangle opacity")
 
         # compute basis for 2D rest pose
-        p = self.particle_q[i]
-        q = self.particle_q[j]
-        r = self.particle_q[k]
+        p = _as_vec3(self.particle_q[i])
+        q = _as_vec3(self.particle_q[j])
+        r = _as_vec3(self.particle_q[k])
 
         qp = q - p
         rp = r - p
@@ -12617,12 +13385,14 @@ class ModelBuilder:
             )
         return areas_list
 
+    @deprecate_nonkeyword_arguments
     def add_tetrahedron(
         self,
         i: int,
         j: int,
         k: int,
         l: int,
+        *,
         k_mu: float = 1.0e3,
         k_lambda: float = 1.0e3,
         k_damp: float = 0.0,
@@ -12722,13 +13492,13 @@ class ModelBuilder:
         edge_kd = edge_kd if edge_kd is not None else self.default_edge_kd
 
         # compute rest angle
-        x3 = self.particle_q[k]
-        x4 = self.particle_q[l]
+        x3 = _as_vec3(self.particle_q[k])
+        x4 = _as_vec3(self.particle_q[l])
         if rest is None:
             rest = 0.0
             if i != -1 and j != -1:
-                x1 = self.particle_q[i]
-                x2 = self.particle_q[j]
+                x1 = _as_vec3(self.particle_q[i])
+                x2 = _as_vec3(self.particle_q[j])
 
                 n1 = wp.normalize(wp.cross(x3 - x1, x4 - x1))
                 n2 = wp.normalize(wp.cross(x4 - x2, x3 - x2))
@@ -12932,10 +13702,10 @@ class ModelBuilder:
             cell_y: The width of each cell in the y-direction
             mass: The mass of each particle
             reverse_winding: Flip the winding of the mesh
-            fix_left: Make the left-most edge of particles kinematic (fixed in place)
-            fix_right: Make the right-most edge of particles kinematic
-            fix_top: Make the top-most edge of particles kinematic
-            fix_bottom: Make the bottom-most edge of particles kinematic
+            fix_left: Fix the left-most edge of particles in place (zero mass)
+            fix_right: Fix the right-most edge of particles in place (zero mass)
+            fix_top: Fix the top-most edge of particles in place (zero mass)
+            fix_bottom: Fix the bottom-most edge of particles in place (zero mass)
             label: Optional name forwarded to :func:`newton.utils.validate_triangle_mesh`
                 via :meth:`add_cloth_mesh` so a mesh-quality warning can identify this cloth.
                 The same name is appended to :attr:`surface_label` for this cloth; if None,
@@ -13120,7 +13890,7 @@ class ModelBuilder:
         #     p = wp.quat_rotate(rot, v * scale) + pos
         #     self.add_particle(p, vel, 0.0, radius=particle_radius)
         vertices_np = np.array(vertices) * scale
-        rot_mat_np = np.array(wp.quat_to_matrix(rot), dtype=np.float32).reshape(3, 3)
+        rot_mat_np = np.array(wp.quat_to_matrix(_as_quat(rot)), dtype=np.float32).reshape(3, 3)
         verts_3d_np = np.dot(vertices_np, rot_mat_np.T) + pos
         self.add_particles(
             verts_3d_np.tolist(),
@@ -13205,6 +13975,7 @@ class ModelBuilder:
         radius_std: float = 0.0,
         flags: list[int] | int | None = None,
         custom_attributes: dict[str, Any] | None = None,
+        label: str | None = None,
     ):
         """
         Adds a regular 3D grid of particles to the model.
@@ -13229,6 +14000,12 @@ class ModelBuilder:
             radius_std: Standard deviation for particle radii. If > 0, radii are sampled from a normal distribution.
             flags: Flags to assign to each particle. If None, uses the builder's default.
             custom_attributes: Dictionary of custom attribute names to values for the particles.
+            label: Optional name appended to :attr:`point_set_label` for this grid; if None,
+                a generated ``point_set_N`` label is used. See :ref:`deformable-objects`.
+
+                .. experimental::
+
+                   Point-set recording may change without notice.
 
         Returns:
             Nothing. The builder is updated in place.
@@ -13241,7 +14018,7 @@ class ModelBuilder:
         points = np.stack(np.meshgrid(px, py, pz)).reshape(3, -1).T
 
         # apply transform to points
-        rot_mat = wp.quat_to_matrix(rot)
+        rot_mat = wp.quat_to_matrix(_as_quat(rot))
         points = points @ np.array(rot_mat).reshape(3, 3).T + np.array(pos)
         velocity = np.broadcast_to(np.array(vel).reshape(1, 3), points.shape)
 
@@ -13281,6 +14058,7 @@ class ModelBuilder:
                     # Scalar value - broadcast to all particles
                     broadcast_custom_attrs[key] = [value] * num_particles
 
+        particle_start = self.particle_count
         self.add_particles(
             pos=points.tolist(),
             vel=velocity.tolist(),
@@ -13289,6 +14067,7 @@ class ModelBuilder:
             flags=flags,
             custom_attributes=broadcast_custom_attrs,
         )
+        self._record_point_set_deformable_object(label, (particle_start, self.particle_count))
 
     def add_soft_grid(
         self,
@@ -13343,10 +14122,10 @@ class ModelBuilder:
             k_mu: The first elastic Lame parameter
             k_lambda: The second elastic Lame parameter
             k_damp: The viscous damping coefficient [Pa·s].
-            fix_left: Make the left-most edge of particles kinematic (fixed in place)
-            fix_right: Make the right-most edge of particles kinematic
-            fix_top: Make the top-most edge of particles kinematic
-            fix_bottom: Make the bottom-most edge of particles kinematic
+            fix_left: Fix the left-most edge of particles in place (zero mass)
+            fix_right: Fix the right-most edge of particles in place (zero mass)
+            fix_top: Fix the top-most edge of particles in place (zero mass)
+            fix_bottom: Fix the bottom-most edge of particles in place (zero mass)
             tri_ke: Stiffness for surface mesh triangles. Defaults to 0.0.
             tri_ka: Area stiffness for surface mesh triangles. Defaults to 0.0.
             tri_kd: Damping for surface mesh triangles. Defaults to 0.0.
@@ -13378,6 +14157,8 @@ class ModelBuilder:
         start_tet = self.tet_count
 
         mass = cell_x * cell_y * cell_z * density
+        pos = _as_vec3(pos)
+        rot = _as_quat(rot)
 
         for z in range(dim_z + 1):
             for y in range(dim_y + 1):
@@ -13399,7 +14180,7 @@ class ModelBuilder:
 
                     p = wp.quat_rotate(rot, v) + pos
 
-                    self.add_particle(p, vel, m, particle_radius)
+                    self.add_particle(p, vel, m, radius=particle_radius)
 
         # dict of open faces
         faces = {}
@@ -13413,7 +14194,7 @@ class ModelBuilder:
                 del faces[key]
 
         def add_tet(i: int, j: int, k: int, l: int):
-            self.add_tetrahedron(i, j, k, l, k_mu, k_lambda, k_damp)
+            self.add_tetrahedron(i, j, k, l, k_mu=k_mu, k_lambda=k_lambda, k_damp=k_damp)
 
             add_face(i, k, j)
             add_face(j, k, l)
@@ -13639,13 +14420,14 @@ class ModelBuilder:
         start_vertex = len(self.particle_q)
         start_tet = self.tet_count
 
-        pos = wp.vec3(pos[0], pos[1], pos[2])
+        pos = _as_vec3(pos)
+        rot = _as_quat(rot)
         # add particles
         for vi, v in enumerate(vertices):
             p = wp.quat_rotate(rot, wp.vec3(v[0], v[1], v[2]) * scale) + pos
 
             p_custom = {k: arr[vi] for k, arr in particle_custom.items()} if particle_custom else None
-            self.add_particle(p, vel, 0.0, particle_radius, custom_attributes=p_custom)
+            self.add_particle(p, vel, 0.0, radius=particle_radius, custom_attributes=p_custom)
 
         # add tetrahedra
         for t in range(num_tets):
@@ -13660,9 +14442,9 @@ class ModelBuilder:
                 v1,
                 v2,
                 v3,
-                float(k_mu_arr[t]),
-                float(k_lambda_arr[t]),
-                float(k_damp_arr[t]),
+                k_mu=float(k_mu_arr[t]),
+                k_lambda=float(k_lambda_arr[t]),
+                k_damp=float(k_damp_arr[t]),
                 custom_attributes=t_custom,
             )
 
@@ -14096,54 +14878,6 @@ class ModelBuilder:
             # FIXED joint (floating=False or floating=None with parent body)
             return self.add_joint_fixed(parent, child, parent_xform=parent_xform, child_xform=child_xform, label=label)
 
-    def request_contact_attributes(self, *attributes: str) -> None:
-        """Request optional contact attributes on the finalized model.
-
-        .. deprecated:: 1.7
-
-            Request :attr:`newton.solvers.SolverBase.ObservableKind.CONTACT_F` from
-            the solver instead.
-
-        Args:
-            *attributes: Variable number of attribute names (strings).
-        """
-        # Local import to avoid adding more module-level dependencies in this large file.
-        from .contacts import Contacts  # noqa: PLC0415
-
-        warnings.warn(
-            "ModelBuilder.request_contact_attributes() is deprecated in Newton 1.7; "
-            "request SolverBase.Observables from the solver instead.",
-            NewtonDeprecationWarning,
-            stacklevel=2,
-        )
-        Contacts.validate_extended_attributes(attributes)
-        self._requested_contact_attributes.update(attributes)
-
-    def request_state_attributes(self, *attributes: str) -> None:
-        """Request optional solver-produced attributes on the finalized model.
-
-        .. deprecated:: 1.7
-
-            Request :class:`newton.solvers.SolverBase.Observables` from the solver
-            instead.
-
-        See :doc:`Solver Observables </concepts/solver_observables>` for migration details.
-
-        Args:
-            *attributes: Variable number of attribute names (strings).
-        """
-        # Local import to avoid adding more module-level dependencies in this large file.
-        from .state import State  # noqa: PLC0415
-
-        warnings.warn(
-            "ModelBuilder.request_state_attributes() is deprecated in Newton 1.7; "
-            "request SolverBase.Observables from the solver instead.",
-            NewtonDeprecationWarning,
-            stacklevel=2,
-        )
-        State.validate_extended_attributes(attributes)
-        self._requested_state_attributes.update(attributes)
-
     def set_coloring(self, particle_color_groups: Iterable[Iterable[int] | np.ndarray]) -> None:
         """
         Sets coloring information with user-provided coloring.
@@ -14296,7 +15030,6 @@ class ModelBuilder:
                 ("joint_world", self.joint_world),
                 ("articulation_world", self.articulation_world),
                 ("equality_constraint_world", self._eq_list("equality_constraint_world")),
-                ("constraint_mimic_world", self.constraint_mimic_world),
             ]
 
         all_world_indices = set()
@@ -15183,34 +15916,9 @@ class ModelBuilder:
                     f"expected {self.joint_count}, found {len(joint_space_start)}."
                 )
 
-            # Initialize world_space_start with zeros
-            world_space_start.clear()
-            world_space_start.extend([0] * (self.world_count + 2))
-
-            # Extend joint_space_start with total count to enable computing per-world counts
-            joint_space_start_ext = copy.copy(joint_space_start)
-            joint_space_start_ext.append(space_count)
-
-            # Count global entities at the front of the entity_world array
-            front_global_space_count = 0
-            for j, w in enumerate(self.joint_world):
-                if w == -1:
-                    front_global_space_count += joint_space_start_ext[j + 1] - joint_space_start_ext[j]
-                else:
-                    break
-
-            # Compute per-world cumulative joint space counts to initialize world_space_start
-            for j, w in enumerate(self.joint_world):
-                if w >= 0:
-                    world_space_start[w + 1] += joint_space_start_ext[j + 1] - joint_space_start_ext[j]
-
-            # Convert per-world counts to cumulative start indices
-            world_space_start[0] += front_global_space_count
-            for w in range(self.world_count):
-                world_space_start[w + 1] += world_space_start[w]
-
-            # Add total (i.e. final) entity counts to the per-world start indices
-            world_space_start[-1] = space_count
+            # Joints are ordered by world, so the coordinates of a world start at its first joint
+            joint_space_start_ext = np.array([*joint_space_start, space_count], dtype=np.int64)
+            world_space_start[:] = joint_space_start_ext[self.joint_world_start].tolist()
 
         # Check that all world offset indices are cumulative and match counts
         for world_start_array, space_start_array, total_count, name in world_joint_space_start_arrays:
@@ -15858,7 +16566,8 @@ class ModelBuilder:
             A fully constructed Model object containing all simulation data on the specified device.
 
         Raises:
-            ValueError: If an enabled validation fails, including non-finite contact material values on colliding shapes.
+            ValueError: If an enabled validation fails, including non-finite contact material values on colliding shapes,
+                or an actuator DOF or position index is out of range.
 
         Notes:
             - Validates and corrects rigid body inertia and mass unless ``skip_validation_inertia``
@@ -15963,10 +16672,6 @@ class ModelBuilder:
             m._deformable_visual_meshes, m._deformable_visual_skin_batches = self._finalize_deformable_visual_meshes()
             m._sdf_texture_paired_samples = sdf_texture_paired_samples
             m._set_shape_collision_filter_packed(shape_collision_filter_packed)  # pyright: ignore[reportPrivateUsage]
-            # Preserve deprecated extended-attribute requests without emitting a
-            # second warning after the builder request already warned the caller.
-            m._requested_contact_attributes.update(self._requested_contact_attributes)
-            m._requested_state_attributes.update(self._requested_state_attributes)
             m.requires_grad = requires_grad
 
             m.world_count = self.world_count
@@ -16155,17 +16860,31 @@ class ModelBuilder:
                 ((shape_type_arr == GeoType.MESH) | (shape_type_arr == GeoType.CONVEX_MESH))
                 & ((shape_flags_arr & (ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)) != 0)
             )
-            for shape_idx in collidable_mesh_indices.tolist():
-                geo = generated_shape_sources[shape_idx]
-                if isinstance(geo, Mesh):
-                    geo_hash = hash(geo)
-                    mesh_properties = mesh_properties_by_geo_hash.get(geo_hash)
-                    if mesh_properties is None:
-                        mesh_properties = int(MeshProperties.WATERTIGHT) if geo.is_watertight else 0
-                        mesh_properties_by_geo_hash[geo_hash] = mesh_properties
-                    if shape_type_arr[shape_idx] == GeoType.MESH and geo.enable_surface_velocity:
-                        mesh_properties |= int(MeshProperties.SURFACE_VELOCITY)
-                    shape_mesh_properties[shape_idx] = mesh_properties
+            if len(collidable_mesh_indices) > 0:
+                # Shapes with the same source and type have the same properties, so resolve them
+                # once per such group. A mesh without duplicate vertices is also the source of its
+                # convex hulls, which never take the surface velocity bit.
+                group_first, shape_group = _group_rows(
+                    np.fromiter(
+                        map(id, map(generated_shape_sources.__getitem__, collidable_mesh_indices.tolist())),
+                        dtype=np.uintp,
+                        count=len(collidable_mesh_indices),
+                    ),
+                    shape_type_arr[collidable_mesh_indices],
+                )
+                group_mesh_properties = np.zeros(len(group_first), dtype=np.int32)
+                for group, shape_idx in enumerate(collidable_mesh_indices[group_first].tolist()):
+                    geo = generated_shape_sources[shape_idx]
+                    if isinstance(geo, Mesh):
+                        geo_hash = hash(geo)
+                        mesh_properties = mesh_properties_by_geo_hash.get(geo_hash)
+                        if mesh_properties is None:
+                            mesh_properties = int(MeshProperties.WATERTIGHT) if geo.is_watertight else 0
+                            mesh_properties_by_geo_hash[geo_hash] = mesh_properties
+                        if shape_type_arr[shape_idx] == GeoType.MESH and geo.enable_surface_velocity:
+                            mesh_properties |= int(MeshProperties.SURFACE_VELOCITY)
+                        group_mesh_properties[group] = mesh_properties
+                shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
             m.shape_source_ptr = wp.array(geo_sources, dtype=wp.uint64)
@@ -16224,37 +16943,26 @@ class ModelBuilder:
                 if isinstance(source, Mesh):
                     source_key = hash(source)
                     if source_key not in support_cache:
-                        topology = _convex_hull_adjacency(source)
-                        adjacent = None
-                        hull_flag = 0
-                        # Verified hulls lead their neighbor block with their edge
-                        # count and faces for exact separating-axis certificates.
-                        edge_block = np.zeros(0, dtype=np.int32)
-                        if topology is not None:
-                            adjacent, edges = topology
-                            hull_flag = _CONVEX_HULL_VALID
-                            edge_block = np.concatenate(([len(edges)], edges.ravel())).astype(np.int32)
-                        cached = (-1, -1, neighbor_offset if len(edge_block) else -1, hull_flag)
-                        acceleration = _build_convex_support_acceleration(source, adjacency=adjacent)
-                        neighbors = np.zeros(0, dtype=np.int32)
-                        if acceleration is not None:
-                            lut, offsets, neighbors = acceleration
-                            cached = (
-                                lut_offset,
-                                vertex_offset,
-                                neighbor_offset,
-                                _CONVEX_SUPPORT_LUT_RESOLUTION | hull_flag,
-                            )
-                            # Neighbor offsets are relative to the block start.
-                            offsets = offsets + len(edge_block)
-                            support_lut_chunks.append(lut)
-                            support_offset_chunks.append(offsets)
-                            lut_offset += len(lut)
-                            vertex_offset += len(offsets)
-                        if len(edge_block) or len(neighbors):
-                            support_neighbor_chunks.append(np.concatenate((edge_block, neighbors)).astype(np.int32))
-                            neighbor_offset += len(support_neighbor_chunks[-1])
-                        support_cache[source_key] = cached
+                        # A deduplicated collision source can be temporary. Keep
+                        # its tables on the original mesh that owns the geometry.
+                        owner = self.shape_source[shape_idx]
+                        tables = owner._convex_support_data
+                        if tables is None:
+                            tables = _build_convex_support_data(source)
+                            owner._convex_support_data = tables
+
+                        packed = (-1, -1, -1, 0)
+                        if tables is not None:
+                            packed = (-1, -1, neighbor_offset, tables.flags)
+                            if tables.lut.size:
+                                packed = (lut_offset, vertex_offset, neighbor_offset, tables.flags)
+                                support_lut_chunks.append(tables.lut)
+                                support_offset_chunks.append(tables.vertex_offsets)
+                                lut_offset += len(tables.lut)
+                                vertex_offset += len(tables.vertex_offsets)
+                            support_neighbor_chunks.append(tables.neighbors)
+                            neighbor_offset += len(tables.neighbors)
+                        support_cache[source_key] = packed
                     shape_support_data[shape_idx] = support_cache[source_key]
 
             m._shape_support_data = wp.array(shape_support_data, dtype=wp.vec4i, device=device)
@@ -16305,6 +17013,7 @@ class ModelBuilder:
             m.shape_material_mu_rolling = wp.array(
                 self.shape_material_mu_rolling, dtype=wp.float32, requires_grad=requires_grad
             )
+            m.shape_material_friction_mode = wp.array(self.shape_material_friction_mode, dtype=wp.int32)
             m.shape_material_kh = wp.array(self.shape_material_kh, dtype=wp.float32, requires_grad=requires_grad)
             m.shape_gap = wp.array(self.shape_gap, dtype=wp.float32, requires_grad=requires_grad)
 
@@ -16319,9 +17028,6 @@ class ModelBuilder:
 
             voxel_budget = NUM_VOXEL_DEPTH_SLOTS
 
-            # Cache per unique (shape_type, id(shape_src), scale) for source-dependent shapes
-            shape_aabb_cache = {}
-
             if n_shapes == 0:
                 local_aabb_lower = np.empty((0, 3), dtype=np.float32)
                 local_aabb_upper = np.empty((0, 3), dtype=np.float32)
@@ -16329,128 +17035,72 @@ class ModelBuilder:
                 voxel_resolution = np.empty((0, 3), dtype=np.int32)
             else:
                 scale_clean = np.ascontiguousarray(shape_scale_arr, dtype=np.float32) + np.float32(0.0)
-                src_dependent_mask = (
-                    (shape_type_arr == GeoType.MESH)
-                    | (shape_type_arr == GeoType.CONVEX_MESH)
-                    | (shape_type_arr == GeoType.HFIELD)
+                # Shapes with the same type, source, and scale have the same bounds, so compute
+                # them once per such group. Compare scales by their bits, so that the grouping is exact.
+                scale_bits = scale_clean.view(np.uint32)
+                group_first, shape_group = _group_rows(
+                    shape_type_arr,
+                    np.fromiter(map(id, self.shape_source), dtype=np.uintp, count=n_shapes),
+                    scale_bits[:, 0],
+                    scale_bits[:, 1],
+                    scale_bits[:, 2],
                 )
-                primitive_indices = np.flatnonzero(~src_dependent_mask)
-                local_interior_point = np.zeros((n_shapes, 3), dtype=np.float32)
-
-                if len(primitive_indices) > 0:
-                    prim_types = (
-                        shape_type_arr if len(primitive_indices) == n_shapes else shape_type_arr[primitive_indices]
-                    )
-                    prim_scales = scale_clean if len(primitive_indices) == n_shapes else scale_clean[primitive_indices]
-                    key_buf = np.empty((len(primitive_indices), 4), dtype=np.uint32)
-                    key_buf[:, 0] = prim_types.view(np.uint32)
-                    key_buf[:, 1:] = prim_scales.view(np.uint32)
-                    key_16 = key_buf.view(np.dtype((np.void, 16))).ravel()
-                    _, first_idx, inv_idx = np.unique(key_16, return_index=True, return_inverse=True)
-                    n_uniq = len(first_idx)
-                    uniq_lo = np.empty((n_uniq, 3), dtype=np.float32)
-                    uniq_hi = np.empty((n_uniq, 3), dtype=np.float32)
-                    uniq_vox = np.ones((n_uniq, 3), dtype=np.int32)
-                    for u_i, p_idx in enumerate(first_idx.tolist()):
-                        st = int(prim_types[p_idx])
-                        sx = float(prim_scales[p_idx, 0])
-                        sy = float(prim_scales[p_idx, 1])
-                        sz = float(prim_scales[p_idx, 2])
-                        if st in (GeoType.ELLIPSOID, GeoType.BOX):
-                            lo64 = np.array([-sx, -sy, -sz])
-                            hi64 = np.array([sx, sy, sz])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.SPHERE:
-                            lo64 = np.array([-sx, -sx, -sx])
-                            hi64 = np.array([sx, sx, sx])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CAPSULE:
-                            lo64 = np.array([-sx, -sx, -sy - sx])
-                            hi64 = np.array([sx, sx, sy + sx])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CYLINDER:
-                            radial_extent = sx
-                            if sz > 0.0:
-                                radial_extent += (sy * sy) / (sz + np.sqrt(sz * sz - sy * sy))
-                            lo64 = np.array([-radial_extent, -radial_extent, -sy])
-                            hi64 = np.array([radial_extent, radial_extent, sy])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        elif st == GeoType.CONE:
-                            lo64 = np.array([-sx, -sx, -sy])
-                            hi64 = np.array([sx, sx, sy])
-                            nx, ny, nz = compute_voxel_resolution_from_aabb(lo64, hi64, voxel_budget)
-                        else:
-                            lo64 = np.array([-1.0, -1.0, -1.0])
-                            hi64 = np.array([1.0, 1.0, 1.0])
-                            nx, ny, nz = 1, 1, 1
-                        uniq_lo[u_i] = lo64
-                        uniq_hi[u_i] = hi64
-                        uniq_vox[u_i] = (nx, ny, nz)
-
-                    if len(primitive_indices) == n_shapes:
-                        local_aabb_lower = uniq_lo[inv_idx]
-                        local_aabb_upper = uniq_hi[inv_idx]
-                        voxel_resolution = uniq_vox[inv_idx]
-                    else:
-                        local_aabb_lower = np.full((n_shapes, 3), -1.0, dtype=np.float32)
-                        local_aabb_upper = np.ones((n_shapes, 3), dtype=np.float32)
-                        voxel_resolution = np.ones((n_shapes, 3), dtype=np.int32)
-                        local_aabb_lower[primitive_indices] = uniq_lo[inv_idx]
-                        local_aabb_upper[primitive_indices] = uniq_hi[inv_idx]
-                        voxel_resolution[primitive_indices] = uniq_vox[inv_idx]
-                else:
-                    local_aabb_lower = np.full((n_shapes, 3), -1.0, dtype=np.float32)
-                    local_aabb_upper = np.ones((n_shapes, 3), dtype=np.float32)
-                    voxel_resolution = np.ones((n_shapes, 3), dtype=np.int32)
-
-                src_dependent_indices = np.flatnonzero(src_dependent_mask)
-                for s_idx in src_dependent_indices.tolist():
-                    shape_src = self.shape_source[s_idx]
-                    if shape_src is None:
-                        continue
+                # Groups of any other type, and of shapes without a source, keep these defaults.
+                group_aabb_lower = np.full((len(group_first), 3), -1.0, dtype=np.float32)
+                group_aabb_upper = np.ones((len(group_first), 3), dtype=np.float32)
+                group_interior_point = np.zeros((len(group_first), 3), dtype=np.float32)
+                group_voxel_resolution = np.ones((len(group_first), 3), dtype=np.int32)
+                for group, s_idx in enumerate(group_first.tolist()):
                     st = int(shape_type_arr[s_idx])
-                    sc_tuple = (
-                        float(scale_clean[s_idx, 0]),
-                        float(scale_clean[s_idx, 1]),
-                        float(scale_clean[s_idx, 2]),
-                    )
-                    cache_key = (st, id(shape_src), sc_tuple)
-                    cached_aabb = shape_aabb_cache.get(cache_key)
-                    if cached_aabb is None:
-                        interior_pt = np.zeros(3, dtype=np.float32)
-                        sc_np = np.array(sc_tuple)
-                        if st == GeoType.MESH:
-                            vertices = shape_src.vertices
-                            lo64 = vertices.min(axis=0) * sc_np
-                            hi64 = vertices.max(axis=0) * sc_np
-                            aabb_lo = np.minimum(lo64, hi64)
-                            aabb_hi = np.maximum(lo64, hi64)
-                        elif st == GeoType.CONVEX_MESH:
-                            lo64 = shape_src.vertices.min(axis=0) * sc_np
-                            hi64 = shape_src.vertices.max(axis=0) * sc_np
-                            centroid = _convex_hull_interior_point(shape_src.vertices, shape_src.indices)
-                            interior_pt = (centroid * sc_np).astype(np.float32)
-                            aabb_lo = np.minimum(lo64, hi64)
-                            aabb_hi = np.maximum(lo64, hi64)
-                        else:
-                            hx = abs(shape_src.hx * sc_tuple[0])
-                            hy = abs(shape_src.hy * sc_tuple[1])
-                            z_lo = shape_src.min_z * sc_tuple[2]
-                            z_hi = shape_src.max_z * sc_tuple[2]
+                    shape_src = self.shape_source[s_idx]
+                    sx = float(scale_clean[s_idx, 0])
+                    sy = float(scale_clean[s_idx, 1])
+                    sz = float(scale_clean[s_idx, 2])
+                    if st in (GeoType.ELLIPSOID, GeoType.BOX):
+                        aabb_hi = np.array([sx, sy, sz])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.SPHERE:
+                        aabb_hi = np.array([sx, sx, sx])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CAPSULE:
+                        aabb_hi = np.array([sx, sx, sy + sx])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CYLINDER:
+                        radial_extent = sx
+                        if sz > 0.0:
+                            radial_extent += (sy * sy) / (sz + np.sqrt(sz * sz - sy * sy))
+                        aabb_hi = np.array([radial_extent, radial_extent, sy])
+                        aabb_lo = -aabb_hi
+                    elif st == GeoType.CONE:
+                        aabb_hi = np.array([sx, sx, sy])
+                        aabb_lo = -aabb_hi
+                    elif st in (GeoType.MESH, GeoType.CONVEX_MESH, GeoType.HFIELD) and shape_src is not None:
+                        if st == GeoType.HFIELD:
+                            hx = abs(shape_src.hx * sx)
+                            hy = abs(shape_src.hy * sy)
+                            z_lo = shape_src.min_z * sz
+                            z_hi = shape_src.max_z * sz
                             aabb_lo = np.array([-hx, -hy, min(z_lo, z_hi)])
                             aabb_hi = np.array([hx, hy, max(z_lo, z_hi)])
-                        nx, ny, nz = compute_voxel_resolution_from_aabb(aabb_lo, aabb_hi, voxel_budget)
-                        cached_aabb = (
-                            aabb_lo.astype(np.float32),
-                            aabb_hi.astype(np.float32),
-                            interior_pt,
-                            (nx, ny, nz),
-                        )
-                        shape_aabb_cache[cache_key] = cached_aabb
-                    local_aabb_lower[s_idx] = cached_aabb[0]
-                    local_aabb_upper[s_idx] = cached_aabb[1]
-                    local_interior_point[s_idx] = cached_aabb[2]
-                    voxel_resolution[s_idx] = cached_aabb[3]
+                        else:
+                            sc_np = np.array([sx, sy, sz])
+                            vertex_lo, vertex_hi = shape_src._get_local_bounds()
+                            lo64 = vertex_lo * sc_np
+                            hi64 = vertex_hi * sc_np
+                            aabb_lo = np.minimum(lo64, hi64)
+                            aabb_hi = np.maximum(lo64, hi64)
+                            if st == GeoType.CONVEX_MESH:
+                                centroid = _convex_hull_interior_point(shape_src.vertices, shape_src.indices)
+                                group_interior_point[group] = centroid * sc_np
+                    else:
+                        continue
+                    group_aabb_lower[group] = aabb_lo
+                    group_aabb_upper[group] = aabb_hi
+                    group_voxel_resolution[group] = compute_voxel_resolution_from_aabb(aabb_lo, aabb_hi, voxel_budget)
+                local_aabb_lower = group_aabb_lower[shape_group]
+                local_aabb_upper = group_aabb_upper[shape_group]
+                local_interior_point = group_interior_point[shape_group]
+                voxel_resolution = group_voxel_resolution[shape_group]
 
             m.shape_collision_aabb_lower = wp.array(local_aabb_lower, dtype=wp.vec3, device=device)
             m.shape_collision_aabb_upper = wp.array(local_aabb_upper, dtype=wp.vec3, device=device)
@@ -16957,6 +17607,21 @@ class ModelBuilder:
             m.spring_control = _to_wp_array(self.spring_control, wp.float32, requires_grad=requires_grad)
 
             # ---------------------
+            # cameras
+
+            m.camera_count = self.camera_count
+            m.camera_label = list(self.camera_label)
+            m.camera_world = wp.array(self.camera_world, dtype=wp.int32)
+            m.camera_body = wp.array(self.camera_body, dtype=wp.int32)
+            m.camera_transform = wp.array(self.camera_transform, dtype=wp.transformf)
+            m.camera_lens_type = wp.array(self.camera_lens_type, dtype=wp.int32)
+            m.camera_focal_length = wp.array(self.camera_focal_length, dtype=wp.float32)
+            m.camera_aperture = wp.array(self.camera_aperture, dtype=wp.vec2f)
+            m.camera_aperture_offset = wp.array(self.camera_aperture_offset, dtype=wp.vec2f)
+            m.camera_clipping_range = wp.array(self.camera_clipping_range, dtype=wp.vec2f)
+            m.camera_pixel_aspect_ratio = wp.array(self.camera_pixel_aspect_ratio, dtype=wp.float32)
+
+            # ---------------------
             # tendons
 
             tendon_count = len(self.tendon_start)
@@ -16975,6 +17640,8 @@ class ModelBuilder:
 
                 tendon_start = [*self.tendon_start, guide_count]
                 m.tendon_start = wp.array(tendon_start, dtype=wp.int32)
+                # Each preceding open tendon has one fewer segment than guides.
+                m.tendon_segment_start = wp.array([g - t for t, g in enumerate(tendon_start)], dtype=wp.int32)
                 m.tendon_guide_body = wp.array(self.tendon_guide_body, dtype=wp.int32)
                 m.tendon_guide_type = wp.array(self.tendon_guide_type, dtype=wp.int32)
                 m.tendon_guide_radius = wp.array(
@@ -17307,15 +17974,6 @@ class ModelBuilder:
             if not hasattr(m, "mujoco"):
                 m.mujoco = Model.AttributeNamespace("mujoco")
 
-            # deprecated sparse mimic constraints
-            m.constraint_mimic_joint0 = wp.array(self.constraint_mimic_joint0, dtype=wp.int32)
-            m.constraint_mimic_joint1 = wp.array(self.constraint_mimic_joint1, dtype=wp.int32)
-            m.constraint_mimic_coef0 = wp.array(self.constraint_mimic_coef0, dtype=wp.float32)
-            m.constraint_mimic_coef1 = wp.array(self.constraint_mimic_coef1, dtype=wp.float32)
-            m.constraint_mimic_enabled = wp.array(self.constraint_mimic_enabled, dtype=wp.bool)
-            m.constraint_mimic_label = self.constraint_mimic_label
-            m.constraint_mimic_world = wp.array(self.constraint_mimic_world, dtype=wp.int32)
-
             # ---------------------
             # per-world start indices
             m.particle_world_start = wp.array(self.particle_world_start, dtype=wp.int32)
@@ -17349,7 +18007,6 @@ class ModelBuilder:
             m.articulation_count = len(self.articulation_start)
             m.mujoco.equality_constraint_count = self._equality_constraint_count
             m.mujoco.equality_constraint_world_start = wp.array(self._equality_constraint_world_start, dtype=wp.int32)
-            m.constraint_mimic_count = len(self.constraint_mimic_joint0)
             m.actuator_count = self.actuator_count
 
             m._shape_contact_pair_data = _ShapeContactPairs(
@@ -17382,36 +18039,75 @@ class ModelBuilder:
             # Create actuators from accumulated entries
             from ..actuators.actuator import Actuator  # noqa: PLC0415
             from ..actuators.clamping.clamping_current_duty import ClampingCurrentDuty  # noqa: PLC0415
+            from ..actuators.command_interfaces.command_interface_delay import CommandInterfaceDelay  # noqa: PLC0415
 
             m.actuators = []
-            with_battery = self._actuators_with_battery()
-            for entry in self.actuator_entries.values():
-                indices = self._build_index_array(entry.indices, device)
+            with_power_supply = self._actuators_with_power_supply()
+            for entry in self._actuator_entries.values():
+                num_entry_actuators = len(entry.indices)
+                for name, values in (
+                    ("pos_indices", entry.pos_indices),
+                    ("command_interface_args", entry.command_interface_args),
+                    ("motor_args", entry.motor_args),
+                    ("sensor_args", entry.sensor_args),
+                    ("transmission_args", entry.transmission_args),
+                ):
+                    if values and len(values) != num_entry_actuators:
+                        raise ValueError(
+                            f"ActuatorEntry of {entry.drive_class.__name__}: {name} has {len(values)} entries "
+                            f"for {num_entry_actuators} actuators"
+                        )
+                for name, values, count, kind in (
+                    ("index", entry.indices, self.joint_dof_count, "DOFs"),
+                    ("pos_index", entry.pos_indices, self.joint_coord_count, "joint coordinates"),
+                ):
+                    _check_actuator_index_range(name, values, count, kind, entry.actuator_indices)
+                indices = self._build_joint_index_array(entry.indices, device)
 
                 pos_indices_arg = None
                 if entry.pos_indices != entry.indices:
-                    pos_indices_arg = self._build_index_array(entry.pos_indices, device)
+                    pos_indices_arg = self._build_joint_index_array(entry.pos_indices, device)
 
                 # Build drive from stacked per-DOF arrays + shared kwargs
                 drive_arrays = self._stack_args_to_arrays(entry.drive_args, device=device, requires_grad=requires_grad)
                 drive = entry.drive_class(**drive_arrays, **entry.drive_shared_kwargs)
 
-                # Build input processors from per-DOF arrays + shared kwargs
-                input_processor_objs = []
-                for i, (proc_class, shared_kw) in enumerate(
-                    zip(entry.input_processor_classes, entry.input_processor_shared_kwargs, strict=True)
+                # Build the command interface from per-DOF arrays + shared kwargs
+                command_interface_obj = None
+                if entry.command_interface_class is not None and not (
+                    not entry.command_interface_args
+                    and not entry.command_interface_shared_kwargs
+                    and issubclass(entry.command_interface_class, CommandInterfaceDelay)
                 ):
-                    proc_args_per_actuator = [dict(per_act[i]) for per_act in entry.input_processor_args]
+                    command_interface_args = [dict(args) for args in entry.command_interface_args]
+                    command_interface_kwargs = dict(entry.command_interface_shared_kwargs)
+                    if issubclass(entry.command_interface_class, CommandInterfaceDelay) and command_interface_args:
+                        command_interface_kwargs["max_delay"] = max(
+                            max(args.pop("max_delay", 1), args["delay_steps"]) for args in command_interface_args
+                        )
+                    command_interface_arrays = self._stack_args_to_arrays(
+                        command_interface_args,
+                        device=device,
+                        requires_grad=requires_grad,
+                        default_dtype=wp.int32,
+                    )
+                    command_interface_obj = entry.command_interface_class(
+                        **command_interface_arrays, **command_interface_kwargs
+                    )
+
+                sensor_obj = None
+                if entry.sensor_class is not None:
+                    sensor_args_per_actuator = [dict(args) for args in entry.sensor_args]
                     index_arrays = {}
-                    for name in proc_class.JOINT_PARAMS:
+                    for name in entry.sensor_class.JOINT_PARAMS:
                         for key in (f"{name}_indices", f"{name}_pos_indices"):
                             index_arrays[key] = self._build_index_array(
-                                [args.pop(key) for args in proc_args_per_actuator], device
+                                [args.pop(key) for args in sensor_args_per_actuator], device
                             )
-                    proc_arrays = self._stack_args_to_arrays(
-                        proc_args_per_actuator, device=device, requires_grad=requires_grad, default_dtype=wp.int32
+                    sensor_arrays = self._stack_args_to_arrays(
+                        sensor_args_per_actuator, device=device, requires_grad=requires_grad, default_dtype=wp.int32
                     )
-                    input_processor_objs.append(proc_class(**proc_arrays, **index_arrays, **shared_kw))
+                    sensor_obj = entry.sensor_class(**sensor_arrays, **index_arrays, **entry.sensor_shared_kwargs)
 
                 motor_obj = None
                 if entry.motor_class is not None:
@@ -17422,12 +18118,12 @@ class ModelBuilder:
                     missing = [
                         row
                         for row, args in zip(entry.actuator_indices, entry.motor_args, strict=False)
-                        if args.get("supply_from_battery") and row not in with_battery
+                        if args.get("use_power_supply") and row not in with_power_supply
                     ]
                     if missing:
                         warnings.warn(
-                            f"{entry.motor_class.__name__} draws from a battery, but actuator(s) {missing} "
-                            "have no battery; their supply voltage stays 0 V",
+                            f"{entry.motor_class.__name__} draws from a power supply, but actuator(s) {missing} "
+                            "have no power supply; their supply voltage stays 0 V",
                             NewtonWarning,
                             stacklevel=2,
                         )
@@ -17447,6 +18143,18 @@ class ModelBuilder:
                     )
                     clamping_objs.append(comp_class(**comp_arrays, **shared_kw))
 
+                transmission_obj = None
+                if entry.transmission_class is not None:
+                    transmission_arrays = {
+                        key: self._stack_joint_args_to_array(
+                            [args[key] for args in entry.transmission_args], device, requires_grad
+                        )
+                        for key in (entry.transmission_args[0] if entry.transmission_args else ())
+                    }
+                    transmission_obj = entry.transmission_class(
+                        **transmission_arrays, **entry.transmission_shared_kwargs
+                    )
+
                 has_rows = len(entry.actuator_indices) == len(entry.indices)
                 actuator = Actuator(
                     indices=indices,
@@ -17454,24 +18162,26 @@ class ModelBuilder:
                     clamping=clamping_objs if clamping_objs else None,
                     pos_indices=pos_indices_arg,
                     requires_grad=requires_grad,
-                    input_processors=input_processor_objs,
+                    command_interface=command_interface_obj,
                     motor=motor_obj,
+                    sensor=sensor_obj,
+                    transmission=transmission_obj,
                     actuator_indices=self._build_index_array(entry.actuator_indices, device) if has_rows else None,
                 )
 
                 actuator.register_custom_attributes(self)
                 m.actuators.append(actuator)
 
-            m.batteries = []
-            for entry in self.battery_entries.values():
+            m.power_supplies = []
+            for entry in self._power_supply_entries.values():
                 actuator_counts = [len(actuators) for actuators in entry.actuators]
-                m.batteries.append(
-                    entry.battery_class(
-                        **self._stack_args_to_arrays(entry.args, device=device, requires_grad=requires_grad),
-                        actuator_start=wp.array(
+                m.power_supplies.append(
+                    entry.power_supply_class(
+                        **entry.power_supply_class.stack(entry.args, device=device, requires_grad=requires_grad),
+                        load_start=wp.array(
                             np.concatenate(([0], np.cumsum(actuator_counts))), dtype=wp.int32, device=device
                         ),
-                        actuators=wp.array(
+                        loads=wp.array(
                             [actuator for actuators in entry.actuators for actuator in actuators],
                             dtype=wp.int32,
                             device=device,
@@ -17505,13 +18215,13 @@ class ModelBuilder:
             # Only MODEL attributes are checked here; non-MODEL ones are filled at runtime via
             # _add_custom_attributes. An empty values list opts into defaults and stays silent;
             # partial population (some values, but fewer than the frequency expects) usually
-            # signals a missed row, so it warns.
+            # signals a missed row, so it warns, unless a placed copy extended the column.
             for full_key, custom_attr in self.custom_attributes.items():
                 freq_key = custom_attr.frequency
                 if isinstance(freq_key, str) and custom_attr.assignment == Model.AttributeAssignment.MODEL:
                     attr_count = len(custom_attr.values) if custom_attr.values else 0
                     expected_count = custom_frequency_counts[freq_key]
-                    if 0 < attr_count < expected_count:
+                    if 0 < attr_count < expected_count and full_key not in self._placement_filled_attribute_keys:
                         warnings.warn(
                             f"Custom attribute '{full_key}' has {attr_count} values but frequency '{freq_key}' "
                             f"expects {expected_count}. Missing values will be filled with defaults.",
@@ -17550,12 +18260,17 @@ class ModelBuilder:
                 m._set_attribute_spec(
                     custom_attr.key, replace(m.attribute_specs[custom_attr.key], default=custom_attr.default)
                 )
+            # Also covers attributes finalized by their own callback.
+            for key, custom_attr in self.custom_attributes.items():
+                spec = m.attribute_specs.get(key)
+                if spec is not None and custom_attr.notify_flags is not None:
+                    m._set_attribute_spec(key, replace(spec, notify_flags=custom_attr.notify_flags))
 
             self._finalize_custom_frequency_metadata(m, device)
             self._variant_shape_rows.finalize(self, m, validate_inertia=validate_inertia)
 
-            for battery in m.batteries:
-                battery.reset(m)
+            for supply in m.power_supplies:
+                supply.reset(m, supply.state())
 
             m.bvh_build_shapes(
                 m,
@@ -17824,6 +18539,7 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "shape_material_restitution": wp.float32,
     "shape_material_mu_torsional": wp.float32,
     "shape_material_mu_rolling": wp.float32,
+    "shape_material_friction_mode": wp.int32,
     "shape_material_kh": wp.float32,
     "shape_gap": wp.float32,
     "shape_is_solid": wp.bool,
@@ -17896,12 +18612,6 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "joint_limit_kd": wp.float32,
     "joint_world": wp.int32,
     "articulation_world": wp.int32,
-    "constraint_mimic_joint0": wp.int32,
-    "constraint_mimic_joint1": wp.int32,
-    "constraint_mimic_coef0": wp.float32,
-    "constraint_mimic_coef1": wp.float32,
-    "constraint_mimic_enabled": wp.bool,
-    "constraint_mimic_world": wp.int32,
 }
 """Builder attributes retained as NumPy arrays between replication and finalization."""
 # could be replaced by introspection if Model instance attribute annotations were moved to class level

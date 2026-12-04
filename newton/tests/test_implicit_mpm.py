@@ -55,7 +55,7 @@ from newton._src.solvers.implicit_mpm.solve_rheology import (
 from newton.examples.mpm.example_mpm_viscous import Example as MPMViscousExample
 from newton.solvers import SolverImplicitMPM, SolverXPBD
 from newton.solvers.experimental.coupled import SolverCoupled, SolverCoupledProxy
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices, requires
 
 
 def test_sparse_contact_preserves_first_interpolation(test, device):
@@ -418,6 +418,7 @@ def test_delassus_majorizer(test, device):
             wp.empty(0, dtype=float),
             wp.array(np.arange(count + 1), dtype=int),
             wp.array(np.arange(count), dtype=int),
+            None,
             wp.array(values, dtype=mat66),
             wp.empty(0, dtype=int),
             wp.empty((0, 0), dtype=float),
@@ -511,6 +512,7 @@ def _postprocessed_plastic_strain(diagonal_scale, device):
         inputs=[
             wp.array([0, 0], dtype=int, device=device),
             wp.empty(0, dtype=int, device=device),
+            None,
             wp.empty(0, dtype=mat66, device=device),
             wp.array([0, 1], dtype=int, device=device),
             wp.array([0], dtype=int, device=device),
@@ -1534,7 +1536,7 @@ def test_unbinned_particles_keep_state(test, device):
             frozen = initial_flags.copy()
             frozen[half:] &= ~active
             model.particle_flags.assign(frozen)
-            solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
             before = {name: getattr(state.mpm, name).numpy()[half:].copy() for name in history}
             next_state = model.state()
             solver.step(state, next_state, None, None, 1.0 / 240.0)
@@ -1557,7 +1559,7 @@ def test_unbinned_particles_keep_state(test, device):
             frozen = initial_flags.copy()
             frozen[::2] &= ~active
             model.particle_flags.assign(frozen)
-            solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
             velocity = state.particle_qd.numpy()[::2].copy()
             test.assertLess(velocity[:, 2].max(), -0.5)
             next_state = model.state()
@@ -1816,6 +1818,44 @@ def test_shape_adhesion_attribute(test, device):
     test.assertGreater(mean_vy[1], mean_vy[0] + 0.1)
 
 
+@requires("scipy")
+def test_convex_hull_collider_matches_mesh_collider(test, device):
+    """Verify a convex-hull shape collides by the hull of its vertices, like that hull typed as a triangle mesh."""
+    box = newton.Mesh.create_box(
+        0.5, 0.5, 0.5, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+    )
+    # same vertices with a single triangle: the hull is still the box
+    incomplete = newton.Mesh(box.vertices, box.indices[:3], compute_inertia=False)
+    config = _make_mpm_config()
+    config.max_iterations = 50
+
+    def run(add_collider, mesh=box):
+        # particles resting on the top face of a static box, released under gravity
+        builder = _make_mpm_particle_builder()
+        if add_collider is not None:
+            add_collider(builder, -1, xform=wp.transform(wp.vec3(0.05, -0.5, 0.05), wp.quat_identity()), mesh=mesh)
+        model = builder.finalize(device=device)
+        solver, state = _step_mpm(model, config, step_count=10)
+        meshes = [mesh for mesh in solver._mpm_model._collider_meshes if mesh is not None]
+        return meshes, state.particle_q.numpy(), state.particle_qd.numpy()
+
+    mesh_colliders, mesh_q, mesh_qd = run(newton.ModelBuilder.add_shape_mesh)
+    hull_colliders, hull_q, hull_qd = run(newton.ModelBuilder.add_shape_convex_hull)
+    partial_colliders, partial_q, partial_qd = run(newton.ModelBuilder.add_shape_convex_hull, incomplete)
+    _, _, free_qd = run(None)
+
+    test.assertEqual(len(mesh_colliders), 1)
+    for colliders, q, qd in ((hull_colliders, hull_q, hull_qd), (partial_colliders, partial_q, partial_qd)):
+        test.assertEqual(len(colliders), 1)
+        # the hull has the 8 corners and 12 triangles of the box, whatever the source triangles are
+        test.assertEqual(colliders[0].points.shape[0], 8)
+        test.assertEqual(colliders[0].indices.shape[0], 36)
+        np.testing.assert_allclose(q, mesh_q, rtol=0.0, atol=1.0e-5)
+        np.testing.assert_allclose(qd, mesh_qd, rtol=0.0, atol=1.0e-5)
+    # the collider holds the particles, so the comparison above is not one of two free falls
+    test.assertGreater(mesh_qd[:, 1].mean(), free_qd[:, 1].mean() + 0.1)
+
+
 def test_collider_face_materials(test, device):
     """Verify per-face material views of a mesh collider are writable and queried by the SDF."""
     model = _make_mpm_particle_builder().finalize(device=device)
@@ -1877,12 +1917,19 @@ def test_collider_face_materials(test, device):
 
     # shape-based collider: max(shape count, requested count) materials
     shape_model = _make_mpm_particle_builder()
-    for x in (-1.0, 1.0):
+    for x, friction_mode in ((-1.0, newton.ShapeFrictionMode.NONE), (1.0, newton.ShapeFrictionMode.SLIDING)):
         shape_model.add_shape_box(
-            -1, xform=wp.transform(wp.vec3(x, -1.0, 0.0), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.5
+            -1,
+            xform=wp.transform(wp.vec3(x, -1.0, 0.0), wp.quat_identity()),
+            hx=0.5,
+            hy=0.5,
+            hz=0.5,
+            cfg=newton.ModelBuilder.ShapeConfig(mu=0.7, friction_mode=friction_mode),
         )
     shape_solver = SolverImplicitMPM(shape_model.finalize(device=device), _make_mpm_config())
     test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 2)
+    # A frictionless shape gives its collider material zero friction
+    np.testing.assert_allclose(shape_solver.collider_materials(0)["friction"].numpy(), [0.0, 0.7], rtol=1.0e-6)
     shape_solver.setup_collider(collider_body_ids=[-1], collider_adhesion=[7.0], collider_material_counts=[1])
     test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 2)
     shape_solver.setup_collider(collider_body_ids=[-1], collider_adhesion=[7.0], collider_material_counts=[4])
@@ -1890,6 +1937,9 @@ def test_collider_face_materials(test, device):
     face_ids = np.unique(shape_solver.collider_face_materials(0).numpy())
     np.testing.assert_array_equal(face_ids, [0, 1])
     np.testing.assert_allclose(shape_solver.collider_materials(0)["adhesion"].numpy(), 7.0)
+    # An explicit collider friction replaces the shape values, including the frictionless one
+    shape_solver.setup_collider(collider_body_ids=[-1], collider_friction=[0.3])
+    np.testing.assert_allclose(shape_solver.collider_materials(0)["friction"].numpy(), 0.3, rtol=1.0e-6)
 
 
 def test_point_warmstart_unbinned_particles(test, device):
@@ -3241,7 +3291,6 @@ def test_inactive_viscous_particles(test, device):
     )
     state = model.state()
     initial = state.particle_q.numpy().copy()
-    test.assertTrue(solver._mpm_model.has_viscosity)
     np.testing.assert_array_equal(solver._mpm_model.material_particle_volume.numpy()[-2:], 0.0)
 
     def assert_finite():
@@ -3263,7 +3312,7 @@ def test_inactive_viscous_particles(test, device):
     flags = model.particle_flags.numpy()
     flags[-2] |= int(newton.ParticleFlags.ACTIVE)
     model.particle_flags.assign(flags)
-    solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
     test.assertGreater(solver._mpm_model.material_particle_volume.numpy()[-2], 0.0)
     solver.step(state, state, None, None, 1.0 / 240.0)
     assert_finite()
@@ -3499,6 +3548,13 @@ add_function_test(
     TestImplicitMPM,
     "test_shape_adhesion_attribute",
     test_shape_adhesion_attribute,
+    devices=basic_devices,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_convex_hull_collider_matches_mesh_collider",
+    test_convex_hull_collider_matches_mesh_collider,
     devices=basic_devices,
 )
 

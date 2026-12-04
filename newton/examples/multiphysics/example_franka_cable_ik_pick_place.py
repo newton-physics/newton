@@ -64,6 +64,8 @@ GRIPPER_DOWN = (1.0, 0.0, 0.0, 0.0)  # (qx, qy, qz, qw)
 # thin cable. Instead the grasp closes to GRIP_CLOSE to capture, then holds GRIP_HOLD (just
 # under the cable radius) so the fingers pinch firmly without ratcheting past it.
 GRIP_OPEN = 0.04
+PLACE_TOLERANCE = 0.01  # placement accuracy checked by the example test [m]
+SETTLE_TIME = 1.0  # time the example test lets the released cable come to rest [s]
 GRIP_CLOSE = 0.0
 GRIP_HOLD = 0.0  # held finger position once grasped
 GRIP_FORCE = 1500.0  # gripper effort limit [N] (IsaacLab panda_hand)
@@ -103,6 +105,7 @@ class Example:
     def __init__(self, viewer, args):
         self.viewer = viewer
         self.sim_time = 0.0
+        self._release_checked = False
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
         self.sim_substeps = max(1, int(args.substeps))
@@ -168,23 +171,20 @@ class Example:
         SolverVBD.register_custom_attributes(template)
         self._emit_template(template)
 
+        # Match the gripper side to the cable material without overwriting unrelated Franka shapes imported from URDF.
+        gripper_bodies = set(self.gripper_bodies)
+        for shape, body in enumerate(template.shape_body):
+            if body in gripper_bodies:
+                template.shape_material_ke[shape] = CABLE_CONTACT_KE
+                template.shape_material_kd[shape] = CABLE_CONTACT_KD
+                template.shape_material_mu[shape] = 1.0
+
         bodies_per_world = template.body_count
         joints_per_world = template.joint_count
         shapes_per_world = template.shape_count
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         builder.rigid_gap = template.rigid_gap
-        builder.replicate(template, copy_count=self.world_count)
-        self._expand_world_indices(bodies_per_world, joints_per_world, shapes_per_world)
-
-        # Match the gripper side to the cable material without overwriting
-        # unrelated Franka shapes imported from URDF.
-        gripper_bodies = set(self.gripper_bodies)
-        for shape, body in enumerate(builder.shape_body):
-            if body in gripper_bodies:
-                builder.shape_material_ke[shape] = CABLE_CONTACT_KE
-                builder.shape_material_kd[shape] = CABLE_CONTACT_KD
-                builder.shape_material_mu[shape] = 1.0
 
         # Working surface (cable rests on it).
         plane_cfg = newton.ModelBuilder.ShapeConfig(
@@ -197,6 +197,10 @@ class Example:
                 label="cable_ground_plane",
             )
         ]
+
+        shape_start = builder.shape_count
+        builder.replicate(template, copy_count=self.world_count)
+        self._expand_world_indices(bodies_per_world, joints_per_world, shapes_per_world, shape_start)
 
         builder.color()
         self.model = builder.finalize()
@@ -281,16 +285,20 @@ class Example:
         if not self.gripper_bodies:
             raise RuntimeError("Could not locate Franka gripper bodies for proxy coupling")
 
-    def _expand_world_indices(self, bodies_per_world: int, joints_per_world: int, shapes_per_world: int):
-        def expand(ids: list[int], stride: int) -> list[int]:
-            return [world * stride + id_ for world in range(self.world_count) for id_ in ids]
+    def _expand_world_indices(
+        self, bodies_per_world: int, joints_per_world: int, shapes_per_world: int, shape_start: int
+    ):
+        """Expand template ids to all worlds; replicated shapes begin at ``shape_start``."""
+
+        def expand(ids: list[int], stride: int, start: int = 0) -> list[int]:
+            return [start + world * stride + id_ for world in range(self.world_count) for id_ in ids]
 
         self.franka_bodies = expand(self.franka_bodies, bodies_per_world)
         self.franka_joints = expand(self.franka_joints, joints_per_world)
-        self.franka_shapes = expand(self.franka_shapes, shapes_per_world)
+        self.franka_shapes = expand(self.franka_shapes, shapes_per_world, shape_start)
         self.payload_bodies = expand(self.payload_bodies, bodies_per_world)
         self.payload_joints = expand(self.payload_joints, joints_per_world)
-        self.payload_shapes = expand(self.payload_shapes, shapes_per_world)
+        self.payload_shapes = expand(self.payload_shapes, shapes_per_world, shape_start)
         self.gripper_bodies = expand(self.gripper_bodies, bodies_per_world)
 
     # ------------------------------------------------------------------
@@ -439,6 +447,9 @@ class Example:
         )
         self.targets = poses[:, 1:]
         self.key_times = np.cumsum(poses[:, 0])
+        # The release starts when the first keyframe after the grasp opens the fingers.
+        release_index = next(i for i in range(3, len(poses)) if poses[i, 8] == np.float32(GRIP_OPEN))
+        self.release_time = float(self.key_times[release_index - 1])
 
     def update_ik_targets(self):
         """Interpolate keyframes and update IK target arrays (CPU, before graph launch)."""
@@ -525,13 +536,49 @@ class Example:
         assert np.all(np.isfinite(body_q)), "Body positions contain NaN or inf values"
         assert np.all(np.isfinite(body_qd)), "Body velocities contain NaN or inf values"
 
-        # The cable is grasped at its midpoint and carried to the place target; verify that
-        # the grasped segment was placed within 1 cm of the target (x, y) in every world.
+        end_time = float(self.key_times[-1]) + SETTLE_TIME
+        assert self.sim_time >= end_time - 1e-3, (
+            f"Test ran {self.sim_time:.2f} s; the sequence plus settling takes {end_time:.2f} s"
+        )
+        assert self._release_checked, "The placement check before release did not run"
+
+        # After release the cable drops onto the ground plane and comes to rest there. Its
+        # centerline rests one radius above the surface, and its xy extent (padded by the
+        # placement tolerance) still spans the place target. The drop bends the cable, so
+        # this is a coarse landed-at-the-target check; the 1 cm placement accuracy is
+        # verified before release in test_post_step.
+        target_xy = np.asarray(self.place_target_xy, dtype=np.float32)
+        z_min = self.surface_z + 0.5 * self.payload_radius
+        z_max = self.surface_z + 3.0 * self.payload_radius
+        for world_idx in range(self.world_count):
+            first = world_idx * self.payload_body_count_per_world
+            positions = body_q[self.payload_bodies[first : first + self.payload_body_count_per_world], :3]
+            z_lo, z_hi = float(positions[:, 2].min()), float(positions[:, 2].max())
+            assert z_min < z_lo and z_hi < z_max, (
+                f"World {world_idx} cable not resting on the ground: z in [{z_lo:.3f}, {z_hi:.3f}] m "
+                f"(expected within ({z_min:.3f}, {z_max:.3f}) m)"
+            )
+            lo = positions[:, :2].min(axis=0) - PLACE_TOLERANCE
+            hi = positions[:, :2].max(axis=0) + PLACE_TOLERANCE
+            assert np.all(lo <= target_xy) and np.all(target_xy <= hi), (
+                f"World {world_idx} cable AABB xy [{lo}, {hi}] (padded by {PLACE_TOLERANCE} m) "
+                f"does not contain the place target {target_xy}"
+            )
+
+    def test_post_step(self):
+        # Just before the gripper opens, the carried cable midpoint sits at the place target.
+        if self._release_checked or self.sim_time < self.release_time:
+            return
+        self._release_checked = True
+        body_q = self.state_0.body_q.numpy()
         target_xy = np.asarray(self.place_target_xy, dtype=np.float32)
         for world_idx in range(self.world_count):
             mid_body = self.payload_bodies[world_idx * self.payload_body_count_per_world + self.payload_mid_body_offset]
             dist = float(np.linalg.norm(body_q[mid_body, :2] - target_xy))
-            assert dist < 0.01, f"World {world_idx} cable placed {dist * 100:.1f} cm from target (expected < 1 cm)"
+            assert dist < PLACE_TOLERANCE, (
+                f"World {world_idx} cable midpoint {dist * 100:.2f} cm from target before release "
+                f"(expected < {PLACE_TOLERANCE * 100:.0f} cm)"
+            )
 
     @staticmethod
     def create_parser():
@@ -570,7 +617,8 @@ class Example:
 
 if __name__ == "__main__":
     parser = Example.create_parser()
-    parser.set_defaults(num_frames=330)
+    # 7 s keyframe sequence plus SETTLE_TIME at 60 fps (checked by Example.test_final).
+    parser.set_defaults(num_frames=480)
     viewer, args = newton.examples.init(parser)
     example = Example(viewer, args)
     newton.examples.run(example, args)
