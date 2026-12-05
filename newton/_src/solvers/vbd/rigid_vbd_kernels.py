@@ -128,14 +128,13 @@ def _compliant_alm_coefficients(material_k: float, rho: float):
     if material_k <= 0.0 or rho <= 0.0:
         return 0.0, 0.0, 1.0
 
+    smaller = wp.min(material_k, rho)
+    ratio = smaller / wp.max(material_k, rho)
+    major = 1.0 / (1.0 + ratio)
+    minor = ratio * major
     if material_k >= rho:
-        r = rho / material_k
-        s = 1.0 / (1.0 + r)
-        return s, rho * s, r * s
-
-    r = material_k / rho
-    a = 1.0 / (1.0 + r)
-    return r * a, material_k * a, a
+        return major, smaller * major, minor
+    return minor, smaller * major, major
 
 
 @wp.func
@@ -330,7 +329,7 @@ def _contact_world_selected(
 def ldlt6_solve(h_ll: wp.mat33, h_aa: wp.mat33, h_al: wp.mat33, rhs_lin: wp.vec3, rhs_ang: wp.vec3):
     """Solve the 6x6 SPD block system via direct LDL^T factorization.
 
-    Returns (x_lin, x_ang).
+    Update the trailing lower triangle and right hand side at each pivot.
     """
     A11 = h_ll[0, 0]
     A21 = h_ll[1, 0]
@@ -354,52 +353,93 @@ def ldlt6_solve(h_ll: wp.mat33, h_aa: wp.mat33, h_al: wp.mat33, rhs_lin: wp.vec3
     A65 = h_aa[2, 1]
     A66 = h_aa[2, 2]
 
-    # LDL^T decomposition
-    L21 = A21 / A11
-    L31 = A31 / A11
-    L41 = A41 / A11
-    L51 = A51 / A11
-    L61 = A61 / A11
-
-    D2 = A22 - L21 * L21 * A11
-
-    L32 = (A32 - L21 * L31 * A11) / D2
-    L42 = (A42 - L21 * L41 * A11) / D2
-    L52 = (A52 - L21 * L51 * A11) / D2
-    L62 = (A62 - L21 * L61 * A11) / D2
-
-    D3 = A33 - (L31 * L31 * A11 + L32 * L32 * D2)
-
-    L43 = (A43 - L31 * L41 * A11 - L32 * L42 * D2) / D3
-    L53 = (A53 - L31 * L51 * A11 - L32 * L52 * D2) / D3
-    L63 = (A63 - L31 * L61 * A11 - L32 * L62 * D2) / D3
-
-    D4 = A44 - (L41 * L41 * A11 + L42 * L42 * D2 + L43 * L43 * D3)
-
-    L54 = (A54 - L41 * L51 * A11 - L42 * L52 * D2 - L43 * L53 * D3) / D4
-    L64 = (A64 - L41 * L61 * A11 - L42 * L62 * D2 - L43 * L63 * D3) / D4
-
-    D5 = A55 - (L51 * L51 * A11 + L52 * L52 * D2 + L53 * L53 * D3 + L54 * L54 * D4)
-
-    L65 = (A65 - L51 * L61 * A11 - L52 * L62 * D2 - L53 * L63 * D3 - L54 * L64 * D4) / D5
-
-    D6 = A66 - (L61 * L61 * A11 + L62 * L62 * D2 + L63 * L63 * D3 + L64 * L64 * D4 + L65 * L65 * D5)
-
-    # Forward substitution: L y = b
     y1 = rhs_lin[0]
-    y2 = rhs_lin[1] - L21 * y1
-    y3 = rhs_lin[2] - L31 * y1 - L32 * y2
-    y4 = rhs_ang[0] - L41 * y1 - L42 * y2 - L43 * y3
-    y5 = rhs_ang[1] - L51 * y1 - L52 * y2 - L53 * y3 - L54 * y4
-    y6 = rhs_ang[2] - L61 * y1 - L62 * y2 - L63 * y3 - L64 * y4 - L65 * y5
+    y2 = rhs_lin[1]
+    y3 = rhs_lin[2]
+    y4 = rhs_ang[0]
+    y5 = rhs_ang[1]
+    y6 = rhs_ang[2]
+    inv_d1 = 1.0 / A11
+    z1 = y1 * inv_d1
+    L21 = A21 * inv_d1
+    L31 = A31 * inv_d1
+    L41 = A41 * inv_d1
+    L51 = A51 * inv_d1
+    L61 = A61 * inv_d1
+    A22 = A22 - L21 * A21
+    y2 = y2 - L21 * y1
+    A32 = A32 - L21 * A31
+    A33 = A33 - L31 * A31
+    y3 = y3 - L31 * y1
+    A42 = A42 - L21 * A41
+    A43 = A43 - L31 * A41
+    A44 = A44 - L41 * A41
+    y4 = y4 - L41 * y1
+    A52 = A52 - L21 * A51
+    A53 = A53 - L31 * A51
+    A54 = A54 - L41 * A51
+    A55 = A55 - L51 * A51
+    y5 = y5 - L51 * y1
+    A62 = A62 - L21 * A61
+    A63 = A63 - L31 * A61
+    A64 = A64 - L41 * A61
+    A65 = A65 - L51 * A61
+    A66 = A66 - L61 * A61
+    y6 = y6 - L61 * y1
 
-    # Diagonal solve: D z = y
-    z1 = y1 / A11
-    z2 = y2 / D2
-    z3 = y3 / D3
-    z4 = y4 / D4
-    z5 = y5 / D5
-    z6 = y6 / D6
+    inv_d2 = 1.0 / A22
+    z2 = y2 * inv_d2
+    L32 = A32 * inv_d2
+    L42 = A42 * inv_d2
+    L52 = A52 * inv_d2
+    L62 = A62 * inv_d2
+    A33 = A33 - L32 * A32
+    y3 = y3 - L32 * y2
+    A43 = A43 - L32 * A42
+    A44 = A44 - L42 * A42
+    y4 = y4 - L42 * y2
+    A53 = A53 - L32 * A52
+    A54 = A54 - L42 * A52
+    A55 = A55 - L52 * A52
+    y5 = y5 - L52 * y2
+    A63 = A63 - L32 * A62
+    A64 = A64 - L42 * A62
+    A65 = A65 - L52 * A62
+    A66 = A66 - L62 * A62
+    y6 = y6 - L62 * y2
+
+    inv_d3 = 1.0 / A33
+    z3 = y3 * inv_d3
+    L43 = A43 * inv_d3
+    L53 = A53 * inv_d3
+    L63 = A63 * inv_d3
+    A44 = A44 - L43 * A43
+    y4 = y4 - L43 * y3
+    A54 = A54 - L43 * A53
+    A55 = A55 - L53 * A53
+    y5 = y5 - L53 * y3
+    A64 = A64 - L43 * A63
+    A65 = A65 - L53 * A63
+    A66 = A66 - L63 * A63
+    y6 = y6 - L63 * y3
+
+    inv_d4 = 1.0 / A44
+    z4 = y4 * inv_d4
+    L54 = A54 * inv_d4
+    L64 = A64 * inv_d4
+    A55 = A55 - L54 * A54
+    y5 = y5 - L54 * y4
+    A65 = A65 - L54 * A64
+    A66 = A66 - L64 * A64
+    y6 = y6 - L64 * y4
+
+    inv_d5 = 1.0 / A55
+    z5 = y5 * inv_d5
+    L65 = A65 * inv_d5
+    A66 = A66 - L65 * A65
+    y6 = y6 - L65 * y5
+
+    z6 = y6 / A66
 
     # Back-substitution: L^T x = z
     x6 = z6
@@ -620,7 +660,9 @@ class RodBendTwistMeasure:
 
 
 @wp.func
-def _measure_rod_bend_twist_z(q_wp: wp.quat, q_wc: wp.quat) -> RodBendTwistMeasure:
+def _measure_rod_bend_twist_z(
+    q_wp: wp.quat, q_wc: wp.quat, use_bend: bool = True, use_twist: bool = True
+) -> RodBendTwistMeasure:
     """Measure bend/twist for SolverVBD rod joints whose material tangent is local +Z.
 
     The fixed rod material basis is local ``+X, +Y, +Z``.
@@ -639,8 +681,10 @@ def _measure_rod_bend_twist_z(q_wp: wp.quat, q_wc: wp.quat) -> RodBendTwistMeasu
     measure.t1 = t1
     measure.m0 = m0
     measure.m1 = m1
-    measure.twist = _transported_twist_angle_from_material_axes(t0, t1, m0, m1, m0)
-    measure.kb_world = _finite_curvature_binormal(t0, t1, m0)
+    if use_twist:
+        measure.twist = _transported_twist_angle_from_material_axes(t0, t1, m0, m1, m0)
+    if use_bend:
+        measure.kb_world = _finite_curvature_binormal(t0, t1, m0)
     return measure
 
 
@@ -817,6 +861,7 @@ def _transported_twist_angle_jacobian_from_measure(
 def _rod_bend_twist_jacobian_z_from_measure(
     measure: RodBendTwistMeasure,
     is_parent: bool,
+    use_twist: bool = True,
 ) -> wp.mat33:
     """Jacobian of [bend_x, bend_y, twist_z] for rod joints with fixed local +Z.
 
@@ -831,7 +876,9 @@ def _rod_bend_twist_jacobian_z_from_measure(
     parent_y_world = wp.cross(measure.t0, measure.m0)
     bend_jacobian_x = wp.transpose(dkb_domega) * parent_x_world
     bend_jacobian_y = wp.transpose(dkb_domega) * parent_y_world
-    twist_jacobian = _transported_twist_angle_jacobian_from_measure(measure, is_parent)
+    twist_jacobian = wp.vec3(0.0)
+    if use_twist:
+        twist_jacobian = _transported_twist_angle_jacobian_from_measure(measure, is_parent)
     return wp.matrix_from_rows(bend_jacobian_x, bend_jacobian_y, twist_jacobian)
 
 
@@ -854,6 +901,11 @@ def _wrap_principal_angle(angle: float) -> float:
 
 
 @wp.func
+def _rod_local_bend_residual(q_wp: wp.quat, kb_world: wp.vec3, kb_rest_local: wp.vec3) -> wp.vec3:
+    return wp.quat_rotate(wp.quat_inverse(q_wp), kb_world) - kb_rest_local
+
+
+@wp.func
 def _assemble_geometric_rod_kappa_z(
     q_wp: wp.quat,
     kb_now_world: wp.vec3,
@@ -862,8 +914,7 @@ def _assemble_geometric_rod_kappa_z(
     twist_rest: float,
 ) -> wp.vec3:
     """Assemble [bend_x, bend_y, twist_z] for SolverVBD local +Z rod joints."""
-    bend_now_local = wp.quat_rotate(wp.quat_inverse(q_wp), kb_now_world)
-    bend_residual_local = bend_now_local - kb_rest_local
+    bend_residual_local = _rod_local_bend_residual(q_wp, kb_now_world, kb_rest_local)
     # In the local +Z convention, parent-frame x/y are bend and z is twist.
     # Wrap the twist delta of two atan2 angles into [-pi, pi] to avoid a ~2*pi
     # jump when rest/current straddle the branch cut (one revolution per joint).
@@ -1168,14 +1219,6 @@ def _load_solve_weight(
     if use_compliant_alm == 1:
         return compliant_rho[idx]
     return legacy_penalty_k[idx]
-
-
-@wp.func
-def _structural_row_has_stiffness(solve_weight: float, material_k: float, use_compliant_alm: int):
-    """Return whether a structural row has stiffness in the selected formulation."""
-    if use_compliant_alm == 1:
-        return material_k > 0.0
-    return solve_weight > 0.0
 
 
 @wp.func
@@ -1569,6 +1612,34 @@ def evaluate_angular_constraint_force_hessian(
 
 
 @wp.func
+def _rod_previous_damped_kappa_z(
+    q_wp: wp.quat,
+    q_wc: wp.quat,
+    kb_rest_local: wp.vec3,
+    twist_rest: float,
+    kappa_now: wp.vec3,
+    kd: wp.vec3,
+) -> wp.vec3:
+    """Measure previous bend and twist independently when their damping is enabled."""
+    t0 = _quat_rotate_local_z(q_wp)
+    t1 = _quat_rotate_local_z(q_wc)
+    m0 = _quat_rotate_local_x(q_wp)
+    bend_x = kappa_now[0]
+    bend_y = kappa_now[1]
+    twist_z = kappa_now[2]
+    if kd[0] != 0.0 or kd[1] != 0.0:
+        kb = _finite_curvature_binormal(t0, t1, m0)
+        bend = _rod_local_bend_residual(q_wp, kb, kb_rest_local)
+        bend_x = bend[0]
+        bend_y = bend[1]
+    if kd[2] != 0.0:
+        m1 = _quat_rotate_local_x(q_wc)
+        twist = _transported_twist_angle_from_material_axes(t0, t1, m0, m1, m0)
+        twist_z = _wrap_principal_angle(twist - twist_rest)
+    return wp.vec3(bend_x, bend_y, twist_z)
+
+
+@wp.func
 def evaluate_rod_bend_twist_force_hessian_z(
     q_wp: wp.quat,
     q_wc: wp.quat,
@@ -1585,16 +1656,32 @@ def evaluate_rod_bend_twist_force_hessian_z(
     K_damp_diag: wp.vec3,
     damping_active: bool,
     dt: float,
+    full_kinematics: bool = True,
 ):
     """Bend/twist torque and Hessian for SolverVBD local +Z rod joints.
 
     In the fixed rod material basis, local angular operators are diagonal:
     ``[bend_x, bend_y, twist_z]``. Keep them as vec3 row scales in the hot path
-    instead of building dense local matrices.
+    instead of building dense local matrices. Return all residual and Jacobian rows
+    by default. The body solve only needs rows contributing force or stiffness.
     """
-    inv_dt = 1.0 / dt
-
-    measure = _measure_rod_bend_twist_z(q_wp, q_wc)
+    use_twist = full_kinematics or K_elastic_diag[2] != 0.0 or K_damp_diag[2] != 0.0
+    use_bend = (
+        full_kinematics
+        or C0_force[0] != 0.0
+        or C0_force[1] != 0.0
+        or K_elastic_diag[0] != 0.0
+        or K_elastic_diag[1] != 0.0
+        or K_damp_diag[0] != 0.0
+        or K_damp_diag[1] != 0.0
+        or H_fric_diag[0] != 0.0
+        or H_fric_diag[1] != 0.0
+        or sigma0[0] != 0.0
+        or sigma0[1] != 0.0
+        or lambda_projected[0] != 0.0
+        or lambda_projected[1] != 0.0
+    )
+    measure = _measure_rod_bend_twist_z(q_wp, q_wc, use_bend, use_twist)
     kappa_now_vec = _assemble_geometric_rod_kappa_z(q_wp, measure.kb_world, measure.twist, kb_rest_local, twist_rest)
 
     # Bend and twist decouple in the material basis: the angular energy is a sum
@@ -1605,15 +1692,16 @@ def evaluate_rod_bend_twist_force_hessian_z(
     H_local_diag = K_elastic_diag + H_fric_diag
 
     if damping_active:
-        prev_measure = _measure_rod_bend_twist_z(q_wp_prev, q_wc_prev)
-        kappa_prev_vec = _assemble_geometric_rod_kappa_z(
-            q_wp_prev, prev_measure.kb_world, prev_measure.twist, kb_rest_local, twist_rest
+        inv_dt = 1.0 / dt
+        kappa_prev_vec = _rod_previous_damped_kappa_z(
+            q_wp_prev, q_wc_prev, kb_rest_local, twist_rest, kappa_now_vec, K_damp_diag
         )
         dkappa_dt = _rod_bend_twist_delta(kappa_now_vec, kappa_prev_vec) * inv_dt
         f_local = f_local + wp.cw_mul(K_damp_diag, dkappa_dt)
         H_local_diag = H_local_diag + inv_dt * K_damp_diag
 
-    J_body = _rod_bend_twist_jacobian_z_from_measure(measure, is_parent)
+    twist_loaded = full_kinematics or f_local[2] != 0.0 or H_local_diag[2] != 0.0
+    J_body = _rod_bend_twist_jacobian_z_from_measure(measure, is_parent, twist_loaded)
     # Gauss-Newton self Hessian: J^T diag(H_local_diag) J.
     H_aa = wp.transpose(J_body) * _diag_mul_mat33(H_local_diag, J_body)
     tau_world = -(wp.transpose(J_body) * f_local)
@@ -1643,10 +1731,7 @@ def evaluate_linear_constraint_force_hessian(
     X_wc: wp.transform,
     X_wp_prev: wp.transform,
     X_wc_prev: wp.transform,
-    parent_pose: wp.transform,
-    child_pose: wp.transform,
-    parent_com: wp.vec3,
-    child_com: wp.vec3,
+    com_w: wp.vec3,
     is_parent: bool,
     solve_weight: float,
     material_k: float,
@@ -1686,10 +1771,8 @@ def evaluate_linear_constraint_force_hessian(
     x_c = wp.transform_get_translation(X_wc)
 
     if is_parent:
-        com_w = wp.transform_point(parent_pose, parent_com)
         r = x_p - com_w
     else:
-        com_w = wp.transform_point(child_pose, child_com)
         r = x_c - com_w
 
     C_vec = x_c - x_p
@@ -1751,10 +1834,7 @@ def evaluate_rod_stretch_shear_force_hessian(
     X_wc: wp.transform,
     X_wp_prev: wp.transform,
     X_wc_prev: wp.transform,
-    parent_pose: wp.transform,
-    child_pose: wp.transform,
-    parent_com: wp.vec3,
-    child_com: wp.vec3,
+    com_w: wp.vec3,
     is_parent: bool,
     k_diag: wp.vec3,
     C0_force_local: wp.vec3,
@@ -1775,10 +1855,6 @@ def evaluate_rod_stretch_shear_force_hessian(
     x_c = wp.transform_get_translation(X_wc)
     q_wp = wp.transform_get_rotation(X_wp)
 
-    if is_parent:
-        com_w = wp.transform_point(parent_pose, parent_com)
-    else:
-        com_w = wp.transform_point(child_pose, child_com)
     r = x_c - com_w
 
     C_vec = x_c - x_p
@@ -1801,8 +1877,8 @@ def evaluate_rod_stretch_shear_force_hessian(
     f_world = wp.quat_rotate(q_wp, psi)
     force = f_world if is_parent else -f_world
 
-    t = _quat_rotate_local_z(q_wp)
     identity = wp.identity(3, float)
+    t = _quat_rotate_local_z(q_wp)
     K_eff = h_s * identity + (h_z - h_s) * wp.outer(t, t)
     H_ll = K_eff
     if is_parent:
@@ -1810,16 +1886,18 @@ def evaluate_rod_stretch_shear_force_hessian(
         # evaluate_linear_constraint_force_hessian also uses; min() extracts the largest such block
         # leaving a PSD remainder. Damping keeps the material arm: u_prev is frozen one step back.
         k_iso = wp.min(k_s, k_z)
-        K_material = K_eff - k_iso * identity
         r_elastic = x_p - com_w
-        rx_material = wp.skew(r)
-        H_al = k_iso * wp.skew(r_elastic) + rx_material * K_material
+        H_al = k_iso * wp.skew(r_elastic)
         H_aa = k_iso * (wp.length_sq(r_elastic) * identity - wp.outer(r_elastic, r_elastic))
-        H_aa = H_aa + wp.transpose(rx_material) * K_material * rx_material
+        if h_s != k_iso or h_z != k_iso:
+            rx_material = wp.skew(r)
+            material_cross = rx_material * (K_eff - k_iso * identity)
+            H_al = H_al + material_cross
+            H_aa = H_aa + wp.transpose(rx_material) * (K_eff - k_iso * identity) * rx_material
     else:
         rx = wp.skew(r)
         H_al = rx * K_eff
-        H_aa = wp.transpose(rx) * K_eff * rx
+        H_aa = (-H_al) * rx
 
     torque = wp.cross(r, force)
     return force, torque, H_ll, H_al, H_aa
@@ -1848,19 +1926,6 @@ class RigidForceElementAdjacencyInfo:
     # Rigid body joint adjacency
     body_adj_joints: wp.array[wp.int32]
     body_adj_joints_offsets: wp.array[wp.int32]
-
-
-@wp.func
-def get_body_num_adjacent_joints(adjacency: RigidForceElementAdjacencyInfo, body: wp.int32):
-    """Number of joints adjacent to the given body from CSR offsets."""
-    return adjacency.body_adj_joints_offsets[body + 1] - adjacency.body_adj_joints_offsets[body]
-
-
-@wp.func
-def get_body_adjacent_joint_id(adjacency: RigidForceElementAdjacencyInfo, body: wp.int32, joint: wp.int32):
-    """Joint id at local index `joint` within the body's CSR-adjacent joint list."""
-    offset = adjacency.body_adj_joints_offsets[body]
-    return adjacency.body_adj_joints[offset + joint]
 
 
 @wp.func
@@ -2911,17 +2976,50 @@ def _unwrap_hinge_angle(angle: float, reference: float) -> float:
 
 
 @wp.func
+def _load_rod_rows(values: wp.array[float], start: int) -> wp.vec4:
+    return wp.vec4(values[start], values[start + 1], values[start + 2], values[start + 3])
+
+
+@wp.func
+def _joint_rest_rotations(
+    body_q_rest: wp.array[wp.transform], parent_index: int, child_index: int, X_pj: wp.transform, X_cj: wp.transform
+):
+    X_wp_rest = X_pj
+    if parent_index >= 0:
+        X_wp_rest = body_q_rest[parent_index] * X_pj
+    X_wc_rest = body_q_rest[child_index] * X_cj
+    return wp.transform_get_rotation(X_wp_rest), wp.transform_get_rotation(X_wc_rest)
+
+
+@wp.func
+def _compose_joint_frame(pose: wp.transform, anchor: wp.transform) -> wp.transform:
+    local_offset = wp.transform_get_translation(anchor)
+    local_rot = wp.transform_get_rotation(anchor)
+    pose_rot = wp.transform_get_rotation(pose)
+    world_rot = pose_rot
+    if local_rot[0] != 0.0 or local_rot[1] != 0.0 or local_rot[2] != 0.0 or local_rot[3] != 1.0:
+        world_rot = wp.mul(pose_rot, local_rot)
+    world_origin = wp.transform_get_translation(pose)
+    if local_offset[0] == 0.0 and local_offset[1] == 0.0:
+        world_origin = world_origin + wp.quat_rotate(pose_rot, wp.vec3(0.0, 0.0, local_offset[2]))
+    else:
+        world_origin = world_origin + wp.quat_rotate(pose_rot, local_offset)
+    return wp.transform(world_origin, world_rot)
+
+
+@wp.func
 def evaluate_joint_force_hessian(
     body_index: int,
     joint_index: int,
-    body_q: wp.array[wp.transform],
-    body_q_prev: wp.array[wp.transform],
-    body_q_rest: wp.array[wp.transform],
-    body_com: wp.array[wp.vec3],
     joint_type: wp.array[int],
     joint_enabled: wp.array[bool],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
+    joint_constraint_start: wp.array[int],
+    com_w: wp.vec3,
+    body_q: wp.array[wp.transform],
+    body_q_prev: wp.array[wp.transform],
+    body_q_rest: wp.array[wp.transform],
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     joint_axis: wp.array[wp.vec3],
@@ -2929,7 +3027,6 @@ def evaluate_joint_force_hessian(
     joint_rod_rest_twist: wp.array[float],
     joint_qd_start: wp.array[int],
     joint_target_q_start: wp.array[int],
-    joint_constraint_start: wp.array[int],
     joint_penalty_k: wp.array[float],
     joint_rho: wp.array[float],
     joint_material_k: wp.array[float],
@@ -3002,28 +3099,46 @@ def evaluate_joint_force_hessian(
 
     is_parent_body = parent_index >= 0 and body_index == parent_index
 
+    c_start = joint_constraint_start[joint_index]
+    rod_k = wp.vec4(0.0)
+    rod_kd = wp.vec4(0.0)
+    solve_weight_lin = float(0.0)
+    solve_weight_ang = float(0.0)
+    kd_lin = float(0.0)
+    kd_ang = float(0.0)
+    if jt == JointType.ROD:
+        if joint_compliant_alm == 1:
+            rod_k = _load_rod_rows(joint_material_k, c_start)
+        else:
+            rod_k = _load_rod_rows(joint_penalty_k, c_start)
+        rod_kd = _load_rod_rows(joint_penalty_kd, c_start)
+    else:
+        solve_weight_lin = _load_solve_weight(joint_penalty_k, joint_rho, c_start, joint_compliant_alm)
+        if solve_weight_lin > 0.0:
+            kd_lin = joint_penalty_kd[c_start]
+        if jt != JointType.BALL:
+            solve_weight_ang = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 1, joint_compliant_alm)
+            if solve_weight_ang > 0.0:
+                kd_ang = joint_penalty_kd[c_start + 1]
+
     X_pj = joint_X_p[joint_index]
     X_cj = joint_X_c[joint_index]
 
     if parent_index >= 0:
         parent_pose = body_q[parent_index]
-        parent_pose_prev = body_q_prev[parent_index]
-        parent_com = body_com[parent_index]
     else:
         parent_pose = wp.transform(wp.vec3(0.0), wp.quat_identity())
-        parent_pose_prev = parent_pose
-        parent_com = wp.vec3(0.0)
 
     child_pose = body_q[child_index]
+
+    X_wp = _compose_joint_frame(parent_pose, X_pj)
+    X_wc = _compose_joint_frame(child_pose, X_cj)
+    parent_pose_prev = parent_pose
+    if parent_index >= 0:
+        parent_pose_prev = body_q_prev[parent_index]
     child_pose_prev = body_q_prev[child_index]
-    child_com = body_com[child_index]
-
-    X_wp = parent_pose * X_pj
-    X_wc = child_pose * X_cj
-    X_wp_prev = parent_pose_prev * X_pj
-    X_wc_prev = child_pose_prev * X_cj
-
-    c_start = joint_constraint_start[joint_index]
+    X_wp_prev = _compose_joint_frame(parent_pose_prev, X_pj)
+    X_wc_prev = _compose_joint_frame(child_pose_prev, X_cj)
 
     # Hoist quaternion extraction (shared by all angular constraints and drive/limits)
     q_wp = wp.transform_get_rotation(X_wp)
@@ -3037,20 +3152,10 @@ def evaluate_joint_force_hessian(
         bend_idx = c_start + 2
         twist_idx = c_start + 3
 
-        solve_weight_stretch = _load_solve_weight(joint_penalty_k, joint_rho, stretch_idx, joint_compliant_alm)
-        solve_weight_shear = _load_solve_weight(joint_penalty_k, joint_rho, shear_idx, joint_compliant_alm)
-        solve_weight_bend = _load_solve_weight(joint_penalty_k, joint_rho, bend_idx, joint_compliant_alm)
-        solve_weight_twist = _load_solve_weight(joint_penalty_k, joint_rho, twist_idx, joint_compliant_alm)
-
-        material_stretch = joint_material_k[stretch_idx]
-        material_shear = joint_material_k[shear_idx]
-        material_bend = joint_material_k[bend_idx]
-        material_twist = joint_material_k[twist_idx]
-
-        kd_stretch = joint_penalty_kd[stretch_idx]
-        kd_shear = joint_penalty_kd[shear_idx]
-        kd_bend = joint_penalty_kd[bend_idx]
-        kd_twist = joint_penalty_kd[twist_idx]
+        kd_stretch = rod_kd[0]
+        kd_shear = rod_kd[1]
+        kd_bend = rod_kd[2]
+        kd_twist = rod_kd[3]
 
         total_force = wp.vec3(0.0)
         total_torque = wp.vec3(0.0)
@@ -3058,16 +3163,20 @@ def evaluate_joint_force_hessian(
         total_H_al = wp.mat33(0.0)
         total_H_aa = wp.mat33(0.0)
 
-        bend_stiff = _structural_row_has_stiffness(solve_weight_bend, material_bend, joint_compliant_alm)
-        twist_stiff = _structural_row_has_stiffness(solve_weight_twist, material_twist, joint_compliant_alm)
+        bend_stiff = rod_k[2] > 0.0
+        twist_stiff = rod_k[3] > 0.0
         bend_active = bend_stiff or kd_bend > 0.0
         twist_active = twist_stiff or kd_twist > 0.0
         if bend_active or twist_active:
-            lambda_ang = joint_lambda_ang[joint_index]
-            C0_ang = joint_C0_ang[joint_index]
+            solve_weight_bend = rod_k[2]
+            solve_weight_twist = rod_k[3]
+            if joint_compliant_alm == 1:
+                solve_weight_bend = joint_rho[bend_idx]
+                solve_weight_twist = joint_rho[twist_idx]
             bend_hard = bend_stiff and joint_compliant_alm == 0 and joint_is_hard[bend_idx] == 1
             twist_hard = twist_stiff and joint_compliant_alm == 0 and joint_is_hard[twist_idx] == 1
 
+            lambda_ang = joint_lambda_ang[joint_index]
             bend_dual = wp.vec3(lambda_ang[0], lambda_ang[1], 0.0)
             twist_dual = wp.vec3(0.0, 0.0, lambda_ang[2])
             bend_dual_active = joint_compliant_alm == 1 or bend_hard
@@ -3078,10 +3187,10 @@ def evaluate_joint_force_hessian(
                 twist_dual = wp.vec3(0.0)
 
             bend_primal_k, bend_dual_eff = _material_force_terms(
-                solve_weight_bend, material_bend, bend_dual, joint_compliant_alm
+                solve_weight_bend, rod_k[2], bend_dual, joint_compliant_alm
             )
             twist_primal_k, twist_dual_eff = _material_force_terms(
-                solve_weight_twist, material_twist, twist_dual, joint_compliant_alm
+                solve_weight_twist, rod_k[3], twist_dual, joint_compliant_alm
             )
 
             K_elastic_diag = wp.vec3(bend_primal_k, bend_primal_k, twist_primal_k)
@@ -3090,16 +3199,19 @@ def evaluate_joint_force_hessian(
 
             bend_alpha = float(0.0)
             twist_alpha = float(0.0)
-            if joint_compliant_alm == 1 or bend_hard:
+            if bend_dual_active:
                 bend_alpha = stab_alpha
-            if joint_compliant_alm == 1 or twist_hard:
+            if twist_dual_active:
                 twist_alpha = stab_alpha
 
             sigma = wp.vec3(0.0)
             H_fric_diag = wp.vec3(0.0)
             lambda_projected = bend_dual_eff + twist_dual_eff
-            C0_force = bend_primal_k * bend_alpha * wp.vec3(C0_ang[0], C0_ang[1], 0.0)
-            C0_force = C0_force + twist_primal_k * twist_alpha * wp.vec3(0.0, 0.0, C0_ang[2])
+            C0_force = wp.vec3(0.0)
+            if stab_alpha != 0.0:
+                C0_ang = joint_C0_ang[joint_index]
+                C0_force = bend_primal_k * bend_alpha * wp.vec3(C0_ang[0], C0_ang[1], 0.0)
+                C0_force = C0_force + twist_primal_k * twist_alpha * wp.vec3(0.0, 0.0, C0_ang[2])
             dahl_sigma = joint_sigma_start[joint_index]
             dahl_fric = joint_C_fric[joint_index]
             if bend_stiff and not bend_hard:
@@ -3125,20 +3237,25 @@ def evaluate_joint_force_hessian(
                 K_damp_diag,
                 damping_active,
                 dt,
+                False,  # The solve consumes torque and Hessian only.
             )
             total_torque = total_torque + rod_torque
             total_H_aa = total_H_aa + rod_H_aa
 
-        stretch_stiff = _structural_row_has_stiffness(solve_weight_stretch, material_stretch, joint_compliant_alm)
-        shear_stiff = _structural_row_has_stiffness(solve_weight_shear, material_shear, joint_compliant_alm)
+        stretch_stiff = rod_k[0] > 0.0
+        shear_stiff = rod_k[1] > 0.0
         stretch_active = stretch_stiff or kd_stretch > 0.0
         shear_active = shear_stiff or kd_shear > 0.0
         if stretch_active or shear_active:
-            lambda_lin = joint_lambda_lin[joint_index]
-            C0_lin = joint_C0_lin[joint_index]
+            solve_weight_stretch = rod_k[0]
+            solve_weight_shear = rod_k[1]
+            if joint_compliant_alm == 1:
+                solve_weight_stretch = joint_rho[stretch_idx]
+                solve_weight_shear = joint_rho[shear_idx]
             stretch_hard = stretch_stiff and joint_compliant_alm == 0 and joint_is_hard[stretch_idx] == 1
             shear_hard = shear_stiff and joint_compliant_alm == 0 and joint_is_hard[shear_idx] == 1
 
+            lambda_lin = joint_lambda_lin[joint_index]
             stretch_dual = wp.vec3(0.0, 0.0, lambda_lin[2])
             shear_dual = wp.vec3(lambda_lin[0], lambda_lin[1], 0.0)
             stretch_dual_active = joint_compliant_alm == 1 or stretch_hard
@@ -3149,10 +3266,10 @@ def evaluate_joint_force_hessian(
                 shear_dual = wp.vec3(0.0)
 
             stretch_primal_k, stretch_dual_eff = _material_force_terms(
-                solve_weight_stretch, material_stretch, stretch_dual, joint_compliant_alm
+                solve_weight_stretch, rod_k[0], stretch_dual, joint_compliant_alm
             )
             shear_primal_k, shear_dual_eff = _material_force_terms(
-                solve_weight_shear, material_shear, shear_dual, joint_compliant_alm
+                solve_weight_shear, rod_k[1], shear_dual, joint_compliant_alm
             )
 
             k_diag = wp.vec3(shear_primal_k, shear_primal_k, stretch_primal_k)
@@ -3161,24 +3278,24 @@ def evaluate_joint_force_hessian(
 
             stretch_alpha = float(0.0)
             shear_alpha = float(0.0)
-            if joint_compliant_alm == 1 or stretch_hard:
+            if stretch_dual_active:
                 stretch_alpha = stab_alpha
-            if joint_compliant_alm == 1 or shear_hard:
+            if shear_dual_active:
                 shear_alpha = stab_alpha
 
             lambda_local = stretch_dual_eff + shear_dual_eff
-            C0_force_local = shear_primal_k * shear_alpha * wp.vec3(C0_lin[0], C0_lin[1], 0.0)
-            C0_force_local = C0_force_local + stretch_primal_k * stretch_alpha * wp.vec3(0.0, 0.0, C0_lin[2])
+            C0_force_local = wp.vec3(0.0)
+            if stab_alpha != 0.0:
+                C0_lin = joint_C0_lin[joint_index]
+                C0_force_local = shear_primal_k * shear_alpha * wp.vec3(C0_lin[0], C0_lin[1], 0.0)
+                C0_force_local = C0_force_local + stretch_primal_k * stretch_alpha * wp.vec3(0.0, 0.0, C0_lin[2])
 
             f_l, t_l, Hll_l, Hal_l, Haa_l = evaluate_rod_stretch_shear_force_hessian(
                 X_wp,
                 X_wc,
                 X_wp_prev,
                 X_wc_prev,
-                parent_pose,
-                child_pose,
-                parent_com,
-                child_com,
+                com_w,
                 is_parent_body,
                 k_diag,
                 C0_force_local,
@@ -3201,8 +3318,7 @@ def evaluate_joint_force_hessian(
     lin_lambda = wp.vec3(0.0)
     lin_C0 = wp.vec3(0.0)
     lin_alpha = float(0.0)
-    lin_hard = joint_is_hard[c_start] == 1
-    if lin_hard or joint_compliant_alm == 1:
+    if solve_weight_lin > 0.0 and (joint_compliant_alm == 1 or joint_is_hard[c_start] == 1):
         lin_lambda = joint_lambda_lin[joint_index]
         lin_C0 = joint_C0_lin[joint_index]
         lin_alpha = stab_alpha
@@ -3211,59 +3327,40 @@ def evaluate_joint_force_hessian(
     ang_lambda = wp.vec3(0.0)
     ang_C0 = wp.vec3(0.0)
     ang_alpha = float(0.0)
-    ang_hard = jt != JointType.BALL and joint_is_hard[c_start + 1] == 1
-    if jt != JointType.BALL and (ang_hard or joint_compliant_alm == 1):
+    if solve_weight_ang > 0.0 and (joint_compliant_alm == 1 or joint_is_hard[c_start + 1] == 1):
         ang_lambda = joint_lambda_ang[joint_index]
         ang_C0 = joint_C0_ang[joint_index]
         ang_alpha = stab_alpha
 
     if jt == JointType.BALL:
-        solve_weight = _load_solve_weight(joint_penalty_k, joint_rho, c_start, joint_compliant_alm)
-        damping = joint_penalty_kd[c_start]
-        if solve_weight > 0.0:
-            return evaluate_linear_constraint_force_hessian(
-                X_wp,
-                X_wc,
-                X_wp_prev,
-                X_wc_prev,
-                parent_pose,
-                child_pose,
-                parent_com,
-                child_com,
-                is_parent_body,
-                solve_weight,
-                joint_material_k[c_start],
-                P_I,
-                lin_lambda,
-                lin_C0,
-                lin_alpha,
-                damping,
-                joint_compliant_alm,
-                dt,
-            )
-        return _zero_force_hessian()
-
-    if parent_index >= 0:
-        X_wp_rest = body_q_rest[parent_index] * X_pj
-    else:
-        X_wp_rest = X_pj
-    X_wc_rest = body_q_rest[child_index] * X_cj
-    q_wp_rest = wp.transform_get_rotation(X_wp_rest)
-    q_wc_rest = wp.transform_get_rotation(X_wc_rest)
+        if solve_weight_lin <= 0.0:
+            return _zero_force_hessian()
+        return evaluate_linear_constraint_force_hessian(
+            X_wp,
+            X_wc,
+            X_wp_prev,
+            X_wc_prev,
+            com_w,
+            is_parent_body,
+            solve_weight_lin,
+            joint_material_k[c_start],
+            P_I,
+            lin_lambda,
+            lin_C0,
+            lin_alpha,
+            kd_lin,
+            joint_compliant_alm,
+            dt,
+        )
 
     if jt == JointType.FIXED:
-        solve_weight_lin = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 0, joint_compliant_alm)
-        kd_lin = joint_penalty_kd[c_start + 0]
         if solve_weight_lin > 0.0:
             f_lin, t_lin, Hll_lin, Hal_lin, Haa_lin = evaluate_linear_constraint_force_hessian(
                 X_wp,
                 X_wc,
                 X_wp_prev,
                 X_wc_prev,
-                parent_pose,
-                child_pose,
-                parent_com,
-                child_com,
+                com_w,
                 is_parent_body,
                 solve_weight_lin,
                 joint_material_k[c_start + 0],
@@ -3282,9 +3379,8 @@ def evaluate_joint_force_hessian(
             Hal_lin = wp.mat33(0.0)
             Haa_lin = wp.mat33(0.0)
 
-        solve_weight_ang = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 1, joint_compliant_alm)
-        kd_ang = joint_penalty_kd[c_start + 1]
         if solve_weight_ang > 0.0:
+            q_wp_rest, q_wc_rest = _joint_rest_rotations(body_q_rest, parent_index, child_index, X_pj, X_cj)
             kappa, J_world = compute_kappa_and_jacobian(q_wp, q_wc, q_wp_rest, q_wc_rest)
             t_ang, Haa_ang = evaluate_angular_constraint_force_hessian(
                 q_wp,
@@ -3312,25 +3408,17 @@ def evaluate_joint_force_hessian(
 
     elif jt == JointType.REVOLUTE:
         qd_start = joint_qd_start[joint_index]
-        P_lin, P_ang = build_joint_projectors(jt, joint_axis, qd_start, 0, 1, q_wp)
-        a = wp.normalize(joint_axis[qd_start])
-
-        solve_weight_lin = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 0, joint_compliant_alm)
-        kd_lin = joint_penalty_kd[c_start + 0]
         if solve_weight_lin > 0.0:
             f_lin, t_lin, Hll_lin, Hal_lin, Haa_lin = evaluate_linear_constraint_force_hessian(
                 X_wp,
                 X_wc,
                 X_wp_prev,
                 X_wc_prev,
-                parent_pose,
-                child_pose,
-                parent_com,
-                child_com,
+                com_w,
                 is_parent_body,
                 solve_weight_lin,
                 joint_material_k[c_start + 0],
-                P_lin,
+                P_I,
                 lin_lambda,
                 lin_C0,
                 lin_alpha,
@@ -3344,34 +3432,6 @@ def evaluate_joint_force_hessian(
             Hll_lin = wp.mat33(0.0)
             Hal_lin = wp.mat33(0.0)
             Haa_lin = wp.mat33(0.0)
-
-        solve_weight_ang = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 1, joint_compliant_alm)
-        kd_ang = joint_penalty_kd[c_start + 1]
-
-        kappa, J_world = compute_kappa_and_jacobian(q_wp, q_wc, q_wp_rest, q_wc_rest)
-
-        if solve_weight_ang > 0.0:
-            t_ang, Haa_ang = evaluate_angular_constraint_force_hessian(
-                q_wp,
-                q_wc,
-                kappa,
-                J_world,
-                q_wp_prev,
-                q_wc_prev,
-                is_parent_body,
-                solve_weight_ang,
-                joint_material_k[c_start + 1],
-                P_ang,
-                ang_lambda,
-                ang_C0,
-                ang_alpha,
-                kd_ang,
-                joint_compliant_alm,
-                dt,
-            )
-        else:
-            t_ang = wp.vec3(0.0)
-            Haa_ang = wp.mat33(0.0)
 
         # Drive + limits on free angular DOF (constraint slot c_start + 2)
         dof_idx = qd_start
@@ -3392,6 +3452,35 @@ def evaluate_joint_force_hessian(
         )
         has_drive = _drive_row_applies_force(axis_dl.material_drive_ke, axis_dl.drive_kd)
         has_limits = _limit_row_exists(axis_dl.material_limit_ke, axis_dl.lower, axis_dl.upper)
+
+        t_ang = wp.vec3(0.0)
+        Haa_ang = wp.mat33(0.0)
+        if not (solve_weight_ang > 0.0 or has_drive or has_limits):
+            return f_lin, t_lin + t_ang, Hll_lin, Hal_lin, Haa_lin + Haa_ang
+
+        a = wp.normalize(joint_axis[qd_start])
+        q_wp_rest, q_wc_rest = _joint_rest_rotations(body_q_rest, parent_index, child_index, X_pj, X_cj)
+        kappa, J_world = compute_kappa_and_jacobian(q_wp, q_wc, q_wp_rest, q_wc_rest)
+        if solve_weight_ang > 0.0:
+            P_ang = P_I - wp.outer(a, a)
+            t_ang, Haa_ang = evaluate_angular_constraint_force_hessian(
+                q_wp,
+                q_wc,
+                kappa,
+                J_world,
+                q_wp_prev,
+                q_wc_prev,
+                is_parent_body,
+                solve_weight_ang,
+                joint_material_k[c_start + 1],
+                P_ang,
+                ang_lambda,
+                ang_C0,
+                ang_alpha,
+                kd_ang,
+                joint_compliant_alm,
+                dt,
+            )
 
         if has_drive or has_limits:
             inv_dt = 1.0 / dt
@@ -3424,21 +3513,16 @@ def evaluate_joint_force_hessian(
 
     elif jt == JointType.PRISMATIC:
         qd_start = joint_qd_start[joint_index]
-        axis_local = joint_axis[qd_start]
-        P_lin, P_ang = build_joint_projectors(jt, joint_axis, qd_start, 1, 0, q_wp)
+        axis_w = wp.normalize(wp.quat_rotate(q_wp, joint_axis[qd_start]))
 
-        solve_weight_lin = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 0, joint_compliant_alm)
-        kd_lin = joint_penalty_kd[c_start + 0]
         if solve_weight_lin > 0.0:
+            P_lin = P_I - wp.outer(axis_w, axis_w)
             f_lin, t_lin, Hll_lin, Hal_lin, Haa_lin = evaluate_linear_constraint_force_hessian(
                 X_wp,
                 X_wc,
                 X_wp_prev,
                 X_wc_prev,
-                parent_pose,
-                child_pose,
-                parent_com,
-                child_com,
+                com_w,
                 is_parent_body,
                 solve_weight_lin,
                 joint_material_k[c_start + 0],
@@ -3457,9 +3541,8 @@ def evaluate_joint_force_hessian(
             Hal_lin = wp.mat33(0.0)
             Haa_lin = wp.mat33(0.0)
 
-        solve_weight_ang = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 1, joint_compliant_alm)
-        kd_ang = joint_penalty_kd[c_start + 1]
         if solve_weight_ang > 0.0:
+            q_wp_rest, q_wc_rest = _joint_rest_rotations(body_q_rest, parent_index, child_index, X_pj, X_cj)
             kappa, J_world = compute_kappa_and_jacobian(q_wp, q_wc, q_wp_rest, q_wc_rest)
             t_ang, Haa_ang = evaluate_angular_constraint_force_hessian(
                 q_wp,
@@ -3471,7 +3554,7 @@ def evaluate_joint_force_hessian(
                 is_parent_body,
                 solve_weight_ang,
                 joint_material_k[c_start + 1],
-                P_ang,
+                P_I,
                 ang_lambda,
                 ang_C0,
                 ang_alpha,
@@ -3509,7 +3592,6 @@ def evaluate_joint_force_hessian(
             x_p = wp.transform_get_translation(X_wp)
             x_c = wp.transform_get_translation(X_wc)
             C_vec = x_c - x_p
-            axis_w = wp.normalize(wp.quat_rotate(q_wp, axis_local))
 
             d_along = wp.dot(C_vec, axis_w)
             x_p_prev = wp.transform_get_translation(X_wp_prev)
@@ -3532,10 +3614,8 @@ def evaluate_joint_force_hessian(
             )
             if H_scalar > 0.0:
                 if is_parent_body:
-                    com_w = wp.transform_point(parent_pose, parent_com)
                     r = x_p - com_w
                 else:
-                    com_w = wp.transform_point(child_pose, child_com)
                     r = x_c - com_w
 
                 force_drive, torque_drive, Hll_drive, Hal_drive, Haa_drive = apply_linear_drive_limit_force(
@@ -3571,19 +3651,13 @@ def evaluate_joint_force_hessian(
         total_H_aa = wp.mat33(0.0)
 
         # Linear constraint (constrained when lin_count < 3)
-        solve_weight_lin = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 0, joint_compliant_alm)
-        kd_lin = joint_penalty_kd[c_start + 0]
-
         if lin_count < 3 and solve_weight_lin > 0.0:
             f_l, t_l, Hll_l, Hal_l, Haa_l = evaluate_linear_constraint_force_hessian(
                 X_wp,
                 X_wc,
                 X_wp_prev,
                 X_wc_prev,
-                parent_pose,
-                child_pose,
-                parent_com,
-                child_com,
+                com_w,
                 is_parent_body,
                 solve_weight_lin,
                 joint_material_k[c_start + 0],
@@ -3602,8 +3676,10 @@ def evaluate_joint_force_hessian(
             total_H_aa = total_H_aa + Haa_l
 
         # Angular constraint (constrained when ang_count < 3)
-        solve_weight_ang = _load_solve_weight(joint_penalty_k, joint_rho, c_start + 1, joint_compliant_alm)
-        kd_ang = joint_penalty_kd[c_start + 1]
+        q_wp_rest = wp.quat_identity()
+        q_wc_rest = wp.quat_identity()
+        if ang_count < 2:
+            q_wp_rest, q_wc_rest = _joint_rest_rotations(body_q_rest, parent_index, child_index, X_pj, X_cj)
 
         kappa, J_world = compute_joint_kappa_and_jacobian(
             joint_axis, qd_start + lin_count, ang_count, q_wp, q_wc, q_wp_rest, q_wc_rest
@@ -3645,10 +3721,8 @@ def evaluate_joint_force_hessian(
             dC_dt = (C_vec - C_vec_prev) * inv_dt
 
             if is_parent_body:
-                com_w = wp.transform_point(parent_pose, parent_com)
                 r_drive = x_p - com_w
             else:
-                com_w = wp.transform_point(child_pose, child_com)
                 r_drive = x_c - com_w
 
             target_q_base = joint_target_q_start[joint_index]
@@ -6207,7 +6281,7 @@ def compute_body_particle_contact_forces(
 def create_solve_rigid_body(has_tendons: bool):
     """Specialize the body solve to exclude tendon assembly for tendon-free models."""
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(module="unique", enable_backward=False, launch_bounds=(256, 2), enable_cuda_smem_spilling=True)
     def solve_rigid_body(
         dt: float,
         body_ids_in_color: wp.array[wp.int32],
@@ -6333,19 +6407,24 @@ def create_solve_rigid_body(has_tendons: bool):
 
         q_current = body_q[body_index]
 
-        # Early exit for kinematic bodies
-        if body_inv_mass[body_index] == 0.0:
-            body_q_new[body_index] = q_current
-            return
-
-        # Inertial force and Hessian
-        dt_sqr_reciprocal = 1.0 / (dt * dt)
-
-        # Read body properties
+        inverse_mass = body_inv_mass[body_index]
+        adj_start = adjacency.body_adj_joints_offsets[body_index]
+        adj_end = adjacency.body_adj_joints_offsets[body_index + 1]
         q_inertial = body_inertia_q[body_index]
         body_com_local = body_com[body_index]
         m = body_mass[body_index]
         I_body = body_inertia[body_index]
+        if inverse_mass == 0.0:
+            body_q_new[body_index] = q_current
+            return
+        ext_torque = external_torques[body_index]
+        ext_force = external_forces[body_index]
+        ext_h_aa = external_hessian_aa[body_index]
+        ext_h_al = external_hessian_al[body_index]
+        ext_h_ll = external_hessian_ll[body_index]
+
+        # Inertial force and Hessian
+        dt_sqr_reciprocal = 1.0 / (dt * dt)
 
         # Extract poses
         pos_current = wp.transform_get_translation(q_current)
@@ -6383,13 +6462,6 @@ def create_solve_rigid_body(has_tendons: bool):
         angular_hessian = dt_sqr_reciprocal * I_world
 
         # Accumulate external forces (rigid contacts)
-        # Read external contributions
-        ext_torque = external_torques[body_index]
-        ext_force = external_forces[body_index]
-        ext_h_aa = external_hessian_aa[body_index]
-        ext_h_al = external_hessian_al[body_index]
-        ext_h_ll = external_hessian_ll[body_index]
-
         f_torque = tau_world + ext_torque
         f_force = f_lin + ext_force
 
@@ -6439,20 +6511,20 @@ def create_solve_rigid_body(has_tendons: bool):
             h_aa = h_aa + tendon_h_aa
 
         # Accumulate joint forces (constraints)
-        num_adj_joints = get_body_num_adjacent_joints(adjacency, body_index)
-        for joint_counter in range(num_adj_joints):
-            joint_idx = get_body_adjacent_joint_id(adjacency, body_index, joint_counter)
+        for joint_counter in range(adj_start, adj_end):
+            joint_idx = adjacency.body_adj_joints[joint_counter]
             joint_force, joint_torque, joint_H_ll, joint_H_al, joint_H_aa = evaluate_joint_force_hessian(
                 body_index,
                 joint_idx,
-                body_q,
-                body_q_prev,
-                body_q_rest,
-                body_com,
                 joint_type,
                 joint_enabled,
                 joint_parent,
                 joint_child,
+                joint_constraint_start,
+                com_current,
+                body_q,
+                body_q_prev,
+                body_q_rest,
                 joint_X_p,
                 joint_X_c,
                 joint_axis,
@@ -6460,7 +6532,6 @@ def create_solve_rigid_body(has_tendons: bool):
                 joint_rod_rest_twist,
                 joint_qd_start,
                 joint_target_q_start,
-                joint_constraint_start,
                 joint_penalty_k,
                 joint_rho,
                 joint_material_k,
