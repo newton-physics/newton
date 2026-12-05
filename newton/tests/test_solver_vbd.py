@@ -5318,6 +5318,10 @@ def _rigid_reset_cable_history(test, device):
     state_in = model.state()
     state_out = model.state()
 
+    # Default VBD registration for Dahl leaves optional rod relaxation storage unallocated.
+    for owner in (model, state_in, state_out):
+        test.assertFalse(any(name.startswith("visco_") for name in dir(getattr(owner, "vbd", None))))
+
     # Warm one step at pose A (the straight rest pose).
     solver.step(state_in, state_out, None, None, 1.0e-2)
 

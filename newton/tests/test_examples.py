@@ -810,6 +810,29 @@ add_example_batch(
 )
 add_example_test(
     TestCableExamples,
+    name="vbd.example_cable_viscoelastic_release",
+    devices=test_devices,
+    use_viewer=True,
+    variants=[
+        {
+            "test_suffix": name,
+            "test_options": {"num-frames": 60, "release-time": 0.1, **options},
+            "expect_output_regexes": [
+                (
+                    INFO_LOG_PREFIX_RE
+                    + r"Peak tip drop over 0\.20 s: equilibrium [\d.]+ mm, relaxing [\d.]+ mm, instantaneous [\d.]+ mm\.\n?",
+                    "stdout",
+                )
+            ],
+        }
+        for name, options in (
+            ("reference", {}),
+            ("fast_limit", {"visco-tau": [1e-8, 1e-8]}),
+        )
+    ],
+)
+add_example_test(
+    TestCableExamples,
     name="cable.example_cable_cross_slide_table",
     devices=test_devices,
     use_viewer=True,

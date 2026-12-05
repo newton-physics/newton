@@ -431,6 +431,13 @@ unloading. ``dahl_eps_max`` scales the hysteretic moment relative to stiffness;
 ``dahl_tau`` sets the deformation scale over which it evolves. See the
 :github:`cable bundle hysteresis example <newton/examples/cable/example_cable_bundle_hysteresis.py>`.
 
+**Viscoelastic relaxation.** Use for cables whose force decays under a held deformation or that
+creep under a held load. On the builder, set a relaxation time (``vbd:visco_tau``) and a
+stiffness ratio such as ``vbd:visco_bend_ratio`` for the intended rod joints. The existing
+rod stiffness sets the long-time response. Relaxing rows are stiffer during fast motion
+and can need more iterations. See :ref:`vbd-cable-relaxation` for the experimental API and the
+:github:`VBD cable release validation <newton/examples/vbd/example_cable_viscoelastic_release.py>`.
+
 Time step, substeps and iterations
 ``````````````````````````````````
 
@@ -1469,6 +1476,10 @@ These examples demonstrate cable setup and behavior:
      - :github:`cable_bundle_hysteresis <newton/examples/cable/example_cable_bundle_hysteresis.py>`
      - Cyclic bending leaves residual curvature; compare with ``--no-dahl``
        for the elastic response.
+   * - Viscoelastic release
+     - :github:`cable_viscoelastic_release <newton/examples/vbd/example_cable_viscoelastic_release.py>`
+     - Compare the relaxing cable's tip drop with elastic controls at its equilibrium
+       and instantaneous stiffnesses. With ``--no-visco`` all three follow the same motion.
    * - Cable-driven table
      - :github:`cable_cross_slide_table <newton/examples/cable/example_cable_cross_slide_table.py>`
      - Driven pulleys move two carriages through a cable loop with wrapping
