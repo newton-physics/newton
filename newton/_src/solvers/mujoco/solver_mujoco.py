@@ -103,6 +103,7 @@ from .kernels import (
     eval_mujoco_coupling_effective_mass_kernel,
     eval_mujoco_coupling_gravity_acceleration_kernel,
     eval_standalone_root_ref_poses,
+    export_standalone_fixed_root_state_kernel,
     frictionloss_force_from_efc_kernel,
     hinge_connect_anchor,
     mass_matrix_diagonal_kernel,
@@ -6198,6 +6199,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             need_const_0 = True
         if flags & ModelFlags.JOINT_PROPERTIES:
             self._update_joint_properties()
+            if self._standalone_static_root_joints is not None and self._has_site_dependent_constants:
+                # Moving a root changes reference tendon paths and site transmissions.
+                need_const_0 = True
         if flags & ModelFlags.BODY_PROPERTIES:
             # Host checks compare against the last published flags; graph replays cannot warn or raise.
             previous_flags = None if self.model.device.is_capturing else self._notify_body_flags.numpy().copy()
@@ -6911,6 +6915,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     state_prev.particle_qd,
                 ],
                 outputs=[state.particle_q, state.particle_qd],
+                device=model.device,
+            )
+
+        if self._standalone_static_root_joints is not None:
+            wp.launch(
+                export_standalone_fixed_root_state_kernel,
+                dim=self._standalone_static_root_joints.shape,
+                inputs=[
+                    self._standalone_static_root_joints,
+                    self._standalone_static_root_bodies,
+                    model.joint_child,
+                    self.mjw_model.body_pos,
+                    self.mjw_model.body_quat,
+                ],
+                outputs=[state.body_q, state.body_qd],
                 device=model.device,
             )
 
@@ -10509,6 +10528,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._notify_body_flags = wp.clone(self.model.body_flags)
         self._notify_joint_armature = wp.clone(self.model.joint_armature)
         self._notify_joint_rest_q = wp.clone(self.model.joint_rest_q)
+        if self.mjc_tendon_to_newton_tendon is not None:
+            attrs = self.model.mujoco
+            self._notify_tendon_limit_mode = wp.clone(attrs.tendon_solref_limit_mode)
+            self._notify_tendon_limit_ke = wp.clone(attrs.tendon_limit_ke)
+            self._notify_tendon_limit_kd = wp.clone(attrs.tendon_limit_kd)
+            self._notify_tendon_limit_solref = wp.clone(attrs.tendon_solref_limit)
+            self._notify_tendon_range = wp.clone(attrs.tendon_range)
         if self._kinematic_weld_eq is not None:
             shape = (self.mjc_dof_to_newton_dof.shape[0], self.mj_model.nv)
             self._physical_dof_M0 = wp.zeros(shape, dtype=float, device=self.model.device)
@@ -11745,15 +11771,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             dim=self.mjc_tendon_to_newton_tendon.shape,
             inputs=[
                 self.mjc_tendon_to_newton_tendon,
-                attrs.tendon_solref_limit_mode,
-                attrs.tendon_limit_ke,
-                attrs.tendon_limit_kd,
-                attrs.tendon_solref_limit,
-                attrs.tendon_range,
+                self._notify_tendon_limit_mode,
+                self._notify_tendon_limit_ke,
+                self._notify_tendon_limit_kd,
+                self._notify_tendon_limit_solref,
+                self._notify_tendon_range,
                 self.mjw_model.tendon_invweight0,
                 self.mjw_model.tendon_solimp_lim,
             ],
-            outputs=[self.mjw_model.tendon_solref_lim, self.mjw_model.tendon_range],
+            outputs=[
+                self.mjw_model.tendon_solref_lim,
+                self.mjw_model.tendon_range,
+                attrs.tendon_limit_ke,
+                attrs.tendon_limit_kd,
+            ],
             device=self.model.device,
         )
         if self.use_mujoco_cpu:
@@ -11955,6 +11986,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         mujoco_attrs = getattr(self.model, "mujoco", None)
         if mujoco_attrs is None:
             return
+
+        wp.copy(self._notify_tendon_limit_mode, mujoco_attrs.tendon_solref_limit_mode)
+        wp.copy(self._notify_tendon_limit_ke, mujoco_attrs.tendon_limit_ke)
+        wp.copy(self._notify_tendon_limit_kd, mujoco_attrs.tendon_limit_kd)
+        wp.copy(self._notify_tendon_limit_solref, mujoco_attrs.tendon_solref_limit)
+        wp.copy(self._notify_tendon_range, mujoco_attrs.tendon_range)
 
         # Get tendon custom attributes (may be None if not defined)
         # Note: tendon_springlength is NOT updated at runtime because it has special

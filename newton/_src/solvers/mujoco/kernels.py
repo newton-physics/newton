@@ -2630,6 +2630,28 @@ def update_standalone_fixed_root_transforms_kernel(
 
 
 @wp.kernel
+def export_standalone_fixed_root_state_kernel(
+    root_joints: wp.array2d[int],
+    root_bodies: wp.array[int],
+    joint_child: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+):
+    """Export published static root poses, which articulation FK does not visit."""
+    world, root = wp.tid()
+    joint = root_joints[world, root]
+    # Global roots appear in every MuJoCo world but have one Newton state row.
+    if world > 0 and joint == root_joints[0, root]:
+        return
+    mj_body = root_bodies[root]
+    body = joint_child[joint]
+    body_q[body] = wp.transform(body_pos[world, mj_body], quat_wxyz_to_xyzw(body_quat[world, mj_body]))
+    body_qd[body] = wp.spatial_vector()
+
+
+@wp.kernel
 def update_model_properties_kernel(
     # Newton model properties
     gravity_src: wp.array[wp.vec3],
@@ -3122,6 +3144,8 @@ def update_tendon_limit_gains_kernel(
     solimp: wp.array2d[vec5],
     solref: wp.array2d[wp.vec2],
     tendon_range: wp.array2d[wp.vec2],
+    readback_ke: wp.array[float],
+    readback_kd: wp.array[float],
 ):
     """Convert tendon force gains after MuJoCo recomputes inverse inertia."""
     world, tendon = wp.tid()
@@ -3148,8 +3172,15 @@ def update_tendon_limit_gains_kernel(
             stiffness = 1.0 / (raw[0] * raw[0] * raw[1] * raw[1])
             damping = 2.0 / raw[0]
         if factor > 0.0:
-            limit_ke[source] = stiffness / factor
-            limit_kd[source] = damping / factor
+            ke = stiffness / factor
+            kd = damping / factor
+            # Do not overwrite a user's unnotified edits to the readback fields.
+            if readback_ke[source] == limit_ke[source]:
+                readback_ke[source] = ke
+            if readback_kd[source] == limit_kd[source]:
+                readback_kd[source] = kd
+            limit_ke[source] = ke
+            limit_kd[source] = kd
         return
     ke = limit_ke[source]
     if ke == 0.0:

@@ -4489,7 +4489,7 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
         """Keep CONNECT anchors and root geometry aligned after per-world frame edits."""
         for movable, use_mujoco_cpu in itertools.product((False, True), repeat=2):
             with self.subTest(movable=movable, use_mujoco_cpu=use_mujoco_cpu):
-                template = newton.ModelBuilder()
+                template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
                 SolverMuJoCo.register_custom_attributes(template)
                 root_pose = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_rpy(0.0, 0.0, 0.5 if movable else 0.0))
                 root = template.add_link(xform=root_pose, mass=1.0, inertia=wp.mat33(np.eye(3)))
@@ -4516,7 +4516,7 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
                 )
 
                 world_count = 1 if use_mujoco_cpu else 3
-                builder = newton.ModelBuilder()
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
                 SolverMuJoCo.register_custom_attributes(builder)
                 builder.replicate(template, world_count)
                 model = builder.finalize(device="cpu")
@@ -4531,6 +4531,7 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
                     solver = SolverMuJoCo(
                         model, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu, kinematic_switchable_roots=False
                     )
+                state_in, state_out = model.state(), model.state()
                 body_map = solver.mjc_body_to_newton.numpy()
                 mj_root = int(np.flatnonzero(body_map[0] == root)[0])
                 mj_other = int(np.flatnonzero(body_map[0] == other)[0])
@@ -4581,6 +4582,45 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
                         xpos[world, mj_other] + eq_data[world, eq, 3:6],
                         atol=1.0e-6,
                     )
+
+                if not movable:
+                    joint_child = model.joint_child.numpy()
+                    output_velocity = state_out.body_qd.numpy()
+                    output_velocity[joint_child[roots]] = 7.0
+                    state_out.body_qd.assign(output_velocity)
+                    solver.step(state_in, state_out, model.control(), None, 0.001)
+                    body_q = state_out.body_q.numpy()
+                    body_qd = state_out.body_qd.numpy()
+                    native_data = solver.mj_data if use_mujoco_cpu else solver.mjw_data
+                    xpos = native_data.xpos[None] if use_mujoco_cpu else native_data.xpos.numpy()
+                    geom_xpos = native_data.geom_xpos[None] if use_mujoco_cpu else native_data.geom_xpos.numpy()
+                    xquat = native_data.xquat[None] if use_mujoco_cpu else native_data.xquat.numpy()
+                    native_eq = solver.mj_model.eq_data[None] if use_mujoco_cpu else eq_data
+                    for world, joint in enumerate(roots):
+                        x = 1.0 + 0.25 * world
+                        newton_root = joint_child[joint]
+                        np.testing.assert_allclose(body_q[newton_root], [x, -0.25, 0.0, 0.0, 0.0, s, s], atol=1.0e-6)
+                        np.testing.assert_allclose(body_qd[newton_root], 0.0, atol=1.0e-6)
+                        np.testing.assert_allclose(xpos[world, mj_root], body_q[newton_root, :3], atol=1.0e-6)
+                        np.testing.assert_allclose(
+                            xquat[world, mj_root], body_q[newton_root, [6, 3, 4, 5]], atol=1.0e-6
+                        )
+                        np.testing.assert_allclose(body_qd[body_map[world, mj_other], :2], 0.0, atol=1.0e-6)
+                        np.testing.assert_allclose(geom_xpos[world, mj_geom], [x, -0.05, 0.0], atol=1.0e-6)
+                        eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                        np.testing.assert_allclose(
+                            xpos[world, mj_root] + [0.0, 0.5, 0.0],
+                            xpos[world, mj_other] + native_eq[world, eq, 3:6],
+                            atol=1.0e-6,
+                        )
+
+                    # Unnotified edits must not leak into the exported static root state.
+                    parent_frames[roots, 0] += 3.0
+                    model.joint_X_p.assign(parent_frames)
+                    solver.step(state_out, state_in, model.control(), None, 0.001)
+                    staged_body_q = state_in.body_q.numpy()
+                    for joint in roots:
+                        np.testing.assert_allclose(staged_body_q[joint_child[joint]], body_q[joint_child[joint]])
 
     def test_connect_anchor_precision_far_from_origin(self):
         builder = newton.ModelBuilder()
