@@ -9,6 +9,7 @@ import numpy as np
 
 from ...geometry import GeoType, ShapeFlags
 from ...sim import Model
+from ...sim.shape_contact_pairs import _PAIR_CHUNK_SIZE
 from .collision_masks import (
     NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT,
     CollisionGraphCompileResult,
@@ -215,44 +216,81 @@ def compile_static_collision_exceptions(model: Model, layout: ShapeLayout, *, re
             static_shape = shapes[static_slot]
             if static_shape < 0:
                 continue
-            moving_shapes = shapes[candidates]
-            moving_shapes = moving_shapes[moving_shapes >= 0]
-            if not len(moving_shapes):
-                continue
-            pairs = np.column_stack((np.full(len(moving_shapes), static_shape), moving_shapes))
-            if np.any(model.shape_collision_filter_mask(pairs)):
-                has_static_filter = True
+            for start in range(0, len(candidates), _PAIR_CHUNK_SIZE):
+                moving_shapes = shapes[candidates[start : start + _PAIR_CHUNK_SIZE]]
+                if np.any(moving_shapes < 0):
+                    moving_shapes = moving_shapes[moving_shapes >= 0]
+                if not len(moving_shapes):
+                    continue
+                pairs = np.column_stack((np.full(len(moving_shapes), static_shape), moving_shapes))
+                if np.any(model.shape_collision_filter_mask(pairs)):
+                    has_static_filter = True
+                    break
+            if has_static_filter:
                 break
         if has_static_filter:
             break
     if not has_static_filter:
         return None
 
-    count = len(layout.representative_shapes)
+    bodies = layout.body_indices
     present = layout.world_shapes >= 0
 
     if np.any(groups[layout.world_shapes[present]] != np.broadcast_to(slot_groups, present.shape)[present]):
         raise ValueError("Native MuJoCo collision groups must match across corresponding geom slots.")
-    # The exception path also needs body/body exclusions. Collect only
-    # cross-body slot pairs, querying each world without unpacking or caching
-    # all replicated filters. Missing slots are ignored as in layout compilation.
-    a, b = np.triu_indices(count, k=1)
-    cross_body = layout.body_indices[a] != layout.body_indices[b]
-    slot_pairs = np.column_stack((a[cross_body], b[cross_body]))
-    filtered = np.zeros(len(slot_pairs), dtype=bool)
-    for shapes in layout.world_shapes:
-        world_pairs = shapes[slot_pairs]
-        valid = np.all(world_pairs >= 0, axis=1)
-        filtered[valid] |= model.shape_collision_filter_mask(world_pairs[valid])
-    excluded = slot_pairs[filtered]
+    # Enumerate each moving body's slots against static slots and later bodies.
+    # This avoids static/static and same-body pairs and bounds query scratch.
+    excluded_chunks = []
+    moving_bodies = bodies[moving_slots]
+    for body in np.unique(moving_bodies):
+        first = moving_slots[moving_bodies == body]
+        second = np.flatnonzero((bodies < 0) | (bodies > body))
+        if not len(second):
+            continue
+        rows_per_chunk = max(1, _PAIR_CHUNK_SIZE // len(second))
+        for start in range(0, len(first), rows_per_chunk):
+            rows = first[start : start + rows_per_chunk]
+            for column_start in range(0, len(second), _PAIR_CHUNK_SIZE):
+                columns = second[column_start : column_start + _PAIR_CHUNK_SIZE]
+                filtered = np.zeros((len(rows), len(columns)), dtype=bool)
+                for shapes in layout.world_shapes:
+                    shape_rows, shape_columns = shapes[rows], shapes[columns]
+                    valid = None
+                    if np.any(shape_rows < 0) or np.any(shape_columns < 0):
+                        valid = (shape_rows[:, None] >= 0) & (shape_columns[None, :] >= 0)
+                        if not np.any(valid):
+                            continue
+                    world_pairs = np.empty((*filtered.shape, 2), dtype=layout.world_shapes.dtype)
+                    world_pairs[:, :, 0] = shape_rows[:, None]
+                    world_pairs[:, :, 1] = shape_columns
+                    if valid is None:
+                        filtered |= model.shape_collision_filter_mask(world_pairs.reshape(-1, 2)).reshape(
+                            filtered.shape
+                        )
+                    else:
+                        filtered[valid] |= model.shape_collision_filter_mask(world_pairs[valid])
+                row, column = np.nonzero(filtered)
+                if len(row):
+                    pairs = np.column_stack((rows[row], columns[column]))
+                    pairs.sort(axis=1)
+                    excluded_chunks.append(pairs)
+    if len(excluded_chunks) > 1:
+        excluded = np.concatenate(excluded_chunks)
+    elif excluded_chunks:
+        excluded = excluded_chunks[0]
+    else:
+        excluded = np.empty((0, 2), dtype=np.int32)
+    if len(excluded) > 1:
+        excluded = excluded[np.lexsort((excluded[:, 1], excluded[:, 0]))]
     for world, shapes in enumerate(layout.world_shapes):
-        world_pairs = shapes[excluded]
-        world_pairs = world_pairs[np.all(world_pairs >= 0, axis=1)]
-        if len(world_pairs) and not np.all(model.shape_collision_filter_mask(world_pairs)):
-            raise ValueError(
-                f"SolverMuJoCo collision filters differ in world {world}; "
-                "native MuJoCo requires shared exclusions for corresponding geom slots."
-            )
+        for start in range(0, len(excluded), _PAIR_CHUNK_SIZE):
+            world_pairs = shapes[excluded[start : start + _PAIR_CHUNK_SIZE]]
+            world_pairs = world_pairs[np.all(world_pairs >= 0, axis=1)]
+            if len(world_pairs) and not np.all(model.shape_collision_filter_mask(world_pairs)):
+                raise ValueError(
+                    f"SolverMuJoCo collision filters differ in world {world}; "
+                    "native MuJoCo requires shared exclusions for corresponding geom slots."
+                )
 
     masks = compile_newton_collision_groups(slot_groups)
     if (

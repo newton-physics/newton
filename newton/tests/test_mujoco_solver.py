@@ -9,6 +9,7 @@ import math
 import os
 import tempfile
 import time
+import tracemalloc
 import unittest
 import warnings
 import xml.etree.ElementTree as ET
@@ -40,7 +41,11 @@ from newton._src.solvers.mujoco.enums import (
     _JointType,
 )
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
-from newton._src.solvers.mujoco.geometry import build_shape_layout, compile_layout_collision_masks
+from newton._src.solvers.mujoco.geometry import (
+    build_shape_layout,
+    compile_layout_collision_masks,
+    compile_static_collision_exceptions,
+)
 from newton._src.solvers.mujoco.kernels import (
     convert_solref,
     quat_rotate_inv_normalized,
@@ -3802,10 +3807,57 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                         for name, values in properties.items():
                             np.testing.assert_allclose(values, contact_properties[world][name], rtol=1e-6, atol=1e-7)
 
+    def test_large_static_exception_layout_bounds_memory(self):
+        """Compile a large static layout without a quadratic slot-pair allocation."""
+        builder = newton.ModelBuilder()
+        body_a, body_b = builder.add_body(), builder.add_body()
+        allowed_a = builder.add_shape_sphere(body_a, radius=0.1)
+        denied_a = builder.add_shape_sphere(body_a, radius=0.1)
+        first_b = builder.add_shape_sphere(body_b, radius=0.1)
+        second_b = builder.add_shape_sphere(body_b, radius=0.1)
+        static = builder.add_shape_sphere(-1, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1))
+        disabled = newton.ModelBuilder.ShapeConfig(collision_group=0)
+        disabled_shapes = [builder.add_shape_sphere(-1, radius=0.01, cfg=disabled) for _ in range(2048)]
+        builder.add_shape_collision_filter_pair(static, denied_a)
+        builder.add_shape_collision_filter_pair(denied_a, first_b)
+        builder.add_shape_collision_filter_pair(disabled_shapes[0], allowed_a)
+        model = builder.finalize(device="cpu")
+        layout = build_shape_layout(
+            model, skip_visual_only_geoms=True, include_sites=False, required_shapes=set(), match_collision_flags=True
+        )
+
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            with patch("newton._src.solvers.mujoco.geometry._PAIR_CHUNK_SIZE", 1024):
+                _contype, _affinity, body_filters, static_filters, restored = compile_static_collision_exceptions(
+                    model, layout
+                )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+
+        self.assertLess(peak - baseline, 16 * 1024 * 1024)
+        self.assertEqual(body_filters, [(body_a, body_b)])
+        self.assertEqual(static_filters, [(static, body_a)])
+        self.assertEqual(
+            {frozenset(pair) for pair in restored},
+            {
+                frozenset((static, allowed_a)),
+                frozenset((allowed_a, first_b)),
+                frozenset((allowed_a, second_b)),
+                frozenset((denied_a, second_b)),
+            },
+        )
+
     @requires(*MUJOCO_MODULES)
     def test_static_filter_rejects_world_mismatches(self):
         """Detect static and body filter mismatches, including later-world exceptions."""
-        for mismatch in ("first_static", "later_static", "body", "groups"):
+        for mismatch in ("first_static", "later_static", "body", "body_ineligible", "groups"):
             with self.subTest(mismatch=mismatch):
                 builder = newton.ModelBuilder()
                 for world_index in range(2):
@@ -3824,7 +3876,9 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                     )
                     if mismatch not in ("first_static", "later_static") or world_index == (mismatch == "later_static"):
                         world.add_shape_collision_filter_pair(static, denied)
-                    if mismatch == "body" and world_index == 1:
+                    if mismatch == "body_ineligible":
+                        world.shape_collision_group[other] = 0
+                    if mismatch in ("body", "body_ineligible") and world_index == 1:
                         world.add_shape_collision_filter_pair(allowed, other)
                     if mismatch == "groups" and world_index == 1:
                         world.shape_collision_group[allowed] = 2
@@ -17603,6 +17657,39 @@ class TestMuJoCoPerWorldMeshLayout(unittest.TestCase):
         model = builder.finalize()
         with self.assertRaisesRegex(ValueError, "collision filters differ in world"):
             SolverMuJoCo(model)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_on_mesh_absent_from_other_world(self):
+        """Keep restored pairs when an excluded mesh slot exists in only one world."""
+        builder = newton.ModelBuilder()
+        for count in (2, 5):
+            world = _build_hull_world(count)
+            ground = world.add_ground_plane()
+            if count == 5:
+                world.add_shape_collision_filter_pair(4, ground)
+            builder.add_world(world)
+        model = builder.finalize(device="cpu")
+        layout = build_shape_layout(
+            model, skip_visual_only_geoms=True, include_sites=False, required_shapes=set(), match_collision_flags=True
+        )
+        with patch("newton._src.solvers.mujoco.geometry._PAIR_CHUNK_SIZE", 3):
+            _contype, _affinity, _body_filters, static_filters, restored = compile_static_collision_exceptions(
+                model, layout
+            )
+
+        slots = {int(shape): slot for slot, shape in enumerate(layout.representative_shapes)}
+        shape_world = model.shape_world.numpy()
+        self.assertEqual(len(static_filters), 1)
+        for world, count in enumerate((2, 5)):
+            shapes = np.flatnonzero(shape_world == world)
+            ground = int(shapes[count + 1])
+            expected = {frozenset((ground, int(shapes[hull]))) for hull in range(count - (world == 1))}
+            actual = set()
+            for pair in restored:
+                pair_shapes = layout.world_shapes[world, [slots[shape] for shape in pair]]
+                if np.all(pair_shapes >= 0):
+                    actual.add(frozenset(map(int, pair_shapes)))
+            self.assertEqual(actual, expected)
 
     @requires(*MUJOCO_MODULES)
     def test_mixed_mesh_and_cone_asset_names(self):
