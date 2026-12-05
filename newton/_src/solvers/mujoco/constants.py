@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+_STATIC_COLLISION_PROXY_METADATA = "newton:static_collision_proxy_v1"
+"""MJCF text item describing exported world-shape proxies and generated contact pairs."""
+
+
 DEFAULT_LIMIT_SOLREF = (0.02, 1.0)
 """MuJoCo's implicit default joint-limit solref pair."""
 

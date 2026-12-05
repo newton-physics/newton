@@ -1163,6 +1163,9 @@ body excludes also carry the group restrictions. Generated pairs use the same
 material-mixing rules as ordinary contacts and update when shape properties
 change; authored contact pairs retain their overrides. MuJoCo's usual
 suppression of contacts between immovable weld groups still applies.
+``save_to_mjcf`` records which bodies and pairs it generated so Newton can
+restore world ownership and the original shape filters when re-importing
+the file. Unmodified MuJoCo still uses the explicit bodies and pairs.
 
 Without an effective world-shape filter, the solver instead uses the
 established legacy graph-color approximation when group-only masks are

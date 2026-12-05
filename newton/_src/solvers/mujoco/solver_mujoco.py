@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.metadata as importlib_metadata
+import json
 import logging
 import math
 import os
@@ -58,6 +60,7 @@ from .collision_masks import (
 )
 from .condim import finalize_condim, resolve_shape_condim, shapes_rolling_without_torsion, skip_imported_condim
 from .constants import (
+    _STATIC_COLLISION_PROXY_METADATA,
     DEFAULT_LIMIT_SOLREF,
     FLOAT64_EPS,
     KINEMATIC_LOCK_INERTIA_RATIO,
@@ -10325,6 +10328,17 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         values = getattr(self.mjw_model, f"pair_{field}").numpy()[0]
                         for pair in generated_pair_entries:
                             setattr(pair, field, values[pair.id])
+                if static_shape_bodies:
+                    # The proxy bodies and their generated pairs are a MuJoCo
+                    # representation of Newton's world shapes and filters.
+                    metadata = {
+                        "bodies": [body.name for body in static_shape_bodies.values()],
+                        "pairs": [[pair.geomname1, pair.geomname2] for pair in generated_pair_entries],
+                    }
+                    encoded = base64.b64encode(json.dumps(metadata, separators=(",", ":")).encode("utf-8")).decode(
+                        "ascii"
+                    )
+                    spec.add_text(name=_STATIC_COLLISION_PROXY_METADATA, data=encoded)
                 # Only persist ``solreflimit`` for ``SOLREF_MODE_RAW`` joints
                 # (authored MuJoCo values). For ``SOLREF_MODE_FORCE_SPACE``
                 # the runtime ``jnt_solref`` is the post-``factor`` value;

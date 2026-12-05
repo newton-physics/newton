@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
 import re
@@ -26,6 +28,7 @@ from ..sim.model import Model
 from ..solvers.mujoco import dcmotor
 from ..solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_DOMAIN_UNSET, compile_collision_masks
 from ..solvers.mujoco.constants import (
+    _STATIC_COLLISION_PROXY_METADATA,
     DEFAULT_LIMIT_SOLREF,
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
@@ -777,6 +780,14 @@ def parse_mjcf(
     start_body_count = len(builder.body_mass)
 
     contact_sections = root.findall("contact")
+    proxy_text = next(
+        (item for item in root.findall("custom/text") if item.get("name") == _STATIC_COLLISION_PROXY_METADATA), None
+    )
+    proxy_metadata = (
+        json.loads(base64.b64decode(proxy_text.get("data") or proxy_text.text)) if proxy_text is not None else {}
+    )
+    proxy_names = set(proxy_metadata.get("bodies", ()))
+    generated_pair_names = {frozenset(pair) for pair in proxy_metadata.get("pairs", ())}
 
     use_degrees = True  # angles are in degrees by default
     eulerseq = "xyz"  # default sequence (lowercase = intrinsic axes, per MuJoCo)
@@ -3729,6 +3740,7 @@ def parse_mjcf(
     # Maps raw MJCF body/site names to their builder indices.
     # Used to resolve equality constraints and actuators that reference entities by their short name.
     body_name_to_idx: dict[str, int] = {}
+    proxy_shapes: dict[str, list[int]] = {}
     site_name_to_idx: dict[str, int] = {}
     # Spatial tendons need exact authored names within this import, without label aliases.
     raw_site_name_to_idx: dict[str, int] = {}
@@ -3760,14 +3772,31 @@ def parse_mjcf(
 
         for body in world.findall("body"):
             body_name = sanitize_name(body.attrib.get("name", f"body_{builder.body_count}"))
-            root_body_boundaries.append((len(joint_indices), body_name))
-            parse_body(
-                body,
-                root_parent,
-                world_defaults,
-                incoming_xform=effective_xform,
-                parent_label_path=root_label_path,
-            )
+            if body_name in proxy_names:
+                proxy_xform = xform * wp.transform(
+                    parse_vec(body.attrib, "pos", (0.0, 0.0, 0.0)) * scale, parse_orientation(body.attrib)
+                )
+                shape_start = len(builder.shape_type)
+                visual_shapes.extend(
+                    _process_body_geoms(
+                        body.findall("geom"),
+                        world_defaults,
+                        body_name,
+                        -1,
+                        incoming_xform=proxy_xform,
+                        label_prefix=f"{root_label_path}/{body_name}",
+                    )
+                )
+                proxy_shapes[body_name] = list(range(shape_start, len(builder.shape_type)))
+            else:
+                root_body_boundaries.append((len(joint_indices), body_name))
+                parse_body(
+                    body,
+                    root_parent,
+                    world_defaults,
+                    incoming_xform=effective_xform,
+                    parent_label_path=root_label_path,
+                )
 
         # -----------------
         # add static geoms — partition by class so `parse_visuals=False` /
@@ -3866,6 +3895,8 @@ def parse_mjcf(
                 return idx
         return None
 
+    generated_pairs: set[tuple[int, int]] = set()
+
     if has_pair_attrs:
         # Parse <pair> elements - explicit contact pairs with custom properties
         pairs = (pair for contact in contact_sections for pair in contact.findall("pair"))
@@ -3890,6 +3921,11 @@ def parse_mjcf(
                 if verbose:
                     logger.warning("<pair> references unknown geom '%s', skipping", geom2_name)
                 continue
+            if frozenset((geom1_name, geom2_name)) in generated_pair_names:
+                generated_pairs.add(tuple(sorted((geom1_idx, geom2_idx))))
+                # Regenerate this pair from the imported geom materials rather
+                # than freezing the saved mixed values as an authored override.
+                continue
 
             # Parse attributes using the standard custom attribute parsing
             pair_attrs = parse_custom_attributes(merged_attrib, builder_custom_attr_pair, parsing_mode="mjcf")
@@ -3912,6 +3948,17 @@ def parse_mjcf(
             if verbose:
                 logger.info("Parsed contact pair: %s (%s) <-> %s (%s)", geom1_name, geom1_idx, geom2_name, geom2_idx)
 
+    def body_colliders(name):
+        shapes = proxy_shapes.get(name)
+        if shapes is None:
+            body_idx = body_name_to_idx.get(name)
+            if body_idx is None:
+                if verbose:
+                    logger.warning("<exclude> references unknown body '%s', skipping", name)
+                return None
+            shapes = builder.body_shapes[body_idx]
+        return [shape for shape in shapes if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES]
+
     # Parse <exclude> elements - body pairs to exclude from collision detection
     for contact in contact_sections:
         for exclude in contact.findall("exclude"):
@@ -3927,29 +3974,20 @@ def parse_mjcf(
             body1_name = body1_name.replace("-", "_")
             body2_name = body2_name.replace("-", "_")
 
-            # Look up body indices by raw MJCF name
-            body1_idx = body_name_to_idx.get(body1_name)
-            if body1_idx is None:
-                if verbose:
-                    logger.warning("<exclude> references unknown body '%s', skipping", body1_name)
+            body1_shapes = body_colliders(body1_name)
+            body2_shapes = body_colliders(body2_name)
+            if body1_shapes is None or body2_shapes is None:
                 continue
 
-            body2_idx = body_name_to_idx.get(body2_name)
-            if body2_idx is None:
-                if verbose:
-                    logger.warning("<exclude> references unknown body '%s', skipping", body2_name)
-                continue
-
-            # The broad phase only ever tests colliding shapes, so sites and visual-only shapes need no filter pairs.
-            body1_shapes, body2_shapes = (
-                [shape for shape in builder.body_shapes[body] if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES]
-                for body in (body1_idx, body2_idx)
-            )
-
-            # Add all shape pairs from these bodies to collision filter
+            # The saved MuJoCo representation excludes whole body pairs, then
+            # restores the allowed subset as explicit generated geom pairs.
+            restored_count = 0
             for shape1_idx in body1_shapes:
                 for shape2_idx in body2_shapes:
-                    builder.add_shape_collision_filter_pair(shape1_idx, shape2_idx)
+                    if generated_pairs and tuple(sorted((shape1_idx, shape2_idx))) in generated_pairs:
+                        restored_count += 1
+                    else:
+                        builder.add_shape_collision_filter_pair(shape1_idx, shape2_idx)
 
             if verbose:
                 logger.info(
@@ -3958,7 +3996,7 @@ def parse_mjcf(
                     len(body1_shapes),
                     body2_name,
                     len(body2_shapes),
-                    len(body1_shapes) * len(body2_shapes),
+                    len(body1_shapes) * len(body2_shapes) - restored_count,
                 )
 
     # -----------------
