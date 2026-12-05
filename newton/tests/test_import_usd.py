@@ -3,6 +3,7 @@
 
 import builtins
 import hashlib
+import itertools
 import logging
 import math
 import os
@@ -9657,6 +9658,48 @@ def Xform "Articulation" (
                     model.mujoco.equality_constraint_body2.numpy()[0], result["path_body_map"]["/World/First/Floater"]
                 )
 
+        # The deferred local endpoint also retains its native CONNECT when a parent
+        # articulation and an unrelated orphan world joint are imported together.
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+        root = UsdGeom.Xform.Define(stage, "/World/Rig")
+        UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+        child = UsdGeom.Xform.Define(stage, "/World/Rig/Child")
+        orphan = UsdGeom.Xform.Define(stage, "/World/Orphan")
+        for body in (root, child, orphan):
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+        connect = UsdPhysics.SphericalJoint.Define(stage, "/World/Rig/Connect")
+        connect.CreateBody0Rel().SetTargets([root.GetPath()])
+        connect.CreateBody1Rel().SetTargets([child.GetPath()])
+        connect.CreateExcludeFromArticulationAttr(True)
+        connect.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityConnectAPI"]))
+        orphan_joint = UsdPhysics.FixedJoint.Define(stage, "/World/OrphanJoint")
+        orphan_joint.CreateBody1Rel().SetTargets([orphan.GetPath()])
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        parent = builder.add_link(label="Parent", mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_articulation([builder.add_joint_free(parent)])
+        result = builder.add_usd(stage, parent_body=parent, convert_mjc_equality_constraints=False)
+        self.assertEqual(builder.joint_articulation[result["path_joint_map"]["/World/OrphanJoint"]], -1)
+        model = builder.finalize(device="cpu")
+        with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone world roots"):
+            solver = SolverMuJoCo(model, use_mujoco_cpu=True, njmax=16, nconmax=0)
+        mj_model = solver.mj_model
+        connect_ids = np.flatnonzero(mj_model.eq_type == mujoco.mjtEq.mjEQ_CONNECT)
+        self.assertEqual(len(connect_ids), 1)
+        connect_id = connect_ids[0]
+        self.assertTrue(mj_model.eq_active0[connect_id])
+        native_bodies = [
+            mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, body_id)
+            for body_id in (mj_model.eq_obj1id[connect_id], mj_model.eq_obj2id[connect_id])
+        ]
+        self.assertEqual(native_bodies, ["_World_Rig", "_World_Rig_Child"])
+
     @requires("pxr.Usd")
     def test_excluded_joint_single_body_articulations(self):
         """Keep each excluded-joint endpoint in its own articulation."""
@@ -9907,6 +9950,164 @@ def Xform "Articulation" (
                             for shape2 in shapes[i + 1 :]:
                                 pair = tuple(sorted((shape1, shape2)))
                                 self.assertEqual(pair in builder.shape_collision_filter_pairs, not last_self_collisions)
+
+    @requires("pxr.Usd")
+    def test_deferred_parent_with_unrelated_orphan_world_joint(self):
+        """Keep deferred parent attachments contiguous without absorbing an orphan joint."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        for equality in (False, True):
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+            UsdPhysics.Scene.Define(stage, "/physicsScene")
+            root = UsdGeom.Sphere.Define(stage, "/World/Rig")
+            UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+            collision_attr = root.GetPrim().CreateAttribute("newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool)
+            child = UsdGeom.Sphere.Define(stage, "/World/Rig/Child")
+            for body in (root, child):
+                body.CreateRadiusAttr(0.1)
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                UsdPhysics.CollisionAPI.Apply(body.GetPrim())
+                mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                mass.CreateMassAttr(1.0)
+                mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+                mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+            loop = UsdPhysics.SphericalJoint.Define(stage, "/World/Rig/Loop")
+            loop.CreateBody0Rel().SetTargets([root.GetPath()])
+            loop.CreateBody1Rel().SetTargets([child.GetPath()])
+            loop.CreateExcludeFromArticulationAttr(True)
+            loop.CreateCollisionEnabledAttr(True)
+            if equality:
+                loop.GetPrim().SetMetadata(
+                    "apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityConnectAPI"])
+                )
+
+            orphan_body = UsdGeom.Xform.Define(stage, "/World/Orphan")
+            UsdPhysics.RigidBodyAPI.Apply(orphan_body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(orphan_body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+            orphan = UsdPhysics.FixedJoint.Define(stage, "/World/OrphanJoint")
+            orphan.CreateBody1Rel().SetTargets([orphan_body.GetPath()])
+
+            for ordered, self_collisions, filter_parent in (
+                (False, False, False),
+                (True, False, False),
+                (False, True, False),
+                (True, True, False),
+                (False, True, True),
+                (True, True, True),
+            ):
+                with self.subTest(
+                    equality=equality, ordered=ordered, self_collisions=self_collisions, filter_parent=filter_parent
+                ):
+                    collision_attr.Set(self_collisions)
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="Parent")
+                    parent_shape = builder.add_shape_sphere(parent, radius=0.1)
+                    parent_joint = builder.add_joint_free(parent)
+                    builder.add_articulation([parent_joint])
+                    result = builder.add_usd(
+                        stage,
+                        parent_body=parent,
+                        base_joint={"joint_type": newton.JointType.FIXED, "collision_filter_parent": filter_parent},
+                        bodies_follow_joint_ordering=ordered,
+                        convert_mjc_equality_constraints=False,
+                    )
+                    bodies = result["path_body_map"]
+                    root_id, child_id = bodies[str(root.GetPath())], bodies[str(child.GetPath())]
+                    for body_id in (root_id, child_id):
+                        base = next(i for i, b in enumerate(builder.joint_child) if b == body_id)
+                        self.assertEqual(builder.joint_parent[base], parent)
+                        self.assertEqual(builder.joint_articulation[base], 0)
+                    orphan_id = result["path_joint_map"]["/World/OrphanJoint"]
+                    self.assertEqual(builder.joint_parent[orphan_id], -1)
+                    self.assertEqual(builder.joint_child[orphan_id], bodies["/World/Orphan"])
+                    self.assertEqual(builder.joint_articulation[orphan_id], -1)
+                    shapes = [parent_shape, *(result["path_shape_map"][str(body.GetPath())] for body in (root, child))]
+                    for i, first in enumerate(shapes):
+                        for second in shapes[i + 1 :]:
+                            filtered = not self_collisions or (filter_parent and first == parent_shape)
+                            self.assertEqual(
+                                tuple(sorted((first, second))) in builder.shape_collision_filter_pairs, filtered
+                            )
+                    model = builder.finalize(device="cpu")
+                    if equality:
+                        self.assertEqual(model.mujoco.equality_constraint_body1.numpy()[0], root_id)
+                        self.assertEqual(model.mujoco.equality_constraint_body2.numpy()[0], child_id)
+                    else:
+                        loop_id = result["path_joint_map"]["/World/Rig/Loop"]
+                        self.assertEqual(builder.joint_parent[loop_id], root_id)
+                        self.assertEqual(builder.joint_child[loop_id], child_id)
+                        self.assertEqual(builder.joint_articulation[loop_id], -1)
+
+    @requires("pxr.Usd")
+    def test_deferred_zero_mass_body_keeps_fixed_base(self):
+        """Keep fixed bases on massless articulation-owned excluded-joint endpoints."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+        root = UsdGeom.Xform.Define(stage, "/World/Rig")
+        UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+        UsdPhysics.RigidBodyAPI.Apply(root.GetPrim())
+        mass = UsdPhysics.MassAPI.Apply(root.GetPrim())
+        mass.CreateMassAttr(1.0)
+        mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+        mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+        child = UsdGeom.Xform.Define(stage, "/World/Rig/Child")
+        UsdPhysics.RigidBodyAPI.Apply(child.GetPrim())
+        loose = UsdGeom.Xform.Define(stage, "/World/Unowned")
+        UsdPhysics.RigidBodyAPI.Apply(loose.GetPrim())
+        loop = UsdPhysics.SphericalJoint.Define(stage, "/World/Rig/Loop")
+        loop.CreateBody0Rel().SetTargets([root.GetPath()])
+        loop.CreateBody1Rel().SetTargets([child.GetPath()])
+        loop.CreateExcludeFromArticulationAttr(True)
+        orphan_body = UsdGeom.Xform.Define(stage, "/World/Orphan")
+        UsdPhysics.RigidBodyAPI.Apply(orphan_body.GetPrim())
+        mass = UsdPhysics.MassAPI.Apply(orphan_body.GetPrim())
+        mass.CreateMassAttr(1.0)
+        mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+        mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+        orphan = UsdPhysics.FixedJoint.Define(stage, "/World/OrphanJoint")
+        orphan.CreateBody1Rel().SetTargets([orphan_body.GetPath()])
+
+        for attached, ordered, with_orphan in itertools.product((False, True), repeat=3):
+            with self.subTest(attached=attached, ordered=ordered, with_orphan=with_orphan):
+                orphan_body.GetPrim().SetActive(with_orphan)
+                orphan.GetPrim().SetActive(with_orphan)
+                builder = newton.ModelBuilder()
+                parent = -1
+                if attached:
+                    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="Parent")
+                    builder.add_articulation([builder.add_joint_free(parent)])
+                result = builder.add_usd(
+                    stage, parent_body=parent, floating=False, bodies_follow_joint_ordering=ordered
+                )
+                bodies = result["path_body_map"]
+                model = builder.finalize(device="cpu")
+                child_id = bodies["/World/Rig/Child"]
+                base = next(i for i, b in enumerate(builder.joint_child) if b == child_id)
+                self.assertEqual(builder.body_mass[child_id], 0.0)
+                self.assertEqual(builder.joint_type[base], newton.JointType.FIXED)
+                self.assertEqual(builder.joint_parent[base], parent)
+                self.assertGreaterEqual(builder.joint_articulation[base], 0)
+                self.assertNotIn(bodies["/World/Unowned"], builder.joint_child)
+                loop_id = result["path_joint_map"]["/World/Rig/Loop"]
+                self.assertEqual(builder.joint_parent[loop_id], bodies["/World/Rig"])
+                self.assertEqual(builder.joint_child[loop_id], child_id)
+                self.assertEqual(builder.joint_articulation[loop_id], -1)
+                if with_orphan:
+                    orphan_id = result["path_joint_map"]["/World/OrphanJoint"]
+                    self.assertEqual(builder.joint_parent[orphan_id], -1)
+                    self.assertEqual(builder.joint_child[orphan_id], bodies["/World/Orphan"])
+                    self.assertEqual(builder.joint_articulation[orphan_id], -1)
+                if not attached:
+                    view = ArticulationView(model, pattern="/World/Rig/Child")
+                    np.testing.assert_array_equal(view.articulation_ids.numpy(), [[builder.joint_articulation[base]]])
 
     @requires("pxr.Usd")
     def test_excluded_joints_with_deferred_endpoints(self):
