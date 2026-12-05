@@ -239,9 +239,8 @@ vec2 bump(vec2 x)
     return (floor(x / 2.0) + 2.0 * max(x / 2.0 - floor(x / 2.0) - 0.5, 0.0));
 }
 
-float checker(vec2 uv)
+float checker(vec2 uv, float width)
 {
-    float width = filterwidth(uv);
     vec2 p0 = uv - 0.5 * width;
     vec2 p1 = uv + 0.5 * width;
 
@@ -390,19 +389,25 @@ void main()
     float texture_enable = Material.w;
     float checker_scale = 1.0;
 
+    // Material can differ between fragment invocations in an instanced draw.
+    // Compute derivatives before branching on the material.
+    vec2 tex_dx = dFdx(TexCoord);
+    vec2 tex_dy = dFdy(TexCoord);
+    vec2 checker_uv = LocalPos.xy * checker_scale;
+    float checker_width = filterwidth(checker_uv);
+
     // convert to linear space
     vec3 albedo = pow(ObjectColor, vec3(2.2));
     if (texture_enable > 0.5)
     {
-        vec3 tex_color = texture(albedo_map, TexCoord).rgb;
+        vec3 tex_color = textureGrad(albedo_map, TexCoord, tex_dx, tex_dy).rgb;
         albedo *= pow(tex_color, vec3(2.2));
     }
 
     // Optional checker pattern in object-space so it follows instance transforms
     if (checker_enable > 0.0)
     {
-        vec2 uv = LocalPos.xy * checker_scale;
-        float cb = checker(uv);
+        float cb = checker(checker_uv, checker_width);
         vec3 albedo2 = albedo*0.7;
         // pick between the two colors
         albedo = mix(albedo, albedo2, cb);

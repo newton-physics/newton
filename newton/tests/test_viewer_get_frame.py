@@ -2135,9 +2135,14 @@ class TestViewerGLGetFrame(unittest.TestCase):
             xforms = wp.array([wp.transform_identity()], dtype=wp.transform, device=viewer.device)
             scales = wp.array([(1.0, 1.0, 1.0)], dtype=wp.vec3, device=viewer.device)
             colors = wp.array([(1.0, 1.0, 1.0)], dtype=wp.vec3, device=viewer.device)
-            materials = wp.array([(0.5, 0.0, 0.0, 1.0)], dtype=wp.vec4, device=viewer.device)
 
-            def render(uvs: np.ndarray, texture_transform=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))) -> np.ndarray:
+            def render(
+                uvs: np.ndarray,
+                texture_transform=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+                *,
+                checker: bool = False,
+                mixed_neighbor: bool = False,
+            ) -> np.ndarray:
                 mesh = newton.Mesh(
                     points,
                     indices,
@@ -2156,12 +2161,25 @@ class TestViewerGLGetFrame(unittest.TestCase):
                     geo_src=mesh,
                     hidden=True,
                 )
+                instance_xforms, instance_scales, instance_colors = xforms, scales, colors
+                if mixed_neighbor:
+                    instance_xforms = wp.array(
+                        [wp.transform_identity(), wp.transform((2.01, 0.0, 0.0), wp.quat_identity())],
+                        dtype=wp.transform,
+                        device=viewer.device,
+                    )
+                    instance_scales = wp.array([(1.0, 1.0, 1.0)] * 2, dtype=wp.vec3, device=viewer.device)
+                    instance_colors = wp.array([(1.0, 1.0, 1.0)] * 2, dtype=wp.vec3, device=viewer.device)
+                material_values = [(0.5, 0.0, float(checker), 1.0)]
+                if mixed_neighbor:
+                    material_values.append((0.5, 0.0, 0.0, 0.0))
+                materials = wp.array(material_values, dtype=wp.vec4, device=viewer.device)
                 viewer.log_instances(
                     "/test/texture_transform_instance",
                     "/test/texture_transform",
-                    xforms,
-                    scales,
-                    colors,
+                    instance_xforms,
+                    instance_scales,
+                    instance_colors,
                     materials,
                 )
                 for _ in range(2):
@@ -2195,6 +2213,20 @@ class TestViewerGLGetFrame(unittest.TestCase):
             visible = np.any(expected > 8, axis=2)
             self.assertGreater(np.std(expected[visible]), 30.0, "the texture control was not visibly asymmetric")
             self.assertLess(np.abs(actual.astype(np.int16) - expected.astype(np.int16))[visible].mean(), 2.0)
+
+            # An adjacent instance has different per-fragment material branches.
+            # Its presence must not change texture filtering or the checker on
+            # the first instance. Repeat the UVs to exercise mipmapped sampling.
+            tiled_uvs = source_uvs * 16.0
+            plain = render(tiled_uvs)
+            reference = render(tiled_uvs, checker=True)
+            mixed = render(tiled_uvs, checker=True, mixed_neighbor=True)
+            interior = np.any(reference > 8, axis=2)
+            for axis in (0, 1):
+                interior &= np.roll(interior, 1, axis=axis) & np.roll(interior, -1, axis=axis)
+            self.assertGreater(np.count_nonzero(interior), 100)
+            self.assertGreater(np.abs(plain.astype(np.int16) - reference.astype(np.int16))[interior].mean(), 1.0)
+            self.assertLess(np.abs(mixed.astype(np.int16) - reference.astype(np.int16))[interior].mean(), 2.0)
         finally:
             viewer.close()
 
