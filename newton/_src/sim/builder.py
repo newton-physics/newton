@@ -3232,8 +3232,8 @@ class ModelBuilder:
             value = getattr(value, component)
         return value
 
-    def _resolve_custom_frequency_articulation_owners(self) -> None:
-        """Populate declared owner attributes using frequency-local callbacks."""
+    def _resolve_custom_frequency_articulation_owners(self, *, retry_unresolved: bool = False) -> None:
+        """Populate declared owners, optionally retrying unresolved copied rows."""
         for frequency_key, frequency in self.custom_frequencies.items():
             resolver = frequency.articulation_owner_resolver
             if resolver is None:
@@ -3241,7 +3241,7 @@ class ModelBuilder:
 
             count = self._custom_frequency_counts.get(frequency_key, 0)
             resolved_count = self._custom_frequency_owner_resolved_counts.get(frequency_key, 0)
-            if resolved_count == count:
+            if resolved_count == count and (not retry_unresolved or count == 0):
                 continue
             if resolved_count > count:
                 raise RuntimeError(
@@ -3256,6 +3256,8 @@ class ModelBuilder:
                 raise ValueError(
                     f"Custom frequency '{frequency_key}' declares unknown articulation owner attribute '{owner_key}'"
                 )
+            if resolved_count == count and not any(int(owner) < 0 for owner in owner_attribute.values[:resolved_count]):
+                continue
 
             resolved_owners = list(resolver(self))
             if len(resolved_owners) != count:
@@ -3273,7 +3275,9 @@ class ModelBuilder:
                 owners = list(owner_attribute.values[:resolved_count])
             else:
                 owners = []
-            for row in range(resolved_count, count):
+            for row in range(count):
+                if row < resolved_count and (not retry_unresolved or owners[row] >= 0):
+                    continue
                 owner = resolved_owners[row]
                 if not self._is_integer_scalar(owner):
                     raise ValueError(
@@ -3286,7 +3290,10 @@ class ModelBuilder:
                         f"Articulation owner resolver for custom frequency '{frequency_key}' returned "
                         f"invalid articulation index {owner_index} at row {row}"
                     )
-                owners.append(owner_index)
+                if row < resolved_count:
+                    owners[row] = owner_index
+                else:
+                    owners.append(owner_index)
             owner_attribute.values = owners
             self._custom_frequency_owner_resolved_counts[frequency_key] = count
 
@@ -17775,7 +17782,7 @@ class ModelBuilder:
                 )
 
             # Add custom attributes onto the model (with lazy evaluation)
-            self._resolve_custom_frequency_articulation_owners()
+            self._resolve_custom_frequency_articulation_owners(retry_unresolved=True)
 
             # Resolve authoritative counts for custom frequencies
             # Use incremental _custom_frequency_counts as primary source, with safety fallback
