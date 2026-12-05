@@ -185,34 +185,66 @@ def compile_static_collision_exceptions(model: Model, layout: ShapeLayout, *, re
     Shape indices in the result refer to the representative world. Reserve one
     unused contype bit when flexes need their own collision mask.
     """
-    # Without a world collider there can be no static exception. In particular,
-    # avoid unpacking the filter store for every replicated world.
-    if not np.any(layout.body_indices < 0):
+    static_slots = np.flatnonzero(layout.body_indices < 0)
+    if not len(static_slots):
+        return None
+
+    moving_slots = np.flatnonzero(layout.body_indices >= 0)
+    if not len(moving_slots):
+        return None
+    groups = model.shape_collision_group.numpy()
+    slot_groups = groups[layout.representative_shapes]
+    moving_groups = slot_groups[moving_slots]
+
+    # Probe only potentially effective static/body pairs, one static slot and
+    # world at a time. A colliding ground alone is not a static exception, and
+    # unpacking the global filter store here scales with every replica.
+    has_static_filter = False
+    for static_slot in static_slots:
+        group = int(slot_groups[static_slot])
+        if group > 0:
+            eligible = (moving_groups == group) | (moving_groups < 0)
+        elif group < 0:
+            eligible = (moving_groups != 0) & (moving_groups != group)
+        else:
+            continue
+        candidates = moving_slots[eligible]
+        if not len(candidates):
+            continue
+        for shapes in layout.world_shapes:
+            static_shape = shapes[static_slot]
+            if static_shape < 0:
+                continue
+            moving_shapes = shapes[candidates]
+            moving_shapes = moving_shapes[moving_shapes >= 0]
+            if not len(moving_shapes):
+                continue
+            pairs = np.column_stack((np.full(len(moving_shapes), static_shape), moving_shapes))
+            if np.any(model.shape_collision_filter_mask(pairs)):
+                has_static_filter = True
+                break
+        if has_static_filter:
+            break
+    if not has_static_filter:
         return None
 
     count = len(layout.representative_shapes)
     present = layout.world_shapes >= 0
-    groups = model.shape_collision_group.numpy()
-    slot_groups = groups[layout.representative_shapes]
-    shape_to_slot = np.full(model.shape_count, -1, dtype=np.int32)
-    shape_to_slot[layout.world_shapes[present]] = np.broadcast_to(np.arange(count), present.shape)[present]
-    pairs = model.shape_collision_filter_pairs_array()
-    worlds = model.shape_world.numpy()[pairs]
-    pairs = pairs[(worlds[:, 0] == worlds[:, 1]) | np.any(worlds < 0, axis=1)]
-    excluded = shape_to_slot[pairs]
-    excluded = excluded[np.all(excluded >= 0, axis=1)]
-    excluded = excluded[layout.body_indices[excluded[:, 0]] != layout.body_indices[excluded[:, 1]]]
-    excluded = np.unique(np.sort(excluded, axis=1), axis=0)
-    static_filter = any(
-        (layout.body_indices[a] < 0) != (layout.body_indices[b] < 0)
-        and _group_pair_allowed(int(slot_groups[a]), int(slot_groups[b]))
-        for a, b in excluded
-    )
-    if not static_filter:
-        return None
 
     if np.any(groups[layout.world_shapes[present]] != np.broadcast_to(slot_groups, present.shape)[present]):
         raise ValueError("Native MuJoCo collision groups must match across corresponding geom slots.")
+    # The exception path also needs body/body exclusions. Collect only
+    # cross-body slot pairs, querying each world without unpacking or caching
+    # all replicated filters. Missing slots are ignored as in layout compilation.
+    a, b = np.triu_indices(count, k=1)
+    cross_body = layout.body_indices[a] != layout.body_indices[b]
+    slot_pairs = np.column_stack((a[cross_body], b[cross_body]))
+    filtered = np.zeros(len(slot_pairs), dtype=bool)
+    for shapes in layout.world_shapes:
+        world_pairs = shapes[slot_pairs]
+        valid = np.all(world_pairs >= 0, axis=1)
+        filtered[valid] |= model.shape_collision_filter_mask(world_pairs[valid])
+    excluded = slot_pairs[filtered]
     for world, shapes in enumerate(layout.world_shapes):
         world_pairs = shapes[excluded]
         world_pairs = world_pairs[np.all(world_pairs >= 0, axis=1)]
