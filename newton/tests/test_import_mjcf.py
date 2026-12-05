@@ -8109,6 +8109,35 @@ class TestImportMjcfActuatorsFrames(unittest.TestCase):
         self.assertAlmostEqual(site_xform[1], 2.5, places=5)
         self.assertAlmostEqual(site_xform[2], 3.5, places=5)
 
+    def test_unnamed_frame_geoms_have_unique_labels(self):
+        """Test that unnamed geoms in different frames of a body or the worldbody get distinct labels."""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame_labels">
+    <worldbody>
+        <geom type="plane" size="1 1 0.1"/>
+        <frame pos="0 0 1">
+            <geom size="0.1"/>
+        </frame>
+        <body name="body">
+            <frame pos="0.1 0 0">
+                <geom size="0.05"/>
+                <frame pos="0.1 0 0">
+                    <geom size="0.05"/>
+                </frame>
+            </frame>
+            <frame pos="-0.1 0 0">
+                <geom size="0.05"/>
+            </frame>
+        </body>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+
+        self.assertEqual(builder.shape_count, 5)
+        self.assertEqual(len(set(builder.shape_label)), builder.shape_count, builder.shape_label)
+
     def test_site_size_defaults(self):
         """Test that site size matches MuJoCo behavior for partial values.
 
