@@ -16,6 +16,7 @@ from newton._src.usd.utils import get_transform
 from newton._src.utils.import_usd import _is_uniform_scale
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
 from newton.tests.unittest_utils import assert_np_equal, requires
+from newton.usd import SchemaResolverPhysx
 
 
 class TestImportUsdArticulation(unittest.TestCase):
@@ -571,6 +572,295 @@ def Xform "Root" (
                     newton.ModelBuilder().add_usd(stage, xform=import_xform, load_visual_shapes=False)
                 attr.Set(original)
                 self.assertTrue(any("different anchor positions" in str(w.message) for w in caught))
+
+        # An imported subtree may inherit an additional prim transform above its
+        # articulation root. The authored sibling frames must remain relative.
+        nested_stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(nested_stage, UsdGeom.Tokens.z)
+        instance = UsdGeom.Xform.Define(nested_stage, "/Instance")
+        instance.AddTranslateOp().Set(Gf.Vec3d(-2.0, 1.0, 0.75))
+        instance.AddRotateZOp().Set(-21.0)
+        nested_root = nested_stage.OverridePrim("/Instance/Support")
+        nested_root.GetReferences().AddReference(stage.GetRootLayer().identifier, "/Support")
+        cache = UsdGeom.XformCache()
+        root_world = cache.GetLocalToWorldTransform(nested_root)
+        root_rotation = Gf.Transform(root_world).GetRotation()
+        placement_matrix = Gf.Matrix4d(1.0).SetRotate(import_rotation)
+        placement_matrix.SetTranslateOnly(import_translation)
+        for override in (False, True):
+            with self.subTest(subtree=True, override=override):
+                builder = newton.ModelBuilder()
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    result = builder.add_usd(
+                        nested_stage,
+                        root_path="/Instance/Support",
+                        xform=import_xform,
+                        override_root_xform=override,
+                        load_visual_shapes=False,
+                    )
+                self.assertEqual([str(w.message) for w in caught], [])
+                right = result["path_body_map"]["/Instance/Support/Right"]
+                right_joint = result["path_joint_map"]["/Instance/Support/RightSlide"]
+                self.assertEqual(result["path_joint_map"]["/Instance/Support/RightHinge"], right_joint)
+                model = builder.finalize(device="cpu")
+                state = model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                initial = state.body_q.numpy()[right].copy()
+                source_body = cache.GetLocalToWorldTransform(nested_stage.GetPrimAtPath("/Instance/Support/Right"))
+                if override:
+                    source_body = source_body * root_world.GetInverse()
+                expected_body = Gf.Transform(source_body * placement_matrix)
+                np.testing.assert_allclose(initial[:3], expected_body.GetTranslation(), atol=1.0e-5)
+                for axis in (Gf.Vec3d(1.0, 0.0, 0.0), Gf.Vec3d(0.0, 1.0, 0.0)):
+                    actual_axis = wp.quat_rotate(wp.quat(*initial[3:]), wp.vec3(*axis))
+                    np.testing.assert_allclose(actual_axis, expected_body.GetRotation().TransformDir(axis), atol=1.0e-5)
+                for motion, offset, frame, axis in (
+                    ("slide", 0, slide_frame, Gf.Vec3d(1.0, 0.0, 0.0)),
+                    ("hinge", 1, hinge_frame, Gf.Vec3d(0.0, 1.0, 0.0)),
+                ):
+                    direction = frame.TransformDir(axis)
+                    if not override:
+                        direction = root_rotation.TransformDir(direction)
+                    direction = import_rotation.TransformDir(direction)
+                    q = model.joint_q.numpy().copy()
+                    q[model.joint_q_start.numpy()[right_joint] + offset] = 0.4
+                    newton.eval_fk(model, wp.array(q, dtype=wp.float32, device="cpu"), model.joint_qd, state)
+                    moved = state.body_q.numpy()[right]
+                    if motion == "slide":
+                        np.testing.assert_allclose(moved[:3], initial[:3] + 0.4 * np.array(direction), atol=1.0e-5)
+                    else:
+                        np.testing.assert_allclose(moved[:3], initial[:3], atol=1.0e-5)
+                        hinge_rotation = Gf.Rotation(direction, math.degrees(0.4))
+                        for basis in (wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0)):
+                            before = wp.quat_rotate(wp.quat(*initial[3:]), basis)
+                            after = wp.quat_rotate(wp.quat(*moved[3:]), basis)
+                            np.testing.assert_allclose(
+                                after, hinge_rotation.TransformDir(Gf.Vec3d(*before)), atol=1.0e-5
+                            )
+
+    @requires("pxr.Usd")
+    def test_later_world_joint_initial_coordinates_preserve_zero_frame(self):
+        """Apply authored initial coordinates once, including on merged and reversed joints."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        translation = Gf.Vec3d(4.0, 5.0, 6.0)
+        rotation = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), 32.0)
+        placement = wp.transform(
+            tuple(translation), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.radians(32.0))
+        )
+        for kind in ("slide", "hinge", "merged", "placed_merged", "placed_merged_override"):
+            for reverse in (False, True):
+                for ordered in (False, True):
+                    with self.subTest(kind=kind, reverse=reverse, ordered=ordered):
+                        stage = Usd.Stage.CreateInMemory()
+                        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                        UsdPhysics.Scene.Define(stage, "/Scene")
+                        root = UsdGeom.Xform.Define(stage, "/Root")
+                        UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+                        root_angle = -20.0 if kind.startswith("placed_") else 0.0
+                        root_translation = Gf.Vec3d(2.0, -1.0, 0.5) if root_angle else Gf.Vec3d(0.0)
+                        root_rotation = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), root_angle)
+                        root.AddTranslateOp().Set(root_translation)
+                        root.AddRotateZOp().Set(root_angle)
+                        override = kind.endswith("_override")
+                        sign = -1.0 if reverse else 1.0
+                        slide = 0.0 if kind == "hinge" else 0.4
+                        slide_axis = "Z" if reverse and kind not in ("slide", "hinge") else "X"
+                        slide_position = (
+                            Gf.Vec3d(0.0, 0.0, sign * slide) if slide_axis == "Z" else Gf.Vec3d(sign * slide, 0.0, 0.0)
+                        )
+                        angle = 0.0 if kind == "slide" else 0.3
+                        for name, position, rotation_z in (
+                            ("Left", (-1.0, 0.0, 0.0), 0.0),
+                            ("Tip", (-1.0, 0.0, 1.0), 0.0),
+                            ("Right", slide_position, math.degrees(sign * angle)),
+                        ):
+                            body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
+                            body.AddTranslateOp().Set(Gf.Vec3d(*position))
+                            body.AddRotateZOp().Set(rotation_z)
+                            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                            mass.CreateMassAttr(1.0)
+                            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+                        first = UsdPhysics.RevoluteJoint.Define(stage, "/Root/First")
+                        first.CreateBody1Rel().SetTargets(["/Root/Left"])
+                        first_position = root_rotation.TransformDir(Gf.Vec3d(-1.0, 0.0, 0.0)) + root_translation
+                        first.CreateLocalPos0Attr().Set(Gf.Vec3f(first_position))
+                        first.CreateLocalRot0Attr().Set(Gf.Quatf(root_rotation.GetQuat()))
+                        tip = UsdPhysics.RevoluteJoint.Define(stage, "/Root/TipJoint")
+                        tip.CreateBody0Rel().SetTargets(["/Root/Left"])
+                        tip.CreateBody1Rel().SetTargets(["/Root/Tip"])
+                        tip.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 1.0))
+                        for suffix, joint_class, axis, state_name, value in (
+                            ("Slide", UsdPhysics.PrismaticJoint, slide_axis, "linear", slide),
+                            ("Hinge", UsdPhysics.RevoluteJoint, "Z", "angular", math.degrees(angle)),
+                        ):
+                            if (suffix == "Slide" and kind == "hinge") or (suffix == "Hinge" and kind == "slide"):
+                                continue
+                            joint = joint_class.Define(stage, f"/Root/Right{suffix}")
+                            relationship = joint.CreateBody0Rel() if reverse else joint.CreateBody1Rel()
+                            relationship.SetTargets(["/Root/Right"])
+                            joint.CreateAxisAttr().Set(axis)
+                            joint.GetPrim().CreateAttribute(
+                                f"state:{state_name}:physics:position", Sdf.ValueTypeNames.Float, custom=True
+                            ).Set(value)
+
+                        builder = newton.ModelBuilder()
+                        result = builder.add_usd(
+                            stage,
+                            xform=placement,
+                            override_root_xform=override,
+                            schema_resolvers=[SchemaResolverPhysx()],
+                            bodies_follow_joint_ordering=ordered,
+                            load_visual_shapes=False,
+                        )
+                        right = result["path_body_map"]["/Root/Right"]
+                        joint_id = builder.joint_child.index(right)
+                        self.assertEqual(builder.joint_parent[joint_id], -1)
+                        self.assertGreater(joint_id, builder.joint_child.index(result["path_body_map"]["/Root/Left"]))
+
+                        model = builder.finalize(device="cpu")
+                        state = model.state()
+                        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                        actual = state.body_q.numpy()[right]
+                        reference_rotation = Gf.Rotation() if override else root_rotation
+                        reference_translation = Gf.Vec3d(0.0) if override else root_translation
+                        expected_position = (
+                            rotation.TransformDir(
+                                reference_rotation.TransformDir(slide_position) + reference_translation
+                            )
+                            + translation
+                        )
+                        np.testing.assert_allclose(actual[:3], expected_position, atol=1.0e-5)
+                        source_rotation = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), math.degrees(sign * angle))
+                        for axis in (Gf.Vec3d(1.0, 0.0, 0.0), Gf.Vec3d(0.0, 1.0, 0.0)):
+                            actual_axis = wp.quat_rotate(wp.quat(*actual[3:]), wp.vec3(*axis))
+                            expected_axis = rotation.TransformDir(
+                                reference_rotation.TransformDir(source_rotation.TransformDir(axis))
+                            )
+                            np.testing.assert_allclose(actual_axis, expected_axis, atol=1.0e-5)
+
+                        q = model.joint_q.numpy().copy()
+                        start = int(model.joint_q_start.numpy()[joint_id])
+                        count = sum(builder.joint_dof_dim[joint_id])
+                        q[start : start + count] = 0.0
+                        newton.eval_fk(model, wp.array(q, dtype=wp.float32, device="cpu"), model.joint_qd, state)
+                        zero = state.body_q.numpy()[right]
+                        expected_zero = rotation.TransformDir(reference_translation) + translation
+                        np.testing.assert_allclose(zero[:3], expected_zero, atol=1.0e-5)
+                        for axis in (Gf.Vec3d(1.0, 0.0, 0.0), Gf.Vec3d(0.0, 1.0, 0.0)):
+                            actual_axis = wp.quat_rotate(wp.quat(*zero[3:]), wp.vec3(*axis))
+                            expected_axis = rotation.TransformDir(reference_rotation.TransformDir(axis))
+                            np.testing.assert_allclose(actual_axis, expected_axis, atol=1.0e-5)
+
+    @requires("pxr.Usd")
+    def test_later_merged_world_joint_initial_multi_axis_rotation(self):
+        """Recover the zero frame for compound joints with multiple angular coordinates."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        for count in (2, 3):
+            with self.subTest(angular_axes=count):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/Scene")
+                root = UsdGeom.Xform.Define(stage, "/Root")
+                UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+                values = (0.25, -0.35, 0.2)[:count]
+                for name, position in (
+                    ("Left", (-1.0, 0.0, 0.0)),
+                    ("Tip", (-1.0, 0.0, 1.0)),
+                    ("Right", (0.0, 0.0, 0.0)),
+                ):
+                    body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
+                    body.AddTranslateOp().Set(Gf.Vec3d(*position))
+                    if name == "Right":
+                        for add_rotation, value in zip(
+                            (body.AddRotateXOp, body.AddRotateYOp, body.AddRotateZOp), values, strict=False
+                        ):
+                            add_rotation().Set(math.degrees(value))
+                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                    mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                    mass.CreateMassAttr(1.0)
+                    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+                first = UsdPhysics.RevoluteJoint.Define(stage, "/Root/First")
+                first.CreateBody1Rel().SetTargets(["/Root/Left"])
+                first.CreateLocalPos0Attr().Set(Gf.Vec3f(-1.0, 0.0, 0.0))
+                tip = UsdPhysics.RevoluteJoint.Define(stage, "/Root/TipJoint")
+                tip.CreateBody0Rel().SetTargets(["/Root/Left"])
+                tip.CreateBody1Rel().SetTargets(["/Root/Tip"])
+                tip.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 1.0))
+                for axis, value in zip(("X", "Y", "Z"), values, strict=False):
+                    joint = UsdPhysics.RevoluteJoint.Define(stage, f"/Root/Right{axis}")
+                    joint.CreateBody1Rel().SetTargets(["/Root/Right"])
+                    joint.CreateAxisAttr().Set(axis)
+                    joint.GetPrim().CreateAttribute(
+                        "state:angular:physics:position", Sdf.ValueTypeNames.Float, custom=True
+                    ).Set(math.degrees(value))
+
+                placement = wp.transform(wp.vec3(4.0, 5.0, 6.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5))
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(
+                    stage, xform=placement, schema_resolvers=[SchemaResolverPhysx()], load_visual_shapes=False
+                )
+                right = result["path_body_map"]["/Root/Right"]
+                joint_id = result["path_joint_map"]["/Root/RightX"]
+                self.assertEqual(builder.joint_dof_dim[joint_id], (0, count))
+                model = builder.finalize(device="cpu")
+                state = model.state()
+                imported = state.body_q.numpy()[right].copy()
+                q = model.joint_q.numpy().copy()
+                start = int(model.joint_q_start.numpy()[joint_id])
+                np.testing.assert_allclose(q[start : start + count], values, atol=1.0e-6)
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                actual = state.body_q.numpy()[right]
+                np.testing.assert_allclose(actual[:3], imported[:3], atol=1.0e-5)
+                self.assertAlmostEqual(abs(float(np.dot(actual[3:], imported[3:]))), 1.0, places=5)
+                q[start : start + count] = 0.0
+                newton.eval_fk(model, wp.array(q, dtype=wp.float32, device="cpu"), model.joint_qd, state)
+                zero = state.body_q.numpy()[right]
+                np.testing.assert_allclose(zero[:3], placement.p, atol=1.0e-5)
+                self.assertAlmostEqual(abs(float(np.dot(zero[3:], placement.q))), 1.0, places=5)
+
+    @requires("pxr.Usd")
+    def test_import_placement_does_not_move_body_relative_joint_frames(self):
+        """Keep imported dynamic-parent anchors body-relative for single and merged joints."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        for merged in (False, True):
+            with self.subTest(merged=merged):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/Scene")
+                for name, x in (("Parent", 0.0), ("Child", 1.0)):
+                    body = UsdGeom.Xform.Define(stage, f"/{name}")
+                    body.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.0))
+                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                    mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                    mass.CreateMassAttr(1.0)
+                    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+                kinds = [(UsdPhysics.PrismaticJoint, "Slide")]
+                if merged:
+                    kinds.append((UsdPhysics.RevoluteJoint, "Hinge"))
+                for joint_class, name in kinds:
+                    joint = joint_class.Define(stage, f"/{name}")
+                    joint.CreateBody0Rel().SetTargets(["/Parent"])
+                    joint.CreateBody1Rel().SetTargets(["/Child"])
+                    joint.CreateLocalPos0Attr().Set(Gf.Vec3f(1.0, 0.0, 0.0))
+                    joint.CreateAxisAttr().Set("X" if name == "Slide" else "Z")
+                placement = wp.transform(wp.vec3(4.0, 5.0, 6.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5))
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(stage, xform=placement, load_visual_shapes=False)
+                joint_id = result["path_joint_map"]["/Slide"]
+                self.assertEqual(builder.joint_parent[joint_id], result["path_body_map"]["/Parent"])
+                if merged:
+                    self.assertEqual(result["path_joint_map"]["/Hinge"], joint_id)
+                parent_frame = builder.body_q[builder.joint_parent[joint_id]] * builder.joint_X_p[joint_id]
+                child_frame = builder.body_q[builder.joint_child[joint_id]] * builder.joint_X_c[joint_id]
+                np.testing.assert_allclose(parent_frame.p, child_frame.p, atol=1.0e-5)
+                self.assertAlmostEqual(abs(float(np.dot(parent_frame.q, child_frame.q))), 1.0, places=5)
 
     def _make_rootless_fixed_stage(self, *, with_child_joint: bool):
         """Build a rootless USD mechanism with an optional articulated child."""

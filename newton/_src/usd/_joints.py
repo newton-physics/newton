@@ -237,7 +237,7 @@ def parse_joint(
     # axes restores it, so authored limits, targets, and state keep their meaning.
     endpoints_swapped = _endpoints_swapped(joint_desc, path_body_map)
 
-    if incoming_xform is not None:
+    if incoming_xform is not None and parent_id == -1:
         parent_tf = incoming_xform * parent_tf
 
     # Extract custom attributes for this joint
@@ -705,8 +705,8 @@ def parse_merged_joints(
     Args:
         joint_paths: Prim paths of the joints to merge (all must share the
             same body pair).
-        incoming_xform: Optional world-space transform applied to the merged
-            joint's parent frame.
+        incoming_xform: Optional world-space transform applied to a world-connected
+            merged joint's parent frame.
 
     Returns:
         The builder joint index of the newly created D6 joint, or ``None`` if
@@ -944,7 +944,7 @@ def parse_merged_joints(
     )
     # Keep comparisons and axis remapping in the shared source frame. Placement
     # moves the resulting parent frame, not the relative axes between siblings.
-    if incoming_xform is not None:
+    if incoming_xform is not None and parent_id == -1:
         parent_tf = incoming_xform * parent_tf
     joint_index = builder.add_joint_d6(
         parent=parent_id,
