@@ -19,6 +19,7 @@ from newton import Model, ModelBuilder
 from newton._src.usd import utils as usd_utils
 from newton._src.utils.import_utils import parse_custom_attributes
 from newton._src.utils.selection import ArticulationView
+from newton.tests.unittest_utils import requires
 
 AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
@@ -1427,6 +1428,51 @@ class TestCustomAttributes(unittest.TestCase):
         self.assertEqual(len(arctic_stiff), 2)
         self.assertAlmostEqual(arctic_stiff[0], 100.0, places=5)
         self.assertAlmostEqual(arctic_stiff[1], 150.0, places=5)
+
+    @requires("pxr.Usd")
+    def test_usd_string_custom_attribute(self):
+        """Keep a scene-declared string default and its authored joint override as strings."""
+        from pxr import Gf, Sdf, Usd, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        scene = UsdPhysics.Scene.Define(stage, "/Scene").GetPrim()
+        name = "newton:test:material_label"
+        label = scene.CreateAttribute(name, Sdf.ValueTypeNames.String)
+        label.Set("dry")
+        label.SetCustomDataByKey("assignment", "model")
+        label.SetCustomDataByKey("frequency", "joint")
+        attribute = usd_utils.get_custom_attribute_declarations(scene)["test:material_label"]
+        self.assertIs(attribute.dtype, str)
+        self.assertEqual(attribute.default, "dry")
+
+        joint = UsdPhysics.RevoluteJoint.Define(stage, "/Joint").GetPrim()
+        joint.CreateAttribute(name, Sdf.ValueTypeNames.Token).Set("rubber")
+        self.assertEqual(usd_utils.get_custom_attribute_values(joint, [attribute]), {attribute.key: "rubber"})
+
+        joint.RemoveProperty(name)
+        joint.CreateAttribute(name, Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(1.0, 2.0, 3.0))
+        with self.assertRaises(TypeError):
+            usd_utils.get_custom_attribute_values(joint, [attribute])
+
+    @requires("pxr.Usd")
+    def test_usd_time_sampled_custom_attribute(self):
+        """Leave an absent default undefined while allowing a transformer to read an authored sample."""
+        from pxr import Gf, Sdf, Usd, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        joint = UsdPhysics.RevoluteJoint.Define(stage, "/Joint").GetPrim()
+        attribute = ModelBuilder.CustomAttribute(name="gain", frequency=AttributeFrequency.JOINT, dtype=wp.vec4)
+        prop = joint.CreateAttribute(attribute.usd_attribute_name, Sdf.ValueTypeNames.Float4)
+        prop.Set(Gf.Vec4f(1.0, 2.0, 3.0, 4.0), 1.0)
+        self.assertEqual(usd_utils.get_custom_attribute_values(joint, [attribute]), {})
+
+        def read_sample(value, context):
+            self.assertIsNone(value)
+            return wp.vec4(*context["prim"].GetAttribute(context["attr"].usd_attribute_name).Get(1.0))
+
+        attribute.usd_value_transformer = read_sample
+        values = usd_utils.get_custom_attribute_values(joint, [attribute])
+        np.testing.assert_array_equal(values[attribute.key], [1.0, 2.0, 3.0, 4.0])
 
     def test_usd_value_transformer_none_uses_default(self):
         """Test that USD transformers returning None leave attributes undefined."""

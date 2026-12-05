@@ -551,7 +551,7 @@ def value_to_warp(v: Any, warp_dtype: Any | None = None) -> Any:
     """
     Convert a USD value (such as Gf.Quat, Gf.Vec3, or float) to a Warp value.
     If a dtype is given, the value will be converted to that dtype.
-    Otherwise, the value will be converted to the most appropriate Warp dtype.
+    Otherwise, strings remain Python strings and other values are converted to the most appropriate Warp dtype.
 
     Args:
         v: The value to convert.
@@ -560,6 +560,8 @@ def value_to_warp(v: Any, warp_dtype: Any | None = None) -> Any:
     Returns:
         The converted value.
     """
+    if isinstance(v, str) and (warp_dtype is None or warp_dtype is str):
+        return v
     if warp_dtype is wp.quat or (hasattr(v, "real") and hasattr(v, "imaginary")):
         return _normalized_quat(*v.imaginary, v.real)
     if warp_dtype is not None:
@@ -588,8 +590,10 @@ def type_to_warp(v: Any) -> Any:
         v: The USD value from which to infer the Warp type.
 
     Returns:
-        The Warp type.
+        The Warp type, or ``str`` for a string value.
     """
+    if isinstance(v, str):
+        return str
     try:
         # Check for quat first (before generic length checks)
         if hasattr(v, "real") and hasattr(v, "imaginary"):
@@ -769,14 +773,14 @@ def get_custom_attribute_values(
             continue
         usd_attr = prim.GetAttribute(usd_attr_name)
         if usd_attr is not None and usd_attr.HasAuthoredValue():
+            value = usd_attr.Get()
             if attr.usd_value_transformer is not None:
-                value = attr.usd_value_transformer(usd_attr.Get(), transformer_context)
-                if value is None:
-                    # Treat None as "undefined" to allow defaults to be applied later.
-                    continue
+                value = attr.usd_value_transformer(value, transformer_context)
+            elif value is not None:
+                value = value_to_warp(value, attr.dtype)
+            # A time-sampled property without a default or a transformer returning None leaves the value unset.
+            if value is not None:
                 out[attr.key] = value
-            else:
-                out[attr.key] = value_to_warp(usd_attr.Get(), attr.dtype)
     return out
 
 

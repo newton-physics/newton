@@ -1534,7 +1534,7 @@ def evaluate_rod_bend_twist_force_hessian_z(
     K_elastic_diag: wp.vec3,
     C0_force: wp.vec3,
     sigma0: wp.vec3,
-    H_fric_diag: wp.vec3,
+    H_history_diag: wp.vec3,
     lambda_projected: wp.vec3,
     K_damp_diag: wp.vec3,
     damping_active: bool,
@@ -1553,10 +1553,10 @@ def evaluate_rod_bend_twist_force_hessian_z(
 
     # Bend and twist decouple in the material basis: the angular energy is a sum
     # of independent quadratics in [bend_x, bend_y, twist_z], so elastic stiffness
-    # and the friction Hessian have no off-diagonal coupling. Carry them as vec3
-    # row scales; the dense angular block reappears below via J^T diag(H) J.
+    # and the history-dependent Hessian are diagonal in rod coordinates.
+    # The dense angular block reappears below via J^T diag(H) J.
     f_local = wp.cw_mul(K_elastic_diag, kappa_now_vec) - C0_force + sigma0 + lambda_projected
-    H_local_diag = K_elastic_diag + H_fric_diag
+    H_local_diag = K_elastic_diag + H_history_diag
 
     if damping_active:
         prev_measure = measure_rod_bend_twist_z(q_wp_prev, q_wc_prev)
@@ -1802,7 +1802,7 @@ def evaluate_rod_stretch_shear_force_hessian(
     identity = wp.identity(3, float)
     t = quat_rotate_local_z(q_wp)
     axial_projector = wp.outer(t, t)
-    # Start with the softer stiffness in all directions so the weak mode survives rounding.
+    # Add the stiffness difference in the stiffer subspace to reduce cancellation.
     stiff_projector = wp.where(h_z >= h_s, axial_projector, identity - axial_projector)
     K_eff = wp.min(h_s, h_z) * identity + wp.abs(h_z - h_s) * stiff_projector
     H_ll = K_eff
@@ -3119,7 +3119,7 @@ def evaluate_joint_force_hessian(
             damping_active = kd_bend > 0.0 or kd_twist > 0.0
 
             sigma = wp.vec3(0.0)
-            H_fric_diag = wp.vec3(0.0)
+            H_history_diag = wp.vec3(0.0)
             lambda_projected = bend_dual_eff + twist_dual_eff
             C0_force = bend_primal_k * stab_alpha * wp.vec3(C0_ang[0], C0_ang[1], 0.0)
             C0_force = C0_force + twist_primal_k * stab_alpha * wp.vec3(0.0, 0.0, C0_ang[2])
@@ -3127,13 +3127,13 @@ def evaluate_joint_force_hessian(
             dahl_fric = joint_C_fric[joint_index]
             if bend_stiff:
                 sigma = sigma + wp.vec3(dahl_sigma[0], dahl_sigma[1], 0.0)
-                H_fric_diag = H_fric_diag + wp.vec3(dahl_fric[0], dahl_fric[1], 0.0)
+                H_history_diag = H_history_diag + wp.vec3(dahl_fric[0], dahl_fric[1], 0.0)
             if twist_stiff:
                 sigma = sigma + wp.vec3(0.0, 0.0, dahl_sigma[2])
-                H_fric_diag = H_fric_diag + wp.vec3(0.0, 0.0, dahl_fric[2])
+                H_history_diag = H_history_diag + wp.vec3(0.0, 0.0, dahl_fric[2])
             # Transient rows add their tangents and moments independently of the equilibrium ALM terms.
             if visco_step[0] > 0.0:
-                H_fric_diag = H_fric_diag + wp.vec3(visco_step[0], visco_step[0], 0.0)
+                H_history_diag = H_history_diag + wp.vec3(visco_step[0], visco_step[0], 0.0)
             rod_torque, rod_H_aa, rod_kappa, rod_J = evaluate_rod_bend_twist_force_hessian_z(
                 q_wp,
                 q_wc,
@@ -3145,7 +3145,7 @@ def evaluate_joint_force_hessian(
                 K_elastic_diag,
                 C0_force,
                 sigma,
-                H_fric_diag,
+                H_history_diag,
                 lambda_projected,
                 K_damp_diag,
                 damping_active,

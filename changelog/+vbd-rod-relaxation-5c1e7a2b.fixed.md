@@ -1,1 +1,1 @@
-Fix `SolverVBD` rods losing a stretch stiffness that is much smaller than the shear stiffness to single-precision rounding.
+Reduce rounding of a `SolverVBD` rod's stretch stiffness next to a much larger shear stiffness.

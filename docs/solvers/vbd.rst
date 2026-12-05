@@ -199,12 +199,11 @@ constant and can act on any combination of bending, twist and axial stretch.
   lengths change. Use finite, nonnegative values. Branch stiffnesses and their
   sum with the equilibrium stiffness must fit in float32.
 
-Register the attributes before building or importing the rod. When the builder
-supplies a relaxation value, finalization allocates the material and history
-arrays for all joints. Registration alone costs no per-joint SLS storage.
-The solver runs the material kernels only when a rod has positive time and
-stiffness on the same branch. This example gives one cable a bending branch
-with twice its equilibrium stiffness and a relaxation time of 0.5 s.
+Register the attributes before building or importing the rod. The arrays are
+allocated at finalization, for all joints, only if a relaxation value was
+authored. The solver enables its relaxation kernels at construction if a rod
+branch has positive time and stiffness. This example gives one cable a bending
+branch with twice its equilibrium stiffness and a relaxation time of 0.5 s.
 
 .. code-block:: python
 
@@ -233,52 +232,46 @@ with twice its equilibrium stiffness and a relaxation time of 0.5 s.
    solver.step(state_in, state_out, None, None, 1.0 / 240.0)
 
 For a single rod joint, :meth:`~newton.ModelBuilder.add_joint_rod` accepts
-these same keys in ``custom_attributes``. To reserve the arrays for later
-edits, explicitly author a zero on a joint before finalizing. The resulting
-arrays support normal Warp operations such as ``model.vbd.visco_tau.fill_(tau)``.
+the same keys in ``custom_attributes``. To reserve the arrays for later edits
+such as ``model.vbd.visco_tau.fill_(tau)``, author an explicit zero on one
+joint before finalizing.
 
-After registering the attributes on the builder, author them as custom
-``newton:vbd:visco_*`` properties on the USD cable curve. Use ``float4``
-tuples such as ``(0.5, 0.0, 0.0, 0.0)``. A scalar fills all four components.
-To enable just one branch, set its time and stiffness in the same component
-and leave the other components zero. Author ``visco_*_ke`` in N·m/rad for bend
-and twist, or N/m for stretch. The importer does not rescale these values.
-Curves welded into one graph all take the values of the first curve in sorted
-path order, as for the material, also when that curve authors none, and the
-importer warns when the members differ. Author the same values on every welded
-curve.
+For USD import, call ``SolverVBD.register_custom_attributes(builder)`` before
+``builder.add_usd(...)``. To set the same bending branch as above, add these
+properties to the cable curve:
 
-After editing an enabled model, call
+.. code-block:: usda
+
+   custom float4 newton:vbd:visco_tau = (0.5, 0, 0, 0)
+   custom float4 newton:vbd:visco_bend_ratio = (2, 0, 0, 0)
+
+A scalar fills all four branches. Author ``visco_*_ke`` in the units above.
+For welded cables, see :ref:`how the importer selects joint attributes <usd_cable_joint_attributes>`.
+
+After editing the material of an enabled model, call
 ``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
-outside CUDA graph capture. Subsequent graph replays use the updated material.
-If all branches were inactive at construction, rebuild the solver and recapture
-any CUDA graphs to enable relaxation. Zeroing all branch stiffnesses in an
-already active solver removes their forces. Rebuild it to skip the material
-kernels as well.
+outside CUDA graph capture. Existing graphs replay with the updated material.
+To enable relaxation on an inactive solver or skip the kernels after disabling
+all branches, rebuild the solver and recapture any CUDA graphs.
 
-**Initial state and restarts.** By default a new State has zero viscous
-history. A curved rod built with ``rest_straight=True`` therefore starts
-with loaded transient bend springs when bending relaxation is enabled.
-For a cable already relaxed in a deformed pose, set the pose and call
-:meth:`~newton.solvers.SolverVBD.relax_rod_history` before stepping. To resume
-the relaxation of a standalone VBD run, restore the full State, including the
-branch history and twist reference, after any
-:meth:`~newton.solvers.SolverVBD.reset`. Each joint and each independent State
-needs its own writable history storage. Allocate States with ``model.state()``
-and copy values with ``state.assign(source)``. Dahl hysteresis keeps its
-history in the solver, so a rod that also uses Dahl friction does not resume
-exactly from a State alone. Twist changes between sampled poses and within a
-step must stay below half a turn per joint.
-The transient branches can track crossings of :math:`\pm\pi`. The equilibrium
-twist spring uses the principal angle.
+**Initial state and restarts.** By default, a new State has zero viscous
+history. With bending relaxation enabled, a curved rod built with
+``rest_straight=True`` starts with loaded transient bend springs. For a cable
+already relaxed in a deformed pose, set the pose and call
+:meth:`~newton.solvers.SolverVBD.relax_rod_history` before stepping. A
+standalone VBD run resumes from its full State, which holds the branch history
+and twist reference; restore it after any
+:meth:`~newton.solvers.SolverVBD.reset`. Allocate States with ``model.state()``
+and copy them with ``state.assign(source)``. Dahl hysteresis keeps its history
+in the solver, so a rod that also uses Dahl friction does not resume exactly
+from a State. Transient twist tracks crossings of :math:`\pm\pi` as long as
+the change stays below half a turn per joint between sampled poses and within
+a step. The equilibrium twist spring uses the principal angle.
 
-**Precision.** VBD accumulates the viscous deformation in float64 so that a
-small change under preload can continue to relax. Before the iterations it
-computes the effective branch stiffness and the branch force at a nearby
-reference deformation. The rod solve evaluates changes from that reference
-in float32 and adds the equilibrium force separately. Body poses, forces and
-tangents still have float32 resolution. At extreme scales a strain difference
-or force can overflow, or a small force can round away in a sum.
+**Precision.** History uses float64 to retain small changes under preload.
+The body solve uses float32. When shear stiffness is much larger than stretch
+stiffness, stretch can lose accuracy at some rod orientations. A smaller
+timestep can help.
 
 **Coupled solves.** VBD must integrate the rod bodies. A
 :class:`~newton.solvers.experimental.coupled.SolverCoupled` entry keeps its own

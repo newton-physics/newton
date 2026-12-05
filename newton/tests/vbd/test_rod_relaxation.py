@@ -50,11 +50,10 @@ def _axial_rod(
     parent_body=False,
 ):
     """Build one rod joint loaded along its +Z axis by gravity."""
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
+    frame = wp.transform_identity() if frame is None else frame
+    builder = newton.ModelBuilder(gravity=tuple(wp.transform_vector(frame, wp.vec3(0.0, 0.0, gravity))))
     newton.solvers.SolverVBD.register_custom_attributes(builder)
-    origin = wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity())
-    if frame is not None:
-        origin = frame * origin
+    origin = frame * wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity())
     parent = -1
     if parent_body:
         parent = builder.add_link(xform=origin)
@@ -91,6 +90,8 @@ def _axial_rod(
 def _creep(model, link, solver, steps, dt, *, stiffness, damping, mass, ratio, tau, load, ke=0.0):
     """Verify each step against the float64 backward-Euler recurrence and return the final extension."""
     state_0, state_1 = model.state(), model.state()
+    initial_pose = state_0.body_q.numpy()[link].copy()
+    axis = np.asarray(wp.quat_rotate(wp.quat(*initial_pose[3:]), wp.vec3(0.0, 0.0, 1.0)))
     tau = np.atleast_1d(tau)
     branch = np.atleast_1d(ratio) * stiffness + np.atleast_1d(ke)
     decay = tau / (tau + dt)
@@ -104,8 +105,9 @@ def _creep(model, link, solver, steps, dt, *, stiffness, damping, mass, ratio, t
         u_next = rhs / lhs
         maxwell = decay * (maxwell + branch * (u_next - u))
         v, u = (u_next - u) / dt, u_next
-        measured_extension = state_0.body_q.numpy()[link, 2] - 0.1
-        np.testing.assert_allclose(measured_extension, u, atol=1.0e-7)
+        displacement = state_0.body_q.numpy()[link, :3] - initial_pose[:3]
+        np.testing.assert_allclose(displacement, u * axis, atol=1.0e-7)
+        measured_extension = np.dot(displacement, axis)
     return measured_extension
 
 
@@ -373,12 +375,15 @@ def test_rod_creep_matches_backward_euler(test, device):
     u_maxwell = _creep(model, link, newton.solvers.SolverVBD(model, iterations=6), 30, 0.02, load=9.81, **pure_maxwell)
     test.assertGreater(u_maxwell, 2.0 * 9.81 / 4.0e3)
 
-    # The weak axial response must survive a stiff transverse constraint with or without relaxation.
+    # Repeat the weak-axis check for a rotated rod at a timestep that resolves its axial response.
     weak_axial = {"stiffness": 1.0, "damping": 0.0, "mass": 0.0025, "ratio": 0.0, "tau": 0.1}
-    for branch_ke in (0.0, 2.0):
-        model, link = _axial_rod(device, shear_stiffness=9.0e7, gravity=1.0, ke=branch_ke, **weak_axial)
-        solver = newton.solvers.SolverVBD(model, iterations=4)
-        _creep(model, link, solver, 1, 0.1, load=0.0025, ke=branch_ke, **weak_axial)
+    for branch_ke, frame, dt in ((0.0, None, 0.1), (2.0, None, 0.1), (2.0, _HELD_FRAME, 0.00625)):
+        with test.subTest(branch_ke=branch_ke, dt=dt):
+            model, link = _axial_rod(
+                device, shear_stiffness=9.0e7, gravity=1.0, ke=branch_ke, frame=frame, **weak_axial
+            )
+            solver = newton.solvers.SolverVBD(model, iterations=4)
+            _creep(model, link, solver, 1, dt, load=0.0025, ke=branch_ke, **weak_axial)
 
 
 def test_rod_relaxation_after_load_reversal(test, device):
