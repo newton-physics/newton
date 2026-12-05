@@ -41,6 +41,7 @@ def _parse_articulations(
     path_body_map: dict[str, int],
     processed_joints: set[str],
     excluded_articulation_joints: dict[str, wp.transform],
+    deferred_articulation_attrs: dict[str, dict[str, Any]],
     articulation_has_self_collision: dict[int, bool],
     builder_custom_attr_articulation: list[ModelBuilder.CustomAttribute],
     incoming_world_xform: wp.transform,
@@ -121,13 +122,12 @@ def _parse_articulations(
             if joint_key in mjc_equality_connect_or_weld_paths or joint_desc.excludeFromArticulation:
                 continue
             tree_body_paths.update((str(joint_desc.body0), str(joint_desc.body1)))
-        # A root body can be omitted from articulatedBodies when its only joint
-        # is excluded. Never claim the far endpoint as a substitute.
-        if not tree_body_paths:
-            if articulation_path in body_specs:
-                tree_body_paths.add(articulation_path)
-            else:
-                tree_body_paths.update(str(p) for p in desc.articulatedBodies)
+        # A rigid root belongs to this articulation even if its only joint is
+        # excluded and other components have tree joints.
+        if articulation_path in body_specs:
+            tree_body_paths.add(articulation_path)
+        elif not tree_body_paths and not desc.articulatedJoints:
+            tree_body_paths.update(str(p) for p in desc.articulatedBodies)
         body_ids = {}
         body_labels = []
         current_body_id = 0
@@ -155,6 +155,8 @@ def _parse_articulations(
             if key in ignored_body_paths:
                 continue
             if key not in tree_body_paths:
+                if articulation_custom_attrs and key in body_specs and p.HasPrefix(path):
+                    deferred_articulation_attrs[key] = articulation_custom_attrs
                 continue
 
             usd_prim = stage.GetPrimAtPath(p)
@@ -199,10 +201,6 @@ def _parse_articulations(
             body_labels.append(key)
             current_body_id += 1
 
-        if len(body_ids) == 0:
-            # no bodies under the articulation or we ignored all of them
-            continue
-
         # determine the joint graph for this articulation
         joint_plan = _ArticulationJointPlan()
         for p in desc.articulatedJoints:
@@ -219,12 +217,23 @@ def _parse_articulations(
                 continue
             if str(joint_desc.body1) in ignored_body_paths:
                 continue
+            if joint_desc.excludeFromArticulation:
+                joint_plan.joint_excluded.add(joint_path)
+                continue
+            if not body_ids:
+                continue
             parent_id, child_id = resolve_joint_parent_child(joint_desc, body_ids, get_transforms=False)  # pyright: ignore[reportAssignmentType]
-            joint_plan.add_joint(joint_path, parent_id, child_id, excluded=joint_desc.excludeFromArticulation)
+            joint_plan.add_joint(joint_path, parent_id, child_id, excluded=False)
+
+        # Resolve external constraints only after all bodies and cables are imported.
+        for joint_path in sorted(joint_plan.joint_excluded):
+            excluded_articulation_joints[joint_path] = root_joint_xform
+        processed_joints.update(joint_plan.joint_excluded)
+        if not body_ids:
+            continue
 
         joint_names = joint_plan.joint_names
         joint_edges = joint_plan.joint_edges
-        joint_excluded = joint_plan.joint_excluded
         merged_joint_groups = joint_plan.merged_joint_groups
 
         articulation_ids: set[int] = set()
@@ -443,12 +452,6 @@ def _parse_articulations(
             )
             articulation_ids.add(builder.joint_articulation[joint_id])
             import_attached_cables([body_labels[i]])
-
-        # Defer external constraints until later bodies and cables have extended their
-        # articulations. Reserve these paths so the orphan-joint pass does not emit them.
-        for joint_path in sorted(joint_excluded):
-            excluded_articulation_joints[joint_path] = root_joint_xform
-        processed_joints.update(joint_excluded)
 
         self_collisions = bool(
             R.get_value(

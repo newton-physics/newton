@@ -1901,6 +1901,7 @@ def parse_usd(
     # even when articulations are present in the USD.
     processed_joints: set[str] = set()
     excluded_articulation_joints: dict[str, wp.transform] = {}
+    deferred_articulation_attrs: dict[str, dict[str, Any]] = {}
 
     cable_attachments_by_body: dict[str, list[_CableAttachmentCandidate]] = {}
     if _deformable_prims.cables and _deformable_prims.attachments:
@@ -2064,6 +2065,7 @@ def parse_usd(
             path_body_map=path_body_map,
             processed_joints=processed_joints,
             excluded_articulation_joints=excluded_articulation_joints,
+            deferred_articulation_attrs=deferred_articulation_attrs,
             articulation_has_self_collision=articulation_has_self_collision,
             builder_custom_attr_articulation=builder_custom_attr_articulation,
             incoming_world_xform=incoming_world_xform,
@@ -2567,6 +2569,7 @@ def parse_usd(
                         joint_indices=[joint_id],
                         parent_body=parent_body,
                         articulation_label=articulation_root_path,
+                        custom_attributes=deferred_articulation_attrs.get(body_path),
                     )
                 else:
                     builder.add_articulation([joint_id], label=body_path)
