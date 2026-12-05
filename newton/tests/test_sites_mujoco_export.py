@@ -103,8 +103,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                 model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
 
                 def make_solver(model=model, cpu=cpu):
-                    with warnings.catch_warnings():
-                        warnings.filterwarnings("ignore", message=".*standalone world roots")
+                    with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone"):
                         return SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
 
                 def parameter(solver, name, cpu=cpu):
@@ -175,8 +174,39 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                 np.testing.assert_allclose(model.mujoco.tendon_limit_ke.numpy(), 300.0)
                 np.testing.assert_allclose(model.mujoco.tendon_limit_kd.numpy(), 15.0)
 
+                # Combining root edits with an established constant-refresh flag publishes
+                # pending limits; the next root-only refresh must retain those new limits.
+                for index, extra in enumerate(
+                    (
+                        newton.ModelFlags.BODY_INERTIAL_PROPERTIES,
+                        newton.ModelFlags.SHAPE_PROPERTIES,
+                        newton.ModelFlags.JOINT_DOF_PROPERTIES,
+                    ),
+                    start=1,
+                ):
+                    raw = [-160.0 - index, -31.0 - index]
+                    bounds = [0.0, 1.0 + 0.1 * index]
+                    model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_RAW)
+                    model.mujoco.tendon_solref_limit.fill_(wp.vec2(*raw))
+                    model.mujoco.tendon_range.fill_(wp.vec2(*bounds))
+                    frames[roots, 1] += 0.1
+                    model.joint_X_p.assign(frames)
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES | extra)
+                    np.testing.assert_allclose(parameter(solver, "tendon_solref_lim"), [[raw]] * len(roots))
+                    np.testing.assert_allclose(parameter(solver, "tendon_range"), [[bounds]] * len(roots))
+
+                    model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+                    model.mujoco.tendon_limit_ke.fill_(400.0)
+                    model.mujoco.tendon_limit_kd.fill_(25.0)
+                    frames[roots, 1] += 0.1
+                    model.joint_X_p.assign(frames)
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                    np.testing.assert_allclose(parameter(solver, "tendon_solref_lim"), [[raw]] * len(roots))
+                    np.testing.assert_allclose(model.mujoco.tendon_limit_ke.numpy(), 400.0)
+                    np.testing.assert_allclose(model.mujoco.tendon_limit_kd.numpy(), 25.0)
+
     def test_fixed_root_edit_does_not_publish_unrelated_tendon_gains(self):
-        """A fixed tendon has no site-dependent constants to refresh when an unrelated root moves."""
+        """Keep tendon gains staged when an unrelated fixed root moves."""
         for cpu in (True, False):
             with self.subTest(cpu=cpu):
                 builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -191,8 +221,7 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                 attrs.tendon_limit_ke.fill_(100.0)
                 attrs.tendon_limit_kd.fill_(20.0)
                 attrs.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", message=".*standalone world roots")
+                with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone"):
                     solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
 
                 def solref(solver=solver, cpu=cpu):

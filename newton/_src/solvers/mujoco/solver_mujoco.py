@@ -6199,9 +6199,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             need_const_0 = True
         if flags & ModelFlags.JOINT_PROPERTIES:
             self._update_joint_properties()
-            if self._standalone_static_root_joints is not None and self._has_site_dependent_constants:
-                # Moving a root changes reference tendon paths and site transmissions.
-                need_const_0 = True
         if flags & ModelFlags.BODY_PROPERTIES:
             # Host checks compare against the last published flags; graph replays cannot warn or raise.
             previous_flags = None if self.model.device.is_capturing else self._notify_body_flags.numpy().copy()
@@ -6255,6 +6252,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._update_actuator_properties()
             # Gear and actuator armature change the inverse weights behind cached contact gains.
             self._invalidate_contact_fast_path()
+            need_const_0 = True
+
+        # Existing constant-refresh notifications publish pending tendon limits. A
+        # root-only refresh must instead preserve edits staged for another flag.
+        publish_tendon_limits = need_const_0
+        if (
+            flags & ModelFlags.JOINT_PROPERTIES
+            and self._standalone_static_root_joints is not None
+            and self._has_site_dependent_constants
+        ):
             need_const_0 = True
 
         has_any_connect = self.has_connect_constraints or self.has_jnt_connect_constraints
@@ -6320,7 +6327,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if need_solref_update:
                 self._update_solref_from_invweight0()
             if need_const_0:
-                self._update_tendon_limit_gains()
+                self._update_tendon_limit_gains(publish_tendon_limits)
             # MuJoCo constant recomputation overwrites per-world CONNECT anchors, so restore them last.
             if (
                 need_const_0
@@ -6359,7 +6366,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if need_solref_update:
                         self._update_solref_from_invweight0()
                     if need_const_0:
-                        self._update_tendon_limit_gains()
+                        self._update_tendon_limit_gains(publish_tendon_limits)
                     # MuJoCo constant recomputation overwrites per-world CONNECT anchors, so restore them last.
                     if (
                         need_const_0
@@ -10524,11 +10531,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _allocate_notify_model_changed_scratch(self) -> None:
         """Allocate reusable scratch for graph-capturable model updates."""
-        # Constant refreshes must use published properties, not pending model edits.
+        # Some notifications must preserve unrelated pending edits.
         self._notify_body_flags = wp.clone(self.model.body_flags)
         self._notify_joint_armature = wp.clone(self.model.joint_armature)
         self._notify_joint_rest_q = wp.clone(self.model.joint_rest_q)
-        if self.mjc_tendon_to_newton_tendon is not None:
+        if (
+            self.mjc_tendon_to_newton_tendon is not None
+            and self._standalone_static_root_joints is not None
+            and self._has_site_dependent_constants
+        ):
             attrs = self.model.mujoco
             self._notify_tendon_limit_mode = wp.clone(attrs.tendon_solref_limit_mode)
             self._notify_tendon_limit_ke = wp.clone(attrs.tendon_limit_ke)
@@ -11404,6 +11415,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_ref_body_qd,
                 self._standalone_roots,
             )
+            if self._standalone_static_root_joints is not None:
+                # Reference-only notifications must not consume staged root frames.
+                wp.launch(
+                    export_standalone_fixed_root_state_kernel,
+                    dim=self._standalone_static_root_joints.shape,
+                    inputs=[
+                        self._standalone_static_root_joints,
+                        self._standalone_static_root_bodies,
+                        model.joint_child,
+                        self.mjw_model.body_pos,
+                        self.mjw_model.body_quat,
+                    ],
+                    outputs=[ref_body_q, self._notify_ref_body_qd],
+                    device=model.device,
+                )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,
                 inputs=[
@@ -11759,23 +11785,41 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _update_tendon_limit_gains(self):
+    def _update_tendon_limit_gains(self, publish_pending: bool = True):
         """Apply force gains using tendon inverse inertia refreshed by ``set_const_0``."""
         if self.mjc_tendon_to_newton_tendon is None or self.mj_model.ntendon == 0:
             return
         if self.use_mujoco_cpu:
             self.mjw_model.tendon_invweight0.assign(self.mj_model.tendon_invweight0.reshape(1, -1))
         attrs = self.model.mujoco
-        wp.launch(
-            update_tendon_limit_gains_kernel,
-            dim=self.mjc_tendon_to_newton_tendon.shape,
-            inputs=[
-                self.mjc_tendon_to_newton_tendon,
+        if self._standalone_static_root_joints is not None and self._has_site_dependent_constants:
+            if publish_pending:
+                wp.copy(self._notify_tendon_limit_mode, attrs.tendon_solref_limit_mode)
+                wp.copy(self._notify_tendon_limit_ke, attrs.tendon_limit_ke)
+                wp.copy(self._notify_tendon_limit_kd, attrs.tendon_limit_kd)
+                wp.copy(self._notify_tendon_limit_solref, attrs.tendon_solref_limit)
+                wp.copy(self._notify_tendon_range, attrs.tendon_range)
+            limits = (
                 self._notify_tendon_limit_mode,
                 self._notify_tendon_limit_ke,
                 self._notify_tendon_limit_kd,
                 self._notify_tendon_limit_solref,
                 self._notify_tendon_range,
+            )
+        else:
+            limits = (
+                attrs.tendon_solref_limit_mode,
+                attrs.tendon_limit_ke,
+                attrs.tendon_limit_kd,
+                attrs.tendon_solref_limit,
+                attrs.tendon_range,
+            )
+        wp.launch(
+            update_tendon_limit_gains_kernel,
+            dim=self.mjc_tendon_to_newton_tendon.shape,
+            inputs=[
+                self.mjc_tendon_to_newton_tendon,
+                *limits,
                 self.mjw_model.tendon_invweight0,
                 self.mjw_model.tendon_solimp_lim,
             ],
@@ -11986,12 +12030,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         mujoco_attrs = getattr(self.model, "mujoco", None)
         if mujoco_attrs is None:
             return
-
-        wp.copy(self._notify_tendon_limit_mode, mujoco_attrs.tendon_solref_limit_mode)
-        wp.copy(self._notify_tendon_limit_ke, mujoco_attrs.tendon_limit_ke)
-        wp.copy(self._notify_tendon_limit_kd, mujoco_attrs.tendon_limit_kd)
-        wp.copy(self._notify_tendon_limit_solref, mujoco_attrs.tendon_solref_limit)
-        wp.copy(self._notify_tendon_range, mujoco_attrs.tendon_range)
 
         # Get tendon custom attributes (may be None if not defined)
         # Note: tendon_springlength is NOT updated at runtime because it has special

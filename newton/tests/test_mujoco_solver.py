@@ -4589,7 +4589,7 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
                     output_velocity[joint_child[roots]] = 7.0
                     state_out.body_qd.assign(output_velocity)
                     solver.step(state_in, state_out, model.control(), None, 0.001)
-                    body_q = state_out.body_q.numpy()
+                    body_q = state_out.body_q.numpy().copy()
                     body_qd = state_out.body_qd.numpy()
                     native_data = solver.mj_data if use_mujoco_cpu else solver.mjw_data
                     xpos = native_data.xpos[None] if use_mujoco_cpu else native_data.xpos.numpy()
@@ -4614,13 +4614,39 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
                             atol=1.0e-6,
                         )
 
-                    # Unnotified edits must not leak into the exported static root state.
+                    # Reference-only and broad DOF notifications must use the published root,
+                    # even when both translations and the parent rotation are staged.
                     parent_frames[roots, 0] += 3.0
+                    parent_frames[roots, 3:7] = [0.0, 0.0, 0.0, 1.0]
+                    child_frames[roots, 1] += 0.75
                     model.joint_X_p.assign(parent_frames)
+                    model.joint_X_c.assign(child_frames)
+                    published_eq = eq_data.copy()
+                    for flags in (ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES, ModelFlags.JOINT_DOF_PROPERTIES):
+                        solver.notify_model_changed(flags)
+                        native_eq = (
+                            solver.mj_model.eq_data[None] if use_mujoco_cpu else solver.mjw_model.eq_data.numpy()
+                        )
+                        np.testing.assert_allclose(native_eq[:, :, :6], published_eq[:, :, :6], atol=1.0e-6)
                     solver.step(state_out, state_in, model.control(), None, 0.001)
                     staged_body_q = state_in.body_q.numpy()
                     for joint in roots:
                         np.testing.assert_allclose(staged_body_q[joint_child[joint]], body_q[joint_child[joint]])
+
+                    # Publishing the frames must then move both the root and its CONNECT anchor.
+                    solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+                    solver.step(state_in, state_out, model.control(), None, 0.001)
+                    moved_body_q = state_out.body_q.numpy()
+                    native_eq = solver.mj_model.eq_data[None] if use_mujoco_cpu else solver.mjw_model.eq_data.numpy()
+                    moved_body_qd = state_out.body_qd.numpy()
+                    for world, joint in enumerate(roots):
+                        expected_pose = [3.75 + 0.25 * world, -0.75, 0.0, 0.0, 0.0, 0.0, 1.0]
+                        np.testing.assert_allclose(moved_body_q[joint_child[joint]], expected_pose, atol=1.0e-6)
+                        eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                        np.testing.assert_allclose(
+                            native_eq[world, eq, 3:6], [2.25 + 0.25 * world, -0.75, 0.0], atol=1.0e-6
+                        )
+                        np.testing.assert_allclose(moved_body_qd[body_map[world, mj_other]], 0.0, atol=1e-6)
 
     def test_connect_anchor_precision_far_from_origin(self):
         builder = newton.ModelBuilder()
@@ -14218,6 +14244,63 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                 expected_range = np.broadcast_to([-0.5, 0.5], initial_range.shape)
                 np.testing.assert_allclose(runtime_parameter("tendon_range"), expected_range)
                 self.assertFalse(np.array_equal(runtime_parameter("tendon_solref_lim"), initial_solref))
+
+    @requires(*MUJOCO_MODULES)
+    def test_constant_refresh_publishes_pending_tendon_limits(self):
+        """Publish pending tendon modes, gains, solrefs, and ranges on constant refresh."""
+        flags_to_test = (
+            ModelFlags.BODY_INERTIAL_PROPERTIES,
+            ModelFlags.JOINT_DOF_PROPERTIES,
+            ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES,
+            ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES,
+            ModelFlags.ACTUATOR_PROPERTIES,
+        )
+        modes = (SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_RAW, SOLREF_MODE_MJCF_DEFAULT)
+        with wp.ScopedDevice("cpu"):
+            for use_cpu in (True, False):
+                worlds = 1 if use_cpu else 2
+                model = self._build_tendon_limit_model(worlds=worlds)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu, disable_contacts=True)
+                attrs = model.mujoco
+
+                def runtime(name, solver=solver):
+                    if solver.use_mujoco_cpu:
+                        return getattr(solver.mj_model, name)[None].copy()
+                    return getattr(solver.mjw_model, name).numpy().copy()
+
+                for index, (flags, mode) in enumerate(itertools.product(flags_to_test, modes), start=1):
+                    with self.subTest(use_cpu=use_cpu, flags=flags, mode=mode):
+                        ranges = np.array([[-0.2 * index, 0.3 * index + world] for world in range(worlds)])
+                        raw = np.array([[-100.0 - index - world, -20.0 - world] for world in range(worlds)])
+                        ke = np.array([100.0 + index + world for world in range(worlds)])
+                        kd = np.array([20.0 + world for world in range(worlds)])
+                        attrs.tendon_range.assign(ranges)
+                        attrs.tendon_solref_limit.assign(raw)
+                        attrs.tendon_limit_ke.assign(ke)
+                        attrs.tendon_limit_kd.assign(kd)
+                        attrs.tendon_solref_limit_mode.fill_(mode)
+                        if flags == ModelFlags.BODY_INERTIAL_PROPERTIES:
+                            old_range = runtime("tendon_range")
+                            old_solref = runtime("tendon_solref_lim")
+                            solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                            np.testing.assert_array_equal(runtime("tendon_range"), old_range)
+                            np.testing.assert_array_equal(runtime("tendon_solref_lim"), old_solref)
+                        solver.notify_model_changed(flags)
+
+                        np.testing.assert_allclose(runtime("tendon_range")[:, 0], ranges)
+                        solref = runtime("tendon_solref_lim")[:, 0]
+                        invweight = runtime("tendon_invweight0")[:, 0]
+                        dmax = runtime("tendon_solimp_lim")[:, 0, 1]
+                        for world in range(worlds):
+                            if mode == SOLREF_MODE_FORCE_SPACE:
+                                expected = _expected_positive_limit_solref(
+                                    ke[world], kd[world], invweight[world] * (1.0 - dmax[world])
+                                )
+                            elif mode == SOLREF_MODE_RAW:
+                                expected = raw[world]
+                            else:
+                                expected = DEFAULT_LIMIT_SOLREF
+                            np.testing.assert_allclose(solref[world], expected, rtol=1.0e-5)
 
     @requires(*MUJOCO_MODULES)
     def test_tendon_limit_force_gains_select_worlds(self):
