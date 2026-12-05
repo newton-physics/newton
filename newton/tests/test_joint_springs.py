@@ -132,7 +132,7 @@ class TestJointSprings(unittest.TestCase):
             )
         np.testing.assert_allclose(builder.joint_rest_q, [0, 0, 0, 1])
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_usd_without_solver_registration(self):
         """Read MuJoCo USD spring properties into core fields without solver registration."""
         from pxr import Sdf, Usd, UsdPhysics
@@ -186,34 +186,36 @@ class TestJointSprings(unittest.TestCase):
                     np.testing.assert_allclose(model.joint_limit_lower.numpy()[-1], -np.pi / 6 - offset, atol=1e-6)
                     np.testing.assert_allclose(model.joint_limit_upper.numpy()[-1], np.pi / 6 - offset, atol=1e-6)
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_usd_subtree_import_uses_stage_scene_angle_units(self):
         """Resolve MuJoCo angle units from the stage scene when the imported subtree has none.
 
         Clone sources are imported with ``root_path`` below the stage's PhysicsScene.
         Units come from scenes on the composed stage, not from uncomposed referenced prims.
         """
-        from pxr import Usd
+        from pxr import Sdf, Usd, UsdPhysics
 
         def scene(angle):
             units = f'uniform token mjc:compiler:angle = "{angle}"' if angle is not None else ""
             return f'def PhysicsScene "physicsScene" (prepend apiSchemas = ["MjcSceneAPI"]) {{\n{units}\n}}'
 
         cases = [
-            (f"{angle}-{register}", scene(angle), [], angle, register)
+            (f"{angle}-{register}-{merged}", scene(angle), [], angle, register, merged)
             for angle in ("degree", "radian", None)
             for register in (False, True)
+            for merged in ((False, True) if angle == "radian" else (False,))
         ]
         # Explicitly ignored scenes stay ignored, and scenes below instanceable prims are found.
-        cases.append(("ignored", f'def Xform "Ignored" {{\n{scene("radian")}\n}}', ["/Ignored"], "degree", True))
+        ignored_scene = f'def Xform "Ignored" {{\n{scene("radian")}\n}}'
+        cases.append(("ignored", ignored_scene, ["/Ignored"], "degree", True, False))
         instanced = f"""class Xform "Prototype" {{\n{scene("radian")}\n}}
         def Xform "Instance" (\ninstanceable = true\nprepend references = </Prototype>\n) {{\n}}"""
-        cases.append(("instanced", instanced, [], "radian", True))
+        cases.append(("instanced", instanced, [], "radian", True, False))
         instanced_degree = f"""class Xform "Prototype" {{\n{scene("degree")}\n}}
         def Xform "Instance" (\ninstanceable = true\nprepend references = </Prototype>\n) {{\n}}
         def Xform "Later" {{\n{scene("radian")}\n}}"""
-        cases.append(("instanced-first", instanced_degree, [], "degree", True))
-        for name, scene_layer, ignore_paths, angle, register in cases:
+        cases.append(("instanced-first", instanced_degree, [], "degree", True, False))
+        for name, scene_layer, ignore_paths, angle, register, merged in cases:
             ref, springref, rest = (0.4, 0.7, 0.3) if angle == "radian" else (30, 45, np.pi / 12)
             with self.subTest(case=name):
                 stage = Usd.Stage.CreateInMemory()
@@ -237,6 +239,15 @@ class TestJointSprings(unittest.TestCase):
                         }}
                     }}
                 }}""")
+                if merged:
+                    slide = UsdPhysics.PrismaticJoint.Define(stage, "/World/root/slide")
+                    slide.CreateBody1Rel().SetTargets(["/World/root/body"])
+                    slide.CreateAxisAttr().Set("X")
+                    prim = slide.GetPrim()
+                    prim.AddAppliedSchema("MjcJointAPI")
+                    prim.CreateAttribute("mjc:stiffness", Sdf.ValueTypeNames.Double).Set(5)
+                    prim.CreateAttribute("mjc:ref", Sdf.ValueTypeNames.Float).Set(0.1)
+                    prim.CreateAttribute("mjc:springref", Sdf.ValueTypeNames.Float).Set(0.3)
                 builder = newton.ModelBuilder()
                 if register:
                     SolverMuJoCo.register_custom_attributes(builder)
@@ -249,9 +260,10 @@ class TestJointSprings(unittest.TestCase):
                 # Only the units resolve from the stage scene; the subtree import still selects no scene.
                 self.assertIsNone(result["physics_scene_path"])
                 model = builder.finalize(device="cpu")
-                np.testing.assert_allclose(model.joint_rest_q.numpy(), [rest], atol=1e-6)
+                np.testing.assert_allclose(model.joint_rest_q.numpy(), [0.2, rest] if merged else [rest], atol=1e-6)
                 offset = ref if angle == "radian" else np.deg2rad(ref)
-                np.testing.assert_allclose(model.joint_limit_lower.numpy(), [-np.pi / 6 - offset], atol=1e-6)
+                np.testing.assert_allclose(model.joint_limit_lower.numpy()[-1], -np.pi / 6 - offset, atol=1e-6)
+                np.testing.assert_allclose(model.joint_limit_upper.numpy()[-1], np.pi / 6 - offset, atol=1e-6)
 
     def test_legacy_spring_runtime_compatibility(self):
         """Keep stiffness edits live through the warning alias."""
@@ -470,7 +482,7 @@ class TestJointSprings(unittest.TestCase):
                     replicated.joint_rest_q.numpy(), np.tile([0, 0, 0, 1, expected_rest], 2), atol=1e-7
                 )
 
-    @requires("pxr.Usd", *MUJOCO_MODULES)
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
     def test_usd_legacy_springref_default(self):
         """Preserve MuJoCo's omitted springref with default USD schema resolvers."""
         from pxr import Usd
