@@ -4520,6 +4520,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             target_idx_alt = int(actuator_trnid[mujoco_act_idx, 1])
             slider_site_name = None
             refsite_name = None
+            target_from_label = False
 
             # Determine target type from trntype enum (JOINT, TENDON, SITE, BODY, ...).
             trntype = int(trntype_arr[mujoco_act_idx]) if trntype_arr is not None else 0
@@ -4541,6 +4542,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 if resolved_idx >= 0:
                     trntype = resolved_type
                     target_idx = resolved_idx
+                    target_from_label = True
             if target_idx < 0:
                 warnings.warn(
                     f"MuJoCo actuator {mujoco_act_idx} has unresolved target '{target_label}'. Skipping actuator.",
@@ -4593,8 +4595,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         )
                     continue
             elif trntype == int(SolverMuJoCo.TrnType.SITE):
-                # An import-local site ID disambiguates repeated USD prim paths.
-                site_name = site_mapping.get(target_idx)
+                # A stored site ID disambiguates repeated paths; a label-resolved
+                # index is only a sentinel and must not select shape 0.
+                site_name = None if target_from_label else site_mapping.get(target_idx)
                 if site_name is None and target_label:
                     site_name = site_label_to_name.get(target_label)
                 if site_name is None:
