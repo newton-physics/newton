@@ -3190,13 +3190,14 @@ def update_tendon_limit_gains_kernel(
         if factor > 0.0:
             ke = stiffness / factor
             kd = damping / factor
-            # Do not overwrite a user's unnotified edits to the readback fields.
+            # Advance each baseline only when its readback was not staged.
+            # Otherwise a derived value equal to the edit can hide it on the next refresh.
             if readback_ke[source] == limit_ke[source]:
                 readback_ke[source] = ke
+                limit_ke[source] = ke
             if readback_kd[source] == limit_kd[source]:
                 readback_kd[source] = kd
-            limit_ke[source] = ke
-            limit_kd[source] = kd
+                limit_kd[source] = kd
         return
     ke = limit_ke[source]
     if ke == 0.0:
