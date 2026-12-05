@@ -362,8 +362,13 @@ def _parse_articulations(
                     world_body_prim = stage.GetPrimAtPath(world_body_path) if world_body_path else None
                     if world_body_prim is not None and world_body_prim.IsValid():
                         world_body_xform = usd.get_transform(world_body_prim, local=False, xform_cache=xform_cache)
-                    elif root_joint_desc.type == UsdPhysics.ObjectType.DistanceJoint:
-                        # A distance constraint's anchors need not coincide at rest.
+                    elif root_joint_desc.type in (
+                        UsdPhysics.ObjectType.SphericalJoint,
+                        UsdPhysics.ObjectType.DistanceJoint,
+                    ):
+                        # Relative rotation or separated anchors cannot determine a
+                        # joint's world frame from its child without changing zero.
+                        # Their coordinates are initialized from the imported poses.
                         world_body_xform = wp.transform_identity()
                     else:
                         # body0/body1 can resolve to world with an empty path (""),

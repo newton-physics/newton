@@ -14,8 +14,9 @@ import newton.examples
 from newton import JointType
 from newton._src.usd.utils import get_transform
 from newton._src.utils.import_usd import _is_uniform_scale
+from newton.solvers import SolverMuJoCo
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
-from newton.tests.unittest_utils import assert_np_equal, requires
+from newton.tests.unittest_utils import MUJOCO_MODULES, assert_np_equal, requires
 from newton.usd import SchemaResolverPhysx
 
 
@@ -638,6 +639,186 @@ def Xform "Root" (
                             np.testing.assert_allclose(
                                 after, hinge_rotation.TransformDir(Gf.Vec3d(*before)), atol=1.0e-5
                             )
+
+    @staticmethod
+    def _world_ball_stage(*, first, reverse, offset_frames):
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        def quat(axis, angle):
+            return wp.quat_from_axis_angle(wp.vec3(*axis), angle)
+
+        def usd_quat(q):
+            return Gf.Quatf(float(q[3]), Gf.Vec3f(float(q[0]), float(q[1]), float(q[2])))
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/Scene")
+        root = UsdGeom.Xform.Define(stage, "/Root")
+        UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+        root_pose = wp.transform((2.0, -1.0, 0.5), quat((1.0, 0.0, 0.0), 0.2))
+        root.AddTranslateOp().Set(Gf.Vec3d(*root_pose.p))
+        root.AddOrientOp().Set(usd_quat(root_pose.q))
+        parent_anchor = wp.transform_identity()
+        child_anchor = wp.transform_identity()
+        if offset_frames:
+            parent_anchor = wp.transform((0.3, -0.2, 0.4), quat((1.0, 0.0, 0.0), 0.3))
+            child_anchor = wp.transform((0.2, 0.1, -0.3), quat((0.0, 1.0, 0.0), -0.25))
+        initial_rotation = quat((0.0, 0.0, 1.0), 0.7)
+        body_pose = parent_anchor * wp.transform(wp.vec3(), initial_rotation) * wp.transform_inverse(child_anchor)
+
+        def add_body(name, world_pose):
+            local_pose = wp.transform_inverse(root_pose) * world_pose
+            body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
+            body.AddTranslateOp().Set(Gf.Vec3d(*local_pose.p))
+            body.AddOrientOp().Set(usd_quat(local_pose.q))
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+        add_body("Right", body_pose)
+        add_body("RightTip", body_pose * wp.transform((0.0, 0.0, 0.8), wp.quat_identity()))
+        if not first:
+            left_pose = root_pose * wp.transform((-1.0, 0.0, 0.0), wp.quat_identity())
+            add_body("Left", left_pose)
+            add_body("Tip", left_pose * wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+            left = UsdPhysics.RevoluteJoint.Define(stage, "/Root/First")
+            left.CreateBody1Rel().SetTargets(["/Root/Left"])
+            left.CreateLocalPos0Attr().Set(Gf.Vec3f(*left_pose.p))
+            left.CreateLocalRot0Attr().Set(usd_quat(left_pose.q))
+            tip = UsdPhysics.FixedJoint.Define(stage, "/Root/TipJoint")
+            tip.CreateBody0Rel().SetTargets(["/Root/Left"])
+            tip.CreateBody1Rel().SetTargets(["/Root/Tip"])
+            tip.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 1.0))
+
+        ball = UsdPhysics.SphericalJoint.Define(stage, "/Root/RightJoint")
+        body_side, world_side = (0, 1) if reverse else (1, 0)
+        ball.GetPrim().GetRelationship(f"physics:body{body_side}").SetTargets(["/Root/Right"])
+        for side, anchor in ((world_side, parent_anchor), (body_side, child_anchor)):
+            ball.GetPrim().GetAttribute(f"physics:localPos{side}").Set(Gf.Vec3f(*anchor.p))
+            ball.GetPrim().GetAttribute(f"physics:localRot{side}").Set(usd_quat(anchor.q))
+        tip = UsdPhysics.FixedJoint.Define(stage, "/Root/RightTipJoint")
+        tip.CreateBody0Rel().SetTargets(["/Root/Right"])
+        tip.CreateBody1Rel().SetTargets(["/Root/RightTip"])
+        tip.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.8))
+        return stage, root_pose, parent_anchor, child_anchor, initial_rotation, body_pose
+
+    @requires("pxr.Usd")
+    def test_world_ball_preserves_authored_frame_and_initial_rotation(self):
+        """Keep a world ball's zero frame and initial pose independent of import ordering."""
+        placed = wp.transform((4.0, -3.0, 2.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5))
+        for first in (True, False):
+            for reverse in (False, True):
+                for offset_frames in (False, True):
+                    stage, root_pose, parent_anchor, child_anchor, initial_rotation, body_pose = self._world_ball_stage(
+                        first=first, reverse=reverse, offset_frames=offset_frames
+                    )
+                    for placement, override in ((wp.transform_identity(), False), (placed, False), (placed, True)):
+                        for ordered in (False, True):
+                            with self.subTest(
+                                first=first, reverse=reverse, offset=offset_frames, override=override, ordered=ordered
+                            ):
+                                builder = newton.ModelBuilder()
+                                result = builder.add_usd(
+                                    stage,
+                                    xform=placement,
+                                    override_root_xform=override,
+                                    bodies_follow_joint_ordering=ordered,
+                                    load_visual_shapes=False,
+                                )
+                                joint = result["path_joint_map"]["/Root/RightJoint"]
+                                right = result["path_body_map"]["/Root/Right"]
+                                tip = result["path_body_map"]["/Root/RightTip"]
+                                self.assertEqual(builder.joint_parent[joint], -1)
+                                self.assertEqual(builder.joint_type[joint], JointType.BALL)
+                                if first:
+                                    self.assertEqual(joint, 0)
+                                else:
+                                    self.assertGreater(joint, result["path_joint_map"]["/Root/First"])
+                                world_placement = placement * (
+                                    wp.transform_inverse(root_pose) if override else wp.transform_identity()
+                                )
+                                expected_anchor = world_placement * parent_anchor
+                                np.testing.assert_allclose(builder.joint_X_p[joint].p, expected_anchor.p, atol=1.0e-5)
+                                self.assertAlmostEqual(
+                                    abs(float(np.dot(builder.joint_X_p[joint].q, expected_anchor.q))), 1.0, places=5
+                                )
+                                model = builder.finalize(device="cpu")
+                                start = int(model.joint_q_start.numpy()[joint])
+                                q = model.joint_q.numpy().copy()
+                                self.assertAlmostEqual(
+                                    abs(float(np.dot(q[start : start + 4], initial_rotation))), 1.0, places=5
+                                )
+                                np.testing.assert_allclose(model.joint_rest_q.numpy()[start : start + 4], [0, 0, 0, 1])
+                                state = model.state()
+
+                                def assert_pose(actual, expected):
+                                    np.testing.assert_allclose(actual[:3], expected.p, atol=1.0e-5)
+                                    self.assertAlmostEqual(abs(float(np.dot(actual[3:], expected.q))), 1.0, places=5)
+
+                                expected_body = world_placement * body_pose
+                                assert_pose(state.body_q.numpy()[right], expected_body)
+                                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                                assert_pose(state.body_q.numpy()[right], expected_body)
+                                expected_tip = expected_body * wp.transform((0.0, 0.0, 0.8), wp.quat_identity())
+                                assert_pose(state.body_q.numpy()[tip], expected_tip)
+                                for rotation in (
+                                    wp.quat_identity(),
+                                    wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.45),
+                                ):
+                                    q[start : start + 4] = rotation
+                                    newton.eval_fk(
+                                        model, wp.array(q, dtype=wp.float32, device="cpu"), model.joint_qd, state
+                                    )
+                                    expected = (
+                                        expected_anchor
+                                        * wp.transform(wp.vec3(), rotation)
+                                        * wp.transform_inverse(child_anchor)
+                                    )
+                                    assert_pose(state.body_q.numpy()[right], expected)
+
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_world_ball_spring_rest_is_authored_zero_not_initial_pose(self):
+        """Distinguish a ball's initial orientation from its spring rest in native MuJoCo."""
+        for first in (True, False):
+            for rest_at_initial in (False, True):
+                with self.subTest(first=first, rest_at_initial=rest_at_initial):
+                    stage, _, _, _, initial_rotation, _ = self._world_ball_stage(
+                        first=first, reverse=False, offset_frames=False
+                    )
+                    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                    builder.default_joint_cfg.stiffness = 8.0
+                    result = builder.add_usd(stage, load_visual_shapes=False)
+                    joint = result["path_joint_map"]["/Root/RightJoint"]
+                    right = result["path_body_map"]["/Root/Right"]
+                    q_start = builder.joint_q_start[joint]
+                    if rest_at_initial:
+                        builder.joint_rest_q[q_start : q_start + 4] = list(initial_rotation)
+                    model = builder.finalize(device="cpu")
+                    qd_start = int(model.joint_qd_start.numpy()[joint])
+                    expected_rest = initial_rotation if rest_at_initial else wp.quat_identity()
+                    np.testing.assert_allclose(model.joint_rest_q.numpy()[q_start : q_start + 4], expected_rest)
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+                    state, out = model.state(), model.state()
+                    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                    solver.step(state, out, model.control(), None, 0.001)
+                    initial_velocity = float(out.joint_qd.numpy()[qd_start + 2])
+                    if rest_at_initial:
+                        self.assertAlmostEqual(initial_velocity, 0.0, places=7)
+                    else:
+                        self.assertLess(initial_velocity, -1.0e-4)
+
+                    q = model.joint_q.numpy().copy()
+                    q[q_start : q_start + 4] = [0.0, 0.0, 0.0, 1.0]
+                    state = model.state()
+                    state.joint_q.assign(q)
+                    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                    solver.step(state, out, model.control(), None, 0.001)
+                    if rest_at_initial:
+                        self.assertGreater(float(out.joint_qd.numpy()[qd_start + 2]), 1.0e-4)
+                    else:
+                        np.testing.assert_allclose(out.joint_qd.numpy()[qd_start : qd_start + 3], 0.0, atol=1.0e-7)
+                    self.assertAlmostEqual(abs(float(out.body_q.numpy()[right, 6])), 1.0, places=5)
 
     @requires("pxr.Usd")
     def test_world_distance_joint_preserves_authored_anchor_and_pose(self):

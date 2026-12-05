@@ -326,6 +326,14 @@ def parse_joint(
         joint_custom_attrs.pop("mujoco:dof_springref", None)
         joint_params["damping"] = joint_damping
         joint_index = builder.add_joint_ball(**joint_params)
+        if parent_id == -1:
+            # Initialize motion relative to the authored world anchor, not the
+            # independent spring rest orientation (identity by default).
+            parent_rotation = wp.transform_get_rotation(builder.joint_X_p[joint_index])
+            child_rotation = wp.transform_get_rotation(builder.body_q[child_id] * child_tf)
+            initial_rotation = wp.normalize(wp.quat_inverse(parent_rotation) * child_rotation)
+            q_start = builder.joint_q_start[joint_index]
+            builder.joint_q[q_start : q_start + 4] = list(initial_rotation)
     elif key == UsdPhysics.ObjectType.D6Joint:
         unsupported_ref_keys = ("mujoco:dof_ref", "mujoco:dof_springref")
         unsupported_ref_attrs = [key for key in unsupported_ref_keys if key in joint_custom_attrs]
