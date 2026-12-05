@@ -2607,6 +2607,29 @@ def update_joint_transforms_kernel(
 
 
 @wp.kernel
+def update_standalone_fixed_root_transforms_kernel(
+    root_joints: wp.array2d[int],
+    root_bodies: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    xpos: wp.array2d[wp.vec3],
+    xquat: wp.array2d[wp.quat],
+):
+    """Publish world-fixed root frames to the MuJoCo model and live body poses."""
+    world, root = wp.tid()
+    joint = root_joints[world, root]
+    body = root_bodies[root]
+    tf = joint_X_p[joint] * wp.transform_inverse(joint_X_c[joint])
+    quat = quat_xyzw_to_wxyz(tf.q)
+    body_pos[world, body] = tf.p
+    body_quat[world, body] = quat
+    xpos[world, body] = tf.p
+    xquat[world, body] = quat
+
+
+@wp.kernel
 def update_model_properties_kernel(
     # Newton model properties
     gravity_src: wp.array[wp.vec3],

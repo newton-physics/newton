@@ -141,6 +141,7 @@ from .kernels import (
     update_pair_properties_kernel,
     update_site_properties_kernel,
     update_solver_options_kernel,
+    update_standalone_fixed_root_transforms_kernel,
     update_tendon_limit_gains_kernel,
     update_tendon_properties_kernel,
     wake_changed_trees_kernel,
@@ -6407,8 +6408,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         MJWarp initializes geoms on bodies welded to the world from the single
         CPU template and skips them during forward kinematics. Newton's batched
-        model can carry distinct per-world geometry transforms, so copy them to
-        the corresponding derived data after shape properties change.
+        model can carry distinct per-world body and geometry transforms, so
+        refresh the derived data after either changes.
         """
         if self.mj_model.ngeom == 0:
             return
@@ -7924,16 +7925,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         joints_dynamic_roots = joints_roots[joint_type[joints_roots] != JointType.FIXED].astype(np.int32)
         # Every other unassigned joint closes a loop.
         joints_loop = selected_joints[~is_tree & unassigned].astype(np.int32)
-        # Reuse the template classification for every replicated world, while
-        # retaining global roots once.
-        if separate_worlds:
+        # Expand template roots using world starts; global roots are shared once.
+        # Avoid inspecting every world's joints, especially when there are no roots.
+        joint_world_starts = None
+        if separate_worlds and joints_roots.size:
             global_roots = joints_roots[joint_world[joints_roots] < 0]
-            template_joints = np.flatnonzero(joint_world == first_world)
-            root_slots = np.flatnonzero(np.isin(template_joints, joints_roots))
-            roots = np.concatenate(
-                [global_roots]
-                + [np.flatnonzero(joint_world == world)[root_slots] for world in range(model.world_count)]
-            )
+            local_roots = joints_roots[joint_world[joints_roots] >= 0]
+            if local_roots.size:
+                joint_world_starts = model.joint_world_start.numpy()[: model.world_count]
+                root_slots = local_roots - joint_world_starts[first_world]
+                roots = np.concatenate((global_roots, (joint_world_starts[:, None] + root_slots).ravel()))
+            else:
+                roots = global_roots
         else:
             roots = joints_roots
         self._standalone_roots = wp.array(roots, dtype=wp.int32, device=model.device)
@@ -9849,6 +9852,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             mjc_body_to_newton_np = self._tile_world_mapping(body_to_newton_template, nworld, bodies_per_world)
             self.mjc_body_to_newton = wp.array(mjc_body_to_newton_np, dtype=wp.int32)
 
+            # Fixed standalone roots have no MuJoCo joint. Kinematic ones are
+            # mocap bodies and already use the joint-to-mocap update path.
+            self._standalone_static_root_joints = None
+            self._standalone_static_root_bodies = None
+            if joints_static_roots.size:
+                root_bodies = np.asarray(
+                    [body_mapping[int(joint_child[j])] for j in joints_static_roots], dtype=np.int32
+                )
+                static_mask = self.mj_model.body_mocapid[root_bodies] < 0
+                static_joints = joints_static_roots[static_mask]
+                if static_joints.size:
+                    world_joints = np.tile(static_joints, (nworld, 1))
+                    if separate_worlds:
+                        local = joint_world[static_joints] >= 0
+                        if np.any(local):
+                            world_joints[:, local] += (joint_world_starts - joint_world_starts[first_world])[:, None]
+                    self._standalone_static_root_joints = wp.array(world_joints, dtype=wp.int32)
+                    self._standalone_static_root_bodies = wp.array(root_bodies[static_mask], dtype=wp.int32)
+
             # Common variables for mapping creation
             njnt = self.mj_model.njnt
             joints_per_world = model.joint_count // model.world_count
@@ -11152,9 +11174,36 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             data = self.mj_data if self.use_mujoco_cpu else self.mjw_data
             self._update_mjc_data(data, self.model, write_state=False)
 
+        # A standalone fixed body has neither a MuJoCo joint nor a mocap pose.
+        # Publish its frames before recomputing CONNECT reference anchors.
+        if self._standalone_static_root_joints is not None:
+            wp.launch(
+                update_standalone_fixed_root_transforms_kernel,
+                dim=self._standalone_static_root_joints.shape,
+                inputs=[
+                    self._standalone_static_root_joints,
+                    self._standalone_static_root_bodies,
+                    self.model.joint_X_p,
+                    self.model.joint_X_c,
+                ],
+                outputs=[
+                    self.mjw_model.body_pos,
+                    self.mjw_model.body_quat,
+                    self.mjw_data.xpos,
+                    self.mjw_data.xquat,
+                ],
+                device=self.model.device,
+            )
+            if not self.use_mujoco_cpu:
+                # MJWarp does not recompute world-welded geometry poses in FK.
+                self._sync_static_geom_xposes()
+                self._sync_site_xposes()
+                self._invalidate_contact_fast_path()
+
         # Update joint positions, joint axes, and relative body transforms
         # Iterates over MuJoCo joints [world, jnt]
-        if self.mjc_jnt_to_newton_jnt is not None and self.mjc_jnt_to_newton_jnt.shape[1] > 0:
+        has_mapped_joints = self.mjc_jnt_to_newton_jnt is not None and self.mjc_jnt_to_newton_jnt.shape[1] > 0
+        if has_mapped_joints:
             nworld = self.mjc_jnt_to_newton_jnt.shape[0]
             njnt = self.mjc_jnt_to_newton_jnt.shape[1]
 
@@ -11180,8 +11229,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ],
                 device=self.model.device,
             )
-            if self.use_mujoco_cpu:
-                for name in ("jnt_pos", "jnt_axis", "body_pos", "body_quat"):
+        if self.use_mujoco_cpu:
+            if has_mapped_joints:
+                for name in ("jnt_pos", "jnt_axis"):
+                    getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
+            if has_mapped_joints or self._standalone_static_root_joints is not None:
+                for name in ("body_pos", "body_quat"):
                     getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
 
         # BALL spring rest is stored in the child joint frame.

@@ -4486,40 +4486,100 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
     def test_connect_standalone_root_reference_anchors(self):
-        """Compute CONNECT references from standalone root joint frames."""
-        for movable in (False, True):
-            with self.subTest(movable=movable):
-                builder = newton.ModelBuilder()
-                SolverMuJoCo.register_custom_attributes(builder)
+        """Keep CONNECT anchors and root geometry aligned after per-world frame edits."""
+        for movable, use_mujoco_cpu in itertools.product((False, True), repeat=2):
+            with self.subTest(movable=movable, use_mujoco_cpu=use_mujoco_cpu):
+                template = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(template)
                 root_pose = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_rpy(0.0, 0.0, 0.5 if movable else 0.0))
-                root = builder.add_link(xform=root_pose, mass=1.0, inertia=wp.mat33(np.eye(3)))
-                joint_pose = wp.transform(wp.vec3(1.0 if movable else 0.0, 0.0, 0.0), wp.quat_identity())
+                root = template.add_link(xform=root_pose, mass=1.0, inertia=wp.mat33(np.eye(3)))
+                template.add_shape_box(
+                    root, hx=0.1, hy=0.1, hz=0.1, xform=wp.transform((0.2, 0.0, 0.0), wp.quat_identity())
+                )
+                initial_x = 1.0 if movable else 0.0
+                parent_pose = wp.transform((initial_x, 0.0, 0.0), wp.quat_identity())
                 if movable:
-                    joint = builder.add_joint_revolute(-1, root, axis=(0, 0, 1), parent_xform=joint_pose)
-                    builder.joint_q[builder.joint_q_start[joint]] = 0.5
+                    joint = template.add_joint_revolute(-1, root, axis=(0, 0, 1), parent_xform=parent_pose)
+                    template.joint_q[template.joint_q_start[joint]] = 0.5
                 else:
-                    builder.add_joint_fixed(-1, root, parent_xform=joint_pose)
-                other_pose = wp.transform(wp.vec3(2.0, 0.0, 0.0), wp.quat_identity())
-                other = builder.add_link(xform=other_pose, mass=1.0, inertia=wp.mat33(np.eye(3)))
-                builder.add_articulation([builder.add_joint_free(child=other)])
-                constraint = _add_equality_constraint(
-                    builder,
+                    template.add_joint_fixed(-1, root, parent_xform=parent_pose)
+                other = template.add_link(
+                    xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3))
+                )
+                template.add_articulation([template.add_joint_free(child=other)])
+                _add_equality_constraint(
+                    template,
                     constraint_type=SolverMuJoCo.EqType.CONNECT,
                     body1=root,
                     body2=other,
                     anchor=wp.vec3(0.5, 0.0, 0.0),
                 )
+
+                world_count = 1 if use_mujoco_cpu else 3
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.replicate(template, world_count)
                 model = builder.finalize(device="cpu")
+                joint_type = JointType.REVOLUTE if movable else JointType.FIXED
+                roots = np.flatnonzero(model.joint_type.numpy() == int(joint_type))
+                parent_frames = model.joint_X_p.numpy()
+                for world, joint in enumerate(roots):
+                    parent_frames[joint, 0] += 0.25 * world
+                model.joint_X_p.assign(parent_frames)
+
                 with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone"):
-                    solver = SolverMuJoCo(model, disable_contacts=True)
-                eq = np.flatnonzero(solver.mjc_eq_to_newton_eq.numpy()[0] == constraint)[0]
-                for notify in (False, True):
-                    if notify:
-                        solver._notify_ref_body_q.zero_()
-                        solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
-                    expected_x = -0.5 if movable else -1.5
+                    solver = SolverMuJoCo(
+                        model, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu, kinematic_switchable_roots=False
+                    )
+                body_map = solver.mjc_body_to_newton.numpy()
+                mj_root = int(np.flatnonzero(body_map[0] == root)[0])
+                mj_other = int(np.flatnonzero(body_map[0] == other)[0])
+                mj_geom = int(np.flatnonzero(solver.mj_model.geom_bodyid == mj_root)[0])
+                eq_map = solver.mjc_eq_to_newton_eq.numpy()
+                eq_data = solver.mjw_model.eq_data.numpy()
+                body_pos = solver.mjw_model.body_pos.numpy()
+                for world in range(world_count):
+                    eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                    x = initial_x + 0.25 * world
+                    np.testing.assert_allclose(body_pos[world, mj_root], [x, 0.0, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(eq_data[world, eq, 3:6], [x - 1.5, 0.0, 0.0], atol=1.0e-6)
+
+                # Edit both frames, including a rotation, differently in each world.
+                child_frames = model.joint_X_c.numpy()
+                s = math.sqrt(0.5)
+                for world, joint in enumerate(roots):
+                    parent_frames[joint] = [1.0 + 0.25 * world, 0.0, 0.0, 0.0, 0.0, s, s]
+                    child_frames[joint] = [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+                model.joint_X_p.assign(parent_frames)
+                model.joint_X_c.assign(child_frames)
+                solver._notify_ref_body_q.zero_()
+                solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+
+                if use_mujoco_cpu:
+                    solver.mj_data.qpos[:] = solver.mj_model.qpos0
+                    solver._mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                    xpos = solver.mj_data.xpos[None]
+                    geom_xpos = solver.mj_data.geom_xpos[None]
+                    np.testing.assert_allclose(solver.mj_model.body_pos[mj_root], [1.0, -0.25, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(solver.mj_model.body_quat[mj_root], [s, 0.0, 0.0, s], atol=1.0e-6)
+                else:
+                    wp.copy(solver.mjw_data.qpos, solver.mjw_model.qpos0)
+                    solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
+                    xpos = solver.mjw_data.xpos.numpy()
+                    geom_xpos = solver.mjw_data.geom_xpos.numpy()
+
+                eq_data = solver.mjw_model.eq_data.numpy()
+                for world in range(world_count):
+                    eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                    x = 1.0 + 0.25 * world
+                    np.testing.assert_allclose(xpos[world, mj_root], [x, -0.25, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(xpos[world, mj_other], [2.0, 0.0, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(geom_xpos[world, mj_geom], [x, -0.05, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(eq_data[world, eq, 3:6], [x - 2.0, 0.25, 0.0], atol=1.0e-6)
                     np.testing.assert_allclose(
-                        solver.mjw_model.eq_data.numpy()[0, eq, 3:6], [expected_x, 0, 0], atol=1e-6
+                        xpos[world, mj_root] + [0.0, 0.5, 0.0],
+                        xpos[world, mj_other] + eq_data[world, eq, 3:6],
+                        atol=1.0e-6,
                     )
 
     def test_connect_anchor_precision_far_from_origin(self):
