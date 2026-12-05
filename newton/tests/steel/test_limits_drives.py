@@ -884,7 +884,8 @@ def test_one_finite_rigid_velocity_limit_adds_rows(test, device):
     solver = SolverSteel(model)
     test.assertTrue(solver._has_rigid_body_velocity_limits)
     _, qd = _step_free_boxes(model, solver, 10)
-    np.testing.assert_allclose(qd[0, [0, 5]], [5.0, 5.0], rtol=1.0e-5)
+    # The unbounded box keeps its speed under the default angular damping of 0.05.
+    np.testing.assert_allclose(qd[0, [0, 5]], [5.0, 5.0 * (1.0 - 0.05 / 60.0) ** 10], rtol=1.0e-5)
     test.assertLessEqual(float(np.max(np.abs(qd[1, 0:3]))), 0.5 * LIMIT_TOL)
     test.assertLessEqual(float(np.max(np.abs(qd[1, 3:6]))), 1.0 * LIMIT_TOL)
 
