@@ -4781,7 +4781,8 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "weld.xml")
             model = builder.finalize(device="cpu")
-            solver = SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=path)
+            with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone world roots"):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=path)
             exported = check(model, solver, {"static": static, "allowed": allowed, "denied": denied}, same_weld=True)
             imported_builder = newton.ModelBuilder()
             imported_builder.add_mjcf(path)
