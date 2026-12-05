@@ -1687,7 +1687,7 @@ def parse_mjcf(
         shape_builder = builder if target_builder is None else target_builder
         shapes = []
         name_key = (label_prefix, body_name, just_visual)
-        for geo_count, geom in enumerate(geoms, start=next_geom_index.get(name_key, 0)):
+        for geo_count, geom in enumerate(geoms):
             geom_class = geom.attrib.get("class")
             if geom_class is not None and is_ignored_class(geom_class):
                 continue
@@ -1695,9 +1695,15 @@ def parse_mjcf(
             geom_attrib = merge_attrib(geom_defaults.get("geom", {}), geom.attrib, tag="geom")
 
             raw_geom_name = geom.attrib.get("name")
-            geom_name = geom_attrib.get("name", f"{body_name}_geom_{geo_count}{'_visual' if just_visual else ''}")
-            if "name" not in geom_attrib:
-                next_geom_index[name_key] = geo_count + 1
+            geom_name = geom_attrib.get("name")
+            if geom_name is None:
+                # Keep the usual index unless another list (e.g. a <frame>) or an authored geom has the label.
+                taken = used_geom_names.setdefault(label_prefix, set())
+                index = geo_count
+                while (geom_name := f"{body_name}_geom_{index}{'_visual' if just_visual else ''}") in taken:
+                    index = max(index + 1, next_geom_index.get(name_key, 0))
+                next_geom_index[name_key] = max(index + 1, next_geom_index.get(name_key, 0))
+                taken.add(geom_name)
             geom_type = geom_attrib.get("type", "sphere")
             fit_to_mesh = False
             if "mesh" in geom_attrib:
@@ -2722,6 +2728,14 @@ def parse_mjcf(
                 (f, composed_world, composed_body_rel, _defaults, _childclass) for f in reversed(frame.findall("frame"))
             )
 
+    def authored_geom_names(elements) -> set[str]:
+        """Names of the geoms in elements and their nested frames, which all share one label prefix."""
+        names = set()
+        for element in elements:
+            names.update(geom.attrib["name"] for geom in element.findall("geom") if "name" in geom.attrib)
+            names |= authored_geom_names(element.findall("frame"))
+        return names
+
     def parse_body(
         body,
         parent,
@@ -2778,6 +2792,7 @@ def parse_mjcf(
             infer_body_inertia_from_geoms = True
         # Build XPath-style hierarchical label path for this body
         body_label_path = f"{parent_label_path}/{body_name}" if parent_label_path else body_name
+        used_geom_names.setdefault(body_label_path, set()).update(authored_geom_names([body]))
         body_pos = parse_vec(body_attrib, "pos", (0.0, 0.0, 0.0))
         body_ori = parse_orientation(body_attrib)
 
@@ -3736,7 +3751,7 @@ def parse_mjcf(
     # Spatial tendons need exact authored names within this import, without label aliases.
     raw_site_name_to_idx: dict[str, int] = {}
     raw_geom_name_to_idx: dict[str, int] = {}
-    # Next "{body}_geom_{i}" index per name stem, so unnamed geoms parsed per <frame> don't repeat a label.
+    # Index per name stem from which a generated name continues once its usual index is taken.
     next_geom_index: dict[tuple[str, str, bool], int] = {}
     joint_name_to_idx: dict[str, int] = {}
 
@@ -3745,6 +3760,9 @@ def parse_mjcf(
 
     # Build the root label path: "{model_name}/worldbody" or just "worldbody"
     root_label_path = f"{articulation_label}/worldbody" if articulation_label else "worldbody"
+    # Geom names taken per label prefix. Authored ones are added before any name is generated, since a
+    # generated "{body}_geom_{i}" must not repeat one that comes later; parse_body adds each body's.
+    used_geom_names = {root_label_path: authored_geom_names(root.findall("worldbody"))}
 
     # Process all worldbody elements (MuJoCo allows multiple, e.g. from includes)
     for world in root.findall("worldbody"):
