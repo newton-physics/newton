@@ -775,6 +775,110 @@ def test_intersect_ray(test: TestRaycast, device: str, backend: str = "warp"):
         test.assertEqual(model.optix_shapes.out_of_cell.numpy()[0], 0)
 
 
+@wp.kernel
+def _copy_ray_count_for_test(source: wp.array[wp.int32], count: wp.array[wp.int32]):
+    count[0] = source[0]
+
+
+def _assert_intersect_ray_count(
+    model, origins, directions, worlds, expected_dist, expected_shape, expected_normal, device
+):
+    """Check counted rays and untouched outputs for ordinary launches and captured replays."""
+    count = wp.zeros(1, dtype=wp.int32, device=device)
+    n = len(expected_dist)
+    out_dist = wp.full(n, 99.0, dtype=float, device=device)
+    out_shape = wp.full(n, 99, dtype=wp.int32, device=device)
+    out_normal = wp.full(n, wp.vec3(99.0), dtype=wp.vec3, device=device)
+
+    def cast():
+        newton.intersect_ray(
+            model,
+            ray_origins=origins,
+            ray_directions=directions,
+            ray_worlds=worlds,
+            ray_count=count,
+            out_dist=out_dist,
+            out_shape_id=out_shape,
+            out_normal=out_normal,
+        )
+
+    def check(cast_rays):
+        dist = np.full_like(expected_dist, 99.0)
+        shape = np.full_like(expected_shape, 99)
+        normal = np.full_like(expected_normal, 99.0)
+        dist[:cast_rays] = expected_dist[:cast_rays]
+        shape[:cast_rays] = expected_shape[:cast_rays]
+        normal[:cast_rays] = expected_normal[:cast_rays]
+        np.testing.assert_allclose(out_dist.numpy(), dist, atol=1e-5)
+        np.testing.assert_array_equal(out_shape.numpy(), shape)
+        np.testing.assert_allclose(out_normal.numpy(), normal, atol=1e-5)
+
+    def exercise(launch, count_input):
+        for cast_rays in (0, 3, n, 2):
+            count_input.fill_(cast_rays)
+            out_dist.fill_(99.0)
+            out_shape.fill_(99)
+            out_normal.fill_(wp.vec3(99.0))
+            launch()
+            check(cast_rays)
+
+    exercise(cast, count)
+    if wp.get_device(device).is_cuda:
+        count_input = wp.zeros(1, dtype=wp.int32, device=device)
+        wp.launch(_copy_ray_count_for_test, dim=1, inputs=[count_input], outputs=[count], device=device)
+        with wp.ScopedCapture(device=device) as capture:
+            wp.launch(_copy_ray_count_for_test, dim=1, inputs=[count_input], outputs=[count], device=device)
+            cast()
+        exercise(lambda: wp.capture_launch(capture.graph), count_input)
+
+    # Counted casts may request just one output channel.
+    count.fill_(3)
+    out_shape.fill_(99)
+    newton.intersect_ray(
+        model,
+        ray_origins=origins,
+        ray_directions=directions,
+        ray_worlds=worlds,
+        ray_count=count,
+        out_shape_id=out_shape,
+    )
+    expected = np.full_like(expected_shape, 99)
+    expected[:3] = expected_shape[:3]
+    np.testing.assert_array_equal(out_shape.numpy(), expected)
+
+
+def test_intersect_ray_count(test: TestRaycast, device: str):
+    """Cast a device-controlled prefix without changing outputs beyond it."""
+    model = _make_intersection_model(device)
+    origins = wp.array(
+        [[-2.0, 0.0, 0.0], [3.0, 0.0, 2.0], [0.0, 2.0, 0.0], [-2.0, 0.0, 0.0], [3.0, 0.0, 2.0]],
+        dtype=wp.vec3,
+        device=device,
+    )
+    directions = wp.array(
+        [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        dtype=wp.vec3,
+        device=device,
+    )
+    worlds = wp.zeros(5, dtype=wp.int32, device=device)
+    expected_dist = np.array([1.5, 1.5, -1.0, 1.5, 1.5], dtype=np.float32)
+    expected_shape = np.array([0, 1, -1, 0, 1], dtype=np.int32)
+    expected_normal = np.array([[-1, 0, 0], [0, 0, 1], [0, 0, 0], [-1, 0, 0], [0, 0, 1]], dtype=np.float32)
+    _assert_intersect_ray_count(
+        model, origins, directions, worlds, expected_dist, expected_shape, expected_normal, device
+    )
+
+    with test.assertRaisesRegex(ValueError, "OptiX.*ray_count"):
+        newton.intersect_ray(
+            model,
+            backend="optix",
+            ray_origins=origins,
+            ray_directions=directions,
+            ray_worlds=worlds,
+            ray_count=wp.zeros(1, dtype=wp.int32, device=device),
+        )
+
+
 def test_intersect_ray_world_planes(test: TestRaycast, device: str, backend: str = "warp"):
     rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.25 * np.pi)
 
@@ -1035,6 +1139,7 @@ add_function_test(
     devices=devices,
 )
 add_function_test(TestRaycast, "test_intersect_ray", test_intersect_ray, devices=devices)
+add_function_test(TestRaycast, "test_intersect_ray_count", test_intersect_ray_count, devices=devices)
 for test_func in (
     test_intersect_ray,
     test_intersect_ray_global_world,
@@ -1134,6 +1239,20 @@ def test_intersect_ray_misses_when_no_shape_is_selected(test: TestRaycast, devic
     np.testing.assert_array_equal(out_dist.numpy(), np.array([-1.0], dtype=np.float32))
     np.testing.assert_array_equal(out_shape_id.numpy(), np.array([-1], dtype=np.int32))
     np.testing.assert_array_equal(out_normal.numpy(), np.zeros((1, 3), dtype=np.float32))
+
+    origins = wp.array([[0.0, 0.0, 2.0]] * 5, dtype=wp.vec3, device=device)
+    directions = wp.array([[0.0, 0.0, -1.0]] * 5, dtype=wp.vec3, device=device)
+    worlds = wp.full(5, -1, dtype=wp.int32, device=device)
+    _assert_intersect_ray_count(
+        model,
+        origins,
+        directions,
+        worlds,
+        np.full(5, -1.0, dtype=np.float32),
+        np.full(5, -1, dtype=np.int32),
+        np.zeros((5, 3), dtype=np.float32),
+        device,
+    )
 
 
 add_function_test(
