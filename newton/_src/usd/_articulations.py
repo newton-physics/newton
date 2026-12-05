@@ -258,10 +258,10 @@ def _parse_articulations(
 
             # insert the remaining joints in topological order
             for joint_id, i in enumerate(sorted_joints):
-                if joint_id == 0 and first_joint_parent == -1:
-                    # The root joint connects to the world (parent_id=-1).
-                    # If base_joint or floating is specified, override the USD's root joint.
-                    if base_joint is not None or floating is not None:
+                if joint_edges[i][0] == -1:
+                    # Each world-facing joint needs the import placement, but root
+                    # mobility overrides apply only to the first joint.
+                    if joint_id == 0 and (base_joint is not None or floating is not None):
                         # Get the child body of the root joint
                         root_joint_child = joint_edges[sorted_joints[0]][1]
                         if bodies_follow_joint_ordering:

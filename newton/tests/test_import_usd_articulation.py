@@ -285,6 +285,125 @@ def Xform "Root" (
         self.assertEqual(model.joint_type.list().count(newton.JointType.FREE), 0)
         self.assertTrue(all(art_id == -1 for art_id in model.joint_articulation.numpy()))
 
+    @requires("pxr.Usd")
+    def test_multiple_world_facing_joints_keep_import_placement(self):
+        """Keep every world-facing joint at its imported pose through forward kinematics."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+
+        support = UsdGeom.Xform.Define(stage, "/Support")
+        support.AddTranslateOp().Set(Gf.Vec3d(3.0, -2.0, 1.0))
+        support.AddRotateZOp().Set(32.0)
+        UsdPhysics.ArticulationRootAPI.Apply(support.GetPrim())
+
+        local_positions = {"Left": (0.5, 0.0, 0.0), "Right": (-0.5, 0.0, 0.0), "Tip": (0.5, 0.0, 0.5)}
+        for name, position in local_positions.items():
+            body = UsdGeom.Xform.Define(stage, f"/Support/{name}")
+            body.AddTranslateOp().Set(Gf.Vec3d(*position))
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+        for name, parent, child, position in (
+            ("LeftJoint", "/Support", "/Support/Left", (0.5, 0.0, 0.0)),
+            ("RightJoint", "/Support", "/Support/Right", (-0.5, 0.0, 0.0)),
+            ("TipJoint", "/Support/Left", "/Support/Tip", (0.0, 0.0, 0.5)),
+        ):
+            joint = UsdPhysics.RevoluteJoint.Define(stage, f"/Support/{name}")
+            joint.CreateBody0Rel().SetTargets([parent])
+            joint.CreateBody1Rel().SetTargets([child])
+            joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*position))
+            joint.CreateAxisAttr().Set("Y")
+
+        import_translation = Gf.Vec3d(4.0, 5.0, 6.0)
+        import_rotation = Gf.Rotation(Gf.Vec3d(0.0, 1.0, 0.0), -25.0)
+        support_rotation = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), 32.0)
+        import_xform = wp.transform(
+            tuple(import_translation), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.radians(-25.0))
+        )
+        mobility_cases = (
+            ("authored", {}, JointType.REVOLUTE),
+            ("fixed", {"floating": False}, JointType.FIXED),
+            ("free", {"floating": True}, JointType.FREE),
+            (
+                "configured",
+                {
+                    "base_joint": {
+                        "joint_type": JointType.D6,
+                        "linear_axes": [newton.ModelBuilder.JointDofConfig(axis=(1.0, 0.0, 0.0))],
+                    }
+                },
+                JointType.D6,
+            ),
+        )
+        for override in (False, True):
+            for ordered in (False, True):
+                for mobility, options, expected_root_type in mobility_cases:
+                    with self.subTest(override=override, ordered=ordered, mobility=mobility):
+                        builder = newton.ModelBuilder()
+                        result = builder.add_usd(
+                            stage,
+                            xform=import_xform,
+                            override_root_xform=override,
+                            bodies_follow_joint_ordering=ordered,
+                            load_visual_shapes=False,
+                            **options,
+                        )
+                        body_ids = {name: result["path_body_map"][f"/Support/{name}"] for name in local_positions}
+                        joint_ids = {name: builder.joint_child.index(body) for name, body in body_ids.items()}
+                        self.assertEqual(builder.joint_parent[joint_ids["Left"]], -1)
+                        self.assertEqual(builder.joint_parent[joint_ids["Right"]], -1)
+                        self.assertEqual(builder.joint_parent[joint_ids["Tip"]], body_ids["Left"])
+                        self.assertEqual(builder.joint_type[joint_ids["Right"]], JointType.REVOLUTE)
+                        self.assertEqual(builder.joint_type[joint_ids["Tip"]], JointType.REVOLUTE)
+                        # Root mobility replacement must not alter either other joint.
+                        self.assertEqual(builder.joint_type[joint_ids["Left"]], expected_root_type)
+
+                        model = builder.finalize(device="cpu")
+                        state = model.state()
+                        initial = state.body_q.numpy().copy()
+                        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                        fk = state.body_q.numpy().copy()
+                        for name, position in local_positions.items():
+                            expected_position = Gf.Vec3d(*position)
+                            if not override:
+                                expected_position = support_rotation.TransformDir(expected_position) + Gf.Vec3d(
+                                    3.0, -2.0, 1.0
+                                )
+                            expected_position = import_rotation.TransformDir(expected_position) + import_translation
+                            body = body_ids[name]
+                            np.testing.assert_allclose(initial[body, :3], expected_position, atol=1.0e-5)
+                            np.testing.assert_allclose(fk[body, :3], expected_position, atol=1.0e-5)
+                            for basis in (Gf.Vec3d(1.0, 0.0, 0.0), Gf.Vec3d(0.0, 1.0, 0.0)):
+                                expected_axis = support_rotation.TransformDir(basis) if not override else basis
+                                expected_axis = import_rotation.TransformDir(expected_axis)
+                                actual_axis = wp.quat_rotate(wp.quat(*fk[body, 3:]), wp.vec3(*basis))
+                                np.testing.assert_allclose(actual_axis, expected_axis, atol=1.0e-5)
+
+                        joint_q = model.joint_q.numpy().copy()
+                        joint_q[model.joint_q_start.numpy()[joint_ids["Right"]]] += 0.4
+                        newton.eval_fk(model, wp.array(joint_q, dtype=wp.float32, device="cpu"), model.joint_qd, state)
+                        moved = state.body_q.numpy()
+                        right = body_ids["Right"]
+                        np.testing.assert_allclose(moved[right, :3], fk[right, :3], atol=1.0e-5)
+                        self.assertLess(abs(float(np.dot(moved[right, 3:], fk[right, 3:]))), 0.999)
+                        right_rotation = Gf.Rotation(Gf.Vec3d(0.0, 1.0, 0.0), math.degrees(0.4))
+                        for basis in (Gf.Vec3d(1.0, 0.0, 0.0), Gf.Vec3d(0.0, 0.0, 1.0)):
+                            expected_axis = right_rotation.TransformDir(basis)
+                            if not override:
+                                expected_axis = support_rotation.TransformDir(expected_axis)
+                            expected_axis = import_rotation.TransformDir(expected_axis)
+                            actual_axis = wp.quat_rotate(wp.quat(*moved[right, 3:]), wp.vec3(*basis))
+                            np.testing.assert_allclose(actual_axis, expected_axis, atol=1.0e-5)
+                        for name in ("Left", "Tip"):
+                            body = body_ids[name]
+                            np.testing.assert_allclose(moved[body, :3], fk[body, :3], atol=1.0e-5)
+                            self.assertAlmostEqual(abs(float(np.dot(moved[body, 3:], fk[body, 3:]))), 1.0, places=5)
+
     def _make_rootless_fixed_stage(self, *, with_child_joint: bool):
         """Build a rootless USD mechanism with an optional articulated child."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
