@@ -996,6 +996,15 @@ def parse_usd(
             return None
 
         body_path = _get_rigid_body_ancestor_path(target_prim)
+        if ignore_paths:
+            current = target_prim
+            while current and current.IsValid():
+                path = str(current.GetPath())
+                if any(re.match(pattern, path) for pattern in ignore_paths):
+                    return None
+                if path == body_path:
+                    break
+                current = current.GetParent()
         if body_path is None:
             if (
                 not allow_static_xform
@@ -1015,7 +1024,6 @@ def parse_usd(
                     current.HasAPI(UsdPhysics.RigidBodyAPI)
                     or _has_api_schema(current, "PhysicsDeformableBodyAPI")
                     or path in deformable_visual_exclude_paths
-                    or any(re.match(pattern, path) for pattern in ignore_paths)
                 ):
                     return None
                 current = current.GetParent()
@@ -2849,17 +2857,23 @@ def parse_usd(
                         local_pos = UsdPhysics.Joint(joint_prim).GetLocalPos0Attr().Get()
                         target_prim = stage.GetPrimAtPath(target0)
                         stage_anchor = xform_cache.GetLocalToWorldTransform(target_prim).Transform(Gf.Vec3d(*local_pos))
-                        anchor = wp.transform_point(incoming_world_xform, wp.vec3(*stage_anchor))
+                        rotation = incoming_world_xform.q
+                        placement_quat = Gf.Quatd(
+                            float(rotation[3]), float(rotation[0]), float(rotation[1]), float(rotation[2])
+                        ).GetNormalized()
+                        placed_anchor = placement_quat.Transform(stage_anchor) + Gf.Vec3d(*incoming_world_xform.p)
+                        anchor = wp.vec3(*placed_anchor)
                     elif static1 and target0 not in path_body_map:
                         # For a rigid descendant target, localPos0 is expressed in
                         # the target frame, not at its origin in the body frame.
                         target_prim = stage.GetPrimAtPath(target0)
                         body_prim = stage.GetPrimAtPath(_get_rigid_body_ancestor_path(target_prim))
-                        body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
+                        body_world = xform_cache.GetLocalToWorldTransform(body_prim)
                         local_pos = UsdPhysics.Joint(joint_prim).GetLocalPos0Attr().Get()
                         target_world = xform_cache.GetLocalToWorldTransform(target_prim)
-                        offset_world = target_world.TransformDir(Gf.Vec3d(*local_pos))
-                        anchor = site0_local_pos + wp.quat_rotate_inv(body_world.q, wp.vec3(*offset_world))
+                        offset = target_world.Transform(Gf.Vec3d(*local_pos)) - body_world.ExtractTranslation()
+                        body_quat = Gf.Transform(body_world).GetRotation().GetQuat().GetNormalized()
+                        anchor = wp.vec3(*body_quat.GetInverse().Transform(offset))
                     else:
                         # Body/world targets use localPose0; sites use their body-local position.
                         anchor = (

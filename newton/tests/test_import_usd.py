@@ -9708,6 +9708,93 @@ def Xform "Articulation" (
                                 world_point = data.xpos[obj] + data.xmat[obj].reshape(3, 3) @ local
                                 np.testing.assert_allclose(world_point, expected_world, atol=1e-5)
 
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_mjc_equality_connect_static_xform_large_coordinates(self):
+        """Preserve small anchor offsets when placement moves a distant body near the origin."""
+        import mujoco
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        far = 16_777_216.0
+        placement = wp.transform(wp.vec3(-far, 0.0, 0.0), wp.quat_identity())
+        for descendant in (False, True):
+            expected_x = 2.0 if descendant else 1.0
+            for static_first in (False, True):
+                for native_only in (False, True):
+                    with self.subTest(descendant=descendant, static_first=static_first, native_only=native_only):
+                        stage = Usd.Stage.CreateInMemory()
+                        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+                        UsdPhysics.Scene.Define(stage, "/physicsScene")
+                        world = UsdGeom.Xform.Define(stage, "/World")
+                        stage.SetDefaultPrim(world.GetPrim())
+                        body = UsdGeom.Xform.Define(stage, "/World/Body")
+                        body.AddTranslateOp().Set(Gf.Vec3d(far, 0.0, 0.0))
+                        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                        mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                        mass.CreateMassAttr(1.0)
+                        mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+                        target = body.GetPath()
+                        if descendant:
+                            frame = UsdGeom.Xform.Define(stage, "/World/Body/Frame")
+                            frame.AddTranslateOp().Set(Gf.Vec3d(1.0, 0.0, 0.0))
+                            target = frame.GetPath()
+                        support = UsdGeom.Xform.Define(stage, "/World/Support")
+                        support.AddTranslateOp().Set(Gf.Vec3d(far + expected_x, 0.0, 0.0))
+                        connect = UsdPhysics.SphericalJoint.Define(stage, "/World/Connect")
+                        targets = (support.GetPath(), target) if static_first else (target, support.GetPath())
+                        positions = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0))
+                        if not static_first:
+                            positions = positions[::-1]
+                        connect.CreateBody0Rel().SetTargets([targets[0]])
+                        connect.CreateBody1Rel().SetTargets([targets[1]])
+                        connect.CreateLocalPos0Attr().Set(Gf.Vec3f(*positions[0]))
+                        connect.CreateLocalPos1Attr().Set(Gf.Vec3f(*positions[1]))
+                        connect.CreateExcludeFromArticulationAttr(True)
+                        connect.GetPrim().SetMetadata(
+                            "apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityConnectAPI"])
+                        )
+                        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                        expected_warning = (
+                            nullcontext()
+                            if native_only
+                            else self.assertWarnsRegex(newton.NewtonWarning, "A FREE joint parallel")
+                        )
+                        with expected_warning:
+                            result = builder.add_usd(
+                                stage,
+                                xform=placement,
+                                convert_mjc_equality_constraints=not native_only,
+                                load_visual_shapes=False,
+                                load_sites=False,
+                            )
+                        model = builder.finalize(device="cpu")
+                        eq = model.mujoco.equality_constraint_label.index("/World/Connect")
+                        np.testing.assert_allclose(
+                            model.mujoco.equality_constraint_anchor.numpy()[eq],
+                            [expected_x, 0.0, 0.0],
+                            atol=1e-6,
+                            rtol=0.0,
+                        )
+                        if not native_only:
+                            joint = result["path_joint_map"]["/World/Connect"]
+                            np.testing.assert_allclose(
+                                model.joint_X_p.numpy()[joint, :3], [expected_x, 0.0, 0.0], atol=1e-6, rtol=0.0
+                            )
+                            np.testing.assert_allclose(
+                                model.joint_X_c.numpy()[joint, :3], [expected_x, 0.0, 0.0], atol=1e-6, rtol=0.0
+                            )
+                        solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+                        native = solver.mj_model
+                        native_eq = int(np.flatnonzero(solver.mjc_eq_to_newton_eq.numpy()[0] == eq)[0])
+                        data = mujoco.MjData(native)
+                        mujoco.mj_forward(native, data)
+                        for obj, local in (
+                            (int(native.eq_obj1id[native_eq]), native.eq_data[native_eq, :3]),
+                            (int(native.eq_obj2id[native_eq]), native.eq_data[native_eq, 3:6]),
+                        ):
+                            world_point = data.xpos[obj] + data.xmat[obj].reshape(3, 3) @ local
+                            np.testing.assert_allclose(world_point, [expected_x, 0.0, 0.0], atol=1e-6, rtol=0.0)
+
     @requires("pxr.Usd")
     def test_mjc_equality_connect_static_xform_without_body_is_logged(self):
         """Skip CONNECT constraints with no rigid endpoint even when warnings are errors."""
@@ -9782,7 +9869,7 @@ def Xform "Articulation" (
         """Do not turn missing, filtered, disabled, or out-of-root targets into world."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
-        for kind in ("missing", "scope", "ignored", "disabled_body", "external"):
+        for kind in ("missing", "scope", "ignored", "ignored_nested_body", "disabled_body", "external"):
             for static_first in (False, True):
                 with self.subTest(kind=kind, static_first=static_first):
                     stage = Usd.Stage.CreateInMemory()
@@ -9803,6 +9890,13 @@ def Xform "Articulation" (
                         target = "/World/Imported/Ignored/Target"
                         UsdGeom.Xform.Define(stage, target)
                         ignore_paths = ["/World/Imported/Ignored"]
+                    elif kind == "ignored_nested_body":
+                        nested = UsdGeom.Xform.Define(stage, "/World/Imported/Body/Ignored")
+                        nested.SetResetXformStack(True)
+                        UsdPhysics.RigidBodyAPI.Apply(nested.GetPrim())
+                        target = "/World/Imported/Body/Ignored/Target"
+                        UsdGeom.Xform.Define(stage, target)
+                        ignore_paths = ["/World/Imported/Body/Ignored"]
                     elif kind == "disabled_body":
                         prim = UsdGeom.Xform.Define(stage, target).GetPrim()
                         UsdPhysics.RigidBodyAPI.Apply(prim).CreateRigidBodyEnabledAttr(False)
@@ -9810,7 +9904,11 @@ def Xform "Articulation" (
                         target = "/World/Outside/Target"
                         UsdGeom.Xform.Define(stage, target)
                     connect = UsdPhysics.SphericalJoint.Define(stage, "/World/Imported/Connect")
-                    targets = (target, str(body.GetPath())) if static_first else (str(body.GetPath()), target)
+                    other_target = str(body.GetPath())
+                    if kind == "ignored_nested_body":
+                        other_target = "/World/Imported/Support"
+                        UsdGeom.Xform.Define(stage, other_target)
+                    targets = (target, other_target) if static_first else (other_target, target)
                     connect.CreateBody0Rel().SetTargets([targets[0]])
                     connect.CreateBody1Rel().SetTargets([targets[1]])
                     connect.CreateExcludeFromArticulationAttr(True)
@@ -9820,8 +9918,12 @@ def Xform "Articulation" (
                     for native_only in (False, True):
                         with self.subTest(native_only=native_only):
                             builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-                            with warnings.catch_warnings(record=True):
-                                warnings.simplefilter("always")
+                            with warnings.catch_warnings(record=True) as caught:
+                                warnings.filterwarnings(
+                                    "always",
+                                    message="MjcEqualityConnectAPI on .* references unresolved body target",
+                                    category=newton.NewtonWarning,
+                                )
                                 result = builder.add_usd(
                                     stage,
                                     root_path="/World/Imported",
@@ -9831,6 +9933,22 @@ def Xform "Articulation" (
                                     load_visual_shapes=False,
                                     load_sites=False,
                                 )
+                            expected = (
+                                "MjcEqualityConnectAPI on '/World/Imported/Connect' references unresolved body "
+                                f"target(s) physics:body{0 if static_first else 1}='{target}'; skipping."
+                            )
+                            matching = []
+                            for warning in caught:
+                                if (
+                                    isinstance(warning.message, newton.NewtonWarning)
+                                    and str(warning.message) == expected
+                                ):
+                                    matching.append(warning)
+                                else:
+                                    warnings.warn_explicit(
+                                        warning.message, warning.category, warning.filename, warning.lineno
+                                    )
+                            self.assertEqual(len(matching), 1)
                             self.assertEqual(builder.body_count, 1)
                             self.assertNotIn("/World/Imported/Connect", result["path_joint_map"])
                             model = builder.finalize(device="cpu")
