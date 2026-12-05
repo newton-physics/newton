@@ -1034,6 +1034,79 @@ class TestUSDDeformableAttachments(unittest.TestCase):
         builder.add_usd(_deformable_stage(), enable_self_collisions=False)
         self.assertEqual(len(builder.shape_collision_filter_pairs), 0)
 
+    def test_deferred_body_cable_uses_articulation_collision_policy(self):
+        """Apply a deferred body's root policy to its attached cable, not other articulations."""
+        from pxr import Sdf, UsdGeom, UsdPhysics
+
+        for self_collisions in (False, True):
+            stage = _deformable_stage()
+            root = UsdGeom.Xform.Define(stage, "/World/Robot")
+            UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+            root.GetPrim().CreateAttribute("newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool).Set(self_collisions)
+            plug = _add_rigid_cube(stage, "/World/Robot/Plug", (0.0, 0.0, 1.0))
+            other = _add_rigid_cube(stage, "/World/Robot/Other", (1.0, 0.0, 1.0))
+            joint = UsdPhysics.SphericalJoint.Define(stage, "/World/Robot/Joint")
+            joint.CreateBody0Rel().SetTargets([plug.GetPath()])
+            joint.CreateBody1Rel().SetTargets([other.GetPath()])
+            joint.CreateExcludeFromArticulationAttr(True)
+            joint.CreateCollisionEnabledAttr(True)
+            points = [(0.1 * index, 0.0, 1.0) for index in range(4)]
+            _add_cable_curve(stage, "/World/Cable", points)
+            _add_physics_attachment(
+                stage,
+                "/World/Attachment",
+                src0="/World/Cable",
+                src1="/World/Robot/Plug",
+                type0="point",
+                indices0=[0],
+            )
+            orphan_body = _add_rigid_cube(stage, "/World/Orphan", (3.0, 0.0, 1.0))
+            orphan = UsdPhysics.FixedJoint.Define(stage, "/World/OrphanJoint")
+            orphan.CreateBody1Rel().SetTargets([orphan_body.GetPath()])
+
+            for attached in (False, True):
+                for ordered in (False, True):
+                    with self.subTest(self_collisions=self_collisions, attached=attached, ordered=ordered):
+                        builder = newton.ModelBuilder()
+                        parent = -1
+                        parent_shape = None
+                        if attached:
+                            parent = builder.add_link(label="Parent", mass=1.0, inertia=wp.mat33(np.eye(3)))
+                            parent_shape = builder.add_shape_sphere(parent, radius=0.1)
+                            builder.add_articulation([builder.add_joint_free(parent)])
+                        result = builder.add_usd(
+                            stage,
+                            parent_body=parent,
+                            base_joint=(
+                                {"joint_type": newton.JointType.FIXED, "collision_filter_parent": False}
+                                if attached
+                                else None
+                            ),
+                            enable_self_collisions=not self_collisions,
+                            bodies_follow_joint_ordering=ordered,
+                            return_deformable_results=True,
+                        )
+                        plug_shape = result["path_shape_map"]["/World/Robot/Plug"]
+                        other_shape = result["path_shape_map"]["/World/Robot/Other"]
+                        cable_bodies = result["path_cable_map"]["/World/Cable"][0]
+                        far_shape = builder.body_shapes[cable_bodies[-1]][0]
+                        self.assertEqual(
+                            tuple(sorted((plug_shape, far_shape))) in builder.shape_collision_filter_pairs,
+                            not self_collisions,
+                        )
+                        self.assertEqual(
+                            tuple(sorted((plug_shape, other_shape))) in builder.shape_collision_filter_pairs,
+                            attached and not self_collisions,
+                        )
+                        if attached:
+                            self.assertEqual(
+                                tuple(sorted((parent_shape, far_shape))) in builder.shape_collision_filter_pairs,
+                                not self_collisions,
+                            )
+                        orphan_id = result["path_joint_map"]["/World/OrphanJoint"]
+                        self.assertEqual(builder.joint_articulation[orphan_id], -1)
+                        builder.finalize(device="cpu")
+
     def test_parented_usd_articulation_uses_its_self_collision_policy(self):
         """Apply an imported articulation's collision policy when it extends a parent articulation."""
         from pxr import Gf, Sdf, UsdGeom, UsdPhysics
