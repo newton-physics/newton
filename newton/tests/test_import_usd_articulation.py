@@ -640,47 +640,150 @@ def Xform "Root" (
                             )
 
     @requires("pxr.Usd")
-    def test_later_world_distance_joint_preserves_authored_anchor(self):
-        """Place the authored world anchor without snapping it to the child."""
+    def test_world_distance_joint_preserves_authored_anchor_and_pose(self):
+        """Preserve both distance anchors and the imported link poses through FK."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdPhysics.Scene.Define(stage, "/Scene")
-        articulation = UsdGeom.Xform.Define(stage, "/Root")
-        UsdPhysics.ArticulationRootAPI.Apply(articulation.GetPrim())
-        for name, position in (("Left", (-1.0, 0.0, 0.0)), ("Tip", (-1.0, 0.0, 1.0)), ("Right", (1.0, 0.0, 0.0))):
-            body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
-            body.AddTranslateOp().Set(Gf.Vec3d(*position))
-            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
-            mass.CreateMassAttr(1.0)
-            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
-        left = UsdPhysics.RevoluteJoint.Define(stage, "/Root/LeftJoint")
-        left.CreateBody1Rel().SetTargets(["/Root/Left"])
-        left.CreateLocalPos0Attr().Set(Gf.Vec3f(-1.0, 0.0, 0.0))
-        tip = UsdPhysics.RevoluteJoint.Define(stage, "/Root/TipJoint")
-        tip.CreateBody0Rel().SetTargets(["/Root/Left"])
-        tip.CreateBody1Rel().SetTargets(["/Root/Tip"])
-        tip.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 1.0))
-        distance = UsdPhysics.DistanceJoint.Define(stage, "/Root/RightJoint")
-        distance.CreateBody1Rel().SetTargets(["/Root/Right"])
-        distance.CreateMinDistanceAttr(1.0)
-        distance.CreateMaxDistanceAttr(1.0)
+        def rotation(axis, angle):
+            return wp.quat_from_axis_angle(wp.vec3(*axis), math.radians(angle))
 
-        for offset in (wp.vec3(0.0), wp.vec3(4.0, -3.0, 2.0)):
-            for ordered in (False, True):
-                with self.subTest(offset=offset, ordered=ordered):
-                    builder = newton.ModelBuilder()
-                    result = builder.add_usd(
-                        stage, xform=wp.transform(offset, wp.quat_identity()), bodies_follow_joint_ordering=ordered
-                    )
-                    joint = result["path_joint_map"]["/Root/RightJoint"]
-                    right = result["path_body_map"]["/Root/Right"]
-                    self.assertEqual(builder.joint_parent[joint], -1)
-                    np.testing.assert_allclose(builder.joint_X_p[joint].p, offset, atol=1.0e-6)
-                    child_anchor = wp.transform_point(builder.body_q[right], builder.joint_X_c[joint].p)
-                    self.assertAlmostEqual(wp.length(child_anchor - builder.joint_X_p[joint].p), 1.0)
+        def usd_quat(q):
+            return Gf.Quatf(float(q[3]), Gf.Vec3f(float(q[0]), float(q[1]), float(q[2])))
+
+        def assert_pose(actual, expected):
+            np.testing.assert_allclose(actual[:3], expected.p, atol=1.0e-5)
+            self.assertAlmostEqual(abs(float(np.dot(actual[3:], expected.q))), 1.0, places=5)
+
+        placed = wp.transform((4.0, -3.0, 2.0), rotation((0.0, 1.0, 0.0), 27.0))
+        placements = ((wp.transform_identity(), False), (placed, False), (placed, True))
+        cases = (
+            ("separated", (1.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0), 0.0),
+            ("coincident", (0.0, 0.0, 0.0), 30.0, (0.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0), 0.0),
+            ("offset", (1.1, -0.7, 0.5), 35.0, (0.3, -0.2, 0.4), 25.0, (-0.2, 0.15, 0.1), -20.0),
+        )
+        for first in (True, False):
+            for case, position, body_angle, parent_pos, parent_angle, child_pos, child_angle in cases:
+                for reversed_endpoints in (False, True):
+                    stage = Usd.Stage.CreateInMemory()
+                    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                    UsdPhysics.Scene.Define(stage, "/Scene")
+                    root = UsdGeom.Xform.Define(stage, "/Root")
+                    UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+                    root_pos = (2.0, -1.0, 0.5) if case == "offset" else (0.0, 0.0, 0.0)
+                    root_angle = -20.0 if case == "offset" else 0.0
+                    root.AddTranslateOp().Set(Gf.Vec3d(*root_pos))
+                    root.AddRotateZOp().Set(root_angle)
+                    root_pose = wp.transform(root_pos, rotation((0.0, 0.0, 1.0), root_angle))
+                    local_pose = wp.transform(position, rotation((0.0, 0.0, 1.0), body_angle))
+                    parent_anchor = wp.transform(parent_pos, rotation((1.0, 0.0, 0.0), parent_angle))
+                    child_anchor = wp.transform(child_pos, rotation((0.0, 1.0, 0.0), child_angle))
+
+                    bodies = [
+                        ("Right", position, body_angle),
+                        ("RightTip", (position[0], position[1], position[2] + 0.8), body_angle),
+                    ]
+                    if not first:
+                        bodies += [("Left", (-1.0, 0.0, 0.0), 0.0), ("Tip", (-1.0, 0.0, 1.0), 0.0)]
+                    for name, body_pos, angle in bodies:
+                        body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
+                        body.AddTranslateOp().Set(Gf.Vec3d(*body_pos))
+                        body.AddRotateZOp().Set(angle)
+                        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                        mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                        mass.CreateMassAttr(1.0)
+                        mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+                    if not first:
+                        left = UsdPhysics.RevoluteJoint.Define(stage, "/Root/LeftJoint")
+                        left.CreateBody1Rel().SetTargets(["/Root/Left"])
+                        left.CreateLocalPos0Attr().Set(
+                            Gf.Vec3f(*wp.transform_point(root_pose, wp.vec3(-1.0, 0.0, 0.0)))
+                        )
+                        left.CreateLocalRot0Attr().Set(usd_quat(root_pose.q))
+                        tip = UsdPhysics.RevoluteJoint.Define(stage, "/Root/TipJoint")
+                        tip.CreateBody0Rel().SetTargets(["/Root/Left"])
+                        tip.CreateBody1Rel().SetTargets(["/Root/Tip"])
+                        tip.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 1.0))
+
+                    distance = UsdPhysics.DistanceJoint.Define(stage, "/Root/RightJoint")
+                    if reversed_endpoints:
+                        distance.CreateBody0Rel().SetTargets(["/Root/Right"])
+                        distance.CreateLocalPos0Attr().Set(Gf.Vec3f(*child_pos))
+                        distance.CreateLocalRot0Attr().Set(usd_quat(child_anchor.q))
+                        distance.CreateLocalPos1Attr().Set(Gf.Vec3f(*parent_pos))
+                        distance.CreateLocalRot1Attr().Set(usd_quat(parent_anchor.q))
+                    else:
+                        distance.CreateBody1Rel().SetTargets(["/Root/Right"])
+                        distance.CreateLocalPos0Attr().Set(Gf.Vec3f(*parent_pos))
+                        distance.CreateLocalRot0Attr().Set(usd_quat(parent_anchor.q))
+                        distance.CreateLocalPos1Attr().Set(Gf.Vec3f(*child_pos))
+                        distance.CreateLocalRot1Attr().Set(usd_quat(child_anchor.q))
+                    distance.CreateMinDistanceAttr(0.0)
+                    distance.CreateMaxDistanceAttr(3.0)
+                    tip = UsdPhysics.FixedJoint.Define(stage, "/Root/RightTipJoint")
+                    tip.CreateBody0Rel().SetTargets(["/Root/Right"])
+                    tip.CreateBody1Rel().SetTargets(["/Root/RightTip"])
+                    tip.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.8))
+
+                    for placement, override in placements:
+                        for ordered in (False, True):
+                            with self.subTest(
+                                first=first,
+                                case=case,
+                                reversed=reversed_endpoints,
+                                override=override,
+                                ordered=ordered,
+                                placement=placement,
+                            ):
+                                builder = newton.ModelBuilder()
+                                result = builder.add_usd(
+                                    stage,
+                                    xform=placement,
+                                    override_root_xform=override,
+                                    bodies_follow_joint_ordering=ordered,
+                                    load_visual_shapes=False,
+                                )
+                                joint = result["path_joint_map"]["/Root/RightJoint"]
+                                right = result["path_body_map"]["/Root/Right"]
+                                right_tip = result["path_body_map"]["/Root/RightTip"]
+                                self.assertEqual(builder.joint_parent[joint], -1)
+                                self.assertEqual(builder.joint_type[joint], JointType.DISTANCE)
+                                if first:
+                                    self.assertEqual(joint, 0)
+                                else:
+                                    self.assertGreater(joint, result["path_joint_map"]["/Root/LeftJoint"])
+
+                                world_placement = placement * (
+                                    wp.transform_inverse(root_pose) if override else wp.transform_identity()
+                                )
+                                expected_parent = world_placement * parent_anchor
+                                expected_body = world_placement * root_pose * local_pose
+                                expected_tip = expected_body * wp.transform((0.0, 0.0, 0.8), wp.quat_identity())
+                                assert_pose(builder.joint_X_p[joint], expected_parent)
+                                assert_pose(builder.joint_X_c[joint], child_anchor)
+                                model = builder.finalize(device="cpu")
+                                state = model.state()
+                                assert_pose(state.body_q.numpy()[right], expected_body)
+                                assert_pose(state.body_q.numpy()[right_tip], expected_tip)
+                                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                                poses = state.body_q.numpy().copy()
+                                assert_pose(poses[right], expected_body)
+                                assert_pose(poses[right_tip], expected_tip)
+                                expected_motion = wp.transform_inverse(expected_parent) * expected_body * child_anchor
+                                start = int(model.joint_q_start.numpy()[joint])
+                                q = model.joint_q.numpy().copy()
+                                assert_pose(q[start : start + 7], expected_motion)
+                                self.assertAlmostEqual(float(np.linalg.norm(q[start + 3 : start + 7])), 1.0, places=5)
+                                q[start] += 0.125
+                                newton.eval_fk(
+                                    model, wp.array(q, dtype=wp.float32, device="cpu"), model.joint_qd, state
+                                )
+                                moved = state.body_q.numpy()
+                                delta = wp.quat_rotate(expected_parent.q, wp.vec3(0.125, 0.0, 0.0))
+                                np.testing.assert_allclose(moved[right, :3], poses[right, :3] + delta, atol=1.0e-5)
+                                np.testing.assert_allclose(
+                                    moved[right_tip, :3], poses[right_tip, :3] + delta, atol=1.0e-5
+                                )
 
     @requires("pxr.Usd")
     def test_later_world_joint_initial_coordinates_preserve_zero_frame(self):

@@ -187,6 +187,58 @@ class TestImportUsdJoints(unittest.TestCase):
                 self.assertEqual(import_limits(min_distance, max_distance), (expected_min, expected_max))
 
     @requires("pxr.Usd")
+    def test_distance_joint_between_bodies_preserves_fk_pose(self):
+        """Keep both body-relative distance anchors and the imported body poses."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/Scene")
+        root = UsdGeom.Xform.Define(stage, "/Root")
+        UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+        for name, pos, angle in (("Parent", (0.3, -0.4, 1.0), 25.0), ("Child", (1.3, 0.4, 0.2), -30.0)):
+            body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
+            body.AddTranslateOp().Set(Gf.Vec3d(*pos))
+            body.AddRotateZOp().Set(angle)
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+        joint = UsdPhysics.DistanceJoint.Define(stage, "/Root/Distance")
+        joint.CreateBody0Rel().SetTargets(["/Root/Parent"])
+        joint.CreateBody1Rel().SetTargets(["/Root/Child"])
+        joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.1, -0.2, 0.4))
+        joint.CreateLocalPos1Attr().Set(Gf.Vec3f(-0.1, 0.2, 0.1))
+        joint.CreateMaxDistanceAttr(3.0)
+        placement = wp.transform((4.0, -3.0, 2.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
+        for ordered in (False, True):
+            with self.subTest(ordered=ordered):
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(
+                    stage, xform=placement, bodies_follow_joint_ordering=ordered, load_visual_shapes=False
+                )
+                parent = result["path_body_map"]["/Root/Parent"]
+                child = result["path_body_map"]["/Root/Child"]
+                joint_id = result["path_joint_map"]["/Root/Distance"]
+                self.assertEqual(builder.joint_parent[joint_id], parent)
+                self.assertEqual(builder.joint_child[joint_id], child)
+                np.testing.assert_allclose(builder.joint_X_p[joint_id].p, (0.1, -0.2, 0.4), atol=1.0e-6)
+                np.testing.assert_allclose(builder.joint_X_c[joint_id].p, (-0.1, 0.2, 0.1), atol=1.0e-6)
+                model = builder.finalize(device="cpu")
+                state = model.state()
+                initial = state.body_q.numpy().copy()
+                for index, pos in ((parent, (0.3, -0.4, 1.0)), (child, (1.3, 0.4, 0.2))):
+                    np.testing.assert_allclose(
+                        initial[index, :3], wp.transform_point(placement, wp.vec3(*pos)), atol=1.0e-5
+                    )
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                fk = state.body_q.numpy()
+                for index in (parent, child):
+                    np.testing.assert_allclose(fk[index, :3], initial[index, :3], atol=1.0e-5)
+                    self.assertAlmostEqual(abs(float(np.dot(fk[index, 3:], initial[index, 3:]))), 1.0, places=5)
+
+    @requires("pxr.Usd")
     def test_joint_collision_enabled(self):
         """Respect joint collision flags and the self-collision override."""
         from pxr import Usd, UsdGeom, UsdPhysics

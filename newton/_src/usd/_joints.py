@@ -599,6 +599,8 @@ def parse_joint(
             min_distance=joint_desc.limit.lower if joint_desc.minEnabled else -1.0,
             max_distance=joint_desc.limit.upper if joint_desc.maxEnabled else -1.0,
         )
+        # FK treats DISTANCE as a free transform between the two authored anchors.
+        builder._init_joint_q_from_body_poses(joint_index, parent_id, child_id)
     else:
         raise NotImplementedError(f"Unsupported joint type {key}")
 
