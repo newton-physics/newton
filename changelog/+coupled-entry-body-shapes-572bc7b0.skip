@@ -1,0 +1,1 @@
+Performance only: build each `SolverCoupled` entry view's `body_shapes` from the view's bodies instead of scanning the model; the views are unchanged.
