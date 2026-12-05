@@ -185,6 +185,11 @@ def compile_static_collision_exceptions(model: Model, layout: ShapeLayout, *, re
     Shape indices in the result refer to the representative world. Reserve one
     unused contype bit when flexes need their own collision mask.
     """
+    # Without a world collider there can be no static exception. In particular,
+    # avoid unpacking the filter store for every replicated world.
+    if not np.any(layout.body_indices < 0):
+        return None
+
     count = len(layout.representative_shapes)
     present = layout.world_shapes >= 0
     groups = model.shape_collision_group.numpy()

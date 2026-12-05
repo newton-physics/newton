@@ -3704,6 +3704,73 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             SolverMuJoCo._compile_group_collision_masks(model, np.arange(model.shape_count), body_filters=[(0, 1)])
         )
 
+        # A large replicated graph with no colliding world geom must not unpack
+        # filters for every world just to discover there are no static exceptions.
+        template = newton.ModelBuilder()
+        body_a, body_b = template.add_body(), template.add_body()
+        shapes_a = [
+            template.add_shape_sphere(
+                body_a,
+                xform=wp.transform(
+                    (0.15 if i == 64 else 0.0, 0.0, 0.0) if i in (0, 64) else (float(i), 10.0, 0.0),
+                    wp.quat_identity(),
+                ),
+                radius=0.1,
+            )
+            for i in range(128)
+        ]
+        shapes_b = [
+            template.add_shape_sphere(
+                body_b,
+                xform=wp.transform(
+                    (0.0, 0.0, 0.1) if i == 0 else (float(i), 20.0, 0.0),
+                    wp.quat_identity(),
+                ),
+                radius=0.1,
+            )
+            for i in range(129)
+        ]
+        for group in (shapes_a[:64] + shapes_b, shapes_a[64:]):
+            for shape_a, shape_b in itertools.combinations(group, 2):
+                template.add_shape_collision_filter_pair(shape_a, shape_b)
+
+        builder = newton.ModelBuilder()
+        visual = builder.add_shape_sphere(
+            -1, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
+        )
+        builder.replicate(template, 2)
+        model = builder.finalize(device="cpu")
+        self.assertGreater(len(model.shape_collision_filter_pairs), 257 * 256 // 2)
+        with patch.object(
+            model, "shape_collision_filter_pairs_array", side_effect=AssertionError("expanded all worlds' filters")
+        ):
+            solver = SolverMuJoCo(model, use_mujoco_contacts=True, skip_visual_only_geoms=False)
+
+        mjm = solver.mj_model
+        mapping = solver.mjc_geom_to_newton_shape.numpy()
+        geom_a, geom_b = np.triu_indices(mjm.ngeom, k=1)
+        body_a, body_b = mjm.geom_bodyid[geom_a], mjm.geom_bodyid[geom_b]
+        different_bodies = body_a != body_b
+        contype, conaffinity = mjm.geom_contype, mjm.geom_conaffinity
+        actual = ((contype[geom_a] & conaffinity[geom_b]) | (contype[geom_b] & conaffinity[geom_a])) != 0
+        actual &= ~np.isin((np.minimum(body_a, body_b) << 16) + np.maximum(body_a, body_b), mjm.exclude_signature)
+        shape_world = model.shape_world.numpy()
+        for shape in mapping:
+            expected = (shape[geom_a] != visual) & (shape[geom_b] != visual)
+            expected &= ~model.shape_collision_filter_mask(np.stack((shape[geom_a], shape[geom_b]), axis=1))
+            np.testing.assert_array_equal(actual[different_bodies], expected[different_bodies])
+
+        solver.step(model.state(), model.state(), model.control(), None, 0.002)
+        count = int(solver.mjw_data.nacon.numpy()[0])
+        self.assertEqual(count, 2)
+        worlds = solver.mjw_data.contact.worldid.numpy()[:count]
+        geoms = solver.mjw_data.contact.geom.numpy()[:count]
+        for world in range(2):
+            world_shapes = np.flatnonzero(shape_world == world)
+            expected = {tuple(sorted((int(world_shapes[shapes_a[64]]), int(world_shapes[shapes_b[0]]))))}
+            actual = {tuple(sorted(map(int, mapping[world, geoms[i]]))) for i in np.flatnonzero(worlds == world)}
+            self.assertEqual(actual, expected)
+
     @requires(*MUJOCO_MODULES)
     def test_large_graph_static_filter_preserves_contacts_and_material(self):
         """A filter on one world geom must not suppress its other contacts."""
