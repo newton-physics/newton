@@ -397,10 +397,10 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
     )
     normal_lengths = np.linalg.norm(face_normals, axis=1)
     nondegenerate = normal_lengths > geometry_scale * geometry_scale * 1.0e-12
-    face_normals = face_normals[nondegenerate]
-    if len(face_normals) == 0:
+    raw_normals = face_normals[nondegenerate]
+    if len(raw_normals) == 0:
         return None
-    face_normals /= normal_lengths[nondegenerate, None]
+    face_normals = raw_normals / normal_lengths[nondegenerate, None]
     face_offsets = np.einsum("ij,ij->i", face_normals, triangle_points[nondegenerate, 0])
 
     # The input indices are not automatically rebuilt as a convex hull. Only
@@ -441,7 +441,7 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
     faces = set()
     # Face windings vary; orient each face away from the interior vertex mean.
     center = vertices64.mean(axis=0)
-    for triangle in triangles[nondegenerate]:
+    for triangle, normal in zip(triangles[nondegenerate], raw_normals, strict=True):
         welded = tuple(int(welded_vertex[int(vertex)]) for vertex in triangle)
         if len(set(welded)) < 3:
             continue
@@ -450,7 +450,7 @@ def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[
             return None
         faces.add(face)
         a, b, c = (int(vertex) for vertex in triangle)
-        if np.dot(np.cross(vertices64[b] - vertices64[a], vertices64[c] - vertices64[a]), vertices64[a] - center) < 0.0:
+        if np.dot(normal, vertices64[a] - center) < 0.0:
             b, c = c, b
         for first, second, third in ((a, b, c), (b, c, a), (c, a, b)):
             key = (int(welded_vertex[first]), int(welded_vertex[second]))
