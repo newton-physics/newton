@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -2407,19 +2408,15 @@ class SolverCoupled(SolverBase, CouplingInterface):
         body_global_to_local: dict[int, int],
         visible_shapes: set[int],
     ) -> dict[int, list[int]]:
-        compact: dict[int, list[int]] = {-1: []}
-        for local_body in body_global_to_local.values():
-            compact[local_body] = []
-        for global_body, shapes in body_shapes.items():
-            if global_body < 0:
-                local_body = -1
-            else:
-                local_body = body_global_to_local.get(int(global_body))
-                if local_body is None:
-                    continue
-            for shape in shapes:
-                if int(shape) in visible_shapes:
-                    compact.setdefault(local_body, []).append(int(shape))
+        # Look up the map's bodies only: a pass over ``body_shapes`` would visit every body of the model per entry.
+        # The inner loop isn't a comprehension, which would cost a call per body before Python 3.12.
+        compact: dict[int, list[int]] = {}
+        for global_body, local_body in itertools.chain(((-1, -1),), body_global_to_local.items()):
+            shapes = compact[local_body] = []
+            for shape in body_shapes.get(global_body, ()):
+                shape_id = int(shape)
+                if shape_id in visible_shapes:
+                    shapes.append(shape_id)
         return compact
 
     def _compact_articulation_starts(
