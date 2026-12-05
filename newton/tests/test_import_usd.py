@@ -9432,7 +9432,7 @@ def Xform "Articulation" (
         self.assertEqual(model.mujoco.equality_constraint_count, 1)
         self.assertFalse(bool(model.mujoco.equality_constraint_enabled.numpy()[0]))
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_mjc_equality_site_anchor_precision(self):
         """Small local offsets survive placed, scaled and reset USD hierarchies."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
@@ -9499,7 +9499,7 @@ def Xform "Articulation" (
                             np.asarray(expected, dtype=np.float32),
                         )
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_mjc_equality_site_anchor_matches_imported_body_frame(self):
         """Anchors use the imported body frame under ancestor shear and tiny body scales."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
