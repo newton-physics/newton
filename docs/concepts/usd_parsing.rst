@@ -586,6 +586,15 @@ directly from the curve; no articulation API schema needs to be applied to it. I
 any member curve authoring self-collision off disables it for the whole graph. A cable joined to
 a rigid body's articulation follows that articulation's setting.
 
+.. _usd_cable_joint_attributes:
+
+Registered :ref:`joint custom attributes <custom_attributes>` authored on the curve, such
+as ``newton:vbd:visco_bend_ratio`` (registered with
+``SolverVBD.register_custom_attributes(builder)``), apply to every rod joint
+generated from it. Wildcard attributes, which derive their values from joint prims, are not read
+from curves. A welded graph takes these values from its first curve in sorted path order, as it
+does the material, also when that curve authors none, and warns when member curves differ.
+
 .. code-block:: python
 
     from newton.selection import DeformableCurveView
@@ -615,8 +624,9 @@ see :ref:`deformable-objects-welded-usd-graphs` for per-curve lookup.
 
 .. note::
 
-   Solver tuning that is not part of the supported AOUSD schemas or a documented Newton schema
-   extension is not imported; supply it on the builder or model after import.
+   Unregistered solver tuning that is not part of the supported AOUSD schemas or a documented Newton
+   schema extension is not imported; register solver custom attributes before import (see
+   :ref:`custom_attributes`) or supply settings on the builder or model afterward.
 
 Reading a deformable bind pose
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1153,7 +1163,8 @@ Custom attributes enable users to:
 
 **Declaration-First Pattern:**
 
-Custom attributes must be declared on the ``PhysicsScene`` prim with metadata before being used on individual prims:
+If the attribute is already registered on the builder, skip the scene declaration and
+set its value directly on individual prims. To define an attribute entirely in USD:
 
 1. **Declare on PhysicsScene**: Define attributes with ``customData`` metadata specifying assignment and frequency
 2. **Assign on individual prims**: Override default values using shortened attribute names
@@ -1178,7 +1189,9 @@ Where:
 
 **Supported Data Types:**
 
-The system automatically infers data types from authored USD values. The following table shows the mapping between USD types and Warp types used internally by Newton:
+Newton uses the default value on the first ``PhysicsScene`` declaration to choose the
+storage type. For example, use ``custom string newton:label = ""`` for a text label.
+If the declaration has no default value, Newton uses ``wp.float32``.
 
 .. list-table:: Custom Attribute Data Types
    :header-rows: 1
@@ -1196,6 +1209,9 @@ The system automatically infers data types from authored USD values. The followi
    * - ``int``
      - ``wp.int32``
      - Integer values
+   * - ``string``/``token``
+     - ``str``
+     - Text labels stored as Python strings
    * - ``float2``
      - ``wp.vec2``
      - 2D vectors
