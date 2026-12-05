@@ -142,6 +142,12 @@ Standard observables
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+   * - ``TENDON_SEGMENT_TENSION``, ``TENDON_SEGMENT_LENGTH``,
+       ``TENDON_SEGMENT_ELONGATION``, ``TENDON_SEGMENT_ACTIVE``
+     - Axial tension [N], straight length [m], signed elongation [m], or activity,
+       indexed by authored tendon segment. The fields use the lowercase kind names.
+     - :class:`~newton.solvers.SolverXPBD` and :class:`~newton.solvers.SolverVBD`
+       (with at least one VBD iteration and native rigid-body integration)
 
 :class:`~newton.solvers.SolverKamino` computes acceleration as the discrete
 step-average ``(body_qd_out - body_qd_in) / dt``. Across an impact, this includes
@@ -216,7 +222,7 @@ host synchronization, including during graph replay. Other steps and
 each world relative to its stopping tolerance, so the value is dimensionless
 and at most one when the world satisfies every tolerance:
 
-- PADMM: ``max(r_p / primal_tolerance, r_d / dual_tolerance, r_c / compl_tolerance)``.
+- PADMM: ``max(r_p / primal_tolerance, r_d / dual_tolerance)``.
   PADMM additionally requires more than one iteration before it reports
   ``converged``.
 - SCC: ``max(r_p, r_d, r_c) / tolerance``, where ``r_d`` includes the bilateral
@@ -231,8 +237,8 @@ residual infinity. Non-finite residuals in
 :attr:`~newton.solvers.SolverKamino.status` report infinity. Kamino does not simulate global
 dynamic entities, so the global entry stays zero.
 
-The residual components ``r_p``, ``r_d``, and ``r_c`` and the iteration counts
-remain available through :attr:`~newton.solvers.SolverKamino.status`.
+The residual components (``r_p`` and ``r_d``, and ``r_c`` for SCC and LOX) and
+the iteration counts remain available through :attr:`~newton.solvers.SolverKamino.status`.
 
 For :class:`~newton.solvers.SolverVBD`, each particle or rigid body is one block
 of the implicit Euler equations. A block's residual is
@@ -525,11 +531,16 @@ container, and pass it through the step:
    imu.update(state_out, observables=observables)
    contact_sensor.update(state_in, contacts, observables=observables)
 
-The viewer follows the same pattern:
+The viewer follows the same pattern—pass ``observables`` to
+:meth:`~newton.viewer.ViewerBase.log_contacts` for contact rendering and
+inspection, or to :meth:`~newton.viewer.ViewerBase.log_observables` to expose
+requested observables in the inspection workspace without logging contacts:
 
 .. code-block:: python
 
    viewer.log_contacts(contacts, state_in, observables=observables)
+   # Or, when not logging contacts:
+   viewer.log_observables(observables)
 
 Substep scheduling
 ------------------

@@ -86,6 +86,8 @@ _MJCF_PARTIAL_VECTORS = {
     "tendon": _SOLVER_LIMIT_VECTORS,
     "pair": frozenset({"friction", "solref", "solreffriction", "solimp"}),
     "equality": frozenset({"solref", "solimp"}),
+    # An empty value keeps the inherited one, as MuJoCo reads an empty attribute as unset.
+    "camera": frozenset({"focal", "focalpixel", "principal", "principalpixel"}),
     "general": _ACTUATOR_VECTORS | {"dynprm", "gainprm", "biasprm"},
     **dict.fromkeys(
         ("motor", "position", "velocity", "intvelocity", "pid", "damper", "cylinder", "muscle", "dcmotor"),
@@ -833,10 +835,6 @@ def parse_mjcf(
     has_solreflimit_gain_baseline = solreflimit_gain_baseline_key in builder.custom_attributes
     solref_mode_key = "mujoco:solref_mode"
     has_solref_mode = solref_mode_key in builder.custom_attributes
-    body_label_key = "mujoco:body_label"
-    has_body_label = body_label_key in builder.custom_attributes
-    shape_label_key = "mujoco:shape_label"
-    has_shape_label = shape_label_key in builder.custom_attributes
     builder_custom_attr_eq: list[ModelBuilder.CustomAttribute] = builder.get_custom_attributes_by_frequency(
         ["mujoco:equality_constraint"]
     )
@@ -1824,8 +1822,6 @@ def parse_mjcf(
                 if "mujoco:conaffinity" in builder.custom_attributes:
                     custom_attributes["mujoco:conaffinity"] = conaffinity & 0xFFFFFFFF
                 custom_attributes[collision_mask_domain_key] = collision_mask_domain
-                if has_shape_label and raw_geom_name is not None:
-                    custom_attributes[shape_label_key] = raw_geom_name
             if has_solref_mode and shape_builder is builder:
                 # Authored solref → RAW (forwarded verbatim); unauthored →
                 # MJCF_DEFAULT (force-space scaling is strictly opt-in for
@@ -2356,9 +2352,6 @@ def parse_mjcf(
 
             # Add site using builder.add_site()
             site_label = f"{label_prefix}/{site_name}" if label_prefix else site_name
-            site_custom_attributes = (
-                {shape_label_key: raw_site_name} if (has_shape_label and raw_site_name is not None) else None
-            )
             s = builder.add_site(
                 body=link,
                 xform=site_xform,
@@ -2366,7 +2359,6 @@ def parse_mjcf(
                 scale=site_size,
                 label=site_label,
                 visible=visible,
-                custom_attributes=site_custom_attributes,
             )
             site_shapes.append(s)
             site_name_to_idx[sanitize_name(site_name)] = s
@@ -2395,7 +2387,7 @@ def parse_mjcf(
             if any(re.match(pattern, camera_name) for pattern in ignore_names):
                 continue
 
-            if camera_attrib.get("orthographic", "false").lower() == "true":
+            if camera_attrib.get("projection", "perspective") == "orthographic":
                 logger.warning("MJCF camera '%s' is orthographic, which is not supported; skipping.", camera_name)
                 continue
             if camera_attrib.get("mode", "fixed") != "fixed":
@@ -2406,42 +2398,35 @@ def parse_mjcf(
             if incoming_xform is not None:
                 camera_xform = incoming_xform * camera_xform
 
-            resolution = None
+            # MuJoCo's resolution defaults to 1 1.
+            resolution = (1, 1)
+            resolution_authored = False
             if "resolution" in camera_attrib:
                 res = np.array(camera_attrib["resolution"].split(), dtype=float)
                 if len(res) >= 2 and res[0] > 0 and res[1] > 0:
                     resolution = (int(res[0]), int(res[1]))
+                    resolution_authored = True
 
             # MuJoCo switches to intrinsic parameters when a sensor size is authored; fovy is
             # then ignored. Pixel-valued intrinsics convert through the sensor pixel pitch.
             intrinsics: dict[str, Any] = {}
             sensorsize = np.array(camera_attrib.get("sensorsize", "0 0").split(), dtype=float)
             if len(sensorsize) >= 2 and sensorsize[0] > 0.0 and sensorsize[1] > 0.0:
-                pitch = sensorsize[:2] / np.array(resolution, dtype=float) if resolution is not None else None
-                focal = None
-                if "focal" in camera_attrib:
-                    focal = np.array(camera_attrib["focal"].split(), dtype=float)[:2]
-                elif "focalpixel" in camera_attrib:
-                    if pitch is None:
-                        logger.warning(
-                            "MJCF camera '%s' sets focalpixel without a resolution; using fovy.", camera_name
-                        )
-                    else:
-                        focal = np.array(camera_attrib["focalpixel"].split(), dtype=float)[:2] * pitch
-                if focal is None or len(focal) < 2 or focal[0] <= 0.0 or focal[1] <= 0.0:
+                pitch = sensorsize[:2] / np.array(resolution, dtype=float)
+                # An attribute that is empty and has no inherited value reads as zero.
+                pairs = {}
+                for attr in ("focal", "focalpixel", "principal", "principalpixel"):
+                    values = np.array(camera_attrib.get(attr, "").split(), dtype=float)[:2]
+                    pairs[attr] = np.pad(values, (0, 2 - len(values)))
+                # MuJoCo takes each pixel-valued component that is nonzero over its length-valued twin.
+                focal, focal_pixel = pairs["focal"], pairs["focalpixel"]
+                focal = np.where(focal_pixel != 0.0, focal_pixel * pitch, focal)
+                if focal[0] <= 0.0 or focal[1] <= 0.0:
                     fovy = float(camera_attrib.get("fovy", 45.0))
                     fy = 0.5 * sensorsize[1] / np.tan(0.5 * np.radians(fovy))
                     focal = np.array([fy, fy])
-                principal = np.zeros(2)
-                if "principal" in camera_attrib:
-                    principal = np.array(camera_attrib["principal"].split(), dtype=float)[:2]
-                elif "principalpixel" in camera_attrib:
-                    if pitch is None:
-                        logger.warning(
-                            "MJCF camera '%s' sets principalpixel without a resolution; ignoring it.", camera_name
-                        )
-                    else:
-                        principal = np.array(camera_attrib["principalpixel"].split(), dtype=float)[:2] * pitch
+                principal, principal_pixel = pairs["principal"], pairs["principalpixel"]
+                principal = np.where(principal_pixel != 0.0, principal_pixel * pitch, principal)
                 # add_camera takes one focal length; fold an anisotropic fx into the horizontal
                 # aperture and offset so their ratios to the focal length are preserved.
                 x_to_y = focal[1] / focal[0]
@@ -2450,14 +2435,18 @@ def parse_mjcf(
                     "horizontal_aperture": float(sensorsize[0] * x_to_y) * scale,
                     "vertical_aperture": float(sensorsize[1]) * scale,
                     "horizontal_aperture_offset": float(principal[0] * x_to_y) * scale,
-                    "vertical_aperture_offset": float(principal[1]) * scale,
+                    # MuJoCo's principal point moves down the image as y grows; Newton's offset moves up.
+                    "vertical_aperture_offset": -float(principal[1]) * scale,
                 }
-                if resolution is not None:
-                    # The aperture spans the authored resolution exactly, which fixes the pixel shape.
-                    intrinsics["pixel_aspect_ratio"] = float(
-                        (intrinsics["horizontal_aperture"] * resolution[1])
-                        / (intrinsics["vertical_aperture"] * resolution[0])
-                    )
+                # The aperture spans the resolution exactly, which fixes the pixel shape. MuJoCo's
+                # renderer ignores the 1 1 default and fits the frustum to the viewport, so without an
+                # authored resolution take square sensor pixels; renders at the sensor's aspect ratio
+                # then reproduce the authored frustum.
+                pixel_grid = resolution if resolution_authored else sensorsize[:2]
+                intrinsics["pixel_aspect_ratio"] = float(
+                    (intrinsics["horizontal_aperture"] * pixel_grid[1])
+                    / (intrinsics["vertical_aperture"] * pixel_grid[0])
+                )
             else:
                 # fovy is in degrees regardless of the compiler angle setting.
                 intrinsics = {"fov": float(np.radians(float(camera_attrib.get("fovy", 45.0))))}
@@ -3060,8 +3049,6 @@ def parse_mjcf(
         ]
 
         body_custom_attributes = parse_custom_attributes(body_attrib, builder_custom_attr_body, parsing_mode="mjcf")
-        if has_body_label and "name" in body_attrib:
-            body_custom_attributes[body_label_key] = body_attrib["name"]
         link = builder.add_link(
             xform=world_xform,  # Use the composed world transform
             label=body_label_path,

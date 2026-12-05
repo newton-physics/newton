@@ -7,8 +7,8 @@ newton.actuators
 GPU-accelerated actuator models for physics simulations.
 
 This module provides a modular library of actuator components — drives,
-clamping, motors, and input processors such as delay — that compute joint effort from simulation state and
-control targets. Components are composed into an :class:`Actuator` instance
+clamping, motors, command interfaces such as delay, sensors and transmissions — that compute joint effort from
+simulation state and control targets. Components are composed into an :class:`Actuator` instance
 and registered with :meth:`~newton.ModelBuilder.add_actuator` during model
 construction.
 
@@ -28,13 +28,15 @@ construction.
 
    Actuator
    ActuatorParsed
-   BatteryBase
-   BatteryConstantResistance
+   ActuatorSensorBase
+   ActuatorSensorEncoder
    ClampingBase
    ClampingCurrentDuty
    ClampingDCMotor
    ClampingMaxEffort
    ClampingPositionBased
+   CommandInterfaceBase
+   CommandInterfaceDelay
    ComponentKind
    DriveBase
    DriveNeuralGRU
@@ -43,12 +45,15 @@ construction.
    DriveOutputSpace
    DrivePD
    DrivePID
-   InputProcessorBase
-   InputProcessorDelay
-   InputProcessorEncoder
    JointSpaceResponse
    MotorDC
+   PowerSupplyBase
+   PowerSupplyBattery
+   PowerSupplyDCSource
    SchemaNames
+   TransmissionBase
+   TransmissionDirect
+   TransmissionFixed
 
 .. rubric:: Functions
 
@@ -67,4 +72,4 @@ construction.
    * - Name
      - Guidance
    * - ``Delay``
-     - Deprecated in 1.9; use InputProcessorDelay instead.
+     - Deprecated in 1.9; use CommandInterfaceDelay instead.
