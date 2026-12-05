@@ -1165,7 +1165,19 @@ change; authored contact pairs retain their overrides. MuJoCo's usual
 suppression of contacts between immovable weld groups still applies.
 ``save_to_mjcf`` records which bodies and pairs it generated so Newton can
 restore world ownership and the original shape filters when re-importing
-the file. Unmodified MuJoCo still uses the explicit bodies and pairs.
+the file. A generated pair with unchanged contact properties resumes automatic
+material mixing, including when its numbers have only been reformatted.
+Newton rejects changes to a generated pair's contact properties or endpoints
+rather than silently discarding them. To keep automatic mixing, edit the geom
+materials instead. To make a supported authored pair override, base64-decode
+the JSON in ``custom/text`` named ``newton:static_collision_proxy_v1``, move
+that pair's ``name`` and ``geoms`` from the ``pairs`` list to ``restored``,
+and re-encode the JSON. This preserves its Newton collision eligibility.
+Newton does not support nonzero adhesion on authored pairs.
+
+An originally eligible authored pair also remains eligible on re-import;
+an authored pair that overrides a Newton filter remains native-only.
+Unmodified MuJoCo still uses the explicit bodies and pairs.
 
 Without an effective world-shape filter, the solver instead uses the
 established legacy graph-color approximation when group-only masks are

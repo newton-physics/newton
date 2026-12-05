@@ -33,6 +33,7 @@ from ..solvers.mujoco.constants import (
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
     SOLREF_MODE_RAW,
+    _canonical_mjcf_pair,
 )
 from ..solvers.mujoco.enums import EqType, _ActuatorGainType
 from ..solvers.mujoco.equality import _add_equality_constraint
@@ -787,7 +788,10 @@ def parse_mjcf(
         json.loads(base64.b64decode(proxy_text.get("data") or proxy_text.text)) if proxy_text is not None else {}
     )
     proxy_names = set(proxy_metadata.get("bodies", ()))
-    generated_pair_names = {frozenset(pair) for pair in proxy_metadata.get("pairs", ())}
+    generated_pairs_by_name = {pair["name"]: pair for pair in proxy_metadata.get("pairs", ())}
+    generated_pairs_by_geoms = {frozenset(pair["geoms"]): pair for pair in proxy_metadata.get("pairs", ())}
+    restored_pairs_by_name = {pair["name"]: pair for pair in proxy_metadata.get("restored", ())}
+    restored_pairs_by_geoms = {frozenset(pair["geoms"]): pair for pair in proxy_metadata.get("restored", ())}
 
     use_degrees = True  # angles are in degrees by default
     eulerseq = "xyz"  # default sequence (lowercase = intrinsic axes, per MuJoCo)
@@ -3896,6 +3900,7 @@ def parse_mjcf(
         return None
 
     generated_pairs: set[tuple[int, int]] = set()
+    seen_generated_names: set[str] = set()
 
     if has_pair_attrs:
         # Parse <pair> elements - explicit contact pairs with custom properties
@@ -3904,6 +3909,22 @@ def parse_mjcf(
             merged_attrib = resolve_element_attrib(pair, "pair")
             geom1_name = pair.get("geom1")
             geom2_name = pair.get("geom2")
+            generated_pair = generated_pairs_by_name.get(pair.get("name"))
+            if generated_pair is None and geom1_name and geom2_name:
+                generated_pair = generated_pairs_by_geoms.get(frozenset((geom1_name, geom2_name)))
+            if generated_pair is not None:
+                seen_generated_names.add(generated_pair["name"])
+            if generated_pair is not None and (
+                (geom1_name, geom2_name) != tuple(generated_pair["geoms"])
+                or _canonical_mjcf_pair(merged_attrib) != generated_pair["values"]
+            ):
+                raise ValueError(
+                    f"Generated contact pair {generated_pair['name']!r} was edited. "
+                    "Change supported geom materials to retain automatic mixing, or make a supported authored override by "
+                    f"decoding the base64 JSON in custom/text '{_STATIC_COLLISION_PROXY_METADATA}' and moving "
+                    "this pair's name and geoms from 'pairs' to 'restored' before re-encoding it. "
+                    "Newton does not support authored pair adhesion."
+                )
 
             if not geom1_name or not geom2_name:
                 if verbose:
@@ -3921,11 +3942,21 @@ def parse_mjcf(
                 if verbose:
                     logger.warning("<pair> references unknown geom '%s', skipping", geom2_name)
                 continue
-            if frozenset((geom1_name, geom2_name)) in generated_pair_names:
+            restored_pair = restored_pairs_by_name.get(pair.get("name"))
+            if restored_pair is None:
+                restored_pair = restored_pairs_by_geoms.get(frozenset((geom1_name, geom2_name)))
+            if generated_pair is not None or restored_pair is not None:
+                # Both generated and authored restoration pairs bypass the
+                # representation's body excludes in Newton.
                 generated_pairs.add(tuple(sorted((geom1_idx, geom2_idx))))
-                # Regenerate this pair from the imported geom materials rather
-                # than freezing the saved mixed values as an authored override.
+            if generated_pair is not None:
+                # Preserve automatic material mixing for unchanged rows.
                 continue
+            if restored_pair is not None and _canonical_mjcf_pair(merged_attrib)["adhesion"] != [0.0]:
+                raise ValueError(
+                    f"Restored contact pair {restored_pair['name']!r} has nonzero adhesion, "
+                    "which Newton does not support for authored pairs."
+                )
 
             # Parse attributes using the standard custom attribute parsing
             pair_attrs = parse_custom_attributes(merged_attrib, builder_custom_attr_pair, parsing_mode="mjcf")
@@ -3947,6 +3978,13 @@ def parse_mjcf(
 
             if verbose:
                 logger.info("Parsed contact pair: %s (%s) <-> %s (%s)", geom1_name, geom1_idx, geom2_name, geom2_idx)
+    missing_generated = generated_pairs_by_name.keys() - seen_generated_names
+    if missing_generated:
+        raise ValueError(
+            f"Generated contact pair(s) {sorted(missing_generated)!r} are missing or their names and endpoints changed. "
+            "Restore the saved pairs, or move their name and geoms from 'pairs' to 'restored' in the base64 JSON "
+            f"of custom/text '{_STATIC_COLLISION_PROXY_METADATA}' and keep the pair names for authored overrides."
+        )
 
     def body_colliders(name):
         shapes = proxy_shapes.get(name)

@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import inspect
 import itertools
+import json
 import math
 import os
 import tempfile
@@ -4073,6 +4075,268 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                         if int(a) in imported_names and int(b) in imported_names
                     }
                     self.assertEqual(pairs, expected - {authored_pair})
+
+    @requires(*MUJOCO_MODULES)
+    def test_generated_pair_edits_and_authored_eligibility_roundtrip(self):
+        """Reject generated edits and preserve authored eligibility through MJCF."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 10.0), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.2)
+        shapes = {
+            name: builder.add_shape_sphere(
+                body,
+                xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+                radius=0.1,
+                cfg=cfg,
+                label=name,
+            )
+            for name, x in (
+                ("edited", -0.6),
+                ("formatted", 0.0),
+                ("denied", 0.6),
+                ("authored", 1.2),
+                ("authored_allowed", 1.8),
+            )
+        }
+        terrain_cfg = newton.ModelBuilder.ShapeConfig(
+            collision_group=-1, mu=0.35, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
+        )
+        shapes["terrain"] = builder.add_shape_plane(cfg=terrain_cfg, label="terrain")
+        for name in ("denied", "authored"):
+            builder.add_shape_collision_filter_pair(shapes["terrain"], shapes[name])
+        for name, mu in (("authored", 0.61), ("authored_allowed", 0.47)):
+            builder.add_custom_values(
+                **{
+                    "mujoco:pair_world": -1,
+                    "mujoco:pair_geom1": shapes["terrain"],
+                    "mujoco:pair_geom2": shapes[name],
+                    "mujoco:pair_friction": vec5(mu, mu, 0.005, 0.0001, 0.0001),
+                }
+            )
+
+        def geom_names(solver, shape_ids):
+            mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+            return {
+                name: mujoco.mj_id2name(
+                    solver.mj_model, mujoco.mjtObj.mjOBJ_GEOM, int(np.flatnonzero(mapping == shape)[0])
+                )
+                for name, shape in shape_ids.items()
+            }
+
+        fields = ("dim", "friction", "solref", "solreffriction", "solimp", "includemargin", "adhesion")
+
+        def native_contacts(solver, shape_ids):
+            mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+            names = {shape: name for name, shape in shape_ids.items()}
+            data = mujoco.MjData(solver.mj_model)
+            mujoco.mj_forward(solver.mj_model, data)
+            return {
+                frozenset(names[int(mapping[g])] for g in (c.geom1, c.geom2)): {
+                    field: np.array(getattr(c, field)) for field in fields
+                }
+                for c in data.contact[: data.ncon]
+                if all(int(mapping[g]) in names for g in (c.geom1, c.geom2))
+            }
+
+        def newton_contacts(model, shape_ids):
+            names = {shape: name for name, shape in shape_ids.items()}
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            return {
+                frozenset((names[int(a)], names[int(b)]))
+                for a, b in zip(
+                    contacts.rigid_contact_shape0.numpy()[:count],
+                    contacts.rigid_contact_shape1.numpy()[:count],
+                    strict=True,
+                )
+                if int(a) in names and int(b) in names
+            }
+
+        def imported_names(model, exported_names):
+            return {
+                name: next(i for i, label in enumerate(model.shape_label) if label.endswith(f"/{exported_name}"))
+                for name, exported_name in exported_names.items()
+            }
+
+        expected_native = {
+            frozenset(("terrain", name)) for name in ("edited", "formatted", "authored", "authored_allowed")
+        }
+        expected_newton = expected_native - {frozenset(("terrain", "authored"))}
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "scene.xml")
+            original = builder.finalize(device="cpu")
+            source = SolverMuJoCo(original, use_mujoco_cpu=True, save_to_mjcf=path)
+            original_contacts = native_contacts(source, shapes)
+            self.assertEqual(set(original_contacts), expected_native)
+            self.assertEqual(newton_contacts(original, shapes), expected_newton)
+            names = geom_names(source, shapes)
+            xml = ET.parse(path)
+            pair_elements = {
+                frozenset((pair.get("geom1"), pair.get("geom2"))): pair for pair in xml.findall("./contact/pair")
+            }
+            edited = pair_elements[frozenset((names["terrain"], names["edited"]))]
+            formatted = pair_elements[frozenset((names["terrain"], names["formatted"]))]
+            generated_name = edited.get("name")
+
+            # Equivalent formatting and inherited vector components must still mix.
+            formatted_values = formatted.get("friction").split()
+            defaults = xml.getroot().find("default")
+            if defaults is None:
+                defaults = ET.Element("default")
+                xml.getroot().insert(0, defaults)
+            pair_defaults = ET.SubElement(defaults, "default", {"class": "pair_formatting"})
+            ET.SubElement(pair_defaults, "pair", friction=" ".join(formatted_values))
+            formatted.set("class", "pair_formatting")
+            formatted.set("friction", f"{float(formatted_values[0]):.16e}")
+            xml.write(path)
+
+            endpoint_attr = "geom1" if edited.get("geom1") == names["edited"] else "geom2"
+            friction_values = edited.get("friction").split()
+            friction_values[0] = f"{float(friction_values[0]) + 1e-7:.8f}"
+            changes = (
+                ("friction", "0.73 0.73 0.016 0.012 0.008"),
+                ("friction", " ".join(friction_values)),
+                ("adhesion", "0.17"),
+                (endpoint_attr, names["denied"]),
+                (endpoint_attr, "unknown_geom"),
+            )
+            for attribute, value in changes:
+                with self.subTest(attribute=attribute, value=value):
+                    changed = deepcopy(xml)
+                    changed_pair = next(
+                        pair for pair in changed.findall("./contact/pair") if pair.get("name") == generated_name
+                    )
+                    changed_pair.set(attribute, value)
+                    changed_path = os.path.join(directory, "changed.xml")
+                    changed.write(changed_path)
+                    with self.assertRaisesRegex(
+                        ValueError, r"Generated contact pair .* was edited.*geom materials.*'pairs' to 'restored'"
+                    ) as error:
+                        newton.ModelBuilder().add_mjcf(changed_path)
+                    self.assertIn(generated_name, str(error.exception))
+
+            changed = deepcopy(xml)
+            changed_pair = next(
+                pair for pair in changed.findall("./contact/pair") if pair.get("name") == generated_name
+            )
+            changed_pair.set("name", "renamed_pair")
+            changed_pair.set(endpoint_attr, names["denied"])
+            changed_path = os.path.join(directory, "renamed.xml")
+            changed.write(changed_path)
+            with self.assertRaisesRegex(ValueError, r"Generated contact pair.*missing.*'pairs' to 'restored'"):
+                newton.ModelBuilder().add_mjcf(changed_path)
+
+            baseline_builder = newton.ModelBuilder()
+            baseline_builder.add_mjcf(path)
+            baseline = baseline_builder.finalize(device="cpu")
+            baseline_ids = imported_names(baseline, names)
+            baseline_solver = SolverMuJoCo(baseline, use_mujoco_cpu=True)
+            baseline_contacts = native_contacts(baseline_solver, baseline_ids)
+            self.assertEqual(set(baseline_contacts), expected_native)
+            self.assertEqual(newton_contacts(baseline, baseline_ids), expected_newton)
+            for pair in expected_native:
+                for field in fields:
+                    np.testing.assert_allclose(
+                        baseline_contacts[pair][field], original_contacts[pair][field], rtol=1e-5, atol=1e-7
+                    )
+            mu = baseline.shape_material_mu.numpy()
+            mu[[baseline_ids["edited"], baseline_ids["formatted"]]] = 1.5
+            baseline.shape_material_mu.assign(mu)
+            baseline_solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+            baseline_contacts = native_contacts(baseline_solver, baseline_ids)
+            for name in ("edited", "formatted"):
+                self.assertAlmostEqual(baseline_contacts[frozenset(("terrain", name))]["friction"][0], 1.5, places=6)
+
+            # The documented conversion keeps this pair eligible while making
+            # its supported material values an explicit native override.
+            authored = deepcopy(xml)
+            authored_pair = next(
+                pair for pair in authored.findall("./contact/pair") if pair.get("name") == generated_name
+            )
+            authored_pair.set("friction", "0.73 0.73 0.016 0.012 0.008")
+            metadata_text = next(
+                item
+                for item in authored.findall("./custom/text")
+                if item.get("name") == "newton:static_collision_proxy_v1"
+            )
+            metadata = json.loads(base64.b64decode(metadata_text.get("data")))
+            marker = next(pair for pair in metadata["pairs"] if pair["name"] == generated_name)
+            metadata["pairs"].remove(marker)
+            metadata["restored"].append({"name": marker["name"], "geoms": marker["geoms"]})
+            metadata_text.set("data", base64.b64encode(json.dumps(metadata).encode()).decode())
+            authored_path = os.path.join(directory, "authored.xml")
+            authored.write(authored_path)
+
+            unsupported = deepcopy(authored)
+            unsupported_pair = next(
+                pair for pair in unsupported.findall("./contact/pair") if pair.get("name") == generated_name
+            )
+            unsupported_pair.set("adhesion", "0.17")
+            unsupported_path = os.path.join(directory, "unsupported.xml")
+            unsupported.write(unsupported_path)
+            with self.assertRaisesRegex(ValueError, r"Restored contact pair .* nonzero adhesion"):
+                newton.ModelBuilder().add_mjcf(unsupported_path)
+
+            saved = mujoco.MjModel.from_xml_path(authored_path)
+            saved_data = mujoco.MjData(saved)
+            mujoco.mj_forward(saved, saved_data)
+            saved_rows = {
+                frozenset(
+                    mujoco.mj_id2name(saved, mujoco.mjtObj.mjOBJ_GEOM, geom) for geom in (contact.geom1, contact.geom2)
+                ): {field: np.array(getattr(contact, field)) for field in fields}
+                for contact in saved_data.contact[: saved_data.ncon]
+            }
+            expected = {
+                frozenset((names["terrain"], names[name])): name
+                for name in ("edited", "formatted", "authored", "authored_allowed")
+            }
+            self.assertEqual(set(saved_rows), set(expected))
+
+            second_path = os.path.join(directory, "second.xml")
+            imported_builder = newton.ModelBuilder()
+            imported_builder.add_mjcf(authored_path)
+            imported = imported_builder.finalize(device="cpu")
+            ids = imported_names(imported, names)
+            restored = SolverMuJoCo(imported, use_mujoco_cpu=True, save_to_mjcf=second_path)
+            second_builder = newton.ModelBuilder()
+            second_builder.add_mjcf(second_path)
+            second = second_builder.finalize(device="cpu")
+            second_ids = imported_names(second, geom_names(restored, ids))
+            second_solver = SolverMuJoCo(second, use_mujoco_cpu=True)
+
+            for model, solver, shape_ids in ((imported, restored, ids), (second, second_solver, second_ids)):
+                rows = native_contacts(solver, shape_ids)
+                self.assertEqual(set(rows), expected_native)
+                self.assertEqual(newton_contacts(model, shape_ids), expected_newton)
+                for saved_pair, name in expected.items():
+                    for field in fields:
+                        np.testing.assert_allclose(
+                            rows[frozenset(("terrain", name))][field],
+                            saved_rows[saved_pair][field],
+                            rtol=1e-5,
+                            atol=1e-7,
+                            err_msg=f"{name}: {field}",
+                        )
+                mu = model.shape_material_mu.numpy()
+                mu[[shape_ids["edited"], shape_ids["formatted"]]] = 1.5
+                model.shape_material_mu.assign(mu)
+                solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+                rows = native_contacts(solver, shape_ids)
+                self.assertAlmostEqual(rows[frozenset(("terrain", "edited"))]["friction"][0], 0.73, places=6)
+                self.assertAlmostEqual(rows[frozenset(("terrain", "formatted"))]["friction"][0], 1.5, places=6)
+                self.assertAlmostEqual(rows[frozenset(("terrain", "authored"))]["friction"][0], 0.61, places=6)
+                self.assertAlmostEqual(rows[frozenset(("terrain", "authored_allowed"))]["friction"][0], 0.47, places=6)
 
     @requires(*MUJOCO_MODULES)
     def test_static_filter_roundtrip_without_restored_pairs(self):
