@@ -705,8 +705,8 @@ def parse_merged_joints(
     Args:
         joint_paths: Prim paths of the joints to merge (all must share the
             same body pair).
-        incoming_xform: Optional world-space transform applied to the parent
-            frame of the first joint.
+        incoming_xform: Optional world-space transform applied to the merged
+            joint's parent frame.
 
     Returns:
         The builder joint index of the newly created D6 joint, or ``None`` if
@@ -744,8 +744,6 @@ def parse_merged_joints(
     parent_id, child_id, parent_tf, child_tf = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
         first_desc, path_body_map, get_transforms=True
     )
-    if incoming_xform is not None:
-        parent_tf = incoming_xform * parent_tf
 
     # Warn if any sibling joint has a different anchor position.
     # Different local rotations are expected (they encode different DOF axis directions)
@@ -944,6 +942,10 @@ def parse_merged_joints(
     collision_filter_parent = any(
         _joint_filters_parent(prim, desc, is_weld, scene_filter_parent) for prim, desc in sibling_descs
     )
+    # Keep comparisons and axis remapping in the shared source frame. Placement
+    # moves the resulting parent frame, not the relative axes between siblings.
+    if incoming_xform is not None:
+        parent_tf = incoming_xform * parent_tf
     joint_index = builder.add_joint_d6(
         parent=parent_id,
         child=child_id,

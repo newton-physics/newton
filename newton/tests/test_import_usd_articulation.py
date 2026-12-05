@@ -404,6 +404,174 @@ def Xform "Root" (
                             np.testing.assert_allclose(moved[body, :3], fk[body, :3], atol=1.0e-5)
                             self.assertAlmostEqual(abs(float(np.dot(moved[body, 3:], fk[body, 3:]))), 1.0, places=5)
 
+    @requires("pxr.Usd")
+    def test_merged_world_facing_joints_keep_import_placement(self):
+        """Keep both axes of merged root joints in their placed frames."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+
+        support = UsdGeom.Xform.Define(stage, "/Support")
+        support.AddTranslateOp().Set(Gf.Vec3d(3.0, -2.0, 1.0))
+        support.AddRotateZOp().Set(32.0)
+        UsdPhysics.ArticulationRootAPI.Apply(support.GetPrim())
+
+        positions = {"Left": (0.5, 0.0, 0.0), "Right": (-0.5, 0.0, 0.0), "Tip": (0.5, 0.0, 0.5)}
+        for name, position in positions.items():
+            body = UsdGeom.Xform.Define(stage, f"/Support/{name}")
+            body.AddTranslateOp().Set(Gf.Vec3d(*position))
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+        slide_frame = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), 30.0)
+        hinge_frame = Gf.Rotation(Gf.Vec3d(1.0, 0.0, 0.0), 50.0)
+        for name in ("Left", "Right"):
+            for suffix, joint_class, axis, frame in (
+                ("Slide", UsdPhysics.PrismaticJoint, "X", slide_frame),
+                ("Hinge", UsdPhysics.RevoluteJoint, "Y", hinge_frame),
+            ):
+                joint = joint_class.Define(stage, f"/Support/{name}{suffix}")
+                joint.CreateBody0Rel().SetTargets([support.GetPath()])
+                joint.CreateBody1Rel().SetTargets([f"/Support/{name}"])
+                joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*positions[name]))
+                joint.CreateLocalRot0Attr().Set(Gf.Quatf(frame.GetQuat()))
+                joint.CreateLocalRot1Attr().Set(Gf.Quatf(frame.GetQuat()))
+                joint.CreateAxisAttr().Set(axis)
+
+        tip_joint = UsdPhysics.RevoluteJoint.Define(stage, "/Support/TipJoint")
+        tip_joint.CreateBody0Rel().SetTargets(["/Support/Left"])
+        tip_joint.CreateBody1Rel().SetTargets(["/Support/Tip"])
+        tip_joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.5))
+        tip_joint.CreateAxisAttr().Set("Y")
+
+        import_translation = Gf.Vec3d(4.0, 5.0, 6.0)
+        import_rotation = Gf.Rotation(Gf.Vec3d(0.0, 1.0, 0.0), -25.0)
+        support_rotation = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), 32.0)
+        import_xform = wp.transform(
+            tuple(import_translation), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.radians(-25.0))
+        )
+        mobility_cases = (
+            ("authored", {}, JointType.D6),
+            ("fixed", {"floating": False}, JointType.FIXED),
+            ("free", {"floating": True}, JointType.FREE),
+            (
+                "configured",
+                {
+                    "base_joint": {
+                        "joint_type": JointType.D6,
+                        "linear_axes": [newton.ModelBuilder.JointDofConfig(axis=(1.0, 0.0, 0.0))],
+                    }
+                },
+                JointType.D6,
+            ),
+        )
+        for override in (False, True):
+            for ordered in (False, True):
+                for mobility, options, expected_root_type in mobility_cases:
+                    case = {"override": override, "ordered": ordered, "mobility": mobility}
+                    with self.subTest(**case):
+                        builder = newton.ModelBuilder()
+                        with warnings.catch_warnings(record=True) as caught:
+                            warnings.simplefilter("always")
+                            result = builder.add_usd(
+                                stage,
+                                xform=import_xform,
+                                override_root_xform=override,
+                                bodies_follow_joint_ordering=ordered,
+                                load_visual_shapes=False,
+                                **options,
+                            )
+                        body_ids = {name: result["path_body_map"][f"/Support/{name}"] for name in positions}
+                        joint_ids = {name: builder.joint_child.index(body) for name, body in body_ids.items()}
+                        self.assertEqual(builder.joint_parent[joint_ids["Left"]], -1)
+                        self.assertEqual(builder.joint_parent[joint_ids["Right"]], -1)
+                        self.assertEqual(builder.joint_parent[joint_ids["Tip"]], body_ids["Left"])
+                        self.assertEqual(builder.joint_type[joint_ids["Left"]], expected_root_type)
+                        self.assertEqual(builder.joint_type[joint_ids["Right"]], JointType.D6)
+                        self.assertEqual(result["path_joint_map"]["/Support/RightSlide"], joint_ids["Right"])
+                        self.assertEqual(result["path_joint_map"]["/Support/RightHinge"], joint_ids["Right"])
+
+                        model = builder.finalize(device="cpu")
+                        state = model.state()
+                        initial = state.body_q.numpy().copy()
+                        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+                        fk = state.body_q.numpy().copy()
+                        for name, position in positions.items():
+                            expected_position = Gf.Vec3d(*position)
+                            if not override:
+                                expected_position = support_rotation.TransformDir(expected_position) + Gf.Vec3d(
+                                    3.0, -2.0, 1.0
+                                )
+                            expected_position = import_rotation.TransformDir(expected_position) + import_translation
+                            body = body_ids[name]
+                            np.testing.assert_allclose(initial[body, :3], expected_position, atol=1.0e-5)
+                            np.testing.assert_allclose(fk[body, :3], expected_position, atol=1.0e-5)
+
+                        with self.subTest(**case, check="anchor_warning"):
+                            self.assertEqual([str(w.message) for w in caught], [])
+
+                        for name in ("Left", "Right") if mobility == "authored" else ("Right",):
+                            for motion, offset, frame, axis in (
+                                ("slide", 0, slide_frame, Gf.Vec3d(1.0, 0.0, 0.0)),
+                                ("hinge", 1, hinge_frame, Gf.Vec3d(0.0, 1.0, 0.0)),
+                            ):
+                                with self.subTest(**case, root=name, motion=motion):
+                                    direction = frame.TransformDir(axis)
+                                    if not override:
+                                        direction = support_rotation.TransformDir(direction)
+                                    direction = import_rotation.TransformDir(direction)
+                                    joint_q = model.joint_q.numpy().copy()
+                                    joint_q[model.joint_q_start.numpy()[joint_ids[name]] + offset] += 0.4
+                                    newton.eval_fk(
+                                        model,
+                                        wp.array(joint_q, dtype=wp.float32, device="cpu"),
+                                        model.joint_qd,
+                                        state,
+                                    )
+                                    moved = state.body_q.numpy()
+                                    body = body_ids[name]
+                                    if motion == "slide":
+                                        np.testing.assert_allclose(
+                                            moved[body, :3], fk[body, :3] + 0.4 * np.array(direction), atol=1.0e-5
+                                        )
+                                        self.assertAlmostEqual(
+                                            abs(float(np.dot(moved[body, 3:], fk[body, 3:]))), 1.0, places=5
+                                        )
+                                    else:
+                                        np.testing.assert_allclose(moved[body, :3], fk[body, :3], atol=1.0e-5)
+                                        rotation = Gf.Rotation(direction, math.degrees(0.4))
+                                        for basis in (wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0)):
+                                            before = wp.quat_rotate(wp.quat(*fk[body, 3:]), basis)
+                                            after = wp.quat_rotate(wp.quat(*moved[body, 3:]), basis)
+                                            expected = rotation.TransformDir(Gf.Vec3d(*before))
+                                            np.testing.assert_allclose(after, expected, atol=1.0e-5)
+                                    other = body_ids["Right" if name == "Left" else "Left"]
+                                    np.testing.assert_allclose(moved[other], fk[other], atol=1.0e-5)
+
+        # Translation alone must not turn coincident anchors into a mismatch.
+        translation_only = wp.transform(tuple(import_translation), wp.quat_identity())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            newton.ModelBuilder().add_usd(stage, xform=translation_only, load_visual_shapes=False)
+        self.assertEqual([str(w.message) for w in caught], [])
+
+        # A real discrepancy on either side must still produce the warning.
+        slide = UsdPhysics.PrismaticJoint.Get(stage, "/Support/RightSlide")
+        for side in ("parent", "child"):
+            with self.subTest(mismatched_anchor=side):
+                attr = slide.GetLocalPos0Attr() if side == "parent" else slide.GetLocalPos1Attr()
+                original = attr.Get()
+                attr.Set(original + Gf.Vec3f(0.125, 0.0, 0.0))
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    newton.ModelBuilder().add_usd(stage, xform=import_xform, load_visual_shapes=False)
+                attr.Set(original)
+                self.assertTrue(any("different anchor positions" in str(w.message) for w in caught))
+
     def _make_rootless_fixed_stage(self, *, with_child_joint: bool):
         """Build a rootless USD mechanism with an optional articulated child."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
