@@ -2247,27 +2247,16 @@ def parse_usd(
             # world-side prim to inherit a frame from, and authoring tools often
             # write the world-side localPose relative to a USD ancestor Xform
             # instead of in world coords. Recover the missing world-side frame from
-            # the child body's world pose and the joint local poses so the joint
-            # chain FK reproduces the imported child world pose:
-            #   world_body = child_world * child_tf * inv(parent_tf)
-            # The world-side localPose cancels, so the joint anchors at the
-            # USD-authored child body pose however that pose was authored.
+            # the imported child body's world pose and the joint local poses so
+            # the joint chain FK reproduces that pose. body_q already includes
+            # the incoming transform and any articulation-root override.
             orphan_incoming_xform = incoming_world_xform
             if is_body_to_world:
-                _, _, parent_tf_o, child_tf_o = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
+                _, child_id, parent_tf_o, child_tf_o = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
                     joint_desc, path_body_map, get_transforms=True
                 )
-                child_path_o = body1_path if body0_path in ("", "/") else body0_path
-                child_prim_o = stage.GetPrimAtPath(child_path_o) if child_path_o else None
-                if (
-                    parent_tf_o is not None
-                    and child_tf_o is not None
-                    and child_prim_o is not None
-                    and child_prim_o.IsValid()
-                ):
-                    child_world_xform_o = usd.get_transform(child_prim_o, local=False, xform_cache=xform_cache)
-                    world_body_xform_o = child_world_xform_o * child_tf_o * wp.transform_inverse(parent_tf_o)
-                    orphan_incoming_xform = incoming_world_xform * world_body_xform_o
+                if child_id >= 0 and parent_tf_o is not None and child_tf_o is not None:
+                    orphan_incoming_xform = builder.body_q[child_id] * child_tf_o * wp.transform_inverse(parent_tf_o)
             if len(joint_group) > 1:
                 parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
             else:

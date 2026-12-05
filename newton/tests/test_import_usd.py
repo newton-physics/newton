@@ -13875,6 +13875,130 @@ class TestOverrideRootXform(unittest.TestCase):
 
         return stage
 
+    @staticmethod
+    def _make_orphan_world_joint_stage(body_side):
+        """Create a rigid articulation root and a disconnected descendant with a world joint."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+
+        root = UsdGeom.Xform.Define(stage, "/World/Rig")
+        root.AddTranslateOp().Set(Gf.Vec3d(100.0, 20.0, -4.0))
+        root.AddRotateZOp().Set(90.0)
+        UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+        child = UsdGeom.Xform.Define(stage, "/World/Rig/Child")
+        child.AddTranslateOp().Set(Gf.Vec3d(1.0, 2.0, 0.5))
+        child.AddRotateXOp().Set(90.0)
+        for body in (root, child):
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+        root_joint = UsdPhysics.RevoluteJoint.Define(stage, "/World/Rig/RootJoint")
+        root_joint.CreateBody1Rel().SetTargets([root.GetPath()])
+        root_joint.CreateAxisAttr("Z")
+
+        fixed = UsdPhysics.FixedJoint.Define(stage, "/World/Anchor")
+        (fixed.CreateBody0Rel() if body_side == 0 else fixed.CreateBody1Rel()).SetTargets([child.GetPath()])
+        fixed.CreateLocalPos0Attr().Set(Gf.Vec3f(0.1, 0.2, 0.3))
+        fixed.CreateLocalRot0Attr().Set(Gf.Quatf(0.9238795, 0.3826834, 0.0, 0.0))
+        fixed.CreateLocalPos1Attr().Set(Gf.Vec3f(-0.2, 0.3, 0.1))
+        fixed.CreateLocalRot1Attr().Set(Gf.Quatf(0.9238795, 0.0, 0.3826834, 0.0))
+        # USD omits disabled joints from articulation descriptors. Retaining
+        # this joint with only_load_enabled_joints=False exercises the orphan pass.
+        fixed.CreateJointEnabledAttr(False)
+        return stage
+
+    @requires("pxr.Usd")
+    def test_orphan_world_joint_tracks_overridden_descendant_pose(self):
+        """Rebase an orphan's world frame while preserving first-root joint overrides."""
+        spawn = wp.transform((5.0, -3.0, 2.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.pi / 2.0))
+        root_world = wp.transform((100.0, 20.0, -4.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi / 2.0))
+        child_in_root = wp.transform((1.0, 2.0, 0.5), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.pi / 2.0))
+        child_frames = (
+            wp.transform((0.1, 0.2, 0.3), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.pi / 4.0)),
+            wp.transform((-0.2, 0.3, 0.1), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.pi / 4.0)),
+        )
+
+        def assert_pose(actual, expected):
+            np.testing.assert_allclose(np.array(actual.p), np.array(expected.p), rtol=0.0, atol=3.0e-5)
+            actual_q, expected_q = np.array(actual.q), np.array(expected.q)
+            np.testing.assert_allclose(actual_q * np.sign(actual_q @ expected_q), expected_q, rtol=0.0, atol=3.0e-5)
+
+        root_modes = (
+            ({"floating": False}, newton.JointType.FIXED),
+            ({"floating": True}, newton.JointType.FREE),
+            ({"base_joint": {"joint_type": newton.JointType.FIXED, "label": "custom_root"}}, newton.JointType.FIXED),
+        )
+        for body_side in (0, 1):
+            stage = self._make_orphan_world_joint_stage(body_side)
+            for override, ordered, (root_options, root_type) in itertools.product(
+                (False, True), (False, True), root_modes
+            ):
+                with self.subTest(body_side=body_side, override=override, ordered=ordered, root_options=root_options):
+                    builder = newton.ModelBuilder()
+                    result = builder.add_usd(
+                        stage,
+                        xform=spawn,
+                        override_root_xform=override,
+                        bodies_follow_joint_ordering=ordered,
+                        only_load_enabled_joints=False,
+                        load_visual_shapes=False,
+                        **root_options,
+                    )
+                    root = result["path_body_map"]["/World/Rig"]
+                    child = result["path_body_map"]["/World/Rig/Child"]
+                    orphan = result["path_joint_map"]["/World/Anchor"]
+                    root_joint = next(j for j, body in enumerate(builder.joint_child) if body == root)
+                    self.assertEqual(builder.joint_type[root_joint], root_type)
+                    self.assertGreaterEqual(builder.joint_articulation[root_joint], 0)
+                    if "base_joint" in root_options:
+                        self.assertEqual(builder.joint_label[root_joint], "custom_root")
+                    self.assertEqual(builder.joint_type[orphan], newton.JointType.FIXED)
+                    self.assertEqual(builder.joint_parent[orphan], -1)
+                    self.assertEqual(builder.joint_child[orphan], child)
+                    self.assertEqual(builder.joint_articulation[orphan], -1)
+                    self.assertFalse(builder.joint_enabled[orphan])
+
+                    expected_root = spawn if override else spawn * root_world
+                    expected_child = expected_root * child_in_root
+                    assert_pose(builder.body_q[root], expected_root)
+                    assert_pose(builder.body_q[child], expected_child)
+                    assert_pose(builder.joint_X_c[orphan], child_frames[body_side])
+                    implied_child = builder.joint_X_p[orphan] * wp.transform_inverse(builder.joint_X_c[orphan])
+                    assert_pose(implied_child, expected_child)
+
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_orphan_world_joint_overridden_pose_in_native_model(self):
+        """Compile the rebased orphan at its imported pose in MuJoCo."""
+        import mujoco
+
+        spawn = wp.transform((5.0, -3.0, 2.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.pi / 2.0))
+        for body_side in (0, 1):
+            with self.subTest(body_side=body_side):
+                builder = newton.ModelBuilder()
+                builder.add_usd(
+                    self._make_orphan_world_joint_stage(body_side),
+                    xform=spawn,
+                    override_root_xform=True,
+                    floating=False,
+                    only_load_enabled_joints=False,
+                    load_visual_shapes=False,
+                )
+                model = builder.finalize(device="cpu")
+                with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone world roots"):
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+                body = mujoco.mj_name2id(solver.mj_model, mujoco.mjtObj.mjOBJ_BODY, "_World_Rig_Child")
+                self.assertGreater(body, 0)
+                np.testing.assert_allclose(solver.mj_model.body_pos[body], (5.5, -1.0, 1.0), rtol=0.0, atol=3.0e-5)
+                expected_q = np.array((0.5, 0.5, 0.5, -0.5))
+                actual_q = solver.mj_model.body_quat[body]
+                np.testing.assert_allclose(actual_q * np.sign(actual_q @ expected_q), expected_q, rtol=0.0, atol=3.0e-5)
+
     @requires("pxr.Usd")
     def test_default_xform_is_relative(self):
         """With override_root_xform=False (default), xform composes with ancestor transforms."""
