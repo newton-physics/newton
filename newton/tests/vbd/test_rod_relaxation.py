@@ -38,6 +38,7 @@ def _axial_rod(
     ratio,
     tau,
     gravity,
+    shear_stiffness=None,
     bend_stiffness=1.0,
     bend_ratio=0.0,
     twist_ratio=0.0,
@@ -50,7 +51,7 @@ def _axial_rod(
 ):
     """Build one rod joint loaded along its +Z axis by gravity."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
-    newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
     origin = wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity())
     if frame is not None:
         origin = frame * origin
@@ -65,22 +66,25 @@ def _axial_rod(
         parent_xform=wp.transform_identity() if parent_body else origin,
         child_xform=wp.transform_identity(),
         stretch_stiffness=stiffness,
+        shear_stiffness=shear_stiffness,
         stretch_damping=damping,
         bend_stiffness=bend_stiffness,
+        custom_attributes={
+            f"vbd:{name}": _branches(*np.atleast_1d(value))
+            for name, value in (
+                ("visco_tau", tau),
+                ("visco_stretch_ratio", ratio),
+                ("visco_stretch_ke", ke),
+                ("visco_bend_ratio", bend_ratio),
+                ("visco_twist_ratio", twist_ratio),
+                ("visco_bend_ke", bend_ke),
+                ("visco_twist_ke", twist_ke),
+            )
+        },
     )
     builder.add_articulation([joint])
     builder.color()
     model = builder.finalize(device=device)
-    for name, value in (
-        ("visco_tau", tau),
-        ("visco_stretch_ratio", ratio),
-        ("visco_stretch_ke", ke),
-        ("visco_bend_ratio", bend_ratio),
-        ("visco_bend_ke", bend_ke),
-        ("visco_twist_ratio", twist_ratio),
-        ("visco_twist_ke", twist_ke),
-    ):
-        getattr(model.vbd, name).fill_(_branches(*np.atleast_1d(value)))
     return model, link
 
 
@@ -319,13 +323,19 @@ def test_relaxation_parameters_enable_and_validate(test, device):
 
     # Reset must validate rod relaxation state before mutating particle state.
     mixed_builder = newton.ModelBuilder()
-    newton.solvers.SolverVBD.register_custom_attributes(mixed_builder, rod_relaxation=True)
+    newton.solvers.SolverVBD.register_custom_attributes(mixed_builder)
     mixed_builder.add_particle(pos=wp.vec3(0.0, 0.0, 1.0), vel=wp.vec3(0.0), mass=1.0)
     mixed_link = mixed_builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
     mixed_joint = mixed_builder.add_joint_rod(-1, mixed_link, stretch_stiffness=1.0e3)
     mixed_builder.add_articulation([mixed_joint])
     mixed_builder.color()
+    untouched = mixed_builder.finalize(device=device)
+    test.assertNotIn("vbd:visco_tau", untouched.attribute_specs)
+    test.assertNotIn("vbd:visco_history", untouched.attribute_specs)
+    # An explicitly authored zero reserves ordinary writable arrays without enabling a branch.
+    mixed_builder.custom_attributes["vbd:visco_tau"].values[mixed_joint] = _branches(0.0)
     mixed_model = mixed_builder.finalize(device=device)
+    test.assertFalse(newton.solvers.SolverVBD(mixed_model)._enable_rod_visco)
     mixed_model.vbd.visco_tau.fill_(_branches(0.5))
     mixed_model.vbd.visco_stretch_ratio.fill_(_branches(2.0))
     mixed_solver = newton.solvers.SolverVBD(mixed_model)
@@ -363,9 +373,17 @@ def test_rod_creep_matches_backward_euler(test, device):
     u_maxwell = _creep(model, link, newton.solvers.SolverVBD(model, iterations=6), 30, 0.02, load=9.81, **pure_maxwell)
     test.assertGreater(u_maxwell, 2.0 * 9.81 / 4.0e3)
 
+    # The weak axial response must survive a stiff transverse constraint with or without relaxation.
+    weak_axial = {"stiffness": 1.0, "damping": 0.0, "mass": 0.0025, "ratio": 0.0, "tau": 0.1}
+    for branch_ke in (0.0, 2.0):
+        model, link = _axial_rod(device, shear_stiffness=9.0e7, gravity=1.0, ke=branch_ke, **weak_axial)
+        solver = newton.solvers.SolverVBD(model, iterations=4)
+        _creep(model, link, solver, 1, 0.1, load=0.0025, ke=branch_ke, **weak_axial)
+
 
 def test_rod_relaxation_after_load_reversal(test, device):
-    # A load reversal leaves opposing branch histories. Both step stiffnesses are 128 N/m at release,
+    """Preserve the unloading force when two relaxation branches carry opposing histories."""
+    # Both step stiffnesses are 128 N/m at release,
     # so a 1 nm displacement near equilibrium exercises a small but resolvable net force.
     hold_dt, release_dt, preload = 1 / 512, 27 / 512, 0.125
     mass = 256.0 * release_dt**2
@@ -535,7 +553,7 @@ def test_relaxation_as_coupled_entry(test, device):
 
     # Compact two-entry ModelView: notify_model_changed, entry relax_rod_history, and captured coupled reset.
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
     other_body = builder.add_body(
         xform=wp.transform(wp.vec3(5.0, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-2)
     )
@@ -548,11 +566,11 @@ def test_relaxation_as_coupled_entry(test, device):
         child_xform=wp.transform_identity(),
         stretch_stiffness=1.0e3,
         stretch_damping=5.0,
+        custom_attributes={"vbd:visco_tau": _branches(0.4)},
     )
     builder.add_articulation([rod_joint])
     builder.color()
     coupled_model = builder.finalize(device=device)
-    coupled_model.vbd.visco_tau.fill_(_branches(0.4))
     coupled_model.vbd.visco_stretch_ratio.fill_(_branches(3.0))
 
     entries = [
@@ -815,7 +833,7 @@ def test_twist_relaxation_across_principal_angle_and_bodies(test, device):
 
     # Free two-body angular momentum balance under a transient twist branch.
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
     inertia = np.array([0.2, 0.1])
     bodies = [builder.add_link(xform=_HELD_FRAME, mass=1.0, inertia=wp.mat33(np.eye(3) * val)) for val in inertia]
     joints = [
@@ -941,14 +959,15 @@ def test_notify_row_isolation_and_dahl_composition(test, device):
 def test_relaxation_history_reset_capture_and_pose_init(test, device):
     """Verify masked reset, CUDA graph capture parity, and pose-based relax_rod_history initialization."""
     template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    newton.solvers.SolverVBD.register_custom_attributes(template, rod_relaxation=True)
+    newton.solvers.SolverVBD.register_custom_attributes(template)
     rod = newton.Rod.create_straight(
         start=wp.vec3(0.0, 0.0, 1.0), direction=wp.vec3(1.0, 0.0, 0.0), length=0.4, segment_count=4, radius=0.004
     )
-    bodies, _ = template.add_rod(rod=rod, stretch_stiffness=2.0e3, bend_stiffness=0.05)
+    bodies, joints = template.add_rod(rod=rod, stretch_stiffness=2.0e3, bend_stiffness=0.05)
+    template.custom_attributes["vbd:visco_tau"].values.update(dict.fromkeys(joints, _branches(0.2, 0.3)))
     template.body_flags[bodies[0]] = int(newton.BodyFlags.KINEMATIC)
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
     builder.add_world(template)
     builder.add_world(template, xform=wp.transform(wp.vec3(0.0, 1.0, 0.0), wp.quat_identity()))
     builder.color()
@@ -956,7 +975,6 @@ def test_relaxation_history_reset_capture_and_pose_init(test, device):
     results = []
     for captured in (False, True) if wp.get_device(device).is_cuda else (False,):
         model = builder.finalize(device=device)
-        model.vbd.visco_tau.fill_(_branches(0.2, 0.3))
         model.vbd.visco_bend_ratio.fill_(_branches(2.0))
         model.vbd.visco_twist_ratio.fill_(_branches(1.5))
         model.vbd.visco_stretch_ratio.fill_(_branches(0.0, 3.0))
@@ -1068,7 +1086,7 @@ def test_usd_cable_curve_authors_relaxation(test, device):
     for name, value in authored.items():
         prim.CreateAttribute(f"newton:vbd:{name}", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(*value))
     builder = newton.ModelBuilder()
-    newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
     builder.add_custom_attribute(
         newton.ModelBuilder.CustomAttribute(
             name="wildcard",

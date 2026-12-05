@@ -1799,9 +1799,12 @@ def evaluate_rod_stretch_shear_force_hessian(
     f_world = wp.quat_rotate(q_wp, psi)
     force = f_world if is_parent else -f_world
 
-    t = quat_rotate_local_z(q_wp)
     identity = wp.identity(3, float)
-    K_eff = h_s * identity + (h_z - h_s) * wp.outer(t, t)
+    t = quat_rotate_local_z(q_wp)
+    axial_projector = wp.outer(t, t)
+    # Start with the softer stiffness in all directions so the weak mode survives rounding.
+    stiff_projector = wp.where(h_z >= h_s, axial_projector, identity - axial_projector)
+    K_eff = wp.min(h_s, h_z) * identity + wp.abs(h_z - h_s) * stiff_projector
     H_ll = K_eff
     if is_parent:
         # Isotropic elastic energy is frame-invariant, so it takes the parent-anchor arm that

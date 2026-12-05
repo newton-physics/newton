@@ -7,7 +7,7 @@ import logging
 import warnings
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -160,6 +160,24 @@ _ROD_RELAXATION_ATTRIBUTES = (
     "visco_twist_ke",
     "visco_stretch_ke",
 )
+
+
+def _finalize_rod_relaxation(builder: ModelBuilder, model: Model, attribute: ModelBuilder.CustomAttribute) -> None:
+    """Freeze material and history storage at finalize so States and compact views share a stable layout."""
+    # The builder dispatches per attribute. Visit the group once at its common time constant.
+    if attribute.name != "visco_tau" or model.joint_count == 0:
+        return
+    names = (*_ROD_RELAXATION_ATTRIBUTES, "visco_history", "visco_twist_reference")
+    columns = [builder.custom_attributes[f"vbd:{name}"] for name in names]
+    if not any(col.values or np.any(col.default) for col in columns):
+        return
+    for col in columns:
+        array = col.build_array(model.joint_count, model.device, model.requires_grad)
+        model.add_attribute(col.name, array, col.frequency, col.assignment, col.namespace)
+        model._set_attribute_spec(  # pyright: ignore[reportPrivateUsage]
+            col.key, replace(model.attribute_specs[col.key], default=col.default)
+        )
+
 
 # ``NewtonVbdSceneAPI`` settings: constructor argument -> (dtype, default, USD attribute name).
 # Read by both ``register_custom_attributes`` and ``SolverVBD.__init__``.
@@ -2635,7 +2653,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     @override
     @classmethod
-    def register_custom_attributes(cls, builder: ModelBuilder, *, rod_relaxation: bool = False) -> None:
+    def register_custom_attributes(cls, builder: ModelBuilder) -> None:
         """Register SolverVBD custom Model and State attributes.
 
         Currently registers:
@@ -2648,7 +2666,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             defaults: explicit constructor argument > ``model.vbd.*`` > built-in default. Scene-authored
             stiffness and damping must be finite and non-negative.
           - ``vbd:dahl_eps_max`` and ``vbd:dahl_tau`` for optional rod angular Dahl friction
-          - With ``rod_relaxation=True``, ``vbd:visco_tau``, ``vbd:visco_{bend,twist,stretch}_ratio``,
+          - ``vbd:visco_tau``, ``vbd:visco_{bend,twist,stretch}_ratio``,
             and ``vbd:visco_{bend,twist,stretch}_ke`` for rod relaxation, with State history
             ``vbd:visco_history`` and ``vbd:visco_twist_reference``.
 
@@ -2676,6 +2694,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         State stores viscous deformation in ``visco_history[joint][branch, component]`` (``wp.mat44d``).
         Columns 0 through 3 hold bend x and y [dimensionless], twist [rad], and axial extension [m], respectively.
         ``visco_twist_reference`` stores the previous principal twist angle [rad] per joint.
+        Author a material or history value on the builder to allocate these arrays at finalization.
         To enable relaxation, set a positive time and stiffness on at least one branch before
         constructing the solver; apply later material edits with
         ``notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``.
@@ -2687,7 +2706,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         Args:
             builder: Model builder to register attributes on.
-            rod_relaxation: Register the experimental rod relaxation material and per-State history arrays.
         """
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -2714,30 +2732,29 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
             )
 
-        if rod_relaxation:
-            for name in _ROD_RELAXATION_ATTRIBUTES:
-                builder.add_custom_attribute(
-                    ModelBuilder.CustomAttribute(
-                        name=name,
-                        frequency=Model.AttributeFrequency.JOINT,
-                        assignment=Model.AttributeAssignment.MODEL,
-                        dtype=wp.vec4,
-                        default=wp.vec4(0.0),
-                        namespace="vbd",
-                        notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
-                    )
-                )
-            for name, dtype in (("visco_history", wp.mat44d), ("visco_twist_reference", wp.float32)):
-                builder.add_custom_attribute(
-                    ModelBuilder.CustomAttribute(
-                        name=name,
-                        frequency=Model.AttributeFrequency.JOINT,
-                        assignment=Model.AttributeAssignment.STATE,
-                        dtype=dtype,
-                        default=dtype(0.0),
-                        namespace="vbd",
-                    )
-                )
+        for name in _ROD_RELAXATION_ATTRIBUTES:
+            attribute = ModelBuilder.CustomAttribute(
+                name=name,
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.vec4,
+                default=wp.vec4(0.0),
+                namespace="vbd",
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+            )
+            builder.add_custom_attribute(attribute)
+            builder._add_custom_attribute_model_finalizer(attribute.key, _finalize_rod_relaxation)
+        for name, dtype in (("visco_history", wp.mat44d), ("visco_twist_reference", wp.float32)):
+            attribute = ModelBuilder.CustomAttribute(
+                name=name,
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.STATE,
+                dtype=dtype,
+                default=dtype(0.0),
+                namespace="vbd",
+            )
+            builder.add_custom_attribute(attribute)
+            builder._add_custom_attribute_model_finalizer(attribute.key, _finalize_rod_relaxation)
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="dahl_eps_max",

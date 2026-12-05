@@ -188,7 +188,7 @@ class TestUSDDeformableCable(unittest.TestCase):
             prim.CreateAttribute("newton:vbd:visco_tau", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0.5, 0, 0, 0))
             prim.CreateAttribute("newton:test:tuple_vec", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(1.0, 2.0, 3.0))
         builder = newton.ModelBuilder()
-        newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
+        newton.solvers.SolverVBD.register_custom_attributes(builder)
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="tuple_vec",

@@ -199,14 +199,12 @@ constant and can act on any combination of bending, twist and axial stretch.
   lengths change. Use finite, nonnegative values. Branch stiffnesses and their
   sum with the equilibrium stiffness must fit in float32.
 
-Register the attributes with
-``SolverVBD.register_custom_attributes(builder, rod_relaxation=True)`` before
-building the rod. Default registration allocates no per-joint relaxation
-storage. Explicit registration allocates the material and State arrays for all
-four slots, even with zero coefficients. The solver runs the material kernels
-only if at least one rod branch is active at construction. This example gives
-every rod joint one bending branch with twice the equilibrium stiffness and a
-relaxation time of 0.5 s.
+Register the attributes before building or importing the rod. When the builder
+supplies a relaxation value, finalization allocates the material and history
+arrays for all joints. Registration alone costs no per-joint SLS storage.
+The solver runs the material kernels only when a rod has positive time and
+stiffness on the same branch. This example gives one cable a bending branch
+with twice its equilibrium stiffness and a relaxation time of 0.5 s.
 
 .. code-block:: python
 
@@ -215,7 +213,7 @@ relaxation time of 0.5 s.
    import newton
 
    builder = newton.ModelBuilder()
-   newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
+   newton.solvers.SolverVBD.register_custom_attributes(builder)
    rod = newton.Rod.create_straight(
        start=wp.vec3(0.0, 0.0, 1.0),
        direction=wp.vec3(1.0, 0.0, 0.0),
@@ -223,21 +221,21 @@ relaxation time of 0.5 s.
        segment_count=20,
        radius=0.0032,
    )
-   builder.add_rod(rod=rod, stretch_stiffness=1.0e5, bend_stiffness=0.6, bend_damping=0.0)
+   _, joints = builder.add_rod(rod=rod, stretch_stiffness=1.0e5, bend_stiffness=0.6)
+   tau = wp.vec4(0.5, 0.0, 0.0, 0.0)
+   ratio = wp.vec4(2.0, 0.0, 0.0, 0.0)
+   builder.custom_attributes["vbd:visco_tau"].values.update(dict.fromkeys(joints, tau))
+   builder.custom_attributes["vbd:visco_bend_ratio"].values.update(dict.fromkeys(joints, ratio))
    builder.color()
    model = builder.finalize()
-   model.vbd.visco_tau.fill_(wp.vec4(0.5, 0.0, 0.0, 0.0))
-   model.vbd.visco_bend_ratio.fill_(wp.vec4(2.0, 0.0, 0.0, 0.0))
    solver = newton.solvers.SolverVBD(model)
    state_in, state_out = model.state(), model.state()
    solver.step(state_in, state_out, None, None, 1.0 / 240.0)
 
-For per-cable materials, unpack ``_, joints = builder.add_rod(...)``. Before
-finalizing the builder, set the relaxation times on those joints. For example,
-with ``tau = wp.vec4(0.5, 0.0, 0.0, 0.0)``, use
-``builder.custom_attributes["vbd:visco_tau"].values.update(dict.fromkeys(joints, tau))``.
-Apply the same pattern to the stiffness attribute and omit the model-wide
-``fill_()`` calls above.
+For a single rod joint, :meth:`~newton.ModelBuilder.add_joint_rod` accepts
+these same keys in ``custom_attributes``. To reserve the arrays for later
+edits, explicitly author a zero on a joint before finalizing. The resulting
+arrays support normal Warp operations such as ``model.vbd.visco_tau.fill_(tau)``.
 
 After registering the attributes on the builder, author them as custom
 ``newton:vbd:visco_*`` properties on the USD cable curve. Use ``float4``
@@ -258,7 +256,9 @@ any CUDA graphs to enable relaxation. Zeroing all branch stiffnesses in an
 already active solver removes their forces. Rebuild it to skip the material
 kernels as well.
 
-**Initial state and restarts.** A new State starts relaxed in the rest shape.
+**Initial state and restarts.** By default a new State has zero viscous
+history. A curved rod built with ``rest_straight=True`` therefore starts
+with loaded transient bend springs when bending relaxation is enabled.
 For a cable already relaxed in a deformed pose, set the pose and call
 :meth:`~newton.solvers.SolverVBD.relax_rod_history` before stepping. To resume
 the relaxation of a standalone VBD run, restore the full State, including the

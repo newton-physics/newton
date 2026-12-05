@@ -83,7 +83,7 @@ class Example:
         k_instant = k * (1.0 + ratios[self.bend_branches].sum())
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        newton.solvers.SolverVBD.register_custom_attributes(builder, rod_relaxation=True)
+        newton.solvers.SolverVBD.register_custom_attributes(builder)
         gold = self._add_cable(builder, "equilibrium", -0.10, wp.vec3(*self.CASE_COLORS[0]), k)
         blue = self._add_cable(builder, "relaxing", 0.0, wp.vec3(*self.CASE_COLORS[1]), k)
         purple = self._add_cable(builder, "instantaneous", 0.10, wp.vec3(*self.CASE_COLORS[2]), k_instant)
@@ -92,8 +92,9 @@ class Example:
         self.rod_bodies = [bodies for bodies, _, _ in cables]
         self.rod_joints = blue[1]
         self.hold_joints = [hold for _, _, hold in cables]
-        for name, value in (("visco_tau", times), ("visco_bend_ratio", ratios), ("visco_twist_ratio", ratios)):
-            builder.custom_attributes[f"vbd:{name}"].values.update(dict.fromkeys(self.rod_joints, wp.vec4(*value)))
+        if not args.no_visco:
+            for name, value in (("visco_tau", times), ("visco_bend_ratio", ratios), ("visco_twist_ratio", ratios)):
+                builder.custom_attributes[f"vbd:{name}"].values.update(dict.fromkeys(self.rod_joints, wp.vec4(*value)))
 
         builder.color(balance_colors=False)
         self.model = builder.finalize(device=args.device)
