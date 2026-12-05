@@ -5298,73 +5298,103 @@ def create_accumulate_body_body_contacts_per_body():
         body_idx_in_group = tid // _NUM_CONTACT_THREADS_PER_BODY
         thread_id_within_body = tid % _NUM_CONTACT_THREADS_PER_BODY
 
-        if body_idx_in_group >= color_group.shape[0]:
+        contact_count = rigid_contact_count[0]
+        if contact_count == 0 or body_idx_in_group >= color_group.shape[0] or shape_body.shape[0] == 0:
             return
 
         body_id = color_group[body_idx_in_group]
-        if body_inv_mass[body_id] <= 0.0:
+        if thread_id_within_body >= body_contact_buffer_pre_alloc:
             return
-
+        # Each row has fixed capacity, so the first index can be prefetched before its count arrives.
+        row_base = body_id * body_contact_buffer_pre_alloc
+        staged_contact_idx = body_contact_indices[row_base + thread_id_within_body]
+        inverse_mass = body_inv_mass[body_id]
         num_contacts = body_contact_counts[body_id]
         if num_contacts > body_contact_buffer_pre_alloc:
             num_contacts = body_contact_buffer_pre_alloc
         if thread_id_within_body >= num_contacts:
             return
 
-        contact_count = rigid_contact_count[0]
+        if inverse_mass <= 0.0:
+            return
 
+        contributed = bool(False)
         force_acc = wp.vec3(0.0)
         torque_acc = wp.vec3(0.0)
         h_ll_acc = wp.mat33(0.0)
         h_al_acc = wp.mat33(0.0)
         h_aa_acc = wp.mat33(0.0)
 
+        solve_weight_rows = contact_penalty_k
+        if contact_compliant_alm == 1:
+            solve_weight_rows = contact_normal_rho
+
         i = thread_id_within_body
         while i < num_contacts:
-            contact_idx = body_contact_indices[body_id * body_contact_buffer_pre_alloc + i]
+            contact_idx = staged_contact_idx
+            i += _NUM_CONTACT_THREADS_PER_BODY
+            if i < num_contacts:
+                staged_contact_idx = body_contact_indices[row_base + i]
             if contact_idx >= contact_count:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
 
             s0 = rigid_contact_shape0[contact_idx]
             s1 = rigid_contact_shape1[contact_idx]
-            b0 = shape_body[s0] if s0 >= 0 else -1
-            b1 = shape_body[s1] if s1 >= 0 else -1
-
-            if b0 != body_id and b1 != body_id:
-                i += _NUM_CONTACT_THREADS_PER_BODY
-                continue
-
+            mapped0 = shape_body[wp.max(s0, 0)]
+            mapped1 = shape_body[wp.max(s1, 0)]
+            b0 = wp.where(s0 >= 0, mapped0, -1)
+            b1 = wp.where(s1 >= 0, mapped1, -1)
             cp0_local = rigid_contact_point0[contact_idx]
             cp1_local = rigid_contact_point1[contact_idx]
             cp0_offset_local = rigid_contact_offset0[contact_idx]
             cp1_offset_local = rigid_contact_offset1[contact_idx]
             contact_normal = rigid_contact_normal[contact_idx]
+            normal_solve_weight = solve_weight_rows[contact_idx]
+            material_k = contact_material_ke[contact_idx]
+            margin_0 = rigid_contact_margin0[contact_idx]
+            margin_1 = rigid_contact_margin1[contact_idx]
+            contact_kd = contact_material_kd[contact_idx]
+            contact_mu = contact_material_mu[contact_idx]
+
+            surface_velocity = wp.vec3(0.0)
+            if rigid_contact_surface_velocity:
+                surface_velocity = rigid_contact_surface_velocity[contact_idx]
+
+            saved_lam = wp.vec3(0.0)
+            saved_c0 = wp.vec3(0.0)
+            if legacy_hard_contacts == 1 or contact_compliant_alm == 1:
+                saved_lam = contact_lambda[contact_idx]
+                saved_c0 = contact_C0[contact_idx]
+            tangent_rho = float(0.0)
+            if contact_compliant_alm == 1:
+                tangent_rho = contact_tangent_rho[contact_idx]
+            pose0 = body_q[wp.max(b0, 0)]
+            pose1 = body_q[wp.max(b1, 0)]
+
+            if b0 != body_id and b1 != body_id:
+                continue
+
             # Normal C_n uses the unprojected (skeleton) points: ``thickness`` already accounts
             # for the radial extent, so adding the offset here would double-count it.
-            cp0_world = wp.transform_point(body_q[b0], cp0_local) if b0 >= 0 else cp0_local
-            cp1_world = wp.transform_point(body_q[b1], cp1_local) if b1 >= 0 else cp1_local
+            cp0_world = wp.transform_point(pose0, cp0_local) if b0 >= 0 else cp0_local
+            cp1_world = wp.transform_point(pose1, cp1_local) if b1 >= 0 else cp1_local
             C_n = -contact_surface_separation(
                 cp0_world,
                 cp1_world,
                 contact_normal,
-                rigid_contact_margin0[contact_idx],
-                rigid_contact_margin1[contact_idx],
+                margin_0,
+                margin_1,
             )
 
             lam_n = float(0.0)
             C_eff = C_n
             lam_vec = wp.vec3(0.0)
-            normal_solve_weight = _load_solve_weight(
-                contact_penalty_k, contact_normal_rho, contact_idx, contact_compliant_alm
-            )
-            material_k = contact_material_ke[contact_idx]
             friction_c0 = wp.vec3(0.0)
 
             if legacy_hard_contacts == 1 or contact_compliant_alm == 1:
-                lam_vec = contact_lambda[contact_idx]
+                lam_vec = saved_lam
                 lam_n = wp.dot(lam_vec, contact_normal)
-                C0_vec = contact_C0[contact_idx]
+                C0_vec = saved_c0
                 C0_n = wp.dot(contact_normal, C0_vec)
                 # C0 stabilization: normal uses C_n - alpha*C0_n;
                 # tangent caches (1 - alpha)*C0_t for the later tangential update.
@@ -5372,7 +5402,6 @@ def create_accumulate_body_body_contacts_per_body():
                 friction_c0 = (1.0 - stab_alpha) * (C0_vec - contact_normal * C0_n)
 
             if C_n <= _SMALL_LENGTH_EPS and lam_n <= 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
 
             normal_primal_k, lambda_n_eff = _material_force_terms(
@@ -5380,15 +5409,7 @@ def create_accumulate_body_body_contacts_per_body():
             )
             f_n_check = normal_primal_k * C_eff + lambda_n_eff
             if f_n_check <= 0.0 and lam_n <= 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
-
-            contact_kd = contact_material_kd[contact_idx]
-            contact_mu = contact_material_mu[contact_idx]
-
-            surface_velocity = wp.vec3(0.0)
-            if rigid_contact_surface_velocity:
-                surface_velocity = rigid_contact_surface_velocity[contact_idx]
 
             (
                 force_0,
@@ -5416,7 +5437,7 @@ def create_accumulate_body_body_contacts_per_body():
                 C_eff,
                 normal_solve_weight,
                 material_k,
-                contact_tangent_rho[contact_idx],
+                tangent_rho,
                 contact_kd,
                 lam_vec,
                 contact_mu,
@@ -5427,6 +5448,7 @@ def create_accumulate_body_body_contacts_per_body():
                 friction_c0,
             )
 
+            contributed = True
             if body_id == b0:
                 force_acc += force_0
                 torque_acc += torque_0
@@ -5440,8 +5462,16 @@ def create_accumulate_body_body_contacts_per_body():
                 h_al_acc += h_al_1
                 h_aa_acc += h_aa_1
 
-            i += _NUM_CONTACT_THREADS_PER_BODY
-
+        if not contributed:
+            return
+        if num_contacts == 1:
+            # A body occurs once in its color group, and only lane zero can reach this update.
+            body_forces[body_id] = body_forces[body_id] + force_acc
+            body_torques[body_id] = body_torques[body_id] + torque_acc
+            body_hessian_ll[body_id] = body_hessian_ll[body_id] + h_ll_acc
+            body_hessian_al[body_id] = body_hessian_al[body_id] + h_al_acc
+            body_hessian_aa[body_id] = body_hessian_aa[body_id] + h_aa_acc
+            return
         wp.atomic_add(body_forces, body_id, force_acc)
         wp.atomic_add(body_torques, body_id, torque_acc)
         wp.atomic_add(body_hessian_ll, body_id, h_ll_acc)
