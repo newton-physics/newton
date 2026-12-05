@@ -489,9 +489,14 @@ def parse_usd(
         convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
             Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
             loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
-            welds" in the articulation docs). If False, they are preserved only in the
-            ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-            ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+            welds" in the articulation docs). A CONNECT to a non-rigid static Xform is treated as a world
+            constraint. A CONNECT between a static Xform and world or another static Xform is skipped. The two
+            authored endpoint positions must coincide in the imported initial pose: ``override_root_xform`` can move
+            a body without moving a static Xform. MuJoCo derives its second anchor from the first and the initial
+            body poses.
+            If False, CONNECT and WELD constraints are preserved only in the ``mujoco:equality_constraint``
+            custom-attribute namespace and finalize under ``model.mujoco.equality_constraint_*``.
+            Joint equalities are always preserved this way.
         mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
         schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
             Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -979,18 +984,68 @@ def parse_usd(
             and target_path not in path_body_map
         )
 
-    def _get_target_body_and_local_pos(target_path: str) -> tuple[int, wp.vec3] | None:
+    def _get_target_body_and_local_pos(
+        target_path: str, assigned_body_path: str, *, allow_static_xform: bool = False
+    ) -> tuple[int, wp.vec3] | None:
         """Resolve a target to its body index and body-local position."""
-        if _is_world_target(target_path):
+        # A descriptor can assign a static collider as well as a rigid body.
+        # An unavailable rigid owner must not fall back to an imported ancestor.
+        assigned_static = False
+        if assigned_body_path not in ("", "/") and assigned_body_path not in path_body_map:
+            assigned_prim = stage.GetPrimAtPath(assigned_body_path)
+            if not assigned_prim or assigned_prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                return None
+            assigned_static = True
+        is_world_target = _is_world_target(target_path)
+        if is_world_target and not assigned_static:
             return (-1, wp.vec3())
 
         target_prim = stage.GetPrimAtPath(target_path)
         if not target_prim or not target_prim.IsValid():
             return None
 
-        body_path = _get_rigid_body_ancestor_path(target_prim)
+        body_path = None
+        if not assigned_static:
+            body_path = (
+                assigned_body_path
+                if assigned_body_path not in ("", "/")
+                else _get_rigid_body_ancestor_path(target_prim)
+            )
+        if ignore_paths:
+            current = target_prim
+            while current and current.IsValid():
+                path = str(current.GetPath())
+                if any(re.match(pattern, path) for pattern in ignore_paths):
+                    return None
+                if path == body_path:
+                    break
+                current = current.GetParent()
+        # A default-prim collider is a world endpoint only if it was not ignored.
+        if is_world_target:
+            return (-1, wp.vec3())
         if body_path is None:
-            return None
+            if (
+                not allow_static_xform
+                or not target_prim.IsActive()
+                or not target_prim.IsLoaded()
+                or not target_prim.IsDefined()
+                or not target_prim.IsA(UsdGeom.Xform)
+                or not target_prim.GetPath().HasPrefix(root_prim.GetPath())
+            ):
+                return None
+            # An unimported rigid or deformable body is not a static world frame.
+            # Likewise, exclusion of an ancestor excludes its whole subtree.
+            current = target_prim
+            while current and current.IsValid():
+                path = str(current.GetPath())
+                if (
+                    current.HasAPI(UsdPhysics.RigidBodyAPI)
+                    or _has_api_schema(current, "PhysicsDeformableBodyAPI")
+                    or path in deformable_visual_exclude_paths
+                ):
+                    return None
+                current = current.GetParent()
+            return (-1, wp.vec3())
 
         body_idx = path_body_map.get(body_path, -1)
         if body_idx < 0:
@@ -1013,14 +1068,18 @@ def parse_usd(
 
     def _resolve_equality_bodies(
         joint_prim: Usd.Prim,
+        joint_desc: UsdPhysics.JointDesc,
         joint_path: str,
         schema_name: str,
+        *,
+        allow_static_xform: bool = False,
     ) -> tuple[tuple[int, wp.vec3] | None, tuple[int, wp.vec3] | None]:
         """Resolve body0 and body1 for a Connect/Weld equality joint prim.
 
         Returns ``(body0_info, body1_info)`` where each is
         ``(body_index, local_position)`` or ``None`` on failure.
         An empty target list is interpreted as the world body (index -1).
+        When allowed, a non-rigid static Xform also resolves to world.
         """
         target0 = _get_first_target(joint_prim, "physics:body0")
         target1 = _get_first_target(joint_prim, "physics:body1")
@@ -1033,9 +1092,12 @@ def parse_usd(
             )
             return None, None
 
-        # Empty target means world body (index -1).
-        body0_info = _get_target_body_and_local_pos(target0) if target0 else (-1, wp.vec3())
-        body1_info = _get_target_body_and_local_pos(target1) if target1 else (-1, wp.vec3())
+        body0_info = _get_target_body_and_local_pos(
+            target0, str(joint_desc.body0), allow_static_xform=allow_static_xform
+        )
+        body1_info = _get_target_body_and_local_pos(
+            target1, str(joint_desc.body1), allow_static_xform=allow_static_xform
+        )
 
         if body0_info is None or body1_info is None:
             failed_targets = []
@@ -2794,7 +2856,9 @@ def parse_usd(
 
             if is_connect or is_weld:
                 schema_name = "MjcEqualityConnectAPI" if is_connect else "MjcEqualityWeldAPI"
-                body0_info, body1_info = _resolve_equality_bodies(joint_prim, joint_path, schema_name)
+                body0_info, body1_info = _resolve_equality_bodies(
+                    joint_prim, joint_desc, joint_path, schema_name, allow_static_xform=is_connect
+                )
                 if body0_info is None or body1_info is None:
                     continue
 
@@ -2804,14 +2868,52 @@ def parse_usd(
                 target1 = _get_first_target(joint_prim, "physics:body1")
 
                 if is_connect:
-                    # Use the authored localPose0 when target0 is a known body or the world
-                    # (empty target means world); fall back to the site-derived local position
-                    # only when target0 is a site prim that is not itself a body.
-                    anchor = (
-                        wp.vec3(*joint_desc.localPose0Position)
-                        if (_is_world_target(target0) or target0 in path_body_map)
-                        else site0_local_pos
+                    # A non-rigid descriptor owner is a static frame even when it
+                    # is the default prim, which otherwise denotes world.
+                    static0 = body0_idx == -1 and (
+                        not _is_world_target(target0) or str(joint_desc.body0) not in ("", "/")
                     )
+                    static1 = body1_idx == -1 and (
+                        not _is_world_target(target1) or str(joint_desc.body1) not in ("", "/")
+                    )
+                    if (static0 or static1) and body0_idx == body1_idx == -1:
+                        logger.warning("MuJoCo equality %r has no dynamic body; skipping.", joint_path)
+                        continue
+
+                    if static0 or (static1 and target0 not in path_body_map):
+                        local_pos = UsdPhysics.Joint(joint_prim).GetLocalPos0Attr().Get()
+                        if local_pos is None:
+                            # OpenUSD initializes a blocked local position to zero before resolving its frame.
+                            local_pos = Gf.Vec3f(0.0)
+
+                    if static0:
+                        # JointDesc may already bake the static frame into localPose0.
+                        # Read the authored target-local position to apply it exactly once.
+                        target_prim = stage.GetPrimAtPath(target0)
+                        stage_anchor = xform_cache.GetLocalToWorldTransform(target_prim).Transform(Gf.Vec3d(*local_pos))
+                        rotation = incoming_world_xform.q
+                        placement_quat = Gf.Quatd(
+                            float(rotation[3]), float(rotation[0]), float(rotation[1]), float(rotation[2])
+                        ).GetNormalized()
+                        placed_anchor = placement_quat.Transform(stage_anchor) + Gf.Vec3d(*incoming_world_xform.p)
+                        anchor = wp.vec3(*placed_anchor)
+                    elif static1 and target0 not in path_body_map:
+                        # For a rigid descendant target, localPos0 is expressed in
+                        # the target frame, not at its origin in the body frame.
+                        target_prim = stage.GetPrimAtPath(target0)
+                        body_prim = stage.GetPrimAtPath(_get_rigid_body_ancestor_path(target_prim))
+                        body_world = xform_cache.GetLocalToWorldTransform(body_prim)
+                        target_world = xform_cache.GetLocalToWorldTransform(target_prim)
+                        offset = target_world.Transform(Gf.Vec3d(*local_pos)) - body_world.ExtractTranslation()
+                        body_quat = Gf.Transform(body_world).GetRotation().GetQuat().GetNormalized()
+                        anchor = wp.vec3(*body_quat.GetInverse().Transform(offset))
+                    else:
+                        # Body/world targets use localPose0; sites use their body-local position.
+                        anchor = (
+                            wp.vec3(*joint_desc.localPose0Position)
+                            if (_is_world_target(target0) or target0 in path_body_map)
+                            else site0_local_pos
+                        )
                     if convert_mjc_equality_constraints:
                         add_converted_loop_joint(
                             EqType.CONNECT,
