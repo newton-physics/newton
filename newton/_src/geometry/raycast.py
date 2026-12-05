@@ -1117,4 +1117,5 @@ def intersect_ray(
             out_normal,
         ],
         device=model.device,
+        block_dim=32,
     )
