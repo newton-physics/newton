@@ -1895,7 +1895,8 @@ class SolverSteel(SolverBase, CouplingInterface):
           it nonnegative.
         - ``steel:rigid_body_max_linear_velocity`` [m/s] and ``steel:rigid_body_max_angular_velocity`` [rad/s]
           bound the velocity of free bodies (``physxRigidBody:maxLinearVelocity`` and
-          ``physxRigidBody:maxAngularVelocity``, default unbounded).
+          ``physxRigidBody:maxAngularVelocity``, default unbounded). The solver adds their rows only when
+          a free body has a finite limit at construction; notify ``BODY_PROPERTIES`` after editing them.
         - ``steel:rigid_body_max_depenetration_velocity`` [m/s] bounds the Baumgarte correction
           velocity of penetrating contacts on free bodies and articulation links
           (``physxRigidBody:maxDepenetrationVelocity``, default unbounded). A contact takes the
@@ -1972,7 +1973,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="rigid_body_max_linear_velocity",
-                notify_flags=ModelFlags.NONE,
+                notify_flags=ModelFlags.BODY_PROPERTIES,
                 namespace=_ATTRIBUTE_NAMESPACE,
                 frequency=Model.AttributeFrequency.BODY,
                 assignment=Model.AttributeAssignment.MODEL,
@@ -1984,7 +1985,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="rigid_body_max_angular_velocity",
-                notify_flags=ModelFlags.NONE,
+                notify_flags=ModelFlags.BODY_PROPERTIES,
                 namespace=_ATTRIBUTE_NAMESPACE,
                 frequency=Model.AttributeFrequency.BODY,
                 assignment=Model.AttributeAssignment.MODEL,
@@ -2976,10 +2977,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._unbounded_body_velocity = wp.full(
             max(model.body_count, 1), float("inf"), dtype=wp.float32, device=model.device
         )
-        self._has_rigid_body_velocity_limits = (
-            self._namespaced_attribute("rigid_body_max_linear_velocity") is not None
-            and self._namespaced_attribute("rigid_body_max_angular_velocity") is not None
-        )
 
         # Kernel selection is automatic; the overrides pin one implementation for tests and tuning.
         self._cholesky_kernel = self._kernel_overrides.get("cholesky_kernel", "auto")
@@ -3552,7 +3549,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         transforms, is read every step; with ``reuse_kinematics`` on, a gravity change reaches the
         carried bias wrench one step later unless ``MODEL_PROPERTIES`` is notified. A kinematic free
         body that was removed from the response at construction cannot become dynamic
-        again; reconstruct the solver in that case. Constraint changes re-check the MuJoCo
+        again; reconstruct the solver in that case. Body notifications re-read the rigid-body velocity
+        limits on the host and raise :class:`ValueError` when a free body gains a finite limit on a solver
+        constructed without one. Constraint changes re-check the MuJoCo
         equality rows: enabling one that the solver does not enforce raises
         :class:`NotImplementedError`. Capacity status in
         :attr:`constraint_overflow` is not cleared, see :meth:`reset`.
@@ -3594,6 +3593,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 discards the warm-start impulses of every world.
         """
         world_mask = self._normalize_reset_world_mask(world_mask)
+        if (
+            flags & ModelFlags.BODY_PROPERTIES
+            and not self._has_rigid_body_velocity_limits
+            and self._free_rigid_bodies_have_velocity_limits()
+        ):
+            raise ValueError("Finite rigid-body velocity limits need a solver constructed with one; reconstruct it")
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
             _validate_equality_constraints(self.model)
             if self._mimic_reads_equality:
@@ -6368,6 +6373,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._free_rigid_body_count = 0
             self._max_free_rigid_bodies_per_world = 0
             self._free_root_anchor = None
+            self._has_rigid_body_velocity_limits = False
             return
         if self._model_plan is None:
             raise RuntimeError("Steel model plan must be built before free-body classification")
@@ -6380,6 +6386,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._free_rigid_body_indices = wp.array(
             self._model_plan.response_free_rigid_body_indices, dtype=wp.int32, device=model.device
         )
+        self._has_rigid_body_velocity_limits = self._free_rigid_bodies_have_velocity_limits()
         free_bodies = np.asarray(self._model_plan.response_free_rigid_body_indices, dtype=np.int64)
         if free_bodies.size:
             body_art = self._body_to_articulation.numpy()
@@ -6390,6 +6397,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._free_root_anchor = wp.empty(model.articulation_count, dtype=wp.quat, device=model.device)
         self._free_root_rotation = wp.empty(max(self._free_root_joint_count, 1), dtype=wp.quat, device=model.device)
         self._refresh_free_root_anchors()
+
+    def _free_rigid_bodies_have_velocity_limits(self) -> bool:
+        """Return whether a free rigid body has a finite positive linear or angular velocity limit (host read)."""
+        linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
+        angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
+        if not self._has_free_rigid_bodies or linear is None or angular is None:
+            return False
+        bodies = self._free_rigid_body_indices.numpy()
+        limits = np.concatenate((linear.numpy()[bodies], angular.numpy()[bodies]))
+        return bool(np.any(np.isfinite(limits) & (limits > 0.0)))
 
     def _refresh_free_root_anchors(self) -> None:
         """Gather each free rigid body's FREE-joint parent-anchor rotation, the frame of its ``joint_qd``."""
