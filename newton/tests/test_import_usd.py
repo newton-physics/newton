@@ -9771,7 +9771,7 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_deferred_articulation_body_path_selectors(self):
-        """Selectors distinguish a rigid root from its separately articulated child."""
+        """Distinguish a rigid root from its separately articulated child with selectors."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
         for equality_api in (None, "MjcEqualityConnectAPI", "MjcEqualityWeldAPI"):
@@ -10108,6 +10108,181 @@ def Xform "Articulation" (
                 if not attached:
                     view = ArticulationView(model, pattern="/World/Rig/Child")
                     np.testing.assert_array_equal(view.articulation_ids.numpy(), [[builder.joint_articulation[base]]])
+
+    @requires("pxr.Usd")
+    def test_excluded_joint_external_massless_endpoint(self):
+        """Preserve external endpoint bases without taking ownership from another articulation."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        for owned, attached, ordered in itertools.product(
+            ("unowned", "rigid_root", "xform_root"), (False, True), (False, True)
+        ):
+            with self.subTest(owned=owned, attached=attached, ordered=ordered):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+                root = UsdGeom.Xform.Define(stage, "/World/Rig")
+                UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+                UsdPhysics.RigidBodyAPI.Apply(root.GetPrim())
+                mass = UsdPhysics.MassAPI.Apply(root.GetPrim())
+                mass.CreateMassAttr(1.0)
+                mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+                mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+                root.GetPrim().CreateAttribute("newton:articulation_test", Sdf.ValueTypeNames.Float).Set(3.75)
+
+                owner = UsdGeom.Xform.Define(stage, "/World/External")
+                external = UsdGeom.Xform.Define(stage, "/World/External/Body") if owned == "xform_root" else owner
+                UsdPhysics.RigidBodyAPI.Apply(external.GetPrim())
+                if owned != "unowned":
+                    UsdPhysics.ArticulationRootAPI.Apply(owner.GetPrim())
+                    owner.GetPrim().CreateAttribute("newton:articulation_test", Sdf.ValueTypeNames.Float).Set(7.25)
+                    tip = UsdGeom.Xform.Define(stage, "/World/External/Tip")
+                    UsdPhysics.RigidBodyAPI.Apply(tip.GetPrim())
+                    mass = UsdPhysics.MassAPI.Apply(tip.GetPrim())
+                    mass.CreateMassAttr(1.0)
+                    mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+                    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+                    joint = UsdPhysics.FixedJoint.Define(stage, "/World/External/TreeJoint")
+                    joint.CreateBody0Rel().SetTargets([external.GetPath()])
+                    joint.CreateBody1Rel().SetTargets([tip.GetPath()])
+                loose = UsdGeom.Xform.Define(stage, "/World/Unowned")
+                UsdPhysics.RigidBodyAPI.Apply(loose.GetPrim())
+                loop = UsdPhysics.SphericalJoint.Define(stage, "/World/Rig/Loop")
+                loop.CreateBody0Rel().SetTargets([root.GetPath()])
+                loop.CreateBody1Rel().SetTargets([external.GetPath()])
+                loop.CreateExcludeFromArticulationAttr(True)
+
+                orphan_body = UsdGeom.Xform.Define(stage, "/World/Orphan")
+                UsdPhysics.RigidBodyAPI.Apply(orphan_body.GetPrim())
+                mass = UsdPhysics.MassAPI.Apply(orphan_body.GetPrim())
+                mass.CreateMassAttr(1.0)
+                mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+                mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+                orphan = UsdPhysics.FixedJoint.Define(stage, "/World/OrphanJoint")
+                orphan.CreateBody1Rel().SetTargets([orphan_body.GetPath()])
+
+                builder = newton.ModelBuilder()
+                builder.add_custom_attribute(
+                    newton.ModelBuilder.CustomAttribute(
+                        name="articulation_test",
+                        dtype=wp.float32,
+                        frequency=newton.Model.AttributeFrequency.ARTICULATION,
+                        default=-1.0,
+                    )
+                )
+                parent = -1
+                if attached:
+                    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="Parent")
+                    builder.add_articulation([builder.add_joint_free(parent)])
+                result = builder.add_usd(
+                    stage, parent_body=parent, floating=False, bodies_follow_joint_ordering=ordered
+                )
+                bodies = result["path_body_map"]
+                model = builder.finalize(device="cpu")
+                external_id = bodies[str(external.GetPath())]
+                self.assertEqual(builder.body_mass[external_id], 0.0)
+                base = next(
+                    i
+                    for i, child in enumerate(builder.joint_child)
+                    if child == external_id and builder.joint_articulation[i] >= 0
+                )
+                self.assertEqual(builder.joint_type[base], newton.JointType.FIXED)
+                self.assertEqual(builder.joint_parent[base], parent)
+                self.assertNotIn(bodies["/World/Unowned"], builder.joint_child)
+                loop_id = result["path_joint_map"]["/World/Rig/Loop"]
+                self.assertEqual(builder.joint_parent[loop_id], bodies["/World/Rig"])
+                self.assertEqual(builder.joint_child[loop_id], external_id)
+                self.assertEqual(builder.joint_articulation[loop_id], -1)
+                orphan_id = result["path_joint_map"]["/World/OrphanJoint"]
+                self.assertEqual(builder.joint_parent[orphan_id], -1)
+                self.assertEqual(builder.joint_child[orphan_id], bodies["/World/Orphan"])
+                self.assertEqual(builder.joint_articulation[orphan_id], -1)
+                articulation = builder.joint_articulation[base]
+                if owned != "unowned":
+                    tree_joint = result["path_joint_map"]["/World/External/TreeJoint"]
+                    self.assertEqual(builder.joint_parent[tree_joint], external_id)
+                    self.assertEqual(builder.joint_child[tree_joint], bodies["/World/External/Tip"])
+                    self.assertEqual(builder.joint_articulation[tree_joint], articulation)
+                if not attached:
+                    self.assertEqual(builder.articulation_label[articulation], "/World/External")
+                    view = ArticulationView(model, pattern="/World/External")
+                    np.testing.assert_array_equal(view.articulation_ids.numpy(), [[articulation]])
+                    self.assertAlmostEqual(
+                        model.articulation_test.numpy()[articulation], 7.25 if owned != "unowned" else -1.0
+                    )
+                    rig = ArticulationView(model, pattern="/World/Rig").articulation_ids.numpy()[0, 0]
+                    self.assertNotEqual(articulation, rig)
+                    self.assertAlmostEqual(model.articulation_test.numpy()[rig], 3.75)
+
+    @requires("pxr.Usd")
+    def test_skipped_excluded_joint_does_not_articulate_external_massless_body(self):
+        """Articulate external massless endpoints only for excluded joints selected for import."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        for policy, attached, ordered in itertools.product(
+            ("ignored", "disabled", "disabled_loaded"), (False, True), (False, True)
+        ):
+            with self.subTest(policy=policy, attached=attached, ordered=ordered):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+                root = UsdGeom.Xform.Define(stage, "/World/Rig")
+                UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+                UsdPhysics.RigidBodyAPI.Apply(root.GetPrim())
+                mass = UsdPhysics.MassAPI.Apply(root.GetPrim())
+                mass.CreateMassAttr(1.0)
+                mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+                mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+                external = UsdGeom.Xform.Define(stage, "/World/External")
+                UsdPhysics.RigidBodyAPI.Apply(external.GetPrim())
+                joint = UsdPhysics.SphericalJoint.Define(stage, "/World/Rig/Loop")
+                joint.CreateBody0Rel().SetTargets([root.GetPath()])
+                joint.CreateBody1Rel().SetTargets([external.GetPath()])
+                joint.CreateExcludeFromArticulationAttr(True)
+                joint.CreateJointEnabledAttr(policy == "ignored")
+
+                orphan_body = UsdGeom.Xform.Define(stage, "/World/Orphan")
+                UsdPhysics.RigidBodyAPI.Apply(orphan_body.GetPrim())
+                mass = UsdPhysics.MassAPI.Apply(orphan_body.GetPrim())
+                mass.CreateMassAttr(1.0)
+                mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0))
+                mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+                orphan = UsdPhysics.FixedJoint.Define(stage, "/World/OrphanJoint")
+                orphan.CreateBody1Rel().SetTargets([orphan_body.GetPath()])
+
+                builder = newton.ModelBuilder()
+                parent = -1
+                if attached:
+                    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="Parent")
+                    builder.add_articulation([builder.add_joint_free(parent)])
+                result = builder.add_usd(
+                    stage,
+                    parent_body=parent,
+                    floating=False,
+                    bodies_follow_joint_ordering=ordered,
+                    ignore_paths=["/World/Rig/Loop"] if policy == "ignored" else [],
+                    only_load_enabled_joints=policy != "disabled_loaded",
+                )
+                external_id = result["path_body_map"]["/World/External"]
+                if policy == "disabled_loaded":
+                    loop_id = result["path_joint_map"]["/World/Rig/Loop"]
+                    self.assertFalse(builder.joint_enabled[loop_id])
+                    self.assertEqual(builder.joint_child[loop_id], external_id)
+                    base = next(
+                        i
+                        for i, child in enumerate(builder.joint_child)
+                        if child == external_id and builder.joint_articulation[i] >= 0
+                    )
+                    self.assertEqual(builder.joint_parent[base], parent)
+                    self.assertEqual(builder.joint_type[base], newton.JointType.FIXED)
+                else:
+                    self.assertNotIn("/World/Rig/Loop", result["path_joint_map"])
+                    self.assertNotIn(external_id, builder.joint_child)
+                orphan_id = result["path_joint_map"]["/World/OrphanJoint"]
+                self.assertEqual(builder.joint_parent[orphan_id], -1)
+                self.assertEqual(builder.joint_child[orphan_id], result["path_body_map"]["/World/Orphan"])
+                self.assertEqual(builder.joint_articulation[orphan_id], -1)
+                builder.finalize(device="cpu")
 
     @requires("pxr.Usd")
     def test_excluded_joints_with_deferred_endpoints(self):

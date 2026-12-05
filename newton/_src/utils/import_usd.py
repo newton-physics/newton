@@ -2135,12 +2135,23 @@ def parse_usd(
             add_body_to_builder=True,
         )
 
+    # Excluded joints are emitted after base creation. Their unowned endpoints
+    # need bases even when massless, but do not inherit the root's metadata.
+    excluded_joint_body_paths = {
+        str(body_path)
+        for joint_path in excluded_articulation_joints
+        if joint_descriptions[joint_path].jointEnabled or not only_load_enabled_joints
+        for body_path in (joint_descriptions[joint_path].body0, joint_descriptions[joint_path].body1)
+    }
+
     def add_base_articulations(body_ids: list[int]) -> None:
         joint_children = set(builder.joint_child)
         for body_id in body_ids:
             body_path = builder.body_label[body_id]
             deferred_data = deferred_articulation_data.get(body_path)
-            if body_id in joint_children or (deferred_data is None and builder.body_mass[body_id] <= 0):
+            if body_id in joint_children or (
+                deferred_data is None and body_path not in excluded_joint_body_paths and builder.body_mass[body_id] <= 0
+            ):
                 continue
 
             joint_id = builder._add_base_joint(
@@ -2214,11 +2225,37 @@ def parse_usd(
             # Normalize non-mergeable joints to singleton groups for the parsing pass below.
             orphan_joint_groups.extend([[joint_path] for joint_path in joint_group])
 
-    if parent_body != -1 and deferred_articulation_data and orphan_joint_groups:
+    # USD omits disabled joints from articulation descriptions even when the
+    # caller requests them. Preserve their excluded endpoints before the orphan pass.
+    orphan_excluded_groups: set[int] = set()
+    orphan_excluded_body_paths: set[str] = set()
+    if not no_articulations and orphan_joint_groups:
+        articulated_bodies = None
+        for index, joint_group in enumerate(orphan_joint_groups):
+            if not all(joint_descriptions[joint].excludeFromArticulation for joint in joint_group):
+                continue
+            if articulated_bodies is None:
+                articulated_bodies = {
+                    child
+                    for child, articulation in zip(builder.joint_child, builder.joint_articulation, strict=True)
+                    if articulation >= 0
+                }
+            joint_desc = joint_descriptions[joint_group[0]]
+            body_paths = (str(joint_desc.body0), str(joint_desc.body1))
+            if any(path_body_map.get(path) in articulated_bodies for path in body_paths):
+                orphan_excluded_groups.add(index)
+                orphan_excluded_body_paths.update(body_paths)
+        excluded_joint_body_paths.update(orphan_excluded_body_paths)
+
+    if orphan_excluded_body_paths or (
+        parent_body != -1 and (deferred_articulation_data or excluded_joint_body_paths) and orphan_joint_groups
+    ):
         # Extend the parent before orphan joints interrupt its contiguous joint range.
-        # Bodies that are children of an orphan keep that joint instead of a new base.
+        # Ordinary orphan children keep their joint instead of receiving a new base.
         orphan_children = set()
-        for joint_group in orphan_joint_groups:
+        for index, joint_group in enumerate(orphan_joint_groups):
+            if index in orphan_excluded_groups:
+                continue
             try:
                 _, child_id = resolve_joint_parent_child(
                     joint_descriptions[joint_group[0]], path_body_map, get_transforms=False
@@ -2226,10 +2263,21 @@ def parse_usd(
             except ValueError:
                 continue
             orphan_children.add(child_id)
+        if parent_body == -1:
+            early_paths = (path for path in path_body_map if path in orphan_excluded_body_paths)
+        else:
+            early_paths = itertools.chain(
+                deferred_articulation_data,
+                (
+                    path
+                    for path in path_body_map
+                    if path in excluded_joint_body_paths and path not in deferred_articulation_data
+                ),
+            )
         add_base_articulations(
             [
                 path_body_map[path]
-                for path in deferred_articulation_data
+                for path in early_paths
                 if path in path_body_map and path_body_map[path] not in orphan_children
             ]
         )
