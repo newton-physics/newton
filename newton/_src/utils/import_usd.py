@@ -2880,10 +2880,15 @@ def parse_usd(
                         logger.warning("MuJoCo equality %r has no dynamic body; skipping.", joint_path)
                         continue
 
+                    if static0 or (static1 and target0 not in path_body_map):
+                        local_pos = UsdPhysics.Joint(joint_prim).GetLocalPos0Attr().Get()
+                        if local_pos is None:
+                            # OpenUSD initializes a blocked local position to zero before resolving its frame.
+                            local_pos = Gf.Vec3f(0.0)
+
                     if static0:
                         # JointDesc may already bake the static frame into localPose0.
                         # Read the authored target-local position to apply it exactly once.
-                        local_pos = UsdPhysics.Joint(joint_prim).GetLocalPos0Attr().Get()
                         target_prim = stage.GetPrimAtPath(target0)
                         stage_anchor = xform_cache.GetLocalToWorldTransform(target_prim).Transform(Gf.Vec3d(*local_pos))
                         rotation = incoming_world_xform.q
@@ -2898,7 +2903,6 @@ def parse_usd(
                         target_prim = stage.GetPrimAtPath(target0)
                         body_prim = stage.GetPrimAtPath(_get_rigid_body_ancestor_path(target_prim))
                         body_world = xform_cache.GetLocalToWorldTransform(body_prim)
-                        local_pos = UsdPhysics.Joint(joint_prim).GetLocalPos0Attr().Get()
                         target_world = xform_cache.GetLocalToWorldTransform(target_prim)
                         offset = target_world.Transform(Gf.Vec3d(*local_pos)) - body_world.ExtractTranslation()
                         body_quat = Gf.Transform(body_world).GetRotation().GetQuat().GetNormalized()

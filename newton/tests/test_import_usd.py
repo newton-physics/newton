@@ -9829,6 +9829,129 @@ def Xform "Articulation" (
                                 np.testing.assert_allclose(world_point, expected_world, atol=1e-5, rtol=0.0)
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_mjc_equality_connect_blocked_local_pos(self):
+        """Preserve the CONNECT material point for blocked, unset, and explicit local positions."""
+        import mujoco
+        from pxr import Gf, UsdGeom, UsdPhysics
+
+        placement = wp.transform(wp.vec3(4.0, 2.0, 3.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi / 2))
+        # The first two cases target a transformed static default-prim collider and its
+        # descendant. The third targets a transformed rigid descendant opposite a static frame.
+        expected_points = {
+            "collider": ([0.0, 5.0, 8.0], [-0.5, 5.5, 8.75]),
+            "collider_descendant": ([-4.0, 6.0, 8.5], [-5.0, 5.5, 9.25]),
+            "rigid_descendant": ([4.4, 3.2, 4.15], [4.9, 3.7, 4.525]),
+            "world_empty": ([0.0, 0.0, 0.0], [0.25, -0.5, 0.75]),
+            "world_default": ([3.0, 4.0, 5.0], [3.5, 4.5, 5.75]),
+        }
+        for target, points in expected_points.items():
+            for position in ("blocked", "unset", "explicit"):
+                rigid_first = target == "rigid_descendant"
+                placed = target in ("collider", "collider_descendant", "rigid_descendant")
+                stage = self._static_xform_connect_stage(static_first=not rigid_first, target="descendant")
+                joint = UsdPhysics.Joint(stage.GetPrimAtPath("/World/Connect"))
+                if not rigid_first:
+                    if target.startswith("collider"):
+                        world = UsdGeom.Cube.Define(stage, "/World")
+                        UsdPhysics.CollisionAPI.Apply(world.GetPrim())
+                    else:
+                        world = UsdGeom.Xform(stage.GetPrimAtPath("/World"))
+                    world.AddTranslateOp().Set(Gf.Vec3d(3.0, 4.0, 5.0))
+                    world.AddRotateZOp().Set(90.0)
+                    world.AddScaleOp().Set(Gf.Vec3f(2.0, 1.0, 1.0))
+                    UsdGeom.Xform(stage.GetPrimAtPath("/World/Body")).SetResetXformStack(True)
+                    if target in ("collider", "world_default"):
+                        joint.GetBody0Rel().SetTargets([world.GetPath()])
+                    elif target == "world_empty":
+                        joint.GetBody0Rel().SetTargets([])
+
+                local_pos = joint.GetLocalPos0Attr()
+                local_pos.Clear()
+                if position == "blocked":
+                    local_pos.Block()
+                    self.assertIsNone(local_pos.Get())
+                elif position == "explicit":
+                    local_pos.Set(Gf.Vec3f(0.25, -0.5, 0.75))
+                expected_world = points[position == "explicit"]
+                expected_anchor = expected_world
+                if rigid_first:
+                    expected_anchor = [0.65, 0.2, 0.525] if position == "explicit" else [0.15, -0.3, 0.15]
+
+                for native_only in (False, True):
+                    with self.subTest(target=target, position=position, native_only=native_only):
+                        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                        with warnings.catch_warnings(record=True) as caught:
+                            warnings.simplefilter("always", newton.NewtonWarning)
+                            result = builder.add_usd(
+                                stage,
+                                xform=placement if placed else None,
+                                convert_mjc_equality_constraints=not native_only,
+                                load_visual_shapes=False,
+                                load_sites=False,
+                            )
+                        messages = [str(w.message) for w in caught]
+                        self.assertEqual(len(messages), int(not native_only), messages)
+                        if not native_only:
+                            self.assertIn("A FREE joint parallel", messages[0])
+                        model = builder.finalize(device="cpu")
+                        self.assertEqual(model.mujoco.equality_constraint_count, 1)
+                        eq = model.mujoco.equality_constraint_label.index("/World/Connect")
+                        body = result["path_body_map"]["/World/Body"]
+                        expected_bodies = (body, -1) if rigid_first else (-1, body)
+                        actual_bodies = (
+                            int(model.mujoco.equality_constraint_body1.numpy()[eq]),
+                            int(model.mujoco.equality_constraint_body2.numpy()[eq]),
+                        )
+                        self.assertEqual(actual_bodies, expected_bodies)
+                        np.testing.assert_allclose(
+                            model.mujoco.equality_constraint_anchor.numpy()[eq], expected_anchor, atol=1e-6, rtol=0.0
+                        )
+                        if native_only:
+                            self.assertNotIn("/World/Connect", result["path_joint_map"])
+                        else:
+                            joint_id = result["path_joint_map"]["/World/Connect"]
+                            self.assertEqual(int(model.joint_type.numpy()[joint_id]), int(JointType.BALL))
+                            np.testing.assert_allclose(
+                                model.joint_X_p.numpy()[joint_id, :3], expected_world, atol=1e-6, rtol=0.0
+                            )
+                            body_q = model.body_q.numpy()[body]
+                            body_tf = wp.transform(wp.vec3(*body_q[:3]), wp.quat(*body_q[3:]))
+                            child_anchor = model.joint_X_c.numpy()[joint_id, :3]
+                            np.testing.assert_allclose(
+                                np.array(wp.transform_point(body_tf, wp.vec3(*child_anchor))),
+                                expected_world,
+                                atol=1e-5,
+                                rtol=0.0,
+                            )
+
+                        solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+                        native = solver.mj_model
+                        native_eq = int(np.flatnonzero(solver.mjc_eq_to_newton_eq.numpy()[0] == eq)[0])
+                        self.assertEqual(int(native.eq_type[native_eq]), int(SolverMuJoCo.EqType.CONNECT))
+                        self.assertTrue(bool(native.eq_active0[native_eq]))
+                        data = mujoco.MjData(native)
+                        mujoco.mj_forward(native, data)
+                        for obj, local in (
+                            (int(native.eq_obj1id[native_eq]), native.eq_data[native_eq, :3]),
+                            (int(native.eq_obj2id[native_eq]), native.eq_data[native_eq, 3:6]),
+                        ):
+                            world_point = data.xpos[obj] + data.xmat[obj].reshape(3, 3) @ local
+                            np.testing.assert_allclose(world_point, expected_world, atol=1e-5, rtol=0.0)
+
+                if target in ("world_empty", "world_default"):
+                    # Ordinary orphan joints reconstruct the world frame from the child pose.
+                    with self.subTest(target=target, position=position, joint="ordinary"):
+                        joint.GetPrim().ClearMetadata("apiSchemas")
+                        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                        result = builder.add_usd(stage, load_visual_shapes=False, load_sites=False)
+                        joint_id = result["path_joint_map"]["/World/Connect"]
+                        self.assertEqual(builder.joint_parent[joint_id], -1)
+                        self.assertEqual(builder.joint_type[joint_id], JointType.BALL)
+                        np.testing.assert_allclose(
+                            np.array(builder.joint_X_p[joint_id].p), [1.5, -0.5, 1.25], atol=1e-6, rtol=0.0
+                        )
+
+    @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_mjc_equality_connect_static_xform_large_coordinates(self):
         """Preserve small anchor offsets when placement moves a distant body near the origin."""
         import mujoco
