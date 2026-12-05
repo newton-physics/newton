@@ -926,6 +926,7 @@ def intersect_ray(
     ray_origins: wp.array[wp.vec3],
     ray_directions: wp.array[wp.vec3],
     ray_worlds: wp.array[wp.int32],
+    ray_count: wp.array[wp.int32] | None = None,
     enable_global_world: bool = True,
     out_dist: wp.array[float] | None = None,
     out_shape_id: wp.array[wp.int32] | None = None,
@@ -954,15 +955,20 @@ def intersect_ray(
 
     Args:
         model: Model containing the shapes to query.
-        ray_origins: Ray origins in world space [m], shape [ray_count, 3].
-        ray_directions: Ray directions in world space, shape [ray_count, 3].
+        ray_origins: Ray origins in world space [m], shape [num_rays, 3].
+        ray_directions: Ray directions in world space, shape [num_rays, 3].
             Values must be normalized and nonzero.
-        ray_worlds: Per-ray world index, shape [ray_count]. Use ``-1`` for the
+        ray_worlds: Per-ray world index, shape [num_rays]. Use ``-1`` for the
             global world.
+        ray_count: Optional single-element device array containing the number of leading rays to cast. Its value
+            must be between zero and ``num_rays`` inclusive and must not exceed the capacity of any supplied ray
+            or output array. Rays outside the active prefix are not read, and their outputs are left unchanged.
+            The array must be on the model device and is read on every launch or graph replay. Omit it to cast
+            all ``num_rays = ray_origins.shape[0]`` rays.
         enable_global_world: Whether to enable global world raycasting.
-        out_dist: Optional output hit distances [m], shape [ray_count]. ``-1`` on miss.
-        out_shape_id: Optional output hit shape indices, shape [ray_count]. ``-1`` on miss.
-        out_normal: Optional output hit normals, shape [ray_count, 3].
+        out_dist: Optional output hit distances [m], shape [num_rays]. ``-1`` on miss.
+        out_shape_id: Optional output hit shape indices, shape [num_rays]. ``-1`` on miss.
+        out_normal: Optional output hit normals, shape [num_rays, 3].
         fast_math: Whether to compile the intersection kernel with fast math enabled.
         backend: ``"warp"`` traverses :attr:`~newton.Model.bvh_shapes`; ``"optix"``
             (experimental) traverses :attr:`~newton.Model.optix_shapes` and cannot be recorded
@@ -970,7 +976,7 @@ def intersect_ray(
             the OptiX shapes were built (see :meth:`~newton.Model.bvh_build_shapes`).
 
     Raises:
-        ValueError: If ``backend`` is unknown.
+        ValueError: If ``backend`` is unknown or ``ray_count`` is supplied with the OptiX backend.
         RuntimeError: If ``backend="optix"`` and the ``newton[optix]`` extra is missing,
             :attr:`~newton.Model.optix_shapes` has not been built, or a CUDA graph is being captured.
     """
@@ -978,6 +984,8 @@ def intersect_ray(
     if backend not in ("warp", "optix"):
         raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
     if backend == "optix":
+        if ray_count is not None:
+            raise ValueError("The OptiX backend does not support ray_count")
         try:
             from .optix import intersect_rays  # noqa: PLC0415
         except ImportError as exc:
@@ -997,13 +1005,43 @@ def intersect_ray(
         return
 
     if model.bvh_shape_enabled is not None and model.bvh_shape_count_enabled == 0:
-        # The shape BVH was built but no shape was selected, so every ray misses.
-        if out_dist is not None:
-            out_dist.fill_(-1.0)
-        if out_shape_id is not None:
-            out_shape_id.fill_(-1)
-        if out_normal is not None:
-            out_normal.zero_()
+        # The shape BVH was built but no shape was selected, so every active ray misses.
+        if ray_count is None:
+            if out_dist is not None:
+                out_dist.fill_(-1.0)
+            if out_shape_id is not None:
+                out_shape_id.fill_(-1)
+            if out_normal is not None:
+                out_normal.zero_()
+        elif out_dist is not None or out_shape_id is not None or out_normal is not None:
+            write_dist = out_dist is not None
+            write_shape_id = out_shape_id is not None
+            write_normal = out_normal is not None
+
+            @wp.kernel(enable_backward=False, module="unique")
+            def _empty_intersect_ray_kernel(
+                ray_count: wp.array[wp.int32],
+                out_dist: wp.array[float],
+                out_shape_id: wp.array[wp.int32],
+                out_normal: wp.array[wp.vec3],
+            ):
+                rayid = wp.tid()
+                if rayid >= ray_count[0]:
+                    return
+                if wp.static(write_dist):
+                    out_dist[rayid] = -1.0
+                if wp.static(write_shape_id):
+                    out_shape_id[rayid] = -1
+                if wp.static(write_normal):
+                    out_normal[rayid] = wp.vec3(0.0)
+
+            wp.launch(
+                kernel=_empty_intersect_ray_kernel,
+                dim=ray_origins.shape[0],
+                inputs=[ray_count],
+                outputs=[out_dist, out_shape_id, out_normal],
+                device=model.device,
+            )
         return
 
     if model.bvh_shapes is None:
@@ -1017,6 +1055,7 @@ def intersect_ray(
     write_dist = out_dist is not None
     write_shape_id = out_shape_id is not None
     write_normal = out_normal is not None
+    has_ray_count = ray_count is not None
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
@@ -1030,11 +1069,15 @@ def intersect_ray(
         ray_origin: wp.array[wp.vec3],
         ray_direction: wp.array[wp.vec3],
         ray_world: wp.array[wp.int32],
+        ray_count: wp.array[wp.int32],
         out_dist: wp.array[float],
         out_shape_id: wp.array[wp.int32],
         out_normal: wp.array[wp.vec3],
     ):
         rayid = wp.tid()
+        if wp.static(has_ray_count):
+            if rayid >= ray_count[0]:
+                return
 
         origin = ray_origin[rayid]
         direction = ray_direction[rayid]
@@ -1110,6 +1153,7 @@ def intersect_ray(
             ray_origins,
             ray_directions,
             ray_worlds,
+            ray_count,
         ],
         outputs=[
             out_dist,
