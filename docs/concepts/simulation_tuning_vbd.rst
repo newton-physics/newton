@@ -431,9 +431,9 @@ unloading. ``dahl_eps_max`` scales the hysteretic moment relative to stiffness;
 ``dahl_tau`` sets the deformation scale over which it evolves. See the
 :github:`cable bundle hysteresis example <newton/examples/cable/example_cable_bundle_hysteresis.py>`.
 
-**Viscoelastic relaxation.** Use for cables whose force decays under a held
-deformation or that creep under a held load. Relaxing rods are stiffer during
-fast motion and can need more iterations. See :ref:`vbd-cable-relaxation`.
+**Viscoelastic relaxation (experimental).** Use for cables whose force decays
+under a held deformation or that creep under a held load. Relaxing rods are
+stiffer during fast motion and can need more iterations. See :ref:`vbd-cable-relaxation`.
 
 Time step, substeps and iterations
 ``````````````````````````````````
