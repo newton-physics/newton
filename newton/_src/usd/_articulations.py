@@ -34,16 +34,23 @@ def _initial_joint_motion(builder: ModelBuilder, joint: int) -> wp.transform | N
     q_start = builder.joint_q_start[joint]
     axis_start = builder.joint_qd_start[joint]
     linear_count, angular_count = builder.joint_dof_dim[joint]
-    if not any(builder.joint_q[q_start + i] != 0.0 for i in range(linear_count + angular_count)):
+    # D6 FK uses at most three linear coordinates and no rotation when more
+    # than three angular coordinates are present.
+    fk_linear_count = min(linear_count, 3)
+    fk_angular_count = angular_count if angular_count <= 3 else 0
+    q = builder.joint_q
+    if not (
+        any(q[q_start + i] != 0.0 for i in range(fk_linear_count))
+        or any(q[q_start + linear_count + i] != 0.0 for i in range(fk_angular_count))
+    ):
         return None
 
     position = wp.vec3()
-    for i in range(linear_count):
-        position += builder.joint_axis[axis_start + i] * builder.joint_q[q_start + i]
+    for i in range(fk_linear_count):
+        position += builder.joint_axis[axis_start + i] * q[q_start + i]
     q_start += linear_count
     axis_start += linear_count
     axes = builder.joint_axis
-    q = builder.joint_q
     if angular_count == 1:
         rotation = wp.quat_from_axis_angle(axes[axis_start], q[q_start])
     elif angular_count == 2:
