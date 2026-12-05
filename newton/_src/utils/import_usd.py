@@ -988,20 +988,29 @@ def parse_usd(
         target_path: str, assigned_body_path: str, *, allow_static_xform: bool = False
     ) -> tuple[int, wp.vec3] | None:
         """Resolve a target to its body index and body-local position."""
-        # A body assigned by the native joint descriptor may have been filtered out.
-        # Do not silently attach its joint to an imported ancestor or to world.
+        # A descriptor can assign a static collider as well as a rigid body.
+        # An unavailable rigid owner must not fall back to an imported ancestor.
+        assigned_static = False
         if assigned_body_path not in ("", "/") and assigned_body_path not in path_body_map:
-            return None
-        if _is_world_target(target_path):
+            assigned_prim = stage.GetPrimAtPath(assigned_body_path)
+            if not assigned_prim or assigned_prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                return None
+            assigned_static = True
+        is_world_target = _is_world_target(target_path)
+        if is_world_target and not assigned_static:
             return (-1, wp.vec3())
 
         target_prim = stage.GetPrimAtPath(target_path)
         if not target_prim or not target_prim.IsValid():
             return None
 
-        body_path = (
-            assigned_body_path if assigned_body_path not in ("", "/") else _get_rigid_body_ancestor_path(target_prim)
-        )
+        body_path = None
+        if not assigned_static:
+            body_path = (
+                assigned_body_path
+                if assigned_body_path not in ("", "/")
+                else _get_rigid_body_ancestor_path(target_prim)
+            )
         if ignore_paths:
             current = target_prim
             while current and current.IsValid():
@@ -1011,6 +1020,9 @@ def parse_usd(
                 if path == body_path:
                     break
                 current = current.GetParent()
+        # A default-prim collider is a world endpoint only if it was not ignored.
+        if is_world_target:
+            return (-1, wp.vec3())
         if body_path is None:
             if (
                 not allow_static_xform
@@ -2856,8 +2868,14 @@ def parse_usd(
                 target1 = _get_first_target(joint_prim, "physics:body1")
 
                 if is_connect:
-                    static0 = body0_idx == -1 and not _is_world_target(target0)
-                    static1 = body1_idx == -1 and not _is_world_target(target1)
+                    # A non-rigid descriptor owner is a static frame even when it
+                    # is the default prim, which otherwise denotes world.
+                    static0 = body0_idx == -1 and (
+                        not _is_world_target(target0) or str(joint_desc.body0) not in ("", "/")
+                    )
+                    static1 = body1_idx == -1 and (
+                        not _is_world_target(target1) or str(joint_desc.body1) not in ("", "/")
+                    )
                     if (static0 or static1) and body0_idx == body1_idx == -1:
                         logger.warning("MuJoCo equality %r has no dynamic body; skipping.", joint_path)
                         continue
