@@ -1221,6 +1221,7 @@ def create_narrow_phase_kernel_gjk_mpr(
         shape_aabb_upper: wp.array[wp.vec3],
         shape_collision_aabb_lower: wp.array[wp.vec3],
         shape_collision_aabb_upper: wp.array[wp.vec3],
+        shape_interior_point: wp.array[wp.vec3],
         writer_data: Any,
         total_num_threads: int,
     ):
@@ -1280,9 +1281,9 @@ def create_narrow_phase_kernel_gjk_mpr(
                 shape_b, shape_transform, shape_types, shape_data, shape_source
             )
             if type_a == GeoType.CONVEX_MESH:
-                shape_data_a.center = 0.5 * (shape_collision_aabb_lower[shape_a] + shape_collision_aabb_upper[shape_a])
+                shape_data_a.center = shape_interior_point[shape_a]
             if type_b == GeoType.CONVEX_MESH:
-                shape_data_b.center = 0.5 * (shape_collision_aabb_lower[shape_b] + shape_collision_aabb_upper[shape_b])
+                shape_data_b.center = shape_interior_point[shape_b]
             data_provider = provider_type()
             data_provider.shape_support_data = shape_support_data
             data_provider.support_neighbors = support_neighbors
@@ -3316,6 +3317,7 @@ class NarrowPhase:
         shape_collision_aabb_lower: wp.array[wp.vec3],
         shape_collision_aabb_upper: wp.array[wp.vec3],
         writer_data: Any,
+        shape_interior_point: wp.array[wp.vec3],
     ):
         """Launch the GJK/MPR stage for the convex pairs routed by the primitive kernel."""
         if self.has_generic_convex_pairs:
@@ -3426,6 +3428,7 @@ class NarrowPhase:
                         self.shape_aabb_upper,
                         shape_collision_aabb_lower,
                         shape_collision_aabb_upper,
+                        shape_interior_point,
                         writer_data,
                         self.total_num_threads,
                     ],
@@ -3745,6 +3748,19 @@ class NarrowPhase:
         # Stage 2: Launch GJK/MPR kernel for remaining convex pairs
         # These are pairs that couldn't be handled analytically (box, cylinder, cone, convex hull, etc.)
         # All routing has been done by the primitive kernel, so this kernel just does GJK/MPR.
+        if shape_interior_point is None:
+            if self._shape_interior_point is None or self._shape_interior_point.shape[0] < shape_types.shape[0]:
+                self._shape_interior_point = wp.zeros(shape_types.shape[0], dtype=wp.vec3, device=device)
+            wp.launch(
+                kernel=compute_shape_interior_points_kernel,
+                dim=shape_types.shape[0],
+                inputs=[shape_types, shape_data, shape_source],
+                outputs=[self._shape_interior_point],
+                device=device,
+                record_tape=False,
+            )
+            shape_interior_point = self._shape_interior_point
+
         # Convex pairs only append contacts, so they overlap the mesh and SDF
         # stages on a second stream; a few slow pairs no longer serialize them.
         main_stream = None
@@ -3773,6 +3789,7 @@ class NarrowPhase:
                 shape_collision_aabb_lower,
                 shape_collision_aabb_upper,
                 contact_writer_data,
+                shape_interior_point,
             )
 
         # Skip mesh/heightfield kernels when no meshes or heightfields are present
