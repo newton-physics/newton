@@ -490,8 +490,10 @@ def parse_usd(
             Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
             loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
             welds" in the articulation docs). A CONNECT to a non-rigid static Xform is treated as a world
-            constraint. The two authored endpoint positions must coincide in the initial pose because the
-            MuJoCo equality derives its second anchor from the first and the initial body poses.
+            constraint. A CONNECT between a static Xform and world or another static Xform is skipped. The two
+            authored endpoint positions must coincide in the imported initial pose: ``override_root_xform`` can move
+            a body without moving a static Xform. MuJoCo derives its second anchor from the first and the initial
+            body poses.
             If False, CONNECT and WELD constraints are preserved only in the ``mujoco:equality_constraint``
             custom-attribute namespace and finalize under ``model.mujoco.equality_constraint_*``.
             Joint equalities are always preserved this way.
@@ -2838,11 +2840,7 @@ def parse_usd(
                     static0 = body0_idx == -1 and not _is_world_target(target0)
                     static1 = body1_idx == -1 and not _is_world_target(target1)
                     if (static0 or static1) and body0_idx == body1_idx == -1:
-                        warnings.warn(
-                            f"MuJoCo equality '{joint_path}' has no valid body reference; skipping.",
-                            NewtonWarning,
-                            stacklevel=2,
-                        )
+                        logger.warning("MuJoCo equality %r has no dynamic body; skipping.", joint_path)
                         continue
 
                     if static0:
