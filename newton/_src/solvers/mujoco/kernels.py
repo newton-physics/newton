@@ -35,6 +35,21 @@ from .enums import EqType, _JointType
 
 
 @wp.kernel
+def capture_standalone_root_frames(
+    roots: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    root_X_p: wp.array[wp.transform],
+    root_X_c: wp.array[wp.transform],
+):
+    """Save the published joint frames for standalone reference-pose FK."""
+    slot = wp.tid()
+    joint = roots[slot]
+    root_X_p[slot] = joint_X_p[joint]
+    root_X_c[slot] = joint_X_c[joint]
+
+
+@wp.kernel
 def eval_standalone_root_ref_poses(
     roots: wp.array[int],
     joint_type: wp.array[int],
@@ -43,13 +58,14 @@ def eval_standalone_root_ref_poses(
     joint_qd_start: wp.array[int],
     joint_dof_dim: wp.array2d[int],
     joint_axis: wp.array[wp.vec3],
-    joint_X_p: wp.array[wp.transform],
-    joint_X_c: wp.array[wp.transform],
+    root_X_p: wp.array[wp.transform],
+    root_X_c: wp.array[wp.transform],
     ref_q: wp.array[float],
     ref_qd: wp.array[float],
     body_q: wp.array[wp.transform],
 ):
-    joint = roots[wp.tid()]
+    slot = wp.tid()
+    joint = roots[slot]
     motion, _velocity = eval_joint_motion(
         joint_type[joint],
         joint_q_start[joint],
@@ -60,7 +76,7 @@ def eval_standalone_root_ref_poses(
         ref_qd,
         joint_axis,
     )
-    body_q[joint_child[joint]] = joint_X_p[joint] * motion * wp.transform_inverse(joint_X_c[joint])
+    body_q[joint_child[joint]] = root_X_p[slot] * motion * wp.transform_inverse(root_X_c[slot])
 
 
 def _import_contact_force_fn():

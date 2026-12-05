@@ -4583,6 +4583,94 @@ class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
                         atol=1.0e-6,
                     )
 
+                if movable:
+                    # Keep the hinge at its reference angle when stepping, so an
+                    # unpublished frame cannot create a spurious CONNECT force.
+                    state_q = state_in.joint_q.numpy()
+                    state_q[model.joint_q_start.numpy()[roots]] = 0.0
+                    state_in.joint_q.assign(state_q)
+                    published_eq = eq_data.copy()
+                    published_pos = body_pos.copy()
+                    published_quat = solver.mjw_model.body_quat.numpy().copy()
+                    parent_frames[roots, 0] += 3.0
+                    parent_frames[roots, 3:7] = [0.0, 0.0, 0.0, 1.0]
+                    child_frames[roots, 1] += 0.75
+                    model.joint_X_p.assign(parent_frames)
+                    model.joint_X_c.assign(child_frames)
+
+                    dofs = model.joint_qd_start.numpy()[roots]
+                    dof_ref = model.mujoco.dof_ref.numpy()
+                    dof_ref[dofs] = 0.2 + 0.1 * np.arange(world_count)
+                    model.mujoco.dof_ref.assign(dof_ref)
+                    armature = model.joint_armature.numpy()
+                    armature[dofs] = 0.5 + 0.1 * np.arange(world_count)
+                    model.joint_armature.assign(armature)
+                    mj_q = int(solver.mj_q_start.numpy()[roots[0]])
+                    mj_dof = int(solver.mj_qd_start.numpy()[roots[0]])
+                    published_armature = solver.mjw_model.dof_armature.numpy().copy()
+                    for flags in (ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES, ModelFlags.JOINT_DOF_PROPERTIES):
+                        with self.subTest(staged_notification=flags):
+                            solver.notify_model_changed(flags)
+                            native = solver.mj_model if use_mujoco_cpu else solver.mjw_model
+                            native_eq = native.eq_data[None] if use_mujoco_cpu else native.eq_data.numpy()
+                            native_pos = native.body_pos[None] if use_mujoco_cpu else native.body_pos.numpy()
+                            native_quat = native.body_quat[None] if use_mujoco_cpu else native.body_quat.numpy()
+                            qpos0 = native.qpos0[None] if use_mujoco_cpu else native.qpos0.numpy()
+                            np.testing.assert_allclose(native_eq[:, :, :6], published_eq[:, :, :6], atol=1e-6)
+                            np.testing.assert_allclose(native_pos[:, mj_root], published_pos[:, mj_root], atol=1e-6)
+                            np.testing.assert_allclose(native_quat[:, mj_root], published_quat[:, mj_root], atol=1e-6)
+                            np.testing.assert_allclose(qpos0[:, mj_q], dof_ref[dofs], atol=1e-6)
+                            native_armature = (
+                                native.dof_armature[None] if use_mujoco_cpu else native.dof_armature.numpy()
+                            )
+                            expected_armature = (
+                                armature[dofs]
+                                if flags == ModelFlags.JOINT_DOF_PROPERTIES
+                                else published_armature[:, mj_dof]
+                            )
+                            np.testing.assert_allclose(native_armature[:, mj_dof], expected_armature, atol=1e-6)
+                            solver.step(state_in, state_out, model.control(), None, 0.001)
+                            np.testing.assert_allclose(state_out.joint_qd.numpy(), 0.0, atol=1e-6)
+
+                    # Publishing the staged frames updates both the native root
+                    # and the matching CONNECT anchor, without adding a force.
+                    solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+                    native = solver.mj_model if use_mujoco_cpu else solver.mjw_model
+                    native_eq = native.eq_data[None] if use_mujoco_cpu else native.eq_data.numpy()
+                    native_pos = native.body_pos[None] if use_mujoco_cpu else native.body_pos.numpy()
+                    native_quat = native.body_quat[None] if use_mujoco_cpu else native.body_quat.numpy()
+                    for world in range(world_count):
+                        eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                        np.testing.assert_allclose(native_pos[world, mj_root], [3.75 + 0.25 * world, -0.75, 0.0])
+                        np.testing.assert_allclose(native_quat[world, mj_root], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
+                        np.testing.assert_allclose(
+                            native_eq[world, eq, 3:6], [2.25 + 0.25 * world, -0.75, 0.0], atol=1e-6
+                        )
+                    solver.step(state_in, state_out, model.control(), None, 0.001)
+                    np.testing.assert_allclose(state_out.joint_qd.numpy(), 0.0, atol=1e-6)
+
+                    # Combined notifications publish the new frame; a later
+                    # reference-only notification must retain that latest version.
+                    parent_frames[roots, 0] += 0.5
+                    model.joint_X_p.assign(parent_frames)
+                    solver.notify_model_changed(
+                        ModelFlags.JOINT_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
+                    )
+                    native_eq = native.eq_data[None] if use_mujoco_cpu else native.eq_data.numpy()
+                    for world in range(world_count):
+                        eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                        np.testing.assert_allclose(
+                            native_eq[world, eq, 3:6], [2.75 + 0.25 * world, -0.75, 0.0], atol=1e-6
+                        )
+                    published_eq = native_eq.copy()
+                    parent_frames[roots, 0] += 1.0
+                    model.joint_X_p.assign(parent_frames)
+                    solver.notify_model_changed(ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES)
+                    native_eq = native.eq_data[None] if use_mujoco_cpu else native.eq_data.numpy()
+                    np.testing.assert_allclose(native_eq[:, :, :6], published_eq[:, :, :6], atol=1e-6)
+                    solver.step(state_in, state_out, model.control(), None, 0.001)
+                    np.testing.assert_allclose(state_out.joint_qd.numpy(), 0.0, atol=1e-6)
+
                 if not movable:
                     joint_child = model.joint_child.numpy()
                     output_velocity = state_out.body_qd.numpy()

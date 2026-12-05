@@ -86,6 +86,7 @@ from .kernels import (
     apply_mjc_qfrc_kernel,
     build_ref_q_kernel,
     capture_actuator_dampratio_kernel,
+    capture_standalone_root_frames,
     collect_overflow_kernel,
     convert_mj_coords_to_warp_kernel,
     convert_mj_particles_to_warp_kernel,
@@ -5076,6 +5077,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._notify_ref_qd: wp.array[float] | None = None
         self._notify_ref_body_q: wp.array[wp.transform] | None = None
         self._notify_ref_body_qd: wp.array[wp.spatial_vector] | None = None
+        self._notify_root_X_p: wp.array[wp.transform] | None = None
+        self._notify_root_X_c: wp.array[wp.transform] | None = None
         # MuJoCo actuators whose dampratio placeholder is resolved on every constants refresh.
         self._dampratio_actuators: list[int] | None = None
         self._dampratio_actuator_ids: wp.array[wp.int32] | None = None
@@ -10581,6 +10584,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._notify_ref_qd = wp.zeros(self.model.joint_dof_count, dtype=wp.float32, device=device)
         self._notify_ref_body_q = wp.zeros(self.model.body_count, dtype=wp.transform, device=device)
         self._notify_ref_body_qd = wp.zeros(self.model.body_count, dtype=wp.spatial_vector, device=device)
+        if len(self._standalone_roots):
+            self._notify_root_X_p = wp.empty(len(self._standalone_roots), dtype=wp.transform, device=device)
+            self._notify_root_X_c = wp.empty_like(self._notify_root_X_p)
 
         self.connect_constraint_X_rel = wp.zeros(self.mjc_eq_to_newton_eq.shape, dtype=wp.transform, device=device)
 
@@ -11206,6 +11212,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if self.model.joint_count == 0:
             return
 
+        if self._notify_root_X_p is not None:
+            # Reference-only notifications must use the last published frames.
+            wp.launch(
+                capture_standalone_root_frames,
+                dim=len(self._standalone_roots),
+                inputs=[self._standalone_roots, self.model.joint_X_p, self.model.joint_X_c],
+                outputs=[self._notify_root_X_p, self._notify_root_X_c],
+                device=self.model.device,
+            )
+
         # Pose mocap roots from the new joint frames; they have no MuJoCo joints.
         if self._jnt_mocap is not None:
             data = self.mj_data if self.use_mujoco_cpu else self.mjw_data
@@ -11333,6 +11349,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ref_body_q: wp.array | None = None,
         ref_body_qd: wp.array | None = None,
         standalone_roots: wp.array | None = None,
+        root_X_p: wp.array | None = None,
+        root_X_c: wp.array | None = None,
     ) -> wp.array:
         """Compute body transforms at the reference joint configuration.
 
@@ -11375,8 +11393,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     model.joint_qd_start,
                     model.joint_dof_dim,
                     model.joint_axis,
-                    model.joint_X_p,
-                    model.joint_X_c,
+                    root_X_p,
+                    root_X_c,
                     ref_q,
                     ref_qd,
                 ],
@@ -11414,22 +11432,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_ref_body_q,
                 self._notify_ref_body_qd,
                 self._standalone_roots,
+                self._notify_root_X_p,
+                self._notify_root_X_c,
             )
-            if self._standalone_static_root_joints is not None:
-                # Reference-only notifications must not consume staged root frames.
-                wp.launch(
-                    export_standalone_fixed_root_state_kernel,
-                    dim=self._standalone_static_root_joints.shape,
-                    inputs=[
-                        self._standalone_static_root_joints,
-                        self._standalone_static_root_bodies,
-                        model.joint_child,
-                        self.mjw_model.body_pos,
-                        self.mjw_model.body_quat,
-                    ],
-                    outputs=[ref_body_q, self._notify_ref_body_qd],
-                    device=model.device,
-                )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,
                 inputs=[
