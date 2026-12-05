@@ -8344,6 +8344,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     shape_labels=model.shape_label,
                 )
         filtered_static_shapes = {shape for shape, _ in static_body_filters}
+        authored_body_names = (
+            {model.body_label[int(body)].replace("/", "_") for body in selected_bodies}
+            if filtered_static_shapes
+            else set()
+        )
 
         mesh_export_cache = {}
         mesh_assets = {}
@@ -8591,6 +8596,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 geom_body = body
                 if newton_body_id < 0 and shape in filtered_static_shapes:
                     body_name = f"__newton_static_shape_{shape}"
+                    while body_name in authored_body_names or body_name in body_name_counts:
+                        body_name += "_"
                     body_name_counts[body_name] = 1
                     geom_body = spec.worldbody.add_body(name=body_name)
                     # A proxy is a world shape, not an inertial body. Setting
@@ -8790,12 +8797,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             # ensure unique body name
             name = model.body_label[child].replace("/", "_")
-            if name not in body_name_counts:
-                body_name_counts[name] = 1
-            else:
-                while name in body_name_counts:
-                    body_name_counts[name] += 1
-                    name = f"{name}_{body_name_counts[name]}"
+            base_name = name
+            while name in body_name_counts:
+                body_name_counts[base_name] += 1
+                name = f"{base_name}_{body_name_counts[base_name]}"
+            body_name_counts[name] = 1
             body_name_mapping[child] = name  # store the final de-duplicated name
 
             inertia = body_inertia[child]
@@ -9592,6 +9598,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         used_pair_names = {pair.name for pair in spec.pairs if pair.name} if target_filename else set()
         generated_pair_index = 0
         restored_authored_entries = []
+        omitted_restored_pairs = []
         if target_filename and mjc_pair_entries and restored_collision_pairs:
             restored_keys = {tuple(sorted(pair)) for pair in restored_collision_pairs}
             for pair, index in mjc_pair_entries:
@@ -9611,6 +9618,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # MuJoCo also suppresses automatic contacts between two DOF-less
             # weld roots, including a mocap body and the world.
             if weld_a[0] == weld_b[0] or not (weld_a[1] or weld_b[1]):
+                if target_filename:
+                    omitted_restored_pairs.append([shape_mapping[shape_a], shape_mapping[shape_b]])
                 continue
             if not target_filename:
                 generated_pair_entries.append(
@@ -10448,8 +10457,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if np.isinf(joint.actfrcrange).any():
                         joint.actfrclimited = mujoco.mjtLimited.mjLIMITED_FALSE
                 if static_shape_bodies:
-                    # Store the values as actually serialized, not the higher
-                    # precision inputs that the XML writer may round.
+                    # Store serialized values and endpoint order: the XML
+                    # writer may round values or reorder a pair's geoms.
                     saved_pairs = {}
                     if generated_pair_entries:
                         serialized = ET.fromstring(spec.to_xml())
@@ -10459,7 +10468,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         "pairs": [
                             {
                                 "name": pair.name,
-                                "geoms": [pair.geomname1, pair.geomname2],
+                                "geoms": [saved_pairs[pair.name].get("geom1"), saved_pairs[pair.name].get("geom2")],
                                 "values": _canonical_mjcf_pair(saved_pairs[pair.name].attrib),
                             }
                             for pair in generated_pair_entries
@@ -10468,6 +10477,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             {"name": pair.name, "geoms": [pair.geomname1, pair.geomname2]}
                             for pair in restored_authored_entries
                         ],
+                        "eligible": omitted_restored_pairs,
                     }
                     encoded = base64.b64encode(json.dumps(metadata, separators=(",", ":")).encode("utf-8")).decode(
                         "ascii"
