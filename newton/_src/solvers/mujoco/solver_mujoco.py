@@ -8315,7 +8315,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     np.ones(len(colliding_shapes), dtype=bool),
                 )
             )
-            exceptions = compile_static_collision_exceptions(model, collision_layout)
+            exceptions = compile_static_collision_exceptions(
+                model, collision_layout, reserve_flex_bit=len(selected_particles) > 0
+            )
             if exceptions is not None:
                 contype, affinity, body_filters, static_body_filters, restored_collision_pairs = exceptions
                 compiled_collision_type = np.zeros(model.shape_count, dtype=np.uint32)
@@ -8586,6 +8588,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     body_name = f"__newton_static_shape_{shape}"
                     body_name_counts[body_name] = 1
                     geom_body = spec.worldbody.add_body(name=body_name)
+                    # A proxy is a world shape, not an inertial body. Setting
+                    # geom mass also survives MjSpec's zero-inertial XML omission.
+                    geom_params["mass"] = 0.0
                     mj_bodies.append(geom_body)
                     static_shape_bodies[shape] = geom_body
                 geom_body.add_geom(**geom_params)
@@ -9583,6 +9588,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if tuple(sorted((shape_a, shape_b))) in authored_pairs:
                 continue
             weld_a, weld_b = contact_weld(shape_a), contact_weld(shape_b)
+            # MuJoCo also suppresses automatic contacts between two DOF-less
+            # weld roots, including a mocap body and the world.
             if weld_a[0] == weld_b[0] or not (weld_a[1] or weld_b[1]):
                 continue
             generated_pair_entries.append(
@@ -10311,6 +10318,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mj_model.jnt_actfrcrange[:] = self.mjw_model.jnt_actfrcrange.numpy()[0]
 
             if target_filename:
+                if generated_pair_entries:
+                    for pair in generated_pair_entries:
+                        pair.condim = int(self.mj_model.pair_dim[pair.id])
+                    for field in ("solref", "solreffriction", "solimp", "friction", "margin", "gap", "adhesion"):
+                        values = getattr(self.mjw_model, f"pair_{field}").numpy()[0]
+                        for pair in generated_pair_entries:
+                            setattr(pair, field, values[pair.id])
                 # Only persist ``solreflimit`` for ``SOLREF_MODE_RAW`` joints
                 # (authored MuJoCo values). For ``SOLREF_MODE_FORCE_SPACE``
                 # the runtime ``jnt_solref`` is the post-``factor`` value;

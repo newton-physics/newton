@@ -1151,9 +1151,25 @@ The groups take one bit per positive group with more than one shape, or
 ``ceil(log2(n))`` bits for ``n`` negative groups if that is more, because the
 negative groups reuse the bits of the positive groups. One more bit is shared
 by all single-shape positive groups if there is a negative group. If they need
-more than 32 bits, leave no bit for flexes, or an excluded pair between two
-bodies is not covered by an exclude, the solver uses the established legacy
-graph-color approximation, which may allow extra contacts.
+more than 32 bits, leave no bit for flexes, or an excluded pair is not covered
+by a body exclude, this group-only representation is insufficient.
+
+For homogeneous geometry with an effective explicit filter between a
+world-owned shape and a body shape, the solver then represents filtered world
+shapes with fixed MuJoCo bodies. It uses body excludes for the filters and
+explicit contact pairs to restore other allowed shape pairs hidden by those
+excludes. If group masks do not fit or would consume the bit needed by flexes,
+body excludes also carry the group restrictions. Generated pairs use the same
+material-mixing rules as ordinary contacts and update when shape properties
+change; authored contact pairs retain their overrides. MuJoCo's usual
+suppression of contacts between immovable weld groups still applies.
+
+Without an effective world-shape filter, the solver instead uses the
+established legacy graph-color approximation when group-only masks are
+insufficient; that approximation may allow extra contacts. Heterogeneous
+per-world geometry uses shared slot masks rather than this world-shape
+fallback. It requires matching groups and filters across worlds and raises if
+the shared collision graph cannot be encoded exactly.
 
 .. _mujoco-margin-gap-mapping:
 

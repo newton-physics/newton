@@ -178,11 +178,12 @@ def compile_layout_collision_masks(model: Model, layout: ShapeLayout) -> Collisi
     return result
 
 
-def compile_static_collision_exceptions(model: Model, layout: ShapeLayout):
+def compile_static_collision_exceptions(model: Model, layout: ShapeLayout, *, reserve_flex_bit: bool = False):
     """Represent selective world-geom filters using excludes and restored pairs.
 
     Return ``None`` when no world-owned shape has an effective cross-body filter.
-    Shape indices in the result refer to the representative world.
+    Shape indices in the result refer to the representative world. Reserve one
+    unused contype bit when flexes need their own collision mask.
     """
     count = len(layout.representative_shapes)
     present = layout.world_shapes >= 0
@@ -217,8 +218,14 @@ def compile_static_collision_exceptions(model: Model, layout: ShapeLayout):
             )
 
     masks = compile_newton_collision_groups(slot_groups)
+    if (
+        masks is not None
+        and reserve_flex_bit
+        and np.bitwise_or.reduce(masks.collision_type, initial=np.uint32(0)) == np.uint32(0xFFFFFFFF)
+    ):
+        masks = None
     if masks is None:
-        # Group graphs needing more than 32 bits use excludes too.
+        # Group graphs that use every available bit use excludes too.
         contype = (slot_groups != 0).astype(np.uint32)
         affinity = contype.copy()
     else:
