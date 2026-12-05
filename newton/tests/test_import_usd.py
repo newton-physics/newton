@@ -10285,6 +10285,299 @@ def Xform "Articulation" (
                 builder.finalize(device="cpu")
 
     @requires("pxr.Usd")
+    def test_mjc_equality_external_massless_endpoint(self):
+        """Articulate only selected converted equality endpoints, including massless bodies."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        cases = (
+            "enabled",
+            "disabled_loaded",
+            "disabled_skipped",
+            "ignored",
+            "ignored_endpoint",
+            "unconverted",
+            "unresolved",
+            "site",
+            "reverse",
+            "default",
+            "massive",
+            "attached",
+            "external_orphan",
+            "external_orphan_attached",
+        )
+        for equality, ordered, case in itertools.product(("connect", "weld"), (False, True), cases):
+            with self.subTest(equality=equality, ordered=ordered, case=case):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+                root = UsdGeom.Xform.Define(stage, "/World/Rig")
+                UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+                UsdPhysics.RigidBodyAPI.Apply(root.GetPrim())
+                mass = UsdPhysics.MassAPI.Apply(root.GetPrim())
+                mass.CreateMassAttr(1.0)
+                mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+                root.GetPrim().CreateAttribute("newton:articulation_test", Sdf.ValueTypeNames.Float).Set(3.75)
+                external = UsdGeom.Xform.Define(stage, "/World/External")
+                UsdPhysics.RigidBodyAPI.Apply(external.GetPrim())
+                if case == "massive":
+                    mass = UsdPhysics.MassAPI.Apply(external.GetPrim())
+                    mass.CreateMassAttr(1.0)
+                    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+                loose = UsdGeom.Xform.Define(stage, "/World/Loose")
+                UsdPhysics.RigidBodyAPI.Apply(loose.GetPrim())
+                site = UsdGeom.Xform.Define(stage, "/World/External/Site")
+                site.AddTranslateOp().Set(Gf.Vec3d(0.25, 0, 0))
+                missing = UsdGeom.Xform.Define(stage, "/World/NotABody")
+                joint_type = UsdPhysics.SphericalJoint if equality == "connect" else UsdPhysics.FixedJoint
+                joint = joint_type.Define(stage, "/World/Rig/Equality")
+                targets = [root.GetPath(), site.GetPath() if case == "site" else external.GetPath()]
+                if case == "reverse":
+                    targets.reverse()
+                if case == "unresolved":
+                    targets[0] = missing.GetPath()
+                joint.CreateBody0Rel().SetTargets([targets[0]])
+                joint.CreateBody1Rel().SetTargets([targets[1]])
+                joint.CreateExcludeFromArticulationAttr(True)
+                joint.CreateJointEnabledAttr(case not in ("disabled_loaded", "disabled_skipped"))
+                api = "MjcEqualityConnectAPI" if equality == "connect" else "MjcEqualityWeldAPI"
+                joint.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[api]))
+                if case in ("external_orphan", "external_orphan_attached"):
+                    orphan = UsdPhysics.FixedJoint.Define(stage, "/World/ExternalWorld")
+                    orphan.CreateBody1Rel().SetTargets([external.GetPath()])
+                    orphan.CreateJointEnabledAttr(False)
+
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_custom_attribute(
+                    newton.ModelBuilder.CustomAttribute(
+                        name="articulation_test",
+                        dtype=wp.float32,
+                        frequency=newton.Model.AttributeFrequency.ARTICULATION,
+                        default=-1.0,
+                    )
+                )
+                parent = -1
+                if case in ("attached", "external_orphan_attached"):
+                    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="Parent")
+                    builder.add_articulation([builder.add_joint_free(parent)])
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", newton.NewtonWarning)
+                    result = builder.add_usd(
+                        stage,
+                        parent_body=parent,
+                        floating=None if case == "default" else False,
+                        bodies_follow_joint_ordering=ordered,
+                        only_load_enabled_joints=case
+                        not in ("disabled_loaded", "external_orphan", "external_orphan_attached"),
+                        ignore_paths=(
+                            ["/World/Rig/Equality"]
+                            if case == "ignored"
+                            else ["/World/External"]
+                            if case == "ignored_endpoint"
+                            else []
+                        ),
+                        convert_mjc_equality_constraints=case != "unconverted",
+                    )
+                if case in ("unresolved", "ignored_endpoint"):
+                    self.assertEqual(len(caught), 1)
+                    self.assertIn("references unresolved body target", str(caught[0].message))
+                    self.assertIn(
+                        "/World/NotABody" if case == "unresolved" else "/World/External", str(caught[0].message)
+                    )
+                elif case == "external_orphan":
+                    self.assertEqual(len(caught), 1)
+                    self.assertIn("another joint already connects", str(caught[0].message))
+                    self.assertIn("/World/External", str(caught[0].message))
+                else:
+                    self.assertEqual(caught, [])
+
+                bodies = result["path_body_map"]
+                if case == "ignored_endpoint":
+                    self.assertNotIn("/World/External", bodies)
+                    self.assertNotIn("/World/Rig/Equality", result["path_joint_map"])
+                    model = builder.finalize(device="cpu")
+                    self.assertEqual(model.mujoco.equality_constraint_count, 0)
+                    continue
+                external_id = bodies["/World/External"]
+                self.assertNotIn(bodies["/World/Loose"], builder.joint_child)
+                if case in ("external_orphan", "external_orphan_attached"):
+                    orphan_id = result["path_joint_map"]["/World/ExternalWorld"]
+                    self.assertEqual(builder.joint_parent[orphan_id], -1)
+                    self.assertEqual(builder.joint_child[orphan_id], external_id)
+                    self.assertEqual(builder.joint_articulation[orphan_id], -1)
+                    self.assertFalse(builder.joint_enabled[orphan_id])
+                base_ids = [
+                    i
+                    for i, child in enumerate(builder.joint_child)
+                    if child == external_id and builder.joint_articulation[i] >= 0
+                ]
+                expect_base = case not in ("disabled_skipped", "ignored", "unconverted", "unresolved")
+                model = builder.finalize(device="cpu")
+                self.assertEqual(len(base_ids), int(expect_base))
+                if expect_base:
+                    base = base_ids[0]
+                    self.assertEqual(builder.joint_parent[base], parent)
+                    expected_type = newton.JointType.FREE if case == "default" else newton.JointType.FIXED
+                    self.assertEqual(builder.joint_type[base], expected_type)
+                    self.assertEqual(builder.body_mass[external_id] > 0.0, case == "massive")
+                    art = builder.joint_articulation[base]
+                    if parent == -1:
+                        self.assertEqual(builder.articulation_label[art], "/World/External")
+                        self.assertAlmostEqual(model.articulation_test.numpy()[art], -1.0)
+                        root_art = ArticulationView(model, pattern="/World/Rig").articulation_ids.numpy()[0, 0]
+                        self.assertNotEqual(art, root_art)
+                        self.assertAlmostEqual(model.articulation_test.numpy()[root_art], 3.75)
+                    else:
+                        self.assertEqual(art, 0)
+
+                selected = case not in ("disabled_skipped", "ignored", "unresolved")
+                self.assertEqual(model.mujoco.equality_constraint_count, int(selected))
+                if selected:
+                    expected_ids = [bodies["/World/Rig"], external_id]
+                    if case == "reverse":
+                        expected_ids.reverse()
+                    self.assertEqual(model.mujoco.equality_constraint_body1.numpy()[0], expected_ids[0])
+                    self.assertEqual(model.mujoco.equality_constraint_body2.numpy()[0], expected_ids[1])
+                    self.assertEqual(
+                        bool(model.mujoco.equality_constraint_enabled.numpy()[0]), case != "disabled_loaded"
+                    )
+                if selected and case != "unconverted":
+                    loop = result["path_joint_map"]["/World/Rig/Equality"]
+                    self.assertEqual(builder.joint_parent[loop], expected_ids[0])
+                    self.assertEqual(builder.joint_child[loop], expected_ids[1])
+                    self.assertEqual(builder.joint_articulation[loop], -1)
+                    self.assertEqual(builder.joint_enabled[loop], case != "disabled_loaded")
+                else:
+                    self.assertNotIn("/World/Rig/Equality", result["path_joint_map"])
+
+    @requires("pxr.Usd")
+    def test_deferred_endpoint_with_disabled_world_joint(self):
+        """Keep deferred bases and ordinary disabled world joints when both are imported."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        for equality, attached, ordered, load_disabled in itertools.product(
+            (None, "MjcEqualityConnectAPI", "MjcEqualityWeldAPI"), (False, True), (False, True), (False, True)
+        ):
+            with self.subTest(equality=equality, attached=attached, ordered=ordered, load_disabled=load_disabled):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+                root = UsdGeom.Xform.Define(stage, "/World/Rig")
+                root.AddTranslateOp().Set(Gf.Vec3d(100, 0, 0))
+                UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+                child = UsdGeom.Xform.Define(stage, "/World/Rig/Child")
+                child.AddTranslateOp().Set(Gf.Vec3d(1, 0, 0))
+                for body in (root, child):
+                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                    mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                    mass.CreateMassAttr(1.0)
+                    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.004))
+                joint_type = UsdPhysics.FixedJoint if equality == "MjcEqualityWeldAPI" else UsdPhysics.SphericalJoint
+                loop = joint_type.Define(stage, "/World/Rig/Loop")
+                loop.CreateBody0Rel().SetTargets([root.GetPath()])
+                loop.CreateBody1Rel().SetTargets([child.GetPath()])
+                loop.CreateExcludeFromArticulationAttr(True)
+                if equality:
+                    loop.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[equality]))
+                world_joint = UsdPhysics.FixedJoint.Define(stage, "/World/Rig/DisabledWorld")
+                world_joint.CreateBody1Rel().SetTargets([child.GetPath()])
+                world_joint.CreateJointEnabledAttr(False)
+
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                parent = -1
+                if attached:
+                    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="Parent")
+                    builder.add_articulation([builder.add_joint_free(parent)])
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", newton.NewtonWarning)
+                    result = builder.add_usd(
+                        stage,
+                        parent_body=parent,
+                        floating=False,
+                        xform=wp.transform((5, 0, 0), wp.quat_identity()),
+                        override_root_xform=True,
+                        bodies_follow_joint_ordering=ordered,
+                        only_load_enabled_joints=not load_disabled,
+                    )
+                model = builder.finalize(device="cpu")
+                if load_disabled and not attached:
+                    self.assertEqual(len(caught), 1)
+                    self.assertIn("another joint already connects", str(caught[0].message))
+                    self.assertIn("/World/Rig/Child", str(caught[0].message))
+                else:
+                    self.assertEqual(caught, [])
+                bodies = result["path_body_map"]
+                root_id, child_id = bodies["/World/Rig"], bodies["/World/Rig/Child"]
+                np.testing.assert_allclose(builder.body_q[root_id].p, (5, 0, 0))
+                np.testing.assert_allclose(builder.body_q[child_id].p, (6, 0, 0))
+                for body_id in (root_id, child_id):
+                    bases = [
+                        i
+                        for i, child_index in enumerate(builder.joint_child)
+                        if child_index == body_id and builder.joint_articulation[i] >= 0
+                    ]
+                    self.assertEqual(len(bases), 1)
+                    self.assertEqual(builder.joint_parent[bases[0]], parent)
+                    self.assertEqual(builder.joint_type[bases[0]], newton.JointType.FIXED)
+                    if attached:
+                        self.assertEqual(builder.joint_articulation[bases[0]], 0)
+                    else:
+                        self.assertEqual(
+                            builder.articulation_label[builder.joint_articulation[bases[0]]],
+                            builder.body_label[body_id],
+                        )
+                if load_disabled:
+                    orphan = result["path_joint_map"]["/World/Rig/DisabledWorld"]
+                    self.assertEqual(builder.joint_parent[orphan], -1)
+                    self.assertEqual(builder.joint_child[orphan], child_id)
+                    self.assertEqual(builder.joint_articulation[orphan], -1)
+                    self.assertFalse(builder.joint_enabled[orphan])
+                    np.testing.assert_allclose(builder.joint_X_p[orphan].p, (6, 0, 0))
+                    np.testing.assert_allclose(builder.joint_X_c[orphan].p, (0, 0, 0))
+                else:
+                    self.assertNotIn("/World/Rig/DisabledWorld", result["path_joint_map"])
+                loop_id = result["path_joint_map"]["/World/Rig/Loop"]
+                self.assertEqual(builder.joint_parent[loop_id], root_id)
+                self.assertEqual(builder.joint_child[loop_id], child_id)
+                self.assertEqual(builder.joint_articulation[loop_id], -1)
+                self.assertEqual(model.mujoco.equality_constraint_count, int(equality is not None))
+
+    @requires("pxr.Usd")
+    def test_massless_equality_world_endpoint_remains_standalone(self):
+        """Do not introduce a parallel base for an equality directly attached to world."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        for equality, ordered, body_side in itertools.product(("connect", "weld"), (False, True), (0, 1)):
+            with self.subTest(equality=equality, ordered=ordered, body_side=body_side):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+                body = UsdGeom.Xform.Define(stage, "/World/Body")
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                joint_type = UsdPhysics.SphericalJoint if equality == "connect" else UsdPhysics.FixedJoint
+                joint = joint_type.Define(stage, "/World/Equality")
+                if body_side == 0:
+                    joint.CreateBody0Rel().SetTargets([body.GetPath()])
+                else:
+                    joint.CreateBody1Rel().SetTargets([body.GetPath()])
+                api = "MjcEqualityConnectAPI" if equality == "connect" else "MjcEqualityWeldAPI"
+                joint.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[api]))
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", newton.NewtonWarning)
+                    result = builder.add_usd(stage, floating=False, bodies_follow_joint_ordering=ordered)
+                self.assertEqual(caught, [])
+                joint_id = result["path_joint_map"]["/World/Equality"]
+                self.assertEqual(builder.joint_count, 1)
+                self.assertEqual(builder.joint_parent[joint_id], -1)
+                self.assertEqual(builder.joint_child[joint_id], result["path_body_map"]["/World/Body"])
+                self.assertEqual(builder.joint_articulation[joint_id], -1)
+                model = builder.finalize(device="cpu")
+                self.assertEqual(model.mujoco.equality_constraint_count, 1)
+
+    @requires("pxr.Usd")
     def test_excluded_joints_with_deferred_endpoints(self):
         """Resolve excluded body and world joints after importing their endpoints."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics

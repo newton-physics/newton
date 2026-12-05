@@ -2135,14 +2135,33 @@ def parse_usd(
             add_body_to_builder=True,
         )
 
-    # Excluded joints are emitted after base creation. Their unowned endpoints
-    # need bases even when massless, but do not inherit the root's metadata.
-    excluded_joint_body_paths = {
+    # Excluded and converted body-to-body joints are emitted after base creation.
+    # Their unowned endpoints need bases even when massless, without inheriting
+    # the articulation root's metadata.
+    constraint_body_paths = {
         str(body_path)
         for joint_path in excluded_articulation_joints
         if joint_descriptions[joint_path].jointEnabled or not only_load_enabled_joints
         for body_path in (joint_descriptions[joint_path].body0, joint_descriptions[joint_path].body1)
     }
+    if convert_mjc_equality_constraints:
+        for joint_path in mjc_equality_connect_or_weld_paths:
+            joint_desc = joint_descriptions[joint_path]
+            if only_load_enabled_joints and not joint_desc.jointEnabled:
+                continue
+            if any(re.match(pattern, joint_path) for pattern in ignore_paths):
+                continue
+            joint_prim = stage.GetPrimAtPath(joint_path)
+            target0 = _get_first_target(joint_prim, "physics:body0")
+            target1 = _get_first_target(joint_prim, "physics:body1")
+            # A world joint is already a valid standalone root and needs no extra base.
+            if _is_world_target(target0) or _is_world_target(target1):
+                continue
+            body0 = _get_rigid_body_ancestor_path(stage.GetPrimAtPath(target0))
+            body1 = _get_rigid_body_ancestor_path(stage.GetPrimAtPath(target1))
+            # The later equality resolver reports unresolved targets.
+            if body0 is not None and body1 is not None:
+                constraint_body_paths.update((body0, body1))
 
     def add_base_articulations(body_ids: list[int]) -> None:
         joint_children = set(builder.joint_child)
@@ -2150,7 +2169,7 @@ def parse_usd(
             body_path = builder.body_label[body_id]
             deferred_data = deferred_articulation_data.get(body_path)
             if body_id in joint_children or (
-                deferred_data is None and body_path not in excluded_joint_body_paths and builder.body_mass[body_id] <= 0
+                deferred_data is None and body_path not in constraint_body_paths and builder.body_mass[body_id] <= 0
             ):
                 continue
 
@@ -2245,40 +2264,51 @@ def parse_usd(
             if any(path_body_map.get(path) in articulated_bodies for path in body_paths):
                 orphan_excluded_groups.add(index)
                 orphan_excluded_body_paths.update(body_paths)
-        excluded_joint_body_paths.update(orphan_excluded_body_paths)
+        constraint_body_paths.update(orphan_excluded_body_paths)
 
-    if orphan_excluded_body_paths or (
-        parent_body != -1 and (deferred_articulation_data or excluded_joint_body_paths) and orphan_joint_groups
-    ):
-        # Extend the parent before orphan joints interrupt its contiguous joint range.
-        # Ordinary orphan children keep their joint instead of receiving a new base.
+    if orphan_joint_groups and (deferred_articulation_data or constraint_body_paths):
+        # Add deferred bases before orphan joints interrupt a parent's contiguous range.
+        # Unconnected ordinary orphan children keep their joint instead of a new base.
         orphan_children = set()
+        disabled_world_children = set()
         for index, joint_group in enumerate(orphan_joint_groups):
             if index in orphan_excluded_groups:
                 continue
+            joint_desc = joint_descriptions[joint_group[0]]
             try:
-                _, child_id = resolve_joint_parent_child(
-                    joint_descriptions[joint_group[0]], path_body_map, get_transforms=False
-                )
+                _, child_id = resolve_joint_parent_child(joint_desc, path_body_map, get_transforms=False)
             except ValueError:
                 continue
             orphan_children.add(child_id)
-        if parent_body == -1:
-            early_paths = (path for path in path_body_map if path in orphan_excluded_body_paths)
-        else:
-            early_paths = itertools.chain(
-                deferred_articulation_data,
-                (
-                    path
-                    for path in path_body_map
-                    if path in excluded_joint_body_paths and path not in deferred_articulation_data
-                ),
-            )
+            if not joint_desc.jointEnabled and (
+                str(joint_desc.body0) in ("", "/") or str(joint_desc.body1) in ("", "/")
+            ):
+                disabled_world_children.add(child_id)
+        early_paths = itertools.chain(
+            deferred_articulation_data,
+            (
+                path
+                for path in path_body_map
+                if path not in deferred_articulation_data
+                and (
+                    path in orphan_excluded_body_paths
+                    or (
+                        path in constraint_body_paths
+                        and (parent_body != -1 or path_body_map[path] in disabled_world_children)
+                    )
+                )
+            ),
+        )
         add_base_articulations(
             [
                 path_body_map[path]
                 for path in early_paths
-                if path in path_body_map and path_body_map[path] not in orphan_children
+                if path in path_body_map
+                and (
+                    path in deferred_articulation_data
+                    or path_body_map[path] not in orphan_children
+                    or (path in constraint_body_paths and path_body_map[path] in disabled_world_children)
+                )
             ]
         )
 
