@@ -767,7 +767,18 @@ internal metric that the solver sets every step from the pair's inverse
 Delassus support over :math:`h^2`: the two bodies in series, where each body's
 approximate response includes the stiffness of its joints with the neighboring bodies held. A
 joint's rows, drives and mimic couplings stiffen the contact only along the directions
-and rotations they hold; joint limits and structural joint damping are not counted.
+and rotations they hold. A joint limit adds elastic stiffness along its coordinate when
+the available limit multiplier is nonzero; this is a lagged estimate of support.
+Structural joint damping is not counted.
+For a body with positive joint stiffness, another penetrating contact whose normal
+pushes it the opposite way adds support, with its stiffness in series with the
+inertial stiffness of its other body. This is a conditioning approximation, not a contact
+law: contacts that push the same way, or that hold the body only through a lever arm, are
+not counted.
+Support is estimated at contact setup; in-step collision refreshes reevaluate it using
+the state then available. This estimate can lag a change in support. Check convergence
+at the intended iteration budget when a light supported body is driven into a heavier
+load or loses support.
 The user does not set :math:`\rho_n`. The force acts along :math:`\mathbf{n}`
 at the support points with the matching
 torques, and the row adds :math:`k_{\text{eff}}\,\mathbf{n}\mathbf{n}^{\mathsf T}`
@@ -833,9 +844,10 @@ only the spring reaction.)
 The multipliers start from zero in
 every step unless ``rigid_contact_history=True`` warm-starts them from the
 matched contacts of the previous step; on a row that solves a closing damper,
-the part of a retained normal multiplier above the step-start spring force is
-divided by :math:`1 + k_d/(h\,k)` before the step so the row's rebuild does not
-amplify it. On these finite-stiffness closing-damped rows, an in-step contact
+the part of a retained normal multiplier above the row's transition force,
+computed from its pose history and clipped compression increment, is divided
+by :math:`1 + k_d/(h\,k)` before the step so the row's rebuild does not amplify it.
+On these finite-stiffness closing-damped rows, an in-step contact
 refresh projects restored friction against the current total normal reaction
 before the next body solve. Ordinary next-step history uses the retained elastic bound.
 
