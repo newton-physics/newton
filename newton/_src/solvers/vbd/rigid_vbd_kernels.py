@@ -7168,99 +7168,132 @@ def create_update_duals_body_body_contacts():
         contact_tangent_rho: wp.array[float],
         contact_normal_rho: wp.array[float],
         beta: float,
+        worker_blocks: int,
         # Input/output
         contact_penalty_k: wp.array[float],
         contact_lambda: wp.array[wp.vec3],
     ):
         """Update body-body contact duals and legacy penalty stiffness."""
-        idx = wp.tid()
-        if idx >= rigid_contact_count[0]:
-            return
-
-        shape_id_0 = rigid_contact_shape0[idx]
-        shape_id_1 = rigid_contact_shape1[idx]
-        if shape_id_0 < 0 or shape_id_1 < 0:
-            return
-        body_id_0 = shape_body[shape_id_0]
-        body_id_1 = shape_body[shape_id_1]
-
-        if body_id_0 < 0 and body_id_1 < 0:
-            return
-
-        cp0_local = rigid_contact_point0[idx]
-        cp1_local = rigid_contact_point1[idx]
-        anchor0_local = cp0_local + rigid_contact_offset0[idx]
-        anchor1_local = cp1_local + rigid_contact_offset1[idx]
-
-        if body_id_0 >= 0:
-            p0_world = wp.transform_point(body_q[body_id_0], cp0_local)
-            a0_world = wp.transform_point(body_q[body_id_0], anchor0_local)
-            a0_prev = wp.transform_point(body_q_prev[body_id_0], anchor0_local)
-        else:
-            p0_world = cp0_local
-            a0_world = anchor0_local
-            a0_prev = anchor0_local
-
-        if body_id_1 >= 0:
-            p1_world = wp.transform_point(body_q[body_id_1], cp1_local)
-            a1_world = wp.transform_point(body_q[body_id_1], anchor1_local)
-            a1_prev = wp.transform_point(body_q_prev[body_id_1], anchor1_local)
-        else:
-            p1_world = cp1_local
-            a1_world = anchor1_local
-            a1_prev = anchor1_local
-
-        n = rigid_contact_normal[idx]
-        C_n_raw = -contact_surface_separation(
-            p0_world, p1_world, n, rigid_contact_margin0[idx], rigid_contact_margin1[idx]
-        )
-
-        if legacy_hard_contacts == 1 or contact_compliant_alm == 1:
-            if contact_compliant_alm == 1:
-                rho_n = contact_normal_rho[idx]
+        worker = wp.tid()
+        count = wp.min(rigid_contact_count[0], rigid_contact_shape0.shape[0])
+        row = worker
+        next_row = count
+        stride = int(0)
+        if worker_blocks > 0:
+            block = worker // 256
+            lane = worker % 256
+            prefix_blocks = wp.min(64, worker_blocks // 2)
+            if block < prefix_blocks:
+                # Assign the first 32 contacts of each block to a single warp.
+                if lane < 224:
+                    return
+                row = block * 32 + lane - 224
             else:
-                rho_n = contact_penalty_k[idx]
-            material_k = contact_material_ke[idx]
-            lam_vec = contact_lambda[idx]
-            mu = contact_material_mu[idx]
+                # Each remaining block owns another 64 prefix rows. All its
+                # lanes then stride over the packed contacts beyond the prefix.
+                bulk_block = block - prefix_blocks
+                bulk_blocks = worker_blocks - prefix_blocks
+                prefix_end = prefix_blocks * 32 + bulk_blocks * 64
+                bulk_row = prefix_end + bulk_block * 256 + lane
+                stride = bulk_blocks * 256
+                if lane >= 192:
+                    row = prefix_blocks * 32 + bulk_block * 64 + lane - 192
+                    next_row = bulk_row
+                else:
+                    row = bulk_row
+                    next_row = bulk_row + stride
 
-            C0_vec = contact_C0[idx]
-            C0_n = wp.dot(n, C0_vec)
-            C_stab_n = C_n_raw - stab_alpha * C0_n
-            C0_t_vec = C0_vec - n * C0_n
+        while row < count:
+            idx = row
+            row = next_row
+            next_row += wp.min(stride, count - next_row)
 
-            # Bypass C0 stabilization on separation so normal support releases fully.
-            if C_n_raw < 0.0:
-                C_stab_n = C_n_raw
+            shape_id_0 = rigid_contact_shape0[idx]
+            shape_id_1 = rigid_contact_shape1[idx]
+            if shape_id_0 < 0 or shape_id_1 < 0:
+                continue
+            body_id_0 = shape_body[shape_id_0]
+            body_id_1 = shape_body[shape_id_1]
 
-            rel_disp = (a0_world - a0_prev) - (a1_world - a1_prev)
-            if rigid_contact_surface_velocity:
-                rel_disp -= rigid_contact_surface_velocity[idx] * dt
-            tangential_disp = rel_disp - n * wp.dot(n, rel_disp)
-            tangent_residual = tangential_disp + (1.0 - stab_alpha) * C0_t_vec
+            if body_id_0 < 0 and body_id_1 < 0:
+                continue
 
-            if contact_compliant_alm == 1:
-                contact_lambda[idx] = _compliant_contact_dual_step(
-                    lam_vec,
-                    n,
-                    C_stab_n,
-                    tangent_residual,
-                    material_k,
-                    mu,
-                    rho_n,
-                    contact_tangent_rho[idx],
+            cp0_local = rigid_contact_point0[idx]
+            cp1_local = rigid_contact_point1[idx]
+            anchor0_local = cp0_local + rigid_contact_offset0[idx]
+            anchor1_local = cp1_local + rigid_contact_offset1[idx]
+
+            if body_id_0 >= 0:
+                p0_world = wp.transform_point(body_q[body_id_0], cp0_local)
+                a0_world = wp.transform_point(body_q[body_id_0], anchor0_local)
+                a0_prev = wp.transform_point(body_q_prev[body_id_0], anchor0_local)
+            else:
+                p0_world = cp0_local
+                a0_world = anchor0_local
+                a0_prev = anchor0_local
+
+            if body_id_1 >= 0:
+                p1_world = wp.transform_point(body_q[body_id_1], cp1_local)
+                a1_world = wp.transform_point(body_q[body_id_1], anchor1_local)
+                a1_prev = wp.transform_point(body_q_prev[body_id_1], anchor1_local)
+            else:
+                p1_world = cp1_local
+                a1_world = anchor1_local
+                a1_prev = anchor1_local
+
+            n = rigid_contact_normal[idx]
+            C_n_raw = -contact_surface_separation(
+                p0_world, p1_world, n, rigid_contact_margin0[idx], rigid_contact_margin1[idx]
+            )
+
+            if legacy_hard_contacts == 1 or contact_compliant_alm == 1:
+                if contact_compliant_alm == 1:
+                    rho_n = contact_normal_rho[idx]
+                else:
+                    rho_n = contact_penalty_k[idx]
+                material_k = contact_material_ke[idx]
+                lam_vec = contact_lambda[idx]
+                mu = contact_material_mu[idx]
+
+                C0_vec = contact_C0[idx]
+                C0_n = wp.dot(n, C0_vec)
+                C_stab_n = C_n_raw - stab_alpha * C0_n
+                C0_t_vec = C0_vec - n * C0_n
+
+                # Bypass C0 stabilization on separation so normal support releases fully.
+                if C_n_raw < 0.0:
+                    C_stab_n = C_n_raw
+
+                rel_disp = (a0_world - a0_prev) - (a1_world - a1_prev)
+                if rigid_contact_surface_velocity:
+                    rel_disp -= rigid_contact_surface_velocity[idx] * dt
+                tangential_disp = rel_disp - n * wp.dot(n, rel_disp)
+                tangent_residual = tangential_disp + (1.0 - stab_alpha) * C0_t_vec
+
+                if contact_compliant_alm == 1:
+                    contact_lambda[idx] = _compliant_contact_dual_step(
+                        lam_vec,
+                        n,
+                        C_stab_n,
+                        tangent_residual,
+                        material_k,
+                        mu,
+                        rho_n,
+                        contact_tangent_rho[idx],
+                    )
+                else:
+                    lam_n_old = wp.dot(lam_vec, n)
+                    lam_t_old = lam_vec - n * lam_n_old
+                    lam_n_new = wp.max(lam_n_old + rho_n * C_stab_n, 0.0)
+                    lam_t_new = lam_t_old + rho_n * tangent_residual
+                    cone_limit = mu * lam_n_new
+                    lam_t_new = _project_coulomb_tangent(lam_t_new, wp.length(lam_t_new), cone_limit)
+                    contact_lambda[idx] = n * lam_n_new + lam_t_new
+
+            if contact_compliant_alm == 0 and C_n_raw > 0.0:
+                contact_penalty_k[idx] = _ramp_penalty_k(
+                    contact_penalty_k[idx], contact_material_ke[idx], beta, C_n_raw
                 )
-            else:
-                lam_n_old = wp.dot(lam_vec, n)
-                lam_t_old = lam_vec - n * lam_n_old
-                lam_n_new = wp.max(lam_n_old + rho_n * C_stab_n, 0.0)
-                lam_t_new = lam_t_old + rho_n * tangent_residual
-                cone_limit = mu * lam_n_new
-                lam_t_new = _project_coulomb_tangent(lam_t_new, wp.length(lam_t_new), cone_limit)
-                contact_lambda[idx] = n * lam_n_new + lam_t_new
-
-        if contact_compliant_alm == 0 and C_n_raw > 0.0:
-            contact_penalty_k[idx] = _ramp_penalty_k(contact_penalty_k[idx], contact_material_ke[idx], beta, C_n_raw)
 
     # ``module="unique"`` kernels do not inherit this file's module options.
     wp.set_module_options({"enable_backward": False}, module=update_duals_body_body_contacts.module)

@@ -1827,6 +1827,7 @@ def _rigid_contact_dual_update_computes_lambda(test, device):
                 contact_rho,
                 contact_rho,
                 0.0,
+                0,  # unbounded launch
                 penalty_k,
                 contact_lambda,
             ],
@@ -1844,6 +1845,84 @@ def _rigid_contact_dual_update_computes_lambda(test, device):
             rtol=1.0e-6,
             atol=1.0e-6,
         )
+
+
+def _rigid_contact_dual_worker_coverage(test, device):
+    """Cover the prefix, repeated worker strides, skipped contacts and inactive tail."""
+    capacity = 1151
+    live = 1047
+    with wp.ScopedDevice(device):
+        count = wp.zeros(1, dtype=int)
+        shape0 = wp.zeros(capacity, dtype=int)
+        shape1_host = np.ones(capacity, dtype=np.int32)
+        shape1_host[[32, 95, 96]] = -1  # Invalid prefix/bulk rows.
+        shape1_host[352] = 0  # Both endpoints are static.
+        shape1 = wp.array(shape1_host, dtype=int)
+        shape_body = wp.array([-1, 0], dtype=int)
+        poses = wp.array([wp.transform_identity()], dtype=wp.transform)
+        zeros = wp.zeros(capacity, dtype=wp.vec3)
+        normal = wp.full(capacity, wp.vec3(0.0, 0.0, 1.0), dtype=wp.vec3)
+        margin = wp.full(capacity, 0.05, dtype=float)
+        friction = wp.full(capacity, 0.5, dtype=float)
+        velocity = wp.full(capacity, wp.vec3(1.0, 0.0, 0.0), dtype=wp.vec3)
+        stiffness = wp.full(capacity, 10.0, dtype=float)
+        penalty = wp.clone(stiffness)
+        dual = wp.zeros(capacity, dtype=wp.vec3)
+        for active, hard, alm, surface in (
+            (0, 0, 1, None),
+            (live, 0, 1, None),
+            (capacity + 1, 0, 1, None),
+            (live, 0, 1, velocity),
+            (live, 1, 0, velocity),
+            (live, 0, 0, None),
+        ):
+            with test.subTest(active=active, hard=hard, alm=alm, moving=surface is not None):
+                count.fill_(active)
+                dual.zero_()
+                penalty.fill_(5.0)
+                wp.launch(
+                    update_duals_body_body_contacts,
+                    dim=2 * 256,
+                    inputs=[
+                        count,
+                        shape0,
+                        shape1,
+                        zeros,
+                        zeros,
+                        surface,
+                        zeros,
+                        zeros,
+                        normal,
+                        margin,
+                        margin,
+                        shape_body,
+                        poses,
+                        poses,
+                        0.01,
+                        friction,
+                        zeros,
+                        0.0,
+                        hard,
+                        alm,
+                        stiffness,
+                        stiffness,
+                        stiffness,
+                        5.0,
+                        2,
+                        penalty,
+                        dual,
+                    ],
+                    block_dim=256,
+                    device=device,
+                )
+                valid = (np.arange(capacity) < active) & (shape1_host == 1)
+                expected = np.zeros((capacity, 3), dtype=np.float32)
+                if hard or alm:
+                    expected[valid, 2] = 0.5
+                    if surface is not None:
+                        expected[valid, 0] = -0.1 if alm else -0.05
+                np.testing.assert_allclose(dual.numpy(), expected, rtol=1.0e-6, atol=0.0)
+                np.testing.assert_array_equal(penalty.numpy(), np.where(valid & (alm == 0), 5.5, 5.0))
 
 
 def _rigid_contact_reset_ownership(test, device):
@@ -6181,6 +6260,12 @@ add_function_test(
     TestSolverVBD,
     "test_rigid_contact_dual_update_computes_lambda",
     _rigid_contact_dual_update_computes_lambda,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_rigid_contact_dual_worker_coverage",
+    _rigid_contact_dual_worker_coverage,
     devices=devices,
 )
 add_function_test(
