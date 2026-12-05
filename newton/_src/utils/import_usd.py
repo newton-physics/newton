@@ -2266,19 +2266,21 @@ def parse_usd(
                 orphan_excluded_body_paths.update(body_paths)
         constraint_body_paths.update(orphan_excluded_body_paths)
 
-    if orphan_joint_groups and (deferred_articulation_data or constraint_body_paths):
+    orphan_children = set()
+    orphan_parents = set()
+    if orphan_joint_groups and (deferred_articulation_data or constraint_body_paths or parent_body != -1):
         # Add deferred bases before orphan joints interrupt a parent's contiguous range.
         # Unconnected ordinary orphan children keep their joint instead of a new base.
-        orphan_children = set()
         disabled_world_children = set()
         for index, joint_group in enumerate(orphan_joint_groups):
             if index in orphan_excluded_groups:
                 continue
             joint_desc = joint_descriptions[joint_group[0]]
             try:
-                _, child_id = resolve_joint_parent_child(joint_desc, path_body_map, get_transforms=False)
+                parent_id, child_id = resolve_joint_parent_child(joint_desc, path_body_map, get_transforms=False)
             except ValueError:
                 continue
+            orphan_parents.add(parent_id)
             orphan_children.add(child_id)
             if not joint_desc.jointEnabled and (
                 str(joint_desc.body0) in ("", "/") or str(joint_desc.body1) in ("", "/")
@@ -2312,36 +2314,42 @@ def parse_usd(
             ]
         )
 
-    for joint_group in orphan_joint_groups:
-        # All members of a merged group share these endpoints, so the first is representative.
-        joint_path = joint_group[0]
-        joint_desc = joint_descriptions[joint_path]
-        body0_path = str(joint_desc.body0)
-        body1_path = str(joint_desc.body1)
-        # World-connected joints need a reconstructed parent frame before they can be parsed.
-        is_body_to_world = body0_path in ("", "/") or body1_path in ("", "/")
-        try:
-            # Body-to-world joints (the world side may be body0 or body1) have no
-            # world-side prim to inherit a frame from, and authoring tools often
-            # write the world-side localPose relative to a USD ancestor Xform
-            # instead of in world coords. Recover the missing world-side frame from
-            # the imported child body's world pose and the joint local poses so
-            # the joint chain FK reproduces that pose. body_q already includes
-            # the incoming transform and any articulation-root override.
-            orphan_incoming_xform = incoming_world_xform
-            if is_body_to_world:
-                _, child_id, parent_tf_o, child_tf_o = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
-                    joint_desc, path_body_map, get_transforms=True
-                )
-                if child_id >= 0 and parent_tf_o is not None and child_tf_o is not None:
-                    orphan_incoming_xform = builder.body_q[child_id] * child_tf_o * wp.transform_inverse(parent_tf_o)
-            if len(joint_group) > 1:
-                parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
-            else:
-                parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
-        except ValueError as exc:
-            if verbose:
-                logger.info("Skipping joint group %s: %s", joint_group, exc)
+    def parse_orphan_joints() -> None:
+        for joint_group in orphan_joint_groups:
+            # All members of a merged group share these endpoints, so the first is representative.
+            joint_path = joint_group[0]
+            joint_desc = joint_descriptions[joint_path]
+            body0_path = str(joint_desc.body0)
+            body1_path = str(joint_desc.body1)
+            # World-connected joints need a reconstructed parent frame before they can be parsed.
+            is_body_to_world = body0_path in ("", "/") or body1_path in ("", "/")
+            try:
+                # Body-to-world joints (the world side may be body0 or body1) have no
+                # world-side prim to inherit a frame from, and authoring tools often
+                # write the world-side localPose relative to a USD ancestor Xform
+                # instead of in world coords. Recover the missing world-side frame from
+                # the imported child body's world pose and the joint local poses so
+                # the joint chain FK reproduces that pose. body_q already includes
+                # the incoming transform and any articulation-root override.
+                orphan_incoming_xform = incoming_world_xform
+                if is_body_to_world:
+                    _, child_id, parent_tf_o, child_tf_o = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
+                        joint_desc, path_body_map, get_transforms=True
+                    )
+                    if child_id >= 0 and parent_tf_o is not None and child_tf_o is not None:
+                        orphan_incoming_xform = (
+                            builder.body_q[child_id] * child_tf_o * wp.transform_inverse(parent_tf_o)
+                        )
+                if len(joint_group) > 1:
+                    parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
+                else:
+                    parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
+            except ValueError as exc:
+                if verbose:
+                    logger.info("Skipping joint group %s: %s", joint_group, exc)
+
+    if parent_body == -1:
+        parse_orphan_joints()
 
     # parse shapes attached to the rigid bodies
     # Canonicalized (sorted) USD path pairs from physics:filteredPairs. Collected from native
@@ -2641,6 +2649,14 @@ def parse_usd(
 
     # add joints to floating bodies (bodies not connected as children to any joint)
     new_bodies = list(path_body_map.values())
+    if parent_body != -1 and orphan_joint_groups:
+        # Mass from colliders is not known in the earlier deferred-base pass.
+        # Attach remaining regular roots now, before the orphan joints are added.
+        pending_bodies = orphan_children
+        if no_articulations and has_joints:
+            pending_bodies = orphan_children | orphan_parents | set(builder.joint_parent)
+        add_base_articulations([body_id for body_id in new_bodies if body_id not in pending_bodies])
+        parse_orphan_joints()
     if no_articulations and has_joints:
         # Preserve authored orphan-joint graphs while still articulating unrelated bodies (#3002).
         connected_bodies = set(builder.joint_parent) | set(builder.joint_child)
