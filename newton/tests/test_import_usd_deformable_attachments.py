@@ -1034,6 +1034,53 @@ class TestUSDDeformableAttachments(unittest.TestCase):
         builder.add_usd(_deformable_stage(), enable_self_collisions=False)
         self.assertEqual(len(builder.shape_collision_filter_pairs), 0)
 
+    def test_deferred_body_cable_uses_articulation_collision_policy(self):
+        """Apply a deferred body's root policy to its attached cable, not other articulations."""
+        from pxr import Sdf, UsdGeom, UsdPhysics
+
+        for self_collisions in (False, True):
+            stage = _deformable_stage()
+            root = UsdGeom.Xform.Define(stage, "/World/Robot")
+            UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+            root.GetPrim().CreateAttribute("newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool).Set(self_collisions)
+            plug = _add_rigid_cube(stage, "/World/Robot/Plug", (0.0, 0.0, 1.0))
+            other = _add_rigid_cube(stage, "/World/Robot/Other", (1.0, 0.0, 1.0))
+            joint = UsdPhysics.SphericalJoint.Define(stage, "/World/Robot/Joint")
+            joint.CreateBody0Rel().SetTargets([plug.GetPath()])
+            joint.CreateBody1Rel().SetTargets([other.GetPath()])
+            joint.CreateExcludeFromArticulationAttr(True)
+            joint.CreateCollisionEnabledAttr(True)
+            points = [(0.1 * index, 0.0, 1.0) for index in range(4)]
+            _add_cable_curve(stage, "/World/Cable", points)
+            _add_physics_attachment(
+                stage,
+                "/World/Attachment",
+                src0="/World/Cable",
+                src1="/World/Robot/Plug",
+                type0="point",
+                indices0=[0],
+            )
+
+            for ordered in (False, True):
+                with self.subTest(self_collisions=self_collisions, ordered=ordered):
+                    builder = newton.ModelBuilder()
+                    result = builder.add_usd(
+                        stage,
+                        enable_self_collisions=not self_collisions,
+                        bodies_follow_joint_ordering=ordered,
+                        return_deformable_results=True,
+                    )
+                    plug_shape = result["path_shape_map"]["/World/Robot/Plug"]
+                    other_shape = result["path_shape_map"]["/World/Robot/Other"]
+                    cable_bodies = result["path_cable_map"]["/World/Cable"][0]
+                    far_shape = builder.body_shapes[cable_bodies[-1]][0]
+                    self.assertEqual(
+                        tuple(sorted((plug_shape, far_shape))) in builder.shape_collision_filter_pairs,
+                        not self_collisions,
+                    )
+                    self.assertNotIn(tuple(sorted((plug_shape, other_shape))), builder.shape_collision_filter_pairs)
+                    builder.finalize(device="cpu")
+
     def test_parented_usd_articulation_uses_its_self_collision_policy(self):
         """Apply an imported articulation's collision policy when it extends a parent articulation."""
         from pxr import Gf, Sdf, UsdGeom, UsdPhysics

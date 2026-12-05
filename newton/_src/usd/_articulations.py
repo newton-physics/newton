@@ -41,8 +41,9 @@ def _parse_articulations(
     path_body_map: dict[str, int],
     processed_joints: set[str],
     excluded_articulation_joints: dict[str, wp.transform],
-    deferred_articulation_attrs: dict[str, dict[str, Any]],
+    deferred_articulation_data: dict[str, tuple[dict[str, Any], bool, int]],
     articulation_has_self_collision: dict[int, bool],
+    articulation_self_collision_order: dict[int, int],
     builder_custom_attr_articulation: list[ModelBuilder.CustomAttribute],
     incoming_world_xform: wp.transform,
     override_root_xform: bool,
@@ -73,7 +74,7 @@ def _parse_articulations(
     from pxr import Sdf, UsdPhysics
 
     parent_prim = None
-    for path, desc in articulation_entries:
+    for articulation_order, (path, desc) in enumerate(articulation_entries):
         if warn_invalid_desc(path, desc):
             continue
         articulation_path = str(path)
@@ -112,6 +113,15 @@ def _parse_articulations(
             articulation_custom_attrs = usd.get_custom_attribute_values(parent_prim, builder_custom_attr_articulation)
         if verbose and articulation_custom_attrs:
             logger.info("Extracted articulation custom attributes: %s", articulation_custom_attrs)
+        self_collisions = bool(
+            R.get_value(
+                articulation_prim,
+                prim_type=PrimType.ARTICULATION,
+                key="self_collision_enabled",
+                default=enable_self_collisions,
+                verbose=verbose,
+            )
+        )
         body_data = {}
         # OpenUSD also lists the far endpoint of excluded joints in articulatedBodies;
         # only bodies reached through a tree joint belong to this articulation.
@@ -155,8 +165,12 @@ def _parse_articulations(
             if key in ignored_body_paths:
                 continue
             if key not in tree_body_paths:
-                if articulation_custom_attrs and key in body_specs and p.HasPrefix(path):
-                    deferred_articulation_attrs[key] = articulation_custom_attrs
+                if key in body_specs and p.HasPrefix(path):
+                    deferred_articulation_data[key] = (
+                        articulation_custom_attrs,
+                        self_collisions,
+                        articulation_order,
+                    )
                 continue
 
             usd_prim = stage.GetPrimAtPath(p)
@@ -453,14 +467,6 @@ def _parse_articulations(
             articulation_ids.add(builder.joint_articulation[joint_id])
             import_attached_cables([body_labels[i]])
 
-        self_collisions = bool(
-            R.get_value(
-                articulation_prim,
-                prim_type=PrimType.ARTICULATION,
-                key="self_collision_enabled",
-                default=enable_self_collisions,
-                verbose=verbose,
-            )
-        )
         for articulation in articulation_ids:
             articulation_has_self_collision[articulation] = self_collisions
+            articulation_self_collision_order[articulation] = articulation_order

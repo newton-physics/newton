@@ -1901,7 +1901,8 @@ def parse_usd(
     # even when articulations are present in the USD.
     processed_joints: set[str] = set()
     excluded_articulation_joints: dict[str, wp.transform] = {}
-    deferred_articulation_attrs: dict[str, dict[str, Any]] = {}
+    deferred_articulation_data: dict[str, tuple[dict[str, Any], bool, int]] = {}
+    articulation_self_collision_order: dict[int, int] = {}
 
     cable_attachments_by_body: dict[str, list[_CableAttachmentCandidate]] = {}
     if _deformable_prims.cables and _deformable_prims.attachments:
@@ -2065,8 +2066,9 @@ def parse_usd(
             path_body_map=path_body_map,
             processed_joints=processed_joints,
             excluded_articulation_joints=excluded_articulation_joints,
-            deferred_articulation_attrs=deferred_articulation_attrs,
+            deferred_articulation_data=deferred_articulation_data,
             articulation_has_self_collision=articulation_has_self_collision,
+            articulation_self_collision_order=articulation_self_collision_order,
             builder_custom_attr_articulation=builder_custom_attr_articulation,
             incoming_world_xform=incoming_world_xform,
             override_root_xform=override_root_xform,
@@ -2519,61 +2521,45 @@ def parse_usd(
         bodies_to_articulate = new_bodies
 
     def add_base_articulations(body_ids: list[int]) -> None:
-        if not body_ids:
-            return
-        if parent_body != -1:
-            # When parent_body is specified, manually add joints to floating bodies with correct parent
-            joint_children = set(builder.joint_child)
-            for body_id in body_ids:
-                if body_id in joint_children:
-                    continue  # Already has a joint
-                if builder.body_mass[body_id] <= 0:
-                    continue  # Skip static bodies
-                # Compute parent_xform to preserve imported pose when attaching to parent_body
-                # When parent_body is specified, use incoming_world_xform as parent-relative offset
-                parent_xform = incoming_world_xform
-                joint_id = builder._add_base_joint(
-                    body_id,
-                    floating=floating,
-                    base_joint=base_joint,
-                    parent=parent_body,
-                    parent_xform=parent_xform,
-                )
-                # Attach to parent's articulation
-                builder._finalize_imported_articulation(
-                    joint_indices=[joint_id],
-                    parent_body=parent_body,
-                    articulation_label=None,
-                )
-                import_attached_cables([builder.body_label[body_id]])
-        else:
-            joint_children = set(builder.joint_child)
-            for body_id in body_ids:
-                if body_id in joint_children:
-                    continue
-                if builder.body_mass[body_id] <= 0:
-                    continue
+        joint_children = set(builder.joint_child)
+        for body_id in body_ids:
+            if body_id in joint_children or builder.body_mass[body_id] <= 0:
+                continue
 
-                joint_id = builder._add_base_joint(body_id, floating=floating, base_joint=base_joint)
-                body_path = builder.body_label[body_id]
-                articulation_root_path = next(
+            body_path = builder.body_label[body_id]
+            deferred_data = deferred_articulation_data.get(body_path)
+            joint_id = builder._add_base_joint(
+                body_id,
+                floating=floating,
+                base_joint=base_joint,
+                parent=parent_body,
+                # With parent_body, the incoming transform is the parent-relative offset.
+                parent_xform=incoming_world_xform if parent_body != -1 else None,
+            )
+            articulation_label = body_path
+            if parent_body == -1 and deferred_data is None:
+                articulation_label = next(
                     (
                         root
                         for root in authored_articulation_root_paths
                         if body_path == root or body_path.startswith("/" if root == "/" else f"{root}/")
                     ),
-                    None,
+                    body_path,
                 )
-                if articulation_root_path is not None:
-                    builder._finalize_imported_articulation(
-                        joint_indices=[joint_id],
-                        parent_body=parent_body,
-                        articulation_label=articulation_root_path,
-                        custom_attributes=deferred_articulation_attrs.get(body_path),
-                    )
-                else:
-                    builder.add_articulation([joint_id], label=body_path)
-                import_attached_cables([body_path])
+            builder._finalize_imported_articulation(
+                joint_indices=[joint_id],
+                parent_body=parent_body,
+                articulation_label=articulation_label,
+                custom_attributes=deferred_data[0] if deferred_data is not None else None,
+            )
+            import_attached_cables([body_path])
+            if deferred_data is not None:
+                _, self_collisions, articulation_order = deferred_data
+                articulation = builder.joint_articulation[joint_id]
+                # Multiple authored roots can extend one parent; preserve their import order.
+                if articulation_order >= articulation_self_collision_order.get(articulation, -1):
+                    articulation_has_self_collision[articulation] = self_collisions
+                    articulation_self_collision_order[articulation] = articulation_order
 
     add_base_articulations(bodies_to_articulate)
 
