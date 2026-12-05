@@ -640,6 +640,49 @@ def Xform "Root" (
                             )
 
     @requires("pxr.Usd")
+    def test_later_world_distance_joint_preserves_authored_anchor(self):
+        """Place the authored world anchor without snapping it to the child."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/Scene")
+        articulation = UsdGeom.Xform.Define(stage, "/Root")
+        UsdPhysics.ArticulationRootAPI.Apply(articulation.GetPrim())
+        for name, position in (("Left", (-1.0, 0.0, 0.0)), ("Tip", (-1.0, 0.0, 1.0)), ("Right", (1.0, 0.0, 0.0))):
+            body = UsdGeom.Xform.Define(stage, f"/Root/{name}")
+            body.AddTranslateOp().Set(Gf.Vec3d(*position))
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+        left = UsdPhysics.RevoluteJoint.Define(stage, "/Root/LeftJoint")
+        left.CreateBody1Rel().SetTargets(["/Root/Left"])
+        left.CreateLocalPos0Attr().Set(Gf.Vec3f(-1.0, 0.0, 0.0))
+        tip = UsdPhysics.RevoluteJoint.Define(stage, "/Root/TipJoint")
+        tip.CreateBody0Rel().SetTargets(["/Root/Left"])
+        tip.CreateBody1Rel().SetTargets(["/Root/Tip"])
+        tip.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 1.0))
+        distance = UsdPhysics.DistanceJoint.Define(stage, "/Root/RightJoint")
+        distance.CreateBody1Rel().SetTargets(["/Root/Right"])
+        distance.CreateMinDistanceAttr(1.0)
+        distance.CreateMaxDistanceAttr(1.0)
+
+        for offset in (wp.vec3(0.0), wp.vec3(4.0, -3.0, 2.0)):
+            for ordered in (False, True):
+                with self.subTest(offset=offset, ordered=ordered):
+                    builder = newton.ModelBuilder()
+                    result = builder.add_usd(
+                        stage, xform=wp.transform(offset, wp.quat_identity()), bodies_follow_joint_ordering=ordered
+                    )
+                    joint = result["path_joint_map"]["/Root/RightJoint"]
+                    right = result["path_body_map"]["/Root/Right"]
+                    self.assertEqual(builder.joint_parent[joint], -1)
+                    np.testing.assert_allclose(builder.joint_X_p[joint].p, offset, atol=1.0e-6)
+                    child_anchor = wp.transform_point(builder.body_q[right], builder.joint_X_c[joint].p)
+                    self.assertAlmostEqual(wp.length(child_anchor - builder.joint_X_p[joint].p), 1.0)
+
+    @requires("pxr.Usd")
     def test_later_world_joint_initial_coordinates_preserve_zero_frame(self):
         """Apply authored initial coordinates once, including on merged and reversed joints."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
