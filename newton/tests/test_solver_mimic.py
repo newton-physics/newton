@@ -437,7 +437,7 @@ def test_vbd_mimic_shared_reference(test, device):
                             model.joint_mimic_joint.assign(references)
                             solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
                         for _ in range(3):
-                            velocities = state_in.body_qd.numpy()
+                            velocities = state_in.body_qd.numpy().copy()
                             velocities[0, 2] += 0.01
                             state_in.body_qd.assign(velocities)
                             expected = (velocities[0, 2] + velocities[1, 2]) * 0.5

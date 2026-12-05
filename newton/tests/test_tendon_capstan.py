@@ -2375,7 +2375,7 @@ def test_circle_pair_tangents_match_geometry(test, device):
                             ],
                             outputs=[outputs],
                         )
-                        points = outputs.numpy()
+                        points = outputs.numpy().copy()
                         span = points[1] - points[0]
                         test.assertGreater(float(np.linalg.norm(span)), 0.0)
                         direction = span / np.linalg.norm(span)
