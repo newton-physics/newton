@@ -278,6 +278,7 @@ def intersect_rays(
     enable_global_world: bool,
     out_dist: wp.array[float] | None,
     out_shape_id: wp.array[wp.int32] | None,
+    out_face_id: wp.array[wp.int32] | None,
     out_normal: wp.array[wp.vec3] | None,
     fast_math: bool,
 ) -> None:
@@ -291,7 +292,14 @@ def intersect_rays(
         )
     if model.device.stream.is_capturing:
         raise RuntimeError("The OptiX backend does not support CUDA graph capture")
-    key = (enable_global_world, out_dist is not None, out_shape_id is not None, out_normal is not None, fast_math)
+    key = (
+        enable_global_world,
+        out_dist is not None,
+        out_shape_id is not None,
+        out_face_id is not None,
+        out_normal is not None,
+        fast_math,
+    )
     if key not in shapes.pipelines:
         shapes.pipelines[key] = _create_ray_pipeline(shapes, *key)
     wo.launch(
@@ -302,13 +310,14 @@ def intersect_rays(
             shapes.world_planes,
             shapes.shape_world_transforms,
             shapes.shape_types,
+            model.shape_type,
             model.shape_scale,
             model.shape_source_ptr,
             ray_origins,
             ray_directions,
             ray_worlds,
         ],
-        outputs=[out_dist, out_shape_id, out_normal],
+        outputs=[out_dist, out_shape_id, out_face_id, out_normal],
     )
 
 
@@ -317,6 +326,7 @@ def _create_ray_pipeline(
     enable_global_world: bool,
     write_dist: bool,
     write_shape_id: bool,
+    write_face_id: bool,
     write_normal: bool,
     fast_math: bool,
 ) -> wo.Pipeline:
@@ -346,6 +356,7 @@ def _create_ray_pipeline(
         world_planes: wp.array2d[wp.int32],
         shape_transforms: wp.array[wp.transform],
         shape_types: wp.array[wp.int32],
+        source_shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3],
         shape_source_ptr: wp.array[wp.uint64],
         ray_origins: wp.array[wp.vec3],
@@ -353,6 +364,7 @@ def _create_ray_pipeline(
         ray_worlds: wp.array[wp.int32],
         out_dist: wp.array[float],
         out_shape_id: wp.array[wp.int32],
+        out_face_id: wp.array[wp.int32],
         out_normal: wp.array[wp.vec3],
     ):
         tid = wp.tid()
@@ -360,6 +372,8 @@ def _create_ray_pipeline(
         direction = ray_directions[tid]
         distance = float(wp.static(raycast.MAXVAL))
         shape = int(-1)
+        if wp.static(write_face_id):
+            face = int(-1)
         normal = wp.vec3(0.0)
         # Planes first: a nearer hit shortens the traversals.
         if wp.static(enable_global_world) or ray_worlds[tid] < 0:
@@ -391,6 +405,12 @@ def _create_ray_pipeline(
                 if query.result and query.t < distance:
                     shape = int(query.instance_id)
                     distance = query.t
+                    if wp.static(write_face_id):
+                        kind = source_shape_types[shape]
+                        if kind == GeoType.MESH or kind == GeoType.CONVEX_MESH:
+                            face = int(query.primitive_index)
+                        else:
+                            face = -1
                     if wp.static(write_normal):
                         if shape_types[shape] == GeoType.MESH:
                             local_normal = raycast.safe_div_vec3(
@@ -411,6 +431,8 @@ def _create_ray_pipeline(
             out_dist[tid] = wp.where(shape < 0, -1.0, distance)
         if wp.static(write_shape_id):
             out_shape_id[tid] = shape
+        if wp.static(write_face_id):
+            out_face_id[tid] = face
         if wp.static(write_normal):
             out_normal[tid] = normal
 
