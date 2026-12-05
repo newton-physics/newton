@@ -1829,6 +1829,9 @@ class ModelBuilder:
         Mutually exclusive with :attr:`references`; the callback owns reference remapping.
         """
 
+        # Internal opt-in for cross-column transforms that can resolve unset rows.
+        _transform_unset_rows: bool = field(default=False, kw_only=True, repr=False)
+
         def __post_init__(self):
             """Initialize default values and validate dtype compatibility."""
             if self.references is not None and self.reference_value_transformer is not None:
@@ -3020,6 +3023,7 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
+            and existing._transform_unset_rows == incoming._transform_unset_rows
             # A declaration without notify flags is compatible with any flags.
             and (
                 existing.notify_flags is None
@@ -4837,7 +4841,11 @@ class ModelBuilder:
         has_batteries = bool(builder._battery_entries)
         # Transformers can observe actuators and batteries merged by earlier copies.
         needs_ordered_merge = (has_actuators or has_batteries) and any(
-            attr.values and attr.reference_value_transformer is not None for attr in custom_attributes.values()
+            attr.reference_value_transformer is not None
+            and (
+                attr.values or (attr._transform_unset_rows and builder._custom_frequency_counts.get(attr.frequency, 0))
+            )
+            for attr in custom_attributes.values()
         )
         if copy_count > 1 and not needs_ordered_merge:
             self._merge_builder_custom_attributes_copies(
@@ -6238,7 +6246,9 @@ class ModelBuilder:
             # Empty declarations are shared by all copies. Reference defaults on
             # frequencies with rows still need per-copy remapping.
             if not attr.values:
-                can_skip_remapping = attr.references is None
+                can_skip_remapping = attr.references is None and not (
+                    attr._transform_unset_rows and builder._custom_frequency_counts.get(attr.frequency, 0)
+                )
                 if not can_skip_remapping:
                     has_empty_custom_frequency = (
                         isinstance(attr.frequency, str) and builder._custom_frequency_counts.get(attr.frequency, 0) == 0
@@ -6636,8 +6646,11 @@ class ModelBuilder:
                     row_indices = list(source_values.keys())
                     row_values = list(source_values.values())
                 else:
-                    row_indices = range(len(source_values))
                     row_values = list(source_values)
+                    if attr._transform_unset_rows:
+                        count = builder._custom_frequency_counts.get(freq_key, 0)
+                        row_values.extend([None] * max(0, count - len(row_values)))
+                    row_indices = range(len(row_values))
                 transformed = attr.reference_value_transformer(
                     row_values,
                     {

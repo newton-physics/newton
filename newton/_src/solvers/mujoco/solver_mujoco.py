@@ -2881,6 +2881,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=wp.vec2i(-1, -1),
                 namespace="mujoco",
                 reference_value_transformer=_remap_actuator_trnid,
+                _transform_unset_rows=True,
                 usd_attribute_name="*",
                 usd_value_transformer=resolve_actuator_transmission_ids,
             )
@@ -2960,6 +2961,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=int(SolverMuJoCo.TrnType.JOINT),
                 namespace="mujoco",
                 reference_value_transformer=_remap_actuator_trntype,
+                _transform_unset_rows=True,
                 mjcf_attribute_name="trntype",
                 mjcf_value_transformer=parse_trntype,
                 usd_attribute_name="*",
