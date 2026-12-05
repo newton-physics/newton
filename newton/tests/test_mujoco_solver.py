@@ -4439,6 +4439,257 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
 
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
+    def test_connect_standalone_root_reference_anchors(self):
+        """Keep CONNECT anchors and root geometry aligned after per-world frame edits."""
+        for movable, use_mujoco_cpu in itertools.product((False, True), repeat=2):
+            with self.subTest(movable=movable, use_mujoco_cpu=use_mujoco_cpu):
+                template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                SolverMuJoCo.register_custom_attributes(template)
+                root_pose = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_rpy(0.0, 0.0, 0.5 if movable else 0.0))
+                root = template.add_link(xform=root_pose, mass=1.0, inertia=wp.mat33(np.eye(3)))
+                template.add_shape_box(
+                    root, hx=0.1, hy=0.1, hz=0.1, xform=wp.transform((0.2, 0.0, 0.0), wp.quat_identity())
+                )
+                initial_x = 1.0 if movable else 0.0
+                parent_pose = wp.transform((initial_x, 0.0, 0.0), wp.quat_identity())
+                if movable:
+                    joint = template.add_joint_revolute(-1, root, axis=(0, 0, 1), parent_xform=parent_pose)
+                    template.joint_q[template.joint_q_start[joint]] = 0.5
+                else:
+                    template.add_joint_fixed(-1, root, parent_xform=parent_pose)
+                other = template.add_link(
+                    xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3))
+                )
+                template.add_articulation([template.add_joint_free(child=other)])
+                _add_equality_constraint(
+                    template,
+                    constraint_type=SolverMuJoCo.EqType.CONNECT,
+                    body1=root,
+                    body2=other,
+                    anchor=wp.vec3(0.5, 0.0, 0.0),
+                )
+
+                world_count = 1 if use_mujoco_cpu else 3
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.replicate(template, world_count)
+                model = builder.finalize(device="cpu")
+                joint_type = JointType.REVOLUTE if movable else JointType.FIXED
+                roots = np.flatnonzero(model.joint_type.numpy() == int(joint_type))
+                parent_frames = model.joint_X_p.numpy()
+                for world, joint in enumerate(roots):
+                    parent_frames[joint, 0] += 0.25 * world
+                model.joint_X_p.assign(parent_frames)
+
+                with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone"):
+                    solver = SolverMuJoCo(
+                        model, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu, kinematic_switchable_roots=False
+                    )
+                state_in, state_out = model.state(), model.state()
+                body_map = solver.mjc_body_to_newton.numpy()
+                mj_root = int(np.flatnonzero(body_map[0] == root)[0])
+                mj_other = int(np.flatnonzero(body_map[0] == other)[0])
+                mj_geom = int(np.flatnonzero(solver.mj_model.geom_bodyid == mj_root)[0])
+                eq_map = solver.mjc_eq_to_newton_eq.numpy()
+                eq_data = solver.mjw_model.eq_data.numpy()
+                body_pos = solver.mjw_model.body_pos.numpy()
+                for world in range(world_count):
+                    eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                    x = initial_x + 0.25 * world
+                    np.testing.assert_allclose(body_pos[world, mj_root], [x, 0.0, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(eq_data[world, eq, 3:6], [x - 1.5, 0.0, 0.0], atol=1.0e-6)
+
+                # Edit both frames, including a rotation, differently in each world.
+                child_frames = model.joint_X_c.numpy()
+                s = math.sqrt(0.5)
+                for world, joint in enumerate(roots):
+                    parent_frames[joint] = [1.0 + 0.25 * world, 0.0, 0.0, 0.0, 0.0, s, s]
+                    child_frames[joint] = [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+                model.joint_X_p.assign(parent_frames)
+                model.joint_X_c.assign(child_frames)
+                solver._notify_ref_body_q.zero_()
+                solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+
+                if use_mujoco_cpu:
+                    solver.mj_data.qpos[:] = solver.mj_model.qpos0
+                    solver._mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                    xpos = solver.mj_data.xpos[None]
+                    geom_xpos = solver.mj_data.geom_xpos[None]
+                    np.testing.assert_allclose(solver.mj_model.body_pos[mj_root], [1.0, -0.25, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(solver.mj_model.body_quat[mj_root], [s, 0.0, 0.0, s], atol=1.0e-6)
+                else:
+                    wp.copy(solver.mjw_data.qpos, solver.mjw_model.qpos0)
+                    solver._mujoco_warp.kinematics(solver.mjw_model, solver.mjw_data)
+                    xpos = solver.mjw_data.xpos.numpy()
+                    geom_xpos = solver.mjw_data.geom_xpos.numpy()
+
+                eq_data = solver.mjw_model.eq_data.numpy()
+                for world in range(world_count):
+                    eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                    x = 1.0 + 0.25 * world
+                    np.testing.assert_allclose(xpos[world, mj_root], [x, -0.25, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(xpos[world, mj_other], [2.0, 0.0, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(geom_xpos[world, mj_geom], [x, -0.05, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(eq_data[world, eq, 3:6], [x - 2.0, 0.25, 0.0], atol=1.0e-6)
+                    np.testing.assert_allclose(
+                        xpos[world, mj_root] + [0.0, 0.5, 0.0],
+                        xpos[world, mj_other] + eq_data[world, eq, 3:6],
+                        atol=1.0e-6,
+                    )
+
+                if movable:
+                    # Keep the hinge at its reference angle when stepping, so an
+                    # unpublished frame cannot create a spurious CONNECT force.
+                    state_q = state_in.joint_q.numpy()
+                    state_q[model.joint_q_start.numpy()[roots]] = 0.0
+                    state_in.joint_q.assign(state_q)
+                    published_eq = eq_data.copy()
+                    published_pos = body_pos.copy()
+                    published_quat = solver.mjw_model.body_quat.numpy().copy()
+                    parent_frames[roots, 0] += 3.0
+                    parent_frames[roots, 3:7] = [0.0, 0.0, 0.0, 1.0]
+                    child_frames[roots, 1] += 0.75
+                    model.joint_X_p.assign(parent_frames)
+                    model.joint_X_c.assign(child_frames)
+
+                    dofs = model.joint_qd_start.numpy()[roots]
+                    dof_ref = model.mujoco.dof_ref.numpy()
+                    dof_ref[dofs] = 0.2 + 0.1 * np.arange(world_count)
+                    model.mujoco.dof_ref.assign(dof_ref)
+                    armature = model.joint_armature.numpy()
+                    armature[dofs] = 0.5 + 0.1 * np.arange(world_count)
+                    model.joint_armature.assign(armature)
+                    mj_q = int(solver.mj_q_start.numpy()[roots[0]])
+                    mj_dof = int(solver.mj_qd_start.numpy()[roots[0]])
+                    published_armature = solver.mjw_model.dof_armature.numpy().copy()
+                    for flags in (ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES, ModelFlags.JOINT_DOF_PROPERTIES):
+                        with self.subTest(staged_notification=flags):
+                            solver.notify_model_changed(flags)
+                            native = solver.mj_model if use_mujoco_cpu else solver.mjw_model
+                            native_eq = native.eq_data[None] if use_mujoco_cpu else native.eq_data.numpy()
+                            native_pos = native.body_pos[None] if use_mujoco_cpu else native.body_pos.numpy()
+                            native_quat = native.body_quat[None] if use_mujoco_cpu else native.body_quat.numpy()
+                            qpos0 = native.qpos0[None] if use_mujoco_cpu else native.qpos0.numpy()
+                            np.testing.assert_allclose(native_eq[:, :, :6], published_eq[:, :, :6], atol=1e-6)
+                            np.testing.assert_allclose(native_pos[:, mj_root], published_pos[:, mj_root], atol=1e-6)
+                            np.testing.assert_allclose(native_quat[:, mj_root], published_quat[:, mj_root], atol=1e-6)
+                            np.testing.assert_allclose(qpos0[:, mj_q], dof_ref[dofs], atol=1e-6)
+                            native_armature = (
+                                native.dof_armature[None] if use_mujoco_cpu else native.dof_armature.numpy()
+                            )
+                            expected_armature = (
+                                armature[dofs]
+                                if flags == ModelFlags.JOINT_DOF_PROPERTIES
+                                else published_armature[:, mj_dof]
+                            )
+                            np.testing.assert_allclose(native_armature[:, mj_dof], expected_armature, atol=1e-6)
+                            solver.step(state_in, state_out, model.control(), None, 0.001)
+                            np.testing.assert_allclose(state_out.joint_qd.numpy(), 0.0, atol=1e-6)
+
+                    # Publishing the staged frames updates both the native root
+                    # and the matching CONNECT anchor, without adding a force.
+                    solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+                    native = solver.mj_model if use_mujoco_cpu else solver.mjw_model
+                    native_eq = native.eq_data[None] if use_mujoco_cpu else native.eq_data.numpy()
+                    native_pos = native.body_pos[None] if use_mujoco_cpu else native.body_pos.numpy()
+                    native_quat = native.body_quat[None] if use_mujoco_cpu else native.body_quat.numpy()
+                    for world in range(world_count):
+                        eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                        np.testing.assert_allclose(native_pos[world, mj_root], [3.75 + 0.25 * world, -0.75, 0.0])
+                        np.testing.assert_allclose(native_quat[world, mj_root], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
+                        np.testing.assert_allclose(
+                            native_eq[world, eq, 3:6], [2.25 + 0.25 * world, -0.75, 0.0], atol=1e-6
+                        )
+                    solver.step(state_in, state_out, model.control(), None, 0.001)
+                    np.testing.assert_allclose(state_out.joint_qd.numpy(), 0.0, atol=1e-6)
+
+                    # Combined notifications publish the new frame; a later
+                    # reference-only notification must retain that latest version.
+                    parent_frames[roots, 0] += 0.5
+                    model.joint_X_p.assign(parent_frames)
+                    solver.notify_model_changed(
+                        ModelFlags.JOINT_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
+                    )
+                    native_eq = native.eq_data[None] if use_mujoco_cpu else native.eq_data.numpy()
+                    for world in range(world_count):
+                        eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                        np.testing.assert_allclose(
+                            native_eq[world, eq, 3:6], [2.75 + 0.25 * world, -0.75, 0.0], atol=1e-6
+                        )
+                    published_eq = native_eq.copy()
+                    parent_frames[roots, 0] += 1.0
+                    model.joint_X_p.assign(parent_frames)
+                    solver.notify_model_changed(ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES)
+                    native_eq = native.eq_data[None] if use_mujoco_cpu else native.eq_data.numpy()
+                    np.testing.assert_allclose(native_eq[:, :, :6], published_eq[:, :, :6], atol=1e-6)
+                    solver.step(state_in, state_out, model.control(), None, 0.001)
+                    np.testing.assert_allclose(state_out.joint_qd.numpy(), 0.0, atol=1e-6)
+
+                if not movable:
+                    joint_child = model.joint_child.numpy()
+                    output_velocity = state_out.body_qd.numpy()
+                    output_velocity[joint_child[roots]] = 7.0
+                    state_out.body_qd.assign(output_velocity)
+                    solver.step(state_in, state_out, model.control(), None, 0.001)
+                    body_q = state_out.body_q.numpy().copy()
+                    body_qd = state_out.body_qd.numpy()
+                    native_data = solver.mj_data if use_mujoco_cpu else solver.mjw_data
+                    xpos = native_data.xpos[None] if use_mujoco_cpu else native_data.xpos.numpy()
+                    geom_xpos = native_data.geom_xpos[None] if use_mujoco_cpu else native_data.geom_xpos.numpy()
+                    xquat = native_data.xquat[None] if use_mujoco_cpu else native_data.xquat.numpy()
+                    native_eq = solver.mj_model.eq_data[None] if use_mujoco_cpu else eq_data
+                    for world, joint in enumerate(roots):
+                        x = 1.0 + 0.25 * world
+                        newton_root = joint_child[joint]
+                        np.testing.assert_allclose(body_q[newton_root], [x, -0.25, 0.0, 0.0, 0.0, s, s], atol=1.0e-6)
+                        np.testing.assert_allclose(body_qd[newton_root], 0.0, atol=1.0e-6)
+                        np.testing.assert_allclose(xpos[world, mj_root], body_q[newton_root, :3], atol=1.0e-6)
+                        np.testing.assert_allclose(
+                            xquat[world, mj_root], body_q[newton_root, [6, 3, 4, 5]], atol=1.0e-6
+                        )
+                        np.testing.assert_allclose(body_qd[body_map[world, mj_other], :2], 0.0, atol=1.0e-6)
+                        np.testing.assert_allclose(geom_xpos[world, mj_geom], [x, -0.05, 0.0], atol=1.0e-6)
+                        eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                        np.testing.assert_allclose(
+                            xpos[world, mj_root] + [0.0, 0.5, 0.0],
+                            xpos[world, mj_other] + native_eq[world, eq, 3:6],
+                            atol=1.0e-6,
+                        )
+
+                    # Reference-only and broad DOF notifications must use the published root,
+                    # even when both translations and the parent rotation are staged.
+                    parent_frames[roots, 0] += 3.0
+                    parent_frames[roots, 3:7] = [0.0, 0.0, 0.0, 1.0]
+                    child_frames[roots, 1] += 0.75
+                    model.joint_X_p.assign(parent_frames)
+                    model.joint_X_c.assign(child_frames)
+                    published_eq = eq_data.copy()
+                    for flags in (ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES, ModelFlags.JOINT_DOF_PROPERTIES):
+                        solver.notify_model_changed(flags)
+                        native_eq = (
+                            solver.mj_model.eq_data[None] if use_mujoco_cpu else solver.mjw_model.eq_data.numpy()
+                        )
+                        np.testing.assert_allclose(native_eq[:, :, :6], published_eq[:, :, :6], atol=1.0e-6)
+                    solver.step(state_out, state_in, model.control(), None, 0.001)
+                    staged_body_q = state_in.body_q.numpy()
+                    for joint in roots:
+                        np.testing.assert_allclose(staged_body_q[joint_child[joint]], body_q[joint_child[joint]])
+
+                    # Publishing the frames must then move both the root and its CONNECT anchor.
+                    solver.notify_model_changed(ModelFlags.JOINT_PROPERTIES)
+                    solver.step(state_in, state_out, model.control(), None, 0.001)
+                    moved_body_q = state_out.body_q.numpy()
+                    native_eq = solver.mj_model.eq_data[None] if use_mujoco_cpu else solver.mjw_model.eq_data.numpy()
+                    moved_body_qd = state_out.body_qd.numpy()
+                    for world, joint in enumerate(roots):
+                        expected_pose = [3.75 + 0.25 * world, -0.75, 0.0, 0.0, 0.0, 0.0, 1.0]
+                        np.testing.assert_allclose(moved_body_q[joint_child[joint]], expected_pose, atol=1.0e-6)
+                        eq = int(np.flatnonzero(eq_map[world] >= 0)[0])
+                        np.testing.assert_allclose(
+                            native_eq[world, eq, 3:6], [2.25 + 0.25 * world, -0.75, 0.0], atol=1.0e-6
+                        )
+                        np.testing.assert_allclose(moved_body_qd[body_map[world, mj_other]], 0.0, atol=1e-6)
+
     def test_connect_anchor_precision_far_from_origin(self):
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
@@ -14033,6 +14284,63 @@ class TestMuJoCoSolverInvweightScaledSolref(unittest.TestCase):
                 expected_range = np.broadcast_to([-0.5, 0.5], initial_range.shape)
                 np.testing.assert_allclose(runtime_parameter("tendon_range"), expected_range)
                 self.assertFalse(np.array_equal(runtime_parameter("tendon_solref_lim"), initial_solref))
+
+    @requires(*MUJOCO_MODULES)
+    def test_constant_refresh_publishes_pending_tendon_limits(self):
+        """Publish pending tendon modes, gains, solrefs, and ranges on constant refresh."""
+        flags_to_test = (
+            ModelFlags.BODY_INERTIAL_PROPERTIES,
+            ModelFlags.JOINT_DOF_PROPERTIES,
+            ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES,
+            ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES,
+            ModelFlags.ACTUATOR_PROPERTIES,
+        )
+        modes = (SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_RAW, SOLREF_MODE_MJCF_DEFAULT)
+        with wp.ScopedDevice("cpu"):
+            for use_cpu in (True, False):
+                worlds = 1 if use_cpu else 2
+                model = self._build_tendon_limit_model(worlds=worlds)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_cpu, disable_contacts=True)
+                attrs = model.mujoco
+
+                def runtime(name, solver=solver):
+                    if solver.use_mujoco_cpu:
+                        return getattr(solver.mj_model, name)[None].copy()
+                    return getattr(solver.mjw_model, name).numpy().copy()
+
+                for index, (flags, mode) in enumerate(itertools.product(flags_to_test, modes), start=1):
+                    with self.subTest(use_cpu=use_cpu, flags=flags, mode=mode):
+                        ranges = np.array([[-0.2 * index, 0.3 * index + world] for world in range(worlds)])
+                        raw = np.array([[-100.0 - index - world, -20.0 - world] for world in range(worlds)])
+                        ke = np.array([100.0 + index + world for world in range(worlds)])
+                        kd = np.array([20.0 + world for world in range(worlds)])
+                        attrs.tendon_range.assign(ranges)
+                        attrs.tendon_solref_limit.assign(raw)
+                        attrs.tendon_limit_ke.assign(ke)
+                        attrs.tendon_limit_kd.assign(kd)
+                        attrs.tendon_solref_limit_mode.fill_(mode)
+                        if flags == ModelFlags.BODY_INERTIAL_PROPERTIES:
+                            old_range = runtime("tendon_range")
+                            old_solref = runtime("tendon_solref_lim")
+                            solver.notify_model_changed(ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                            np.testing.assert_array_equal(runtime("tendon_range"), old_range)
+                            np.testing.assert_array_equal(runtime("tendon_solref_lim"), old_solref)
+                        solver.notify_model_changed(flags)
+
+                        np.testing.assert_allclose(runtime("tendon_range")[:, 0], ranges)
+                        solref = runtime("tendon_solref_lim")[:, 0]
+                        invweight = runtime("tendon_invweight0")[:, 0]
+                        dmax = runtime("tendon_solimp_lim")[:, 0, 1]
+                        for world in range(worlds):
+                            if mode == SOLREF_MODE_FORCE_SPACE:
+                                expected = _expected_positive_limit_solref(
+                                    ke[world], kd[world], invweight[world] * (1.0 - dmax[world])
+                                )
+                            elif mode == SOLREF_MODE_RAW:
+                                expected = raw[world]
+                            else:
+                                expected = DEFAULT_LIMIT_SOLREF
+                            np.testing.assert_allclose(solref[world], expected, rtol=1.0e-5)
 
     @requires(*MUJOCO_MODULES)
     def test_tendon_limit_force_gains_select_worlds(self):

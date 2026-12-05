@@ -34,6 +34,51 @@ from .constants import (
 from .enums import EqType, _JointType
 
 
+@wp.kernel
+def capture_standalone_root_frames(
+    roots: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    root_X_p: wp.array[wp.transform],
+    root_X_c: wp.array[wp.transform],
+):
+    """Save the published joint frames for standalone reference-pose FK."""
+    slot = wp.tid()
+    joint = roots[slot]
+    root_X_p[slot] = joint_X_p[joint]
+    root_X_c[slot] = joint_X_c[joint]
+
+
+@wp.kernel
+def eval_standalone_root_ref_poses(
+    roots: wp.array[int],
+    joint_type: wp.array[int],
+    joint_child: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_axis: wp.array[wp.vec3],
+    root_X_p: wp.array[wp.transform],
+    root_X_c: wp.array[wp.transform],
+    ref_q: wp.array[float],
+    ref_qd: wp.array[float],
+    body_q: wp.array[wp.transform],
+):
+    slot = wp.tid()
+    joint = roots[slot]
+    motion, _velocity = eval_joint_motion(
+        joint_type[joint],
+        joint_q_start[joint],
+        joint_qd_start[joint],
+        joint_dof_dim[joint, 0],
+        joint_dof_dim[joint, 1],
+        ref_q,
+        ref_qd,
+        joint_axis,
+    )
+    body_q[joint_child[joint]] = root_X_p[slot] * motion * wp.transform_inverse(root_X_c[slot])
+
+
 def _import_contact_force_fn():
     from mujoco_warp._src.support import contact_force_fn
 
@@ -2574,6 +2619,51 @@ def update_joint_transforms_kernel(
 
 
 @wp.kernel
+def update_standalone_fixed_root_transforms_kernel(
+    root_joints: wp.array2d[int],
+    root_bodies: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    xpos: wp.array2d[wp.vec3],
+    xquat: wp.array2d[wp.quat],
+):
+    """Publish world-fixed root frames to the MuJoCo model and live body poses."""
+    world, root = wp.tid()
+    joint = root_joints[world, root]
+    body = root_bodies[root]
+    tf = joint_X_p[joint] * wp.transform_inverse(joint_X_c[joint])
+    quat = quat_xyzw_to_wxyz(tf.q)
+    body_pos[world, body] = tf.p
+    body_quat[world, body] = quat
+    xpos[world, body] = tf.p
+    xquat[world, body] = quat
+
+
+@wp.kernel
+def export_standalone_fixed_root_state_kernel(
+    root_joints: wp.array2d[int],
+    root_bodies: wp.array[int],
+    joint_child: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+):
+    """Export published static root poses, which articulation FK does not visit."""
+    world, root = wp.tid()
+    joint = root_joints[world, root]
+    # Global roots appear in every MuJoCo world but have one Newton state row.
+    if world > 0 and joint == root_joints[0, root]:
+        return
+    mj_body = root_bodies[root]
+    body = joint_child[joint]
+    body_q[body] = wp.transform(body_pos[world, mj_body], quat_wxyz_to_xyzw(body_quat[world, mj_body]))
+    body_qd[body] = wp.spatial_vector()
+
+
+@wp.kernel
 def update_model_properties_kernel(
     # Newton model properties
     gravity_src: wp.array[wp.vec3],
@@ -3060,6 +3150,8 @@ def update_tendon_limit_gains_kernel(
     solimp: wp.array2d[vec5],
     solref: wp.array2d[wp.vec2],
     tendon_range: wp.array2d[wp.vec2],
+    readback_ke: wp.array[float],
+    readback_kd: wp.array[float],
 ):
     """Convert tendon force gains after MuJoCo recomputes inverse inertia."""
     world, tendon = wp.tid()
@@ -3086,8 +3178,16 @@ def update_tendon_limit_gains_kernel(
             stiffness = 1.0 / (raw[0] * raw[0] * raw[1] * raw[1])
             damping = 2.0 / raw[0]
         if factor > 0.0:
-            limit_ke[source] = stiffness / factor
-            limit_kd[source] = damping / factor
+            ke = stiffness / factor
+            kd = damping / factor
+            # Advance each baseline only when its readback was not staged.
+            # Otherwise a derived value equal to the edit can hide it on the next refresh.
+            if readback_ke[source] == limit_ke[source]:
+                readback_ke[source] = ke
+                limit_ke[source] = ke
+            if readback_kd[source] == limit_kd[source]:
+                readback_kd[source] = kd
+                limit_kd[source] = kd
         return
     ke = limit_ke[source]
     if ke == 0.0:

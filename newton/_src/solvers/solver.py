@@ -1362,8 +1362,10 @@ class SolverBase:
         except for documented backend dependencies. In MuJoCo, notifications
         that recompute constants also republish the current tendon limit
         modes, gains, raw solref values, and ranges, even without
-        ``TENDON_PROPERTIES``. Force-only joint notifications leave these
-        tendon parameters unchanged.
+        ``TENDON_PROPERTIES``. The exception is a refresh required only by
+        ``JOINT_PROPERTIES`` for a standalone static root and site-dependent
+        constants; it preserves pending tendon edits. Force-only joint
+        notifications also leave these tendon parameters unchanged.
         Valid flags are:
 
         * ``ModelFlags.JOINT_PROPERTIES``: Joint transforms, axes, or coordinates

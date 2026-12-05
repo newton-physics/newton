@@ -11,6 +11,7 @@ import warp as wp
 
 import newton
 from newton import GeoType
+from newton._src.solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_RAW
 from newton.solvers import SolverMuJoCo, mujoco
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
@@ -74,6 +75,254 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                     actual = getattr(solver.mj_model if cpu else solver.mjw_model, field)
                     fresh = getattr(reference.mj_model if cpu else reference.mjw_model, field)
                     np.testing.assert_allclose(actual if cpu else actual.numpy(), fresh if cpu else fresh.numpy())
+
+    def test_fixed_root_edit_refreshes_tendon_constants(self):
+        """Move a tendon site by editing its standalone fixed root, then step with updated gains."""
+        for cpu in (True, False):
+            with self.subTest(cpu=cpu):
+                template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                root_pose = wp.transform((0.0, 1.0, 0.0), wp.quat_identity())
+                root = template.add_link(xform=root_pose, mass=0.0)
+                template.add_joint_fixed(-1, root, parent_xform=root_pose)
+                fixed = template.add_site(root)
+                body = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                joint = template.add_joint_revolute(-1, body, axis=newton.Axis.Z)
+                template.add_articulation([joint])
+                moving = template.add_site(body, xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()))
+                mujoco.add_tendon_spatial(
+                    template,
+                    [mujoco.TendonWrapSite(fixed), mujoco.TendonWrapSite(moving)],
+                    limited=True,
+                    limit_range=(0.0, 1.5),
+                )
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.replicate(template, 1 if cpu else 2)
+                model = builder.finalize(device="cpu")
+                model.mujoco.tendon_limit_ke.fill_(100.0)
+                model.mujoco.tendon_limit_kd.fill_(20.0)
+                model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+
+                def make_solver(model=model, cpu=cpu):
+                    with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone"):
+                        return SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+
+                def parameter(solver, name, cpu=cpu):
+                    if cpu:
+                        return getattr(solver.mj_model, name)[None].copy()
+                    return getattr(solver.mjw_model, name).numpy().copy()
+
+                solver = make_solver()
+                before = parameter(solver, "tendon_invweight0")
+                frames = model.joint_X_p.numpy()
+                roots = np.flatnonzero(model.joint_type.numpy() == int(newton.JointType.FIXED))
+                for world, root_joint in enumerate(roots):
+                    frames[root_joint, 1] = 2.0 + 0.5 * world
+                model.joint_X_p.assign(frames)
+                reference = make_solver()
+                # Tendon edits remain staged while JOINT_PROPERTIES refreshes the old gains.
+                model.mujoco.tendon_limit_ke.fill_(300.0)
+                model.mujoco.tendon_limit_kd.fill_(15.0)
+                model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_RAW)
+                model.mujoco.tendon_solref_limit.fill_(wp.vec2(-150.0, -30.0))
+                model.mujoco.tendon_range.fill_(wp.vec2(0.0, 1.25))
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+
+                output, expected = model.state(), model.state()
+                solver.step(model.state(), output, model.control(), None, 0.001)
+                reference.step(model.state(), expected, model.control(), None, 0.001)
+                self.assertTrue(np.all(np.abs(parameter(reference, "tendon_invweight0") - before) > 0.01))
+                for field in ("tendon_length0", "tendon_invweight0", "tendon_solref_lim"):
+                    np.testing.assert_allclose(
+                        parameter(solver, field), parameter(reference, field), rtol=1e-5, atol=1e-7
+                    )
+                self.assertTrue(np.all(np.abs(expected.joint_qd.numpy()) > 1e-5))
+                np.testing.assert_allclose(output.joint_qd.numpy(), expected.joint_qd.numpy(), rtol=1e-5, atol=1e-7)
+                np.testing.assert_allclose(output.body_q.numpy(), expected.body_q.numpy(), rtol=1e-5, atol=1e-7)
+                for field in ("site_xpos", "ten_length"):
+                    actual = getattr(solver.mj_data if cpu else solver.mjw_data, field)
+                    fresh = getattr(reference.mj_data if cpu else reference.mjw_data, field)
+                    np.testing.assert_allclose(
+                        actual if cpu else actual.numpy(), fresh if cpu else fresh.numpy(), atol=1e-6
+                    )
+                np.testing.assert_allclose(model.mujoco.tendon_limit_ke.numpy(), 300.0)
+                np.testing.assert_allclose(model.mujoco.tendon_limit_kd.numpy(), 15.0)
+                solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+                np.testing.assert_allclose(parameter(solver, "tendon_solref_lim"), [[[-150.0, -30.0]]] * len(roots))
+                np.testing.assert_allclose(parameter(solver, "tendon_range"), [[[0.0, 1.25]]] * len(roots))
+
+                # Raw-mode readback follows the new reference inertia when no edit is pending.
+                invweight = parameter(solver, "tendon_invweight0").reshape(-1)
+                gains = model.mujoco.tendon_limit_ke.numpy().copy()
+                frames[roots, 1] += 0.25
+                model.joint_X_p.assign(frames)
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                updated_invweight = parameter(solver, "tendon_invweight0").reshape(-1)
+                np.testing.assert_allclose(
+                    model.mujoco.tendon_limit_ke.numpy() * updated_invweight, gains * invweight, rtol=1e-5
+                )
+
+                # Raw-mode readback updates must not overwrite gains staged for a later force-mode edit.
+                invweight = parameter(solver, "tendon_invweight0")
+                model.mujoco.tendon_limit_ke.fill_(300.0)
+                model.mujoco.tendon_limit_kd.fill_(15.0)
+                frames[roots, 1] += 0.5
+                model.joint_X_p.assign(frames)
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                solver.step(model.state(), output, model.control(), None, 0.001)
+                self.assertTrue(np.all(np.abs(parameter(solver, "tendon_invweight0") - invweight) > 0.01))
+                np.testing.assert_allclose(parameter(solver, "tendon_solref_lim"), [[[-150.0, -30.0]]] * len(roots))
+                np.testing.assert_allclose(model.mujoco.tendon_limit_ke.numpy(), 300.0)
+                np.testing.assert_allclose(model.mujoco.tendon_limit_kd.numpy(), 15.0)
+
+                # Combining root edits with an established constant-refresh flag publishes
+                # pending limits; the next root-only refresh must retain those new limits.
+                for index, extra in enumerate(
+                    (
+                        newton.ModelFlags.BODY_INERTIAL_PROPERTIES,
+                        newton.ModelFlags.SHAPE_PROPERTIES,
+                        newton.ModelFlags.JOINT_DOF_PROPERTIES,
+                    ),
+                    start=1,
+                ):
+                    raw = [-160.0 - index, -31.0 - index]
+                    bounds = [0.0, 1.0 + 0.1 * index]
+                    model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_RAW)
+                    model.mujoco.tendon_solref_limit.fill_(wp.vec2(*raw))
+                    model.mujoco.tendon_range.fill_(wp.vec2(*bounds))
+                    frames[roots, 1] += 0.1
+                    model.joint_X_p.assign(frames)
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES | extra)
+                    np.testing.assert_allclose(parameter(solver, "tendon_solref_lim"), [[raw]] * len(roots))
+                    np.testing.assert_allclose(parameter(solver, "tendon_range"), [[bounds]] * len(roots))
+
+                    model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+                    model.mujoco.tendon_limit_ke.fill_(400.0)
+                    model.mujoco.tendon_limit_kd.fill_(25.0)
+                    frames[roots, 1] += 0.1
+                    model.joint_X_p.assign(frames)
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                    np.testing.assert_allclose(parameter(solver, "tendon_solref_lim"), [[raw]] * len(roots))
+                    np.testing.assert_allclose(model.mujoco.tendon_limit_ke.numpy(), 400.0)
+                    np.testing.assert_allclose(model.mujoco.tendon_limit_kd.numpy(), 25.0)
+
+                # A derived RAW gain can equal a pending edit. It must not become
+                # the new published baseline unless the readback was updated.
+                cases = [
+                    (np.ones(len(roots), dtype=bool), np.ones(len(roots), dtype=bool)),
+                    (np.ones(len(roots), dtype=bool), np.zeros(len(roots), dtype=bool)),
+                    (np.zeros(len(roots), dtype=bool), np.ones(len(roots), dtype=bool)),
+                ]
+                if len(roots) > 1:
+                    cases.append((np.arange(len(roots)) % 2 == 0, np.arange(len(roots)) % 2 != 0))
+                attrs = model.mujoco
+                for stage_ke, stage_kd in cases:
+                    with self.subTest(stage_ke=stage_ke.tolist(), stage_kd=stage_kd.tolist()):
+                        frames[roots, 1] = np.sqrt(3.0)
+                        model.joint_X_p.assign(frames)
+                        attrs.tendon_solref_limit_mode.fill_(SOLREF_MODE_RAW)
+                        attrs.tendon_solref_limit.fill_(wp.vec2(-3.75, -0.75))
+                        attrs.tendon_range.fill_(wp.vec2(0.0, 1.5))
+                        solver.notify_model_changed(
+                            newton.ModelFlags.JOINT_PROPERTIES | newton.ModelFlags.TENDON_PROPERTIES
+                        )
+                        baseline_ke = attrs.tendon_limit_ke.numpy().copy()
+                        baseline_kd = attrs.tendon_limit_kd.numpy().copy()
+                        np.testing.assert_allclose(baseline_ke, 100.0, rtol=1e-5)
+                        np.testing.assert_allclose(baseline_kd, 20.0, rtol=1e-5)
+
+                        # Measure the two RAW readbacks without pending edits.
+                        frames[roots, 1] = np.sqrt(1.0 / 3.0)
+                        model.joint_X_p.assign(frames)
+                        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                        collision_ke = attrs.tendon_limit_ke.numpy().copy()
+                        collision_kd = attrs.tendon_limit_kd.numpy().copy()
+                        np.testing.assert_allclose(collision_ke, 300.0, rtol=1e-5)
+                        np.testing.assert_allclose(collision_kd, 60.0, rtol=1e-5)
+                        frames[roots, 1] = np.sqrt(1.0 / 7.0)
+                        model.joint_X_p.assign(frames)
+                        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                        final_ke = attrs.tendon_limit_ke.numpy().copy()
+                        final_kd = attrs.tendon_limit_kd.numpy().copy()
+                        np.testing.assert_allclose(final_ke, 600.0, rtol=1e-5)
+                        np.testing.assert_allclose(final_kd, 120.0, rtol=1e-5)
+                        frames[roots, 1] = np.sqrt(3.0)
+                        model.joint_X_p.assign(frames)
+                        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+
+                        attrs.tendon_limit_ke.assign(np.where(stage_ke, collision_ke, baseline_ke))
+                        attrs.tendon_limit_kd.assign(np.where(stage_kd, collision_kd, baseline_kd))
+                        attrs.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+                        attrs.tendon_solref_limit.fill_(wp.vec2(-160.0, -31.0))
+                        attrs.tendon_range.fill_(wp.vec2(0.0, 1.25))
+                        frames[roots, 1] = np.sqrt(1.0 / 3.0)
+                        model.joint_X_p.assign(frames)
+                        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                        np.testing.assert_array_equal(attrs.tendon_limit_ke.numpy(), collision_ke)
+                        np.testing.assert_array_equal(attrs.tendon_limit_kd.numpy(), collision_kd)
+
+                        frames[roots, 1] = np.sqrt(1.0 / 7.0)
+                        model.joint_X_p.assign(frames)
+                        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                        expected_ke = np.where(stage_ke, collision_ke, final_ke)
+                        expected_kd = np.where(stage_kd, collision_kd, final_kd)
+                        np.testing.assert_allclose(
+                            parameter(solver, "tendon_solref_lim"), [[[-3.75, -0.75]]] * len(roots)
+                        )
+                        np.testing.assert_allclose(parameter(solver, "tendon_range"), [[[0.0, 1.5]]] * len(roots))
+
+                        # Publish the preserved edits and check the force-space conversion.
+                        solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+                        invweight = parameter(solver, "tendon_invweight0")[:, 0]
+                        dmax = parameter(solver, "tendon_solimp_lim")[:, 0, 1]
+                        factor = invweight * (1.0 - dmax)
+                        stiffness, damping = expected_ke * factor, expected_kd * factor
+                        expected_solref = np.stack((2.0 / damping, damping / (2.0 * np.sqrt(stiffness))), axis=-1)
+                        np.testing.assert_allclose(
+                            parameter(solver, "tendon_solref_lim")[:, 0], expected_solref, rtol=1e-5
+                        )
+                        np.testing.assert_array_equal(attrs.tendon_limit_ke.numpy(), expected_ke)
+                        np.testing.assert_array_equal(attrs.tendon_limit_kd.numpy(), expected_kd)
+                        np.testing.assert_allclose(parameter(solver, "tendon_range"), [[[0.0, 1.25]]] * len(roots))
+
+    def test_fixed_root_edit_does_not_publish_unrelated_tendon_gains(self):
+        """Keep tendon gains staged when an unrelated fixed root moves."""
+        for cpu in (True, False):
+            with self.subTest(cpu=cpu):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                root = builder.add_link(mass=0.0)
+                root_joint = builder.add_joint_fixed(-1, root)
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                joint = builder.add_joint_revolute(-1, body, axis=newton.Axis.Z)
+                builder.add_articulation([joint])
+                mujoco.add_tendon_fixed(builder, [(joint, 1.0)], limited=True, limit_range=(-0.1, 0.1))
+                model = builder.finalize(device="cpu")
+                attrs = model.mujoco
+                attrs.tendon_limit_ke.fill_(100.0)
+                attrs.tendon_limit_kd.fill_(20.0)
+                attrs.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+                with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone"):
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+
+                def solref(solver=solver, cpu=cpu):
+                    if cpu:
+                        return solver.mj_model.tendon_solref_lim.copy()
+                    return solver.mjw_model.tendon_solref_lim.numpy()[0].copy()
+
+                state_in, output = model.state(), model.state()
+                state_in.joint_q.fill_(0.2)
+                published = solref()
+                attrs.tendon_limit_ke.fill_(400.0)
+                frames = model.joint_X_p.numpy()
+                frames[root_joint, 0] = 1.0
+                model.joint_X_p.assign(frames)
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                solver.step(state_in, output, model.control(), None, 0.001)
+                np.testing.assert_allclose(solref(), published)
+                previous_velocity = output.joint_qd.numpy().copy()
+                solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+                solver.step(state_in, output, model.control(), None, 0.001)
+                self.assertFalse(np.allclose(solref(), published))
+                self.assertGreater(abs(float(output.joint_qd.numpy()[0])), abs(float(previous_velocity[0])))
 
     def test_site_edit_preserves_live_cpu_state(self):
         """Continue from the live pose after combined edits without input synchronization."""
