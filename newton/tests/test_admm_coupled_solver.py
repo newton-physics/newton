@@ -12,6 +12,7 @@ from __future__ import annotations
 import inspect
 import math
 import unittest
+import unittest.mock
 
 import numpy as np
 import warp as wp
@@ -940,15 +941,38 @@ class TestAdmmGraphCapture(unittest.TestCase):
         self.assertFalse(np.array_equal(expected_q, initial_q))
         self.assertTrue(np.all(np.abs(expected_qd[:, 0]) < approach_speed))
 
-        # The step records its own tasks: it is called from a group, not from a task.
+        # Recorded in a CUDA graph, the step opens a task group by itself.
         solver, state_in, state_out, control = warmed_up()
         self.assertTrue(solver.records_tasks)
+        groups = []  # whether each task group opened during the step was recording
+
+        class spy(wp.ScopedTaskGroup):
+            def __enter__(self):
+                group = super().__enter__()
+                groups.append(group.recording)
+                return group
+
         with wp.ScopedDevice(device):
-            with wp.ScopedCapture() as capture:
-                with wp.ScopedTaskGroup() as group:
-                    self.assertTrue(group.recording)
+            with unittest.mock.patch.object(wp, "ScopedTaskGroup", spy):
+                with wp.ScopedCapture() as capture:
                     solver.step(state_in, state_out, control, contacts=None, dt=dt)
             wp.capture_launch(capture.graph)
+        self.assertTrue(groups)
+        self.assertTrue(all(groups))
+
+        np.testing.assert_array_equal(state_out.body_q.numpy(), expected_q)
+        np.testing.assert_array_equal(state_out.body_qd.numpy(), expected_qd)
+
+        # Opted out, the recorded step opens no group and is the sequential one.
+        solver, state_in, state_out, control = warmed_up()
+        solver.records_tasks = False
+        groups.clear()
+        with wp.ScopedDevice(device):
+            with unittest.mock.patch.object(wp, "ScopedTaskGroup", spy):
+                with wp.ScopedCapture() as capture:
+                    solver.step(state_in, state_out, control, contacts=None, dt=dt)
+            wp.capture_launch(capture.graph)
+        self.assertFalse(groups)
 
         np.testing.assert_array_equal(state_out.body_q.numpy(), expected_q)
         np.testing.assert_array_equal(state_out.body_qd.numpy(), expected_qd)

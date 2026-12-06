@@ -8,8 +8,9 @@ opened in a capture, sections of code marked as tasks are recorded as branches o
 which CUDA may run concurrently; their order is given by tokens. A solver chooses:
 
 * It does nothing. Its caller wraps the whole step in one task.
-* It sets ``records_tasks = True`` and puts all of its launches in tasks. Its
-  caller then calls it from a group, not from inside a task::
+* It sets ``records_tasks = True``, puts all of its launches in tasks, and runs its
+  step in :func:`step_group`, which opens a task group while the step is being
+  recorded in a capture::
 
       seq = scope_token()  # the sequence of the current group
       with warp_task(seq.rw()):  # ordered against every task that takes seq
@@ -21,11 +22,12 @@ which CUDA may run concurrently; their order is given by tokens. A solver choose
       with warp_task(seq.rw()):  # follows both
           ...
 
-Unless the application opened a task group in a capture, every construct runs in place and
-the step is the sequential step. The same holds inside a task: a solver with
-``records_tasks`` that is called from one runs as part of it, and with a Warp that has no
-task groups the constructs do nothing. Tasks that read the same token must not depend on
-each other; nothing checks it.
+An application has nothing to do: a step recorded in a CUDA graph gets its branches, and a
+step that is not recorded is the sequential step, since every construct then runs in place.
+A group opened by the solver nests in whatever the caller has open: inside a caller's task
+its branches stay inside that task. Setting ``records_tasks = False`` on a solver instance
+gives the sequential step back. With a Warp that has no task groups the constructs do
+nothing. Tasks that read the same token must not depend on each other; nothing checks it.
 """
 
 import contextlib
@@ -48,6 +50,18 @@ if hasattr(wp, "ScopedTaskGroup"):
     def warp_task(*deps):
         """Return a context manager for one task with the given token accesses."""
         return wp.ScopedTask(*deps)
+
+    def step_group(solver):
+        """Return the group one step of ``solver`` runs in: a task group while the solver's
+        device is recording a CUDA graph and the solver records tasks, nothing otherwise."""
+        if getattr(solver, "records_tasks", False):
+            device = solver.model.device
+            if device.is_cuda and device.stream.is_capturing:
+                stack = contextlib.ExitStack()
+                stack.enter_context(wp.ScopedDevice(device))
+                stack.enter_context(wp.ScopedTaskGroup())
+                return stack
+        return contextlib.nullcontext()
 
     @contextlib.contextmanager
     def scope(reads=(), writes=()):
@@ -72,6 +86,10 @@ else:  # a Warp without task groups: the constructs do nothing
         """Return the token that stands for the sequence of the current group."""
         return _NullToken()
 
+    def step_group(solver):
+        """Return the group one step of ``solver`` runs in: nothing without task groups."""
+        return contextlib.nullcontext()
+
     def scope(reads=(), writes=()):
         """A group of its own, ordered in the enclosing group by the tokens it reads and writes."""
         return contextlib.nullcontext()
@@ -95,4 +113,4 @@ def solver_step(solver, *deps):
     return warp_task(*(d for d in deps if d is not None))
 
 
-__all__ = ["scope", "scope_token", "solver_step", "token", "warp_task"]
+__all__ = ["scope", "scope_token", "solver_step", "step_group", "token", "warp_task"]

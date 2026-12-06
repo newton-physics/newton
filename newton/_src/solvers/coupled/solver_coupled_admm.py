@@ -430,8 +430,9 @@ _AdmmContactGroup = _AdmmRigidRigidContactGroup | _AdmmRigidParticleContactGroup
 class SolverCoupledADMM(SolverCoupled):
     """Couple multiple solvers with linearized ADMM over model-derived constraints."""
 
-    #: The step records its own tasks in a Warp task group (see
-    #: :mod:`newton._src.solvers.tasks`): call it from a scope, not from inside a task.
+    #: The step records its independent phases as tasks of a Warp task group while it is
+    #: recorded in a CUDA graph (see :mod:`newton._src.solvers.tasks`). Set to ``False``
+    #: on an instance to record the sequential step.
     records_tasks = True
 
     BODY_PARTICLE_ATTACHMENT_FREQUENCY = "coupling:body_particle_attachment"

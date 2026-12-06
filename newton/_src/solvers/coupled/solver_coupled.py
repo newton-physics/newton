@@ -21,7 +21,7 @@ from ...geometry import ParticleFlags, ShapeFlags
 from ...geometry.sdf_planar_recovery import MeshRecoveryData
 from ...sim import JointType, Model, ModelFlags, StateFlags
 from ..solver import SolverBase
-from ..tasks import scope_token, warp_task
+from ..tasks import scope_token, step_group, warp_task
 from .interface import (
     CouplingEndpointKind,
     CouplingInterface,
@@ -3023,21 +3023,23 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
         # Tasks only matter to a subclass that records its own (``records_tasks``, see
-        # newton._src.solvers.tasks); otherwise they are no-ops.
-        seq = scope_token()
-        with warp_task(seq.rw()):
-            self._distribute_state(state_in, dt=dt)
-        self._active_observables = observables
-        try:
-            self._step_coupled(state_in, state_out, control, contacts, dt)
-        finally:
-            self._active_observables = None
-        with warp_task(seq.rw()):
-            # External force inputs are never written to the output state.
-            _copy_state(state_in, state_out, copy_forces=False)
-            self._reconcile_state(state_out)
-            if observables is not None:
-                self._reconcile_observables(observables)
+        # newton._src.solvers.tasks): its step then runs in a task group while it is
+        # recorded in a CUDA graph. Otherwise the constructs are no-ops.
+        with step_group(self):
+            seq = scope_token()
+            with warp_task(seq.rw()):
+                self._distribute_state(state_in, dt=dt)
+            self._active_observables = observables
+            try:
+                self._step_coupled(state_in, state_out, control, contacts, dt)
+            finally:
+                self._active_observables = None
+            with warp_task(seq.rw()):
+                # External force inputs are never written to the output state.
+                _copy_state(state_in, state_out, copy_forces=False)
+                self._reconcile_state(state_out)
+                if observables is not None:
+                    self._reconcile_observables(observables)
         self._entry_output_state_valid = True
 
     def _reconcile_observables(self, observables: Observables) -> None:
