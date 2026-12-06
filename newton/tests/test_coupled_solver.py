@@ -5300,5 +5300,149 @@ class TestSolverCoupledKinematicParticles(unittest.TestCase):
         self.assertTrue(view.particle_flags.numpy()[0] & int(ParticleFlags.PROXY))
 
 
+class TestSolverCoupledMuJoCoTendonSlices(unittest.TestCase):
+    @requires(*MUJOCO_MODULES)
+    def test_spatial_only_and_fixed_only_tendons_survive_coupled_compaction(self):
+        """Retain MuJoCo spatial-only and fixed-only tendons when the unused companion table is empty."""
+        spatial_mjcf = """
+        <mujoco model="spatial_tendon_coupled">
+          <option timestep="0.002" gravity="0 0 0"/>
+          <worldbody>
+            <site name="anchor" pos="0 0 0.2"/>
+            <body name="link" pos="0 0 0">
+              <joint name="hinge" type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size="0.02 0.1"/>
+              <site name="tip" pos="0.1 0 0"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial name="cable">
+              <site site="anchor"/>
+              <site site="tip"/>
+            </spatial>
+          </tendon>
+          <actuator>
+            <muscle name="cable_muscle" tendon="cable"/>
+          </actuator>
+        </mujoco>
+        """
+        fixed_mjcf = """
+        <mujoco model="fixed_tendon_coupled">
+          <option timestep="0.002" gravity="0 0 0"/>
+          <worldbody>
+            <body name="link" pos="0 0 0">
+              <joint name="hinge" type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size="0.02 0.1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed name="drive_tendon">
+              <joint joint="hinge" coef="1.0"/>
+            </fixed>
+          </tendon>
+          <actuator>
+            <motor name="tendon_motor" tendon="drive_tendon" gear="5"/>
+          </actuator>
+        </mujoco>
+        """
+        for label, mjcf in (("spatial", spatial_mjcf), ("fixed", fixed_mjcf)):
+            with self.subTest(tendon_kind=label):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_mjcf(mjcf, ctrl_direct=True, parse_sites=True)
+                builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=0.1)
+                model = builder.finalize(device="cpu")
+
+                coupled = SolverCoupled(
+                    model,
+                    [
+                        SolverCoupled.Entry(
+                            "mjc",
+                            lambda v: SolverMuJoCo(model=v, use_mujoco_cpu=True),
+                            bodies=list(range(model.body_count)),
+                            joints=list(range(model.joint_count)),
+                        ),
+                        SolverCoupled.Entry(
+                            "particles",
+                            _StepCountingCopySolver,
+                            particles=[0],
+                        ),
+                    ],
+                )
+                mjc_solver = coupled.solver("mjc")
+                self.assertEqual(mjc_solver.mj_model.ntendon, 1)
+                self.assertEqual(mjc_solver.mj_model.nu, 1)
+
+    @requires(*MUJOCO_MODULES)
+    def test_mixed_tendon_slice_addresses_remap_and_drop_partial_spans(self):
+        """Remap custom ``*_adr`` slice offsets across retained tendons and drop cross-entry spans."""
+        two_arm_mjcf = """
+        <mujoco model="mixed_tendons_coupled">
+          <option timestep="0.002" gravity="0 0 0"/>
+          <worldbody>
+            <site name="s0_anchor" pos="-0.5 0 0.2"/>
+            <body name="b0" pos="-0.5 0 0">
+              <joint name="j0" type="hinge" axis="0 1 0"/>
+              <geom type="sphere" size="0.05"/>
+              <site name="s0_tip" pos="0.1 0 0"/>
+            </body>
+            <site name="s1_anchor" pos="0.5 0 0.2"/>
+            <body name="b1" pos="0.5 0 0">
+              <joint name="j1" type="hinge" axis="0 1 0"/>
+              <geom type="sphere" size="0.05"/>
+              <site name="s1_tip" pos="0.1 0 0"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed name="t0_fixed">
+              <joint joint="j0" coef="1.0"/>
+            </fixed>
+            <spatial name="t0_spatial">
+              <site site="s0_anchor"/>
+              <site site="s0_tip"/>
+            </spatial>
+            <fixed name="cross_fixed">
+              <joint joint="j1" coef="1.0"/>
+              <joint joint="j0" coef="-1.0"/>
+            </fixed>
+            <fixed name="t1_fixed">
+              <joint joint="j1" coef="0.75"/>
+            </fixed>
+            <spatial name="t1_spatial">
+              <site site="s1_anchor"/>
+              <site site="s1_tip"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(two_arm_mjcf, ctrl_direct=True, parse_sites=True)
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("first", _StepCountingCopySolver, bodies=[0], joints=[0]),
+                SolverCoupled.Entry(
+                    "second",
+                    lambda v: SolverMuJoCo(model=v, use_mujoco_cpu=True),
+                    bodies=[1],
+                    joints=[1],
+                ),
+            ],
+        )
+        second_view = coupled.view("second")
+        np.testing.assert_array_equal(second_view.mujoco.tendon_label, ["t1_fixed", "t1_spatial"])
+        np.testing.assert_array_equal(second_view.mujoco.tendon_joint_adr.numpy(), [1, 0])
+        np.testing.assert_array_equal(second_view.mujoco.tendon_joint_num.numpy(), [1, 0])
+        np.testing.assert_array_equal(second_view.mujoco.tendon_wrap_adr.numpy(), [0, 1])
+        np.testing.assert_array_equal(second_view.mujoco.tendon_wrap_num.numpy(), [0, 2])
+        second_solver = coupled.solver("second")
+        self.assertEqual(second_solver.mj_model.ntendon, 2)
+        self.assertAlmostEqual(float(second_solver.mj_model.wrap_prm[0]), 0.75, places=6)
+        coupled.step(model.state(), model.state(), model.control(), None, 0.002)
+
+
 if __name__ == "__main__":
     unittest.main()

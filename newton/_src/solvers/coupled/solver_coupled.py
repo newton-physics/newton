@@ -1750,6 +1750,51 @@ class SolverCoupled(SolverBase, CouplingInterface):
             "articulations",
         )
 
+    def _custom_slice_count_name(self, attribute: _AttributeProjection) -> str | None:
+        """Return the companion ``*_num`` attribute name when ``attribute`` is a custom ``*_adr`` slice start."""
+        if (
+            not isinstance(attribute.frequency, str)
+            or attribute.references is None
+            or attribute.references == self.model.AttributeFrequency.WORLD
+            or attribute.row_width != 1
+            or not attribute.name.endswith("_adr")
+        ):
+            return None
+        count_name = f"{attribute.name.removesuffix('_adr')}_num"
+        count_spec = self.model._attribute_spec(count_name)
+        if count_spec is None or count_spec.frequency != attribute.frequency or count_spec.references is not None:
+            return None
+        return count_name
+
+    def _custom_attribute_host_array(
+        self,
+        attribute_name: str,
+        frequency: str,
+        source_count: int,
+    ) -> np.ndarray | None:
+        value = self._model_attribute_value(attribute_name)
+        if value is None:
+            if source_count:
+                raise ValueError(f"Cannot compact reference attribute {attribute_name!r}: registered value is missing")
+            return None
+        if isinstance(value, wp.array):
+            host = value.numpy()
+        elif isinstance(value, np.ndarray):
+            host = value
+        elif isinstance(value, list):
+            host = np.asarray(value)
+        else:
+            raise ValueError(
+                f"Cannot compact reference attribute {attribute_name!r}: expected an indexed container, "
+                f"got {type(value).__name__}"
+            )
+        if host.shape[0] != source_count:
+            raise ValueError(
+                f"Cannot compact reference attribute {attribute_name!r}: expected {source_count} rows for "
+                f"frequency {frequency!r}, got {host.shape[0]}"
+            )
+        return host
+
     def _compact_custom_frequency_orders(
         self,
         built_in_orders: dict[Model.AttributeFrequency, Sequence[int]],
@@ -1767,35 +1812,15 @@ class SolverCoupled(SolverBase, CouplingInterface):
             if isinstance(attribute.frequency, str):
                 projections_by_frequency.setdefault(attribute.frequency, []).append(attribute)
 
-        reference_values: dict[str, list[tuple[object, np.ndarray]]] = {}
+        reference_values: dict[str, list[tuple[object, np.ndarray, np.ndarray | None]]] = {}
         for frequency, attributes in projections_by_frequency.items():
             source_count = int(model.custom_frequency_counts[frequency])
             for attribute in attributes:
                 if attribute.references is None:
                     continue
-                value = self._model_attribute_value(attribute.name)
-                if value is None:
-                    if source_count:
-                        raise ValueError(
-                            f"Cannot compact reference attribute {attribute.name!r}: registered value is missing"
-                        )
+                host = self._custom_attribute_host_array(attribute.name, frequency, source_count)
+                if host is None:
                     continue
-                if isinstance(value, wp.array):
-                    host = value.numpy()
-                elif isinstance(value, np.ndarray):
-                    host = value
-                elif isinstance(value, list):
-                    host = np.asarray(value)
-                else:
-                    raise ValueError(
-                        f"Cannot compact reference attribute {attribute.name!r}: expected an indexed container, "
-                        f"got {type(value).__name__}"
-                    )
-                if host.shape[0] != source_count:
-                    raise ValueError(
-                        f"Cannot compact reference attribute {attribute.name!r}: expected {source_count} rows for "
-                        f"frequency {frequency!r}, got {host.shape[0]}"
-                    )
                 if attribute.references not in selected:
                     raise ValueError(
                         f"Cannot compact reference attribute {attribute.name!r}: unknown reference frequency "
@@ -1803,7 +1828,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
                     )
                 if attribute.references == model.AttributeFrequency.WORLD:
                     continue
-                reference_values.setdefault(frequency, []).append((attribute.references, host))
+                count_name = self._custom_slice_count_name(attribute)
+                counts = (
+                    None
+                    if count_name is None
+                    else self._custom_attribute_host_array(count_name, frequency, source_count)
+                )
+                reference_values.setdefault(frequency, []).append((attribute.references, host, counts))
 
         changed = True
         while changed:
@@ -1812,12 +1843,22 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 rows = selected[frequency]
                 retained = set(rows)
                 for row in rows:
-                    for target_frequency, values in references:
-                        for raw_reference in np.asarray(values[row]).reshape(-1):
-                            reference = int(raw_reference)
-                            if reference >= 0 and reference not in selected.get(target_frequency, set()):
+                    for target_frequency, values, counts in references:
+                        target_rows = selected.get(target_frequency, set())
+                        if counts is not None:
+                            start = int(np.asarray(values[row]).reshape(-1)[0])
+                            length = int(np.asarray(counts[row]).reshape(-1)[0])
+                            if length < 0 or (
+                                length > 0
+                                and (start < 0 or any(ref not in target_rows for ref in range(start, start + length)))
+                            ):
                                 retained.discard(row)
-                                break
+                        else:
+                            for raw_reference in np.asarray(values[row]).reshape(-1):
+                                reference = int(raw_reference)
+                                if reference >= 0 and reference not in target_rows:
+                                    retained.discard(row)
+                                    break
                         if row not in retained:
                             break
                 if retained != rows:
@@ -2163,7 +2204,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
                         f"Cannot compact model attribute {full_name!r}: no projection for reference frequency "
                         f"{attribute.references!r}"
                     )
-                if attribute.compaction_policy in {"end", "range_start"}:
+                if (
+                    attribute.compaction_policy in {"end", "range_start"}
+                    or self._custom_slice_count_name(attribute) is not None
+                ):
                     selected = self._remap_compact_boundary_value(selected, reference_projection, full_name)
                 else:
                     selected = self._remap_compact_reference_value(
