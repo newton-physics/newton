@@ -1025,6 +1025,13 @@ def parse_mjcf(
             return class_defaults[element_class]
         return ambient_defaults
 
+    def resolve_body_defaults(body: ET.Element, incoming_defaults: dict) -> dict | None:
+        """Resolve a body's childclass, or skip the body when that class is ignored."""
+        body_class = body.get("childclass")
+        if body_class is not None and is_ignored_class(body_class):
+            return None
+        return resolve_class_defaults(body_class, incoming_defaults)
+
     def resolve_element_attrib(element, tag: str, ambient_defaults: dict | None = None) -> dict:
         """Merge an element's attributes over its class defaults for `tag`; explicit attributes win."""
         if ambient_defaults is None:
@@ -2767,14 +2774,9 @@ def parse_mjcf(
         # Infer if this is a root body by checking if parent matches the outer parent_body parameter
         # Root bodies are direct children of <worldbody>, where parent == parent_body (closure variable)
         is_mjcf_root = parent == parent_body
-        body_class = body.get("childclass")
-        if body_class is None:
-            body_class = childclass
-            defaults = incoming_defaults
-        else:
-            if is_ignored_class(body_class):
-                return
-            defaults = resolve_class_defaults(body_class, incoming_defaults)
+        defaults = resolve_body_defaults(body, incoming_defaults)
+        if defaults is None:
+            return
         body_attrib = body.attrib
         body_name = body_attrib.get("name", f"body_{builder.body_count}")
         body_name = sanitize_name(body_name)
@@ -3801,6 +3803,9 @@ def parse_mjcf(
             raw_body_name = body.attrib.get("name")
             body_name = sanitize_name(raw_body_name or f"body_{builder.body_count}")
             if raw_body_name in proxy_names:
+                proxy_defaults = resolve_body_defaults(body, world_defaults)
+                if proxy_defaults is None:
+                    continue
                 proxy_xform = xform * wp.transform(
                     parse_vec(body.attrib, "pos", (0.0, 0.0, 0.0)) * scale, parse_orientation(body.attrib)
                 )
@@ -3808,7 +3813,7 @@ def parse_mjcf(
                 visual_shapes.extend(
                     _process_body_geoms(
                         body.findall("geom"),
-                        world_defaults,
+                        proxy_defaults,
                         body_name,
                         -1,
                         incoming_xform=proxy_xform,

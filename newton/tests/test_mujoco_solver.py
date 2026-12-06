@@ -4557,6 +4557,215 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
     @requires(*MUJOCO_MODULES)
+    def test_static_proxy_childclass_defaults_roundtrip(self):
+        """Preserve inherited proxy materials and automatic contact mixing after MJCF import."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 10.0), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+        allowed = builder.add_shape_sphere(body, radius=0.1, label="allowed")
+        denied = builder.add_shape_sphere(
+            body, xform=wp.transform((0.6, 0.0, 0.0), wp.quat_identity()), radius=0.1, label="denied"
+        )
+        terrain = builder.add_shape_plane(cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1), label="terrain")
+        builder.add_shape_collision_filter_pair(terrain, denied)
+
+        main_values = {
+            "friction": "0.8 0.04 0.006",
+            "margin": "0.011",
+            "gap": "0.003",
+            "solref": "0.04 1.2",
+            "solimp": "0.8 0.9 0.004 0.4 3",
+            "condim": "6",
+            "priority": "2",
+        }
+        parent_values = {
+            "friction": "1.7 0.07 0.02",
+            "margin": "0.03",
+            "gap": "0.007",
+            "solref": "0.06 0.8",
+            "solimp": "0.75 0.95 0.009 0.3 4",
+            "condim": "6",
+            "priority": "4",
+        }
+        inherited_values = {**parent_values, "friction": "1.6 0.07 0.02", "margin": "0.025", "gap": "0.005"}
+        explicit_values = {
+            "friction": "1.2 0.03 0.01",
+            "margin": "0.018",
+            "gap": "0.002",
+            "solref": "0.05 0.9",
+            "solimp": "0.7 0.85 0.003 0.35 2",
+            "condim": "4",
+            "priority": "3",
+        }
+        fields = ("dim", "friction", "solref", "solimp", "includemargin")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "source.xml")
+            source = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True, save_to_mjcf=path)
+            self.assertGreater(source.mj_model.npair, 0)
+            mapping = source.mjc_geom_to_newton_shape.numpy()[0]
+            names = {
+                name: mujoco.mj_id2name(
+                    source.mj_model, mujoco.mjtObj.mjOBJ_GEOM, int(np.flatnonzero(mapping == shape)[0])
+                )
+                for name, shape in (("terrain", terrain), ("allowed", allowed), ("denied", denied))
+            }
+            xml = ET.parse(path)
+            metadata_text = next(
+                item for item in xml.findall("./custom/text") if item.get("name") == "newton:static_collision_proxy_v1"
+            )
+            proxy_name = json.loads(base64.b64decode(metadata_text.get("data")))["bodies"][0]
+            root = xml.getroot()
+            defaults = root.find("default")
+            if defaults is None:
+                defaults = ET.Element("default")
+                root.insert(0, defaults)
+            default_geom = defaults.find("geom")
+            if default_geom is None:
+                default_geom = ET.SubElement(defaults, "geom")
+            default_geom.attrib.update(main_values)
+            parent = ET.SubElement(defaults, "default", {"class": "proxy_parent"})
+            ET.SubElement(parent, "geom", parent_values)
+            child = ET.SubElement(parent, "default", {"class": "proxy_child"})
+            ET.SubElement(child, "geom", {"friction": "1.6", "margin": "0.025"})
+            explicit = ET.SubElement(defaults, "default", {"class": "proxy_explicit"})
+            ET.SubElement(explicit, "geom", explicit_values)
+
+            for childclass, geom_class, expected in (
+                ("main", None, main_values),
+                ("proxy_child", None, inherited_values),
+                ("proxy_child", "proxy_explicit", explicit_values),
+            ):
+                with self.subTest(childclass=childclass, geom_class=geom_class):
+                    inherited = deepcopy(xml)
+                    proxy = inherited.find(f"./worldbody/body[@name='{proxy_name}']")
+                    proxy.set("childclass", childclass)
+                    geom = proxy.find("geom")
+                    for attribute in main_values:
+                        geom.attrib.pop(attribute, None)
+                    if childclass == "proxy_child" and geom_class is None:
+                        geom.set("gap", "0.005")
+                    if geom_class is not None:
+                        geom.set("class", geom_class)
+                    inherited_path = os.path.join(directory, "inherited.xml")
+                    inherited.write(inherited_path)
+
+                    inline = deepcopy(inherited)
+                    inline_proxy = inline.find(f"./worldbody/body[@name='{proxy_name}']")
+                    inline_proxy.attrib.pop("childclass")
+                    inline_geom = inline_proxy.find("geom")
+                    inline_geom.attrib.pop("class", None)
+                    inline_geom.attrib.update(expected)
+                    inline_path = os.path.join(directory, "inline.xml")
+                    inline.write(inline_path)
+
+                    inherited_native = mujoco.MjModel.from_xml_path(inherited_path)
+                    inline_native = mujoco.MjModel.from_xml_path(inline_path)
+                    for attribute, value in expected.items():
+                        wanted = np.array([float(part) for part in value.split()])
+                        for native in (inherited_native, inline_native):
+                            actual = np.atleast_1d(getattr(native.geom(names["terrain"]), attribute))
+                            np.testing.assert_allclose(actual, wanted, rtol=1e-6, atol=1e-8, err_msg=attribute)
+
+                    # Build an independent automatic-mixing oracle from the saved
+                    # geometry, without the generated pairs or body exclusions.
+                    oracle = deepcopy(inherited)
+                    oracle_root = oracle.getroot()
+                    world = oracle_root.find("worldbody")
+                    proxy = world.find(f"body[@name='{proxy_name}']")
+                    oracle_geom = proxy.find("geom")
+                    oracle_geom.set("class", geom_class or childclass)
+                    oracle_geom.set("contype", "1")
+                    oracle_geom.set("conaffinity", "1")
+                    world.remove(proxy)
+                    world.append(oracle_geom)
+                    for candidate in list(world.findall("body")):
+                        ball = candidate.find(f"geom[@name='{names['allowed']}']")
+                        if ball is None:
+                            world.remove(candidate)
+                        else:
+                            ball.set("contype", "1")
+                            ball.set("conaffinity", "1")
+                            for other in list(candidate.findall("geom")):
+                                if other is not ball:
+                                    candidate.remove(other)
+                    for contact in list(oracle_root.findall("contact")):
+                        oracle_root.remove(contact)
+                    oracle_native = mujoco.MjModel.from_xml_string(ET.tostring(oracle_root, encoding="unicode"))
+                    oracle_data = mujoco.MjData(oracle_native)
+                    mujoco.mj_forward(oracle_native, oracle_data)
+                    self.assertEqual(oracle_data.ncon, 1)
+                    expected_contact = {field: np.array(getattr(oracle_data.contact[0], field)) for field in fields}
+
+                    for edited_path in (inline_path, inherited_path):
+                        imported_builder = newton.ModelBuilder()
+                        imported_builder.add_mjcf(edited_path)
+                        imported = imported_builder.finalize(device="cpu")
+                        imported_names = names
+                        generations = 2 if edited_path == inherited_path else 1
+                        for generation in range(generations):
+                            shape_ids = {
+                                name: next(
+                                    i for i, label in enumerate(imported.shape_label) if label.endswith(f"/{geom}")
+                                )
+                                for name, geom in imported_names.items()
+                            }
+                            self.assertEqual(int(imported.shape_body.numpy()[shape_ids["terrain"]]), -1)
+                            self.assertTrue(
+                                imported.shape_collision_filter_contains(shape_ids["terrain"], shape_ids["denied"])
+                            )
+                            self.assertFalse(
+                                imported.shape_collision_filter_contains(shape_ids["terrain"], shape_ids["allowed"])
+                            )
+                            roundtrip_path = os.path.join(directory, "roundtrip.xml")
+                            solver = SolverMuJoCo(
+                                imported,
+                                use_mujoco_cpu=True,
+                                save_to_mjcf=roundtrip_path if generation + 1 < generations else None,
+                            )
+                            geom_mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                            data = mujoco.MjData(solver.mj_model)
+                            mujoco.mj_forward(solver.mj_model, data)
+                            contact = next(
+                                contact
+                                for contact in data.contact[: data.ncon]
+                                if {int(geom_mapping[contact.geom1]), int(geom_mapping[contact.geom2])}
+                                == {shape_ids["terrain"], shape_ids["allowed"]}
+                            )
+                            for field in fields:
+                                np.testing.assert_allclose(
+                                    getattr(contact, field),
+                                    expected_contact[field],
+                                    rtol=1e-5,
+                                    atol=1e-7,
+                                    err_msg=field,
+                                )
+                            if generation + 1 < generations:
+                                imported_names = {
+                                    name: mujoco.mj_id2name(
+                                        solver.mj_model,
+                                        mujoco.mjtObj.mjOBJ_GEOM,
+                                        int(np.flatnonzero(geom_mapping == shape)[0]),
+                                    )
+                                    for name, shape in shape_ids.items()
+                                }
+                                next_builder = newton.ModelBuilder()
+                                next_builder.add_mjcf(roundtrip_path)
+                                imported = next_builder.finalize(device="cpu")
+
+                    if childclass == "proxy_child" and geom_class is None:
+                        ignored = newton.ModelBuilder()
+                        ignored.add_mjcf(inherited_path, ignore_classes=("proxy_child",))
+                        self.assertFalse(any(label.endswith(f"/{names['terrain']}") for label in ignored.shape_label))
+                        self.assertTrue(any(label.endswith(f"/{names['allowed']}") for label in ignored.shape_label))
+
+    @requires(*MUJOCO_MODULES)
     def test_static_proxy_names_do_not_alias_authored_bodies(self):
         """Keep authored names and exact exclude endpoints distinct from a generated proxy."""
         import mujoco
