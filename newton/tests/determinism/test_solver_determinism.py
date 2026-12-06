@@ -17,6 +17,8 @@ import newton
 import newton.tests.unittest_utils
 from newton._src.solvers.semi_implicit import kernels_particle as semi_implicit_particle_kernels
 from newton._src.solvers.solver import _set_module_options_if_changed
+from newton._src.solvers.style3d import kernels as style3d_kernels
+from newton._src.solvers.style3d.collision import kernels as style3d_collision_kernels
 from newton._src.solvers.vbd import particle_vbd_kernels, vbd_coupling_kernels
 from newton._src.solvers.xpbd import kernels as xpbd_kernels
 from newton._src.solvers.xpbd import tendon_kernels as xpbd_tendon_kernels
@@ -152,6 +154,109 @@ def _check_particle_determinism(device, solver_name):
 
 def test_particle_determinism(test, device, solver_name):
     _run_isolated(test, "_check_particle_determinism", str(device), solver_name)
+
+
+def _build_style3d_contact_scene(device):
+    """Build two close cloth sheets that exercise Style3D self-contact kernels."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    for height in (0.0, 0.004):
+        newton.solvers.style3d.add_cloth_grid(
+            builder,
+            pos=(0.0, 0.0, height),
+            rot=wp.quat_identity(),
+            vel=(0.0, 0.0, 0.0),
+            dim_x=3,
+            dim_y=3,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+        )
+    return builder.finalize(device=device)
+
+
+def _assert_style3d_deterministic_options():
+    style_options = wp.get_module_options(module=style3d_kernels)
+    collision_options = wp.get_module_options(module=style3d_collision_kernels)
+    if style_options["deterministic"] != DETERMINISTIC_MODE:
+        raise AssertionError(f"Style3D kernels run with {style_options['deterministic']!r}")
+    if collision_options["deterministic"] != DETERMINISTIC_MODE:
+        raise AssertionError(f"Style3D collision kernels run with {collision_options['deterministic']!r}")
+    if collision_options["deterministic_max_records"] != 95:
+        raise AssertionError(f"Style3D collision record bound is {collision_options['deterministic_max_records']}")
+
+
+def _run_style3d_contact_rollout(device, use_graph):
+    model = _build_style3d_contact_scene(device)
+    config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
+    solver = newton.solvers.SolverStyle3D(model, config=config, deterministic=DETERMINISTIC_MODE)
+    default_solver = newton.solvers.SolverStyle3D(
+        model, config=config, deterministic=wp.DeterministicMode.NOT_GUARANTEED
+    )
+    contacts = newton.CollisionPipeline(model).contacts()
+    control = model.control()
+    state_in, state_out = model.state(), model.state()
+    default_state_in, default_state_out = model.state(), model.state()
+
+    def default_step():
+        nonlocal default_state_in, default_state_out
+        default_solver.step(default_state_in, default_state_out, control, contacts, 1.0 / 60.0)
+        default_state_in, default_state_out = default_state_out, default_state_in
+
+    def deterministic_step():
+        nonlocal state_in, state_out
+        solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+        state_in, state_out = state_out, state_in
+        _assert_style3d_deterministic_options()
+
+    if use_graph:
+        # Exercise eager overflow checks before capture, with a default-mode step
+        # between the two deterministic steps to verify option restoration.
+        default_step()
+        deterministic_step()
+        if not np.any(solver.collision.contact_hessian_diags.numpy()):
+            raise AssertionError("the layered cloth scene produced no self-contact Hessian")
+        if np.array_equal(state_in.particle_q.numpy().tobytes(), model.particle_q.numpy().tobytes()):
+            raise AssertionError("the layered cloth scene produced no contact response")
+
+        default_step()
+        with wp.ScopedCapture() as capture:
+            # Keep the same input buffer at the start of every graph replay.
+            for _ in range(2):
+                solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+                state_in, state_out = state_out, state_in
+        _assert_style3d_deterministic_options()
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+        return _snapshot(state_in, ("particle_q", "particle_qd"))
+
+    saw_contact = False
+    saw_response = False
+    initial_positions = model.particle_q.numpy().tobytes()
+    for _ in range(3):
+        default_step()
+        deterministic_step()
+        saw_contact |= bool(np.any(solver.collision.contact_hessian_diags.numpy()))
+        saw_response |= state_in.particle_q.numpy().tobytes() != initial_positions
+    if not saw_contact:
+        raise AssertionError("the layered cloth scene produced no self-contact Hessian")
+    if not saw_response:
+        raise AssertionError("the layered cloth scene produced no contact response")
+    return _snapshot(state_in, ("particle_q", "particle_qd"))
+
+
+def _check_style3d_contact_determinism(device, use_graph):
+    with wp.ScopedDevice(device):
+        first = _run_style3d_contact_rollout(device, use_graph)
+        second = _run_style3d_contact_rollout(device, use_graph)
+    _assert_snapshots_equal(first, second)
+
+
+def test_style3d_contact_determinism(test, device, use_graph):
+    """Repeat layered-cloth self-contact bitwise with eager steps and CUDA graph replay."""
+    if use_graph and not wp.get_device(device).is_cuda:
+        test.skipTest("CUDA graph capture requires a CUDA device")
+    _run_isolated(test, "_check_style3d_contact_determinism", str(device), use_graph)
 
 
 def _build_branching_articulation(device):
@@ -787,6 +892,16 @@ for solver_name in ("xpbd", "semi_implicit", "featherstone"):
             use_graph=use_graph,
             check_output=False,
         )
+
+for use_graph in (False, True):
+    add_function_test(
+        TestSolverDeterminism,
+        f"test_style3d_contact_determinism{'_graph' if use_graph else ''}",
+        test_style3d_contact_determinism,
+        devices=devices,
+        use_graph=use_graph,
+        check_output=False,
+    )
 
 for gather_name in ("wrench", "xpbd_delta"):
     add_function_test(
