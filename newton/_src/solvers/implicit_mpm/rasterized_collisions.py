@@ -137,6 +137,21 @@ def _sq_dist_point_tri_at_origin(q: wp.vec3, e1: wp.vec3, e2: wp.vec3):
 
 
 @wp.func
+def _closest_point_inside_tri_at_origin(q: wp.vec3, e1: wp.vec3, e2: wp.vec3) -> bool:
+    e1e1 = wp.dot(e1, e1)
+    e1e2 = wp.dot(e1, e2)
+    e2e2 = wp.dot(e2, e2)
+    det = e1e1 * e2e2 - e1e2 * e1e2
+    if det > e1e1 * e2e2 * 1.0e-6:
+        e1p = wp.dot(e1, q)
+        e2p = wp.dot(e2, q)
+        s = (e2e2 * e1p - e1e2 * e2p) / det
+        t = (e1e1 * e2p - e1e2 * e1p) / det
+        return s >= 0.0 and t >= 0.0 and s + t <= 1.0
+    return False
+
+
+@wp.func
 def get_average_face_normal(
     mesh_id: wp.uint64,
     point: wp.vec3,
@@ -166,8 +181,11 @@ def get_average_face_normal(
         V1 = points[vidx[face_index * 3 + 1]]
         V2 = points[vidx[face_index * 3 + 2]]
 
-        sq_dist = _sq_dist_point_tri_at_origin(point - V0, V1 - V0, V2 - V0)
-        if sq_dist < eps_sq:
+        q = point - V0
+        e1 = V1 - V0
+        e2 = V2 - V0
+        sq_dist = _sq_dist_point_tri_at_origin(q, e1, e2)
+        if sq_dist < eps_sq and _closest_point_inside_tri_at_origin(q, e1, e2):
             face_normal += wp.mesh_eval_face_normal(mesh_id, face_index)
 
     return wp.normalize(face_normal)
