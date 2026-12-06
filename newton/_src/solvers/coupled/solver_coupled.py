@@ -21,7 +21,7 @@ from ...geometry import ParticleFlags, ShapeFlags
 from ...geometry.sdf_planar_recovery import MeshRecoveryData
 from ...sim import JointType, Model, ModelFlags, StateFlags
 from ..solver import SolverBase
-from ..tasks import scope_token, step_group, warp_task
+from ..tasks import scope, scope_token, step_group, warp_task
 from .interface import (
     CouplingEndpointKind,
     CouplingInterface,
@@ -482,6 +482,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
             couplers. The base class steps entries independently and
             reconciles owned state.
     """
+
+    #: The base step exchanges nothing between entries, so while it is recorded in a CUDA
+    #: graph each entry is recorded as a branch of its own (see
+    #: :mod:`newton._src.solvers.tasks`). Entries must then not write data they share
+    #: during the step. Set to ``False`` on an instance to record the sequential step.
+    records_tasks = True
 
     @dataclass(frozen=True)
     class Entry:
@@ -3022,7 +3028,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
-        # Tasks only matter to a subclass that records its own (``records_tasks``, see
+        # Tasks only matter to a solver that records its own (``records_tasks``, see
         # newton._src.solvers.tasks): its step then runs in a task group while it is
         # recorded in a CUDA graph. Otherwise the constructs are no-ops.
         with step_group(self):
@@ -3215,9 +3221,15 @@ class SolverCoupled(SolverBase, CouplingInterface):
     ) -> None:
         """Template method for coupling algorithms."""
         del state_out
+        # Entries exchange nothing here: each reads its own input state and writes its own
+        # output state, between the distribution and the reconciliation of the step. Each
+        # is a group of its own that only reads the sequence, so the entries are
+        # independent of each other while the tasks of one entry keep their order.
+        seq = scope_token()
         for name in self._solver_order:
             entry = self._entries[name]
-            self._step_entry(entry, control, contacts, dt)
+            with scope(reads=(seq,)) if self.records_tasks else contextlib.nullcontext():
+                self._step_entry(entry, control, contacts, dt)
 
     # ------------------------------------------------------------------
     # State distribution and reconciliation
