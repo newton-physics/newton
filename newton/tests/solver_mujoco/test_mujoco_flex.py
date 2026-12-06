@@ -203,6 +203,28 @@ class TestMuJoCoFlex(unittest.TestCase):
                     atol=1.0e-6,
                 )
 
+    def test_springs_pull_particles_to_their_rest_length(self):
+        """Springs pull toward ``spring_rest_length``, not toward the initial distance of their particles."""
+        # The discrete integrator constrains the spring to its rest length. Euler integrates the spring
+        # force, which swings the particle released 0.1 beyond the rest length to 0.1 inside it after half
+        # a period, pi * sqrt(m / k).
+        expected = {"discrete": 1.0, "euler": 0.9}
+        for use_mujoco_cpu, integrator in itertools.product((False, True), expected):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu, integrator=integrator):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.add_particle((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0)
+                builder.add_particle((1.1, 0.0, 0.0), (0.0, 0.0, 0.0), 1.0)
+                builder.add_spring(0, 1, 100.0, 0.0, 0.0)
+                builder.spring_rest_length[0] = 1.0
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, integrator=integrator)
+
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                for _ in range(314):
+                    solver.step(state_0, state_1, control, None, 1.0e-3)
+                    state_0, state_1 = state_1, state_0
+                np.testing.assert_allclose(state_0.particle_q.numpy()[1], [expected[integrator], 0.0, 0.0], atol=2.0e-3)
+
     def test_global_flex_gravity_mismatch_fails(self):
         """Reject different gravity for dynamic global flex particles and world 0 in one MuJoCo world."""
 
@@ -507,6 +529,22 @@ class TestMuJoCoFlex(unittest.TestCase):
                 getattr(model, name).assign(values)
                 with self.assertRaisesRegex(ValueError, "world 1 differ"):
                     SolverMuJoCo(model)
+
+        # Spring rest lengths are taken from world 0 as well.
+        def build_springs(rest_length):
+            builder = _builder()
+            for length in (1.0, rest_length):
+                builder.begin_world()
+                first = builder.add_particle((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0)
+                second = builder.add_particle((1.1, 0.0, 0.0), (0.0, 0.0, 0.0), 1.0)
+                builder.add_spring(first, second, 100.0, 0.0, 0.0)
+                builder.spring_rest_length[-1] = length
+                builder.end_world()
+            return builder.finalize()
+
+        SolverMuJoCo(build_springs(1.0))
+        with self.assertRaisesRegex(ValueError, "springs, their materials, or their flexes in world 1 differ"):
+            SolverMuJoCo(build_springs(1.2))
 
 
 if __name__ == "__main__":
