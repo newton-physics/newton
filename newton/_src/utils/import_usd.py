@@ -820,7 +820,7 @@ def parse_usd(
     # MuJoCo angle units (``mjc:compiler:angle``) are a scene-level compiler setting of the stage.
     # A subtree import may not contain a PhysicsScene. Resolve units from the first
     # scene on the composed stage; scenes outside a referenced default prim are not composed.
-    # Only the units come from that scene; the lookup runs once, when the first joint is parsed.
+    # This supplies joint parsing context without selecting the scene for other settings.
     units_scene_prim = physics_scene_prim
     units_scene_pending = physics_scene_prim is None and root_path != "/"
 
