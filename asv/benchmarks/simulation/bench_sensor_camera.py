@@ -13,7 +13,7 @@ renderer performance:
 - ``shapes_256``: 256 primitive shapes raining onto the ground and tumbling as they land.
 - ``cloth``: a 32x32-vertex cloth (1,922 triangles) dropping onto a sphere and draping over it.
 - ``particles``: a block of granular material collapsing onto a box and the ground.
-- ``gaussians``: the camera circling a rubber duck made of 20,000 Gaussian splats on a table.
+- ``gaussians``: the camera circling a potted plant made of 20,000 Gaussian splats on a table.
 
 Like MuJoCo Warp's render benchmarks, every scene moves, and only the shape and particle BVH
 refit and the color and depth render, including the deformable sync it performs, are timed.
@@ -275,8 +275,10 @@ _GRANULAR_EXTENT = 0.6
 _GRANULAR_VOXEL_SIZE = 0.05
 """MPM grid spacing [m]; one particle per cell along each axis."""
 _GAUSSIAN_SPLATS = 20000
-_DUCK_SCALE = 5.0
-"""Scale of the rubber duck, which is 6.2 cm long at scale 1, so it fills the view."""
+_PLANT_LEAVES = 16
+_POT_HEIGHT = 0.2
+_GAUSSIAN_LIGHT_DIRECTION = (-0.6, -0.4, -1.0)
+"""Directional-light travel direction in the Gaussian scene, also baked into the splat colors."""
 _TABLE_HEIGHT = 0.4
 
 
@@ -339,61 +341,92 @@ def _build_particles() -> newton.ModelBuilder:
     return builder
 
 
-def _duck_splats() -> newton.Gaussian:
-    """The newton-assets rubber duck as Gaussian splats lying flat on its surface, like a scanned object."""
-    from pxr import Usd, UsdGeom  # noqa: PLC0415
-
-    stage = Usd.Stage.Open(str(newton.utils.download_asset("manipulation_objects/rubber_duck") / "model.usda"))
-    mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/root/Model/SurfaceMesh"))
-    to_world = UsdGeom.Xformable(mesh.GetPrim()).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
-    points = _DUCK_SCALE * np.array([to_world.Transform(p) for p in mesh.GetPointsAttr().Get()])
-    triangles = points[np.asarray(mesh.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)]
-
-    # Sample the surface uniformly by area.
+def _plant_splats() -> newton.Gaussian:
+    """A potted plant of Gaussian splats with baked lighting, like a scanned object."""
     rng = np.random.default_rng(1)
-    cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    area = 0.5 * np.linalg.norm(cross, axis=1)
-    faces = rng.choice(len(triangles), _GAUSSIAN_SPLATS, p=area / area.sum())
-    u, v = rng.random((2, _GAUSSIAN_SPLATS))
-    flip = u + v > 1.0
-    u[flip], v[flip] = 1.0 - u[flip], 1.0 - v[flip]
-    corners = triangles[faces]
-    positions = (
-        corners[:, 0] + u[:, None] * (corners[:, 1] - corners[:, 0]) + v[:, None] * (corners[:, 2] - corners[:, 0])
-    )
+    pot_splats, soil_splats = 4500, 1100
+    leaf_splats = (_GAUSSIAN_SPLATS - pot_splats - soil_splats) // _PLANT_LEAVES
+    to_light = -np.asarray(_GAUSSIAN_LIGHT_DIRECTION) / np.linalg.norm(_GAUSSIAN_LIGHT_DIRECTION)
 
-    # Flat splats: rotate each one's thin z axis onto its face normal.
-    normals = cross[faces] / np.linalg.norm(cross[faces], axis=1, keepdims=True)
+    def lit(albedo, normals, two_sided=False):
+        # Bake a key light and a sky/ground ambient term into the splat colors.
+        key = np.abs(normals @ to_light) * 0.8 if two_sided else np.maximum(normals @ to_light, 0.0)
+        sky = 0.5 + 0.5 * normals[:, 2]
+        return albedo * (0.35 * sky + 0.12 * (1.0 - sky) + 0.75 * key)[:, None]
+
+    # Terracotta pot: a cone widening from 10 to 14 cm radius, with a rim band, darker near its base.
+    s, angle = rng.random(pot_splats), rng.uniform(0.0, 2.0 * np.pi, pot_splats)
+    z = _POT_HEIGHT * s
+    rim = z > _POT_HEIGHT - 0.03
+    r = 0.10 + 0.04 * s + 0.012 * rim
+    pot_pos = np.stack([r * np.cos(angle), r * np.sin(angle), z], 1)
+    pot_normal = np.stack([np.cos(angle), np.sin(angle), np.full(pot_splats, -0.2)], 1)
+    pot_normal /= np.linalg.norm(pot_normal, axis=1, keepdims=True)
+    terracotta = [0.78, 0.40, 0.24] * (1.0 + 0.08 * rim[:, None] + rng.uniform(-0.06, 0.06, (pot_splats, 1)))
+    pot_color = lit(terracotta, pot_normal) * (0.6 + 0.4 * np.clip(z / 0.06, 0.0, 1.0))[:, None]
+
+    # Soil filling the pot just below its rim.
+    r, angle = 0.135 * np.sqrt(rng.random(soil_splats)), rng.uniform(0.0, 2.0 * np.pi, soil_splats)
+    soil_pos = np.stack(
+        [r * np.cos(angle), r * np.sin(angle), _POT_HEIGHT - 0.02 + rng.normal(0.0, 0.003, soil_splats)], 1
+    )
+    soil_normal = np.tile([0.0, 0.0, 1.0], (soil_splats, 1))
+    soil_color = 0.8 * lit([0.22, 0.14, 0.09] * (1.0 + rng.uniform(-0.25, 0.25, (soil_splats, 1))), soil_normal)
+
+    # Leaves: blades whose midlines leave the soil steeply and droop toward their tips, integrated
+    # in 63 steps; s runs along each blade and t across it.
+    azimuth = 2.0 * np.pi * np.arange(_PLANT_LEAVES) / _PLANT_LEAVES + rng.uniform(-0.2, 0.2, _PLANT_LEAVES)
+    length, width = rng.uniform(0.32, 0.48, _PLANT_LEAVES), rng.uniform(0.045, 0.065, _PLANT_LEAVES)
+    elevation = (
+        rng.uniform(1.15, 1.45, (_PLANT_LEAVES, 1))
+        - rng.uniform(1.4, 2.0, (_PLANT_LEAVES, 1)) * (np.arange(64) / 63) ** 1.6
+    )
+    out = np.stack([np.cos(azimuth), np.sin(azimuth), np.zeros(_PLANT_LEAVES)], 1)
+    steps = np.cos(elevation)[..., None] * out[:, None] + np.sin(elevation)[..., None] * [0.0, 0.0, 1.0]
+    midline = np.cumsum(np.concatenate([np.zeros((_PLANT_LEAVES, 1, 3)), steps[:, :-1]], 1), 1)
+    midline = midline * (length / 63)[:, None, None] + (0.015 * out + [0.0, 0.0, _POT_HEIGHT - 0.02])[:, None]
+    leaf = np.repeat(np.arange(_PLANT_LEAVES), leaf_splats)
+    s, t = rng.random(len(leaf)) ** 0.85, rng.uniform(-1.0, 1.0, len(leaf))
+    step = np.minimum((s * 63).astype(int), 62)
+    blend = (s * 63 - step)[:, None]
+    center = (1.0 - blend) * midline[leaf, step] + blend * midline[leaf, step + 1]
+    side = np.stack([-np.sin(azimuth), np.cos(azimuth), np.zeros(_PLANT_LEAVES)], 1)[leaf]
+    width = width[leaf]
+    normal = np.cross(side, steps[leaf, step])
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    across = t * width * np.sin(np.pi * s) ** 0.7 * (1.0 - 0.3 * s)
+    leaf_pos = center + across[:, None] * side + (0.75 * across**2 / width)[:, None] * normal
+    leaf_normal = normal - (0.6 * t)[:, None] * side
+    leaf_normal /= np.linalg.norm(leaf_normal, axis=1, keepdims=True)
+    green = (1.0 - s[:, None]) * [0.10, 0.32, 0.10] + s[:, None] * [0.38, 0.62, 0.18]
+    midrib, edge = (np.abs(t) < 0.08)[:, None], (np.abs(t) > 0.88)[:, None]
+    green = np.where(midrib, 1.35 * green + [0.05, 0.05, 0.0], np.where(edge, 1.15 * green + [0.06, 0.04, 0.0], green))
+    green *= 1.0 + rng.uniform(-0.07, 0.07, (len(leaf), 1))
+    # Inner leaves are shaded by the outer ones.
+    leaf_color = 1.25 * lit(green, leaf_normal, two_sided=True) * (0.65 + 0.35 * np.clip(s / 0.35, 0.0, 1.0))[:, None]
+
+    positions = np.concatenate([pot_pos, soil_pos, leaf_pos])
+    normals = np.concatenate([pot_normal, soil_normal, leaf_normal])
+    color = np.clip(np.concatenate([pot_color, soil_color, leaf_color]), 0.0, 1.0)
+    radius = np.concatenate([np.full(pot_splats, 0.0075), np.full(soil_splats, 0.008), np.full(len(leaf), 0.0045)])
+
+    # Flat splats: rotate each one's thin z axis onto its normal.
     half = normals + np.array([0.0, 0.0, 1.0])
     half /= np.maximum(np.linalg.norm(half, axis=1, keepdims=True), 1.0e-6)
-    rotations = np.concatenate([np.cross([0.0, 0.0, 1.0], half), np.sum(half * [0.0, 0.0, 1.0], 1, keepdims=True)], 1)
+    rotations = np.concatenate([np.cross([0.0, 0.0, 1.0], half), half[:, 2:]], 1)
     rotations[normals[:, 2] < -0.999] = [1.0, 0.0, 0.0, 0.0]
-    radius = 1.2 * math.sqrt(area.sum() / _GAUSSIAN_SPLATS)
-
-    # A yellow duck with an orange bill on the front (-y) of its head.
-    head = positions[:, 2] > positions[:, 2].min() + 0.5 * np.ptp(positions[:, 2])
-    head_z, head_y = positions[head, 2], positions[head, 1]
-    beak = (
-        head
-        & (positions[:, 1] < head_y.min() + 0.3 * np.ptp(head_y))
-        & (positions[:, 2] > head_z.min() + 0.1 * np.ptp(head_z))
-        & (positions[:, 2] < head_z.min() + 0.55 * np.ptp(head_z))
-    )
-    color = np.where(beak[:, None], [0.95, 0.45, 0.1], [0.98, 0.82, 0.15]) + rng.uniform(
-        -0.04, 0.04, (_GAUSSIAN_SPLATS, 3)
-    )
     return newton.Gaussian(
         positions=positions.astype(np.float32),
         rotations=rotations.astype(np.float32),
-        scales=np.tile([radius, radius, 0.2 * radius], (_GAUSSIAN_SPLATS, 1)).astype(np.float32),
-        opacities=np.full(_GAUSSIAN_SPLATS, 0.95, dtype=np.float32),
+        scales=(radius[:, None] * [1.0, 1.0, 0.2]).astype(np.float32),
+        opacities=np.full(len(positions), 0.95, dtype=np.float32),
         # Degree-0 spherical harmonics coefficients of ``color``.
         sh_coeffs=((color - 0.5) / 0.28209479177387814).astype(np.float32),
     )
 
 
 def _build_gaussians() -> newton.ModelBuilder:
-    """A large rubber duck made of Gaussian splats, standing on a table."""
+    """A potted plant made of Gaussian splats, standing on a table."""
     builder = newton.ModelBuilder()
     builder.add_shape_box(
         -1,
@@ -405,8 +438,8 @@ def _build_gaussians() -> newton.ModelBuilder:
     )
     builder.add_shape_gaussian(
         -1,
-        xform=wp.transform(wp.vec3(0.0, 0.0, _TABLE_HEIGHT + 0.04 * _DUCK_SCALE), wp.quat_identity()),
-        gaussian=_duck_splats(),
+        xform=wp.transform(wp.vec3(0.0, 0.0, _TABLE_HEIGHT), wp.quat_identity()),
+        gaussian=_plant_splats(),
     )
     return builder
 
@@ -901,7 +934,7 @@ SCENES: dict[str, ScenePreset] = {
         Orbit,
         camera_eye=(1.25, 0.0, 1.15),
         camera_target=(0.0, 0.0, 0.6),
-        light_direction=(-0.6, -0.4, -1.0),
+        light_direction=_GAUSSIAN_LIGHT_DIRECTION,
     ),
 }
 
