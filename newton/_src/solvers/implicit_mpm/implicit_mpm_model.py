@@ -128,6 +128,20 @@ def _get_shape_mesh(
         )
         return mesh
 
+    elif geo_type == newton.GeoType.ELLIPSOID:
+        if len(geo_scale) == 1:
+            radii = (geo_scale[0],) * 3
+        else:
+            radii = tuple(geo_scale[:3])
+        return newton.Mesh.create_ellipsoid(
+            radii[0],
+            radii[1],
+            radii[2],
+            compute_normals=False,
+            compute_uvs=False,
+            compute_inertia=False,
+        )
+
     elif geo_type == newton.GeoType.CAPSULE:
         radius, half_height = geo_scale[:2]
         mesh = newton.Mesh.create_capsule(
