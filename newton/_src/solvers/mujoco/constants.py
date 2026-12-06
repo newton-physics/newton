@@ -5,6 +5,30 @@
 
 from __future__ import annotations
 
+_STATIC_COLLISION_PROXY_METADATA = "newton:static_collision_proxy_v1"
+"""MJCF text item describing exported world-shape proxies and generated contact pairs."""
+
+_MJCF_PAIR_DEFAULTS = {
+    "condim": (3.0,),
+    "solref": (0.02, 1.0),
+    "solreffriction": (0.0, 0.0),
+    "solimp": (0.9, 0.95, 0.001, 0.5, 2.0),
+    "margin": (0.0,),
+    "gap": (0.0,),
+    "friction": (1.0, 1.0, 0.005, 0.0001, 0.0001),
+    "adhesion": (0.0,),
+}
+
+
+def _canonical_mjcf_pair(attrib: dict[str, str]) -> dict[str, list[float]]:
+    """Resolve a pair's numeric attributes against MuJoCo's implicit defaults."""
+    result = {}
+    for name, default in _MJCF_PAIR_DEFAULTS.items():
+        values = [float(value) for value in attrib.get(name, "").split()]
+        result[name] = values + list(default[len(values) :])
+    return result
+
+
 DEFAULT_LIMIT_SOLREF = (0.02, 1.0)
 """MuJoCo's implicit default joint-limit solref pair."""
 

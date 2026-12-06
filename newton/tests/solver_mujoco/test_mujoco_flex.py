@@ -110,6 +110,47 @@ class TestMuJoCoFlex(unittest.TestCase):
         self.assertNotEqual(mj_model.flex_contype[0], 0)
         self.assertFalse(np.any(mj_model.geom_contype & mj_model.flex_contype[0]))
 
+    def test_static_filter_preserves_flex_bit_and_group_contacts(self):
+        """An effective world filter must not consume a flex's last collision bit."""
+        import mujoco
+
+        builder = _builder()
+        group_shapes = []
+        for group in range(1, 33):
+            x = 10.0 if group == 2 else 10.0 * group
+            body = builder.add_body(xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group, gap=0.0)
+            group_shapes.append([builder.add_shape_sphere(body, radius=0.1, cfg=cfg) for _ in range(9)])
+        other_body = builder.add_body(xform=wp.transform((10.19, 0.0, 0.0), wp.quat_identity()))
+        same_group = builder.add_shape_sphere(
+            other_body, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(collision_group=1, gap=0.0)
+        )
+        static = builder.add_shape_sphere(
+            -1,
+            xform=wp.transform((10.0, 0.0, 0.15), wp.quat_identity()),
+            radius=0.1,
+            cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1, gap=0.0),
+        )
+        builder.add_shape_collision_filter_pair(static, group_shapes[0][0])
+        _add_rope(builder, 1000.0)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        mj_model = solver.mj_model
+        self.assertNotEqual(mj_model.flex_contype[0], 0)
+        self.assertFalse(np.any(mj_model.geom_contype & mj_model.flex_contype[0]))
+        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+        data = mujoco.MjData(mj_model)
+        mujoco.mj_forward(mj_model, data)
+        actual = {
+            tuple(sorted((int(mapping[contact.geom1]), int(mapping[contact.geom2]))))
+            for contact in data.contact[: data.ncon]
+        }
+        expected = {tuple(sorted((static, shape))) for shapes in group_shapes[:2] for shape in shapes}
+        expected.remove(tuple(sorted((static, group_shapes[0][0]))))
+        expected.update(tuple(sorted((same_group, shape))) for shape in group_shapes[0])
+        self.assertEqual(actual, expected)
+        self.assertEqual(data.ncon, len(expected))
+
     def test_cloth_falls_onto_ground_in_each_world(self):
         """Replicated cloths rest on the ground while a massless particle stays pinned."""
         cloth = _builder()

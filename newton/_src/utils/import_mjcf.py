@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
 import re
@@ -26,10 +28,12 @@ from ..sim.model import Model
 from ..solvers.mujoco import dcmotor
 from ..solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_DOMAIN_UNSET, compile_collision_masks
 from ..solvers.mujoco.constants import (
+    _STATIC_COLLISION_PROXY_METADATA,
     DEFAULT_LIMIT_SOLREF,
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
     SOLREF_MODE_RAW,
+    _canonical_mjcf_pair,
 )
 from ..solvers.mujoco.enums import EqType, _ActuatorGainType
 from ..solvers.mujoco.equality import _add_equality_constraint
@@ -777,6 +781,18 @@ def parse_mjcf(
     start_body_count = len(builder.body_mass)
 
     contact_sections = root.findall("contact")
+    proxy_text = next(
+        (item for item in root.findall("custom/text") if item.get("name") == _STATIC_COLLISION_PROXY_METADATA), None
+    )
+    proxy_metadata = (
+        json.loads(base64.b64decode(proxy_text.get("data") or proxy_text.text)) if proxy_text is not None else {}
+    )
+    proxy_names = set(proxy_metadata.get("bodies", ()))
+    generated_pairs_by_name = {pair["name"]: pair for pair in proxy_metadata.get("pairs", ())}
+    generated_pairs_by_geoms = {frozenset(pair["geoms"]): pair for pair in proxy_metadata.get("pairs", ())}
+    restored_pairs_by_name = {pair["name"]: pair for pair in proxy_metadata.get("restored", ())}
+    restored_pairs_by_geoms = {frozenset(pair["geoms"]): pair for pair in proxy_metadata.get("restored", ())}
+    defer_fixed_parent_filters = any(proxy_metadata.get(key) for key in ("eligible", "pairs", "restored"))
 
     use_degrees = True  # angles are in degrees by default
     eulerseq = "xyz"  # default sequence (lowercase = intrinsic axes, per MuJoCo)
@@ -951,7 +967,7 @@ def parse_mjcf(
         nonlocal class_children
         nonlocal class_defaults
         class_name = "__all__"
-        if "class" in node.attrib:
+        if "class" in node.attrib and not (parent is None and node.attrib["class"] == "main"):
             class_name = node.attrib["class"]
             class_parent[class_name] = parent
             parent = parent or "__all__"
@@ -963,7 +979,7 @@ def parse_mjcf(
             class_defaults[class_name] = {}
         for child in node:
             if child.tag == "default":
-                parse_default(child, node.get("class"))
+                parse_default(child, class_name)
             else:
                 class_defaults[class_name][child.tag] = (
                     material_attrib(child) if child.tag == "material" else child.attrib
@@ -995,6 +1011,9 @@ def parse_mjcf(
                     class_defaults[child_name] = merge_attrib(class_defaults[class_name], class_defaults[child_name])
                 resolve_defaults(child_name)
 
+    # MuJoCo's implicit top-level class is named "main", whether or not
+    # the top-level <default> spells that name explicitly.
+    class_defaults["main"] = class_defaults["__all__"]
     resolve_defaults("__all__")
 
     def is_ignored_class(name: str) -> bool:
@@ -1005,6 +1024,13 @@ def parse_mjcf(
         if element_class is not None and element_class in class_defaults:
             return class_defaults[element_class]
         return ambient_defaults
+
+    def resolve_body_defaults(body: ET.Element, incoming_defaults: dict) -> dict | None:
+        """Resolve a body's childclass, or skip the body when that class is ignored."""
+        body_class = body.get("childclass")
+        if body_class is not None and is_ignored_class(body_class):
+            return None
+        return resolve_class_defaults(body_class, incoming_defaults)
 
     def resolve_element_attrib(element, tag: str, ambient_defaults: dict | None = None) -> dict:
         """Merge an element's attributes over its class defaults for `tag`; explicit attributes win."""
@@ -2748,14 +2774,9 @@ def parse_mjcf(
         # Infer if this is a root body by checking if parent matches the outer parent_body parameter
         # Root bodies are direct children of <worldbody>, where parent == parent_body (closure variable)
         is_mjcf_root = parent == parent_body
-        body_class = body.get("childclass")
-        if body_class is None:
-            body_class = childclass
-            defaults = incoming_defaults
-        else:
-            if is_ignored_class(body_class):
-                return
-            defaults = resolve_class_defaults(body_class, incoming_defaults)
+        defaults = resolve_body_defaults(body, incoming_defaults)
+        if defaults is None:
+            return
         body_attrib = body.attrib
         body_name = body_attrib.get("name", f"body_{builder.body_count}")
         body_name = sanitize_name(body_name)
@@ -3055,6 +3076,8 @@ def parse_mjcf(
             custom_attributes=body_custom_attributes,
         )
         body_name_to_idx[body_name] = link
+        if "name" in body_attrib:
+            raw_body_name_to_idx[body_attrib["name"]] = link
 
         if joint_type is None:
             joint_type = JointType.D6
@@ -3149,6 +3172,14 @@ def parse_mjcf(
                         parent=parent,
                     )
                 )
+            if defer_fixed_parent_filters:
+                joint_idx = joint_indices[-1]
+                if (
+                    builder.joint_type[joint_idx] == JointType.FIXED
+                    and builder.joint_collision_filter_parent[joint_idx]
+                ):
+                    builder.joint_collision_filter_parent[joint_idx] = False
+                    deferred_fixed_parent_joints.append(joint_idx)
 
         else:
             # The body's MJCF joints become one Newton joint, which applies slides in the parent frame before hinges
@@ -3225,19 +3256,26 @@ def parse_mjcf(
                     rotated_joint_pos = wp.quat_rotate(body_ori_for_joints, joint_pos)
                     parent_xform_for_joint = wp.transform(body_pos_for_joints + rotated_joint_pos, body_ori_for_joints)
 
+                # Rebuild implicit fixed-joint filters after restored endpoints
+                # are known, so they cannot erase saved Newton eligibility.
+                defer_parent_filter = joint_type == JointType.FIXED and defer_fixed_parent_filters
                 joint_idx = builder.add_joint(
                     joint_type,
                     parent=parent,
                     child=link,
                     linear_axes=linear_axes,
                     angular_axes=angular_axes,
-                    collision_filter_parent=None if joint_type == JointType.FIXED else joint_filter_parent,
+                    collision_filter_parent=False
+                    if defer_parent_filter
+                    else (None if joint_type == JointType.FIXED else joint_filter_parent),
                     label=joint_label,
                     parent_xform=parent_xform_for_joint,
                     child_xform=wp.transform(joint_pos, wp.quat_identity()),
                     custom_attributes=joint_custom_attributes | dof_custom_attributes,
                 )
                 joint_indices.append(joint_idx)
+                if defer_parent_filter:
+                    deferred_fixed_parent_joints.append(joint_idx)
 
                 # Populate per-MJCF-joint DOF mapping for actuator resolution
                 # This allows actuators to target specific DOFs when multiple MJCF joints are combined
@@ -3726,9 +3764,12 @@ def parse_mjcf(
     # Maps tendon names to their index in the tendon custom attributes.
     # Used to resolve actuators targeting tendons.
     tendon_name_to_idx: dict[str, int] = {}
-    # Maps raw MJCF body/site names to their builder indices.
-    # Used to resolve equality constraints and actuators that reference entities by their short name.
+    # Maps sanitized MJCF body/site names to builder indices for equality
+    # constraints and actuators; excludes also need exact raw body names.
     body_name_to_idx: dict[str, int] = {}
+    raw_body_name_to_idx: dict[str, int] = {}
+    proxy_shapes: dict[str, list[int]] = {}
+    deferred_fixed_parent_joints: list[int] = []
     site_name_to_idx: dict[str, int] = {}
     # Spatial tendons need exact authored names within this import, without label aliases.
     raw_site_name_to_idx: dict[str, int] = {}
@@ -3759,15 +3800,36 @@ def parse_mjcf(
             effective_xform = xform
 
         for body in world.findall("body"):
-            body_name = sanitize_name(body.attrib.get("name", f"body_{builder.body_count}"))
-            root_body_boundaries.append((len(joint_indices), body_name))
-            parse_body(
-                body,
-                root_parent,
-                world_defaults,
-                incoming_xform=effective_xform,
-                parent_label_path=root_label_path,
-            )
+            raw_body_name = body.attrib.get("name")
+            body_name = sanitize_name(raw_body_name or f"body_{builder.body_count}")
+            if raw_body_name in proxy_names:
+                proxy_defaults = resolve_body_defaults(body, world_defaults)
+                if proxy_defaults is None:
+                    continue
+                proxy_xform = xform * wp.transform(
+                    parse_vec(body.attrib, "pos", (0.0, 0.0, 0.0)) * scale, parse_orientation(body.attrib)
+                )
+                shape_start = len(builder.shape_type)
+                visual_shapes.extend(
+                    _process_body_geoms(
+                        body.findall("geom"),
+                        proxy_defaults,
+                        body_name,
+                        -1,
+                        incoming_xform=proxy_xform,
+                        label_prefix=f"{root_label_path}/{body_name}",
+                    )
+                )
+                proxy_shapes[raw_body_name] = list(range(shape_start, len(builder.shape_type)))
+            else:
+                root_body_boundaries.append((len(joint_indices), body_name))
+                parse_body(
+                    body,
+                    root_parent,
+                    world_defaults,
+                    incoming_xform=effective_xform,
+                    parent_label_path=root_label_path,
+                )
 
         # -----------------
         # add static geoms — partition by class so `parse_visuals=False` /
@@ -3866,6 +3928,16 @@ def parse_mjcf(
                 return idx
         return None
 
+    restored_shape_pairs: set[tuple[int, int]] = set()
+    # Some eligible pairs have no native MuJoCo pair because both endpoints
+    # belong to the same or two DOF-less weld roots.
+    for geom1_name, geom2_name in proxy_metadata.get("eligible", ()):
+        geom1_idx = raw_geom_name_to_idx.get(geom1_name)
+        geom2_idx = raw_geom_name_to_idx.get(geom2_name)
+        if geom1_idx is not None and geom2_idx is not None:
+            restored_shape_pairs.add(tuple(sorted((geom1_idx, geom2_idx))))
+    seen_generated_names: set[str] = set()
+
     if has_pair_attrs:
         # Parse <pair> elements - explicit contact pairs with custom properties
         pairs = (pair for contact in contact_sections for pair in contact.findall("pair"))
@@ -3873,6 +3945,31 @@ def parse_mjcf(
             merged_attrib = resolve_element_attrib(pair, "pair")
             geom1_name = pair.get("geom1")
             geom2_name = pair.get("geom2")
+            generated_pair = generated_pairs_by_name.get(pair.get("name"))
+            if generated_pair is None and geom1_name and geom2_name:
+                generated_pair = generated_pairs_by_geoms.get(frozenset((geom1_name, geom2_name)))
+            if generated_pair is not None:
+                seen_generated_names.add(generated_pair["name"])
+            if generated_pair is not None and (
+                (geom1_name, geom2_name) != tuple(generated_pair["geoms"])
+                or _canonical_mjcf_pair(merged_attrib) != generated_pair["values"]
+            ):
+                raise ValueError(
+                    f"Generated contact pair {generated_pair['name']!r} was edited. "
+                    "Change supported geom materials to retain automatic mixing, or make a supported authored override by "
+                    f"decoding the base64 JSON in custom/text '{_STATIC_COLLISION_PROXY_METADATA}' and moving "
+                    "this pair's name and geoms from 'pairs' to 'restored' before re-encoding it. "
+                    "Newton does not support authored pair adhesion."
+                )
+
+            restored_pair = restored_pairs_by_name.get(pair.get("name"))
+            if restored_pair is not None and frozenset(restored_pair["geoms"]) != frozenset((geom1_name, geom2_name)):
+                raise ValueError(
+                    f"Restored contact pair {restored_pair['name']!r} has edited endpoints. "
+                    "Restore its saved endpoints or remove its entry from 'restored' for a native-only override."
+                )
+            if restored_pair is None and geom1_name and geom2_name:
+                restored_pair = restored_pairs_by_geoms.get(frozenset((geom1_name, geom2_name)))
 
             if not geom1_name or not geom2_name:
                 if verbose:
@@ -3890,6 +3987,18 @@ def parse_mjcf(
                 if verbose:
                     logger.warning("<pair> references unknown geom '%s', skipping", geom2_name)
                 continue
+            if generated_pair is not None or restored_pair is not None:
+                # Both generated and authored restoration pairs bypass the
+                # representation's body excludes in Newton.
+                restored_shape_pairs.add(tuple(sorted((geom1_idx, geom2_idx))))
+            if generated_pair is not None:
+                # Preserve automatic material mixing for unchanged rows.
+                continue
+            if restored_pair is not None and _canonical_mjcf_pair(merged_attrib)["adhesion"] != [0.0]:
+                raise ValueError(
+                    f"Restored contact pair {restored_pair['name']!r} has nonzero adhesion, "
+                    "which Newton does not support for authored pairs."
+                )
 
             # Parse attributes using the standard custom attribute parsing
             pair_attrs = parse_custom_attributes(merged_attrib, builder_custom_attr_pair, parsing_mode="mjcf")
@@ -3911,6 +4020,39 @@ def parse_mjcf(
 
             if verbose:
                 logger.info("Parsed contact pair: %s (%s) <-> %s (%s)", geom1_name, geom1_idx, geom2_name, geom2_idx)
+    missing_generated = generated_pairs_by_name.keys() - seen_generated_names
+    if missing_generated:
+        raise ValueError(
+            f"Generated contact pair(s) {sorted(missing_generated)!r} are missing or their names and endpoints changed. "
+            "Restore the saved pairs, or move their name and geoms from 'pairs' to 'restored' in the base64 JSON "
+            f"of custom/text '{_STATIC_COLLISION_PROXY_METADATA}' and keep the pair names for authored overrides."
+        )
+
+    for joint_idx in deferred_fixed_parent_joints:
+        parent = builder.joint_parent[joint_idx]
+        child = builder.joint_child[joint_idx]
+        builder.joint_collision_filter_parent[joint_idx] = True
+        for child_shape in builder.body_shapes[child]:
+            if not builder._shape_filters_parent(child_shape):
+                continue
+            world = builder.shape_world[child_shape] if parent == -1 else -1
+            for parent_shape in builder.body_shapes[parent]:
+                if (
+                    builder._shape_filters_parent(parent_shape, world)
+                    and tuple(sorted((parent_shape, child_shape))) not in restored_shape_pairs
+                ):
+                    builder.add_shape_collision_filter_pair(parent_shape, child_shape)
+
+    def body_colliders(name):
+        shapes = proxy_shapes.get(name)
+        if shapes is None:
+            body_idx = raw_body_name_to_idx.get(name)
+            if body_idx is None:
+                if verbose:
+                    logger.warning("<exclude> references unknown body '%s', skipping", name)
+                return None
+            shapes = builder.body_shapes[body_idx]
+        return [shape for shape in shapes if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES]
 
     # Parse <exclude> elements - body pairs to exclude from collision detection
     for contact in contact_sections:
@@ -3923,33 +4065,20 @@ def parse_mjcf(
                     logger.warning("<exclude> element missing body1 or body2 attribute, skipping")
                 continue
 
-            # Normalize body names the same way parse_body() does (replace '-' with '_')
-            body1_name = body1_name.replace("-", "_")
-            body2_name = body2_name.replace("-", "_")
-
-            # Look up body indices by raw MJCF name
-            body1_idx = body_name_to_idx.get(body1_name)
-            if body1_idx is None:
-                if verbose:
-                    logger.warning("<exclude> references unknown body '%s', skipping", body1_name)
+            body1_shapes = body_colliders(body1_name)
+            body2_shapes = body_colliders(body2_name)
+            if body1_shapes is None or body2_shapes is None:
                 continue
 
-            body2_idx = body_name_to_idx.get(body2_name)
-            if body2_idx is None:
-                if verbose:
-                    logger.warning("<exclude> references unknown body '%s', skipping", body2_name)
-                continue
-
-            # The broad phase only ever tests colliding shapes, so sites and visual-only shapes need no filter pairs.
-            body1_shapes, body2_shapes = (
-                [shape for shape in builder.body_shapes[body] if builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES]
-                for body in (body1_idx, body2_idx)
-            )
-
-            # Add all shape pairs from these bodies to collision filter
+            # The saved MuJoCo representation excludes whole body pairs, then
+            # restores the allowed subset as explicit generated geom pairs.
+            restored_count = 0
             for shape1_idx in body1_shapes:
                 for shape2_idx in body2_shapes:
-                    builder.add_shape_collision_filter_pair(shape1_idx, shape2_idx)
+                    if tuple(sorted((shape1_idx, shape2_idx))) in restored_shape_pairs:
+                        restored_count += 1
+                    else:
+                        builder.add_shape_collision_filter_pair(shape1_idx, shape2_idx)
 
             if verbose:
                 logger.info(
@@ -3958,7 +4087,7 @@ def parse_mjcf(
                     len(body1_shapes),
                     body2_name,
                     len(body2_shapes),
-                    len(body1_shapes) * len(body2_shapes),
+                    len(body1_shapes) * len(body2_shapes) - restored_count,
                 )
 
     # -----------------

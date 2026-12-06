@@ -1151,9 +1151,40 @@ The groups take one bit per positive group with more than one shape, or
 ``ceil(log2(n))`` bits for ``n`` negative groups if that is more, because the
 negative groups reuse the bits of the positive groups. One more bit is shared
 by all single-shape positive groups if there is a negative group. If they need
-more than 32 bits, leave no bit for flexes, or an excluded pair between two
-bodies is not covered by an exclude, the solver uses the established legacy
-graph-color approximation, which may allow extra contacts.
+more than 32 bits, leave no bit for flexes, or an excluded pair is not covered
+by a body exclude, this group-only representation is insufficient.
+
+For homogeneous geometry with an effective explicit filter between a
+world-owned shape and a body shape, the solver then represents filtered world
+shapes with fixed MuJoCo bodies. It uses body excludes for the filters and
+explicit contact pairs to restore other allowed shape pairs hidden by those
+excludes. If group masks do not fit or would consume the bit needed by flexes,
+body excludes also carry the group restrictions. Generated pairs use the same
+material-mixing rules as ordinary contacts and update when shape properties
+change; authored contact pairs retain their overrides. MuJoCo's usual
+suppression of contacts between immovable weld groups still applies.
+``save_to_mjcf`` records which bodies and pairs it generated so Newton can
+restore world ownership and the original shape filters when re-importing
+the file. A generated pair with unchanged contact properties resumes automatic
+material mixing, including when its numbers have only been reformatted.
+Newton rejects changes to a generated pair's contact properties or endpoints
+rather than silently discarding them. To keep automatic mixing, edit the geom
+materials instead. To make a supported authored pair override, base64-decode
+the JSON in ``custom/text`` named ``newton:static_collision_proxy_v1``, move
+that pair's ``name`` and ``geoms`` from the ``pairs`` list to ``restored``,
+and re-encode the JSON. This preserves its Newton collision eligibility.
+Newton does not support nonzero adhesion on authored pairs.
+
+An originally eligible authored pair also remains eligible on re-import;
+an authored pair that overrides a Newton filter remains native-only.
+Unmodified MuJoCo still uses the explicit bodies and pairs.
+
+Without an effective world-shape filter, the solver instead uses the
+established legacy graph-color approximation when group-only masks are
+insufficient; that approximation may allow extra contacts. Heterogeneous
+per-world geometry uses shared slot masks rather than this world-shape
+fallback. It requires matching groups and filters across worlds and raises if
+the shared collision graph cannot be encoded exactly.
 
 .. _mujoco-margin-gap-mapping:
 
