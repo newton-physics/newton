@@ -296,6 +296,11 @@ python -m newton.examples --describe robot_omniwheel
         <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_robot_asroballet.jpg" alt="asRoBallet">
       </a>
     </td>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/robot/example_robot_actuator_networks.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_robot_actuator_networks.jpg" alt="Actuator Networks">
+      </a>
+    </td>
   </tr>
   <tr>
     <td align="center" width="33%">
@@ -303,6 +308,9 @@ python -m newton.examples --describe robot_omniwheel
     </td>
     <td align="center" width="33%">
       <code>python -m newton.examples robot_asroballet</code>
+    </td>
+    <td align="center" width="33%">
+      <code>python -m newton.examples robot_actuator_networks</code>
     </td>
   </tr>
   <tr>
