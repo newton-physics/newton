@@ -241,6 +241,11 @@ def solve_tendon_stretch(
     linear_denom = (dt + gamma) * denom + compliance / dt
     if linear_denom > 0.0:
         d_lambda = d_lambda / linear_denom
+    else:
+        # A rigid span with zero effective mass (immovable endpoints, or both
+        # guides on one body) cannot correct its length, so it must not
+        # accumulate an impulse across iterations.
+        d_lambda = 0.0
 
     d_lambda = d_lambda * relaxation
 
