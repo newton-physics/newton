@@ -11,7 +11,14 @@ capstan slip through the guide friction coefficient.
 import warp as wp
 
 from ...sim.tendon import TendonGuideType
-from ..tendon_kernels import tendon_body_pose, tendon_material_tension, tendon_segment_length_rate
+from ..tendon_kernels import (
+    tendon_body_pose,
+    tendon_damping_bounds,
+    tendon_damping_tangent,
+    tendon_damping_tension,
+    tendon_material_tension,
+    tendon_segment_length_rate,
+)
 
 
 @wp.kernel
@@ -28,17 +35,25 @@ def update_tendon_diagnostics(
     seg_attachment_r: wp.array[wp.vec3],
     seg_compliance: wp.array[float],
     seg_damping: wp.array[float],
+    seg_lambda: wp.array[float],
+    extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_active: wp.array[int],
     seg_active_guide_l: wp.array[int],
     seg_active_guide_r: wp.array[int],
+    dt: float,
     seg_material_tension: wp.array[float],
     seg_damping_tension: wp.array[float],
 ):
-    """Update XPBD tendon tension diagnostics from the accepted pose."""
+    """Update XPBD tendon tensions from the accepted pose and velocity."""
     seg = wp.tid()
     seg_material_tension[seg] = 0.0
     seg_damping_tension[seg] = 0.0
     if seg_active[seg] == 0:
+        return
+    if seg_compliance[seg] <= 0.0:
+        # Hard segments transmit the constraint impulse without elastic extension.
+        seg_material_tension[seg] = wp.max(-seg_lambda[seg] / dt, 0.0)
         return
 
     guide_l = seg_active_guide_l[seg]
@@ -47,7 +62,7 @@ def update_tendon_diagnostics(
     attachment_r = seg_attachment_r[seg]
     length = wp.length(attachment_r - attachment_l)
     seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], seg_compliance[seg])
-    seg_damping_tension[seg] = seg_damping[seg] * tendon_segment_length_rate(
+    length_rate = tendon_segment_length_rate(
         body_q,
         body_qd,
         body_com,
@@ -59,6 +74,13 @@ def update_tendon_diagnostics(
         guide_r,
         attachment_l,
         attachment_r,
+    )
+    damping = seg_damping[seg]
+    seg_damping_tension[seg] = tendon_damping_tension(
+        length - seg_rest_length[seg],
+        extension_start[seg],
+        tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
+        damping / dt,
     )
 
 
@@ -79,6 +101,8 @@ def solve_tendon_stretch(
     seg_attachment_r: wp.array[wp.vec3],
     seg_compliance: wp.array[float],
     seg_damping: wp.array[float],
+    extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_lambda: wp.array[float],
     seg_delta_lambda: wp.array[float],
     seg_active: wp.array[int],
@@ -147,8 +171,7 @@ def solve_tendon_stretch(
     diff = x_r - x_l
     d = seg_length[seg]
 
-    # Keep signed stretch because positive length rate may activate damping
-    # before geometric stretch becomes positive.
+    # Keep the signed gap so slack can release an accumulated multiplier.
     err = d - rest
     if d <= 1.0e-8:
         seg_lambda[seg] = 0.0
@@ -210,17 +233,18 @@ def solve_tendon_stretch(
 
     lambda_prev = seg_lambda[seg]
     alpha = compliance * compliance_lambda_scale
-    gamma = compliance * damping
-    d_lambda = -(err + alpha * lambda_prev + gamma * derr)
+    gamma = compliance * tendon_damping_tangent(err, extension_start[seg], derr, other_rates[seg], dt, damping)
+    viscous = tendon_damping_tension(
+        err, extension_start[seg], tendon_damping_bounds(damping * derr, damping, other_rates[seg]), damping / dt
+    )
+    d_lambda = -(err + alpha * lambda_prev + compliance * viscous)
     linear_denom = (dt + gamma) * denom + compliance / dt
     if linear_denom > 0.0:
         d_lambda = d_lambda / linear_denom
 
     d_lambda = d_lambda * relaxation
 
-    # A cable may transmit tension but not compression. Applying the
-    # unilateral bound to the accumulated multiplier also lets positive
-    # length rate activate damping at zero geometric stretch.
+    # A cable may transmit tension but not compression.
     lambda_new = wp.min(lambda_prev + d_lambda, 0.0)
     d_lambda = lambda_new - lambda_prev
     seg_lambda[seg] = lambda_new

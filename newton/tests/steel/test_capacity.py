@@ -178,11 +178,14 @@ def test_unchecked_status_snapshot_is_kept_by_reset(test, device):
 
 
 def test_released_snapshot_solver_keeps_another_capture_valid(test, device):
-    """Release a solver that took and read a snapshot while another graph is being captured."""
+    """Release a solver that dropped rows in eager steps and read a snapshot while another graph is being captured."""
     model = _box_on_ground(device)
     solver = SolverSteel(model, free_body_constraint_max=1, warn_constraint_overflow=False)
+    pipeline = newton.CollisionPipeline(model)
+    _step(solver, model, pipeline, pipeline.contacts(), (model.state(), model.state()), steps=2)
     solver.snapshot_constraint_status()
-    solver.check_constraint_capacity(snapshot=True)
+    with test.assertRaisesRegex(RuntimeError, "free_body_constraint_max"):
+        solver.check_constraint_capacity(snapshot=True)
     counter = wp.zeros(1, dtype=int, device=device)
     with wp.ScopedCapture(device) as capture:
         counter.fill_(1)
@@ -530,26 +533,6 @@ def test_default_step_reads_nothing_back(test, device):
     test.assertEqual(calls, dict.fromkeys(names, 0))
 
 
-def test_released_solver_keeps_another_capture_valid(test, device):
-    """Release a solver, fresh or after eager steps that dropped rows, while another graph is being captured."""
-    model, pipeline, contacts = _pad_slider(device)
-    states = (model.state(), model.state())
-    for steps in (0, 2):
-        with test.subTest(steps=steps):
-            solver = SolverSteel(model, articulation_constraint_max=32, warn_constraint_overflow=False)
-            _step(solver, model, pipeline, contacts, states, steps=steps)
-            counter = wp.zeros(1, dtype=int, device=device)
-            with wp.ScopedCapture(device) as capture:
-                counter.fill_(1)
-                reference = weakref.ref(solver)
-                del solver
-                gc.collect()
-                test.assertIsNone(reference())
-                counter.fill_(2)
-            wp.capture_launch(capture.graph)
-            test.assertEqual(int(counter.numpy()[0]), 2)
-
-
 for name, function in (
     ("test_default_capacity_keeps_every_pad_contact", test_default_capacity_keeps_every_pad_contact),
     ("test_explicit_capacity_drops_rows_and_names_it", test_explicit_capacity_drops_rows_and_names_it),
@@ -647,7 +630,7 @@ def test_unmatched_pipeline_clears_stale_contact_identity(test, device):
     builder.add_ground_plane()
     model = builder.finalize(device=device)
     matched = newton.CollisionPipeline(model, contact_matching="latest")
-    unmatched = newton.CollisionPipeline(model, deterministic=True)
+    unmatched = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     state, contacts = model.state(), matched.contacts()
     matched.collide(state, contacts)
     matched.collide(state, contacts)
@@ -1191,7 +1174,9 @@ def _final_joint_q(model, steps=60, solve_mode="serial", response="immediate", f
         articulated_contact_response=response,
         deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
     )
-    pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+    pipeline = newton.CollisionPipeline(
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+    )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     if from_fk:
@@ -1372,14 +1357,6 @@ add_function_test(
 )
 
 
-add_function_test(
-    TestSteelCapacityStatus,
-    "test_released_solver_keeps_another_capture_valid",
-    test_released_solver_keeps_another_capture_valid,
-    devices=devices,
-)
-
-
 def _stacked_boxes(device):
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
@@ -1391,7 +1368,7 @@ def _stacked_boxes(device):
 
 def _rollout(model, steps=30, **options):
     solver = SolverSteel(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, **options)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     for _ in range(steps):
@@ -1449,6 +1426,22 @@ def test_sweep_shared_memory_fits_static_limit(test, device):
             test.assertTrue(np.isfinite(body_q).all())
     with test.assertRaisesRegex(ValueError, "articulation_constraint_max=16384"):
         SolverSteel(model, articulation_constraint_max=16384)
+    # Warp 1.19 adds 128 B of tile storage to each sweep block; later releases allocate only the sweep's arrays.
+    tile_storage = 128 if tuple(int(part) for part in wp.config.version.split(".")[:2]) < (1, 20) else 0
+    largest = (_STATIC_SHARED_MEMORY_BYTES - tile_storage) // 4 - dims[1]
+    _, body_q, _ = _rollout(model, steps=2, articulation_constraint_max=largest)
+    test.assertTrue(np.isfinite(body_q).all())
+    with test.assertRaisesRegex(ValueError, f"articulation_constraint_max={largest + 1} "):
+        SolverSteel(model, articulation_constraint_max=largest + 1)
+    # A 6-DOF world with 12,251 dense and 8 free-body rows needs 49,060 B, which fits without the tile storage.
+    box = _box_on_ground(device)
+    if tile_storage:
+        with test.assertRaisesRegex(ValueError, "articulation_constraint_max=12251 "):
+            SolverSteel(box, articulation_constraint_max=12251, free_body_constraint_max=8)
+    else:
+        solver, body_q, _ = _rollout(box, steps=2, articulation_constraint_max=12251, free_body_constraint_max=8)
+        test.assertFalse(solver._mfgs_stream_mf_lambda)
+        test.assertTrue(np.isfinite(body_q).all())
     with test.assertRaisesRegex(ValueError, "articulation_constraint_max=16384"):
         SolverSteel(model, iterations=0, velocity_iterations=1, articulation_constraint_max=16384)
     # A solve without sweeps never compiles the sweep, so its shared memory does not limit the shape.
