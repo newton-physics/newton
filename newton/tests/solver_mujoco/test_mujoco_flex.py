@@ -530,6 +530,22 @@ class TestMuJoCoFlex(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "world 1 differ"):
                     SolverMuJoCo(model)
 
+        # Spring rest lengths are taken from world 0 as well.
+        def build_springs(rest_length):
+            builder = _builder()
+            for length in (1.0, rest_length):
+                builder.begin_world()
+                first = builder.add_particle((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0)
+                second = builder.add_particle((1.1, 0.0, 0.0), (0.0, 0.0, 0.0), 1.0)
+                builder.add_spring(first, second, 100.0, 0.0, 0.0)
+                builder.spring_rest_length[-1] = length
+                builder.end_world()
+            return builder.finalize()
+
+        SolverMuJoCo(build_springs(1.0))
+        with self.assertRaisesRegex(ValueError, "springs, their materials, or their flexes in world 1 differ"):
+            SolverMuJoCo(build_springs(1.2))
+
 
 if __name__ == "__main__":
     unittest.main()

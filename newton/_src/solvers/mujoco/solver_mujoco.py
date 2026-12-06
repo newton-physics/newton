@@ -4799,7 +4799,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 .. deprecated:: 1.8
                     Passing any value is deprecated; Data will always be updated on every step.
-            save_to_mjcf: Optional path to save the generated MJCF model file.
+            save_to_mjcf: Optional path to save the generated MJCF model file. MJCF has no field for flex edge
+                rest lengths, so springs in the saved file rest at the initial distance between their particles
+                rather than at ``Model.spring_rest_length``.
             use_mujoco_contacts: If True, use MuJoCo collision detection. If False, use Newton-generated contacts
                 supplied to :meth:`step`. Must be True with ``use_mujoco_cpu=True``.
             use_speculative_contacts: Add frictionless normal constraints for separated Newton
@@ -12335,7 +12337,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 row = np.where(owned, owner - first_row[worlds], -1)
                 columns = [elems - particle_start[worlds][:, None], row]
                 if name == "springs":
-                    columns += [model.spring_stiffness.numpy(), model.spring_damping.numpy()]
+                    columns += [
+                        model.spring_stiffness.numpy(),
+                        model.spring_damping.numpy(),
+                        model.spring_rest_length.numpy(),
+                    ]
                 else:
                     # Only the Lame parameters of tetrahedron and triangle materials are converted.
                     columns.append(getattr(model, field.replace("indices", "materials")).numpy()[:, :2])
