@@ -830,40 +830,46 @@ class TestAdmmProximal(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(part_g)))
 
 
+def _make_xpbd_vbd_contact_solver(device, coupling_iterations: int = 1) -> tuple[newton.Model, SolverCoupledADMM]:
+    """Two boxes in contact, one per solver entry."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.default_shape_cfg.density = 1000.0
+    body_a = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
+    builder.add_shape_box(body=body_a, hx=0.05, hy=0.05, hz=0.05)
+    body_b = builder.add_body(xform=wp.transform(wp.vec3(0.08, 0.0, 0.0), wp.quat_identity()))
+    builder.add_shape_box(body=body_b, hx=0.05, hy=0.05, hz=0.05)
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = SolverCoupledADMM(
+        model=model,
+        entries=[
+            SolverCoupled.Entry(
+                name="xpbd",
+                solver=lambda v: SolverXPBD(model=v, iterations=1),
+                bodies=[body_a],
+            ),
+            SolverCoupled.Entry(
+                name="vbd",
+                solver=lambda v: SolverVBD(model=v, iterations=1),
+                bodies=[body_b],
+            ),
+        ],
+        coupling=SolverCoupledADMM.Config(
+            iterations=coupling_iterations,
+            gamma=1.0,
+            contact_pairs=[SolverCoupledADMM.ContactPair(source="xpbd", destination="vbd")],
+        ),
+    )
+    return model, solver
+
+
 class TestAdmmGraphCapture(unittest.TestCase):
     """CUDA graph-capture smoke tests for dynamic proximal refresh."""
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA graph capture requires CUDA")
     def test_xpbd_vbd_contact_proximal_refresh_is_graph_capturable(self):
         device = "cuda:0"
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        builder.default_shape_cfg.density = 1000.0
-        body_a = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
-        builder.add_shape_box(body=body_a, hx=0.05, hy=0.05, hz=0.05)
-        body_b = builder.add_body(xform=wp.transform(wp.vec3(0.08, 0.0, 0.0), wp.quat_identity()))
-        builder.add_shape_box(body=body_b, hx=0.05, hy=0.05, hz=0.05)
-        builder.color()
-        model = builder.finalize(device=device)
-        solver = SolverCoupledADMM(
-            model=model,
-            entries=[
-                SolverCoupled.Entry(
-                    name="xpbd",
-                    solver=lambda v: SolverXPBD(model=v, iterations=1),
-                    bodies=[body_a],
-                ),
-                SolverCoupled.Entry(
-                    name="vbd",
-                    solver=lambda v: SolverVBD(model=v, iterations=1),
-                    bodies=[body_b],
-                ),
-            ],
-            coupling=SolverCoupledADMM.Config(
-                iterations=1,
-                gamma=1.0,
-                contact_pairs=[SolverCoupledADMM.ContactPair(source="xpbd", destination="vbd")],
-            ),
-        )
+        model, solver = _make_xpbd_vbd_contact_solver(device)
 
         state_0 = model.state()
         state_1 = model.state()
@@ -880,6 +886,40 @@ class TestAdmmGraphCapture(unittest.TestCase):
         wp.capture_launch(capture.graph)
         q = state_1.body_q.numpy()
         self.assertTrue(np.all(np.isfinite(q)))
+
+    @unittest.skipUnless(wp.is_cuda_available(), "Recording tasks requires CUDA")
+    @unittest.skipUnless(hasattr(wp, "ScopedTaskGroup"), "Requires Warp task groups")
+    def test_step_recorded_in_task_group_matches_sequential_step(self):
+        device = "cuda:0"
+        dt = 1.0 / 120.0
+
+        def warmed_up():
+            # Two coupling iterations, so that the recorded step repeats its phases.
+            model, solver = _make_xpbd_vbd_contact_solver(device, coupling_iterations=2)
+            state_0, state_1, control = model.state(), model.state(), model.control()
+            # Allocations and module loads must precede a recording.
+            solver.step(state_0, state_1, control, contacts=None, dt=dt)
+            wp.synchronize_device(device)
+            return solver, state_1, state_0, control
+
+        # Reference: the same second step, executed sequentially.
+        solver, state_in, state_out, control = warmed_up()
+        solver.step(state_in, state_out, control, contacts=None, dt=dt)
+        expected_q = state_out.body_q.numpy()
+        expected_qd = state_out.body_qd.numpy()
+
+        # The step records its own tasks: it is called from a group, not from a task.
+        solver, state_in, state_out, control = warmed_up()
+        self.assertTrue(solver.records_tasks)
+        with wp.ScopedDevice(device):
+            with wp.ScopedCapture() as capture:
+                with wp.ScopedTaskGroup() as group:
+                    self.assertTrue(group.recording)
+                    solver.step(state_in, state_out, control, contacts=None, dt=dt)
+            wp.capture_launch(capture.graph)
+
+        np.testing.assert_array_equal(state_out.body_q.numpy(), expected_q)
+        np.testing.assert_array_equal(state_out.body_qd.numpy(), expected_qd)
 
 
 class TestAdmmModelJointInterface(unittest.TestCase):
