@@ -2336,7 +2336,7 @@ class ArticulationView:
             J,
             joint_S_s=joint_S_s,
             mask=articulation_mask,
-            articulation_ids=self._articulation_ids_flat,
+            indices=self._articulation_ids_flat,
         )
 
     def eval_mass_matrix(

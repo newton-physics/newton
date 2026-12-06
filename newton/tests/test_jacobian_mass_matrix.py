@@ -952,11 +952,9 @@ def test_articulation_view_layout_excludes_unrelated_articulations(test, device)
             model_mask = np.ones(model.articulation_count, dtype=bool)
             model_mask[ids[-1]] = False
             model_mask = wp.array(model_mask, dtype=bool, device=device)
+            test.assertIs(newton.eval_jacobian(model, state, raw_j, mask=model_mask, indices=reversed_ids), raw_j)
             test.assertIs(
-                newton.eval_jacobian(model, state, raw_j, mask=model_mask, articulation_ids=reversed_ids), raw_j
-            )
-            test.assertIs(
-                newton.eval_mass_matrix(model, state, raw_h, J=raw_j, mask=model_mask, articulation_ids=reversed_ids),
+                newton.eval_mass_matrix(model, state, raw_h, J=raw_j, mask=model_mask, indices=reversed_ids),
                 raw_h,
             )
             reversed_j = expected_j[::-1].copy()
@@ -972,14 +970,17 @@ def test_articulation_view_layout_excludes_unrelated_articulations(test, device)
                 view.eval_mass_matrix(state, wp.empty((6, 4, 4), dtype=float, device=device), view_layout=True)
             with test.assertRaisesRegex(ValueError, "view-layout J"):
                 view.eval_mass_matrix(state, J=J_model, view_layout=True)
-            with test.assertRaisesRegex(ValueError, "3D J"):
-                newton.eval_jacobian(model, state, articulation_ids=reversed_ids)
-            with test.assertRaisesRegex(ValueError, "square H"):
-                newton.eval_mass_matrix(model, state, articulation_ids=reversed_ids, J=raw_j)
-            with test.assertRaisesRegex(ValueError, "3D J"):
-                newton.eval_mass_matrix(model, state, H=raw_h, articulation_ids=reversed_ids)
-            with test.assertRaisesRegex(ValueError, "one-dimensional int32"):
-                newton.eval_jacobian(model, state, raw_j, articulation_ids=view.articulation_ids)
+            with test.assertRaisesRegex(ValueError, "indices requires a 3D J"):
+                newton.eval_jacobian(model, state, indices=reversed_ids)
+            with test.assertRaisesRegex(ValueError, "indices requires a 3D square H"):
+                newton.eval_mass_matrix(model, state, indices=reversed_ids, J=raw_j)
+            with test.assertRaisesRegex(ValueError, "indices requires a 3D J"):
+                newton.eval_mass_matrix(model, state, H=raw_h, indices=reversed_ids)
+            for invalid_indices in (view.articulation_ids, wp.array(ids, dtype=wp.int64, device=device)):
+                with test.assertRaisesRegex(ValueError, "indices must be a one-dimensional int32 array"):
+                    newton.eval_jacobian(model, state, raw_j, indices=invalid_indices)
+                with test.assertRaisesRegex(ValueError, "indices must be a one-dimensional int32 array"):
+                    newton.eval_mass_matrix(model, state, raw_h, J=raw_j, indices=invalid_indices)
 
 
 def test_articulation_view_layout_gradients(test, device):
