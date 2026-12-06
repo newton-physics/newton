@@ -5325,6 +5325,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _setup_size_grouping(self, model):
         """Build response-size groups without modifying physical topology."""
+        # Whether the DOF blocks of the size groups' articulations cover every DOF of the model.
+        self._size_group_dofs_cover_model = False
         if not model.articulation_count or not model.joint_count:
             self._size_groups = []
             self._n_arts_by_size = {}
@@ -5355,6 +5357,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             art_group_idx[art] = group_index
             group_to_art[int(size)][group_index] = art
             size_counters[int(size)] += 1
+
+        solved_dofs = np.zeros(model.joint_dof_count, dtype=bool)
+        for size in solve_sizes:
+            for start in np.asarray(self._model_plan.articulation_dof_start)[group_to_art[size]]:
+                solved_dofs[int(start) : int(start) + size] = True
+        self._size_group_dofs_cover_model = bool(solved_dofs.all())
 
         self._articulation_response_dof_count = wp.array(response_dof_count, dtype=wp.int32, device=model.device)
         self._art_group_idx = wp.array(art_group_idx, dtype=wp.int32, device=model.device)
@@ -7762,7 +7770,10 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 3: unconstrained acceleration and velocity prediction.
         self._profile_stage("unconstrained_velocity")
-        state_aug._joint_qdd.zero_()
+        if not self._mass_solves_cover_all_dofs():
+            state_aug._joint_qdd.zero_()
+        # Otherwise no fill: the solves below write every DOF of the articulations they run, and
+        # compute_velocity_predictor zeroes the DOFs of the articulations they skip.
         for size in self._for_sizes():
             if size == self._sparse_mass_matrix_size:
                 wp.launch(
@@ -8004,6 +8015,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         ]
         # Kernels on these streams can still run when the solver is released; wait for them first.
         weakref.finalize(self, _synchronize_streams, [stream for stream in streams if stream is not None])
+
+    def _mass_solves_cover_all_dofs(self) -> bool:
+        """Whether the stage-3 solves write the acceleration of every DOF of the model.
+
+        True when every DOF lies in the DOF block of an articulation of some size group and no group uses the
+        native sparse solve (whose writes are not visible here). Then ``joint_qdd`` needs no fill before them.
+        """
+        return self._size_group_dofs_cover_model and self._sparse_mass_matrix_size is None
 
     def _for_sizes(self):
         """Yield every size group, each on its own stream with ``use_parallel_streams``.
@@ -9033,8 +9052,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
             reuse = self._fk_id_valid
-        else:
+        elif self._tree_plan is not None:
             state_aug._body_f_s.zero_()
+        # Otherwise no fill: finalize_body_dynamics writes the bias wrench of every body whose dynamics run,
+        # and every reader (the joint-force passes, the friction load, the parent wrenches) only reads bodies
+        # of articulations whose dynamics run this step. A sleeper's entry is rewritten when it wakes.
         if self._enable_joint_velocity_limits:
             # Scale velocities that already exceed their limit before predicting.
             wp.copy(self._qd_work, state_in.joint_qd)
@@ -9202,7 +9224,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         model = self.model
         body_f = state_in.body_f if state_in.body_count else None
         dynamics_qd = self._qd_work if self._enable_joint_velocity_limits else state_in.joint_qd
-        state_aug._body_ft_s.zero_()
+        if self._tree_plan is not None:
+            state_aug._body_ft_s.zero_()
+        # The serial joint-force kernels clear the accumulator of the articulations they run.
         common_inputs = [
             model.articulation_start,
             self._articulation_joint_end,
