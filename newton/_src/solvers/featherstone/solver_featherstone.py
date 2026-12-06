@@ -23,7 +23,7 @@ from ..semi_implicit.kernels_particle import (
     eval_tetrahedra_forces,
     eval_triangle_forces,
 )
-from ..solver import SolverBase
+from ..solver import SolverBase, warn_unsupported_friction_modes
 from . import kernels
 from .kernels import (
     accumulate_free_distance_joint_f_to_body_force,
@@ -110,7 +110,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_velocity_limit`, :attr:`~newton.Model.joint_enabled`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
         - Joint-owned mimic relationships are supported for PRISMATIC, REVOLUTE, and D6 joints.
-          Equality constraints and the deprecated sparse mimic constraints are not supported.
+          Equality constraints are not supported.
 
         See :ref:`Joint feature support` for the full comparison across solvers.
 
@@ -184,6 +184,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             raise ValueError("SolverFeatherstone does not support JointType.ROD joints.")
 
         super().__init__(model)
+        warn_unsupported_friction_modes(model, "SolverFeatherstone")
         self._has_joint_mimics = has_supported_joint_mimics(model, "SolverFeatherstone")
         if self._has_joint_mimics:
             mimic_joints = model.joint_mimic_joint.numpy()
@@ -202,6 +203,18 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     f"Follower joint {follower} belongs to articulation {articulations[follower]}; "
                     f"reference joint {reference} belongs to articulation {articulations[reference]}."
                 )
+            # Invert the fixed mimic topology, including each independent joint
+            # as its own source. Keep source order stable for deterministic sums.
+            destinations = np.where(mimic_joints >= 0, mimic_joints, np.arange(model.joint_count))
+            source_joints = np.argsort(destinations, kind="stable")
+            source_start = np.concatenate(([0], np.cumsum(np.bincount(destinations, minlength=model.joint_count))))
+            self._mimic_source_start = wp.array(source_start, dtype=int, device=model.device)
+            self._mimic_source_joint = wp.array(source_joints, dtype=int, device=model.device)
+            self._mimic_dof_joint = wp.array(
+                np.repeat(np.arange(model.joint_count), np.diff(model.joint_qd_start.numpy())),
+                dtype=int,
+                device=model.device,
+            )
         effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
         if model.joint_count > 0:
             self._set_module_options(
@@ -223,6 +236,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         borrowed_options = {"deterministic": effective_deterministic, "deterministic_max_records": 0}
         for module in borrowed_modules:
             self._set_module_options(borrowed_options, module=module)
+        # Gather contact wrenches per body instead of recording them as deterministic atomics.
+        self._gather_contact_wrenches = effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
 
         self.angular_damping = angular_damping
         self.update_mass_matrix_interval = update_mass_matrix_interval
@@ -618,8 +633,6 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
             else None
         )
-        if body_parent_f is None:
-            body_parent_f = state_out.body_parent_f
         descendant_body_q_prev = state_in.body_q
 
         if not getattr(state_aug, "_featherstone_augmented", False):
@@ -815,7 +828,14 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         body_qd=state_aug.body_qd_fk,
                     )
 
-                eval_body_contact_forces(model, state_in, contacts, body_f_out=body_f, body_qd=state_aug.body_qd_fk)
+                eval_body_contact_forces(
+                    model,
+                    state_in,
+                    contacts,
+                    body_f_out=body_f,
+                    body_qd=state_aug.body_qd_fk,
+                    deterministic=self._gather_contact_wrenches,
+                )
 
                 if self.has_kinematic_bodies and body_f is not None:
                     wp.launch(
@@ -1010,19 +1030,19 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             solve_H = state_aug.H
                             solve_armature = armature
                             if self._has_joint_mimics:
-                                state_aug.H_mimic.zero_()
                                 wp.launch(
                                     reduce_mimic_inertia,
-                                    dim=model.articulation_count,
+                                    dim=model.joint_dof_count,
                                     inputs=[
-                                        model.articulation_start,
-                                        model.articulation_end,
+                                        model.joint_articulation,
                                         self.articulation_H_start,
                                         self.articulation_H_rows,
                                         self.articulation_dof_start,
                                         model.joint_qd_start,
-                                        model.joint_mimic_joint,
                                         model.joint_mimic_coeffs,
+                                        self._mimic_source_start,
+                                        self._mimic_source_joint,
+                                        self._mimic_dof_joint,
                                         armature,
                                         state_aug.H,
                                     ],
@@ -1071,16 +1091,16 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     if self._has_joint_mimics:
                         solve_H = self._mass_scratch_holder.H_mimic
                         solve_armature = self.joint_armature_zero
-                        state_aug.joint_tau_mimic.zero_()
                         wp.launch(
                             reduce_mimic_forces,
-                            dim=model.articulation_count,
+                            dim=model.joint_dof_count,
                             inputs=[
-                                model.articulation_start,
-                                model.articulation_end,
+                                model.joint_articulation,
                                 model.joint_qd_start,
-                                model.joint_mimic_joint,
                                 model.joint_mimic_coeffs,
+                                self._mimic_source_start,
+                                self._mimic_source_joint,
+                                self._mimic_dof_joint,
                                 state_aug.joint_tau,
                             ],
                             outputs=[state_aug.joint_tau_mimic],
@@ -1132,13 +1152,6 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     # print("joint_qdd:")
                     # print(state_aug.joint_qdd.numpy())
                     # print("\n\n")
-
-            if (
-                body_parent_f is not None
-                and state_out.body_parent_f is not None
-                and state_out.body_parent_f.ptr != body_parent_f.ptr
-            ):
-                state_out.body_parent_f.assign(body_parent_f)
 
             # -------------------------------------
             # integrate bodies
@@ -1263,6 +1276,6 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     device=model.device,
                 )
 
-            self.integrate_particles(model, state_in, state_out, dt, particle_f=particle_f)
+            self.integrate_particles(model, state_in, state_out, dt, control=control, particle_f=particle_f)
 
             self._step += 1

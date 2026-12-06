@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import numpy as np
 import warp as wp
 
 from ...core.data import DataKamino
@@ -22,6 +23,7 @@ from ...linalg import LDLBlockSparseSolver, LLTBlockedRCMSolver, LLTBlockedSolve
 from ...linalg.factorize.llt_blocked_rcm import make_llt_blocked_rcm_solve_kernel
 from . import sparse_factor
 from .coupling import PackedCoupling
+from .decoupling import SparseDecoupledRows
 from .effort_limit_condensation import EffortLimitCondensation
 from .joint_blocks import JointBlockSolver
 from .kernels import (
@@ -127,6 +129,7 @@ class SparseSCCPath:
         limits: LimitsKamino | None,
         contacts: ContactsKamino | None,
         jacobians: SparseSystemJacobians | None,
+        body_color_nodes: wp.array[wp.int32],
         bilateral_solver,
         use_schur_complement: bool,
         max_alternating_iterations: int,
@@ -152,6 +155,8 @@ class SparseSCCPath:
         self.joint_block_solver: JointBlockSolver | None = None
         self.packed_coupling: PackedCoupling | None = None
         self.effort_limit_condensation: EffortLimitCondensation | None = None
+        # Kernel inputs for the decoupled joint rows of the problem
+        self.decoupled_rows = SparseDecoupledRows(device)
         self.bilateral_solver = bilateral_solver
         self.use_schur_complement = use_schur_complement
         self.max_alternating_iterations = max_alternating_iterations
@@ -160,6 +165,13 @@ class SparseSCCPath:
         self.all_worlds_mask = all_worlds_mask
         self.should_solve_bilateral_after_block = should_solve_bilateral_after_block
         self.set_bilateral_active_dim = set_bilateral_active_dim
+        # Since the cooperative kernel sweeps groups serially, coloring only
+        # sets the sweep order there. Body coloring is kept for this case, since
+        # coloring taking into account the articulation seems to lead to slower
+        # convergence.
+        if _can_use_cooperative_articulation(self):
+            body_color_nodes = wp.array(np.arange(body_color_nodes.shape[0], dtype=np.int32), device=device)
+        self.body_color_nodes = body_color_nodes
         self.bilateral_nzb_pairs: (
             tuple[
                 wp.array[wp.int32],
@@ -208,7 +220,8 @@ class SparseSCCPath:
     def prepare(self, problem: DualProblem) -> None:
         """Precompute host-derived sparse topology before the first solve."""
         delassus = _get_sparse_delassus(problem)
-        # General PGS and fused inverse solves read transpose values directly.
+        # General PGS and fused inverse solves read transpose values directly. The raw transpose
+        # product applies the row scale, which includes the body share of decoupled joint rows.
         delassus._set_raw_transpose_enabled(
             self.device.is_cuda
             and self.size.num_worlds >= 2048
@@ -436,6 +449,7 @@ def _prepare_sparse_inequality_pgs(path: SparseSCCPath, problem: DualProblem) ->
                 problem.data.nc,
                 problem.data.iio,
                 state.inequality_bodies,
+                path.body_color_nodes,
                 state.inequality_body_color_masks,
                 state.inequality_colors,
                 state.inequality_num_colors,
@@ -506,6 +520,7 @@ def _prepare_sparse_inequality_pgs(path: SparseSCCPath, problem: DualProblem) ->
             sorter.sorted_to_unsorted_map,
             contacts.cid,
             state.inequality_bodies,
+            path.body_color_nodes,
             state.inequality_body_color_masks,
             path.contact_group_starts,
             state.inequality_colors,
@@ -772,7 +787,8 @@ def _launch_sparse_inequality_pgs(
                 problem.data.lio,
                 problem.data.cio,
                 problem.data.vio,
-                problem.data.P,
+                # Column scale, with the body share of decoupled joint rows
+                path.decoupled_rows.row_scale(problem),
                 problem.data.v_f,
                 delassus.regularization,
                 problem.data.njc,
@@ -783,6 +799,7 @@ def _launch_sparse_inequality_pgs(
                 path.body_space,
                 path.data.solution.lambdas,
                 schur_workers,
+                *path.decoupled_rows.inputs(problem),
             ],
             device=path.device,
             block_dim=128,
@@ -895,6 +912,9 @@ def _launch_sparse_inequality_pgs(
             path.effort_limit_condensation.publish(compact_inputs)
     if kernel == _solve_scc_sparse_inequalities_pgs:
         kernel_inputs.extend(body_inputs)
+    if kernel in (_solve_scc_sparse_inequalities_pgs, _solve_scc_sparse_inequalities_pgs_cooperative):
+        # The row scale also scales the body impulse of bounded rows, with the body share of decoupled joint rows
+        kernel_inputs.extend(path.decoupled_rows.inputs(problem))
     wp.launch(
         kernel=kernel,
         dim=world_count * threads_per_world,
@@ -980,6 +1000,7 @@ def _sparse_bilateral_matvec(path: SparseSCCPath, problem: DualProblem) -> None:
             state.v_aug,
             path.data.solution.lambdas,
             path.all_worlds_mask,
+            *path.decoupled_rows.inputs(problem),
         ],
         device=path.device,
     )
@@ -1038,6 +1059,8 @@ def _assemble_sparse_bilateral_block(
             operator.info.maxdim,
             operator.info.vio,
             state.scratch,
+            state.kinematic_cts_offset,
+            state.redundant_shifts,
             matrix,
             state.bilateral_preconditioner,
             inverse if inverse is not None else operator.info.vio,
@@ -1241,6 +1264,7 @@ def _solve_sparse_bilateral_block(
                 delassus.bsm.nzb_coords,
                 delassus.bsm.nzb_values,
                 world_start,
+                *path.decoupled_rows.inputs(problem),
             ],
             device=path.device,
             block_dim=128,
@@ -1886,7 +1910,8 @@ def _assemble_sparse_bilateral_coupling(path: SparseSCCPath, problem: DualProble
             problem.data.lio,
             problem.data.cio,
             problem.data.vio,
-            problem.data.P,
+            # Column scale, with the body share of decoupled joint rows
+            path.decoupled_rows.row_scale(problem),
             state.limit_indices,
             state.contact_indices,
             path.jacobians.limit_constraint_nzb_offsets,
@@ -1899,6 +1924,7 @@ def _assemble_sparse_bilateral_coupling(path: SparseSCCPath, problem: DualProble
             state.bilateral_coupling,
             coupling_row_groups,
             wp.bool(compact_layout),
+            *path.decoupled_rows.inputs(problem),
         ],
         device=path.device,
     )

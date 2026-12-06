@@ -432,7 +432,7 @@ def test_planar_mesh_recovery_under_load(test, device, *, reduce_contacts=True, 
             model,
             broad_phase="nxn" if pairs is None else "explicit",
             shape_pairs_filtered=pairs,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             contact_matching="sticky" if vbd_stale else "disabled",
             reduce_contacts=reduce_contacts,
             rigid_contact_max=128,
@@ -446,11 +446,12 @@ def test_planar_mesh_recovery_under_load(test, device, *, reduce_contacts=True, 
             # a bounded correction of the verified deep overlap.
             slot = newton.solvers.SolverBase.CollisionSlot.RIGID
             frequency = newton.solvers.SolverBase.CollisionFrequencyType
-            solver = newton.solvers.SolverVBD(
-                model,
-                iterations=4,
-                rigid_avbd_contact_alpha=1.0,
-            )
+            with test.assertWarnsRegex(newton.NewtonDeprecationWarning, "rigid_avbd_contact_alpha"):
+                solver = newton.solvers.SolverVBD(
+                    model,
+                    iterations=4,
+                    rigid_avbd_contact_alpha=1.0,
+                )
             # Late-bound pipeline storage must also support mid-step refresh.
             solver.collision_pipeline = pipeline
             solver.contacts = contacts
@@ -458,7 +459,7 @@ def test_planar_mesh_recovery_under_load(test, device, *, reduce_contacts=True, 
         else:
             solver = newton.solvers.SolverXPBD(model, iterations=4)
         control = model.control()
-        sensor = SensorContact(model, sensing_bodies=[body], request_contact_attributes=False)
+        sensor = SensorContact(model, sensing_bodies=[body])
         observables = solver.observables(contacts=contacts, kinds=sensor.solver_observable_kinds)
         dt = 1.0 / 1440.0
 
@@ -669,7 +670,7 @@ def test_mujoco_stale_contact_at_capacity(test, device, *, body_actuator):
             model,
             broad_phase="explicit",
             shape_pairs_filtered=wp.array([(0, 1), (plane, sphere)], dtype=wp.vec2i),
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             rigid_contact_max=8,
         )
         solver = newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False, nconmax=1)
@@ -759,7 +760,7 @@ def test_planar_recovery_deterministic_hash_contention(test, device):
             model,
             broad_phase="explicit",
             shape_pairs_filtered=wp.array(pairs, dtype=wp.vec2i),
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             rigid_contact_max=128,
         )
         contacts = pipeline.contacts()

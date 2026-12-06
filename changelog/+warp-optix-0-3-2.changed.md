@@ -1,0 +1,1 @@
+Require `warp-optix` 0.3.2 for the `optix` extra, which adds Linux aarch64 support for the OptiX camera backend. Environments that pin `warp-optix` below 0.3.2 must update the pin to 0.3.2 or a later 0.3 release.

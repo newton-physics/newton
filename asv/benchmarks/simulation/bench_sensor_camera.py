@@ -975,8 +975,8 @@ class SceneRig:
 
         scene = newton.ModelBuilder()
         scene.default_bvh_cfg.mesh_constructor = "cubql"
-        scene.replicate(world, world_count)
         ground = scene.add_ground_plane(color=(0.6, 0.6, 0.6))
+        scene.replicate(world, world_count)
 
         self.model = scene.finalize()
         self.state = self.model.state()

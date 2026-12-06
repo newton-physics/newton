@@ -96,37 +96,6 @@ class Contacts:
         prior notice.
     """
 
-    EXTENDED_ATTRIBUTES: frozenset[str] = frozenset(("force",))
-    """
-    Deprecated optional solver-produced contact attributes.
-
-    .. deprecated:: 1.7
-
-        Request :attr:`newton.solvers.SolverBase.ObservableKind.CONTACT_F` from the
-        solver instead.
-    """
-
-    @classmethod
-    def validate_extended_attributes(cls, attributes: tuple[str, ...]) -> None:
-        """Validate names passed to request_contact_attributes().
-
-        Only extended contact attributes listed in :attr:`EXTENDED_ATTRIBUTES` are accepted.
-
-        Args:
-            attributes: Tuple of attribute names to validate.
-
-        Raises:
-            ValueError: If any attribute name is not in :attr:`EXTENDED_ATTRIBUTES`.
-        """
-        if not attributes:
-            return
-
-        invalid = sorted(set(attributes).difference(cls.EXTENDED_ATTRIBUTES))
-        if invalid:
-            allowed = ", ".join(sorted(cls.EXTENDED_ATTRIBUTES))
-            bad = ", ".join(invalid)
-            raise ValueError(f"Unknown extended contact attribute(s): {bad}. Allowed: {allowed}.")
-
     def __init__(
         self,
         rigid_contact_max: int,
@@ -137,7 +106,6 @@ class Contacts:
         device: Devicelike = None,
         per_contact_shape_properties: bool = False,
         clear_buffers: bool = False,
-        requested_attributes: set[str] | None = None,
         contact_matching: bool = False,
         contact_report: bool = False,
         rigid_contact_surface_velocity: bool = False,
@@ -171,8 +139,6 @@ class Contacts:
                 If False (default), clear() only resets counts in a single fused kernel launch,
                 relying on collision detection to overwrite active contacts. This is much faster
                 than the conservative path and safe since solvers only read up to contact_count.
-            requested_attributes: Deprecated set of solver-produced contact
-                attribute names to allocate. See :attr:`EXTENDED_ATTRIBUTES`.
             contact_matching: Allocate a per-contact match index array
                 (:attr:`rigid_contact_match_index`) that stores frame-to-frame
                 contact correspondences filled by the collision pipeline.
@@ -211,14 +177,15 @@ class Contacts:
         self._contact_matching_mode: Literal["disabled", "latest", "sticky"] = "disabled"
         self._mesh_recovery_contacts = None
         with wp.ScopedDevice(device):
-            # Two contact counts, [0] rigid and [1] soft, plus overflow flags:
-            # [2] global contact reduction and [3] a coupled source's soft-contact buffer.
+            # Two contact counts, [0] rigid and [1] soft, plus flags: overflow in [2] global
+            # contact reduction and [3] a coupled source's soft-contact buffer, and
+            # [4] a body-pair reduction pass that skipped reduction.
             # rigid_contact_count (the [0:1] view) and soft_contact_count (the [1:2] view) index
             # into this same array, so each remains a separate count; they share one array only so
             # a single kernel can reset all slots to zero in one launch. The reset
             # happens at the start of every collision pass -- folded into the first kernel that
             # runs, compute_shape_aabbs -- and clear() resets them as well.
-            self.contact_counters = wp.zeros(4, dtype=wp.int32)
+            self.contact_counters = wp.zeros(5, dtype=wp.int32)
             # Sliced view for the rigid counter (no additional allocation)
             self.rigid_contact_count = self.contact_counters[0:1]
             # Nonzero when the collision pass that filled this buffer dropped contact candidates
@@ -228,6 +195,7 @@ class Contacts:
             # Coupling packs stored rows and loses the source count's overflow sentinel.
             # Preserve that loss so force consumers keep the source's overflow policy.
             self._soft_contact_source_overflow = self.contact_counters[3:4]
+            self._body_pair_reduction_fallback = self.contact_counters[4:5]
 
             self.contact_generation = wp.zeros(1, dtype=wp.int32)
             """Device-side generation counter, incremented each time :meth:`clear` is called.
@@ -414,28 +382,6 @@ class Contacts:
             # lives at the consuming solver. Kept private to avoid a public API/deprecation surface.
             self._enable_rigid_soft_full_surface_contact = False
 
-            # Deprecated contact attributes (optional compatibility allocation)
-            self.force: wp.array | None = None
-            """Contact forces (spatial) [N, N·m], shape (rigid_contact_max + soft_contact_max,), dtype :class:`spatial_vector`.
-            Force and torque exerted on body0 by body1, referenced to the center of mass (COM) of body0, and in world frame, where body0 and body1 are the bodies of shape0 and shape1.
-            First three entries: linear force [N]; last three entries: torque (moment) [N·m].
-            Rigid contact ``i`` occupies row ``i``; soft contact ``i`` occupies row ``rigid_contact_max + i``.
-
-            For a soft contact the contacted shape (:attr:`soft_contact_shape`) takes the role of shape0 and the
-            soft feature -- particle, edge, or face -- the role of shape1: the row holds the force exerted on the
-            shape's body by the soft feature, applied at the shape-side contact point (:attr:`soft_contact_body_pos`
-            in world space), and its torque about that body's COM, or about the world origin when the shape is
-            static. Negating the force gives the force on the soft contact point. Which rows a solver populates
-            is documented by its ``update_contacts`` method; unpopulated rows are left unwritten.
-
-            .. deprecated:: 1.7
-                Request :attr:`newton.solvers.SolverBase.ObservableKind.CONTACT_F` and read
-                :attr:`newton.solvers.SolverBase.Observables.contact_f` instead.
-            """
-            if requested_attributes and "force" in requested_attributes:
-                total_contacts = rigid_contact_max + soft_contact_max
-                self.force = wp.zeros(total_contacts, dtype=wp.spatial_vector, requires_grad=requires_grad)
-
         self.soft_self_contact_data: TriMeshCollisionInfo | None = None
         """Tri-mesh self-contact results owned by this container, written by the
         collision pipeline's tri-mesh collision detector; ``None`` unless
@@ -508,9 +454,6 @@ class Contacts:
             self.rigid_contact_tids.fill_(-1)
             self.rigid_contact_force.zero_()
 
-            if self.force is not None:
-                self.force.zero_()
-
             if self.per_contact_shape_properties:
                 self.rigid_contact_stiffness.zero_()
                 self.rigid_contact_damping.zero_()
@@ -544,6 +487,20 @@ class Contacts:
         .. experimental::
         """
         return self._rigid_contact_body_pair_reduced
+
+    @property
+    def body_pair_reduction_fallback(self) -> wp.array:
+        """Device flag, nonzero when the pass that filled this buffer skipped body-pair reduction.
+
+        A pass falls back when the body-pair group table saturates: it then writes the
+        primitive and convex contacts it staged within the contact gap, unreduced, so the
+        staging and ``rigid_contact_max`` capacities still bound what it keeps. Raise
+        :attr:`newton.CollisionPipeline.BodyPairReductionConfig.hashtable_size_factor`
+        when it is set. Reset at the start of every collision pass.
+
+        .. experimental::
+        """
+        return self._body_pair_reduction_fallback
 
     @property
     def device(self):
