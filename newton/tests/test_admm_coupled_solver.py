@@ -881,6 +881,78 @@ class TestAdmmGraphCapture(unittest.TestCase):
         q = state_1.body_q.numpy()
         self.assertTrue(np.all(np.isfinite(q)))
 
+    @unittest.skipUnless(wp.is_cuda_available(), "Recording tasks requires CUDA")
+    @unittest.skipUnless(hasattr(wp, "ScopedTaskGroup"), "Requires Warp task groups")
+    def test_step_recorded_in_task_group_matches_sequential_step(self):
+        device = "cuda:0"
+        dt = 1.0 / 120.0
+        approach_speed = 0.5
+
+        def warmed_up():
+            # Two overlapping boxes, one per solver entry, moving towards each other so that the
+            # contact coupling changes their velocities. Two coupling iterations, so that the
+            # recorded step repeats its phases.
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            builder.default_shape_cfg.density = 1000.0
+            body_a = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()))
+            builder.add_shape_box(body=body_a, hx=0.05, hy=0.05, hz=0.05)
+            body_b = builder.add_body(xform=wp.transform(wp.vec3(0.08, 0.0, 0.0), wp.quat_identity()))
+            builder.add_shape_box(body=body_b, hx=0.05, hy=0.05, hz=0.05)
+            builder.color()
+            model = builder.finalize(device=device)
+            solver = SolverCoupledADMM(
+                model=model,
+                entries=[
+                    SolverCoupled.Entry(
+                        name="xpbd",
+                        solver=lambda v: SolverXPBD(model=v, iterations=1),
+                        bodies=[body_a],
+                    ),
+                    SolverCoupled.Entry(
+                        name="vbd",
+                        solver=lambda v: SolverVBD(model=v, iterations=1),
+                        bodies=[body_b],
+                    ),
+                ],
+                coupling=SolverCoupledADMM.Config(
+                    iterations=2,
+                    gamma=1.0,
+                    contact_pairs=[SolverCoupledADMM.ContactPair(source="xpbd", destination="vbd")],
+                ),
+            )
+            state_0, state_1, control = model.state(), model.state(), model.control()
+            body_qd = state_0.body_qd.numpy()
+            body_qd[body_a, 0] = approach_speed
+            body_qd[body_b, 0] = -approach_speed
+            state_0.body_qd.assign(body_qd)
+            # Allocations and module loads must precede a recording.
+            solver.step(state_0, state_1, control, contacts=None, dt=dt)
+            wp.synchronize_device(device)
+            return solver, state_1, state_0, control
+
+        # Reference: the same second step, executed sequentially.
+        solver, state_in, state_out, control = warmed_up()
+        initial_q = state_in.body_q.numpy()
+        solver.step(state_in, state_out, control, contacts=None, dt=dt)
+        expected_q = state_out.body_q.numpy()
+        expected_qd = state_out.body_qd.numpy()
+        # The step does something: the bodies move, and the coupling has slowed them down.
+        self.assertFalse(np.array_equal(expected_q, initial_q))
+        self.assertTrue(np.all(np.abs(expected_qd[:, 0]) < approach_speed))
+
+        # The step records its own tasks: it is called from a group, not from a task.
+        solver, state_in, state_out, control = warmed_up()
+        self.assertTrue(solver.records_tasks)
+        with wp.ScopedDevice(device):
+            with wp.ScopedCapture() as capture:
+                with wp.ScopedTaskGroup() as group:
+                    self.assertTrue(group.recording)
+                    solver.step(state_in, state_out, control, contacts=None, dt=dt)
+            wp.capture_launch(capture.graph)
+
+        np.testing.assert_array_equal(state_out.body_q.numpy(), expected_q)
+        np.testing.assert_array_equal(state_out.body_qd.numpy(), expected_qd)
+
 
 class TestAdmmModelJointInterface(unittest.TestCase):
     """Cross-solver model joints are converted to ADMM attachments."""

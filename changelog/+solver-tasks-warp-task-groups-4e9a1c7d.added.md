@@ -1,0 +1,1 @@
+Record the phases of a `SolverCoupledADMM` step as tasks of a `warp.ScopedTaskGroup`, so that a CUDA graph capture of the step can run the independent per-entry phases concurrently. Requires a Warp that provides task groups; without it, and outside of a capture, the step is unchanged
