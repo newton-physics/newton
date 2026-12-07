@@ -146,8 +146,7 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_allclose(q[1, :, 0] - q[0, :, 0], 1.0, atol=1.0e-3)
 
     def test_cloth_rests_on_ground_with_default_gap(self):
-        """A cloth rests on a default ground plane, or the solver warns where MuJoCo Warp sinks it by the gap."""
-        import mujoco_warp
+        """A cloth rests on a default ground plane."""
 
         builder = newton.ModelBuilder()
         builder.add_cloth_grid(
@@ -166,10 +165,6 @@ class TestMuJoCoFlex(unittest.TestCase):
         builder.add_ground_plane()
         model = builder.finalize()
 
-        if tuple(int(v) for v in mujoco_warp.__version__.split(".")[:3]) <= (4, 0, 1):
-            with self.assertWarnsRegex(newton.NewtonWarning, "sink into planes"):
-                SolverMuJoCo(model)
-            return
         solver = SolverMuJoCo(model)
         state_0, state_1 = model.state(), model.state()
         control = model.control()
