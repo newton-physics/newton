@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..exceptions import NewtonWarning
-from ..sim.enums import JointTargetMode
+from ..sim.enums import FRICTION_TORSIONAL_BIT, JointTargetMode, ShapeFrictionMode, friction_mode_from_condim
 from ..solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
 from . import utils as usd
 from .schema_resolver import PrimType, SchemaResolver, SchemaResolverManager
@@ -138,8 +138,6 @@ class _UsdJointProperties:
     """Whether the sampled limit gains differ from the builder's standard defaults."""
     mjc_resolver: SchemaResolver | None
     verbose: bool
-    legacy_angular_velocity_units: bool = False
-    legacy_springref_units: bool = False
 
     # Keep source tracking local until schema applicability and provenance are modeled globally (#3307).
     def _mjc_joint_limit_source(self, prim: Usd.Prim) -> Literal["mjc_authored", "mjc_default"] | None:
@@ -304,7 +302,7 @@ class _UsdJointProperties:
                 velocity_limit *= self.degrees_to_radian
             if initial_position is not None:
                 initial_position *= self.degrees_to_radian
-            if initial_velocity is not None and not self.legacy_angular_velocity_units:
+            if initial_velocity is not None:
                 initial_velocity *= self.degrees_to_radian
 
         return _DofParams(
@@ -343,6 +341,8 @@ class _PhysicsMaterial:
     kd: float | None = None
     kf: float | None = None
     ka: float | None = None
+    friction_mode: int = 0
+    """Friction mode bits enabled by authored Newton torsional/rolling coefficients."""
 
 
 def _resolve_physics_material(
@@ -368,25 +368,36 @@ def _resolve_physics_material(
             NewtonWarning,
             stacklevel=3,
         )
+    if 0.0 < desc.staticFriction < desc.dynamicFriction:
+        # An unauthored staticFriction is 0 in UsdPhysics and stays silent. The message carries no
+        # per-prim values so that the default warning filter collapses it to one per import.
+        warnings.warn(
+            "A physics material authors a positive physics:staticFriction below its physics:dynamicFriction; "
+            "shapes bound to it keep a single friction coefficient (mu = dynamicFriction).",
+            NewtonWarning,
+            stacklevel=3,
+        )
+
+    torsional, torsional_resolver = resolver.get_value_with_resolver(
+        prim, prim_type=PrimType.MATERIAL, key="mu_torsional", default=defaults.mu_torsional, verbose=verbose
+    )
+    rolling, rolling_resolver = resolver.get_value_with_resolver(
+        prim, prim_type=PrimType.MATERIAL, key="mu_rolling", default=defaults.mu_rolling, verbose=verbose
+    )
+    # An authored Newton coefficient enables its friction component.
+    friction_mode = 0
+    if torsional_resolver is not None and torsional_resolver.name == "newton":
+        friction_mode |= int(ShapeFrictionMode.SLIDING_TORSIONAL)
+    if rolling_resolver is not None and rolling_resolver.name == "newton":
+        friction_mode |= int(ShapeFrictionMode.SLIDING_ROLLING)
 
     return _PhysicsMaterial(
         staticFriction=desc.staticFriction,
         dynamicFriction=desc.dynamicFriction,
         restitution=desc.restitution,
-        torsionalFriction=resolver.get_value(
-            prim,
-            prim_type=PrimType.MATERIAL,
-            key="mu_torsional",
-            default=defaults.mu_torsional,
-            verbose=verbose,
-        ),
-        rollingFriction=resolver.get_value(
-            prim,
-            prim_type=PrimType.MATERIAL,
-            key="mu_rolling",
-            default=defaults.mu_rolling,
-            verbose=verbose,
-        ),
+        torsionalFriction=torsional,
+        rollingFriction=rolling,
+        friction_mode=friction_mode,
         # Treat non-positive, non-finite, or unauthored material density as "use importer default".
         # Effective collider/body MassAPI mass+inertia is handled later.
         density=desc.density if math.isfinite(desc.density) and desc.density > 0.0 else default_shape_density,
@@ -395,6 +406,44 @@ def _resolve_physics_material(
         kf=_resolve_contact_attr("kf"),
         ka=_resolve_contact_attr("ka"),
     )
+
+
+def _resolve_shape_friction_mode(
+    prim: Usd.Prim,
+    resolver: SchemaResolverManager,
+    material: _PhysicsMaterial,
+    defaults: ModelBuilder.ShapeConfig,
+    shape_contact: dict[str, float],
+    shape_custom_attrs: dict[str, Any],
+    *,
+    verbose: bool,
+) -> ShapeFrictionMode:
+    """Select the shape's friction mode, raised by authored torsion radii and material coefficients.
+
+    A positive torsional patch radius ``r`` [m] also sets ``shape_contact["mu_torsional"]``
+    to ``mu * r`` unless the material authors a Newton torsional coefficient.
+    """
+    mode = resolver.get_value(prim, prim_type=PrimType.SHAPE, key="friction_mode", verbose=verbose)
+    # Registered MuJoCo attributes read mjc:condim without the mjc resolver.
+    condim = shape_custom_attrs.get("mujoco:condim")
+    if mode is None and condim is not None:
+        mode = friction_mode_from_condim(int(condim))
+    mode = int(defaults.friction_mode) if mode is None else int(mode)
+    # MuJoCo colliders select friction components by mjc:condim alone; converters
+    # author MuJoCo's friction coefficients on their materials regardless.
+    if usd.has_applied_api_schema(prim, "MjcCollisionAPI"):
+        return ShapeFrictionMode(mode)
+
+    # Registered Steel attributes read the PhysX radius without the PhysX resolver.
+    radius = resolver.get_value(prim, prim_type=PrimType.SHAPE, key="torsional_patch_radius", verbose=verbose)
+    if radius is None:
+        radius = shape_custom_attrs.get("steel:min_torsional_patch_radius")
+    if radius is not None and float(radius) > 0.0:
+        mode |= int(ShapeFrictionMode.SLIDING_TORSIONAL)
+        if not material.friction_mode & FRICTION_TORSIONAL_BIT:
+            shape_contact["mu_torsional"] = shape_contact["mu"] * float(radius)
+
+    return ShapeFrictionMode(mode | material.friction_mode)
 
 
 # Shape-property warnings pass through _parse_colliders() and parse_usd()
@@ -446,7 +495,7 @@ def _resolve_shape_contact(
     defaults: ModelBuilder.ShapeConfig,
     *,
     verbose: bool,
-) -> dict[str, float]:
+) -> dict[str, float | None]:
     """Select contact response values from shape, material, and builder settings."""
     # Contact response precedence:
     #   per-shape mjc:solref (non-legacy) > material > legacy per-shape > default
@@ -460,6 +509,11 @@ def _resolve_shape_contact(
     has_solref = mjc_has_priority and usd.get_attribute(prim, "mjc:solref") is not None
     shape_contact = {
         "mu": material.dynamicFriction,
+        # Both coefficients come from one source: the bound material (UsdPhysics defaults an
+        # unauthored staticFriction to 0) or, for an unbound collider, the builder defaults. A
+        # static coefficient not above the dynamic one keeps a single coefficient;
+        # _resolve_physics_material warns when an authored one is dropped this way.
+        "mu_static": (material.staticFriction if material.staticFriction > material.dynamicFriction else None),
         "restitution": material.restitution,
         "mu_torsional": material.torsionalFriction,
         "mu_rolling": material.rollingFriction,

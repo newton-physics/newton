@@ -1,17 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Diffsim Drone
-#
-# A drone and its 4 propellers is simulated with the goal of reaching
-# different targets via model-predictive control (MPC) that continuously
-# optimizes the control trajectory.
-#
-# Command: python -m newton.examples diffsim_drone
-#
-###########################################################################
+"""Example Diffsim Drone
 
+A drone and its 4 propellers is simulated with the goal of reaching
+different targets via model-predictive control (MPC) that continuously
+optimizes the control trajectory.
+
+Success criteria:
+- A simplified drone appears close to a long pole.
+- A target red sphere is present and the drone is moving toward its direction.
+- The red sphere alternates between scheduled target positions, and the drone repeatedly approaches
+  the active target.
+- The loss is plotted on the right side of the window.
+
+Runs:
+- `python -m newton.examples diffsim_drone`
+"""
+
+import logging
 import os
 
 import numpy as np
@@ -24,7 +31,7 @@ from newton.geometry import sdf_box, sdf_capsule, sdf_cone, sdf_cylinder, sdf_me
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
 
-DEFAULT_DRONE_PATH = newton.examples.get_asset("crazyflie.usd")  # Path to input drone asset
+logger = logging.getLogger(__name__)
 
 
 @wp.struct
@@ -659,7 +666,7 @@ class Example:
     def step(self):
         if self.frame % int(self.sim_steps / len(self.targets)) == 0:
             if self.verbose:
-                print(f"Choosing new flight target: {self.target_idx + 1}")
+                logger.info("Choosing new flight target: %s", self.target_idx + 1)
 
             self.target_idx += 1
             self.target_idx %= len(self.targets)
@@ -723,7 +730,7 @@ class Example:
             (self.drone.states[0], self.drone.states[1]) = (self.drone.states[1], self.drone.states[0])
 
         loss = np.min(self.rollout_costs.numpy())
-        print(f"[{(self.frame + 1):3d}/{self.sim_steps}] loss={loss:.8f}")
+        logger.info("[%3d/%s] loss=%.8f", self.frame + 1, self.sim_steps, loss)
         self.viewer.log_scalar("/loss", loss)
         self.cost_history.append(loss)
 

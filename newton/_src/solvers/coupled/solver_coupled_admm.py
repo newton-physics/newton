@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import logging
-import warnings
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import warp as wp
 
-from ...exceptions import NewtonDeprecationWarning
 from ...geometry.flags import ShapeFlags
 from ...math import quat_between_vectors_robust
 from ...sim import BodyFlags, JointType, ModelFlags, StateFlags
+from ..solver import warn_unsupported_friction_modes
 from .admm_contact_stream import (
     AdmmContactStream,
     AdmmContactType,
@@ -523,61 +523,6 @@ class SolverCoupledADMM(SolverCoupled):
             )
         )
 
-    @classmethod
-    def add_body_particle_attachment(
-        cls,
-        builder: ModelBuilder,
-        body: int,
-        particle: int,
-        *,
-        body_point: tuple[float, float, float] | wp.vec3 = (0.0, 0.0, 0.0),
-        stiffness: float = 1.0e4,
-        damping: float = 0.0,
-        enabled: bool = True,
-    ) -> int:
-        """Add a model-level rigid-body-to-particle attachment.
-
-        .. deprecated:: 1.7
-            Use :meth:`newton.ModelBuilder.add_attachment_particle_body` instead. Attachments
-            authored there are applied inside :class:`~newton.solvers.SolverVBD` when one entry
-            owns both endpoints, and coupled by ADMM when the endpoints span two entries.
-
-        Args:
-            builder: Model builder that owns the body and particle.
-            body: Body index for the rigid endpoint.
-            particle: Particle index for the deformable endpoint.
-            body_point: Body-local attachment point [m].
-            stiffness: Quadratic ADMM attachment stiffness [N/m].
-            damping: Quadratic ADMM attachment damping [N·s/m].
-            enabled: Whether the attachment row is active.
-
-        Returns:
-            Index of the attachment.
-        """
-        warnings.warn(
-            "SolverCoupledADMM.add_body_particle_attachment() is deprecated; use "
-            "ModelBuilder.add_attachment_particle_body() instead.",
-            NewtonDeprecationWarning,
-            stacklevel=2,
-        )
-        if cls.BODY_PARTICLE_ATTACHMENT_FREQUENCY not in builder.custom_frequencies:
-            cls.register_custom_attributes(builder)
-        indices = builder.add_custom_values(
-            **{
-                cls.BODY_PARTICLE_ATTACHMENT_BODY_ATTR: int(body),
-                cls.BODY_PARTICLE_ATTACHMENT_PARTICLE_ATTR: int(particle),
-                cls.BODY_PARTICLE_ATTACHMENT_BODY_POINT_ATTR: wp.vec3(
-                    body_point[0],
-                    body_point[1],
-                    body_point[2],
-                ),
-                cls.BODY_PARTICLE_ATTACHMENT_STIFFNESS_ATTR: float(stiffness),
-                cls.BODY_PARTICLE_ATTACHMENT_DAMPING_ATTR: float(damping),
-                cls.BODY_PARTICLE_ATTACHMENT_ENABLED_ATTR: bool(enabled),
-            }
-        )
-        return indices[cls.BODY_PARTICLE_ATTACHMENT_BODY_ATTR]
-
     @dataclass(frozen=True)
     class ContactPair:
         """One cross-solver contact interface for ADMM coupling.
@@ -953,6 +898,9 @@ class SolverCoupledADMM(SolverCoupled):
     def _entry_proxy_joint_keep_indices(self, name: str) -> set[int]:
         return set(self._admm_joint_proxy_joint_keep.get(name, ()))
 
+    def _iteration_restarts_possible(self) -> bool:
+        return int(self._coupling.iterations) > 1
+
     def _after_entries_constructed(self) -> None:
         self._refresh_admm_joint_proxy_view_maps()
         self._cache_admm_joint_proxy_effective_masses()
@@ -1012,7 +960,7 @@ class SolverCoupledADMM(SolverCoupled):
 
     def notify_model_changed(self, flags: int) -> None:
         super().notify_model_changed(flags)
-        if int(flags) & int(ModelFlags.BODY_INERTIAL_PROPERTIES):
+        if int(flags) & self._effective_mass_refresh_flags():
             self._refresh_admm_body_effective_mass_buffers()
             self._cache_admm_joint_proxy_effective_masses()
             self._apply_cached_admm_joint_proxy_effective_masses()
@@ -1159,6 +1107,7 @@ class SolverCoupledADMM(SolverCoupled):
                 self.model,
                 broad_phase="explicit",
                 shape_pairs_filtered=admm_shape_pairs,
+                include_static_kinematic_pairs=True,
                 rigid_contact_max=rigid_contact_max,
                 soft_contact_max=None if self._admm_rigid_particle_contact_specs else 0,
                 soft_contact_gap=0.0,
@@ -1207,52 +1156,50 @@ class SolverCoupledADMM(SolverCoupled):
         ):
             return
 
-        joint_child = self.model.joint_child.numpy() if self.model.joint_child is not None else []
-        joint_articulation = self.model.joint_articulation.numpy() if self.model.joint_articulation is not None else []
-        joint_qd_start = self.model.joint_qd_start.numpy()
-        articulation_start = self.model.articulation_start.numpy() if self.model.articulation_start is not None else []
-        articulation_end = self.model.articulation_end.numpy() if self.model.articulation_end is not None else []
-        joint_dof_global_to_local = entry.joint_dof_global_to_local.numpy()
+        # Entry-local view arrays describe the articulations the sub-solver
+        # moves, including split subtrees headed by synthesized FREE joints.
+        view = entry.view
+        if view.joint_count == 0:
+            return
+        joint_child = view.joint_child.numpy()
+        joint_articulation = view.joint_articulation.numpy()
+        joint_qd_start = view.joint_qd_start.numpy()
+        articulation_start = view.articulation_start.numpy() if view.articulation_count else []
+        articulation_end = (
+            view.articulation_end.numpy() if view.articulation_count and view.articulation_end is not None else []
+        )
 
         incoming_joint_by_body: dict[int, int] = {}
         for joint, child in enumerate(joint_child):
-            incoming_joint_by_body.setdefault(int(child), joint)
+            # Prefer articulation tree joints over loop closures.
+            if int(joint_articulation[joint]) >= 0:
+                incoming_joint_by_body[int(child)] = joint
+            else:
+                incoming_joint_by_body.setdefault(int(child), joint)
 
         starts: list[int] = []
         counts: list[int] = []
         indices: list[int] = []
-        for global_body in entry.body_local_to_global.numpy():
+        for body in range(int(view.body_count)):
             starts.append(len(indices))
-            joint = incoming_joint_by_body.get(int(global_body))
+            joint = incoming_joint_by_body.get(body)
             if joint is None:
                 counts.append(0)
                 continue
 
             joint_start = joint
             joint_end = joint + 1
-            if len(joint_articulation) > joint:
-                articulation = int(joint_articulation[joint])
-                if articulation >= 0 and len(articulation_start) > articulation:
-                    joint_start = int(articulation_start[articulation])
-                    if len(articulation_end) > articulation:
-                        joint_end = int(articulation_end[articulation])
-                    elif len(articulation_start) > articulation + 1:
-                        joint_end = int(articulation_start[articulation + 1])
+            articulation = int(joint_articulation[joint])
+            if articulation >= 0:
+                joint_start = int(articulation_start[articulation])
+                if len(articulation_end) > articulation:
+                    joint_end = int(articulation_end[articulation])
+                else:
+                    joint_end = int(articulation_start[articulation + 1])
 
-            local_dofs: list[int] = []
-            for joint_id in range(joint_start, joint_end):
-                if joint_id < 0 or joint_id + 1 >= len(joint_qd_start):
-                    continue
-                for global_dof in range(int(joint_qd_start[joint_id]), int(joint_qd_start[joint_id + 1])):
-                    if global_dof < 0 or global_dof >= len(joint_dof_global_to_local):
-                        continue
-                    local_dof = int(joint_dof_global_to_local[global_dof])
-                    if local_dof >= 0:
-                        local_dofs.append(local_dof)
-
-            unique_dofs = sorted(set(local_dofs))
-            indices.extend(unique_dofs)
-            counts.append(len(unique_dofs))
+            dofs = range(int(joint_qd_start[joint_start]), int(joint_qd_start[joint_end]))
+            indices.extend(dofs)
+            counts.append(len(dofs))
 
         device = self.model.device
         buf.body_joint_qd_start = wp.array(starts, dtype=int, device=device)
@@ -2216,6 +2163,8 @@ class SolverCoupledADMM(SolverCoupled):
         self._admm_rigid_rigid_contact_specs = [
             spec for spec in rr_specs if matching_pair(spec.owner_a, spec.owner_b) is not None
         ]
+        if self._admm_rigid_rigid_contact_specs:
+            warn_unsupported_friction_modes(self.model, "SolverCoupledADMM")
         self._admm_particle_particle_contact_specs = [
             spec for spec in pp_specs if matching_pair(spec.owner_a, spec.owner_b) is not None
         ]
@@ -2282,6 +2231,9 @@ class SolverCoupledADMM(SolverCoupled):
     def _discover_rigid_particle_contact_specs(self) -> list[_AdmmRigidParticleContactSpec]:
         shape_body = self.model.shape_body.numpy() if self.model.shape_body is not None else []
         shape_flags = self.model.shape_flags.numpy() if getattr(self.model, "shape_flags", None) is not None else None
+        if shape_flags is not None and self.model._has_variant_rows:
+            # A body variant row can hold a particle-colliding shape after construction.
+            shape_flags = self.model._shape_option_flags()
         shapes_by_owner: dict[str, list[int]] = {}
         for shape in range(self.model.shape_count):
             if not self._shape_flagged(shape_flags, shape, ShapeFlags.COLLIDE_PARTICLES):
@@ -2508,6 +2460,16 @@ class SolverCoupledADMM(SolverCoupled):
         if local < 0:
             raise ValueError(f"Body {body} is not visible in coupled solver entry {entry_name!r}")
         return local
+
+    def _body_local_ids(self, entry_name: str, bodies: np.ndarray) -> np.ndarray:
+        """Vectorized :meth:`_body_local_id` with one host copy of the body map."""
+        mapping = self._entries[entry_name].body_global_to_local.numpy()
+        valid = (bodies >= 0) & (bodies < len(mapping))
+        local = np.where(valid, mapping[np.where(valid, bodies, 0)], -1)
+        invalid = np.flatnonzero(local < 0)
+        if len(invalid):
+            raise ValueError(f"Body {int(bodies[invalid[0]])} is not visible in coupled solver entry {entry_name!r}")
+        return local.astype(np.int32)
 
     def _cross_solver_joint_entries(self, joint: int, parent: int, child: int) -> tuple[str, str] | None:
         parent_entry = self._entry_name_for_body(parent)
@@ -2849,8 +2811,8 @@ class SolverCoupledADMM(SolverCoupled):
             )
 
         rows = []
-        # An attachment migrated to the model arrays but still authored through the deprecated
-        # helper appears in both sources; applying it twice would double its stiffness. Identical
+        # An attachment migrated to the model arrays but still authored as a legacy row
+        # appears in both sources; applying it twice would double its stiffness. Identical
         # rows within one source stay, since repeating a row there is an explicit choice.
         model_keys = set()
         duplicates = []
@@ -2870,6 +2832,11 @@ class SolverCoupledADMM(SolverCoupled):
                 stiffness = float(stiffness_np[row])
                 if stiffness < 0.0:
                     raise ValueError(f"ADMM particle-body attachment {name} has negative stiffness")
+                if math.isinf(stiffness) and not is_model_source:
+                    raise ValueError(
+                        f"ADMM particle-body attachment {name} is hard; use "
+                        "ModelBuilder.add_attachment_particle_body() for hard attachments"
+                    )
                 damping = float(damping_np[row])
                 if damping < 0.0:
                     raise ValueError(f"ADMM particle-body attachment {name} has negative damping")
@@ -2885,8 +2852,8 @@ class SolverCoupledADMM(SolverCoupled):
         if duplicates:
             logger.warning(
                 f"SolverCoupledADMM ignored particle-body attachment {', '.join(duplicates)} because an identical "
-                "attachment is already defined on the model; remove the deprecated "
-                "SolverCoupledADMM.add_body_particle_attachment() call.",
+                "attachment is already defined on the model; remove the legacy "
+                "coupling:body_particle_attachment row.",
             )
         return rows
 
@@ -2904,6 +2871,15 @@ class SolverCoupledADMM(SolverCoupled):
         for name, body, particle, point, stiffness, damping in rows:
             body_entry = self._entry_name_for_body(body)
             particle_entry = self._entry_name_for_particle(particle)
+            if math.isinf(stiffness) and (
+                body_entry is None
+                or particle_entry != body_entry
+                or not isinstance(self._entries[body_entry].solver, SolverVBD)
+            ):
+                raise ValueError(
+                    "Hard particle-body attachments require both endpoints in the same SolverVBD entry; "
+                    f"attachment {name} has body entry {body_entry!r} and particle entry {particle_entry!r}"
+                )
             if body_entry is None or particle_entry is None:
                 unowned.append(name)
                 continue
@@ -3123,6 +3099,7 @@ class SolverCoupledADMM(SolverCoupled):
                     buf_a.body_effective_mass,
                     buf_b.body_effective_mass,
                     self.model.shape_material_mu,
+                    self.model.shape_material_friction_mode,
                     1 if use_contact_matching else 0,
                     float(self._coupling.contact_matching_force_scale),
                     int(group.count),
@@ -3217,6 +3194,7 @@ class SolverCoupledADMM(SolverCoupled):
                         body_buf.body_effective_mass,
                         particle_buf.particle_effective_mass,
                         self.model.shape_material_mu,
+                        self.model.shape_material_friction_mode,
                         float(self.model.particle_mu),
                         int(group.count),
                         group.active_count,
@@ -3465,15 +3443,12 @@ class SolverCoupledADMM(SolverCoupled):
                 continue
             self._require_effective_mass(spec.body_owner, CouplingEndpointKind.BODY)
             self._require_effective_mass(spec.particle_owner, CouplingEndpointKind.PARTICLE)
-            body_global_ids = []
-            candidate_body_ids = []
-            candidate_particle_ids = []
-            for particle in particle_candidates:
-                for shape in shape_candidates:
-                    body = int(shape_body[shape])
-                    body_global_ids.append(body)
-                    candidate_body_ids.append(self._body_local_id(spec.body_owner, body))
-                    candidate_particle_ids.append(int(particle))
+            # Particle-major Cartesian product of the candidates.
+            shape_bodies = np.asarray(shape_body, dtype=np.int32)[np.asarray(shape_candidates, dtype=np.int64)]
+            local_bodies = self._body_local_ids(spec.body_owner, shape_bodies)
+            body_global_ids = np.tile(shape_bodies, len(particle_candidates))
+            candidate_body_ids = np.tile(local_bodies, len(particle_candidates))
+            candidate_particle_ids = np.repeat(np.asarray(particle_candidates, dtype=np.int32), len(shape_candidates))
             candidate_W = self._compute_interface_weights(
                 body_global_ids,
                 self._admm_buffers[spec.body_owner].body_effective_mass,

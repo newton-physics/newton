@@ -28,7 +28,6 @@ from newton._src.geometry.sdf_texture import (
     create_empty_texture_sdf_data,
     create_texture_sdf_from_mesh,
     create_texture_sdf_from_primitive,
-    create_texture_sdf_from_volume,
     texture_sample_sdf,
     texture_sample_sdf_at_voxel,
     texture_sample_sdf_grad,
@@ -734,6 +733,51 @@ def test_texture_sdf_gradient_accuracy(test, device):
     test.assertLess(s["nb_angle_median"], 0.5, f"Contact-zone median gradient angle: {s['nb_angle_median']:.2f} deg")
     test.assertLess(s["nb_angle_p95"], 15.0, f"Contact-zone p95 gradient angle: {s['nb_angle_p95']:.2f} deg")
 
+    # Angles alone hide a coarse-grid derivative scaled by the fine-grid
+    # spacing. Check magnitude against the actual interpolated scalar field.
+    slots = tex_sdf.subgrid_start_slots.numpy()
+    lower, upper = np.array(tex_sdf.sdf_box_lower), np.array(tex_sdf.sdf_box_upper)
+    voxel = np.array(tex_sdf.voxel_size)
+    regions = {}
+    for label, mask in (("fine", slots < int(SLOT_LINEAR)), ("coarse", slots >= int(SLOT_LINEAR))):
+        blocks = np.argwhere(mask)[:24]
+        test.assertGreater(len(blocks), 0, f"The fixture needs {label} cells")
+        regions[label] = lower + (blocks * tex_sdf.subgrid_size + np.array([3.271, 4.381, 2.413])) * voxel
+    regions["extrapolated"] = np.array(
+        [
+            [upper[0] + 0.1, upper[1] - 0.02, 0.1],
+            [upper[0] + 0.1, upper[1] + 0.1, upper[2] - 0.02],
+            [lower[0] - 0.1, lower[1] + 0.02, 0.1],
+        ]
+    )
+    for label, points in regions.items():
+        with test.subTest(region=label):
+            queries = wp.array(points.astype(np.float32), dtype=wp.vec3, device=device)
+            analytical = wp.empty(len(points), dtype=wp.vec3, device=device)
+            distances = wp.empty(len(points), dtype=float, device=device)
+            wp.launch(
+                _sample_texture_sdf_grad_kernel,
+                dim=len(points),
+                inputs=[tex_sdf, queries],
+                outputs=[distances, analytical],
+                device=device,
+            )
+            h = float(voxel.min() * 0.01)
+            offsets = np.eye(3, dtype=np.float32) * h
+            stencil = np.stack((points[:, None, :] + offsets, points[:, None, :] - offsets), axis=2)
+            stencil_queries = wp.array(stencil.reshape(-1, 3).astype(np.float32), dtype=wp.vec3, device=device)
+            samples = wp.empty(len(points) * 6, dtype=float, device=device)
+            wp.launch(
+                _sample_texture_sdf_kernel,
+                dim=len(samples),
+                inputs=[tex_sdf, stencil_queries],
+                outputs=[samples],
+                device=device,
+            )
+            values = samples.numpy().reshape(len(points), 3, 2)
+            numerical = (values[:, :, 0] - values[:, :, 1]) / (2.0 * h)
+            np.testing.assert_allclose(analytical.numpy(), numerical, rtol=3e-3, atol=2e-3)
+
 
 def test_texture_sdf_paired_hw_gradient_matches_scalar(test, device):
     """Match paired hardware-gradient samples to the scalar stencil."""
@@ -1087,6 +1131,22 @@ def test_texture_sdf_isomesh_extraction(test, device):
     test.assertGreater(len(iso_mesh.vertices), 0, "Isomesh should have vertices")
     test.assertGreater(len(iso_mesh.indices), 0, "Isomesh should have faces")
 
+    coarse = compute_isomesh_from_texture_sdf(
+        tex_array, 0, tex_sdf.subgrid_start_slots, coarse_dims, device=device, cell_stride=2
+    )
+    test.assertIsNotNone(coarse)
+    test.assertLess(len(coarse.indices), len(iso_mesh.indices))
+    test.assertTrue(np.isfinite(coarse.vertices).all())
+    test.assertGreaterEqual(int(coarse.indices.min()), 0)
+    test.assertLess(int(coarse.indices.max()), len(coarse.vertices))
+    tolerance = 2.0 * np.linalg.norm(np.asarray(tex_sdf.voxel_size))
+    np.testing.assert_allclose(coarse.vertices.min(axis=0), iso_mesh.vertices.min(axis=0), atol=tolerance)
+    np.testing.assert_allclose(coarse.vertices.max(axis=0), iso_mesh.vertices.max(axis=0), atol=tolerance)
+    with test.assertRaises(ValueError):
+        compute_isomesh_from_texture_sdf(
+            tex_array, 0, tex_sdf.subgrid_start_slots, coarse_dims, device=device, cell_stride=3
+        )
+
 
 def test_texture_sdf_isomesh_with_isovalue(test, device):
     """Extract offset isosurface from texture SDF and validate vertex positions.
@@ -1170,72 +1230,6 @@ def test_texture_sdf_scale_baked(test, device):
 
     test.assertFalse(tex_sdf_unbaked.scale_baked)
     test.assertTrue(tex_sdf_baked.scale_baked)
-
-
-def test_texture_sdf_from_volume(test, device):
-    """Build texture SDF from NanoVDB volumes and verify sampling."""
-    from newton._src.geometry.sdf_utils import _compute_sdf_from_shape_impl  # noqa: PLC0415
-
-    mesh = _create_box_mesh()
-    sdf_data, sparse_volume, coarse_volume, _ = _compute_sdf_from_shape_impl(
-        shape_type=GeoType.MESH,
-        shape_geo=mesh,
-        shape_scale=(1.0, 1.0, 1.0),
-        shape_margin=0.0,
-        narrow_band_distance=(-0.1, 0.1),
-        margin=0.05,
-        max_resolution=32,
-        device=device,
-    )
-
-    min_ext = np.array(
-        [
-            sdf_data.center[0] - sdf_data.half_extents[0],
-            sdf_data.center[1] - sdf_data.half_extents[1],
-            sdf_data.center[2] - sdf_data.half_extents[2],
-        ]
-    )
-    max_ext = np.array(
-        [
-            sdf_data.center[0] + sdf_data.half_extents[0],
-            sdf_data.center[1] + sdf_data.half_extents[1],
-            sdf_data.center[2] + sdf_data.half_extents[2],
-        ]
-    )
-    voxel_size = np.array(
-        [
-            sdf_data.sparse_voxel_size[0],
-            sdf_data.sparse_voxel_size[1],
-            sdf_data.sparse_voxel_size[2],
-        ]
-    )
-
-    tex_sdf, coarse_tex, _subgrid_tex = create_texture_sdf_from_volume(
-        sparse_volume,
-        coarse_volume,
-        min_ext=min_ext,
-        max_ext=max_ext,
-        voxel_size=voxel_size,
-        narrow_band_range=(-0.1, 0.1),
-        device=device,
-    )
-
-    test.assertGreater(tex_sdf.subgrid_size, 0)
-    test.assertGreater(coarse_tex.width, 0)
-
-    # Sample at origin (inside box) — should be negative
-    query = wp.array([wp.vec3(0.0, 0.0, 0.0)], dtype=wp.vec3, device=device)
-    result = wp.zeros(1, dtype=float, device=device)
-    wp.launch(_sample_texture_sdf_kernel, dim=1, inputs=[tex_sdf, query, result], device=device)
-    val = float(result.numpy()[0])
-    test.assertLess(val, 0.0, f"Origin should be inside box, got {val:.4f}")
-
-    # Sample well outside — should be positive
-    query_out = wp.array([wp.vec3(2.0, 0.0, 0.0)], dtype=wp.vec3, device=device)
-    result_out = wp.zeros(1, dtype=float, device=device)
-    wp.launch(_sample_texture_sdf_kernel, dim=1, inputs=[tex_sdf, query_out, result_out], device=device)
-    val_out = float(result_out.numpy()[0])
-    test.assertGreater(val_out, 0.0, f"Far point should be outside box, got {val_out:.4f}")
 
 
 def _build_texture_sdf_with_mode(
@@ -1901,7 +1895,6 @@ add_function_test(
     TestTextureSDF, "test_texture_sdf_isomesh_with_isovalue", test_texture_sdf_isomesh_with_isovalue, devices=devices
 )
 add_function_test(TestTextureSDF, "test_texture_sdf_scale_baked", test_texture_sdf_scale_baked, devices=devices)
-add_function_test(TestTextureSDF, "test_texture_sdf_from_volume", test_texture_sdf_from_volume, devices=devices)
 add_function_test(TestTextureSDF, "test_uint16_native_texture_dtype", test_uint16_native_texture_dtype, devices=devices)
 add_function_test(TestTextureSDF, "test_uint16_vs_nanovdb_distance", test_uint16_vs_nanovdb_distance, devices=devices)
 add_function_test(TestTextureSDF, "test_uint16_vs_nanovdb_gradient", test_uint16_vs_nanovdb_gradient, devices=devices)

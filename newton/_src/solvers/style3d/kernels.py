@@ -137,13 +137,6 @@ def eval_drag_force_kernel(
         wp.atomic_add(forces, face[1], force * coord[1])
         wp.atomic_add(forces, face[2], force * coord[2])
 
-        # add hessian
-        # dir = wp.normalize(dir)
-        # hessian = wp.outer(dir, dir) * spring_stiff
-        # hessian_diags[face[0]] += hessian * coord[0]
-        # hessian_diags[face[1]] += hessian * coord[1]
-        # hessian_diags[face[2]] += hessian * coord[2]
-
 
 @wp.kernel
 def accumulate_dragging_pd_diag_kernel(
@@ -245,18 +238,6 @@ def prepare_jacobi_preconditioner_no_contact_hessian_kernel(
     tid = wp.tid()
     diag = wp.identity(3, float) * static_A_diags[tid]
     inv_A_diags[tid] = wp.inverse(diag) if static_A_diags[tid] > 0.0 else wp.identity(3, float) * 0.0
-
-
-@wp.kernel
-def PD_jacobi_step_kernel(
-    rhs: wp.array[wp.vec3],
-    x_in: wp.array[wp.vec3],
-    inv_diags: wp.array[wp.mat33],
-    # outputs
-    x_out: wp.array[wp.vec3],
-):
-    tid = wp.tid()
-    x_out[tid] = x_in[tid] + inv_diags[tid] * rhs[tid]
 
 
 @wp.kernel

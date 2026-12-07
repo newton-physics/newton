@@ -15,13 +15,13 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
-def warn_deprecation(message: str) -> None:
-    """Emit a deprecation warning at the caller outside Newton internals.
+def external_stacklevel() -> int:
+    """Return the ``stacklevel`` that attributes a warning issued by the caller to the first frame outside Newton.
 
     Skip internal forwarding frames so proxies such as ModelView preserve the
     warning's user-code location on Python versions without skip_file_prefixes.
     """
-    frame = inspect.currentframe()
+    frame = inspect.currentframe().f_back
     stacklevel = 1
     try:
         while frame is not None and frame.f_globals.get("__name__", "").startswith("newton._src."):
@@ -29,49 +29,12 @@ def warn_deprecation(message: str) -> None:
             frame = frame.f_back
     finally:
         del frame
-    warnings.warn(message, NewtonDeprecationWarning, stacklevel=stacklevel)
+    return stacklevel
 
 
-class RemovedAttribute:
-    """Data descriptor that turns a removed attribute into a hard error.
-
-    Deleting an attribute outright is silent on assignment: ``obj.old_name =
-    value`` simply creates an unused instance attribute, so code written
-    against the old API keeps running while its writes are ignored. Shadowing
-    the name with a data descriptor makes reads, writes, and deletes raise
-    :class:`AttributeError` naming the replacement instead.
-
-    Reads raise :class:`AttributeError`, so ``hasattr()`` reports ``False`` and
-    ``getattr(obj, name, default)`` still falls back to *default*.
-    """
-
-    __slots__ = ("_message", "_removed_in", "_replacement")
-
-    def __init__(self, replacement: str, *, removed_in: str) -> None:
-        """Initialize the descriptor.
-
-        Args:
-            replacement: Name of the attribute to use instead, unqualified.
-            removed_in: Newton release that removed the attribute.
-        """
-        self._replacement = replacement
-        self._removed_in = removed_in
-        self._message = f"This attribute was removed in Newton {removed_in}; use {replacement} instead."
-
-    def __set_name__(self, owner: type, name: str) -> None:
-        self._message = (
-            f"{owner.__name__}.{name} was removed in Newton {self._removed_in}; "
-            f"use {owner.__name__}.{self._replacement} instead."
-        )
-
-    def __get__(self, instance: object, owner: type | None = None) -> Any:
-        raise AttributeError(self._message)
-
-    def __set__(self, instance: object, value: Any) -> None:
-        raise AttributeError(self._message)
-
-    def __delete__(self, instance: object) -> None:
-        raise AttributeError(self._message)
+def warn_deprecation(message: str) -> None:
+    """Emit a deprecation warning at the caller outside Newton internals."""
+    warnings.warn(message, NewtonDeprecationWarning, stacklevel=external_stacklevel())
 
 
 def deprecate_nonkeyword_arguments(func: Callable[_P, _R]) -> Callable[_P, _R]:

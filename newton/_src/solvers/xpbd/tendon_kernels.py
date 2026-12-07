@@ -11,7 +11,14 @@ capstan slip through the guide friction coefficient.
 import warp as wp
 
 from ...sim.tendon import TendonGuideType
-from ..tendon_kernels import tendon_material_tension, tendon_segment_length_rate
+from ..tendon_kernels import (
+    tendon_body_pose,
+    tendon_damping_bounds,
+    tendon_damping_tangent,
+    tendon_damping_tension,
+    tendon_material_tension,
+    tendon_segment_length_rate,
+)
 
 
 @wp.kernel
@@ -28,17 +35,25 @@ def update_tendon_diagnostics(
     seg_attachment_r: wp.array[wp.vec3],
     seg_compliance: wp.array[float],
     seg_damping: wp.array[float],
+    seg_lambda: wp.array[float],
+    extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_active: wp.array[int],
     seg_active_guide_l: wp.array[int],
     seg_active_guide_r: wp.array[int],
+    dt: float,
     seg_material_tension: wp.array[float],
     seg_damping_tension: wp.array[float],
 ):
-    """Update XPBD tendon tension diagnostics from the accepted pose."""
+    """Update XPBD tendon tensions from the accepted pose and velocity."""
     seg = wp.tid()
     seg_material_tension[seg] = 0.0
     seg_damping_tension[seg] = 0.0
     if seg_active[seg] == 0:
+        return
+    if seg_compliance[seg] <= 0.0:
+        # Hard segments transmit the constraint impulse without elastic extension.
+        seg_material_tension[seg] = wp.max(-seg_lambda[seg] / dt, 0.0)
         return
 
     guide_l = seg_active_guide_l[seg]
@@ -47,7 +62,7 @@ def update_tendon_diagnostics(
     attachment_r = seg_attachment_r[seg]
     length = wp.length(attachment_r - attachment_l)
     seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], seg_compliance[seg])
-    seg_damping_tension[seg] = seg_damping[seg] * tendon_segment_length_rate(
+    length_rate = tendon_segment_length_rate(
         body_q,
         body_qd,
         body_com,
@@ -59,6 +74,13 @@ def update_tendon_diagnostics(
         guide_r,
         attachment_l,
         attachment_r,
+    )
+    damping = seg_damping[seg]
+    seg_damping_tension[seg] = tendon_damping_tension(
+        length - seg_rest_length[seg],
+        extension_start[seg],
+        tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
+        damping / dt,
     )
 
 
@@ -74,12 +96,13 @@ def solve_tendon_stretch(
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
     seg_rest_length: wp.array[float],
+    seg_length: wp.array[float],
     seg_attachment_l: wp.array[wp.vec3],
     seg_attachment_r: wp.array[wp.vec3],
-    seg_attachment_l_local: wp.array[wp.vec3],
-    seg_attachment_r_local: wp.array[wp.vec3],
     seg_compliance: wp.array[float],
     seg_damping: wp.array[float],
+    extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     seg_lambda: wp.array[float],
     seg_delta_lambda: wp.array[float],
     seg_active: wp.array[int],
@@ -112,33 +135,43 @@ def solve_tendon_stretch(
     guide_type_l = tendon_guide_type[guide_l]
     guide_type_r = tendon_guide_type[guide_r]
 
-    pose_l = body_q[body_l]
-    pose_r = body_q[body_r]
-    vel_l = wp.spatial_top(body_qd[body_l])  # linear velocity
-    omega_l = wp.spatial_bottom(body_qd[body_l])  # angular velocity
-    vel_r = wp.spatial_top(body_qd[body_r])
-    omega_r = wp.spatial_bottom(body_qd[body_r])
+    pose_l = tendon_body_pose(body_q, body_l)
+    pose_r = tendon_body_pose(body_q, body_r)
+    vel_l = wp.vec3(0.0)
+    omega_l = wp.vec3(0.0)
+    vel_r = wp.vec3(0.0)
+    omega_r = wp.vec3(0.0)
+    com_l = wp.vec3(0.0)
+    com_r = wp.vec3(0.0)
+    m_inv_l = float(0.0)
+    m_inv_r = float(0.0)
+    I_inv_l = wp.mat33(0.0)
+    I_inv_r = wp.mat33(0.0)
+    if body_l >= 0:
+        vel_l = wp.spatial_top(body_qd[body_l])
+        omega_l = wp.spatial_bottom(body_qd[body_l])
+        com_l = body_com[body_l]
+        m_inv_l = body_inv_mass[body_l]
+        I_inv_l = body_inv_inertia[body_l]
+    if body_r >= 0:
+        vel_r = wp.spatial_top(body_qd[body_r])
+        omega_r = wp.spatial_bottom(body_qd[body_r])
+        com_r = body_com[body_r]
+        m_inv_r = body_inv_mass[body_r]
+        I_inv_r = body_inv_inertia[body_r]
 
-    com_l = body_com[body_l]
-    com_r = body_com[body_r]
-    m_inv_l = body_inv_mass[body_l]
-    m_inv_r = body_inv_mass[body_r]
-    I_inv_l = body_inv_inertia[body_l]
-    I_inv_r = body_inv_inertia[body_r]
-
-    x_l = wp.transform_point(pose_l, seg_attachment_l_local[seg])
-    x_r = wp.transform_point(pose_r, seg_attachment_r_local[seg])
-    seg_attachment_l[seg] = x_l
-    seg_attachment_r[seg] = x_r
+    # Routing used this same pose. A world/local/world round trip can turn
+    # an unloaded segment into a small unilateral pull on every iteration.
+    x_l = seg_attachment_l[seg]
+    x_r = seg_attachment_r[seg]
     rest = seg_rest_length[seg]
     compliance = seg_compliance[seg]
     damping = seg_damping[seg]
 
     diff = x_r - x_l
-    d = wp.length(diff)
+    d = seg_length[seg]
 
-    # Keep signed stretch because positive length rate may activate damping
-    # before geometric stretch becomes positive.
+    # Keep the signed gap so slack can release an accumulated multiplier.
     err = d - rest
     if d <= 1.0e-8:
         seg_lambda[seg] = 0.0
@@ -200,17 +233,18 @@ def solve_tendon_stretch(
 
     lambda_prev = seg_lambda[seg]
     alpha = compliance * compliance_lambda_scale
-    gamma = compliance * damping
-    d_lambda = -(err + alpha * lambda_prev + gamma * derr)
+    gamma = compliance * tendon_damping_tangent(err, extension_start[seg], derr, other_rates[seg], dt, damping)
+    viscous = tendon_damping_tension(
+        err, extension_start[seg], tendon_damping_bounds(damping * derr, damping, other_rates[seg]), damping / dt
+    )
+    d_lambda = -(err + alpha * lambda_prev + compliance * viscous)
     linear_denom = (dt + gamma) * denom + compliance / dt
     if linear_denom > 0.0:
         d_lambda = d_lambda / linear_denom
 
     d_lambda = d_lambda * relaxation
 
-    # A cable may transmit tension but not compression. Applying the
-    # unilateral bound to the accumulated multiplier also lets positive
-    # length rate activate damping at zero geometric stretch.
+    # A cable may transmit tension but not compression.
     lambda_new = wp.min(lambda_prev + d_lambda, 0.0)
     d_lambda = lambda_new - lambda_prev
     seg_lambda[seg] = lambda_new
@@ -223,14 +257,17 @@ def solve_tendon_stretch(
     ang_delta_r = angular_r * d_lambda
 
     if body_l == body_r:
-        wp.atomic_add(
-            body_deltas,
-            body_l,
-            wp.spatial_vector(lin_delta_l + lin_delta_r, ang_delta_l + ang_delta_r),
-        )
+        if body_l >= 0:
+            wp.atomic_add(
+                body_deltas,
+                body_l,
+                wp.spatial_vector(lin_delta_l + lin_delta_r, ang_delta_l + ang_delta_r),
+            )
     else:
-        wp.atomic_add(body_deltas, body_l, wp.spatial_vector(lin_delta_l, ang_delta_l))
-        wp.atomic_add(body_deltas, body_r, wp.spatial_vector(lin_delta_r, ang_delta_r))
+        if body_l >= 0:
+            wp.atomic_add(body_deltas, body_l, wp.spatial_vector(lin_delta_l, ang_delta_l))
+        if body_r >= 0:
+            wp.atomic_add(body_deltas, body_r, wp.spatial_vector(lin_delta_r, ang_delta_r))
 
 
 @wp.kernel
@@ -250,8 +287,9 @@ def solve_tendon_slip(
     seg_compliance: wp.array[float],
     seg_material_tension: wp.array[float],
     seg_damping_tension: wp.array[float],
-    seg_delta_lambda: wp.array[float],
-    relaxation: float,
+    seg_lambda: wp.array[float],
+    dt: float,
+    guide_spin_impulse: wp.array[wp.vec3],
     # outputs
     body_deltas: wp.array[wp.spatial_vector],
 ):
@@ -264,7 +302,12 @@ def solve_tendon_slip(
     guide_idx = wp.tid()
     if tendon_guide_type[guide_idx] != int(TendonGuideType.ROLLER):
         return
+    body = tendon_guide_body[guide_idx]
+    if body < 0:
+        return
     if not tendon_guide_active[guide_idx]:
+        wp.atomic_add(body_deltas, body, wp.spatial_vector(wp.vec3(0.0), -guide_spin_impulse[guide_idx]))
+        guide_spin_impulse[guide_idx] = wp.vec3(0.0)
         return
 
     radius = tendon_guide_radius[guide_idx]
@@ -272,7 +315,6 @@ def solve_tendon_slip(
     seg_right = tendon_guide_cone_seg_r[guide_idx]
     if radius <= 0.0 or seg_left < 0 or seg_right < 0:
         return
-    body = tendon_guide_body[guide_idx]
     pose = body_q[body]
     center = wp.transform_point(pose, tendon_guide_offset[guide_idx])
     normal = wp.transform_vector(pose, tendon_guide_axis[guide_idx])
@@ -301,11 +343,15 @@ def solve_tendon_slip(
     damping_tension_r = seg_damping_tension[seg_right] if compliance_r > 0.0 else 0.0
     force_l = wp.max(seg_material_tension[seg_left] + damping_tension_l, 0.0)
     force_r = wp.max(seg_material_tension[seg_right] + damping_tension_r, 0.0)
+    # An inextensible span carries tension in its constraint multiplier;
+    # dividing residual stretch by near-zero compliance cannot recover it.
+    if compliance_l <= 0.0:
+        force_l = wp.max(-seg_lambda[seg_left] / dt, 0.0)
+    if compliance_r <= 0.0:
+        force_r = wp.max(-seg_lambda[seg_right] / dt, 0.0)
 
     force_sum = force_l + force_r
-    force_diff = wp.abs(force_l - force_r)
     allowed_diff = beta * force_sum
-    scale = wp.min(1.0, allowed_diff / wp.max(force_diff, 1.0e-8))
 
     # Stretch retains center-motion torque; add only friction-limited spin
     # about the roller center here.
@@ -319,7 +365,7 @@ def solve_tendon_slip(
         n = diff / dist
         r = x_r - center
         angular = wp.cross(r, n)
-        candidate = angular * seg_delta_lambda[seg_left]
+        candidate = angular * seg_lambda[seg_left]
         spin_delta = spin_delta + normal * wp.dot(candidate, normal)
 
     x_l = seg_attachment_l[seg_right]
@@ -330,8 +376,14 @@ def solve_tendon_slip(
         n = diff / dist
         r = x_l - center
         angular = -wp.cross(r, n)
-        candidate = angular * seg_delta_lambda[seg_right]
+        candidate = angular * seg_lambda[seg_right]
         spin_delta = spin_delta + normal * wp.dot(candidate, normal)
 
-    spin_delta = spin_delta * scale * beta
+    # Bound the accumulated reaction, not each iteration's increment. This
+    # also retracts a previous reaction when the cable unloads. Lambda has
+    # impulse units, so convert the capstan force bound using dt.
+    bound = radius * dt * allowed_diff
+    spin_total = normal * wp.clamp(wp.dot(spin_delta, normal), -bound, bound)
+    spin_delta = spin_total - guide_spin_impulse[guide_idx]
+    guide_spin_impulse[guide_idx] = spin_total
     wp.atomic_add(body_deltas, body, wp.spatial_vector(wp.vec3(0.0, 0.0, 0.0), spin_delta))

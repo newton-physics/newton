@@ -8,6 +8,7 @@ simulating constrained multi-body systems for arbitrary mechanical assemblies.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -22,6 +23,7 @@ from ...solver import SolverBase
 from ..solver_kamino import SolverKamino
 from .core.bodies import update_body_inertias, update_body_wrenches
 from .core.control import ControlKamino
+from .core.conversions import gather_joint_multipliers, scatter_joint_multipliers
 from .core.data import DataKamino
 from .core.joints import JointCorrectionMode
 from .core.model import ModelKamino
@@ -58,13 +60,14 @@ from .kinematics.resets import (
 )
 from .linalg import ConjugateResidualSolver, ConjugateResidualSolverFused, IterativeSolver, LinearSolverNameToType
 from .solvers.common import WarmStartMode
-from .solvers.dvi import DVISolver
 from .solvers.fk import ForwardKinematicsSolver
 from .solvers.lox import LOXSolver
 from .solvers.metrics import SolutionMetrics
 from .solvers.padmm import PADMMSolver
+from .solvers.scc import SCCSolver
 from .solvers.warmstart import WarmstarterContacts, WarmstarterLimits
-from .utils import logger as msg
+
+logger = logging.getLogger(__name__)
 
 ###
 # Module interface
@@ -99,17 +102,27 @@ class SolverKaminoImpl(SolverBase):
     options for the linear solver and preconditioning.
     """
 
-    ResetCallbackType = Callable[["SolverKaminoImpl", StateKamino, "wp.array[wp.bool] | None"], None]
+    ResetCallbackType = Callable[["SolverKaminoImpl", StateKamino, wp.array[wp.bool] | None], None]
     """Defines the type signature for reset callback functions."""
 
     StepCallbackType = Callable[["SolverKaminoImpl", StateKamino, StateKamino, ControlKamino, ContactsKamino], None]
     """Defines the type signature for step callback functions."""
+
+    REDETECTION_FLAGS = (
+        ModelFlags.BODY_PROPERTIES
+        | ModelFlags.BODY_INERTIAL_PROPERTIES
+        | ModelFlags.JOINT_PROPERTIES
+        | ModelFlags.JOINT_DOF_PROPERTIES
+    )
+    """Model changes after which the redundant kinematic joint constraints detected once are detected again."""
 
     def __init__(
         self,
         model: ModelKamino,
         contacts: ContactsKamino | None = None,
         config: SolverKaminoImpl.Config | None = None,
+        *,
+        midpoint_detection: bool = False,
     ):
         """
         Initializes the Kamino physics solver for the given set of multi-body systems
@@ -122,6 +135,8 @@ class SolverKaminoImpl(SolverBase):
             model: The multi-body systems model to simulate.
             contacts: The contact data container for the simulation.
             config: Optional solver config.
+            midpoint_detection: Whether a detector is passed to :meth:`step` without
+                ``use_collision_detector``, allowing the ``"moreau"`` integrator.
         """
         # Ensure the input containers are valid
         if not isinstance(model, ModelKamino):
@@ -156,9 +171,9 @@ class SolverKaminoImpl(SolverBase):
         if config.dynamics_solver == "padmm":
             warmstart_mode = config.padmm.warmstart_mode
             contact_warmstart_method = config.padmm.contact_warmstart_method
-        elif config.dynamics_solver == "dvi":
-            warmstart_mode = config.dvi.warmstart_mode
-            contact_warmstart_method = config.dvi.contact_warmstart_method
+        elif config.dynamics_solver == "scc":
+            warmstart_mode = config.scc.warmstart_mode
+            contact_warmstart_method = config.scc.contact_warmstart_method
         elif config.dynamics_solver == "lox":
             warmstart_mode = "containers"
             contact_warmstart_method = config.lox.contact_warmstart_method
@@ -186,9 +201,10 @@ class SolverKaminoImpl(SolverBase):
         # Override the linear solver type to an iterative solver if
         # sparsity is enabled but the provided solver is not iterative
         if not uses_lox and self._config.sparse_dynamics and not issubclass(linear_solver_type, IterativeSolver):
-            msg.warning(
-                f"Sparse dynamics requires an iterative solver, but got '{linear_solver_type.__name__}'."
-                " Defaulting to 'ConjugateResidualSolver' as the PADMM linear solver."
+            logger.warning(
+                "Sparse dynamics requires an iterative solver, but got '%s'."
+                " Defaulting to 'ConjugateResidualSolver' as the PADMM linear solver.",
+                linear_solver_type.__name__,
             )
             linear_solver_type = ConjugateResidualSolver
 
@@ -196,12 +212,12 @@ class SolverKaminoImpl(SolverBase):
         # which is only built when both sparse_dynamics and sparse_jacobian are enabled.
         if not uses_lox and issubclass(linear_solver_type, ConjugateResidualSolverFused):
             if not self._config.sparse_dynamics:
-                msg.warning(
+                logger.warning(
                     "ConjugateResidualSolverFused requires sparse dynamics. Enabling sparse_dynamics automatically."
                 )
                 self._config.sparse_dynamics = True
             if not self._config.sparse_jacobian:
-                msg.warning(
+                logger.warning(
                     "ConjugateResidualSolverFused requires sparse Jacobians. Enabling sparse_jacobian automatically."
                 )
                 self._config.sparse_jacobian = True
@@ -212,11 +228,37 @@ class SolverKaminoImpl(SolverBase):
         if not self._config.padmm.use_graph_conditionals and issubclass(linear_solver_type, IterativeSolver):
             linear_solver_kwargs.setdefault("use_graph_conditionals", False)
 
+        # Resolve the effective integrator before configuring physical compliance.
+        # LOX solves the velocity of singular (prescribed) bodies, which the integrators then advance.
+        integrate_singular_bodies = self._config.dynamics_solver == "lox"
+        # External contacts are evaluated at the start of a step; Moreau requires midpoint detection.
+        if self._config.integrator == "euler":
+            self._integrator = IntegratorEuler(model=self._model, integrate_singular_bodies=integrate_singular_bodies)
+        elif self._config.integrator == "moreau":
+            if self._config.use_collision_detector or midpoint_detection:
+                self._integrator = IntegratorMoreauJean(
+                    model=self._model, integrate_singular_bodies=integrate_singular_bodies
+                )
+            else:
+                logger.warning(
+                    "Falling back to the 'euler' integrator: 'moreau' requires "
+                    "`use_collision_detector=True` or a solver-owned collision pipeline "
+                    "to generate contacts at the mid-point."
+                )
+                self._integrator = IntegratorEuler(
+                    model=self._model, integrate_singular_bodies=integrate_singular_bodies
+                )
+        else:
+            raise ValueError(
+                f"Unsupported integrator type: Expected 'euler' or 'moreau', but got {self._config.integrator}."
+            )
+
         # Bundle both constraint stabilization and forward-
         # dynamics problem configurations into a single object
         problem_fd_config = DualProblem.Config(
             constraints=self._config.constraints,
             dynamics=self._config.dynamics,
+            position_update_fraction=0.5 if isinstance(self._integrator, IntegratorMoreauJean) else 1.0,
             # TODO: linear_solver_type=linear_solver_type,
             # TODO: linear_solver_kwargs=linear_solver_kwargs,
             # TODO: sparse=bool(self._config.sparse_dynamics),
@@ -248,6 +290,7 @@ class SolverKaminoImpl(SolverBase):
             )
 
         # Allocate the dual problem data on the device
+        uses_dense_scc = self._config.dynamics_solver == "scc" and not self._config.sparse_dynamics
         self._problem_fd: DualProblem | None = None
         if not uses_lox or (self._config.compute_solution_metrics and self._model.size.sum_of_max_total_cts > 0):
             self._problem_fd = DualProblem(
@@ -257,10 +300,20 @@ class SolverKaminoImpl(SolverBase):
                 contacts=contacts,
                 jacobians=self._jacobians,
                 config=problem_fd_config,
-                solver=None if uses_lox else linear_solver_type,
-                solver_kwargs=None if uses_lox else linear_solver_kwargs,
+                solver=None if uses_lox or uses_dense_scc else linear_solver_type,
+                solver_kwargs=None if uses_lox or uses_dense_scc else linear_solver_kwargs,
                 sparse=self._config.sparse_dynamics,
+                decouple_joint_dynamics=self._config.dynamics_solver in ("padmm", "scc"),
             )
+
+        # Allocate the impulses that act on the bodies, and the impulses of the original rows,
+        # when joint friction and effort rows are decoupled from the joint dynamics (see `_update_constraints`)
+        self._body_lambdas = None
+        self._joint_lambdas = None
+        if self._problem_fd is not None and self._problem_fd.joint_decoupling is not None:
+            num_cts = self._model.size.sum_of_max_total_cts
+            self._body_lambdas = wp.zeros(num_cts, dtype=wp.float32, device=self._model.device)
+            self._joint_lambdas = wp.zeros(num_cts, dtype=wp.float32, device=self._model.device)
 
         # Allocate the forward dynamics solver on the device
         if self._config.dynamics_solver == "lox":
@@ -278,23 +331,24 @@ class SolverKaminoImpl(SolverBase):
         elif self._config.dynamics_solver == "padmm":
             self._solver_fd = PADMMSolver(
                 model=self._model,
+                problem=self._problem_fd,
                 config=self._config.padmm,
                 warmstart=self._warmstart_mode,
                 use_acceleration=self._config.padmm.use_acceleration,
                 use_graph_conditionals=self._config.padmm.use_graph_conditionals,
                 collect_info=self._config.collect_solver_info,
             )
-        elif self._config.dynamics_solver == "dvi":
-            # DVI consumes Kamino's unified joint, limit, and contact
+        elif self._config.dynamics_solver == "scc":
+            # SCC consumes Kamino's unified joint, limit, and contact
             # DualProblem rather than rebuilding standalone constraint pipelines.
-            self._solver_fd = DVISolver(
+            self._solver_fd = SCCSolver(
                 model=self._model,
                 data=self._data,
                 limits=self._limits,
                 contacts=contacts,
                 jacobians=self._jacobians if isinstance(self._jacobians, SparseSystemJacobians) else None,
                 problem=self._problem_fd,
-                config=self._config.dvi,
+                config=self._config.scc,
                 warmstart=self._warmstart_mode,
                 collect_info=self._config.collect_solver_info,
             )
@@ -305,30 +359,6 @@ class SolverKaminoImpl(SolverBase):
         self._solver_fk = None
         if self._config.use_fk_solver:
             self._solver_fk = ForwardKinematicsSolver(model=self._model, config=self._config.fk)
-
-        # LOX solves the velocity of singular (prescribed) bodies, which the integrators then advance
-        integrate_singular_bodies = self._config.dynamics_solver == "lox"
-        # Contacts generated externally are evaluated at the start of a step, so they require
-        # Euler integration. Moreau-Jean is valid only with the internal mid-step detector.
-        if self._config.integrator == "euler":
-            self._integrator = IntegratorEuler(model=self._model, integrate_singular_bodies=integrate_singular_bodies)
-        elif self._config.integrator == "moreau":
-            if self._config.use_collision_detector:
-                self._integrator = IntegratorMoreauJean(
-                    model=self._model, integrate_singular_bodies=integrate_singular_bodies
-                )
-            else:
-                msg.warning(
-                    "Falling back to the 'euler' integrator: 'moreau' requires "
-                    "`use_collision_detector=True` to generate contacts at the mid-point."
-                )
-                self._integrator = IntegratorEuler(
-                    model=self._model, integrate_singular_bodies=integrate_singular_bodies
-                )
-        else:
-            raise ValueError(
-                f"Unsupported integrator type: Expected 'euler' or 'moreau', but got {self._config.integrator}."
-            )
 
         # Allocate additional internal data for reset operations
         with wp.ScopedDevice(self._model.device):
@@ -416,7 +446,7 @@ class SolverKaminoImpl(SolverBase):
         return self._solver_fd.data.status
 
     @property
-    def solver_fd(self) -> PADMMSolver | DVISolver | LOXSolver:
+    def solver_fd(self) -> PADMMSolver | SCCSolver | LOXSolver:
         """
         Returns the forward dynamics solver.
         """
@@ -437,13 +467,13 @@ class SolverKaminoImpl(SolverBase):
         return self._metrics
 
     @property
-    def cull_speculative_contacts(self) -> bool:
+    def cull_unreachable_contacts(self) -> bool:
         """
-        Returns whether external contacts with a positive gap are culled before the dynamics solve.
+        Returns whether the speculative contacts that cannot close their gap within the step are culled.
 
         LOX keeps them, since its contact law lets a separated contact close its gap within the step.
         """
-        return self._config.dynamics_solver != "lox" and self._config.dynamics.cull_speculative_contacts
+        return self._config.dynamics_solver != "lox" and self._config.dynamics.cull_unreachable_contacts
 
     ###
     # Configurations
@@ -575,7 +605,7 @@ class SolverKaminoImpl(SolverBase):
                 or isinstance(config.base_velocity, SolverKamino.ResetConfig.Preserve)
             )
         ) and self._model.info.has_world_without_base_body:
-            msg.warning(
+            logger.warning(
                 "Some worlds have no free-floating base body assigned, possibly due to a non-free articulation root (fixed-base system). "
                 "Base pose/velocity resets will have no effect for those worlds."
             )
@@ -739,7 +769,9 @@ class SolverKaminoImpl(SolverBase):
             )
 
         # Fill/reset remaining state components based on body poses and velocities
-        reset_joints_state_from_bodies_state(self._model, state, world_mask)
+        reset_joints_state_from_bodies_state(
+            self._model, state, world_mask, rotation_correction=self._rotation_correction
+        )
         reset_body_wrenches(self._model, state, world_mask)
 
         # Reset solver internals
@@ -831,6 +863,14 @@ class SolverKaminoImpl(SolverBase):
             self._solver_fk.notify_model_changed(flags)
         self._solver_fd.notify_model_changed(flags)
 
+        # Detect the redundant kinematic joint constraints again if the default pose or the joint frames changed
+        # NOTE: This overwrites the internal state data, which the next step reads again from its input state,
+        # so notifications must not be issued during a step, e.g. from the step callbacks
+        if flags & self.REDETECTION_FLAGS and self._detects_redundant_kinematics_once():
+            with wp.ScopedDevice(self._model.device):
+                self._reset_to_default_state()
+                self._detect_redundant_kinematics()
+
     def validate_model_changed(self, flags: ModelFlags | int) -> None:
         """Validate solver-specific structural invariants before model updates."""
         if self._solver_fk is not None:
@@ -914,9 +954,7 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(self._data.joints.q_j_p, state_in.q_j_p)
         wp.copy(self._data.joints.dq_j, state_in.dq_j)
         wp.copy(self._data.joints.lambda_kin_j, state_in.lambda_kin_j)
-        wp.copy(self._data.joints.lambda_dyn_j, state_in.lambda_dyn_j)
-        wp.copy(self._data.joints.lambda_f_j, state_in.lambda_f_j)
-        wp.copy(self._data.joints.lambda_tau_j, state_in.lambda_tau_j)
+        gather_joint_multipliers(self._model, state_in, self._data.joints)
         # Alias read-only control inputs
         self._data.joints.tau_j = control_in.tau_j
         self._data.joints.q_j_ref = control_in.q_j_ref
@@ -932,14 +970,12 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(state_out.q_i, self._data.bodies.q_i)
         wp.copy(state_out.u_i, self._data.bodies.u_i)
         wp.copy(state_out.w_i, self._data.bodies.w_i)
-        wp.copy(state_out.w_i_e, self._data.bodies.w_e_i)
+        # External wrenches (w_i_e) are a step input and are never written to the output state.
         wp.copy(state_out.q_j, self._data.joints.q_j)
         wp.copy(state_out.q_j_p, self._data.joints.q_j_p)
         wp.copy(state_out.dq_j, self._data.joints.dq_j)
         wp.copy(state_out.lambda_kin_j, self._data.joints.lambda_kin_j)
-        wp.copy(state_out.lambda_dyn_j, self._data.joints.lambda_dyn_j)
-        wp.copy(state_out.lambda_f_j, self._data.joints.lambda_f_j)
-        wp.copy(state_out.lambda_tau_j, self._data.joints.lambda_tau_j)
+        scatter_joint_multipliers(self._model, self._data.joints, state_out)
 
     ###
     # Internals - Reset Operations
@@ -952,23 +988,9 @@ class SolverKaminoImpl(SolverBase):
         # Reset internal time-keeping data
         self._data.time.reset()
 
-        # Reset all bodies to their model default states
-        self._data.bodies.clear_all_wrenches()
-        wp.copy(self._data.bodies.q_i, self._model.bodies.q_i_0)
-        wp.copy(self._data.bodies.u_i, self._model.bodies.u_i_0)
-        update_body_inertias(model=self._model.bodies, data=self._data.bodies)
-
-        # Reset all joints to their model default states
-        self._data.joints.reset_state(q_j_0=self._model.joints.q_j_0)
-        self._data.joints.clear_all()
-
-        # Reset the joint-limits interface
-        self._limits.reset()
-
-        # Initialize the constraint state info
-        self._data.info.num_limits.zero_()
-        self._data.info.num_contacts.zero_()
-        update_constraints_info(model=self._model, data=self._data)
+        # Reset the bodies, joints and constraints to their model default states
+        self._reset_to_default_state()
+        self._data.joints.clear_actuation_forces()
 
         # Initialize the system Jacobians so that they may be available after reset
         # NOTE: This is not strictly necessary, but serves advanced users who may
@@ -981,8 +1003,58 @@ class SolverKaminoImpl(SolverBase):
             reset_to_zero=True,
         )
 
+        # Detect the redundant kinematic joint constraints at the default state, if only detected once
+        if self._detects_redundant_kinematics_once():
+            self._detect_redundant_kinematics()
+
         # Reset the forward dynamics solver
         self._solver_fd.reset()
+
+    def _reset_to_default_state(self):
+        """
+        Resets the bodies, joints and constraint info of the internal data to the model default states.
+
+        The joint actuation forces are kept, since they alias the control inputs of the last step.
+        """
+        # Reset all bodies to their model default states
+        self._data.bodies.clear_all_wrenches()
+        wp.copy(self._data.bodies.q_i, self._model.bodies.q_i_0)
+        wp.copy(self._data.bodies.u_i, self._model.bodies.u_i_0)
+        update_body_inertias(model=self._model.bodies, data=self._data.bodies)
+
+        # Reset all joints to their model default states
+        self._data.joints.reset_state(q_j_0=self._model.joints.q_j_0)
+        self._data.joints.clear_residuals()
+        self._data.joints.clear_constraint_reactions()
+        self._data.joints.clear_wrenches()
+
+        # Reset the joint-limits interface
+        self._limits.reset()
+
+        # Initialize the constraint state info
+        self._data.info.num_limits.zero_()
+        self._data.info.num_contacts.zero_()
+        update_constraints_info(model=self._model, data=self._data)
+
+    def _detects_redundant_kinematics_once(self) -> bool:
+        """
+        Returns whether the forward dynamics solver detects the redundant kinematic joint constraints once.
+        """
+        solver_fd = self._solver_fd
+        return isinstance(solver_fd, (PADMMSolver, SCCSolver)) and solver_fd.detects_redundant_kinematics_once
+
+    def _detect_redundant_kinematics(self):
+        """
+        Detects the redundant kinematic joint constraints, with the internal data at the model default state.
+        """
+        self._update_joints_data()
+        self._update_jacobians(contacts=None)
+        self._update_dynamics(contacts=None)
+        num_dropped = self._solver_fd.detect_redundant_kinematics(self._problem_fd)
+        logger.debug(
+            f"Dropped {num_dropped.min()} to {num_dropped.max()} redundant kinematic joint constraints "
+            "per world at the default state of the model."
+        )
 
     def _reset_solver_data(self, world_mask: wp.array[wp.bool] | None = None):
         """
@@ -1111,6 +1183,19 @@ class SolverKaminoImpl(SolverBase):
         # Solve the dual problem to compute the constraint reactions
         self._solver_fd.solve(problem=self._problem_fd)
 
+        # The solution is in the variables of the dual problem, which may decouple joint friction
+        # and effort rows from the joint dynamics (see `DynamicJointDecoupling`). Compute body
+        # wrenches from the decoupled impulses to avoid summing nearly cancelling impulses, and
+        # report the impulses of the original rows.
+        solution = self._solver_fd.data.solution
+        body_lambdas = solution.lambdas
+        joint_lambdas = solution.lambdas
+        decoupling = self._problem_fd.joint_decoupling
+        if decoupling is not None:
+            decoupling.recouple_impulses(solution.lambdas, self._body_lambdas, self._joint_lambdas)
+            body_lambdas = self._body_lambdas
+            joint_lambdas = self._joint_lambdas
+
         # Compute the effective body wrenches applied by the set of
         # active constraints from the respective reaction multipliers
         compute_constraint_body_wrenches(
@@ -1120,14 +1205,14 @@ class SolverKaminoImpl(SolverBase):
             contacts=contacts,
             jacobians=self._jacobians,
             lambdas_offsets=self._problem_fd.data.vio,
-            lambdas_data=self._solver_fd.data.solution.lambdas,
+            lambdas_data=body_lambdas,
         )
 
         # Unpack the computed constraint multipliers to the respective joint-limit
         # and contact data for post-processing and optional solver warm-starting
         unpack_constraint_solutions(
-            lambdas=self._solver_fd.data.solution.lambdas,
-            v_plus=self._solver_fd.data.solution.v_plus,
+            lambdas=joint_lambdas,
+            v_plus=solution.v_plus,
             model=self._model,
             data=self._data,
             limits=self._limits,

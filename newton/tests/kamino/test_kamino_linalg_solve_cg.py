@@ -3,11 +3,13 @@
 
 """Unit tests for the CGSolver class from linalg/conjugate.py"""
 
+import logging
 import unittest
 
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.kamino._src.linalg.conjugate import (
     BatchedLinearOperator,
     CGSolver,
@@ -19,25 +21,27 @@ from newton._src.solvers.kamino._src.linalg.linear import ConjugateGradientSolve
 from newton._src.solvers.kamino._src.linalg.sparse_matrix import (
     BlockDType,
     BlockSparseMatrices,
-    allocate_block_sparse_from_dense,
-    dense_to_block_sparse_copy_values,
 )
 from newton._src.solvers.kamino._src.linalg.utils.rand import random_spd_matrix
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.extract import get_vector_block
-from newton.tests.kamino.utils.print import print_error_stats
+from newton.tests.kamino.utils.make import make_dense_matrix_storage
+from newton.tests.kamino.utils.print import debug_print_error_stats
 from newton.tests.kamino.utils.rand import RandomProblemLLT
+from newton.tests.unittest_utils import NewtonTestCase
+
+logger = logging.getLogger(__name__)
 
 
-class TestLinalgConjugate(unittest.TestCase):
+class TestLinalgConjugate(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.verbose = test_context.verbose  # Set to True for verbose output
-        self.seed = 42
 
-    def tearDown(self):
-        pass
+        setup_test_output(self, verbose=self.verbose)
+
+        self.seed = 42
 
     def _test_solve(self, solver_cls, problem_params, device):
         problem = RandomProblemLLT(
@@ -80,23 +84,18 @@ class TestLinalgConjugate(unittest.TestCase):
         cur_iter, r_norm_sq, atol_sq = solver.solve(b_wp, x_wp)
 
         x_wp_np = x_wp.numpy()
-
-        if self.verbose:
-            pass
         for block_idx, block_act in enumerate(problem.dims):
             x_found = get_vector_block(block_idx, x_wp_np, problem.dims, problem.maxdims)[:block_act]
-            is_x_close = np.allclose(x_found, problem.x_np[block_idx][:block_act], rtol=1e-5, atol=1e-4)
-            if self.verbose:
-                print(f"Cur iter: {cur_iter}")
-                print(f"R norm sq {r_norm_sq}")
-                print(f"Atol sq: {atol_sq}")
-                if sum(problem.dims) < 20:
-                    print("x:")
-                    print(x_found)
-                    print("x_goal:")
-                    print(problem.x_np[block_idx])
-                print_error_stats("x", x_found, problem.x_np[block_idx], problem.dims[block_idx])
-            self.assertTrue(is_x_close)
+            logger.debug("Cur iter: %s", cur_iter)
+            logger.debug("R norm sq %s", r_norm_sq)
+            logger.debug("Atol sq: %s", atol_sq)
+            if sum(problem.dims) < 20:
+                logger.debug("x:")
+                logger.debug(x_found)
+                logger.debug("x_goal:")
+                logger.debug(problem.x_np[block_idx])
+            debug_print_error_stats("x", x_found, problem.x_np[block_idx], problem.dims[block_idx])
+            np.testing.assert_allclose(x_found, problem.x_np[block_idx][:block_act], rtol=1e-5, atol=1e-4, err_msg="x")
 
     @classmethod
     def _problem_params(cls):
@@ -283,13 +282,11 @@ class TestLinalgConjugate(unittest.TestCase):
         bsm.nzb_coords.assign(all_coords)
         bsm.assign(A_padded_list)
 
-        # Build dense operator for comparison (flat 1D matrix storage)
-        A_flat = np.concatenate([A.flatten() for A in A_padded_list]).astype(np.float32)
-        A_wp = wp.array(A_flat, dtype=wp.float32, device=device)
-        active_dims = wp.array(dims, dtype=wp.int32, device=device)
-
+        # Build dense operator for comparison
         info = DenseSquareMultiLinearInfo()
         info.finalize(dimensions=padded_dims, dtype=wp.float32, device=device)
+        A_wp = wp.array(make_dense_matrix_storage(info, A_padded_list), dtype=wp.float32, device=device)
+        active_dims = wp.array(dims, dtype=wp.int32, device=device)
         info.dim = active_dims
         dense_op = BatchedLinearOperator.from_dense(DenseLinearOperatorData(info=info, mat=A_wp))
         sparse_op = BatchedLinearOperator.from_block_sparse(bsm, active_dims)
@@ -342,12 +339,10 @@ class TestLinalgConjugate(unittest.TestCase):
             x_d = x_dense_np[offset : offset + dim]
             x_s = x_sparse_np[offset : offset + dim]
             x_ref = x_ref_list[m]
-
-            if self.verbose:
-                print(f"World {m}:")
-                print_error_stats("x_dense vs ref", x_d, x_ref, dim)
-                print_error_stats("x_sparse vs ref", x_s, x_ref, dim)
-                print_error_stats("x_dense vs x_sparse", x_d, x_s, dim)
+            logger.debug("World %s:", m)
+            debug_print_error_stats("x_dense vs ref", x_d, x_ref, dim)
+            debug_print_error_stats("x_sparse vs ref", x_s, x_ref, dim)
+            debug_print_error_stats("x_dense vs x_sparse", x_d, x_s, dim)
 
             self.assertTrue(np.allclose(x_d, x_ref, rtol=1e-3, atol=1e-4), "Dense solution differs from reference")
             self.assertTrue(np.allclose(x_s, x_ref, rtol=1e-3, atol=1e-4), "Sparse solution differs from reference")
@@ -437,94 +432,6 @@ class TestLinalgConjugate(unittest.TestCase):
             f"CG solve failed: {x_result} vs {x_ref}, error={np.abs(x_result - x_ref).max():.2e}",
         )
 
-    def test_dense_to_block_sparse_conversion(self):
-        """Test conversion from DenseLinearOperatorData to BlockSparseMatrices and back."""
-        if not wp.get_cuda_devices():
-            self.skipTest("No CUDA devices found")
-        device = wp.get_cuda_device()
-
-        rng = np.random.default_rng(self.seed)
-        n_worlds = 4
-        block_size = 4
-        dims = [12, 16, 8, 20]  # Different dimensions per world
-
-        # Create block-sparse matrices in numpy (some blocks are zero)
-        original_matrices = []
-        for dim in dims:
-            n_blocks = (dim + block_size - 1) // block_size
-            matrix = np.zeros((dim, dim), dtype=np.float32)
-
-            # Fill some blocks with random values, leave others as zero
-            for bi in range(n_blocks):
-                for bj in range(n_blocks):
-                    # ~60% chance of non-zero block
-                    if rng.random() < 0.6:
-                        row_start = bi * block_size
-                        col_start = bj * block_size
-                        row_end = min(row_start + block_size, dim)
-                        col_end = min(col_start + block_size, dim)
-                        block_rows = row_end - row_start
-                        block_cols = col_end - col_start
-                        matrix[row_start:row_end, col_start:col_end] = rng.standard_normal(
-                            (block_rows, block_cols)
-                        ).astype(np.float32)
-
-            original_matrices.append(matrix)
-
-        # Create DenseLinearOperatorData using canonical compact storage:
-        # - Offsets based on maxdim^2 (each world gets maxdim^2 slots)
-        # - Within each world, only dim*dim elements stored with stride=dim
-        max_dim = max(dims)
-
-        # Allocate with maxdim^2 per world, but only store dim*dim elements compactly
-        A_flat = np.full(n_worlds * max_dim * max_dim, np.inf, dtype=np.float32)
-        for w, (dim, matrix) in enumerate(zip(dims, original_matrices, strict=False)):
-            offset = w * max_dim * max_dim
-            # Store compactly with dim as stride (canonical format)
-            A_flat[offset : offset + dim * dim] = matrix.flatten()
-        A_wp = wp.array(A_flat, dtype=wp.float32, device=device)
-
-        info = DenseSquareMultiLinearInfo()
-        info.finalize(dimensions=[max_dim] * n_worlds, dtype=wp.float32, device=device)
-        info.dim = wp.array(dims, dtype=wp.int32, device=device)
-        dense_op = DenseLinearOperatorData(info=info, mat=A_wp)
-
-        # Allocate BSM with threshold (allow for all blocks)
-        bsm = allocate_block_sparse_from_dense(
-            dense_op=dense_op,
-            block_size=block_size,
-            sparsity_threshold=1.0,
-            device=device,
-        )
-
-        # Convert dense to block sparse
-        dense_to_block_sparse_copy_values(
-            dense_op=dense_op,
-            bsm=bsm,
-            block_size=block_size,
-        )
-        wp.synchronize()
-
-        # Convert back to numpy and compare
-        recovered_matrices = bsm.numpy()
-
-        for w, (orig, recovered) in enumerate(zip(original_matrices, recovered_matrices, strict=False)):
-            dim = dims[w]
-            orig_trimmed = orig[:dim, :dim].astype(np.float32)
-            recovered_trimmed = recovered[:dim, :dim].astype(np.float32)
-
-            if self.verbose:
-                print(f"World {w} (dim={dim}):")
-                print(f"  Original non-zeros: {np.count_nonzero(orig_trimmed)}")
-                print(f"  Recovered non-zeros: {np.count_nonzero(recovered_trimmed)}")
-                max_diff = np.abs(orig_trimmed - recovered_trimmed).max()
-                print(f"  Max abs diff: {max_diff:.2e}")
-
-            self.assertTrue(
-                np.allclose(orig_trimmed, recovered_trimmed, rtol=1e-5, atol=1e-6),
-                f"World {w}: matrices don't match, max diff={np.abs(orig_trimmed - recovered_trimmed).max():.2e}",
-            )
-
     @classmethod
     def _heterogeneous_problem_params(cls):
         problems = {
@@ -577,11 +484,9 @@ class TestLinalgConjugate(unittest.TestCase):
 
         for block_idx, block_act in enumerate(problem.dims):
             x_found = get_vector_block(block_idx, x_wp_np, problem.dims, problem.maxdims)[:block_act]
-            is_x_close = np.allclose(x_found, problem.x_np[block_idx][:block_act], rtol=1e-5, atol=1e-4)
-            if self.verbose:
-                print(f"Block {block_idx}:")
-                print_error_stats("x", x_found, problem.x_np[block_idx], problem.dims[block_idx])
-            self.assertTrue(is_x_close)
+            logger.debug("Block %s:", block_idx)
+            debug_print_error_stats("x", x_found, problem.x_np[block_idx], problem.dims[block_idx])
+            np.testing.assert_allclose(x_found, problem.x_np[block_idx][:block_act], rtol=1e-5, atol=1e-4, err_msg="x")
 
     def test_solve_cg_heterogeneous_cpu(self):
         device = "cpu"
@@ -639,7 +544,7 @@ class TestLinalgConjugate(unittest.TestCase):
         wp.launch(
             make_jacobi_preconditioner,
             dim=(n_worlds, maxdim),
-            inputs=[problem.A_wp, problem.dim_wp, problem.maxdim_wp, info.mio, info.vio],
+            inputs=[problem.A_wp, problem.dim_wp, problem.maxdim_wp, info.vio],
             outputs=[jacobi_diag],
             device=device,
         )
@@ -670,11 +575,9 @@ class TestLinalgConjugate(unittest.TestCase):
 
         for block_idx, block_act in enumerate(problem.dims):
             x_found = get_vector_block(block_idx, x_wp_np, problem.dims, problem.maxdims)[:block_act]
-            is_x_close = np.allclose(x_found, problem.x_np[block_idx][:block_act], rtol=1e-5, atol=1e-4)
-            if self.verbose:
-                print(f"Block {block_idx}:")
-                print_error_stats("x", x_found, problem.x_np[block_idx], problem.dims[block_idx])
-            self.assertTrue(is_x_close)
+            logger.debug("Block %s:", block_idx)
+            debug_print_error_stats("x", x_found, problem.x_np[block_idx], problem.dims[block_idx])
+            np.testing.assert_allclose(x_found, problem.x_np[block_idx][:block_act], rtol=1e-5, atol=1e-4, err_msg="x")
 
     def test_solve_cg_jacobi_heterogeneous_cpu(self):
         device = "cpu"
@@ -688,15 +591,14 @@ class TestLinalgConjugate(unittest.TestCase):
             with self.subTest(problem=problem_name, solver="CRSolver+Jacobi"):
                 self._test_solve_heterogeneous_jacobi(CRSolver, problem_params, device)
 
-    def _test_iterative_solver_heterogeneous(self, solver_cls, discover_sparse):
+    def _test_iterative_solver_heterogeneous(self, solver_cls):
         """Test iterative solver wrapper with heterogeneous dims."""
         if not wp.get_cuda_devices():
             self.skipTest("No CUDA devices found")
         device = wp.get_cuda_device()
 
         rng = np.random.default_rng(self.seed)
-        dims_list = [18, 24, 12]  # Heterogeneous dimensions, all multiples of block_size
-        block_size = 6
+        dims_list = [18, 24, 12]
 
         # Generate SPD matrices and RHS per world
         A_list, b_list, x_ref_list = [], [], []
@@ -710,15 +612,9 @@ class TestLinalgConjugate(unittest.TestCase):
         # Create DenseSquareMultiLinearInfo with heterogeneous dimensions
         info = DenseSquareMultiLinearInfo()
         info.finalize(dimensions=dims_list, dtype=wp.float32, device=device)
-        mio_np = info.mio.numpy()
         vio_np = info.vio.numpy()
 
-        # Pack matrices into flat storage at mio offsets
-        A_flat = np.zeros(info.total_mat_size, dtype=np.float32)
-        for w, (A, dim) in enumerate(zip(A_list, dims_list, strict=True)):
-            offset = mio_np[w]
-            A_flat[offset : offset + dim * dim] = A.flatten()
-        A_wp = wp.array(A_flat, dtype=wp.float32, device=device)
+        A_wp = wp.array(make_dense_matrix_storage(info, A_list), dtype=wp.float32, device=device)
 
         dense_op = DenseLinearOperatorData(info=info, mat=A_wp)
 
@@ -730,10 +626,7 @@ class TestLinalgConjugate(unittest.TestCase):
         x_wp = wp.zeros(info.total_vec_size, dtype=wp.float32, device=device)
 
         # Solve
-        kwargs = {}
-        if discover_sparse:
-            kwargs = {"discover_sparse": True, "sparse_block_size": block_size, "sparse_threshold": 1.0}
-        solver = solver_cls(**kwargs, device=device)
+        solver = solver_cls(device=device)
         solver.finalize(dense_op)
         solver.compute(A_wp)
         solver.solve(b_wp, x_wp)
@@ -743,41 +636,24 @@ class TestLinalgConjugate(unittest.TestCase):
         for w, dim in enumerate(dims_list):
             x_found = x_np[vio_np[w] : vio_np[w] + dim]
             x_ref = x_ref_list[w]
-            if self.verbose:
-                print(f"World {w} (dim={dim}): max error = {np.abs(x_found - x_ref).max():.2e}")
+            logger.debug("World %s (dim=%s): max error = %.2e", w, dim, np.abs(x_found - x_ref).max())
             self.assertTrue(
                 np.allclose(x_found, x_ref, rtol=1e-3, atol=1e-4),
                 f"World {w}: solve failed, max error={np.abs(x_found - x_ref).max():.2e}",
             )
 
-        if discover_sparse:
-            # Also solve with discover_sparse=False and compare
-            x_dense_wp = wp.zeros(info.total_vec_size, dtype=wp.float32, device=device)
-            solver_dense = solver_cls(discover_sparse=False, device=device)
-            solver_dense.finalize(dense_op)
-            solver_dense.compute(A_wp)
-            solver_dense.solve(b_wp, x_dense_wp)
-
-            x_sparse = x_wp.numpy()
-            x_dense = x_dense_wp.numpy()
-            if self.verbose:
-                print(f"Sparse vs dense max diff: {np.abs(x_sparse - x_dense).max():.2e}")
-            self.assertTrue(
-                np.allclose(x_sparse, x_dense, rtol=1e-5, atol=1e-6),
-                f"Sparse and dense solutions differ: max diff={np.abs(x_sparse - x_dense).max():.2e}",
-            )
-
-    def test_cg_solver_discover_sparse(self):
-        """Test ConjugateGradientSolver with discover_sparse=True and heterogeneous dims."""
-        self._test_iterative_solver_heterogeneous(ConjugateGradientSolver, discover_sparse=True)
+    def test_cg_solver_heterogeneous(self):
+        """Solve heterogeneous systems with ConjugateGradientSolver."""
+        self._test_iterative_solver_heterogeneous(ConjugateGradientSolver)
 
     def test_cr_solver_heterogeneous(self):
-        """Test ConjugateResidualSolver with heterogeneous dims."""
-        self._test_iterative_solver_heterogeneous(ConjugateResidualSolver, discover_sparse=False)
+        """Solve heterogeneous systems with ConjugateResidualSolver."""
+        self._test_iterative_solver_heterogeneous(ConjugateResidualSolver)
 
 
 if __name__ == "__main__":
     # Test setup
+    newton.utils.setup_console_logging()
     setup_tests()
 
     # Run all tests

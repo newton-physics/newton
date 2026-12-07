@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+import copy
 import enum
 import hashlib
 import math
 import os
+import re
 import sys
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
@@ -19,7 +22,13 @@ import warp as wp
 import newton
 from newton.utils import compute_world_offsets, solidify_mesh
 
-from ..core.host_transform import transform_add_translation, transform_from_array, transform_multiply
+from ..core.host_transform import (
+    quat_rotate_rows,
+    transform_add_translation,
+    transform_from_array,
+    transform_multiply,
+    transform_to_matrix,
+)
 from ..core.types import MAXVAL, Axis
 from ..exceptions import NewtonWarning
 from .kernels import (
@@ -35,6 +44,9 @@ from .kernels import (
 )
 from .utils import OPAQUE_OPACITY_THRESHOLD
 
+if TYPE_CHECKING:
+    from ..solvers.solver import SolverBase
+
 MAX_TRIANGLE_OPACITY_GROUPS = 32
 MAX_TRIANGLE_APPEARANCE_GROUPS = MAX_TRIANGLE_OPACITY_GROUPS
 _DEFAULT_TRIANGLE_COLOR = (0.7, 0.5, 0.3)
@@ -46,6 +58,52 @@ _DEFAULT_LAYER_ID = "__default__"
 
 #: Fields that configure a layer itself rather than model/runtime state.
 _LAYER_CONFIG_FIELDS = frozenset(("layer_id", "visible", "xform"))
+
+# Shared inventories keep reset preservation and GUI change tracking aligned.
+_LAYER_DISPLAY_OPTIONS = {
+    "sdf_margin_mode",
+    "contact_mode_eps_force",
+    "contact_mode_eps_velocity",
+    "contact_viz_scale",
+    "contact_normal_scale",
+    "gaussians_max_points",
+}
+_GLOBAL_DISPLAY_OPTIONS = (
+    "show_ui",
+    "vsync",
+    "_paused",
+    "camera_speed",
+    "camera_slowdown",
+    "show_contact_pairs",
+    "show_contact_lines",
+    "show_contact_labels",
+    "contact_selection_only",
+)
+_RENDERER_DISPLAY_OPTIONS = (
+    "draw_sky",
+    "draw_shadows",
+    "draw_wireframe",
+    "draw_edges",
+    "wireframe_line_width",
+    "_light_color",
+    "sky_upper",
+    "sky_lower",
+    "arrow_scale",
+    "joint_scale",
+    "com_scale",
+    "contact_arrow_scale",
+    "contact_normal_max_pixels",
+    "contact_force_max_pixels",
+    "contact_disk_scale",
+)
+
+_VIEWER_PATH_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_]")
+
+
+def _viewer_path_component(value: object) -> str:
+    """Return a stable viewer path component that is also valid in USD."""
+    component = _VIEWER_PATH_COMPONENT_RE.sub("_", str(value)).strip("_")
+    return component or "unnamed"
 
 
 def _mesh_texture_uvs(mesh: newton.Mesh) -> np.ndarray | None:
@@ -124,6 +182,8 @@ class ViewerBase(ABC):
         MARGIN_GAP = 2
         """Wireframe at ``shape_margin`` + ``shape_gap`` (outer contact threshold), not gap alone."""
 
+    _supports_deformable_visual_meshes = False
+
     def __init__(self):
         """Initialize shared viewer state and rendering caches."""
         self.time = 0.0
@@ -131,6 +191,23 @@ class ViewerBase(ABC):
         self.picking_enabled = True
         self._camera_speed = 4.0
         self._rendering_paused = False
+        self.show_contact_pairs = False
+        """Draw contact mode disks at both witness points of each rigid contact.
+
+        Defaults to ``False``; :class:`~newton.viewer.ViewerGL` defaults to ``True``,
+        including in headless mode.
+
+        .. experimental::
+        """
+        self.show_contact_lines = True
+        """Connect paired witness points with a line while :attr:`show_contact_pairs` is enabled.
+
+        .. experimental::
+        """
+        # Built-in display controls record explicit edits for example switching.
+        # Constructor defaults must not become preferences for later examples.
+        # Contact force scale is stored as a gain relative to model calibration.
+        self._display_options_user: dict[str, Any] = {}
 
         # Layer registry. The default layer is always present and has an
         # empty name prefix to keep backward compatibility for code that
@@ -164,6 +241,109 @@ class ViewerBase(ABC):
         active_layer_id = self.__dict__.get("_active_layer_id")
         if layers is not None and active_layer_id in layers:
             setattr(layers[active_layer_id], name, value)
+
+    @contextmanager
+    def _track_display_options(self) -> Iterator[None]:
+        """Remember display changes made during a GUI draw, not scene defaults."""
+        names = _LAYER_DISPLAY_OPTIONS | {"contact_force_scale"}
+        owners = [(self, [name for name in vars(self.layer) if name.startswith("show_") or name in names])]
+        owners.append((self, _GLOBAL_DISPLAY_OPTIONS))
+        owners.append((getattr(self, "camera", None), ("fov", "near", "far")))
+        owners.append((getattr(self, "renderer", None), _RENDERER_DISPLAY_OPTIONS))
+        before = [
+            (owner, name, copy.deepcopy(getattr(owner, name)))
+            for owner, fields in owners
+            for name in fields
+            if hasattr(owner, name)
+        ]
+        try:
+            yield
+        finally:
+            for owner, name, previous in before:
+                value = getattr(owner, name)
+                if not np.array_equal(value, previous):
+                    if name == "contact_force_scale":
+                        value /= max(self._contact_force_scale_default, 1e-12)
+                    self._display_options_user[name] = copy.deepcopy(value)
+
+    @staticmethod
+    def _apply_attrs(target: Any, values: dict[str, Any]) -> None:
+        """Apply a saved set of display attributes to its owner."""
+        for name, value in values.items():
+            setattr(target, name, value)
+
+    def _edit_display_option(self, target: Any, name: str, widget: Callable, label: str, *args) -> None:
+        """Apply a widget's value and remember only explicit user edits."""
+        changed, value = widget(label, getattr(target, name), *args)
+        setattr(target, name, value)
+        if changed:
+            self._display_options_user[name] = value
+
+    @contextmanager
+    def _preserve_display_options(self, *, switching: bool = False) -> Iterator[None]:
+        """Restore reset state, or explicit display choices when entering a new example."""
+        user_options = self._display_options_user
+        option_names = _LAYER_DISPLAY_OPTIONS | {"visible"}
+        saved = {
+            layer_id: {
+                name: value
+                for name, value in vars(layer).items()
+                if name.startswith("show_") or name in option_names or name in user_options
+            }
+            for layer_id, layer in self.layers.items()
+        }
+        force_gains = {
+            layer_id: layer.contact_force_scale / layer._contact_force_scale_default
+            for layer_id, layer in self.layers.items()
+        }
+        active_id = self.layer.layer_id
+        defaults = {name: value for name, value in saved.get(active_id, {}).items() if name != "visible"}
+        globals_saved = {
+            name: user_options[name] if switching else getattr(self, name)
+            for name in _GLOBAL_DISPLAY_OPTIONS
+            if hasattr(self, name) and (not switching or name in user_options)
+        }
+        camera = getattr(self, "camera", None)
+        # Reset keeps the navigated view; switching retains only explicit projection edits.
+        camera_saved = {
+            name: copy.deepcopy(user_options[name] if switching else getattr(camera, name))
+            for name in ("fov", "near", "far", "pos", "pitch", "yaw", "pivot")
+            if hasattr(camera, name) and (not switching or (name in ("fov", "near", "far") and name in user_options))
+        }
+        renderer = getattr(self, "renderer", None)
+        # Include recorded names directly so new controls need no switch allowlist.
+        render_saved = {
+            name: copy.deepcopy(user_options[name] if switching else getattr(renderer, name))
+            for name in (*_RENDERER_DISPLAY_OPTIONS, *user_options)
+            if hasattr(renderer, name) and (not switching or name in user_options)
+        }
+        try:
+            yield
+        finally:
+            for layer_id, layer in self.layers.items():
+                if switching:
+                    options = {name: value for name, value in user_options.items() if hasattr(layer, name)}
+                    if "contact_force_scale" in user_options:
+                        options["contact_force_scale"] = (
+                            layer._contact_force_scale_default * user_options["contact_force_scale"]
+                        )
+                else:
+                    options = dict(saved.get(layer_id, defaults))
+                    options["contact_force_scale"] = layer._contact_force_scale_default * force_gains.get(
+                        layer_id, force_gains.get(active_id, 1.0)
+                    )
+                for name, value in options.items():
+                    setattr(layer, name, value)
+                    if layer is self.layer and name != "visible":
+                        setattr(self, name, value)
+                layer.model_changed = True
+                if layer is self.layer:
+                    self.model_changed = True
+            self._apply_attrs(self, globals_saved)
+            camera = getattr(self, "camera", None)
+            if camera is not None:
+                self._apply_attrs(camera, camera_saved)
+            self._apply_attrs(getattr(self, "renderer", None), render_saved)
 
     @staticmethod
     def _snapshot_layer_runtime_fields(layer: Layer) -> frozenset[str]:
@@ -361,7 +541,7 @@ class ViewerBase(ABC):
 
         The transform is applied to every drawn position/orientation in the
         layer (shapes, contacts, joints, COM markers, inertia boxes,
-        hydroelastic contact surfaces, gaussians, SDF margin wireframes).
+        hydroelastic contact surfaces, visual meshes, gaussians, SDF margin wireframes).
         It is independent of the per-world spacing controlled by
         :meth:`set_world_offsets`: layer transforms reposition a whole
         layer (e.g. an entire solver's view in a multi-solver comparison)
@@ -399,6 +579,9 @@ class ViewerBase(ABC):
         elif not isinstance(xform, wp.transform):
             raise TypeError(type_error)
         self._layers[layer_id].xform = xform
+        self._layers[layer_id].model_changed = True
+        if layer_id == self._active_layer_id:
+            self.model_changed = True
 
     @staticmethod
     def _is_identity_transform(xform: wp.transform) -> bool:
@@ -574,7 +757,9 @@ class ViewerBase(ABC):
         still-live layers).
         """
         layer.model = None
+        layer._inspection_components: dict[str, Any] = {}
         layer.model_changed = True
+        layer._last_state = None
 
         # Shape instance batches (shape hash -> ShapeInstances)
         layer._shape_instances = {}
@@ -597,6 +782,11 @@ class ViewerBase(ABC):
         # Contact normal vertices
         layer._contact_points0 = None
         layer._contact_points1 = None
+        layer._contact_opposing_points = None
+        layer._last_contacts = None
+        layer._last_contact_state = None
+        layer._last_contact_observables = None
+        layer._last_observables = None
 
         # Contact disks (for contact mode color-coding)
         layer._contact_disk_mesh: str | None = None
@@ -619,6 +809,12 @@ class ViewerBase(ABC):
 
         # World offset support
         layer.world_offsets = None
+        # Deformable visual data and transformed viewer buffers.
+        layer._deformable_visuals: newton.geometry.DeformableVisuals | None = None
+        layer._deformable_visuals_explicit = False
+        layer._deformable_visual_mesh_names: dict[int, str] = {}
+        layer._deformable_visual_textures: dict[str, np.ndarray | None] = {}
+        layer._deformable_visual_mesh_scratch: dict[int, tuple[wp.array, wp.array]] = {}
         layer._user_spacing: tuple[float, float, float] | None = None
         layer._visible_worlds: set[int] | None = None
         layer._visible_worlds_mask: wp.array | None = None
@@ -639,6 +835,7 @@ class ViewerBase(ABC):
         layer.show_contact_forces = True  # Force arrows require CONTACT_F solver observable.
         layer.show_springs = False
         layer.show_triangles = True
+        layer.show_deformable_visual_meshes = self._supports_deformable_visual_meshes
         layer.show_gaussians = False
         layer.show_collision = False
         layer.show_visual = True
@@ -655,6 +852,7 @@ class ViewerBase(ABC):
         # Scaling parameters for the contact visualization
         # Note: contact_viz_scale is relative to the smaller shape in each contact pair.
         layer.contact_viz_scale = 1.0
+        layer.contact_normal_scale = 1.0
         layer.contact_force_scale = 0.5  # Length of contact force arrows, w.r.t. contact normal arrows
         layer._contact_viz_scale_default = layer.contact_viz_scale
         layer._contact_force_scale_default = layer.contact_force_scale
@@ -673,6 +871,14 @@ class ViewerBase(ABC):
         layer._slot_to_shape: np.ndarray | None = None
         layer._slot_to_shape_wp: wp.array | None = None
         layer._shape_to_batch: list[ViewerBase.ShapeInstances | None] | None = None
+        # Render geometry of each variant shape and the variant rows, cached for variant selections.
+        layer._variant_shape_render: dict[int, tuple[int, str, int, wp.vec4, bool]] | None = None
+        layer._variant_shape_render_args: tuple[np.ndarray, ...] = ()
+        layer._variant_shape_types: np.ndarray | None = None
+        layer._variant_row_shapes: np.ndarray | None = None
+        layer._variant_row_body: np.ndarray | None = None
+        layer._variant_row_world: np.ndarray | None = None
+        layer._texture_sdf_host: np.ndarray | None = None
         layer._shape_transparent_mask: np.ndarray | None = None
         layer._shape_batches_have_transparency: bool = False
 
@@ -705,6 +911,105 @@ class ViewerBase(ABC):
         """Hook for backends to initialize additional per-layer attributes."""
         return
 
+    def set_control(self, control: newton.Control | None) -> None:
+        """Set the Control inspected in the active viewer layer.
+
+        Call after :meth:`set_model`. Retains a reference without copying arrays
+        or changing other inspected components. Clearing or replacing the Model
+        clears this reference. ViewerGL exposes the inputs in its inspector;
+        other backends retain the reference without adding a GUI.
+
+        Args:
+            control: Application-owned inputs, or None to clear them. Supported
+                inputs are editable while running or paused at the live frame.
+
+        Raises:
+            RuntimeError: No model has been set.
+            ValueError: An array declared by the active Model has a different
+                row count or device, for example because ``control`` was
+                created by another Model.
+
+        .. experimental::
+        """
+        if control is not None:
+            self._check_control_layout(control)
+        self._set_inspection_component("control", control)
+
+    def _check_control_layout(self, control: newton.Control) -> None:
+        """Reject a Control whose declared arrays do not match the active Model's rows and device."""
+        model = self.model
+        if model is None:
+            raise RuntimeError("Call set_model() before setting inspection components.")
+        from .viewer_history import _component_arrays  # noqa: PLC0415
+
+        for name, array in _component_arrays(control, model=model).items():
+            spec = model._attribute_spec(name)
+            rows = model._attribute_frequency_count(spec.frequency) * spec.row_width
+            if array.shape[0] != rows:
+                raise ValueError(
+                    f"control.{name} has {array.shape[0]} rows, but the active model expects {rows}; "
+                    "pass a Control created by this model's control()"
+                )
+            if array.device != model.device:
+                raise ValueError(f"control.{name} is on {array.device}, but the active model is on {model.device}")
+
+    def set_solver(self, solver: SolverBase | None) -> None:
+        """Set the solver inspected in the active viewer layer.
+
+        Call after :meth:`set_model`. Retains a reference for ViewerGL metadata,
+        collision schedule, and observable inspection; the application still
+        owns and steps the solver.
+        Other components are unchanged. Clearing or replacing the Model clears
+        this reference. Other backends retain it without adding a GUI.
+
+        Args:
+            solver: Solver using the active Model, or None to clear it.
+
+        Raises:
+            RuntimeError: No model has been set.
+            ValueError: The solver uses another model.
+
+        .. experimental::
+        """
+        self._set_inspection_component("solver", solver)
+
+    def set_collision_pipeline(self, pipeline: newton.CollisionPipeline | None) -> None:
+        """Set the collision pipeline inspected in the active viewer layer.
+
+        Call after :meth:`set_model`. Retains a reference for ViewerGL broadphase
+        and narrowphase inspection without running collision detection. Supply
+        the resulting contact buffer through :meth:`log_contacts`. Other
+        components are unchanged. Clearing or replacing the Model clears this
+        reference. Other backends retain it without adding a GUI.
+
+        Args:
+            pipeline: Pipeline using the active Model, or None to clear it.
+
+        Raises:
+            RuntimeError: No model has been set.
+            ValueError: The pipeline uses another model.
+
+        .. experimental::
+        """
+        self._set_inspection_component("collision_pipeline", pipeline)
+
+    def _set_inspection_component(self, name: str, component: object | None) -> None:
+        """Replace one layer-owned reference and invalidate inspection discovery.
+
+        Replace the mapping so cached inspection bindings retain their old
+        references and can detect when solver or pipeline resources change.
+        """
+        if self.model is None:
+            raise RuntimeError("Call set_model() before setting inspection components.")
+        if (
+            name in ("solver", "collision_pipeline")
+            and component is not None
+            and getattr(component, "model", None) is not self.model
+        ):
+            raise ValueError(f"{name} must belong to the viewer's active model")
+        if name not in self._inspection_components or self._inspection_components[name] is not component:
+            self._inspection_components = {**self._inspection_components, name: component}
+
     def set_model(self, model: newton.Model | None):
         """Set the model to be visualized.
 
@@ -715,6 +1020,7 @@ class ViewerBase(ABC):
             self.clear_model()
 
         self.model = model
+        self._last_state = None
 
         self._visible_worlds = None
 
@@ -733,6 +1039,40 @@ class ViewerBase(ABC):
             # Adapt contact-visualization scales to the model.
             self._auto_compute_contact_scales()
 
+    def set_deformable_visuals(self, visuals: newton.geometry.DeformableVisuals | None) -> None:
+        """Use precomputed deformable visuals when logging model states.
+
+        Passing shared visual data lets the viewer reuse the same evaluated
+        points and normals as other viewers or external renderers. Pass
+        ``None`` to restore automatic evaluation during :meth:`log_state`.
+        Update or replay before logging the corresponding state. The viewer waits
+        for the output but does not check which State produced it or its freshness.
+        Backends that do not draw skinned meshes keep the reference and never
+        read it.
+
+        Args:
+            visuals: Updated visual data for the current model, or ``None``.
+
+        Raises:
+            RuntimeError: If no model has been set.
+            TypeError: If ``visuals`` is not :class:`newton.geometry.DeformableVisuals`.
+            ValueError: If ``visuals`` belongs to another model.
+
+        .. experimental::
+        """
+        if visuals is None:
+            self._deformable_visuals = None
+            self._deformable_visuals_explicit = False
+            return
+        if self.model is None:
+            raise RuntimeError("Model must be set before calling set_deformable_visuals()")
+        if not isinstance(visuals, newton.geometry.DeformableVisuals):
+            raise TypeError(f"visuals must be DeformableVisuals, got {type(visuals).__name__}")
+        if visuals.model is not self.model:
+            raise ValueError("DeformableVisuals was created for another model.")
+        self._deformable_visuals = visuals
+        self._deformable_visuals_explicit = True
+
     def _should_render_world(self, world_idx: int) -> bool:
         """Check if a world should be rendered based on visible worlds."""
         if world_idx == -1:  # Global entities always rendered
@@ -749,7 +1089,7 @@ class ViewerBase(ABC):
             return self.model.world_count
         return len(self._visible_worlds)
 
-    def set_visible_worlds(self, worlds: Sequence[int] | None) -> None:
+    def set_visible_worlds(self, worlds: Sequence[int] | None, *, reflow: bool = True) -> None:
         """Set which worlds are rendered.
 
         Only shapes, joints, contacts, and other visualization elements
@@ -761,6 +1101,9 @@ class ViewerBase(ABC):
 
         Args:
             worlds: Sequence of world indices to render, or ``None`` for all.
+            reflow: Recompute a compact layout for visible worlds. If False,
+                retain every world's existing offset, including hidden worlds,
+                so visibility changes do not move the scene.
 
         Raises:
             RuntimeError: If the model has not been set yet.
@@ -774,8 +1117,58 @@ class ViewerBase(ABC):
         else:
             self._visible_worlds = None
         self._build_visible_worlds_mask()
+        prev_gaussian_instances = list(self._gaussian_instances)
+        self._rebuild_shapes()
+        # Hide Gaussian handles for worlds that are no longer visible.
+        new_gaussian_names = {name for name, *_ in self._gaussian_instances}
+        for name, gaussian, *_ in prev_gaussian_instances:
+            if name not in new_gaussian_names:
+                self.log_gaussian(name, gaussian, hidden=True)
+        if reflow:
+            if self._user_spacing is not None:
+                self.set_world_offsets(self._user_spacing)
+            else:
+                self._auto_compute_world_offsets()
+        self.model_changed = True
 
-        # Clear shape instance batches but preserve geometry cache
+    def notify_model_changed(self, flags: newton.ModelFlags | int) -> None:
+        """Notify the viewer that parts of its :class:`~newton.Model` were modified.
+
+        The viewer refreshes the cached data affected by ``flags``. It currently handles only
+        :attr:`ModelFlags.SHAPE_TYPE_AND_SOURCE <newton.ModelFlags.SHAPE_TYPE_AND_SOURCE>`, such as a body variant
+        selection by :meth:`~newton.Model.select_body_variants`, by regrouping the variant rows by
+        the variant shape they hold, without recompiling geometry. Other flags are ignored; call
+        :meth:`set_model` again after changing shape data such as transforms, scales, or sources.
+
+        .. experimental::
+
+            Viewer model-change notification may change without a deprecation period.
+
+        Args:
+            flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
+        """
+        if self.model is None or not flags & newton.ModelFlags.SHAPE_TYPE_AND_SOURCE:
+            return
+        if self.model._shape_sdf_index is not None:
+            self._shape_sdf_index_host = self.model._shape_sdf_index.numpy()
+        self._select_shape_instances()
+        if self._sdf_isomesh_populated:
+            self._select_isomesh_instances()
+        # Margin wireframes are cached per shape; hide them before they are rebuilt for the new geometry.
+        for mode, edges in self._sdf_margin_edge_caches.items():
+            for s in edges:
+                self.log_wireframe_shape(
+                    self._qualify(f"/model/sdf_margin_wf/{mode.value}/{s}"), None, None, hidden=True
+                )
+        self._sdf_margin_edge_caches.clear()
+        self.model_changed = True
+
+    def _shape_geometry_changed(self) -> bool:
+        """Whether the model's shapes may differ from their finalized geometry, i.e. it has variant rows."""
+        return self.model is not None and self.model._has_variant_rows
+
+    def _rebuild_shapes(self) -> None:
+        """Regroup the model shapes into instance batches, preserving the geometry cache."""
         self._shape_instances = {}
         self._gaussian_instances = []
         self._sdf_isomesh_instances = {}
@@ -795,11 +1188,6 @@ class ViewerBase(ABC):
         self._triangle_opacity_change_flag = None
 
         self._populate_shapes()
-        if self._user_spacing is not None:
-            self.set_world_offsets(self._user_spacing)
-        else:
-            self._auto_compute_world_offsets()
-        self.model_changed = True
 
     def _build_visible_worlds_mask(self) -> None:
         """Build a GPU mask array from :attr:`_visible_worlds`."""
@@ -815,23 +1203,19 @@ class ViewerBase(ABC):
                 mask[w] = 1
         self._visible_worlds_mask = wp.array(mask, dtype=int, device=self.device)
 
-    def _get_shape_isomesh(self, shape_idx: int) -> newton.Mesh | None:
-        """Get the isomesh for a collision shape with a texture SDF.
+    def _get_sdf_isomesh(self, sdf_idx: int) -> newton.Mesh | None:
+        """Get the isomesh of a texture SDF.
 
         Computes the marching-cubes isosurface from the texture SDF and caches it
         by SDF table index.
 
         Args:
-            shape_idx: Index of the shape.
+            sdf_idx: Index into the model's texture SDF table.
 
         Returns:
-            Mesh object for the isomesh, or ``None`` if shape has no texture SDF.
+            Mesh object for the isomesh, or ``None`` if there is no texture SDF.
         """
-        if self.model is None:
-            return None
-
-        sdf_idx = int(self._shape_sdf_index_host[shape_idx]) if self._shape_sdf_index_host is not None else -1
-        if sdf_idx < 0 or self.model._texture_sdf_data is None:
+        if self.model is None or sdf_idx < 0 or self.model._texture_sdf_data is None:
             return None
 
         if sdf_idx in self._isomesh_cache:
@@ -882,7 +1266,9 @@ class ViewerBase(ABC):
         """Set world offsets for visual separation of multiple worlds.
 
         When :meth:`set_visible_worlds` restricts rendering to a subset, only
-        the visible worlds receive compact grid positions.
+        the visible worlds receive compact grid positions. Hidden worlds get
+        separate positions beside that grid, so revealing them without reflow
+        does not overlap existing worlds.
 
         Args:
             spacing: Spacing between worlds along each axis as a tuple, list, or wp.vec3.
@@ -916,9 +1302,21 @@ class ViewerBase(ABC):
             for grid_idx, world_idx in enumerate(sorted(self._visible_worlds)):
                 if world_idx < self.model.world_count and grid_idx < len(compact_offsets):
                     full_offsets[world_idx] = compact_offsets[grid_idx]
+            hidden = sorted(set(range(self.model.world_count)) - self._visible_worlds)
+            hidden_offsets = compute_world_offsets(len(hidden), spacing, up_axis)
+            axes = np.flatnonzero(spacing)
+            if hidden and render_count and len(axes):
+                # Reserve a disjoint grid for hidden worlds without changing
+                # the compact layout promised by set_visible_worlds().
+                axis = axes[0]
+                hidden_offsets[:, axis] += (
+                    compact_offsets[:, axis].max() + abs(spacing[axis]) - hidden_offsets[:, axis].min()
+                )
+            full_offsets[hidden] = hidden_offsets
 
         # Convert to warp array
         self.world_offsets = wp.array(full_offsets, dtype=wp.vec3, device=self.device)
+        self.model_changed = True
 
     def _estimate_scene_scale(self) -> float:
         """Estimate a characteristic body size in world units.
@@ -941,10 +1339,6 @@ class ViewerBase(ABC):
         if not keep.any():
             return 0.0
         return float(np.median(radii[keep]))
-
-    def _arrow_scale(self) -> float:
-        """User multiplier on contact-arrow length and pixel width. Default 1.0."""
-        return 1.0
 
     def _joint_scale(self) -> float:
         """User multiplier on joint-axis line length. Default 1.0."""
@@ -1129,6 +1523,7 @@ class ViewerBase(ABC):
             state: The current state of the simulation.
         """
 
+        self._last_state = state
         if self.model is None:
             return
 
@@ -1139,7 +1534,11 @@ class ViewerBase(ABC):
 
         # compute shape transforms and render
         for shapes in self._shape_instances.values():
-            visible = self._should_show_shape(shapes.flags, shapes.static, shapes.geo_type) and not layer_hidden
+            visible = (
+                self._should_show_shape(shapes.flags, shapes.static, shapes.geo_type)
+                and not layer_hidden
+                and len(shapes.model_shapes) > 0
+            )
 
             if visible:
                 shapes.update(state, world_offsets=self.world_offsets, layer_xform=self.layer.xform)
@@ -1273,7 +1672,7 @@ class ViewerBase(ABC):
         layer_hidden = self._layer_force_hidden()
 
         for shapes in self._sdf_isomesh_instances.values():
-            visible = self.show_collision and not layer_hidden
+            visible = self.show_collision and not layer_hidden and len(shapes.model_shapes) > 0
             if visible:
                 shapes.update(state, world_offsets=self.world_offsets, layer_xform=self.layer.xform)
             send_appearance = self.model_changed or sdf_isomesh_just_populated
@@ -1291,10 +1690,15 @@ class ViewerBase(ABC):
         self._log_inertia_boxes(state)
         self._log_sdf_margin_wireframes(state)
 
+        self._log_deformable_visual_meshes(state)
         self._log_triangles(state)
         self._log_particles(state)
         self._log_joints(state)
         self._log_com(state)
+
+    def _get_contact_shape_mask(self) -> wp.array[int] | None:
+        """Return the backend's selected-shape mask, or show contacts from every shape."""
+        return None
 
     def log_contacts(
         self,
@@ -1323,6 +1727,15 @@ class ViewerBase(ABC):
         all enabled (default) the master flag behaves exactly like the
         previous single-layer ``"Show Contacts"`` checkbox.
 
+        With :attr:`show_contact_pairs` enabled, mode disks mark both bodies'
+        contact points. :attr:`show_contact_lines` connects these points with a
+        yellow line. Normal and force arrows remain one per contact.
+
+        Mode colors distinguish unloaded (gray), loaded sticking (green),
+        loaded sliding (blue), and unavailable force data (amber). ViewerGL
+        draws unloaded contacts as hollow rings and unavailable modes as
+        dashed rings; only measured loaded contacts have filled disks.
+
         Args:
             contacts: The contacts to render.
             state: The state in whose body frames the contact points are expressed.
@@ -1331,7 +1744,7 @@ class ViewerBase(ABC):
                 world-space contact positions and (for mode coloring) body
                 velocities at the contact points.
             observables: Optional solver observables containing ``contact_f``. If
-                omitted, the deprecated ``contacts.force`` array is used.
+                omitted, contact forces are not drawn.
                 ``contacts`` must be the buffer that produced ``contact_f``
                 (``observables.contacts``); newly allocated forces are zero until the
                 solver updates them. See :ref:`solver_observables`.
@@ -1340,8 +1753,14 @@ class ViewerBase(ABC):
                     The solver observable API may change without prior notice.
         """
 
+        # Retain references for on-demand inspection, including hidden glyphs.
+        # This does not read or copy any device buffers.
+        self._last_contacts = contacts
+        self._last_contact_state = state
+        self._last_contact_observables = observables
         if not self.show_contacts or self._layer_force_hidden():
             self.log_arrows(self._qualify("/contacts/normals"), None, None, None)
+            self.log_lines(self._qualify("/contacts/witnesses"), None, None, None)
             if self._contact_disk_mesh is not None:
                 self.log_instances(
                     self._qualify("/contacts/modes"), self._contact_disk_mesh, None, None, None, None, hidden=True
@@ -1349,7 +1768,7 @@ class ViewerBase(ABC):
             self.log_arrows(self._qualify("/contacts/forces"), None, None, None)
             return
 
-        contact_f = observables.contact_f if observables is not None else contacts.force
+        contact_f = observables.contact_f if observables is not None else None
         if observables is not None:
             if observables.model is not self.model:
                 raise ValueError("Solver observables must belong to the viewer's model.")
@@ -1365,6 +1784,7 @@ class ViewerBase(ABC):
 
         if max_contacts == 0:
             self.log_arrows(self._qualify("/contacts/normals"), None, None, None)
+            self.log_lines(self._qualify("/contacts/witnesses"), None, None, None)
             if self._contact_disk_mesh is not None:
                 self.log_instances(
                     self._qualify("/contacts/modes"), self._contact_disk_mesh, None, None, None, None, hidden=True
@@ -1375,12 +1795,19 @@ class ViewerBase(ABC):
         # Base glyph size as a multiplier of the smaller shape's collision
         # radius. Disks and force arrows preserve their existing proportions.
         contact_scale = 0.5 * float(self.contact_viz_scale)
+        # Mask glyphs in place: inspector labels and selection rings use the
+        # original contact slots, including when the simulation reorders them.
+        contact_shape_mask = self._get_contact_shape_mask()
+        sides = 2 if self.show_contact_pairs else 1
+        max_glyphs = sides * max_contacts
 
         # ---- Contact-normal arrows -------------------------------
-        if self.show_contact_normals:
+        connect_points = self.show_contact_pairs and self.show_contact_lines
+        if self.show_contact_normals or connect_points:
             if self._contact_points0 is None or len(self._contact_points0) < max_contacts:
                 self._contact_points0 = wp.zeros(max_contacts, dtype=wp.vec3, device=self.device)
                 self._contact_points1 = wp.zeros(max_contacts, dtype=wp.vec3, device=self.device)
+                self._contact_opposing_points = wp.zeros(max_contacts, dtype=wp.vec3, device=self.device)
 
             from .kernels import compute_contact_lines  # noqa: PLC0415
 
@@ -1395,22 +1822,26 @@ class ViewerBase(ABC):
                     self.world_offsets,
                     self.layer.xform,
                     self._visible_worlds_mask,
+                    contact_shape_mask,
                     contacts.rigid_contact_count,
                     contacts.rigid_contact_shape0,
                     contacts.rigid_contact_shape1,
                     contacts.rigid_contact_point0,
+                    contacts.rigid_contact_point1,
                     contacts.rigid_contact_offset0,
+                    contacts.rigid_contact_offset1,
                     contacts.rigid_contact_normal,
-                    contact_scale,
+                    contact_scale * float(self.contact_normal_scale),
                 ],
                 outputs=[
                     self._contact_points0,  # line start points
                     self._contact_points1,  # line end points
+                    self._contact_opposing_points,
                 ],
                 device=self.device,
             )
 
-            if num_contacts > 0:
+            if num_contacts > 0 and self.show_contact_normals:
                 self.log_arrows(
                     self._qualify("/contacts/normals"),
                     self._contact_points0[:num_contacts],
@@ -1422,6 +1853,16 @@ class ViewerBase(ABC):
         else:
             self.log_arrows(self._qualify("/contacts/normals"), None, None, None)
 
+        if connect_points and num_contacts:
+            self.log_lines(
+                self._qualify("/contacts/witnesses"),
+                self._contact_points0[:num_contacts],
+                self._contact_opposing_points[:num_contacts],
+                (1.0, 0.86, 0.12),
+            )
+        else:
+            self.log_lines(self._qualify("/contacts/witnesses"), None, None, None)
+
         # ---- Contact mode disks ----------------------------------
         if self.show_contact_disks:
             if self._contact_disk_mesh is None:
@@ -1431,16 +1872,16 @@ class ViewerBase(ABC):
                     int(newton.GeoType.CYLINDER), (1.0, 1.0), 0.0, True, geo_src=None
                 )
 
-            if self._contact_disk_xforms is None or len(self._contact_disk_xforms) < max_contacts:
-                self._contact_disk_xforms = wp.zeros(max_contacts, dtype=wp.transform, device=self.device)
-                self._contact_disk_scales = wp.zeros(max_contacts, dtype=wp.vec3, device=self.device)
-                self._contact_disk_colors = wp.zeros(max_contacts, dtype=wp.vec3, device=self.device)
+            if self._contact_disk_xforms is None or len(self._contact_disk_xforms) < max_glyphs:
+                self._contact_disk_xforms = wp.zeros(max_glyphs, dtype=wp.transform, device=self.device)
+                self._contact_disk_scales = wp.zeros(max_glyphs, dtype=wp.vec3, device=self.device)
+                self._contact_disk_colors = wp.zeros(max_glyphs, dtype=wp.vec3, device=self.device)
 
-            from .kernels import compute_contact_disk_transforms  # noqa: PLC0415
+            from .kernels import _CONTACT_MODE_COLORS, compute_contact_disk_transforms  # noqa: PLC0415
 
             wp.launch(
                 kernel=compute_contact_disk_transforms,
-                dim=max_contacts,
+                dim=max_glyphs,
                 inputs=[
                     state.body_q,
                     state.body_qd,
@@ -1451,6 +1892,7 @@ class ViewerBase(ABC):
                     self.world_offsets,
                     self.layer.xform,
                     self._visible_worlds_mask,
+                    contact_shape_mask,
                     contacts.rigid_contact_count,
                     contacts.rigid_contact_shape0,
                     contacts.rigid_contact_shape1,
@@ -1464,10 +1906,11 @@ class ViewerBase(ABC):
                     contact_scale * 0.004,  # cylinder half-height
                     float(self.contact_mode_eps_force),
                     float(self.contact_mode_eps_velocity),
-                    wp.vec3(0.1, 0.1, 0.1),  # open: black
-                    wp.vec3(0.6, 0.6, 0.6),  # stick: light gray
-                    wp.vec3(0.2, 0.2, 0.9),  # slip: blue
-                    wp.vec3(0.95, 0.7, 0.3),  # unknown: amber
+                    wp.vec3(*_CONTACT_MODE_COLORS["open"]),
+                    wp.vec3(*_CONTACT_MODE_COLORS["stick"]),
+                    wp.vec3(*_CONTACT_MODE_COLORS["slip"]),
+                    wp.vec3(*_CONTACT_MODE_COLORS["unknown"]),
+                    self.show_contact_pairs,
                 ],
                 outputs=[self._contact_disk_xforms, self._contact_disk_scales, self._contact_disk_colors],
                 device=self.device,
@@ -1476,9 +1919,11 @@ class ViewerBase(ABC):
             self.log_instances(
                 self._qualify("/contacts/modes"),
                 self._contact_disk_mesh,
-                self._contact_disk_xforms[:max_contacts],
-                self._contact_disk_scales[:max_contacts],
-                self._contact_disk_colors[:max_contacts],
+                # Keep capacity stable for backends that retain instanced
+                # meshes. The kernel gives unused slots zero scale.
+                self._contact_disk_xforms[:max_glyphs],
+                self._contact_disk_scales[:max_glyphs],
+                self._contact_disk_colors[:max_glyphs],
                 None,
                 hidden=False,
             )
@@ -1506,6 +1951,7 @@ class ViewerBase(ABC):
                     self.world_offsets,
                     self.layer.xform,
                     self._visible_worlds_mask,
+                    contact_shape_mask,
                     contacts.rigid_contact_count,
                     contacts.rigid_contact_shape0,
                     contacts.rigid_contact_shape1,
@@ -1529,6 +1975,43 @@ class ViewerBase(ABC):
                 self.log_arrows(self._qualify("/contacts/forces"), None, None, None)
         else:
             self.log_arrows(self._qualify("/contacts/forces"), None, None, None)
+
+    def log_observables(self, observables: newton.solvers.SolverBase.Observables | None) -> None:
+        """Log solver observables for inspection in the active viewer layer.
+
+        Call after :meth:`set_model` (typically between :meth:`begin_frame` and
+        :meth:`end_frame`) to expose requested solver observables in the
+        :class:`ViewerGL` inspector without requiring :meth:`log_contacts`.
+        Retains a reference without copying device buffers unless frame history
+        recording is enabled. Passing ``None`` clears previously logged
+        observables for this layer; clearing or replacing the Model also clears
+        this reference. Other viewer backends retain the reference without
+        adding a GUI.
+
+        Args:
+            observables: Solver observables belonging to the active Model, or
+                ``None`` to clear them. See :ref:`solver_observables`.
+
+        Raises:
+            RuntimeError: If no model has been set on the active layer.
+            TypeError: If ``observables`` is neither ``None`` nor a
+                :class:`~newton.solvers.SolverBase.Observables` instance.
+            ValueError: If ``observables`` belongs to another Model.
+
+        .. experimental::
+            ``ViewerBase.log_observables`` and the solver observable API may
+            change without the normal deprecation period.
+        """
+        if self.model is None:
+            raise RuntimeError("Call set_model() before logging solver observables.")
+        if observables is not None:
+            from ..solvers.solver import SolverBase  # noqa: PLC0415
+
+            if not isinstance(observables, SolverBase.Observables):
+                raise TypeError("observables must be a SolverBase.Observables instance or None.")
+            if observables.model is not self.model:
+                raise ValueError("Solver observables must belong to the viewer's model.")
+        self._last_observables = observables
 
     def log_hydro_contact_surface(
         self,
@@ -1618,7 +2101,7 @@ class ViewerBase(ABC):
         opacities: wp.array[wp.float32] | None = None,
     ):
         """
-        Convenience helper to create/cache a mesh of a given geometry and
+        Convenience helper to create/cache a prototype of a given geometry and
         render a batch of instances with the provided transforms/colors/materials.
 
         Args:
@@ -2079,6 +2562,8 @@ class ViewerBase(ABC):
             vertex_data: ``(N, 6)`` float32 array of interleaved ``[px,py,pz, cr,cg,cb]``
                 line-segment vertices (pairs).  Pass ``None`` to keep existing
                 geometry and only update the transform.
+                An ``(N, 12)`` array may append the two adjacent face normals
+                to enable silhouette-aware offset envelopes in X-ray mode.
             world_matrix: 4x4 float32 model-to-world matrix, or ``None`` to
                 keep the current matrix.
             hidden: Whether the wireframe shape should be hidden.
@@ -2249,6 +2734,7 @@ class ViewerBase(ABC):
             self.model_shapes = []
 
             self.world_xforms = None
+            self._local_bounds: tuple[np.ndarray, np.ndarray] | None = None
             self.colors_changed: bool = False
             """Indicates that finalized
             ``ShapeInstances.colors`` changed and
@@ -2293,6 +2779,25 @@ class ViewerBase(ABC):
             self.materials.append(material)
             self.worlds.append(world)
             self.model_shapes.append(shape_index)
+
+        def _freeze_populated(self):
+            """Store the instances added at population; variant rows are added to them on every selection."""
+            self._populated = {
+                "parents": np.asarray(self.parents, dtype=np.int32),
+                "xforms": np.asarray(self.xforms, dtype=np.float32).reshape(-1, 7),
+                "scales": np.asarray(self.scales, dtype=np.float32).reshape(-1, 3),
+                "colors": np.asarray(self.colors, dtype=np.float32).reshape(-1, 3),
+                "opacities": np.asarray(self.opacities, dtype=np.float32),
+                "materials": np.asarray(self.materials, dtype=np.float32).reshape(-1, 4),
+                "worlds": np.asarray(self.worlds, dtype=np.int32),
+                "model_shapes": np.asarray(self.model_shapes, dtype=np.int32),
+            }
+            self.model_shapes = self._populated["model_shapes"]
+
+        @property
+        def _populated_count(self) -> int:
+            """Number of instances added at population."""
+            return len(self._populated["model_shapes"])
 
         def finalize(
             self,
@@ -2369,26 +2874,188 @@ class ViewerBase(ABC):
     def _hash_shape(self, geo_hash, shape_static, shape_flags, shape_transparent: bool = False) -> int:
         return hash((geo_hash, shape_static, shape_flags, bool(shape_transparent)))
 
-    def _should_show_shape(self, flags: int, is_static: bool, geo_type: int | None = None) -> bool:
+    def _get_scene_bounds(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Bound displayed model geometry, excluding infinite planes.
+
+        Read device data only on demand when framing the camera. Shape batches
+        apply body, shape, world and layer transforms, and their model indices
+        already exclude hidden worlds.
+        """
+        self._save_active_layer_state()
+        lower = np.full(3, np.inf)
+        upper = np.full(3, -np.inf)
+        corners = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], dtype=np.float32)
+
+        def include(points, radii=0.0):
+            nonlocal lower, upper
+            finite = np.isfinite(points).all(axis=1)
+            radii = np.broadcast_to(radii, points.shape)[finite]
+            points = points[finite]
+            if len(points):
+                lower = np.minimum(lower, (points - radii).min(axis=0))
+                upper = np.maximum(upper, (points + radii).max(axis=0))
+
+        for layer in self.layers.values():
+            model = layer.model
+            if model is None or not layer.visible:
+                continue
+            state = layer._last_state
+            if state is None:
+                state = model.state()
+            if model.shape_count:
+                local_lower = model.shape_collision_aabb_lower.numpy()
+                local_upper = model.shape_collision_aabb_upper.numpy()
+                shape_scales = model.shape_scale.numpy()
+                shape_margins = model.shape_margin.numpy()
+                shape_is_solid = model.shape_is_solid.numpy()
+                batches = [
+                    shapes
+                    for shapes in layer._shape_instances.values()
+                    if self._should_show_shape(shapes.flags, shapes.static, shapes.geo_type, layer=layer)
+                ]
+                if layer.show_collision:
+                    batches.extend(layer._sdf_isomesh_instances.values())
+                for shapes in batches:
+                    if not len(shapes.model_shapes):
+                        continue
+                    # Some backends update their own packed transforms instead
+                    # of these batches during rendering. Refresh only on F.
+                    shapes.update(state, layer.world_offsets, layer.xform)
+                    indices = np.asarray(shapes.model_shapes, dtype=np.int32)
+                    visible = shapes.opacities.numpy() > 0.0
+                    if shapes.geo_type == newton.GeoType.PLANE:
+                        visible &= (shape_scales[indices, 0] > 0.0) & (shape_scales[indices, 1] > 0.0)
+                    indices = indices[visible]
+                    if not len(indices):
+                        continue
+                    transforms = shapes.world_xforms.numpy()[visible]
+                    displayed_bounds = self._get_shape_framing_bounds(shapes)
+                    if displayed_bounds is not None:
+                        lo, hi = (bound[visible] for bound in displayed_bounds)
+                        points = lo[:, None, :] + corners * (hi - lo)[:, None, :]
+                    elif shapes._local_bounds is not None:
+                        lo, hi = shapes._local_bounds
+                        points = (lo + corners * (hi - lo))[None] * shapes.scales.numpy()[visible, None, :]
+                    else:
+                        lo, hi = local_lower[indices], local_upper[indices]
+                        if shapes.geo_type == newton.GeoType.PLANE:
+                            # Finite rendered planes use full width/length.
+                            hi = shape_scales[indices].copy() * 0.5
+                            hi[:, 2] = 0.0
+                            lo = -hi
+                        elif shapes.geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH):
+                            # Solidification extrudes along unit normals before instance scaling.
+                            shell = np.abs(shape_scales[indices] * shape_margins[indices, None])
+                            shell *= ~shape_is_solid[indices, None]
+                            lo, hi = lo - shell, hi + shell
+                        points = lo[:, None, :] + corners * (hi - lo)[:, None, :]
+                    points = quat_rotate_rows(transforms[:, None, 3:], points) + transforms[:, None, :3]
+                    include(points.reshape(-1, 3))
+
+            def world_visible(world, worlds=layer._visible_worlds):
+                return world < 0 or worlds is None or world in worlds
+
+            if layer.show_com or (layer.show_gaussians and layer._gaussian_instances):
+                body_poses = state.body_q.numpy() if model.body_count else None
+                offsets = layer.world_offsets.numpy() if layer.world_offsets is not None else None
+
+                def world_matrix(
+                    parent, xform, world, *, poses=body_poses, world_offsets=offsets, layer_xform=layer.xform
+                ):
+                    if parent >= 0:
+                        xform = transform_multiply(transform_from_array(poses[parent]), xform)
+                    if world_offsets is not None and 0 <= world < len(world_offsets):
+                        xform = transform_add_translation(xform, world_offsets[world])
+                    return transform_to_matrix(transform_multiply(layer_xform, xform))
+
+                if layer.show_com and model.body_count:
+                    coms = model.body_com.numpy()
+                    radius = 0.5 * layer.scene_scale * self._com_scale()
+                    for body, world in enumerate(model.body_world.numpy()):
+                        if world_visible(world):
+                            matrix = world_matrix(body, wp.transform(coms[body], wp.quat_identity()), world)
+                            include(matrix[None, :3, 3], radius)
+
+                if layer.show_gaussians:
+                    for _, gaussian, parent, xform, world, flags, static in layer._gaussian_instances:
+                        if not world_visible(world) or not self._should_show_shape(flags, static, layer=layer):
+                            continue
+                        indices = np.linspace(
+                            0, gaussian.count - 1, min(gaussian.count, layer.gaussians_max_points), dtype=np.intp
+                        )
+                        matrix = world_matrix(parent, xform, world)
+                        points = gaussian.positions[indices] @ matrix[:3, :3].T + matrix[:3, 3]
+                        # Match the spheres used by ViewerGL.log_gaussian().
+                        include(points, np.abs(np.mean(gaussian.scales[indices], axis=1))[:, None])
+
+            for points, radii in self._get_deformable_framing_points(layer, state):
+                include(points, radii)
+
+            if layer.show_deformable_visual_meshes:
+                for mesh in model.deformable_visual_meshes:
+                    scratch = layer._deformable_visual_mesh_scratch.get(mesh.index)
+                    if scratch is not None and world_visible(mesh.world):
+                        # These evaluated vertices already include world and layer placement.
+                        include(scratch[0].numpy())
+
+        return (lower, upper) if np.isfinite(lower).all() else None
+
+    def _get_shape_framing_bounds(self, shapes: ViewerBase.ShapeInstances) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return displayed per-instance local bounds, or use the model bounds.
+
+        Backends can account for geometry displayed in different units from
+        the collision model. Bounds include instance scale but exclude pose.
+        """
+        return None
+
+    def _get_deformable_framing_points(
+        self, layer: Layer, state: newton.State
+    ) -> Iterator[tuple[np.ndarray, np.ndarray | float]]:
+        """Yield displayed particle/surface points and radii for on-demand camera bounds.
+
+        Backends with additional display transforms or visibility filtering
+        override this hook. Host reads occur only when framing, not per frame.
+        """
+        model = layer.model
+        groups = layer._triangle_appearance_groups or []
+        if not model.particle_count or not (layer.show_particles or (layer.show_triangles and groups)):
+            return
+        points = state.particle_q.numpy()
+        matrix = transform_to_matrix(layer.xform)
+        points = points @ matrix[:3, :3].T + matrix[:3, 3]
+        if layer.show_triangles:
+            for _, indices, _, opacity in groups:
+                if opacity > 0.0:
+                    yield points[indices.numpy().reshape(-1)], 0.0
+        if layer.show_particles:
+            active = np.ones(model.particle_count, dtype=bool)
+            if model.particle_flags is not None:
+                active = (model.particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)) != 0
+            yield points[active], model.particle_radius.numpy()[active, None]
+
+    def _should_show_shape(
+        self, flags: int, is_static: bool, geo_type: int | None = None, *, layer: Layer | None = None
+    ) -> bool:
         """Determine if a shape should be visible based on current settings."""
+        settings = self if layer is None else layer
 
         # A dedicated ground toggle hides plane shapes (e.g. the ground plane).
-        if geo_type is not None and int(geo_type) == int(newton.GeoType.PLANE) and not self.show_ground:
+        if geo_type is not None and int(geo_type) == int(newton.GeoType.PLANE) and not settings.show_ground:
             return False
 
         has_collide_flag = bool(flags & int(newton.ShapeFlags.COLLIDE_SHAPES))
         has_visible_flag = bool(flags & int(newton.ShapeFlags.VISIBLE))
 
         # Static shapes override (e.g., for debugging)
-        if is_static and self.show_static:
+        if is_static and settings.show_static:
             return True
 
         # Shapes can be both collision AND visual (e.g., ground plane).
         # Show if either relevant toggle is enabled.
-        if has_collide_flag and self.show_collision:
+        if has_collide_flag and settings.show_collision:
             return True
 
-        if has_visible_flag and self.show_visual:
+        if has_visible_flag and settings.show_visual:
             return True
 
         # Hide if shape has no enabled flags
@@ -2507,6 +3174,108 @@ class ViewerBase(ABC):
             texture=getattr(src, "texture", None),
         )
 
+    def _shape_render_geometry(
+        self,
+        geo_type: int,
+        geo_scale: list[float],
+        geo_thickness: float,
+        geo_is_solid: bool,
+        geo_src,
+        flags: int,
+        sdf_idx: int,
+    ) -> tuple[int, str, int, wp.vec4, bool]:
+        """Render geometry of a shape: geometry hash, mesh name, batch flags, material, and whether
+        instances carry the shape scale (mesh-class shapes) instead of baking it into the geometry."""
+        # Mesh-class shapes can carry signed scale. When det(scale) < 0 the GPU
+        # mirrors the geometry, which reverses screen-space triangle winding;
+        # cache a single winding-flipped variant per source mesh so back-face
+        # culling stays consistent. The signed scale is still applied to the
+        # instance so the shader's normal transform mirrors normals correctly.
+        mirror = (
+            geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH)
+            and geo_scale[0] * geo_scale[1] * geo_scale[2] < 0.0
+        )
+
+        # check whether we can instance an already created shape with the same geometry.
+        # For the mirrored variant of a mesh-class shape, the cached geometry is
+        # independent of the actual scale magnitude (scale is applied at instance
+        # time), so we collapse the magnitude in the cache key. Combined with the
+        # ``mirror`` bit this guarantees at most one extra cached entry per source
+        # mesh, irrespective of how many distinct signed scales share that source.
+        hash_scale = (1.0, 1.0, 1.0) if mirror else tuple(geo_scale)
+        geo_hash = self._hash_geometry(
+            int(geo_type),
+            hash_scale,
+            float(geo_thickness),
+            bool(geo_is_solid),
+            geo_src,
+            mirror,
+        )
+
+        # ensure geometry exists and get mesh path
+        if geo_hash not in self._geometry_cache:
+            mesh_name = self._populate_geometry(
+                int(geo_type),
+                hash_scale,
+                float(geo_thickness),
+                bool(geo_is_solid),
+                geo_src=geo_src
+                if geo_type
+                in (
+                    newton.GeoType.MESH,
+                    newton.GeoType.CONVEX_MESH,
+                    newton.GeoType.HFIELD,
+                )
+                else None,
+                mirror=mirror,
+            )
+        else:
+            mesh_name = self._geometry_cache[geo_hash]
+
+        # For collision shapes that ALSO have the VISIBLE flag AND have SDF volumes,
+        # treat the original mesh as visual geometry (the SDF isomesh will be rendered
+        # separately for collision visualization).
+        #
+        # Shapes that only have COLLIDE_SHAPES (no VISIBLE) should remain as collision
+        # shapes - these are typically convex hull approximations where a separate
+        # visual-only copy exists.
+        is_collision_shape = flags & int(newton.ShapeFlags.COLLIDE_SHAPES)
+        is_visible = flags & int(newton.ShapeFlags.VISIBLE)
+        # Check for texture SDF existence without computing the isomesh (lazy evaluation)
+        has_sdf = sdf_idx >= 0 and self.model._texture_sdf_data is not None
+        if is_collision_shape and is_visible and has_sdf:
+            # Remove COLLIDE_SHAPES flag so this is treated as a visual shape
+            flags = flags & ~int(newton.ShapeFlags.COLLIDE_SHAPES)
+
+        material = wp.vec4(0.5, 0.0, 0.0, 0.0)  # roughness, metallic, checker, texture_enable
+        uses_scale = geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH)
+        if uses_scale:
+            if getattr(geo_src, "roughness", None) is not None:
+                material = wp.vec4(float(geo_src.roughness), material.y, material.z, material.w)
+            if getattr(geo_src, "metallic", None) is not None:
+                material = wp.vec4(material.x, float(geo_src.metallic), material.z, material.w)
+            if geo_src is not None and geo_src._uvs is not None:
+                has_texture = getattr(geo_src, "texture", None) is not None
+                if has_texture:
+                    material = wp.vec4(material.x, material.y, material.z, 1.0)
+        # Planes keep their checkerboard material even when model.shape_color
+        # is populated with resolved default colors.
+        if geo_type == newton.GeoType.PLANE:
+            material = wp.vec4(0.5, 0.0, 1.0, 0.0)
+        return geo_hash, mesh_name, int(flags), material, uses_scale
+
+    def _shape_batch(self, geo_hash: int, mesh_name: str, geo_type: int, static: bool, flags: int, transparent: bool):
+        """The shape batch of a geometry and render options, created on first use."""
+        shape_hash = self._hash_shape(geo_hash, static, flags, transparent)
+        batch = self._shape_instances.get(shape_hash)
+        if batch is None:
+            shape_name = self._qualify(f"/model/shapes/shape_{len(self._shape_instances)}")
+            batch = ViewerBase.ShapeInstances(shape_name, static, flags, mesh_name, self.device)
+            batch.geo_type = geo_type
+            batch.transparent = transparent
+            self._shape_instances[shape_hash] = batch
+        return batch
+
     # creates meshes and instances for each shape in the Model
     def _populate_shapes(self):
         # convert to NumPy
@@ -2518,128 +3287,60 @@ class ViewerBase(ABC):
         shape_geo_is_solid = self.model.shape_is_solid.numpy()
         shape_transform = self.model.shape_transform.numpy()
         shape_flags = self.model.shape_flags.numpy()
-        mujoco_attributes = getattr(self.model, "mujoco", None)
-        site_size_is_display = getattr(mujoco_attributes, "site_size_is_display", None)
-        if site_size_is_display is not None:
-            site_size_is_display = site_size_is_display.numpy()
         shape_world = self.model.shape_world.numpy()
         shape_display_color = self.model.shape_color.numpy() if self.model.shape_color is not None else None
         shape_display_opacity = self.model.shape_opacity.numpy() if self.model.shape_opacity is not None else None
         shape_sdf_index = self._shape_sdf_index_host
         shape_count = len(shape_body)
         shape_transparent_mask = np.zeros(shape_count, dtype=bool)
+        # Variant rows are instanced per notify from the variant shape they hold, see _variant_instances().
+        variant_row = (
+            self.model._shape_variant_row.numpy() if self.model._has_variant_rows else np.zeros(shape_count, bool)
+        )
 
         # loop over shapes
         for s in range(shape_count):
-            # skip shapes from non-visible worlds
-            if not self._should_render_world(shape_world[s]):
+            # skip shapes from non-visible worlds and variant rows
+            if not self._should_render_world(int(shape_world[s])) or variant_row[s]:
                 continue
 
             geo_type = shape_geo_type[s]
             geo_scale = [float(v) for v in shape_geo_scale[s]]
-            geo_thickness = float(shape_geo_thickness[s])
-            geo_is_solid = bool(shape_geo_is_solid[s])
             geo_src = shape_geo_src[s]
-
-            if geo_type == newton.GeoType.CYLINDER and site_size_is_display is not None and site_size_is_display[s]:
-                geo_scale[2] = 0.0
-
-            # Mesh-class shapes can carry signed scale. When det(scale) < 0 the GPU
-            # mirrors the geometry, which reverses screen-space triangle winding;
-            # cache a single winding-flipped variant per source mesh so back-face
-            # culling stays consistent. The signed scale is still applied to the
-            # instance so the shader's normal transform mirrors normals correctly.
-            mirror = (
-                geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH)
-                and geo_scale[0] * geo_scale[1] * geo_scale[2] < 0.0
-            )
 
             # Gaussians bypass the mesh instancing pipeline; render as point clouds.
             if geo_type == newton.GeoType.GAUSSIAN:
                 if isinstance(geo_src, newton.Gaussian):
                     parent = shape_body[s]
                     xform = transform_from_array(shape_transform[s])
-                    gname = self._qualify(f"/model/gaussians/gaussian_{len(self._gaussian_instances)}")
+                    gname = self._qualify(f"/model/gaussians/gaussian_{s}")
                     self._gaussian_instances.append(
                         (gname, geo_src, int(parent), xform, int(shape_world[s]), int(shape_flags[s]), parent == -1)
                     )
                 continue
 
-            # check whether we can instance an already created shape with the same geometry.
-            # For the mirrored variant of a mesh-class shape, the cached geometry is
-            # independent of the actual scale magnitude (scale is applied at instance
-            # time), so we collapse the magnitude in the cache key. Combined with the
-            # ``mirror`` bit this guarantees at most one extra cached entry per source
-            # mesh, irrespective of how many distinct signed scales share that source.
-            hash_scale = (1.0, 1.0, 1.0) if mirror else tuple(geo_scale)
-            geo_hash = self._hash_geometry(
-                int(geo_type),
-                hash_scale,
-                float(geo_thickness),
-                bool(geo_is_solid),
+            sdf_idx = int(shape_sdf_index[s]) if shape_sdf_index is not None else -1
+            geo_hash, mesh_name, flags, material, uses_scale = self._shape_render_geometry(
+                geo_type,
+                geo_scale,
+                float(shape_geo_thickness[s]),
+                bool(shape_geo_is_solid[s]),
                 geo_src,
-                mirror,
+                int(shape_flags[s]),
+                sdf_idx,
             )
 
-            # ensure geometry exists and get mesh path
-            if geo_hash not in self._geometry_cache:
-                mesh_name = self._populate_geometry(
-                    int(geo_type),
-                    hash_scale,
-                    float(geo_thickness),
-                    bool(geo_is_solid),
-                    geo_src=geo_src
-                    if geo_type
-                    in (
-                        newton.GeoType.MESH,
-                        newton.GeoType.CONVEX_MESH,
-                        newton.GeoType.HFIELD,
-                    )
-                    else None,
-                    mirror=mirror,
-                )
-            else:
-                mesh_name = self._geometry_cache[geo_hash]
-
             # shape options
-            flags = shape_flags[s]
             parent = shape_body[s]
             static = parent == -1
             opacity = float(shape_display_opacity[s]) if shape_display_opacity is not None else 1.0
             opacity = max(0.0, min(1.0, opacity))
             transparent = opacity < OPAQUE_OPACITY_THRESHOLD
             shape_transparent_mask[s] = transparent
-
-            # For collision shapes that ALSO have the VISIBLE flag AND have SDF volumes,
-            # treat the original mesh as visual geometry (the SDF isomesh will be rendered
-            # separately for collision visualization).
-            #
-            # Shapes that only have COLLIDE_SHAPES (no VISIBLE) should remain as collision
-            # shapes - these are typically convex hull approximations where a separate
-            # visual-only copy exists.
-            is_collision_shape = flags & int(newton.ShapeFlags.COLLIDE_SHAPES)
-            is_visible = flags & int(newton.ShapeFlags.VISIBLE)
-            # Check for texture SDF existence without computing the isomesh (lazy evaluation)
-            sdf_idx = int(shape_sdf_index[s]) if shape_sdf_index is not None else -1
-            has_sdf = sdf_idx >= 0 and self.model._texture_sdf_data is not None
-            if is_collision_shape and is_visible and has_sdf:
-                # Remove COLLIDE_SHAPES flag so this is treated as a visual shape
-                flags = flags & ~int(newton.ShapeFlags.COLLIDE_SHAPES)
-
-            shape_hash = self._hash_shape(geo_hash, static, flags, transparent)
-
-            # ensure batch exists
-            if shape_hash not in self._shape_instances:
-                shape_name = self._qualify(f"/model/shapes/shape_{len(self._shape_instances)}")
-                batch = ViewerBase.ShapeInstances(shape_name, static, flags, mesh_name, self.device)
-                batch.geo_type = geo_type
-                batch.transparent = transparent
-                self._shape_instances[shape_hash] = batch
-            else:
-                batch = self._shape_instances[shape_hash]
+            batch = self._shape_batch(geo_hash, mesh_name, geo_type, static, flags, transparent)
 
             xform = transform_from_array(shape_transform[s])
-            scale = np.array([1.0, 1.0, 1.0])
+            scale = np.asarray(geo_scale, dtype=np.float32) if uses_scale else np.array([1.0, 1.0, 1.0])
 
             if shape_display_color is not None:
                 color = wp.vec3(shape_display_color[s])
@@ -2648,29 +3349,10 @@ class ViewerBase(ABC):
             else:
                 # Use shape index for color to ensure each collision shape has a different color
                 color = wp.vec3(self._shape_color_map(s))
-
-            material = wp.vec4(0.5, 0.0, 0.0, 0.0)  # roughness, metallic, checker, texture_enable
-
-            if geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH):
-                scale = np.asarray(geo_scale, dtype=np.float32)
-
-                if shape_display_color is None and geo_src.color is not None:
-                    color = wp.vec3(geo_src.color[0:3])
-                if getattr(geo_src, "roughness", None) is not None:
-                    material = wp.vec4(float(geo_src.roughness), material.y, material.z, material.w)
-                if getattr(geo_src, "metallic", None) is not None:
-                    material = wp.vec4(material.x, float(geo_src.metallic), material.z, material.w)
-                if geo_src is not None and geo_src._uvs is not None:
-                    has_texture = getattr(geo_src, "texture", None) is not None
-                    if has_texture:
-                        material = wp.vec4(material.x, material.y, material.z, 1.0)
-
-            # Planes keep their checkerboard material even when model.shape_color
-            # is populated with resolved default colors.
-            if geo_type == newton.GeoType.PLANE:
-                if shape_display_color is None:
-                    color = wp.vec3(0.125, 0.125, 0.15)
-                material = wp.vec4(0.5, 0.0, 1.0, 0.0)
+            if uses_scale and shape_display_color is None and geo_src.color is not None:
+                color = wp.vec3(geo_src.color[0:3])
+            if geo_type == newton.GeoType.PLANE and shape_display_color is None:
+                color = wp.vec3(0.125, 0.125, 0.15)
 
             # add render instance
             batch.add(
@@ -2684,52 +3366,219 @@ class ViewerBase(ABC):
                 world=shape_world[s],
             )
 
-        # each shape instance object (batch) is associated with one slice
-        batches = list(self._shape_instances.values())
-        offsets = np.cumsum(np.array([0, *[len(b.scales) for b in batches]], dtype=np.int32)).tolist()
-        total_instances = int(offsets[-1])
-
-        # Allocate single contiguous color buffer and copy initial per-batch colors
-        if total_instances:
-            self.model_shape_color = wp.zeros(total_instances, dtype=wp.vec3, device=self.device)
-            self.model_shape_opacity = wp.zeros(total_instances, dtype=wp.float32, device=self.device)
-
-        for b_idx, batch in enumerate(batches):
-            if total_instances:
-                color_array = self.model_shape_color[offsets[b_idx] : offsets[b_idx + 1]]
-                opacity_array = self.model_shape_opacity[offsets[b_idx] : offsets[b_idx + 1]]
-                color_array.assign(wp.array(batch.colors, dtype=wp.vec3, device=self.device))
-                opacity_array.assign(wp.array(batch.opacities, dtype=wp.float32, device=self.device))
-                batch.finalize(shape_colors=color_array, shape_opacities=opacity_array)
-            else:
-                batch.finalize()
-
-        shape_to_slot = np.full(shape_count, -1, dtype=np.int32)
-        for b_idx, batch in enumerate(batches):
-            start = offsets[b_idx]
-            for local_idx, s_idx in enumerate(batch.model_shapes):
-                shape_to_slot[s_idx] = start + local_idx
-        self._shape_to_slot = shape_to_slot
-        slot_to_shape = np.empty(total_instances, dtype=np.int32)
-        for s_idx, slot in enumerate(shape_to_slot):
-            if slot >= 0:
-                slot_to_shape[slot] = s_idx
-        self._slot_to_shape = slot_to_shape
-        self._slot_to_shape_wp = (
-            wp.array(slot_to_shape, dtype=wp.int32, device=self.device) if total_instances else None
-        )
         self._shape_transparent_mask = shape_transparent_mask
         self._shape_batches_have_transparency = bool(np.any(shape_transparent_mask))
 
         # Build shape -> batch reference mapping for change signalling
         shape_to_batch: list[ViewerBase.ShapeInstances | None] = [None] * shape_count
-        for batch in batches:
+        for batch in self._shape_instances.values():
+            batch._freeze_populated()
             for s_idx in batch.model_shapes:
                 shape_to_batch[s_idx] = batch
         self._shape_to_batch = shape_to_batch
+        self._variant_shape_render = None
+        self._select_shape_instances()
+
+    def _variant_shape_render_geometry(self, q: int) -> tuple[int, str, int, wp.vec4, bool]:
+        """Render geometry of variant shape ``q``, created on first use."""
+        if q not in self._variant_shape_render:
+            types, scales, margins, solids, flags, sdf_index = self._variant_shape_render_args
+            self._variant_shape_render[q] = self._shape_render_geometry(
+                types[q],
+                [float(v) for v in scales[q]],
+                float(margins[q]),
+                bool(solids[q]),
+                self.model._variant_shape_source[q],
+                int(flags[q]),
+                int(sdf_index[q]),
+            )
+        return self._variant_shape_render[q]
+
+    def _variant_instances(self) -> tuple[dict[str, np.ndarray], np.ndarray] | None:
+        """Instances of the variant rows that hold a variant shape, and the batch ordinal of each.
+
+        A variant shape gets its render geometry the first time a row holds it; every call groups
+        the rows by the variant shape they hold, creating batches on first use, so its cost does not
+        depend on the number of variants.
+        """
+        model = self.model
+        if not model._has_variant_rows:
+            return None
+        if self._variant_shape_render is None:
+            geometry = model._variant_shape_geometry
+            types = geometry["shape_type"].numpy()
+            scales = geometry["shape_scale"].numpy()
+            margins = geometry["shape_margin"].numpy()
+            solids = geometry["shape_is_solid"].numpy()
+            flags = geometry["shape_flags"].numpy()
+            sdf_index = geometry["_shape_sdf_index"].numpy()
+            self._variant_shape_render = {}
+            self._variant_shape_render_args = (types, scales, margins, solids, flags, sdf_index)
+            self._variant_shape_types = types
+            rows = model._variant_row_shapes.numpy()
+            self._variant_row_shapes = rows
+            self._variant_row_body = model.shape_body.numpy()[rows]
+            self._variant_row_world = model.shape_world.numpy()[rows]
+        rows = self._variant_row_shapes
+        held = model._shape_variant_shape.numpy()[rows]
+        opacity = np.clip(model.shape_opacity.numpy()[rows], 0.0, 1.0)
+        keep = held >= 0
+        if self._visible_worlds is not None:
+            visible = np.zeros(model.world_count + 1, dtype=bool)
+            visible[[w for w in self._visible_worlds if 0 <= w < model.world_count]] = True
+            visible[-1] = True
+            keep &= visible[self._variant_row_world]
+        rows, held, opacity = rows[keep], held[keep], opacity[keep]
+        static = self._variant_row_body[keep] < 0
+        transparent = opacity < OPAQUE_OPACITY_THRESHOLD
+
+        # One batch per held variant shape and render pass.
+        combos, inverse = np.unique(held * 4 + static * 2 + transparent, return_inverse=True)
+        batch_index = {id(b): i for i, b in enumerate(self._shape_instances.values())}
+        ordinals = np.empty(len(combos), dtype=np.int64)
+        materials = np.empty((len(combos), 4), dtype=np.float32)
+        uses_scale = np.empty(len(combos), dtype=bool)
+        for c, combo in enumerate(combos.tolist()):
+            q = combo // 4
+            geo_hash, mesh_name, flags, material, scaled = self._variant_shape_render_geometry(q)
+            batch = self._shape_batch(
+                geo_hash, mesh_name, self._variant_shape_types[q], bool(combo & 2), flags, bool(combo & 1)
+            )
+            ordinals[c] = batch_index.setdefault(id(batch), len(batch_index))
+            materials[c] = np.asarray(material, dtype=np.float32)
+            uses_scale[c] = scaled
+        scales = np.where(
+            uses_scale[inverse][:, None], model.shape_scale.numpy()[rows], np.ones((len(rows), 3), dtype=np.float32)
+        )
+        self._shape_transparent_mask[rows] = transparent
+        instances = {
+            "parents": self._variant_row_body[keep].astype(np.int32),
+            "xforms": model.shape_transform.numpy()[rows],
+            "scales": scales.astype(np.float32),
+            "colors": model.shape_color.numpy()[rows],
+            "opacities": opacity.astype(np.float32),
+            "materials": materials[inverse],
+            "worlds": self._variant_row_world[keep].astype(np.int32),
+            "model_shapes": rows.astype(np.int32),
+        }
+        return instances, ordinals[inverse]
+
+    def _select_shape_instances(self) -> None:
+        """Upload the instances of every batch and rebuild the instance maps.
+
+        Regular shapes keep the instances added at population. Variant rows are grouped by the
+        variant shape they hold on every call, without recompiling geometry. All batches are
+        uploaded together with one transfer per attribute; each batch views its slice of the
+        packed arrays.
+        """
+        variant_instances = self._variant_instances()
+
+        batches = list(self._shape_instances.values())
+        order = np.argsort([batch.static for batch in batches], kind="stable")
+        if variant_instances is not None:
+            instances, ordinals = variant_instances
+            variant_instances = instances, np.argsort(order)[ordinals]
+        batches = [batches[i] for i in order]
+        self._shape_instances = dict(sorted(self._shape_instances.items(), key=lambda item: item[1].static))
+        for batch in batches:
+            if getattr(batch, "_populated", None) is None:
+                # Created for variant rows after population.
+                batch._freeze_populated()
+        if not batches:
+            self.model_shape_color = None
+            self.model_shape_opacity = None
+            self._shape_to_slot = np.full(len(self._shape_to_batch), -1, dtype=np.int32)
+            self._slot_to_shape = np.empty(0, dtype=np.int32)
+            self._slot_to_shape_wp = None
+            return
+        all_instances = {
+            name: np.concatenate([batch._populated[name] for batch in batches]) for name in batches[0]._populated
+        }
+        ordinals = np.repeat(np.arange(len(batches)), [batch._populated_count for batch in batches])
+        if variant_instances is not None:
+            instances, instance_ordinals = variant_instances
+            all_instances = {name: np.concatenate((values, instances[name])) for name, values in all_instances.items()}
+            ordinals = np.concatenate((ordinals, instance_ordinals))
+            order = np.argsort(ordinals, kind="stable")
+            all_instances = {name: values[order] for name, values in all_instances.items()}
+        counts = np.bincount(ordinals, minlength=len(batches))
+        offsets = np.cumsum([0, *counts]).tolist()
+        total_instances = int(offsets[-1])
+
+        def upload(name, dtype):
+            return wp.array(all_instances[name], dtype=dtype, device=self.device)
+
+        empty = {
+            name: wp.empty(0, dtype=dtype, device=self.device)
+            for name, dtype in (("int", int), ("transform", wp.transform), ("vec3", wp.vec3), ("vec4", wp.vec4))
+        }
+        empty["float32"] = wp.empty(0, dtype=wp.float32, device=self.device)
+        packed = {
+            "parents": (upload("parents", int), "int"),
+            "xforms": (upload("xforms", wp.transform), "transform"),
+            "scales": (upload("scales", wp.vec3), "vec3"),
+            "colors": (upload("colors", wp.vec3), "vec3"),
+            "opacities": (upload("opacities", wp.float32), "float32"),
+            "materials": (upload("materials", wp.vec4), "vec4"),
+            "worlds": (upload("worlds", int), "int"),
+            "world_xforms": (wp.zeros(total_instances, dtype=wp.transform, device=self.device), "transform"),
+        }
+        self.model_shape_color = packed["colors"][0] if total_instances else None
+        self.model_shape_opacity = packed["opacities"][0] if total_instances else None
+
+        shape_to_batch = [None] * len(self._shape_to_batch)
+        for b_idx, batch in enumerate(batches):
+            lo, hi = offsets[b_idx], offsets[b_idx + 1]
+            for name, (values, kind) in packed.items():
+                setattr(batch, name, values[lo:hi] if hi > lo else empty[kind])
+            batch.model_shapes = all_instances["model_shapes"][lo:hi]
+            # Variant rows may move between batches or become empty. Consumers
+            # such as selection outlines must follow the displayed instances.
+            for shape in batch.model_shapes:
+                shape_to_batch[shape] = batch
+
+        self._shape_to_batch = shape_to_batch
+
+        slot_to_shape = all_instances["model_shapes"].astype(np.int32)
+        shape_to_slot = np.full(len(self._shape_to_batch), -1, dtype=np.int32)
+        shape_to_slot[slot_to_shape] = np.arange(total_instances, dtype=np.int32)
+        self._shape_to_slot = shape_to_slot
+        self._slot_to_shape = slot_to_shape
+        self._slot_to_shape_wp = (
+            wp.array(slot_to_shape, dtype=wp.int32, device=self.device) if total_instances else None
+        )
+        self._shape_batches_have_transparency = bool(np.any(self._shape_transparent_mask))
 
         # Note: SDF isomesh instances are populated lazily when show_collision is True
         # to avoid GPU memory allocation until actually needed for visualization
+
+    def _isomesh_batch(self, sdf_idx: int, static: bool, flags: int):
+        """The SDF isomesh batch of a texture SDF and whether it carries the shape scale, or ``None``."""
+        isomesh = self._get_sdf_isomesh(sdf_idx)
+        if isomesh is None:
+            return None, False
+        # Create isomesh geometry (always use (1,1,1) for geometry since isomesh is in SDF space)
+        geo_type = newton.GeoType.MESH
+        geo_scale = (1.0, 1.0, 1.0)
+        geo_hash = self._hash_geometry(int(geo_type), geo_scale, 0.0, True, isomesh)
+        # Ensure geometry exists and get mesh path
+        if geo_hash not in self._geometry_cache:
+            mesh_name = self._populate_geometry(int(geo_type), geo_scale, 0.0, True, geo_src=isomesh)
+        else:
+            mesh_name = self._geometry_cache[geo_hash]
+        # Use the geo_hash as the batch key for SDF isomesh instances
+        batch = self._sdf_isomesh_instances.get(geo_hash)
+        if batch is None:
+            shape_name = self._qualify(f"/model/sdf_isomesh/isomesh_{len(self._sdf_isomesh_instances)}")
+            batch = ViewerBase.ShapeInstances(shape_name, static, flags, mesh_name, self.device)
+            batch.geo_type = geo_type
+            self._sdf_isomesh_instances[geo_hash] = batch
+            batch._local_bounds = (isomesh.vertices.min(axis=0), isomesh.vertices.max(axis=0))
+        # Apply shape scale if not baked into SDF
+        scale_baked = (
+            bool(self._texture_sdf_host[sdf_idx]["scale_baked"]) if self._texture_sdf_host is not None else True
+        )
+        return batch, not scale_baked
 
     def _populate_sdf_isomesh_instances(self):
         """Create shape instances for SDF isomeshes (marching cubes visualization).
@@ -2745,93 +3594,89 @@ class ViewerBase(ABC):
         shape_flags = self.model.shape_flags.numpy()
         shape_world = self.model.shape_world.numpy()
         shape_geo_scale = self.model.shape_scale.numpy()
-        tex_sdf_np = self.model._texture_sdf_data.numpy() if self.model._texture_sdf_data is not None else None
+        self._texture_sdf_host = (
+            self.model._texture_sdf_data.numpy() if self.model._texture_sdf_data is not None else None
+        )
         shape_sdf_index = self._shape_sdf_index_host
         shape_count = len(shape_body)
+        variant_row = (
+            self.model._shape_variant_row.numpy() if self.model._has_variant_rows else np.zeros(shape_count, bool)
+        )
 
         for s in range(shape_count):
-            # skip shapes from non-visible worlds
-            if not self._should_render_world(shape_world[s]):
+            # skip shapes from non-visible worlds; variant rows follow their variant shapes
+            if not self._should_render_world(int(shape_world[s])) or variant_row[s]:
                 continue
 
             # Only process collision shapes with texture SDFs
-            is_collision_shape = shape_flags[s] & int(newton.ShapeFlags.COLLIDE_SHAPES)
-            if not is_collision_shape:
+            if not shape_flags[s] & int(newton.ShapeFlags.COLLIDE_SHAPES):
                 continue
-
-            isomesh = self._get_shape_isomesh(s)
-            if isomesh is None:
-                continue
-
             sdf_idx = int(shape_sdf_index[s]) if shape_sdf_index is not None else -1
-            scale_baked = (
-                bool(tex_sdf_np[sdf_idx]["scale_baked"]) if (tex_sdf_np is not None and sdf_idx >= 0) else True
-            )
-
-            # Create isomesh geometry (always use (1,1,1) for geometry since isomesh is in SDF space)
-            geo_type = newton.GeoType.MESH
-            geo_scale = (1.0, 1.0, 1.0)
-            geo_thickness = 0.0
-            geo_is_solid = True
-
-            geo_hash = self._hash_geometry(
-                int(geo_type),
-                geo_scale,
-                geo_thickness,
-                geo_is_solid,
-                isomesh,
-            )
-
-            # Ensure geometry exists and get mesh path
-            if geo_hash not in self._geometry_cache:
-                mesh_name = self._populate_geometry(
-                    int(geo_type),
-                    geo_scale,
-                    geo_thickness,
-                    geo_is_solid,
-                    geo_src=isomesh,
-                )
-            else:
-                mesh_name = self._geometry_cache[geo_hash]
-
-            # Shape options
-            flags = shape_flags[s]
-            parent = shape_body[s]
-            static = parent == -1
-
-            # Use the geo_hash as the batch key for SDF isomesh instances
-            if geo_hash not in self._sdf_isomesh_instances:
-                shape_name = self._qualify(f"/model/sdf_isomesh/isomesh_{len(self._sdf_isomesh_instances)}")
-                batch = ViewerBase.ShapeInstances(shape_name, static, flags, mesh_name, self.device)
-                batch.geo_type = geo_type
-                self._sdf_isomesh_instances[geo_hash] = batch
-            else:
-                batch = self._sdf_isomesh_instances[geo_hash]
-
-            xform = transform_from_array(shape_transform[s])
-            # Apply shape scale if not baked into SDF, otherwise use (1,1,1)
-            if scale_baked:
-                scale = np.array([1.0, 1.0, 1.0])
-            else:
-                scale = np.asarray(shape_geo_scale[s], dtype=np.float32)
-
-            # Use distinct collision color palette (different from visual shapes)
-            color = wp.vec3(self._collision_color_map(s))
-            material = wp.vec4(0.3, 0.0, 0.0, 0.0)  # roughness, metallic, checker, texture_enable
+            batch, uses_scale = self._isomesh_batch(sdf_idx, shape_body[s] == -1, int(shape_flags[s]))
+            if batch is None:
+                continue
 
             batch.add(
-                parent=parent,
-                xform=xform,
-                scale=scale,
-                color=color,
-                material=material,
+                parent=shape_body[s],
+                xform=transform_from_array(shape_transform[s]),
+                scale=np.asarray(shape_geo_scale[s], dtype=np.float32) if uses_scale else np.array([1.0, 1.0, 1.0]),
+                # Use distinct collision color palette (different from visual shapes)
+                color=wp.vec3(self._collision_color_map(s)),
+                material=wp.vec4(0.3, 0.0, 0.0, 0.0),  # roughness, metallic, checker, texture_enable
                 opacity=1.0,
                 shape_index=s,
                 world=shape_world[s],
             )
 
-        # Finalize all SDF isomesh batches
         for batch in self._sdf_isomesh_instances.values():
+            batch._freeze_populated()
+        self._select_isomesh_instances()
+
+    def _select_isomesh_instances(self) -> None:
+        """Set the instances of every SDF isomesh batch: its regular shapes plus the variant rows that
+        hold a colliding variant shape with a texture SDF."""
+        row_instances: dict[int, list[int]] = {}
+        uses_scale: dict[int, bool] = {}
+        if self.model._has_variant_rows:
+            rows = self.model._variant_row_shapes.numpy()
+            held = self.model._shape_variant_shape.numpy()
+            flags = self.model.shape_flags.numpy()
+            sdf_index = self.model._shape_sdf_index.numpy()
+            body = self.model.shape_body.numpy()
+            world = self.model.shape_world.numpy()
+            for s in rows[held[rows] >= 0].tolist():
+                if not self._should_render_world(world[s]) or not flags[s] & int(newton.ShapeFlags.COLLIDE_SHAPES):
+                    continue
+                batch, scaled = self._isomesh_batch(int(sdf_index[s]), body[s] == -1, int(flags[s]))
+                if batch is not None:
+                    row_instances.setdefault(id(batch), []).append(s)
+                    uses_scale[id(batch)] = scaled
+        if row_instances:
+            shape_body = self.model.shape_body.numpy()
+            shape_world = self.model.shape_world.numpy()
+            shape_transform = self.model.shape_transform.numpy()
+            shape_scale = self.model.shape_scale.numpy()
+        for batch in self._sdf_isomesh_instances.values():
+            if getattr(batch, "_populated", None) is None:
+                # Created for variant rows after population.
+                batch._freeze_populated()
+            arrays = dict(batch._populated)
+            shapes = row_instances.get(id(batch))
+            if shapes:
+                shapes = np.asarray(shapes, dtype=np.int32)
+                extra = {
+                    "parents": shape_body[shapes].astype(np.int32),
+                    "xforms": shape_transform[shapes],
+                    "scales": shape_scale[shapes] if uses_scale[id(batch)] else np.ones((len(shapes), 3), np.float32),
+                    "colors": np.asarray([self._collision_color_map(s) for s in shapes.tolist()], dtype=np.float32),
+                    "opacities": np.ones(len(shapes), dtype=np.float32),
+                    "materials": np.tile(np.array([0.3, 0.0, 0.0, 0.0], dtype=np.float32), (len(shapes), 1)),
+                    "worlds": shape_world[shapes].astype(np.int32),
+                    "model_shapes": shapes,
+                }
+                arrays = {name: np.concatenate((values, extra[name])) for name, values in arrays.items()}
+            for name, values in arrays.items():
+                setattr(batch, name, values)
             batch.finalize()
 
     def _log_inertia_boxes(self, state: newton.State):
@@ -2891,6 +3736,7 @@ class ViewerBase(ABC):
         gap_np: np.ndarray,
         type_np: np.ndarray,
         scale_np: np.ndarray,
+        sources: list[Any] | None = None,
     ) -> newton.Mesh | None:
         """Compute the offset isosurface mesh for a collision shape.
 
@@ -2901,6 +3747,7 @@ class ViewerBase(ABC):
             gap_np: Pre-snapshotted ``shape_gap`` host array.
             type_np: Pre-snapshotted ``shape_type`` host array.
             scale_np: Pre-snapshotted ``shape_scale`` host array.
+            sources: Current shape sources; defaults to :attr:`Model.shape_source <newton.Model.shape_source>`.
 
         Returns:
             Mesh for the offset surface, or ``None`` if unavailable.
@@ -2920,7 +3767,7 @@ class ViewerBase(ABC):
 
         geo_type = int(type_np[shape_idx])
         geo_scale = [float(v) for v in scale_np[shape_idx]]
-        geo_src = self.model.shape_source[shape_idx]
+        geo_src = (self.model.shape_source if sources is None else sources)[shape_idx]
 
         # Replicated meshes share the same SDF object via Mesh.__deepcopy__,
         # so keying on id(sdf) deduplicates across worlds.
@@ -2951,29 +3798,34 @@ class ViewerBase(ABC):
             color: RGB colour tuple applied to every vertex.
 
         Returns:
-            ``(E*2, 6)`` float32 array — pairs of ``[px, py, pz, cr, cg, cb]``.
+            ``(E*2, 12)`` float32 positions, colors, and adjacent face normals.
         """
         verts = np.asarray(mesh.vertices, dtype=np.float32).reshape(-1, 3)
         indices = np.asarray(mesh.indices, dtype=np.int32).reshape(-1, 3)
 
-        edge_set: set[tuple[int, int]] = set()
-        for tri in indices:
-            i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
-            edge_set.add((min(i0, i1), max(i0, i1)))
-            edge_set.add((min(i1, i2), max(i1, i2)))
-            edge_set.add((min(i2, i0), max(i2, i0)))
-
-        num_edges = len(edge_set)
-        data = np.empty((num_edges * 2, 6), dtype=np.float32)
-        cr, cg, cb = color
-        idx = 0
-        for a, b in edge_set:
-            pa = verts[a]
-            pb = verts[b]
-            data[idx] = [pa[0], pa[1], pa[2], cr, cg, cb]
-            data[idx + 1] = [pb[0], pb[1], pb[2], cr, cg, cb]
-            idx += 2
-        return data
+        # Offset isosurfaces can duplicate vertices at triangle boundaries.
+        # Weld coincident positions for adjacency without changing the mesh.
+        verts, remap = np.unique(verts, axis=0, return_inverse=True)
+        indices = remap[indices]
+        # Adjacent face normals let the GPU emphasize silhouettes without any
+        # camera-dependent mesh rebuilds or additional device readbacks.
+        edges = np.sort(np.concatenate((indices[:, :2], indices[:, 1:], indices[:, ::2])), axis=1)
+        unique, first, inverse, counts = np.unique(
+            edges, axis=0, return_index=True, return_inverse=True, return_counts=True
+        )
+        last = np.zeros(len(unique), dtype=int)
+        np.maximum.at(last, inverse, np.arange(len(edges)))
+        normals = np.cross(verts[indices[:, 1]] - verts[indices[:, 0]], verts[indices[:, 2]] - verts[indices[:, 0]])
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+        n0 = normals[first % len(indices)]
+        n1 = normals[last % len(indices)]
+        n1[counts == 1] = -n0[counts == 1]
+        data = np.empty((len(unique), 2, 12), dtype=np.float32)
+        data[:, :, :3] = verts[unique]
+        data[:, :, 3:6] = color
+        data[:, :, 6:9] = n0[:, None, :]
+        data[:, :, 9:12] = n1[:, None, :]
+        return data.reshape(-1, 12)
 
     def _populate_sdf_margin_edges(
         self,
@@ -2988,9 +3840,9 @@ class ViewerBase(ABC):
             return
 
         if mode == self.SDFMarginMode.MARGIN:
-            color_rgb = (1.0, 0.9, 0.0)
+            color_rgb = (0.25, 0.85, 1.0)  # cyan margin
         else:
-            color_rgb = (1.0, 0.5, 0.0)
+            color_rgb = (0.72, 0.55, 1.0)  # violet margin + gap; orange remains selection
 
         shape_body = self.model.shape_body.numpy()
         shape_flags = self.model.shape_flags.numpy()
@@ -3002,13 +3854,18 @@ class ViewerBase(ABC):
         scale_np = self.model.shape_scale.numpy()
         shape_count = len(shape_body)
 
+        variant_rows = self.model._shape_variant_row.numpy() if self.model._has_variant_rows else None
+        held = self.model._shape_variant_shape.numpy() if variant_rows is not None else None
+        sources = self.model._shape_current_sources() if variant_rows is not None else None
         for s in range(shape_count):
-            if not self._should_render_world(shape_world[s]):
-                continue
             if not (shape_flags[s] & int(newton.ShapeFlags.COLLIDE_SHAPES)):
                 continue
+            if variant_rows is not None and variant_rows[s] and held[s] < 0:
+                continue
 
-            offset_mesh = self._compute_shape_offset_mesh(s, mode, margin_np, gap_np, type_np, scale_np)
+            offset_mesh = self._compute_shape_offset_mesh(
+                s, mode, margin_np, gap_np, type_np, scale_np, sources=sources
+            )
             if offset_mesh is None:
                 continue
 
@@ -3097,7 +3954,7 @@ class ViewerBase(ABC):
                 world_mat[13] += offsets_np[world_idx][1]
                 world_mat[14] += offsets_np[world_idx][2]
             world_mat = (layer_mat_np @ world_mat.reshape(4, 4, order="F")).ravel(order="F")
-            self.log_wireframe_shape(name, None, world_mat, hidden=False)
+            self.log_wireframe_shape(name, None, world_mat, hidden=not self._should_render_world(world_idx))
 
     def _log_joints(self, state: newton.State):
         """
@@ -3409,6 +4266,115 @@ class ViewerBase(ABC):
                         color=color,
                         opacity=opacity,
                     )
+
+    def _deformable_visual_texture(self, texture):
+        """Decode an immutable path texture once per model layer; image arrays pass through."""
+        if not isinstance(texture, str):
+            return texture
+        if texture not in self._deformable_visual_textures:
+            from .utils import prepare_viewer_texture  # noqa: PLC0415
+
+            self._deformable_visual_textures[texture] = prepare_viewer_texture(texture)
+        return self._deformable_visual_textures[texture]
+
+    def _log_deformable_visual_mesh(self, name, points, indices, **kwargs):
+        """Send evaluated geometry to the selected backend."""
+        self.log_mesh(name, points, indices, **kwargs)
+
+    def _log_deformable_visual_meshes(self, state: newton.State):
+        """Skin and draw the visual meshes embedded in deformables.
+
+        Skinning and normal recomputation run on-device through
+        :meth:`newton.geometry.DeformableVisuals.update`; backends receive the
+        deformed geometry through the visual-mesh hook.
+        Skinned meshes draw in
+        addition to the raw simulation triangles; toggle ``show_triangles`` and
+        ``show_deformable_visual_meshes`` independently from regular visual
+        shapes.
+        """
+        meshes = self.model.deformable_visual_meshes
+        if not meshes:
+            return
+        show = self.show_deformable_visual_meshes and not self._layer_force_hidden()
+        visible = show and any(self._should_render_world(mesh.world) for mesh in meshes)
+        if not self._supports_deformable_visual_meshes:
+            # Rendering backends without skin support reject the option instead of
+            # silently showing nothing; non-rendering backends override this hook.
+            if visible:
+                raise NotImplementedError(
+                    f"{type(self).__name__} does not draw deformable visual meshes yet; set "
+                    "show_deformable_visual_meshes to False to display the simulation geometry."
+                )
+            return
+
+        from .kernels import apply_world_offset_and_layer_transform_normals  # noqa: PLC0415
+
+        visuals = self._deformable_visuals
+        if visible:
+            if visuals is None:
+                visuals = newton.geometry.DeformableVisuals(self.model)
+                self._deformable_visuals = visuals
+            if not self._deformable_visuals_explicit:
+                visuals.update(state)
+            visuals.wait()
+
+        for rm in meshes:
+            name = self._deformable_visual_mesh_names.get(rm.index)
+            if name is None:
+                # The invariant index keeps replicated worlds' duplicate labels distinct, and the
+                # name is fixed at first use so a later label edit does not strand a stale object.
+                # Prefix the component with "mesh" so USD-backed viewers do not receive prim
+                # names that start with a digit.
+                suffix = f"_{_viewer_path_component(rm.label)}" if rm.label else ""
+                name = self._qualify(f"/model/deformable_visual_meshes/mesh_{rm.index}{suffix}")
+                self._deformable_visual_mesh_names[rm.index] = name
+            if not (show and self._should_render_world(rm.world)):
+                # Keep valid geometry registered so visibility can toggle back on.
+                self._log_deformable_visual_mesh(
+                    name,
+                    rm.rest_vertices,
+                    rm.indices,
+                    uvs=rm.uvs,
+                    texture=rm.texture,
+                    hidden=True,
+                    backface_culling=False,
+                )
+                continue
+
+            n = rm.vertex_count
+            scratch = self._deformable_visual_mesh_scratch.get(rm.index)
+            if scratch is None or len(scratch[0]) != n:
+                scratch = (
+                    wp.empty(n, dtype=wp.vec3, device=self.device),
+                    wp.zeros(n, dtype=wp.vec3, device=self.device),
+                )
+                self._deformable_visual_mesh_scratch[rm.index] = scratch
+            points, normals = scratch
+
+            # Without world offsets the kernel receives a null array and skips the add.
+            wp.launch(
+                apply_world_offset_and_layer_transform_normals,
+                dim=n,
+                inputs=[
+                    visuals.get_points(rm),
+                    visuals.get_normals(rm),
+                    self.world_offsets,
+                    rm.world,
+                    self.layer.xform,
+                ],
+                outputs=[points, normals],
+                device=self.device,
+            )
+            self._log_deformable_visual_mesh(
+                name,
+                points,
+                rm.indices,
+                normals=normals,
+                uvs=rm.uvs,
+                texture=rm.texture,
+                hidden=False,
+                backface_culling=False,
+            )
 
     def _log_particles(self, state: newton.State):
         if self.model.particle_count:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
@@ -12,11 +13,26 @@ from enum import IntEnum
 from types import MappingProxyType
 from typing import Any, ClassVar
 
+import numpy as np
 import warp as wp
 
 from ..core.reset import normalize_reset_world_mask
+from ..exceptions import NewtonWarning
 from ..geometry import ParticleFlags
-from ..sim import BodyFlags, CollisionPipeline, Contacts, Control, Model, ModelBuilder, ModelFlags, State, StateFlags
+from ..sim import (
+    BodyFlags,
+    CollisionPipeline,
+    Contacts,
+    Control,
+    Model,
+    ModelBuilder,
+    ModelFlags,
+    ShapeFrictionMode,
+    State,
+    StateFlags,
+)
+from ..sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ..utils.deprecation import external_stacklevel
 
 
 def _set_module_options_if_changed(options: dict[str, Any], module: Any) -> bool:
@@ -25,6 +41,12 @@ def _set_module_options_if_changed(options: dict[str, Any], module: Any) -> bool
         wp.set_module_options(options, module=module)
         return True
     return False
+
+
+@wp.func
+def particle_is_kinematic(flags: wp.int32) -> bool:
+    k = wp.int32(ParticleFlags.ACTIVE) | wp.int32(ParticleFlags.KINEMATIC)
+    return (flags & k) == k
 
 
 @wp.kernel
@@ -38,6 +60,7 @@ def integrate_particles(
     gravity: wp.array[wp.vec3],
     dt: float,
     v_max: float,
+    target_q: wp.array[wp.vec3],
     x_new: wp.array[wp.vec3],
     v_new: wp.array[wp.vec3],
 ):
@@ -46,6 +69,13 @@ def integrate_particles(
 
     if (particle_flags[tid] & ParticleFlags.ACTIVE) == 0:
         x_new[tid] = x0
+        return
+    if particle_flags[tid] & ParticleFlags.KINEMATIC:
+        x1 = x0
+        if target_q:
+            x1 = target_q[tid]
+        x_new[tid] = x1
+        v_new[tid] = (x1 - x0) / dt
         return
 
     v0 = v[tid]
@@ -224,6 +254,41 @@ _CONTACT_FREQUENCIES = frozenset(
 )
 
 
+@wp.func
+def contact_friction_mode(shape_material_friction_mode: wp.array[wp.int32], shape_a: int, shape_b: int) -> int:
+    """Return the :class:`~newton.ShapeFrictionMode` bits of a rigid contact, the union of its shapes' modes."""
+    if not shape_material_friction_mode:
+        return int(ShapeFrictionMode.SLIDING)
+    if shape_a < 0 and shape_b < 0:
+        return int(ShapeFrictionMode.SLIDING)
+    mode = int(0)
+    if shape_a >= 0:
+        mode = shape_material_friction_mode[shape_a]
+    if shape_b >= 0:
+        mode = mode | shape_material_friction_mode[shape_b]
+    return mode
+
+
+def warn_unsupported_friction_modes(model: Model, solver_name: str) -> None:
+    """Warn once when shapes enable torsional or rolling friction, for solvers that apply neither."""
+    if not model.shape_count or model.shape_material_friction_mode is None:
+        return
+    enabled = int(np.bitwise_or.reduce(model.shape_material_friction_mode.numpy()))
+    components = [
+        name
+        for name, bit in (("torsional", FRICTION_TORSIONAL_BIT), ("rolling", FRICTION_ROLLING_BIT))
+        if enabled & bit
+    ]
+    if not components:
+        return
+    warnings.warn(
+        f"{solver_name} does not support {' and '.join(components)} friction; contacts of the shapes that "
+        "enable it use sliding friction only.",
+        NewtonWarning,
+        stacklevel=external_stacklevel(),
+    )
+
+
 def _contact_row_count(frequency: Model.AttributeFrequency, contacts: Contacts) -> int:
     """Return the rows a contact-indexed array needs to follow the layout of ``contacts``."""
     if frequency == Model.AttributeFrequency.CONTACT_RIGID:
@@ -278,6 +343,21 @@ class SolverBase:
 
         CONTACT_F = "contact_f"
         """Spatial contact forces aligned with a :class:`~newton.Contacts` container."""
+
+        SOLVER_RESIDUAL = "solver_residual"
+        """Per-world convergence residual of the most recent step; see :ref:`solver_residual_observable`."""
+
+        TENDON_SEGMENT_TENSION = "tendon_segment_tension"
+        """Total transmitted axial tension [N], including damping; zero under compression."""
+
+        TENDON_SEGMENT_LENGTH = "tendon_segment_length"
+        """Length of the straight segment between its current attachment points [m]."""
+
+        TENDON_SEGMENT_ELONGATION = "tendon_segment_elongation"
+        """Straight segment length minus its current material rest length [m]; negative when slack."""
+
+        TENDON_SEGMENT_ACTIVE = "tendon_segment_active"
+        """Whether the authored segment slot represents a segment on the current route."""
 
         def __init_subclass__(cls, **kwargs: Any) -> None:
             """Reject invalid or conflicting kind declarations when a subclass is defined."""
@@ -377,6 +457,38 @@ class SolverBase:
             dtype=wp.spatial_vector, frequency=Model.AttributeFrequency.CONTACT
         )
         """Contact forces [N, N·m], shape ``(rigid_contact_max + soft_contact_max,)`` of the allocation contacts."""
+
+        tendon_segment_tension: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Total transmitted axial tension [N], including damping; zero under compression. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_length: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Length of the straight segment between its current attachment points [m]. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_elongation: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Straight segment length minus its current material rest length [m]; negative when slack. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_active: wp.array[wp.bool] | None = field(  # noqa: RUF009
+            dtype=wp.bool, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Whether the authored segment slot represents a segment on the current route. Shape ``(tendon_segment_count,)``."""
+
+        solver_residual: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.WORLD
+        )
+        """Per-world convergence residual of the latest step, shape ``(world_count + 1,)``.
+
+        The final entry is global world ``-1``, as in per-world reset masks.
+        A nonnegative, solver-defined measure where smaller is closer to
+        convergence. Each solver documents its definition and units; values are
+        comparable only within one solver configuration. See
+        :ref:`solver_residual_observable`.
+        """
 
         _kinds: frozenset[str] = dataclass_field(default_factory=frozenset, init=False, repr=False)
         _solver: SolverBase | None = dataclass_field(default=None, init=False, repr=False)
@@ -490,10 +602,6 @@ class SolverBase:
                 if declarations[kind][1].frequency in _CONTACT_FREQUENCIES
             }
 
-        def _has_contact_observables(self) -> bool:
-            """Identify containers that request contact-indexed arrays."""
-            return bool(self._contact_fields())
-
         def contacts_for_kind(self, kind: str) -> Contacts | None:
             """Return the contacts the array of ``kind`` was last produced with.
 
@@ -575,7 +683,8 @@ class SolverBase:
     supports_collision_pipeline: bool = False
     """Whether this solver can own a :class:`~newton.CollisionPipeline` and drive detection itself.
 
-    Currently only :class:`~newton.solvers.SolverVBD` opts in; passing
+    Currently only :class:`~newton.solvers.SolverVBD` and
+    :class:`~newton.solvers.SolverKamino` opt in; passing
     ``collision_pipeline`` to any other solver raises ``ValueError`` (drive
     detection externally instead).
     """
@@ -618,14 +727,21 @@ class SolverBase:
         if collision_pipeline is not None and not self.supports_collision_pipeline:
             raise ValueError(
                 f"{type(self).__name__} cannot own a collision pipeline; "
-                "drive detection externally via model.collide()."
+                "drive detection externally via CollisionPipeline.collide()."
             )
         if collision_pipeline is not None and collision_pipeline.model is not model:
             raise ValueError("collision_pipeline and solver must use the same model")
+        pipeline_contacts = None if collision_pipeline is None else collision_pipeline.contacts()
+        if (
+            pipeline_contacts is not None
+            and pipeline_contacts.rigid_contact_body_pair_reduced
+            and not type(self).supports_body_pair_reduced_contacts
+        ):
+            raise ValueError(f"{type(self).__name__} cannot own a pipeline with body-pair contact reduction")
         self.collision_pipeline = collision_pipeline
         """The solver-owned collision pipeline, or ``None`` when detection is driven externally."""
         if collision_pipeline is not None:
-            self._pipeline_contacts = collision_pipeline.contacts()
+            self._pipeline_contacts = pipeline_contacts
         elif not hasattr(self, "_pipeline_contacts"):
             # Preserve contact storage assigned by existing SolverBase subclasses
             # before calling super().__init__().
@@ -642,8 +758,8 @@ class SolverBase:
     def contacts(self) -> Contacts | None:
         """The solver-owned contacts buffer, or ``None`` when no pipeline is owned.
 
-        Unlike :meth:`Model.contacts`, this property does not allocate; it
-        returns the buffer created from the owned pipeline at construction.
+        This property does not allocate; it returns the buffer created from
+        the owned pipeline at construction.
         With a slot set to ``CollisionFrequencyType.NONE`` the user may fill
         this buffer externally, e.g. ``pipeline.collide(state, solver.contacts)``.
         """
@@ -706,7 +822,7 @@ class SolverBase:
             ):
                 raise ValueError(
                     "an active rigid collision_frequency_type requires a solver-owned pipeline; "
-                    "pass collision_pipeline=... at construction or drive model.collide() externally."
+                    "pass collision_pipeline=... at construction or drive CollisionPipeline.collide() externally."
                 )
             if ftype[Slot.RIGID] == Frequency.ITERATIONS and self.collision_pipeline.contact_matching == "disabled":
                 raise ValueError(
@@ -865,7 +981,12 @@ class SolverBase:
             setattr(
                 observables,
                 name,
-                wp.zeros(count, dtype=spec.dtype, device=self.model.device, requires_grad=requires_grad),
+                wp.zeros(
+                    self._observable_shape(kind, count),
+                    dtype=spec.dtype,
+                    device=self.model.device,
+                    requires_grad=requires_grad,
+                ),
             )
         yield observables
 
@@ -929,6 +1050,16 @@ class SolverBase:
                 )
         self._validate_native_contact_export(observables, contacts)
         observables._contact_layouts.update(dict.fromkeys(contact_fields, contacts))
+
+    def _observable_shape(self, kind: str, rows: int) -> tuple[int, ...]:
+        """Return the array shape allocated for observable ``kind``.
+
+        ``rows`` follows the field's declared frequency. Solvers override this
+        hook to add trailing or leading dimensions that depend on their
+        configuration, such as an iteration axis; the default is ``(rows,)``.
+        """
+        del kind
+        return (rows,)
 
     def _validate_native_contact_export(self, observables: SolverBase.Observables, contacts: Contacts) -> None:
         """Check that ``contacts`` can hold the contacts a native backend exports.
@@ -1006,6 +1137,8 @@ class SolverBase:
         state_out: State,
         dt: float,
         angular_damping: float = 0.0,
+        *,
+        body_f: wp.array[wp.spatial_vector] | None = None,
     ) -> None:
         """
         Integrate the rigid bodies of the model.
@@ -1017,6 +1150,10 @@ class SolverBase:
             dt: The time step (typically in seconds).
             angular_damping: The angular damping factor.
                 Defaults to 0.0.
+            body_f: Total body wrenches [N, N·m] to integrate, shape (body_count,).
+                Solvers pass a scratch buffer here when they add internal forces to the
+                external :attr:`State.body_f <newton.State.body_f>` input. Defaults to
+                ``None``, which uses ``state_in.body_f``.
         """
         if model.body_count:
             wp.launch(
@@ -1025,7 +1162,7 @@ class SolverBase:
                 inputs=[
                     state_in.body_q,
                     state_in.body_qd,
-                    state_in.body_f,
+                    state_in.body_f if body_f is None else body_f,
                     model.body_com,
                     model.body_mass,
                     model.body_inertia,
@@ -1047,34 +1184,57 @@ class SolverBase:
         state_in: State,
         state_out: State,
         dt: float,
+        *,
+        control: Control | None = None,
+        particle_f: wp.array[wp.vec3] | None = None,
     ) -> None:
         """
         Integrate the particles of the model.
+
+        Particles flagged :attr:`~newton.ParticleFlags.KINEMATIC` move to
+        :attr:`Control.particle_target_q <newton.Control.particle_target_q>`, or hold
+        their position if no target is given.
 
         Args:
             model: The model to integrate.
             state_in: The input state.
             state_out: The output state.
             dt: The time step (typically in seconds).
+            control: Optional control providing kinematic particle targets.
+            particle_f: Total particle forces [N] to integrate, shape (particle_count,).
+                Solvers pass a scratch buffer here when they add internal forces to the
+                external :attr:`State.particle_f <newton.State.particle_f>` input. Defaults to
+                ``None``, which uses ``state_in.particle_f``.
         """
         if model.particle_count:
+            target_q = None if control is None else control.particle_target_q
             wp.launch(
                 kernel=integrate_particles,
                 dim=model.particle_count,
                 inputs=[
                     state_in.particle_q,
                     state_in.particle_qd,
-                    state_in.particle_f,
+                    state_in.particle_f if particle_f is None else particle_f,
                     model.particle_inv_mass,
                     model.particle_flags,
                     model.particle_world,
                     model.gravity,
                     dt,
                     model.particle_max_velocity,
+                    target_q,
                 ],
                 outputs=[state_out.particle_q, state_out.particle_qd],
                 device=model.device,
             )
+
+    def _raise_if_kinematic_particles(self) -> None:
+        """Raise ``NotImplementedError`` if any active particle sets :attr:`~newton.ParticleFlags.KINEMATIC`."""
+        model = self.model
+        if not model.particle_count or model.particle_flags is None:
+            return
+        kinematic = int(ParticleFlags.ACTIVE | ParticleFlags.KINEMATIC)
+        if ((model.particle_flags.numpy() & kinematic) == kinematic).any():
+            raise NotImplementedError(f"{type(self).__name__} does not support ParticleFlags.KINEMATIC particles.")
 
     def reset(
         self,
@@ -1104,6 +1264,51 @@ class SolverBase:
         """
         self._normalize_reset_world_mask(world_mask)
 
+    supports_body_pair_reduced_contacts: bool = True
+    """Whether this solver accepts the collision pipeline's body-pair-reduced contacts.
+
+    Reduction selects ordinary :class:`newton.Contacts` rows, retaining their
+    shape ids, materials, normal convention, and body-local witnesses. Built-in
+    consumers accept these rows just as they accept mesh/SDF-reduced contacts;
+    the solver does not need a separate reduction implementation. Contact
+    placement and count can affect compliance and friction, as with mesh/SDF
+    reduction. A custom solver with a more restrictive contact contract may
+    explicitly set this capability to ``False``.
+
+    .. experimental::
+    """
+
+    def _require_unreduced_contacts(
+        self,
+        contacts: Contacts | None,
+        *,
+        supports_body_pair_reduced_contacts: bool | None = None,
+        configuration: str | None = None,
+    ) -> None:
+        """Enforce an explicit opt-out from the pipeline's reduced contact rows.
+
+        Args:
+            contacts: Contact buffer the solver will consume.
+            supports_body_pair_reduced_contacts: Per-call capability override.
+                ``None`` uses the solver class declaration.
+            configuration: Optional configuration label included in an error.
+        """
+        if supports_body_pair_reduced_contacts is None:
+            supports_body_pair_reduced_contacts = type(self).supports_body_pair_reduced_contacts
+        if supports_body_pair_reduced_contacts or not isinstance(contacts, Contacts):
+            return
+        if contacts.rigid_contact_body_pair_reduced:
+            subject = type(self).__name__
+            if configuration:
+                raise ValueError(
+                    f"{subject} with {configuration} is not validated for body-pair-reduced contacts; "
+                    f"disable body_pair_reduction or {configuration}"
+                )
+            raise ValueError(
+                f"{subject} is not validated for body-pair-reduced contacts; disable body_pair_reduction "
+                "or use a solver with supports_body_pair_reduced_contacts=True"
+            )
+
     def step(
         self,
         state_in: State,
@@ -1116,6 +1321,14 @@ class SolverBase:
     ) -> None:
         """
         Simulate the model for a given time step using the given control input.
+
+        :attr:`State.body_f <newton.State.body_f>` and
+        :attr:`State.particle_f <newton.State.particle_f>` are external force inputs.
+        Solvers read them from ``state_in`` and never write them in ``state_in`` or
+        ``state_out``; internal forces such as contact, joint, and elastic forces are
+        accumulated in solver-owned scratch buffers. Forces written once before a
+        sequence of substeps therefore act on every substep, and double-buffered states
+        may share the same force arrays.
 
         Args:
             state_in: The input state.
@@ -1160,13 +1373,19 @@ class SolverBase:
         * ``ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES``: Joint armature has changed.
         * ``ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES``: Joint reference poses
           or spring references have changed, including Rod rest rotations in
-          ``Model.joint_target_q``.
+          ``Model.joint_rest_q``.
         * ``ModelFlags.BODY_PROPERTIES``: Rigid-body pose or velocity buffers
           have changed.
         * ``ModelFlags.BODY_INERTIAL_PROPERTIES``: Rigid-body mass or inertia
           tensors have changed.
-        * ``ModelFlags.SHAPE_PROPERTIES``: Shape transforms or geometry have
-          changed.
+        * ``ModelFlags.SHAPE_PROPERTIES``: Shape transforms, scales, or
+          materials have changed.
+        * ``ModelFlags.SHAPE_TYPE_AND_SOURCE``: Shapes changed type or source,
+          for example variant rows that took other variant shapes or were
+          emptied by :meth:`~newton.Model.select_body_variants`. Pass the flags
+          to every solver: some cache data derived from shapes, such as
+          :class:`~newton.solvers.SolverVBD`'s body radii for rigid-soft
+          contact truncation.
         * ``ModelFlags.MODEL_PROPERTIES``: Model global properties (e.g.,
           gravity) have changed.
         * ``ModelFlags.CONSTRAINT_PROPERTIES``: Constraint definitions,
@@ -1175,6 +1394,17 @@ class SolverBase:
           properties have changed.
         * ``ModelFlags.ACTUATOR_PROPERTIES``: Actuator gains, biases, limits,
           or force properties have changed.
+        * ``ModelFlags.PARTICLE_PROPERTIES``: Particle flags, masses, radii, or
+          per-particle solver attributes have changed, for example particles
+          activated or deactivated at runtime. Solvers that read these arrays
+          directly may ignore it; solvers that derive data from them refresh
+          it, on the device where possible, so that this notification can be
+          issued every step and recorded in a CUDA graph.
+
+        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>`
+        returns the flags that cover an edited attribute, and
+        :meth:`is_notify_model_changed_graphable` tells whether a notification
+        can be captured in a CUDA graph.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` or custom ``int``
@@ -1183,17 +1413,71 @@ class SolverBase:
         """
         pass
 
+    def is_notify_model_changed_graphable(self, flags: ModelFlags | int) -> bool:
+        """Check whether :meth:`notify_model_changed` can be captured in a CUDA graph for ``flags``.
+
+        Returns ``True`` when, for this solver as configured and for any model data, handling
+        ``flags`` neither synchronizes with the host nor allocates memory outside Warp's
+        stream-ordered memory pool, which capturing :meth:`step` requires as well. The call can then
+        be captured with :class:`warp.ScopedCapture` and replayed with :func:`warp.capture_launch`,
+        for example in a reset graph after a captured domain randomization. Flags the solver ignores
+        are graphable.
+
+        The answer is conservative: it is ``False`` when handling a flag can break capture under some
+        configurations or model contents, such as models with rod joints or tendons. A replay
+        repeats the captured notification: it reads the model arrays that were current at capture,
+        so edit them in place instead of replacing them. It also skips host-side validation that eager
+        calls perform, so an edit that an eager call would reject, such as resizing a mesh compiled into
+        :class:`~newton.solvers.SolverMuJoCo`, has no effect on replay.
+
+        Example:
+
+            .. code-block:: python
+
+                flags = newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+                if solver.is_notify_model_changed_graphable(flags):
+                    with wp.ScopedCapture() as capture:
+                        randomize_masses(model)  # a kernel writing model.body_mass in place
+                        solver.notify_model_changed(flags)
+                    randomize_graph = capture.graph
+
+        .. experimental::
+
+            Notifications may become capturable whenever :meth:`step` is, which would make this
+            query unnecessary. It may change or be removed without a deprecation period.
+
+        Args:
+            flags: Bit-mask of :class:`~newton.ModelFlags` or custom ``int`` bits to notify.
+
+        Returns:
+            Whether ``notify_model_changed(flags)`` can be captured in a CUDA graph.
+        """
+        return not int(flags) & self._non_graphable_model_flags()
+
+    def _non_graphable_model_flags(self) -> int:
+        """Bit-mask of the flags whose :meth:`notify_model_changed` handling cannot be captured.
+
+        Solvers that override :meth:`notify_model_changed` override this as well; otherwise every
+        flag is reported as not graphable.
+        """
+        if type(self).notify_model_changed is SolverBase.notify_model_changed:
+            return 0
+        return ~0
+
     def update_contacts(self, contacts: Contacts, state: State | None = None) -> None:
-        """Update a legacy Contacts object with forces from the solver state.
+        """Write contact geometry detected by the solver's own collision backend into ``contacts``.
 
-        .. deprecated:: 1.7
-
-            Request :attr:`ObservableKind.CONTACT_F` using :meth:`observables`
-            and pass the resulting container to :meth:`step` instead.
+        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`
+        and :class:`~newton.solvers.SolverKamino`, implement this method. Request
+        :attr:`ObservableKind.CONTACT_F` using :meth:`observables` and pass the resulting
+        container to :meth:`step` to obtain contact forces.
 
         Args:
             contacts: The object to update from the solver state.
             state: Optional simulation state, used by some solvers.
+
+        Raises:
+            NotImplementedError: If the solver has no native contact detection.
         """
         raise NotImplementedError()
 

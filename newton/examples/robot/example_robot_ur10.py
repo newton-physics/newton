@@ -1,17 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Robot UR10
-#
-# Shows how to set up a simulation of a UR10 robot arm
-# from a USD file using newton.ModelBuilder.add_usd() and
-# applies a sinusoidal trajectory to the joint targets.
-#
-# Command: python -m newton.examples robot_ur10 --world-count 16
-#          python -m newton.examples robot_ur10 --solver kamino
-#
-###########################################################################
+"""Example Robot UR10
+
+Shows how to set up a simulation of a UR10 robot arm
+from a USD file using newton.ModelBuilder.add_usd() and
+applies a sinusoidal trajectory to the joint targets.
+
+Success criteria:
+- UR10 robotic arms appear standing on cylinders.
+- They are all moving, performing different motions.
+
+Runs:
+- `python -m newton.examples robot_ur10 --world-count 32`
+  - 32 UR10 robotic arms appear.
+- `python -m newton.examples robot_ur10 --world-count 16`
+  - 16 UR10 robotic arms appear.
+- `python -m newton.examples robot_ur10 --solver kamino`
+"""
 
 import numpy as np
 import warp as wp
@@ -91,14 +97,13 @@ class Example:
             ur10.joint_target_mode[i] = int(JointTargetMode.POSITION)
 
         builder = newton.ModelBuilder()
+        builder.add_ground_plane()
         builder.replicate(ur10, self.world_count, spacing=(2, 2, 0))
 
         # set random joint configurations
         rng = np.random.default_rng(42)
         joint_q = rng.uniform(-wp.pi, wp.pi, builder.joint_dof_count)
         builder.joint_q = joint_q.tolist()
-
-        builder.add_ground_plane()
 
         self.model = builder.finalize()
 
@@ -152,10 +157,10 @@ class Example:
 
         if self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
-                self.model, dynamics_solver="dvi", sparse_dynamics=True, sparse_jacobian=True
+                self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            solver_config.dvi.max_alternating_iterations = 8
-            solver_config.dvi.bilateral_solve_interval = 8
+            solver_config.scc.max_alternating_iterations = 8
+            solver_config.scc.bilateral_solve_interval = 8
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
         else:
             self.solver = newton.solvers.SolverMuJoCo(self.model, disable_contacts=True)
