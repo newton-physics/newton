@@ -58,6 +58,7 @@ Newton Physics
    Kamino <solvers/kamino>
    VBD <solvers/vbd>
    Steel <solvers/steel>
+   Implicit MPM sleeping <solvers/implicit_mpm_sleeping>
 
 .. toctree::
    :maxdepth: 1

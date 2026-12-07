@@ -1,0 +1,75 @@
+.. SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+.. SPDX-License-Identifier: CC-BY-4.0
+
+Implicit MPM sleeping
+=====================
+
+.. experimental::
+
+    Particle sleeping, bounded working sets, and topology caching are
+    opt-in runtime execution controls and may change without prior notice.
+
+:class:`~newton.solvers.SolverImplicitMPM` can omit quiet material from the
+grid while retaining full particle state on the GPU. Configure sleeping before
+capture. The guarded runtime requires CUDA with Warp conditional-body
+allocation support, standard PIC, a bounded rebuildable sparse grid, and
+disabled gradients.
+
+.. code-block:: python
+
+    config = SolverImplicitMPM.Config(
+        grid_type="sparse", max_active_cell_count=16384,
+        reuse_grid_topology=True,
+    )
+    solver = SolverImplicitMPM(model, config)
+    solver.set_particle_sleeping(
+        velocity_threshold=0.01, sleep_time=0.5,
+        collider_lookahead=0.1, stress_filter_time=0.1,
+    )
+
+Motion, applied forces, and swept collider bounds wake nearby patches.
+Changing stress retains activity locally. A stationary support halo covers the
+velocity basis's shared grid nodes. The device array
+:attr:`~newton.solvers.SolverImplicitMPM.particle_activity` reports sleeping,
+support, and awake particles.
+
+Sleeping can suppress creep or alter contact forces. Compare against a fully
+active reference with the same material, geometry, resolution, and timestep.
+
+Bounded working sets and graph replay
+-------------------------------------
+
+After settling and classifying activity, call
+:meth:`~newton.solvers.SolverImplicitMPM.set_particle_working_set` outside
+capture to reserve a fixed-capacity PIC evaluation pool. It compacts awake
+and support particles by original ID. A positive ``page_size`` groups
+consecutive IDs so the page list can stay cached while individual lane
+activity changes. Capacity must include padded lanes and be divisible by
+the page size. Padded pages can cost more to evaluate than dense compaction.
+
+Membership updates and grid topology checks run on the GPU during replay.
+Capacity changes require releasing existing graphs, warming up the new layout,
+and capturing again. The solver preserves particle state on overflow and
+records a sticky fault in :attr:`~newton.solvers.SolverImplicitMPM.step_status`.
+Call :meth:`~newton.solvers.SolverImplicitMPM.check_sparse_grid_rebuild_status`
+before consuming a rollout or clearing its status with an explicit reset.
+The check synchronizes. Increase insufficient capacities before resuming.
+
+These controls are opt-in runtime settings without a USD representation.
+
+Streaming a fixed particle pool
+-------------------------------
+
+For a standalone MPM scene that traverses a large terrain, author only the
+particles in a moving window and its stationary ring.
+:meth:`~newton.solvers.SolverImplicitMPM.set_particle_streaming` configures a
+pool around one anchor body per world. The moving window retains overlapping
+particle state. Slots in the leaving strip are reused on the entering edge
+with fresh material state, so traveling back does not restore old tracks.
+
+Configure streaming outside capture with a non-fixed grid, authored particles,
+and a static surface mesh in world coordinates. Record the
+:class:`~newton.solvers.ParticleStreaming` update and post-step operations
+around the solver step. Check pool status before using the results. Pick the
+ring width and grid capacities for the expected motion and interaction
+distance, then compare forces against a full bed of the same resolution.
