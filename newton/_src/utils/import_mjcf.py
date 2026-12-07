@@ -102,6 +102,20 @@ def _parse_actuator_parameters(value: str) -> vec10:
     return vec10(*values, *([0.0] * (10 - len(values))))
 
 
+# Whitespace as C's isspace() sees it; MuJoCo's XML reader skips only these around numbers.
+_C_WHITESPACE = " \t\n\v\f\r"
+
+
+def _parse_actuator_gain(text: str) -> float:
+    # MuJoCo reads numbers with C's strtod, which also accepts hex floats and nan(...).
+    text = text.strip(_C_WHITESPACE)
+    if text.lstrip("+-")[:2].lower() == "0x":
+        return float.fromhex(text)
+    if re.fullmatch(r"[+-]?nan\([0-9a-z_]*\)", text, re.ASCII | re.IGNORECASE):
+        return float(text.partition("(")[0])
+    return float(text)
+
+
 def _load_mujoco_msh(filename: str) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Read vertices, faces, normals, and UVs from a MuJoCo binary mesh.
 
@@ -772,6 +786,12 @@ def parse_mjcf(
     source = os.fspath(source) if hasattr(source, "__fspath__") else source
 
     root, base_dir = _load_and_expand_mjcf(source, path_resolver)
+    # MuJoCo reads an empty or whitespace-only actuator gain as unset, so the class default applies.
+    for element in root.iter():
+        if element.tag in {"position", "velocity", "intvelocity", "damper"}:
+            for key in ("kp", "kv", "dampratio"):
+                if key in element.attrib and not element.attrib[key].strip(_C_WHITESPACE):
+                    del element.attrib[key]
     dcmotor_parameters = dcmotor.resolve_mjcf_parameters(root)
     mjcf_dirname = base_dir or "."  # Backward compatible fallback for mesh paths
     start_body_count = len(builder.body_mass)
@@ -1471,6 +1491,8 @@ def parse_mjcf(
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
+            if key in ("kp", "kv", "dampratio"):
+                return _parse_actuator_gain(attrib[key])
             return float(attrib[key])
         else:
             return default
