@@ -505,6 +505,9 @@ must consist of unit-length, mutually orthogonal axes. Both families must
 use the same orthonormal frame, so every linear axis must be parallel or
 perpendicular to every angular axis. Either direction along a frame axis
 is allowed. Omitted degrees of freedom are locked.
+Fixed, prismatic, and revolute joints use the same internal layout as D6.
+If an initial pose violates a joint constraint, the shared residuals can
+change its recovery trajectory.
 On models with D6 joints, issue ``ModelFlags.JOINT_PROPERTIES`` notifications
 outside CUDA graph capture so Kamino can validate axis updates.
 

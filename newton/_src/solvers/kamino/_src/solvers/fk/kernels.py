@@ -25,8 +25,6 @@ from ...kinematics.joints import (
     correct_joint_coords_in_place,
     d6_angular_coordinates,
     get_joint_coords_mapping_function,
-    gimbal_transported_axes,
-    universal_intermediary_axes,
 )
 from ...linalg.sparse_matrix import BlockDType
 from .types import FKJointDoFType
@@ -41,7 +39,6 @@ __all__ = [
     "_compute_fk_axis_joint_frames",
     "_compute_fk_joint_frames",
     "_correct_actuator_coords",
-    "_correct_universal_constraint_velocities",
     "_eval_actuator_coords",
     "_eval_body_velocities",
     "_eval_fk_actuated_dofs_or_coords",
@@ -232,8 +229,6 @@ def _fk_passive_universal_axes(
     X_B: wp.mat33f, X_F: wp.mat33f, dof_type: int, act_type: int, d6_axes: wp.array[D6JointAxes], joint: int
 ):
     if act_type == JointActuationType.PASSIVE:
-        if dof_type == FKJointDoFType.UNIVERSAL:
-            return True, wp.vec3f(X_B[:, 0]), wp.vec3f(X_F[:, 1])
         if dof_type == FKJointDoFType.D6:
             axes = d6_axes[joint]
             if axes.angular_count == 2:
@@ -562,26 +557,10 @@ def _joint_transform_to_coords(
     output: wp.array[wp.float32],
 ):
     """Function extracting joint coordinates from the joint transform, and writing them out in an array."""
-    if dof_type == FKJointDoFType.CARTESIAN:
-        wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.CARTESIAN))(pos_rel, q_rel, offset, output)
-    elif dof_type == FKJointDoFType.CYLINDRICAL:
-        wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.CYLINDRICAL))(pos_rel, q_rel, offset, output)
-    elif dof_type == FKJointDoFType.FREE:
+    if dof_type == FKJointDoFType.FREE:
         wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.FREE))(pos_rel, q_rel, offset, output)
-    elif dof_type == FKJointDoFType.PRISMATIC:
-        wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.PRISMATIC))(pos_rel, q_rel, offset, output)
-    elif dof_type == FKJointDoFType.REVOLUTE:
-        wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.REVOLUTE))(pos_rel, q_rel, offset, output)
     elif dof_type == FKJointDoFType.SPHERICAL:
         wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.SPHERICAL))(pos_rel, q_rel, offset, output)
-    elif dof_type == FKJointDoFType.GIMBAL:
-        wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.GIMBAL))(pos_rel, q_rel, offset, output)
-    elif dof_type == FKJointDoFType.GIMBAL_LEFT_HANDED:
-        wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.GIMBAL_LEFT_HANDED))(
-            pos_rel, q_rel, offset, output
-        )
-    elif dof_type == FKJointDoFType.UNIVERSAL:
-        wp.static(_make_typed_joint_transform_to_coords_func(JointDoFType.UNIVERSAL))(pos_rel, q_rel, offset, output)
 
 
 @wp.kernel
@@ -923,46 +902,17 @@ def _eval_target_relative_transformations(
     # In the actuated case, set translation/rotation as per joint generalized coordinates
     if act_type_j != JointActuationType.PASSIVE:
         offset_q_j = actuated_coords_offset[jt_id]
-        if dof_type_j == FKJointDoFType.CARTESIAN:
-            t[0] = actuator_q[offset_q_j]
-            t[1] = actuator_q[offset_q_j + 1]
-            t[2] = actuator_q[offset_q_j + 2]
-        elif dof_type_j == FKJointDoFType.CYLINDRICAL:
-            t[0] = actuator_q[offset_q_j]
-            q = wp.quat_from_axis_angle(X_B[:, 0], actuator_q[offset_q_j + 1])
-        elif dof_type_j == FKJointDoFType.FIXED:
-            pass  # No dofs to apply
-        elif dof_type_j == FKJointDoFType.FREE:
+        if dof_type_j == FKJointDoFType.FREE:
             t[0] = actuator_q[offset_q_j]
             t[1] = actuator_q[offset_q_j + 1]
             t[2] = actuator_q[offset_q_j + 2]
             q_X_B = wp.quat_from_matrix(X_B)
             q_loc = read_quat_from_array(actuator_q, offset_q_j + 3, normalize_quaternions)
             q = q_X_B * q_loc * wp.quat_inverse(q_X_B)
-        elif dof_type_j == FKJointDoFType.PRISMATIC:
-            t[0] = actuator_q[offset_q_j]
-        elif dof_type_j == FKJointDoFType.REVOLUTE:
-            q = wp.quat_from_axis_angle(wp.vec3f(X_B[:, 0]), actuator_q[offset_q_j])
         elif dof_type_j == FKJointDoFType.SPHERICAL:
             q_X_B = wp.quat_from_matrix(X_B)
             q_loc = read_quat_from_array(actuator_q, offset_q_j, normalize_quaternions)
             q = q_X_B * q_loc * wp.quat_inverse(q_X_B)
-        elif dof_type_j == FKJointDoFType.GIMBAL or dof_type_j == FKJointDoFType.GIMBAL_LEFT_HANDED:
-            third_axis_sign = 1.0
-            if dof_type_j == FKJointDoFType.GIMBAL_LEFT_HANDED:
-                third_axis_sign = -1.0
-            axes = X_B @ gimbal_transported_axes(
-                wp.vec3f(actuator_q[offset_q_j], actuator_q[offset_q_j + 1], actuator_q[offset_q_j + 2]),
-                third_axis_sign,
-            )
-            q_0 = wp.quat_from_axis_angle(wp.vec3f(axes[:, 0]), actuator_q[offset_q_j])
-            q_1 = wp.quat_from_axis_angle(wp.vec3f(axes[:, 1]), actuator_q[offset_q_j + 1])
-            q_2 = wp.quat_from_axis_angle(wp.vec3f(axes[:, 2]), actuator_q[offset_q_j + 2])
-            q = q_2 * q_1 * q_0
-        elif dof_type_j == FKJointDoFType.UNIVERSAL:
-            q_x = wp.quat_from_axis_angle(wp.vec3f(X_B[:, 0]), actuator_q[offset_q_j])
-            q_y = wp.quat_from_axis_angle(wp.vec3f(X_B[:, 1]), actuator_q[offset_q_j + 1])
-            q = q_x * q_y
         elif dof_type_j == FKJointDoFType.D6:
             layout = joint_d6_axes[jt_id]
             for i in range(layout.linear_count):
@@ -2181,43 +2131,12 @@ def _eval_target_constraint_velocities(
     offset_u_j = actuated_dofs_offset[jt_id_tot]
     offset_cts_j = ct_full_to_red_map[6 * jt_id_tot]
 
-    if dof_type_j == FKJointDoFType.CARTESIAN:
-        target_cts_u[wd_id, offset_cts_j, batch_id] = actuator_u[batch_id, offset_u_j]
-        target_cts_u[wd_id, offset_cts_j + 1, batch_id] = actuator_u[batch_id, offset_u_j + 1]
-        target_cts_u[wd_id, offset_cts_j + 2, batch_id] = actuator_u[batch_id, offset_u_j + 2]
-    elif dof_type_j == FKJointDoFType.CYLINDRICAL:
-        target_cts_u[wd_id, offset_cts_j, batch_id] = actuator_u[batch_id, offset_u_j]
-        target_cts_u[wd_id, offset_cts_j + 3, batch_id] = actuator_u[batch_id, offset_u_j + 1]
-    elif dof_type_j == FKJointDoFType.FIXED:
-        pass  # No dofs to apply
-    elif dof_type_j == FKJointDoFType.FREE:
+    if dof_type_j == FKJointDoFType.FREE:
         for i in range(6):
             target_cts_u[wd_id, offset_cts_j + i, batch_id] = actuator_u[batch_id, offset_u_j + i]
-    elif dof_type_j == FKJointDoFType.PRISMATIC:
-        target_cts_u[wd_id, offset_cts_j, batch_id] = actuator_u[batch_id, offset_u_j]
-    elif dof_type_j == FKJointDoFType.REVOLUTE:
-        target_cts_u[wd_id, offset_cts_j + 3, batch_id] = actuator_u[batch_id, offset_u_j]
     elif dof_type_j == FKJointDoFType.SPHERICAL:
         for i in range(3):
             target_cts_u[wd_id, offset_cts_j + 3 + i, batch_id] = actuator_u[batch_id, offset_u_j + i]
-    elif dof_type_j == FKJointDoFType.GIMBAL or dof_type_j == FKJointDoFType.GIMBAL_LEFT_HANDED:
-        third_axis_sign = 1.0
-        if dof_type_j == FKJointDoFType.GIMBAL_LEFT_HANDED:
-            third_axis_sign = -1.0
-        axes = gimbal_transported_axes(
-            wp.vec3f(actuator_q[offset_q_j], actuator_q[offset_q_j + 1], actuator_q[offset_q_j + 2]),
-            third_axis_sign,
-        )
-        omega = (
-            wp.vec3f(axes[:, 0]) * actuator_u[batch_id, offset_u_j]
-            + wp.vec3f(axes[:, 1]) * actuator_u[batch_id, offset_u_j + 1]
-            + wp.vec3f(axes[:, 2]) * actuator_u[batch_id, offset_u_j + 2]
-        )
-        for i in range(3):
-            target_cts_u[wd_id, offset_cts_j + 3 + i, batch_id] = omega[i]
-    elif dof_type_j == FKJointDoFType.UNIVERSAL:
-        target_cts_u[wd_id, offset_cts_j + 3, batch_id] = actuator_u[batch_id, offset_u_j]
-        target_cts_u[wd_id, offset_cts_j + 4, batch_id] = actuator_u[batch_id, offset_u_j + 1]
     elif dof_type_j == FKJointDoFType.D6:
         layout = joint_d6_axes[jt_id_tot]
         for i in range(layout.linear_count):
@@ -2233,78 +2152,6 @@ def _eval_target_constraint_velocities(
             target_cts_u[wd_id, offset_cts_j + 3 + i, batch_id] = omega[i]
     else:
         assert False, "Unexpected actuator dof type"  # noqa: B011
-
-
-@wp.kernel
-def _correct_universal_constraint_velocities(
-    # Inputs
-    num_joints: wp.array[wp.int32],
-    joints_offset: wp.array[wp.int32],
-    joint_dof_type: wp.array[wp.int32],
-    joint_act_type: wp.array[wp.int32],
-    joint_bid_B: wp.array[wp.int32],
-    joint_bid_F: wp.array[wp.int32],
-    joint_X_Bj: wp.array[wp.mat33f],
-    joint_X_Fj: wp.array[wp.mat33f],
-    ct_full_to_red_map: wp.array[wp.int32],
-    body_q: wp.array[wp.transformf],
-    world_mask: wp.array[wp.bool],
-    # Outputs
-    target_cts_u: wp.array3d[wp.float32],
-):
-    """
-    A kernel correcting the prescribed target velocities for universal actuators.
-    This is needed because for universal joints, the dof-space velocity is expressed in the frame of the
-    intermediary body, rather than in the frame on the base body.
-
-    Processes a batch of batch_size velocity vectors in parallel.
-
-    Inputs:
-        num_joints: Num joints per world
-        joints_offset: First joint id per world
-        joint_dof_type: Joint dof type (i.e. revolute, spherical, ...)
-        joint_act_type: Joint actuation type (i.e. passive or actuated)
-        joint_bid_B: Joint base body id
-        joint_bid_F: Joint follower body id
-        joint_X_Bj: Joint local frame on base body
-        joint_X_Fj: Joint local frame on follower body
-        ct_full_to_red_map: Map from full to reduced constraint id
-        body_q: Current body poses.
-        world_mask: Per-world boolean flag to perform the computation (False = skip)
-    Outputs:
-        target_cts_u: Corrected target constraint velocities, with shape ``(num_worlds, num_cts_max, batch_size)``
-            (provided uncorrected as input).
-    """
-    # Retrieve the thread indices (= batch index, world index, joint index)
-    batch_id, wd_id, jt_id_loc = wp.tid()
-    if not world_mask[wd_id] or jt_id_loc >= num_joints[wd_id]:
-        return
-
-    # Early return if this is not a universal actuator
-    jt_id_tot = joints_offset[wd_id] + jt_id_loc
-    if joint_act_type[jt_id_tot] == JointActuationType.PASSIVE or joint_dof_type[jt_id_tot] != FKJointDoFType.UNIVERSAL:
-        return
-
-    # Read target angular velocity (currently, in dof space i.e. in the frame of the intermediary body)
-    offset_cts_j = ct_full_to_red_map[6 * jt_id_tot]
-    omega_curr = wp.vec3f(
-        target_cts_u[wd_id, offset_cts_j + 3, batch_id],
-        target_cts_u[wd_id, offset_cts_j + 4, batch_id],
-        0.0,
-    )
-    # Compute relative orientation of joint frame on follower body w.r.t. joint frame on base body
-    bid_B = joint_bid_B[jt_id_tot]
-    bid_F = joint_bid_F[jt_id_tot]
-    q_B = wp.quatf(0.0, 0.0, 0.0, 1.0) if bid_B < 0 else wp.transform_get_rotation(body_q[bid_B])
-    q_F = wp.transform_get_rotation(body_q[bid_F])
-    q_X_B = wp.quat_from_matrix(joint_X_Bj[jt_id_tot])
-    q_X_F = wp.quat_from_matrix(joint_X_Fj[jt_id_tot])
-    q_rel = wp.quat_inverse(q_B * q_X_B) * q_F * q_X_F
-
-    # Project target angular velocity from intermediary body frame back to Base-side joint frame
-    omega = universal_intermediary_axes(q_rel) @ omega_curr
-    for i in range(3):
-        target_cts_u[wd_id, offset_cts_j + 3 + i, batch_id] = omega[i]
 
 
 @wp.kernel

@@ -10,7 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.kamino._src.core.joints import D6JointAxes, JointCorrectionMode
+from newton._src.solvers.kamino._src.core.joints import D6JointAxes, JointCorrectionMode, JointDoFType
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.kinematics.joints import d6_angular_coordinates, write_d6_joint_motion
 from newton._src.solvers.kamino._src.solvers.fk import ForwardKinematicsSolver
@@ -137,10 +137,8 @@ class TestKaminoD6(unittest.TestCase):
 
     def test_axis_validation_on_construction_and_notification(self):
         """Validate D6 axes and report whether axis updates support graph capture."""
-        for angular, edited, error in (
-            ((1, 0, 0), (0, 1, 0), "cylindrical joint"),
-            ((0, 0, 1), (0.6, 0.0, 0.8), "1 linear and 1 angular DoFs.*same orthonormal frame"),
-        ):
+        error = "1 linear and 1 angular DoFs.*same orthonormal frame"
+        for angular in ((1, 0, 0), (0, 0, 1)):
             with self.subTest(angular=angular):
                 builder = newton.ModelBuilder()
                 body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
@@ -156,13 +154,14 @@ class TestKaminoD6(unittest.TestCase):
                 self.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
                 model.joint_X_p.assign(np.array([[0.1, 0, 0, 0, 0, 0, 1]], dtype=np.float32))
                 solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
-                model.joint_axis.assign(np.array([(1, 0, 0), edited], dtype=np.float32))
+                model.joint_axis.assign(np.array([(1, 0, 0), (0, 1, 0)], dtype=np.float32))
+                solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+                model.joint_axis.assign(np.array([(1, 0, 0), (0.6, 0.0, 0.8)], dtype=np.float32))
                 for flag in (newton.ModelFlags.JOINT_PROPERTIES, newton.ModelFlags.JOINT_DOF_PROPERTIES):
                     with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, error):
                         solver.notify_model_changed(flag)
-                if angular == (0, 0, 1):
-                    with self.assertRaisesRegex(ValueError, error):
-                        SolverKamino(model)
+                with self.assertRaisesRegex(ValueError, error):
+                    SolverKamino(model)
 
     def test_failed_joint_reset_preserves_body_origin(self):
         """Preserve the body origin frame when a joint-coordinate reset raises."""
@@ -184,24 +183,34 @@ class TestKaminoD6(unittest.TestCase):
         np.testing.assert_array_equal(state.body_q.numpy(), original_pose)
 
     def test_layouts_project_body_wrench(self):
-        """Project linear and angular axes in all 16 layouts on every backend."""
+        """Project wrenches through every D6 layout and the dedicated builders on all backends."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        layouts = list(itertools.product(range(4), repeat=2))
+        layouts = [(None, linear, angular) for linear, angular in itertools.product(range(4), repeat=2)]
+        layouts.extend(
+            ((newton.JointType.FIXED, 0, 0), (newton.JointType.PRISMATIC, 1, 0), (newton.JointType.REVOLUTE, 0, 1))
+        )
         wrench = np.array((1.0, 2.0, 3.0, -2.0, 1.0, 3.0), dtype=np.float32)
         dt = 0.01
         expected_twists = []
         expected_rates = []
-        for linear_count, angular_count in layouts:
+        for joint_type, linear_count, angular_count in layouts:
             builder.begin_world()
             body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
             linear = _LINEAR[:linear_count]
             angular = _ANGULAR[:angular_count]
-            joint = builder.add_joint_d6(
-                -1,
-                body,
-                linear_axes=[builder.JointDofConfig(axis=axis, armature=0.0) for axis in linear],
-                angular_axes=[builder.JointDofConfig(axis=axis, armature=0.0) for axis in angular],
-            )
+            if joint_type == newton.JointType.FIXED:
+                joint = builder.add_joint_fixed(-1, body)
+            elif joint_type == newton.JointType.PRISMATIC:
+                joint = builder.add_joint_prismatic(-1, body, axis=linear[0], armature=0.0)
+            elif joint_type == newton.JointType.REVOLUTE:
+                joint = builder.add_joint_revolute(-1, body, axis=angular[0], armature=0.0)
+            else:
+                joint = builder.add_joint_d6(
+                    -1,
+                    body,
+                    linear_axes=[builder.JointDofConfig(axis=axis, armature=0.0) for axis in linear],
+                    angular_axes=[builder.JointDofConfig(axis=axis, armature=0.0) for axis in angular],
+                )
             builder.add_articulation([joint])
             builder.end_world()
             linear_rates = linear @ wrench[:3] * dt
@@ -214,6 +223,7 @@ class TestKaminoD6(unittest.TestCase):
         for backend in ("scc", "lox", "padmm"):
             with self.subTest(backend=backend):
                 solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend, use_collision_detector=False))
+                np.testing.assert_array_equal(solver._model_kamino.joints.dof_type.numpy(), JointDoFType.D6)
                 state, result = model.state(), model.state()
                 state.body_f.assign(np.tile(wrench, (len(layouts), 1)))
                 solver.step(state, result, control, contacts=None, dt=dt)
@@ -258,14 +268,20 @@ class TestKaminoD6(unittest.TestCase):
     def test_antiparallel_hinge_axes_recover(self):
         """Reduce a 180-degree swing error with a bounded correction on every backend."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
-        joint = builder.add_joint_d6(
-            -1,
-            body,
-            linear_axes=[builder.JointDofConfig(axis=(1, 0, 0))],
-            angular_axes=[builder.JointDofConfig(axis=(0, 0, 1))],
-        )
-        builder.add_articulation([joint])
+        for mixed in (False, True):
+            builder.begin_world()
+            body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+            if mixed:
+                joint = builder.add_joint_d6(
+                    -1,
+                    body,
+                    linear_axes=[builder.JointDofConfig(axis=(1, 0, 0))],
+                    angular_axes=[builder.JointDofConfig(axis=(0, 0, 1))],
+                )
+            else:
+                joint = builder.add_joint_revolute(-1, body, axis=(0, 0, 1))
+            builder.add_articulation([joint])
+            builder.end_world()
         model = builder.finalize(device=self.device)
         dt = 0.01
         for backend in ("scc", "lox", "padmm"):
@@ -276,13 +292,13 @@ class TestKaminoD6(unittest.TestCase):
                     config.lox.joint_max_correction = 0.05
                 solver = SolverKamino(model, config)
                 state, result = model.state(), model.state()
-                state.body_q.assign(np.array(((0, 0, 0, 1, 0, 0, 0),), dtype=np.float32))
+                state.body_q.assign(np.tile(np.array((0, 0, 0, 1, 0, 0, 0), dtype=np.float32), (2, 1)))
                 solver.step(state, result, model.control(), contacts=None, dt=dt)
-                angular_speed = np.linalg.norm(result.body_qd.numpy()[body, 3:])
-                self.assertLess(angular_speed * dt, np.pi)
-                rotation = wp.quatf(*result.body_q.numpy()[body, 3:])
-                follower_axis = wp.quat_rotate(rotation, wp.vec3f(0, 0, 1))
-                self.assertGreater(follower_axis[2], -0.9999)
+                angular_speed = np.linalg.norm(result.body_qd.numpy()[:, 3:], axis=1)
+                self.assertTrue(np.all(angular_speed * dt < np.pi))
+                for quat in result.body_q.numpy()[:, 3:]:
+                    follower_axis = wp.quat_rotate(wp.quatf(*quat), wp.vec3f(0, 0, 1))
+                    self.assertGreater(follower_axis[2], -0.9999)
 
     def test_d6_closes_a_kinematic_loop(self):
         """Couple two world sliders through a D6 loop and constrain only the locked motion."""

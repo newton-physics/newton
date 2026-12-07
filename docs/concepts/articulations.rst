@@ -557,6 +557,9 @@ can differ. For example, MuJoCo emits scalar hinges for angular axes in tree D6
 joints and can use a ball-like point constraint for a three-angular-axis D6
 loop closure.
 
+Kamino uses a shared internal D6 layout for fixed, prismatic, revolute, and
+D6 joints. Recovery from joint error can differ with the new residuals.
+
 Definition of ``joint_q``
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
