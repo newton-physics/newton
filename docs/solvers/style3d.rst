@@ -214,16 +214,38 @@ The affine matrix :math:`A` is kept close to a proper rotation by the penalty
 
 Here :math:`r` is ``Config.affine_rigidity_ratio``, a dimensionless ratio
 relative to the mean directional inertia. Its default is ``100``; zero
-disables the penalty. :math:`dt` is the solver substep duration in seconds,
+disables the user penalty (the AL term remains active when enabled). :math:`dt`
+is the solver substep duration in seconds,
 the tensors have units of :math:`\mathrm{kg}\,\mathrm{m}^2`, and :math:`k`
 has units of joules.
 Increasing the ratio resists affine deformation more strongly, but does not
-increase contact stiffness or make the constraint exact at finite iterations.
+increase contact stiffness. Finite nonlinear iterations still leave a residual.
 The solve uses a positive-semidefinite normal-space tangent that is exact at
 a rotation and approximate away from SO(3).
 
-``Config.iterations`` controls nonlinear iterations and
-``Config.linear_iterations`` controls the iterations in each PCG solve.
+Augmented Lagrangian
+--------------------
+
+Affine SO(3) rigidity and hard joint rows use augmented-Lagrangian (AL)
+updates by default. Set ``Config.augmented_lagrangian_rho_scale`` to zero to
+disable AL and use the penalty-only path.
+``Config.affine_rigidity_ratio`` and ``Config.joint_stiffness_ratio`` remain the
+only user-facing penalty controls. The solver derives each row's AL metric
+``rho`` from its effective mass and timestep, then scales it by
+``Config.augmented_lagrangian_rho_scale``. The scale defaults to ``1`` and must
+be finite and nonnegative. A zero scale disables both augmented curvature and
+multiplier updates. A positive scale adds augmented curvature even when the
+corresponding stiffness ratio is zero. Each nonlinear iteration updates the
+multiplier with ``lambda <- lambda + rho * C``. The same formulation applies to
+structural point, line, and plane rows and active coordinate limits. Motor
+drives and armature remain independent.
+
+The solver clears multipliers at the start of each timestep. The first
+nonlinear iteration therefore uses the penalty term with zero multipliers;
+each later iteration uses the multiplier updated after the preceding solve.
+There is no separate AL iteration count: ``Config.iterations`` is the total
+number of nonlinear iterations and ``Config.linear_iterations`` controls the
+iterations in each PCG solve.
 Edit ``solver.config`` between steps to change these settings.
 Captured CUDA graphs must be recaptured after configuration changes.
 
