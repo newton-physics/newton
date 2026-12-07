@@ -130,6 +130,9 @@ The protocol currently covers these concepts:
   argument uses :class:`newton.StateFlags`. VBD uses this to realign private
   previous-pose state after proxy synchronization or ADMM iteration restarts.
   MPM uses it to keep collider caches consistent.
+- ``coupling_notify_iteration_restarts()`` tells a solver once after
+  construction whether the coupler may restart a step's solve, so a solver that
+  saves state for a restart can skip the save when none can follow.
 - ``coupling_eval_gravity_acceleration()`` lets a solver report the body and
   particle acceleration that it applies internally for gravity-like forces.
   Proxy and ADMM couplers pass these acceleration arrays explicitly to rewind
@@ -146,6 +149,13 @@ The protocol currently covers these concepts:
 - ``coupling_eval_effective_mass()`` and
   ``coupling_eval_effective_mass_block()`` let a solver provide endpoint
   effective mass instead of using raw model mass and inertia.
+- ``coupling_effective_mass_refresh_flags()`` names the
+  :class:`~newton.ModelFlags` after which a solver's effective masses need
+  refreshing. The default covers body, body inertial, joint DOF, armature and
+  reference-pose updates, and a solver can return a narrower set. Proxy and
+  ADMM couplers evaluate effective masses again after a notification that any
+  entry names. The evaluation runs on the host, so issue those notifications
+  outside graph capture.
 
 Force injection itself is not a hook. Couplers write into public
 ``state.body_f``, ``state.particle_f``, and ``control.joint_f`` buffers, then
@@ -280,16 +290,14 @@ the experimental API.
 Particle-body attachments cover interfaces that cannot be represented by a
 model joint because one endpoint is a particle. The coupler reads the model
 attachment rows described under :ref:`Particle-body attachments` and owns those
-whose body and particle endpoints belong to different entries; rows owned
+with finite stiffness whose body and particle endpoints belong to different entries; rows owned
 entirely by one entry are left to that entry's solver. The coupler logs a warning
-if that solver does not support attachments or if an endpoint is owned by no
-entry. Rows authored under the legacy ``coupling:body_particle_attachment``
+for finite attachments if that solver does not support attachments or if an endpoint is owned by no
+entry. Hard attachments require model-owned rows with both endpoints in one VBD entry;
+other arrangements raise an error. Rows authored under the legacy ``coupling:body_particle_attachment``
 custom frequency are also consumed by ADMM, so importers that write those
 attributes keep working; these legacy rows remain invisible to
 :class:`~newton.solvers.SolverVBD`.
-``SolverCoupledADMM.add_body_particle_attachment()`` is deprecated in favor of
-:meth:`newton.ModelBuilder.add_attachment_particle_body`, but keeps writing the
-legacy custom-row layout until it is removed.
 
 Contact coupling is enabled by adding one or more ``ContactPair`` values to
 ``SolverCoupledADMM.Config.contact_pairs``. A contact pair names two entries.
@@ -383,7 +391,11 @@ Implicit MPM supports proxy body and proxy particle rewind/harvest hooks.
 Transfer-active proxy particles can participate in P2G/G2P momentum transfer
 while being excluded from material volume, stress, strain, and constitutive
 updates. Deformable collider particles registered through collider-particle ids
-use collider impulse collection rather than material transfer.
+use collider impulse collection rather than material transfer. MPM integrates the
+velocity of proxy bodies with a finite collider mass across its substeps, applying
+gravity and the response to its own contact impulses, and the harvested wrench sums
+the impulses of every substep. Deformable collider particles still report only the
+impulses of the last substep.
 
 XPBD understands proxy particles and proxy bodies in particle contact kernels.
 Owned particles may collide with destination proxy particles, but proxy-proxy,
@@ -395,6 +407,34 @@ MuJoCo provides GPU effective-mass hooks from MuJoCo Warp data so proxy virtual
 inertia and ADMM endpoint weights can use articulated mass estimates rather than
 raw body mass.
 
+:class:`~newton.solvers.SolverSteel` can own rigid bodies and articulations as a
+proxy source or an ADMM entry. It consumes coupling forces through
+``state.body_f`` and reports articulated effective mass as the inverse of the
+axis mean of the endpoint mobility ``J H^-1 J^T``, where ``H`` is the tree-only
+joint-space mass matrix with armature at ``model.joint_q``; kinematic DOFs take
+the large armature that Steel's solve gives them. The endpoint is a body-frame
+offset from the body COM. The effective mass is evaluated on the host, so query
+it outside graph capture. Steel names body, body inertial, joint and joint DOF
+notifications in ``coupling_effective_mass_refresh_flags()``, so in a proxy or
+ADMM coupler with a Steel entry issue those outside graph capture too. When the
+coupler runs more than one iteration, Steel's next step after a coupler state
+write saves the friction-patch history; after an iteration restart, it restores
+the saved copy instead, so repeated solves of one step start from the same
+history. Both run inside the step, so a graph captured from the coupled step
+records them; a reset cancels both. Owning particles raises
+:class:`NotImplementedError` when the coupled solver is constructed. Sleeping,
+contact warm starting, contact compliance, contact torsion and
+``deterministic=wp.DeterministicMode.RUN_TO_RUN`` raise it there too, and so
+does ``update_mass_matrix_interval`` above 1 when the coupler runs more than
+one iteration; a standalone Steel on a ``ModelView`` keeps these options. The
+coupler routes contacts and sums coupling forces with atomics, so the contact
+order that run-to-run mode relies on is not fixed inside it. Acting as a proxy
+destination raises :class:`NotImplementedError` on the first coupled step.
+Coupled use is validated with ``solve_mode="serial"`` and the
+``"immediate"`` articulated contact response. Set ``model.rigid_contact_max`` to the capacity of
+the coupled contact buffer before constructing the coupled solver, because Steel
+sizes its contact scratch from the model.
+
 Current Limitations
 -------------------
 
@@ -402,7 +442,10 @@ The coupled-solver framework is useful today, but it is still experimental:
 
 - Proxy stability is tuning-sensitive. Virtual inertia scale, contact
   stiffness, solver iterations, and lagged versus staggered scheduling strongly
-  affect damping and convergence.
+  affect damping and convergence. A sub-stepped MPM destination with dynamic proxy
+  bodies resolves contact within the step and needs ``iterations=2`` or more to
+  avoid lagged oscillation; staggered proxies also need under-relaxed feedback,
+  such as ``proxy_relaxation_mode="aitken"``, for their iterations to converge.
 - Generic momentum harvesting is only a fallback. Solver-private contact modes
   should expose custom harvest hooks where possible.
 - ADMM contact detection is internal and does not consume arbitrary caller

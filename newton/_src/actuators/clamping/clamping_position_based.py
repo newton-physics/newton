@@ -87,7 +87,7 @@ class ClampingPositionBased(ClampingBase):
 
     Provides position-dependent effort limits interpolated from a
     lookup table to model actuators whose maximum output effort varies
-    with joint position.
+    with actuator position.
 
     The lookup table can be provided either as a file path
     (``lookup_table_path``) or as direct value lists
@@ -101,7 +101,7 @@ class ClampingPositionBased(ClampingBase):
     - Inputs at or above ``lookup_positions[-1]`` clamp to ``lookup_efforts[-1]``.
     - For rotational actuators, positions do not wrap periodically.
 
-    The lookup table is a shared parameter: all DOFs within one
+    The lookup table is a shared parameter: all actuators within one
     :class:`~newton.actuators.Actuator` group share the same table.
     """
 
@@ -165,7 +165,7 @@ class ClampingPositionBased(ClampingBase):
                 text file with two columns (position, effort).  Lines
                 starting with ``#`` are comments.  The file is read
                 in :meth:`finalize`.
-            lookup_positions: Sorted joint positions [rad or m] for the
+            lookup_positions: Sorted actuator positions [rad or m] for the
                 effort lookup table.  Shape ``(K,)``.
             lookup_efforts: Max output efforts [N·m or N] corresponding
                 to *lookup_positions*.  Shape ``(K,)``.
@@ -222,7 +222,7 @@ class ClampingPositionBased(ClampingBase):
 
         Args:
             device: Warp device to use.
-            num_actuators: Number of actuators (DOFs).
+            num_actuators: Number of actuators.
         """
         if self._lookup_table_path is not None:
             positions, efforts = self._read_lookup_table(self._lookup_table_path)
