@@ -132,7 +132,8 @@ Standard observables
      - Incoming parent-joint wrenches on rigid bodies
      - :class:`~newton.solvers.SolverMuJoCo`,
        :class:`~newton.solvers.SolverFeatherstone`,
-       :class:`~newton.solvers.SolverSteel`, and
+       :class:`~newton.solvers.SolverSteel`,
+       :class:`~newton.solvers.SolverKamino` (PADMM and SCC), and
        :class:`~newton.solvers.SolverXPBD`
    * - ``CONTACT_F`` / ``observables.contact_f``
      - Contact spatial forces in the row layout of the step's contacts
@@ -175,6 +176,14 @@ report zero. Contacts of sleeping islands whose rows are skipped report the forc
 previous solver step on the same contacts buffer, when every step requests ``CONTACT_F``
 and each collision pass matches to the preceding step's recorded contact set; otherwise they
 report zero until their island wakes. See :ref:`steel_sleep_observable`.
+
+With Kamino PADMM and SCC, ``BODY_PARENT_F``
+sums each joint's actuation, constraint, friction, and limit contributions on
+its follower, excluding reactions from joints where that body is the parent.
+The wrench is expressed in world coordinates about the follower's center of mass
+at the dynamics evaluation (the input pose for Euler, the midpoint for Moreau--Jean).
+Free joints contribute zero. LOX does not support this observable yet; its
+eliminated welded-body constraints require additional reaction recovery.
 
 Kamino exports contact points in the step's input body frames and world-frame
 wrenches about the input centers of mass.

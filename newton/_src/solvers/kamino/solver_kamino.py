@@ -185,6 +185,12 @@ class SolverKamino(SolverBase, CouplingInterface):
     reaches the target pose within the step. Bodies welded to a kinematic body move
     rigidly with it.
 
+    PADMM and SCC expose ``BODY_PARENT_F`` on request: the sum of incoming joint
+    actuation, constraint, friction, and limit wrenches, in world coordinates about
+    each follower's center of mass at the dynamics evaluation. Free joints contribute
+    zero. LOX does not yet provide this observable, including reactions of welded
+    bodies eliminated from its solve.
+
     Example
     -------
 
@@ -202,6 +208,7 @@ class SolverKamino(SolverBase, CouplingInterface):
     SUPPORTED_OBSERVABLES = frozenset(
         {
             SolverBase.ObservableKind.BODY_QDD,
+            SolverBase.ObservableKind.BODY_PARENT_F,
             SolverBase.ObservableKind.CONTACT_F,
             SolverBase.ObservableKind.SOLVER_RESIDUAL,
         }
@@ -1030,10 +1037,13 @@ class SolverKamino(SolverBase, CouplingInterface):
     def supported_observables(self) -> frozenset[str]:
         """Return the observables available for this configuration.
 
+        ``BODY_PARENT_F`` is available with PADMM and SCC.
         ``SOLVER_RESIDUAL`` requires adaptive iterations; LOX with
         ``fixed_iterations=True`` skips its convergence check and does not support it.
         """
         kinds = super().supported_observables
+        if self._config.dynamics_solver == "lox":
+            kinds = kinds - {SolverBase.ObservableKind.BODY_PARENT_F}
         if self._config.dynamics_solver == "lox" and self._config.lox.fixed_iterations:
             return kinds - {SolverBase.ObservableKind.SOLVER_RESIDUAL}
         return kinds
@@ -1360,6 +1370,9 @@ class SolverKamino(SolverBase, CouplingInterface):
             detector=self._detector,
             dt=dt,
         )
+
+        if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F):
+            self._solver_kamino.write_parent_wrenches(observables.body_parent_f)
 
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
             self._solver_kamino.solver_fd.write_world_residual(observables.solver_residual)

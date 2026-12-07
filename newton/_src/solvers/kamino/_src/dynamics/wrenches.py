@@ -10,7 +10,7 @@ from __future__ import annotations
 import warp as wp
 
 from ..core.data import DataKamino
-from ..core.joints import DofActuationPath, clamp_joint_effort_wp
+from ..core.joints import DofActuationPath, JointDoFType, clamp_joint_effort_wp
 from ..core.model import ModelKamino
 from ..core.types import mat63f, vec6f
 from ..geometry.contacts import ContactsKamino
@@ -37,6 +37,101 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 ###
 # Kernels
 ###
+
+
+@wp.kernel
+def _accumulate_joint_parent_wrenches(
+    joint_world: wp.array[wp.int32],
+    joint_base: wp.array[wp.int32],
+    joint_follower: wp.array[wp.int32],
+    joint_type: wp.array[wp.int32],
+    bodies_offset: wp.array[wp.int32],
+    world_rows_offset: wp.array[wp.int32],
+    joint_rows_offset: wp.array[wp.int32],
+    joint_total_rows_offset: wp.array[wp.int32],
+    dynamic_count: wp.array[wp.int32],
+    kinematic_count: wp.array[wp.int32],
+    friction_count: wp.array[wp.int32],
+    sparse_offsets: wp.array[wp.int32],
+    jacobian: wp.array2d[wp.float32],
+    values: wp.array[wp.float32],
+    impulse_offsets: wp.array[wp.int32],
+    inv_dt: wp.array[wp.float32],
+    actuation_paths: wp.array[wp.int32],
+    effort_limits: wp.array[wp.float32],
+    group: wp.int32,
+    body_parent_f: wp.array[wp.spatial_vectorf],
+):
+    """Accumulate follower blocks: groups 0-3 are dynamics, kinematics, friction, effort; -1 is actuation."""
+    joint = wp.tid()
+    if joint_type[joint] == JointDoFType.FREE:
+        return
+    world = joint_world[joint]
+    follower = joint_follower[joint]
+    start = joint_rows_offset[joint]
+    count = joint_rows_offset[joint + 1] - start
+    row = joint_total_rows_offset[joint] - world_rows_offset[world]
+    stride = 6 * (bodies_offset[world + 1] - bodies_offset[world])
+    first = row * stride + 6 * (follower - bodies_offset[world])
+    matrix = world
+    if sparse_offsets:
+        preceding = int(0)
+        if group > 0:
+            preceding += dynamic_count[joint]
+        if group > 1:
+            preceding += kinematic_count[joint]
+        if group > 2:
+            preceding += friction_count[joint]
+        first = 6 * (sparse_offsets[joint] + preceding * (1 + int(joint_base[joint] >= 0)))
+        stride = 6
+        matrix = 0
+    value_start = start
+    scale = wp.float32(1.0)
+    if impulse_offsets:
+        value_start = impulse_offsets[world] + row
+        scale = inv_dt[world]
+    wrench = wp.spatial_vectorf(0.0)
+    for local in range(count):
+        value = values[value_start + local] * scale
+        if group < 0:
+            if actuation_paths[start + local] != DofActuationPath.BODY_WRENCHES:
+                continue
+            value = clamp_joint_effort_wp(value, effort_limits[start + local])
+        for axis in range(6):
+            wrench[axis] += jacobian[matrix, first + local * stride + axis] * value
+    wp.atomic_add(body_parent_f, follower, wrench)
+
+
+@wp.kernel
+def _accumulate_limit_parent_wrenches(
+    active_limits: wp.array[wp.int32],
+    limit_world: wp.array[wp.int32],
+    limit_local: wp.array[wp.int32],
+    limit_bodies: wp.array[wp.vec2i],
+    limit_reaction: wp.array[wp.float32],
+    bodies_offset: wp.array[wp.int32],
+    limit_rows_offset: wp.array[wp.int32],
+    sparse_offsets: wp.array[wp.int32],
+    jacobian: wp.array2d[wp.float32],
+    body_parent_f: wp.array[wp.spatial_vectorf],
+):
+    """Accumulate active joint limits at the follower body's dynamics-evaluation center of mass."""
+    limit = wp.tid()
+    if limit >= active_limits[0]:
+        return
+    world = limit_world[limit]
+    follower = limit_bodies[limit][1]
+    stride = 6 * (bodies_offset[world + 1] - bodies_offset[world])
+    first = (limit_rows_offset[world] + limit_local[limit]) * stride
+    first += 6 * (follower - bodies_offset[world])
+    matrix = world
+    if sparse_offsets:
+        first = 6 * sparse_offsets[limit]
+        matrix = 0
+    wrench = wp.spatial_vectorf(0.0)
+    for axis in range(6):
+        wrench[axis] = jacobian[matrix, first + axis] * limit_reaction[limit]
+    wp.atomic_add(body_parent_f, follower, wrench)
 
 
 @wp.kernel

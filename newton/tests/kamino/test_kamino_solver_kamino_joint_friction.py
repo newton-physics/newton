@@ -119,9 +119,17 @@ def _rollout(
     if joint_force is not None:
         control = model.control() if control is None else control
         control.joint_f.assign([joint_force])
+    observables = solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
     trajectory = wp.empty((steps, model.joint_count), dtype=wp.vec3, device=model.device)
     for step in range(steps):
-        solver.step(state_in, state_out, control=control, contacts=None, dt=dt)
+        solver.step(
+            state_in,
+            state_out,
+            control=control,
+            contacts=None,
+            dt=dt,
+            observables=observables if step == steps - 1 else None,
+        )
         state_in, state_out = state_out, state_in
         wp.launch(
             _record_joint_friction,
@@ -130,6 +138,13 @@ def _rollout(
             outputs=[trajectory],
             device=model.device,
         )
+    acceleration = (state_in.body_qd.numpy()[:, 4] - state_out.body_qd.numpy()[:, 4]) / dt
+    np.testing.assert_allclose(
+        observables.body_parent_f.numpy()[:, 4],
+        _BODY_PRINCIPAL_INERTIA * acceleration,
+        atol=5.0e-4,
+        rtol=2.0e-3,
+    )
     values = trajectory.numpy()
     return state_in, values[:, :, 0], values[:, :, 1], values[:, :, 2]
 
