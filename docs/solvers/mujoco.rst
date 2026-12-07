@@ -574,12 +574,17 @@ overrides are honored, including zero; see
 
 For Euler, implicit, and implicitfast, this mapping gives the implicit normal
 spring-damper law while the requested impedance lies within MuJoCo's limits.
-The lower limit adds artificial inertia at small contact stiffnesses or timesteps.
-For a flat patch with identical contact Jacobians, its upper bound is about
-``0.0001 * N`` times the body mass for ``N`` contacts. This error does not vanish
-with smaller timesteps. Above the upper limit, Euler, implicit, and implicitfast
-can over-correct; discrete integration caps stiffness and gives a softer response.
-Discrete integration retains the lower-limit error; articulated systems with
+At the upper impedance bound, the adapter caps the reference gains to avoid
+excessive correction. This softens unresolved contacts and can increase their
+equilibrium penetration; discrete integration already limits its constraint
+regularization.
+
+The lower bound adds artificial inertia at small contact stiffnesses or timesteps.
+For a flat patch with identical contact Jacobians, the limiting added inertia is
+about ``0.0001 * N`` times the body mass for ``N`` contacts. An undamped patch with
+8,192 contacts at this bound can produce only about 55% of the expected initial
+force, even though it balances a static load correctly. Smaller timesteps do not
+remove this error. Discrete integration retains it; articulated systems with
 joint damping also depend on MuJoCo's effective-mass scaling. Exact continuum
 convergence is not guaranteed.
 
@@ -681,8 +686,8 @@ denominator, ``solreffriction`` remains unset and MuJoCo inherits the normal
 ``solref``. The mapping is independent of the shape's ``solref_mode`` above,
 which only governs the normal-direction ``solref``, except for the
 :ref:`hydroelastic patch response <mujoco-hydroelastic-patch-response>`. Its
-pressure contacts use a direct-format friction reference with damping rate
-``1 / dt`` for any positive ``kf``; the ``refsafe`` bound above does not apply.
+pressure contacts use a direct-format friction reference tied to the normal
+response as described there; the ``refsafe`` bound above does not apply.
 
 The slope is calibrated for the sliding friction rows. With ``condim > 3``, the
 torsional and rolling rows share the same per-contact ``solreffriction`` and

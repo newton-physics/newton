@@ -546,6 +546,9 @@ def _hydroelastic_solref(stiffness: float, damping: float, invweight: float, tim
         # Reciprocal form avoids inf / inf for very stiff contacts.
         imp = wp.clamp(1.0 / (1.0 + 1.0 / wp.max(scaled_weight, FLOAT64_EPS)), MJ_MINIMP, MJ_MAXIMP)
     factor = invweight * (1.0 - imp)
+    if not is_discrete:
+        # Do not amplify the reference acceleration at the upper impedance bound.
+        factor = wp.min(factor, imp / (timestep * damping))
     return wp.vec2(-stiffness * factor, -damping * factor), vec5(imp, imp, 0.001, 1.0, 0.5)
 
 

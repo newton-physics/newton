@@ -15403,6 +15403,21 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             solver.step(state, output, None, contacts, 1.0e-7)
             np.testing.assert_allclose(output.body_qd.numpy()[:, 0], 5.0e-4, rtol=2.0e-4, atol=1.0e-7)
 
+            # Upper impedance clamping must not amplify the implicit response.
+            contacts.rigid_contact_stiffness.assign(1.0e8 * contacts.rigid_contact_stiffness.numpy())
+            state.body_f.zero_()
+            for tau, velocity in ((0.0, 0.0), (0.02, -0.1)):
+                contacts.rigid_contact_damping.assign(tau * contacts.rigid_contact_stiffness.numpy())
+                contacts.contact_generation.fill_(6 + int(tau > 0.0))
+                initial_velocity.fill(0.0)
+                initial_velocity[2::6] = velocity
+                state.joint_qd.assign(initial_velocity)
+                speed = (velocity + 0.01 * 1.0e12 * 0.005) / (1.0 + 0.01 * tau * 1.0e12 + 0.01**2 * 1.0e12)
+                for response in (solver, discrete):
+                    response.mjw_data.qacc_warmstart.zero_()
+                    response.step(state, output, None, contacts, 0.01)
+                    np.testing.assert_allclose(output.body_qd.numpy()[:, 2], speed, rtol=2.0e-4)
+
     def _simulate_sphere_contact(
         self,
         *,
