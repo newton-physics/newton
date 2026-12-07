@@ -1124,6 +1124,51 @@ def _scatter_rows(
 
 
 @wp.kernel
+def copy_step_state_kernel(
+    # Inputs:
+    src_q_i: wp.array[wp.transformf],
+    src_u_i: wp.array[wp.spatial_vectorf],
+    src_w_i: wp.array[wp.spatial_vectorf],
+    src_w_e_i: wp.array[wp.spatial_vectorf],
+    src_q_j: wp.array[wp.float32],
+    src_q_j_p: wp.array[wp.float32],
+    src_dq_j: wp.array[wp.float32],
+    src_lambda_kin_j: wp.array[wp.float32],
+    # Outputs:
+    dst_q_i: wp.array[wp.transformf],
+    dst_u_i: wp.array[wp.spatial_vectorf],
+    dst_w_i: wp.array[wp.spatial_vectorf],
+    dst_w_e_i: wp.array[wp.spatial_vectorf],
+    dst_q_j: wp.array[wp.float32],
+    dst_q_j_p: wp.array[wp.float32],
+    dst_dq_j: wp.array[wp.float32],
+    dst_lambda_kin_j: wp.array[wp.float32],
+):
+    """Copies the state arrays of a step in one launch (one operation instead of one copy per array).
+
+    The external wrenches ``w_e_i`` are only copied when given (they are a step input, never an output).
+    """
+    i = wp.tid()
+    if i < src_q_i.shape[0]:
+        dst_q_i[i] = src_q_i[i]
+    if i < src_u_i.shape[0]:
+        dst_u_i[i] = src_u_i[i]
+    if i < src_w_i.shape[0]:
+        dst_w_i[i] = src_w_i[i]
+    if src_w_e_i:
+        if i < src_w_e_i.shape[0]:
+            dst_w_e_i[i] = src_w_e_i[i]
+    if i < src_q_j.shape[0]:
+        dst_q_j[i] = src_q_j[i]
+    if i < src_q_j_p.shape[0]:
+        dst_q_j_p[i] = src_q_j_p[i]
+    if i < src_dq_j.shape[0]:
+        dst_dq_j[i] = src_dq_j[i]
+    if i < src_lambda_kin_j.shape[0]:
+        dst_lambda_kin_j[i] = src_lambda_kin_j[i]
+
+
+@wp.kernel
 def _gather_joint_multipliers_kernel(
     joint_dofs_offset: wp.array[wp.int32],
     num_dynamic_cts: wp.array[wp.int32],
