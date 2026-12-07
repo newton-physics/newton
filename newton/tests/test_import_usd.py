@@ -1843,7 +1843,7 @@ def Xform "Articulation" (
         self.assertEqual(int(model.mujoco.solreflimit_mode.numpy()[dof]), SOLREF_MODE_MJCF_DEFAULT)
 
     @requires("pxr.Usd")
-    def test_physics_scene_declaration_keeps_solver_update_flags(self):
+    def test_physics_scene_declaration_keeps_solver_notify_flags(self):
         """Merge a PhysicsScene declaration of a solver attribute with its registration, in either order."""
         from pxr import Usd
 
@@ -1886,7 +1886,7 @@ def Xform "Body" (
                     SolverMuJoCo.register_custom_attributes(builder)
                 model = builder.finalize(device="cpu")
                 self.assertEqual(
-                    model.get_attribute_update_flags("mujoco:gravcomp"), newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+                    model.get_attribute_notify_flags("mujoco:gravcomp"), newton.ModelFlags.BODY_INERTIAL_PROPERTIES
                 )
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
@@ -12841,20 +12841,32 @@ class TestImportUsdMimicJoint(unittest.TestCase):
         )
         follower_prim.CreateAttribute("physxMimicJoint:rotZ:gearing", Sdf.ValueTypeNames.Float).Set(-2.0)
 
-        builder = newton.ModelBuilder()
-        builder.add_usd(stage)
+        # Reuse the stage to cover default values and each combination of coordinate units.
+        for follower_type, leader_type, offset, expected_offset, expected_gearing in (
+            ("PhysicsRevoluteJoint", "PhysicsRevoluteJoint", None, 0.0, 2.0),
+            ("PhysicsRevoluteJoint", "PhysicsRevoluteJoint", 10.0, -math.radians(10.0), 2.0),
+            ("PhysicsPrismaticJoint", "PhysicsPrismaticJoint", 10.0, -10.0, 2.0),
+            ("PhysicsRevoluteJoint", "PhysicsPrismaticJoint", 10.0, -math.radians(10.0), math.radians(2.0)),
+            ("PhysicsPrismaticJoint", "PhysicsRevoluteJoint", 10.0, -10.0, math.degrees(2.0)),
+        ):
+            with self.subTest(follower=follower_type, leader=leader_type, offset=offset):
+                follower_prim.SetTypeName(follower_type)
+                leader.GetPrim().SetTypeName(leader_type)
+                if offset is not None:
+                    follower_prim.CreateAttribute("physxMimicJoint:rotZ:offset", Sdf.ValueTypeNames.Float).Set(offset)
 
-        model = builder.finalize()
+                builder = newton.ModelBuilder()
+                builder.add_usd(stage)
+                model = builder.finalize()
 
-        follower_idx = model.joint_label.index("/Root/Robot/Joints/follower")
-        leader_idx = model.joint_label.index("/Root/Robot/Joints/leader")
+                follower_idx = model.joint_label.index("/Root/Robot/Joints/follower")
+                leader_idx = model.joint_label.index("/Root/Robot/Joints/leader")
 
-        self.assertEqual(model.joint_mimic_joint.numpy()[follower_idx], leader_idx)
-        # PhysX: jointPos + gearing * refPos + offset = 0
-        # Newton: follower = offset + multiplier * reference
-        # So coef1 = -gearing = -(-2.0) = 2.0, coef0 = -offset = 0.0
-        self.assertAlmostEqual(model.joint_mimic_coeffs.numpy()[follower_idx, 0], 0.0, places=5)
-        self.assertAlmostEqual(model.joint_mimic_coeffs.numpy()[follower_idx, 1], 2.0, places=5)
+                self.assertEqual(model.joint_mimic_joint.numpy()[follower_idx], leader_idx)
+                # PhysX: follower + gearing * reference + offset = 0.
+                # Newton coefficients negate both terms and use radians for angles.
+                self.assertAlmostEqual(model.joint_mimic_coeffs.numpy()[follower_idx, 0], expected_offset, places=5)
+                self.assertAlmostEqual(model.joint_mimic_coeffs.numpy()[follower_idx, 1], expected_gearing, places=5)
 
     @requires("pxr.Usd")
     def test_physx_mimic_joint_no_api_no_constraint(self):

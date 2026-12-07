@@ -79,6 +79,10 @@ class Example:
                 h1.joint_target_mode[dof_id] = int(JointTargetMode.POSITION)
 
         builder = newton.ModelBuilder()
+        builder.default_shape_cfg.ke = 1.0e3
+        builder.default_shape_cfg.kd = 1.0e2
+        builder.add_ground_plane()
+
         builder.replicate(h1, self.world_count)
 
         self.root_dof_indices = []
@@ -87,18 +91,12 @@ class Example:
             root_dof_end = builder.joint_qd_start[root_joint_id + 1]
             self.root_dof_indices.extend(range(root_dof_start, root_dof_end))
 
-        builder.default_shape_cfg.ke = 1.0e3
-        builder.default_shape_cfg.kd = 1.0e2
-        builder.add_ground_plane()
-
         self.model = builder.finalize()
         use_mujoco_contacts = self.solver_type == "mujoco" and args.use_mujoco_contacts
         if self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            # Preserve ground support as nearly touching contacts cross zero separation.
-            solver_config.dynamics.cull_speculative_contacts = False
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.bilateral_solve_interval = 8
             solver_config.scc.bilateral_solver_type = args.bilateral_solver_type or "LLTBRCM"

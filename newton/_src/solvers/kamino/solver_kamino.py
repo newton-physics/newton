@@ -36,6 +36,7 @@ from ...sim.collide import (
     _RIGID_CONTACT_MIN_CAPACITY,
     _RIGID_CONTACTS_PER_MESH_PAIR,
     _RIGID_CONTACTS_PER_PRIMITIVE_PAIR,
+    CollisionPipeline,
     _estimate_rigid_contact_max,
 )
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
@@ -109,6 +110,47 @@ def _estimate_scc_contacts_per_world(model, newton_model: Model) -> int:
     )
 
     return min(theoretical, max_world_contacts) if theoretical > 0 else max_world_contacts
+
+
+class _PipelineDetector:
+    """Runs a solver-owned :class:`~newton.CollisionPipeline` on Kamino's intermediate body poses."""
+
+    def __init__(self, solver: SolverKamino):
+        self._solver = solver
+        self._state = solver.model.state()
+        self._body_q_in = wp.clone(self._state.body_q)
+        self._horizon = 0.0
+
+    def prepare(self, state_in: State, horizon: float):
+        """Capture the input poses and speculative horizon for the next :meth:`collide` call."""
+        if self._body_q_in is not None:
+            wp.copy(self._body_q_in, state_in.body_q)
+        self._horizon = horizon
+
+    def collide(self, data, contacts):
+        solver = self._solver
+        kamino = solver._kamino
+
+        # Convert the intermediate CoM-frame poses to Newton body-origin poses
+        kamino.convert_body_com_to_origin(
+            body_com=solver._model_kamino.bodies.i_r_com_i,
+            body_q_com=data.bodies.q_i,
+            body_q=self._state.body_q,
+        )
+        # NOTE: The twists include those carried to welded bodies, in Newton's ``body_qd`` convention.
+        if self._state.body_qd is not None:
+            wp.copy(self._state.body_qd, data.bodies.u_i)
+
+        # Detect with Newton and convert to Kamino contacts
+        solver._run_rigid_collision(self._state, self._horizon)
+        solver._convert_newton_contacts(self._state, solver.contacts, contacts, self._horizon)
+
+    def rebase_to_input(self):
+        """Express the contacts detected at the intermediate poses in the input body frames."""
+        if self._body_q_in is not None:
+            self._solver._kamino.rebase_contacts_newton(
+                self._solver.model, self._solver.contacts, self._state.body_q, self._body_q_in
+            )
 
 
 ###
@@ -198,6 +240,8 @@ class SolverKamino(SolverBase, CouplingInterface):
                 solver.step(state_in, state_out, control, contacts, dt)
                 state_in, state_out = state_out, state_in
     """
+
+    supports_collision_pipeline = True
 
     SUPPORTED_OBSERVABLES = frozenset(
         {
@@ -314,7 +358,7 @@ class SolverKamino(SolverBase, CouplingInterface):
 
         materials: MaterialManagerConfig | None = None
         """
-        Configurations for the material manager and material property mixing.
+        Configurations for contact material property mixing.
         See :class:`MaterialManagerConfig` for more details.
         If `None`, default values will be used.
         """
@@ -329,7 +373,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         integrator: Literal["euler", "moreau"] = "euler"
         """
         The time-integrator to use for state integration. The ``"moreau"`` option requires
-        ``use_collision_detector=True``.\n
+        ``use_collision_detector=True`` or a solver-owned collision pipeline.\n
 
         See available options in the `integrators` module.\n
         Defaults to `"euler"`.
@@ -867,6 +911,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         self,
         model: Model,
         config: Config | None = None,
+        *,
+        collision_pipeline: CollisionPipeline | None = None,
     ):
         """
         Constructs a Kamino solver for the given model and optional configurations.
@@ -880,9 +926,14 @@ class SolverKamino(SolverBase, CouplingInterface):
                 custom attributes using :meth:`SolverKamino.Config.from_model`,
                 e.g. to be loaded from USD assets. If that also fails, then
                 default configurations will be used.
+            collision_pipeline:
+                Optional Newton collision pipeline owned and run by the solver inside
+                :meth:`step`: at the start of the step with the ``"euler"`` integrator,
+                and at the mid-point with ``"moreau"``. Incompatible with
+                :attr:`Config.use_collision_detector`.
         """
         # Initialize the base solver
-        super().__init__(model=model)
+        super().__init__(model=model, collision_pipeline=collision_pipeline)
         self._contact_observable_state: State | None = None
 
         # Import all Kamino dependencies and cache them
@@ -899,6 +950,8 @@ class SolverKamino(SolverBase, CouplingInterface):
             config.validate()
         config, legacy_spatial_friction = self._resolve_spatial_friction(model, config)
         self._config = config
+        if config.use_collision_detector and collision_pipeline is not None:
+            raise ValueError("SolverKamino cannot own a collision pipeline when use_collision_detector=True.")
         if config.use_collision_detector and model._has_body_variants:
             raise NotImplementedError(
                 "SolverKamino supports body variants only with Newton contacts; set use_collision_detector=False."
@@ -952,13 +1005,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             device=model.device,
         )
 
-        # Cache one representative shape per material.
-        self._material_first_shape = self._kamino.compute_material_first_shape(
-            self._model_kamino.geoms.material,
-            self._model_kamino.materials.num_materials,
-        )
-        # Scratch scalar for material update validation
-        self._material_update_conflict = wp.empty(1, dtype=wp.int32, device=model.device)
         # Create a collision detector if enabled in the config, otherwise
         # set to `None` to disable internal collision detection in Kamino
         self._collision_detector_kamino = None
@@ -992,15 +1038,20 @@ class SolverKamino(SolverBase, CouplingInterface):
         else:
             # If collision detector is disabled allocate contacts based on the capacity estimate from the Newton CollisionPipeline.
             world_count = self.model.world_count
-            if self.model.rigid_contact_max is None or (
-                self.model.rigid_contact_max == 0 and not self.model._contact_capacity_initialized
-            ):
-                estimated_contacts = _estimate_rigid_contact_max(model)
-                # Write back to the model to ensure the CollisionPipeline capacity is consistent.
-                model.rigid_contact_max = ((estimated_contacts + world_count - 1) // world_count) * world_count
+            if collision_pipeline is not None:
+                # Match the owned pipeline, which need not publish its capacity to the model
+                rigid_contact_max = collision_pipeline.rigid_contact_max
+            else:
+                if self.model.rigid_contact_max is None or (
+                    self.model.rigid_contact_max == 0 and not self.model._contact_capacity_initialized
+                ):
+                    estimated_contacts = _estimate_rigid_contact_max(model)
+                    # Write back to the model to ensure the CollisionPipeline capacity is consistent.
+                    model.rigid_contact_max = ((estimated_contacts + world_count - 1) // world_count) * world_count
+                rigid_contact_max = model.rigid_contact_max
 
             # Round up to the nearest multiple of the world count to account for Kamino's per world capacity.
-            world_max_contacts = [(model.rigid_contact_max + world_count - 1) // world_count] * world_count
+            world_max_contacts = [(rigid_contact_max + world_count - 1) // world_count] * world_count
             self._contacts_kamino = self._kamino.ContactsKamino(
                 # TODO: model=self._model_kamino,
                 capacity=world_max_contacts,
@@ -1016,11 +1067,17 @@ class SolverKamino(SolverBase, CouplingInterface):
         # TODO: Do we need this additional indirection or is there a better way to do this?
         self._detector = None
 
+        # Run the owned pipeline at the mid-point when integrating with Moreau-Jean
+        self._pipeline_detector = None
+        if collision_pipeline is not None and config.integrator == "moreau" and model.body_count > 0:
+            self._pipeline_detector = _PipelineDetector(self)
+
         # Initialize the internal Kamino solver
         self._solver_kamino = self._kamino.SolverKaminoImpl(
             model=self._model_kamino,
             contacts=self._contacts_kamino,
             config=self._config,
+            midpoint_detection=self._pipeline_detector is not None,
         )
 
         # Initialize the internal Kamino control wrapper
@@ -1043,8 +1100,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         """Per-world terminal solver status on the simulation device.
 
         The active backend defines the array's Warp struct type. PADMM, SCC, and
-        LOX provide ``converged``, ``iterations``, ``r_p``, ``r_d``, and ``r_c``
-        fields. Backend-specific fields may also be present.
+        LOX provide ``converged``, ``iterations``, ``r_p``, and ``r_d`` fields,
+        and SCC and LOX also provide ``r_c``. Backend-specific fields may also be
+        present.
 
         Residuals are absolute maxima, not relative or dimensionless values.
         For PADMM, ``x`` and ``y`` are the current preconditioned impulse
@@ -1053,8 +1111,12 @@ class SolverKamino(SolverBase, CouplingInterface):
         proximal and penalty parameters. PADMM reports
         ``r_p = ||P (x - y)||_inf`` [N·s or N·m·s],
         ``r_d = ||P^-1 D (x - x_prev)||_inf`` [m/s or rad/s], the change of
-        constraint velocity with the preconditioned Delassus matrix ``D``, and
-        the maximum inequality impulse-velocity inner product ``r_c`` [J].
+        constraint velocity with the preconditioned Delassus matrix ``D``.
+        With a nonzero ``contact_primal_relative_tolerance``, the ``r_p`` entries
+        of contact rows are scaled down by the contact's dual variable, as
+        described in :attr:`PADMMSolverConfig.contact_primal_relative_tolerance`,
+        so that PADMM converges when ``r_p <= primal_tolerance`` and
+        ``r_d <= dual_tolerance``.
         With ``dual_residual_mode="standard"`` or an iterative linear solver,
         ``r_d`` is instead the ADMM residual ``||P^-1 (eta (x - x_prev) + rho_i (y - y_prev))||_inf``, with
         the penalty ``rho_i`` of each row. The ``P`` factors convert the first
@@ -1266,9 +1328,13 @@ class SolverKamino(SolverBase, CouplingInterface):
 
         Contact source is selected when the solver is constructed. When
         :attr:`Config.use_collision_detector` is enabled, Kamino's internal collision pipeline
-        generates contacts on every step and ``contacts`` is not used as input. Otherwise, non-``None``
-        contacts (for example, populated by :meth:`~newton.CollisionPipeline.collide`) are
-        converted to Kamino's internal format and used directly.
+        generates contacts on every step and ``contacts`` is not used as input. When the solver owns
+        a collision pipeline, ``contacts`` must be ``None`` and the pipeline detects into
+        :attr:`contacts` during the step. Under ``"moreau"``, it detects at the mid-point of every
+        step, so the rigid collision frequency must remain ``CollisionFrequencyType.PRE_INIT``; under
+        ``"euler"``, ``NONE`` lets the user detect into :attr:`contacts` instead. Otherwise, non-``None`` contacts (for example, populated
+        by :meth:`~newton.CollisionPipeline.collide`) are converted to Kamino's internal format and
+        used directly.
 
         Args:
             state_in: The input state.
@@ -1287,6 +1353,7 @@ class SolverKamino(SolverBase, CouplingInterface):
                 detection. Consumers reconstructing world-space contact points must
                 retain these input poses.
         """
+        contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
@@ -1303,25 +1370,32 @@ class SolverKamino(SolverBase, CouplingInterface):
             control = self.model.control(clone_variables=False)
         self._control_kamino.from_newton(control)
 
+        # Resolve whether the owned collision pipeline runs during this step
+        rigid_mode = SolverBase.CollisionFrequencyType.NONE
+        if self.collision_pipeline is not None:
+            rigid_mode = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
+            if rigid_mode not in (SolverBase.CollisionFrequencyType.NONE, SolverBase.CollisionFrequencyType.PRE_INIT):
+                raise NotImplementedError(f"SolverKamino does not support collision_frequency_type {rigid_mode.name}.")
+            if self._pipeline_detector is not None and rigid_mode == SolverBase.CollisionFrequencyType.NONE:
+                raise NotImplementedError(
+                    "SolverKamino with the 'moreau' integrator detects contacts at the mid-point of every step and "
+                    "does not support collision_frequency_type NONE; use PRE_INIT."
+                )
         # Internal detection is authoritative when enabled for this solver.
+        midpoint_detector = None
         if self._config.use_collision_detector:
             self._detector = self._collision_detector_kamino
+        elif self._pipeline_detector is not None:
+            self._detector = None
+            midpoint_detector = self._pipeline_detector
+            # NOTE: A full-step horizon from the midpoint also covers the first half of the next step.
+            midpoint_detector.prepare(state_in, dt)
         elif contacts is not None:
             self._detector = None
+            if rigid_mode == SolverBase.CollisionFrequencyType.PRE_INIT:
+                self._run_rigid_collision(state_in, dt)
             if self.model.body_count > 0 and self._contacts_kamino is not None:
-                self._kamino.convert_contacts_newton_to_kamino(
-                    model=self.model,
-                    state=state_in,
-                    contacts_in=contacts,
-                    contacts_out=self._contacts_kamino,
-                    convert_forces=False,
-                    friction_mix_mode=self._config.materials.friction_mix_mode,
-                    restitution_mix_mode=self._config.materials.restitution_mix_mode,
-                    cull_speculative_contacts=self._solver_kamino.cull_speculative_contacts,
-                    kinematic_only_immovable=self._config.dynamics_solver == "lox",
-                    contact_dead_zone=self._config.constraints.delta,
-                    geom_friction_mode=self._model_kamino.geoms.friction_mode,
-                )
+                self._convert_newton_contacts(state_in, contacts, self._contacts_kamino, dt)
         else:
             self._detector = None
             # Clear the internal contacts container to avoid using stale contacts from previous steps.
@@ -1345,15 +1419,25 @@ class SolverKamino(SolverBase, CouplingInterface):
             # the input twist until integration completes, including in-place steps.
             wp.copy(body_qdd, state_in.body_qd)
 
-        # Step the physics solver
-        self._solver_kamino.step(
-            state_in=state_in_kamino,
-            state_out=state_out_kamino,
-            control=self._control_kamino,
-            contacts=self._contacts_kamino,
-            detector=self._detector,
-            dt=dt,
-        )
+        # Step the physics solver, restoring the input body-frame poses if it raises
+        try:
+            self._solver_kamino.step(
+                state_in=state_in_kamino,
+                state_out=state_out_kamino,
+                control=self._control_kamino,
+                contacts=self._contacts_kamino,
+                detector=midpoint_detector or self._detector,
+                dt=dt,
+            )
+        except BaseException:
+            self._kamino.convert_body_com_to_origin(
+                body_com=self._model_kamino.bodies.i_r_com_i,
+                body_q_com=state_in_kamino.q_i,
+                body_q=state_in_kamino.q_i,
+            )
+            raise
+        if midpoint_detector is not None:
+            midpoint_detector.rebase_to_input()
 
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
             self._solver_kamino.solver_fd.write_world_residual(observables.solver_residual)
@@ -1386,6 +1470,23 @@ class SolverKamino(SolverBase, CouplingInterface):
             self._populate_contact_observables(
                 observable_contacts, self._contact_observable_state, observables.contact_f
             )
+
+    def _convert_newton_contacts(self, state: State, contacts_in: Contacts, contacts_out, dt: float) -> None:
+        """Convert Newton contacts detected at ``state`` into Kamino contacts that can close within ``dt``."""
+        self._kamino.convert_contacts_newton_to_kamino(
+            model=self.model,
+            state=state,
+            contacts_in=contacts_in,
+            contacts_out=contacts_out,
+            convert_forces=False,
+            friction_mix_mode=self._config.materials.friction_mix_mode,
+            restitution_mix_mode=self._config.materials.restitution_mix_mode,
+            kinematic_only_immovable=self._config.dynamics_solver == "lox",
+            contact_dead_zone=self._config.constraints.delta,
+            geom_friction_mode=self._model_kamino.geoms.friction_mode,
+            cull_unreachable_contacts=self._solver_kamino.cull_unreachable_contacts,
+            dt=dt,
+        )
 
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
@@ -1427,11 +1528,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             # Geom offsets are derived from body_com and shape_transform.
             self._update_geom_offsets()
 
-        if flags & ModelFlags.SHAPE_PROPERTIES and self._collision_detector_kamino is not None:
-            # Kamino materials only need to be updated when using the Kamino collision detector.
-            # External Newton contacts read per-shape material values directly and don't use Kamino materials.
-            self._update_materials()
-
         if flags & (ModelFlags.CONSTRAINT_PROPERTIES | ModelFlags.TENDON_PROPERTIES):
             # Kamino does not support equality/mimic constraints or tendons, so we ignore these flags.
             # When using a coupled solver environment, these flags are meant for one of the other solvers.
@@ -1456,6 +1552,8 @@ class SolverKamino(SolverBase, CouplingInterface):
             # Newton contacts read shape geometry directly, and the Kamino detector rejects models
             # with body variants at construction, so nothing caches what this flag changes.
             | ModelFlags.SHAPE_TYPE_AND_SOURCE
+            # Kamino simulates no particles, so there is no particle data to refresh.
+            | ModelFlags.PARTICLE_PROPERTIES
         )
         unsupported = int(flags) & ~int(handled)
         if unsupported:
@@ -1478,9 +1576,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         )
         if self._has_d6_joints:
             flags |= ModelFlags.JOINT_PROPERTIES
-        if self._collision_detector_kamino is not None:
-            # Material updates check for conflicting shared materials on the host.
-            flags |= ModelFlags.SHAPE_PROPERTIES
+        if self._solver_kamino._detects_redundant_kinematics_once():
+            # Detecting the redundant kinematic joint constraints again allocates and reads results on the host.
+            flags |= self._solver_kamino.REDETECTION_FLAGS
         return int(flags)
 
     @override
@@ -1614,7 +1712,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="fk_actuation_flag",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 assignment=Model.AttributeAssignment.MODEL,
                 frequency=Model.AttributeFrequency.JOINT,
                 dtype=wp.int32,
@@ -2013,12 +2111,3 @@ class SolverKamino(SolverBase, CouplingInterface):
     def _update_joint_transforms(self):
         """Re-derive Kamino joint anchors and axes from Newton's joint transforms."""
         self._kamino.convert_model_joint_transforms(self.model, self._model_kamino.joints)
-
-    def _update_materials(self) -> None:
-        """Refresh Kamino contact-material tables using cached representative shapes."""
-        self._kamino.convert_model_materials(
-            self.model,
-            self._model_kamino,
-            self._material_first_shape,
-            self._material_update_conflict,
-        )

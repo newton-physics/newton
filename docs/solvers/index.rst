@@ -204,6 +204,17 @@ formulation.
   :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverKamino`,
   :class:`~newton.solvers.SolverStyle3D`, and
   :class:`~newton.solvers.SolverImplicitMPM`.
+- :ref:`Material pair friction` (experimental): :class:`~newton.solvers.SolverKamino` and
+  :class:`~newton.solvers.SolverXPBD`. :class:`~newton.solvers.SolverMuJoCo`
+  does not consume this table. It uses explicit geometry pairs keyed by shape
+  and world, including ``mujoco:pair_friction``, ``mujoco:pair_solref``, and
+  ``mujoco:pair_condim``. Consuming the shared material table in MuJoCo is
+  follow-up work alongside the friction-randomization use case in
+  `issue #5079 <https://github.com/newton-physics/newton/issues/5079>`_.
+  That integration needs to define precedence with explicit geometry pairs
+  and support both collision pipelines. Solver-specific parameters remain
+  on geometry pairs; custom attributes on material pairs require a separate
+  API design.
 - ``ke`` / ``kd``: :class:`~newton.solvers.SolverFeatherstone`,
   :class:`~newton.solvers.SolverSemiImplicit`,
   :class:`~newton.solvers.SolverMuJoCo`, and
@@ -235,15 +246,16 @@ formulation.
   friction budget). Other solvers apply sliding friction only, and warn if they
   solve rigid contacts. :class:`~newton.solvers.SolverSteel` provides
   experimental torsion on shapes whose mode enables torsional friction and that also set
-  ``steel:min_torsional_patch_radius``.
+  ``steel:min_torsional_patch_radius``, and experimental torsional and rolling
+  friction on the contacts of free bodies.
 - ``mu_torsional`` / ``mu_rolling``: :class:`~newton.solvers.SolverXPBD`,
   :class:`~newton.solvers.SolverMuJoCo`, :class:`~newton.solvers.SolverVBD`,
-  and the LOX backend of :class:`~newton.solvers.SolverKamino`, on contacts
-  whose ``friction_mode`` enables them.
-- ``mu_static``: stored as :attr:`~newton.Model.shape_material_mu_static` and
-  carried into :class:`~newton.solvers.SolverKamino`'s material tables, but no
-  built-in solver distinguishes static from dynamic friction in its contact
-  model yet; all of them use ``mu``.
+  the LOX backend of :class:`~newton.solvers.SolverKamino`, and the free-body
+  contacts of :class:`~newton.solvers.SolverSteel` (larger of the two shapes),
+  on contacts whose ``friction_mode`` enables them.
+- ``mu_static``: stored as :attr:`~newton.Model.shape_material_mu_static`. Built-in
+  solvers use ``mu`` for per-shape friction. :class:`~newton.solvers.SolverXPBD`
+  supports a separate static coefficient through :ref:`Material pair friction`.
 - ``kh``: consumed by hydroelastic contact generation for Newton-generated
   contacts used by :class:`~newton.solvers.SolverFeatherstone`,
   :class:`~newton.solvers.SolverSemiImplicit`, and
@@ -588,7 +600,7 @@ Solvers cache data derived from the :class:`~newton.Model`, such as per-world co
 materials or factored mass matrices. After editing model attributes in place, for example for
 domain randomization, call :meth:`~newton.solvers.SolverBase.notify_model_changed` with the
 :class:`~newton.ModelFlags` that cover them.
-:meth:`Model.get_attribute_update_flags() <newton.Model.get_attribute_update_flags>` returns these
+:meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns these
 flags for built-in model attributes and for custom model attributes such as ``"mujoco:solref"``.
 ``NONE`` means that solvers read the attribute at every step, and ``None`` means that no flag
 covers the attribute, so solvers that cache it must be recreated. Some model attributes, such as
@@ -606,7 +618,7 @@ given flags:
 
 .. code-block:: python
 
-    flags = model.get_attribute_update_flags("shape_material_mu")
+    flags = model.get_attribute_notify_flags("shape_material_mu")
     if solver.is_notify_model_changed_graphable(flags):
         with wp.ScopedCapture() as capture:
             randomize_friction(model)  # writes model.shape_material_mu in place
