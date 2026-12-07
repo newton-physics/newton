@@ -2131,11 +2131,9 @@ def _solve_body_contact_positions(
     angular_b = wp.cross(r_b, n)
 
     correction = d
-    heightfield = bool(False)
-    if shape_type:
-        heightfield = (shape_a >= 0 and shape_type[shape_a] == GeoType.HFIELD) or (
-            shape_b >= 0 and shape_type[shape_b] == GeoType.HFIELD
-        )
+    heightfield = (shape_a >= 0 and shape_type[shape_a] == GeoType.HFIELD) or (
+        shape_b >= 0 and shape_type[shape_b] == GeoType.HFIELD
+    )
     if recovery_slot >= 0 or heightfield:
         va = wp.vec3(0.0)
         vb = wp.vec3(0.0)
