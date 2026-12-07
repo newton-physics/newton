@@ -864,7 +864,7 @@ OpenGL Viewer
 Newton provides :class:`~newton.viewer.ViewerGL`, an OpenGL viewer with a docked
 inspection workspace (see :ref:`viewer-inspection`) for interactive real-time
 visualization and debugging of simulations.
-The viewer requires pyglet (version >= 2.1.6) and imgui_bundle (version >= 1.92.0) to be installed, and a graphics driver that supports OpenGL 3.3 or newer.
+The viewer requires pyglet (version >= 2.1.6) and imgui_bundle (version >= 1.93.101) to be installed, and a graphics driver that supports OpenGL 3.3 or newer.
 
 .. code-block:: python
 
