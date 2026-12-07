@@ -141,6 +141,28 @@ class TestSensorContact(unittest.TestCase):
         np.testing.assert_array_equal(sensor.sensing_transforms.numpy(), sensing_transforms)
         np.testing.assert_array_equal(sensor.total_force.numpy(), np.zeros_like(sensor.total_force.numpy()))
 
+    def test_request_contact_attributes_false_is_deprecated_no_op(self):
+        """Accept the ``False`` form that Newton 1.7 and 1.8 prescribed, with a deprecation warning."""
+        model = _make_two_world_model(device="cpu")
+        newton.CollisionPipeline(model, rigid_contact_max=1, soft_contact_max=0)
+        solver = newton.solvers.SolverXPBD(model)
+        contacts, contacts_observables = create_contacts(model, [(0, 1)], 1, forces=[2.0])
+
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "request_contact_attributes") as cm:
+            sensor = SensorContact(model, sensing_bodies="*", request_contact_attributes=False)
+        self.assertEqual(cm.filename, __file__)
+
+        observables = solver.observables(contacts=contacts, kinds=sensor.solver_observable_kinds)
+        observables.contact_f.assign(contacts_observables.contact_f)
+        sensor.update(None, contacts, observables=observables)
+        np.testing.assert_array_equal(sensor.total_force.numpy(), [[0.0, 0.0, 2.0], [0.0, 0.0, -2.0]])
+
+    def test_request_contact_attributes_true_raises(self):
+        """Reject the legacy ``True`` form, whose ``Contacts.force`` path no longer exists."""
+        model = _make_two_world_model(device="cpu")
+        with self.assertRaisesRegex(ValueError, "solver_observable_kinds"):
+            SensorContact(model, sensing_bodies="*", request_contact_attributes=True)
+
     def test_net_force_aggregation(self):
         """Test net force aggregation across different contact subsets"""
         device = wp.get_device()
