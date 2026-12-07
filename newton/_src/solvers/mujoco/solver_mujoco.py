@@ -8429,7 +8429,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         "type": geom_type_mapping[site_geom_type],
                         "name": name,
                         "pos": st[:3],
-                        "quat": (st[6], st[3], st[4], st[5]),
+                        "quat": quat_to_mjc(st[3:]),
                     }
 
                     size = shape_size[shape]
@@ -8457,6 +8457,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "name": name,
                 }
                 st = shape_transform[shape]
+                pos, quat = st[:3], quat_to_mjc(st[3:])
                 if stype == GeoType.HFIELD:
                     # Retrieve heightfield source
                     hfield_src = model.shape_source[shape]
@@ -8474,15 +8475,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     tf = wp.transform(*st) * wp.transform(
                         wp.vec3(0.0, 0.0, hfield_src.min_z * hfield_scale[2]), wp.quat_identity()
                     )
-                    geom_params["pos"] = tf.p
-                    geom_params["quat"] = quat_to_mjc(tf.q)
-                else:
-                    if stype == GeoType.CONE:
-                        geom_params["meshname"] = add_cone_asset(shape)
-                    elif stype == GeoType.MESH or stype == GeoType.CONVEX_MESH:
-                        geom_params["meshname"] = add_mesh_asset(shape)
-                    geom_params["pos"] = st[:3]
-                    geom_params["quat"] = (st[6], st[3], st[4], st[5])
+                    pos, quat = tf.p, quat_to_mjc(tf.q)
+                elif stype == GeoType.CONE:
+                    geom_params["meshname"] = add_cone_asset(shape)
+                elif stype == GeoType.MESH or stype == GeoType.CONVEX_MESH:
+                    geom_params["meshname"] = add_mesh_asset(shape)
+                geom_params["pos"] = pos
+                geom_params["quat"] = quat
                 size = shape_size[shape]
                 if np.any(size > 0.0):
                     # duplicate nonzero entries at places where size is 0
