@@ -93,6 +93,7 @@ from ..geometry.support_function import (
     AcceleratedSupportMapDataProvider,
     GenericShapeData,
     SupportMapDataProvider,
+    _has_verified_hull,
     create_triangle_prism_penetration_refiner,
     extract_shape_data,
     support_map,
@@ -1621,6 +1622,8 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                     query.type_a == GeoType.CONVEX_MESH
                     and query.type_b == GeoType.CONVEX_MESH
                     and query.shape_a < separation_hints.shape[0]
+                    and _has_verified_hull(query.geom_a, provider)
+                    and _has_verified_hull(query.geom_b, provider)
                 ):
                     # One hint per first hull survives queue reordering. A
                     # different partner can overwrite it without changing contacts.
@@ -1895,6 +1898,8 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                             and signed_distance > wp.max(query.contact_threshold, 0.0)
                             and query.shape_a < separation_hints.shape[0]
                             and wp.length_sq(normal) > 0.0
+                            and _has_verified_hull(query.geom_a, provider)
+                            and _has_verified_hull(query.geom_b, provider)
                         ):
                             wp.atomic_exch(
                                 separation_hints, query.shape_a, _encode_separation_hint(query.shape_b, normal)
