@@ -7503,21 +7503,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # For Warp kernel equivalent, see quat_xyzw_to_wxyz() in kernels.py
             return [q[3], q[0], q[1], q[2]]
 
-        def quat_from_mjc(q):
-            # convert from wxyz to xyzw
-            # For Warp kernel equivalent, see quat_wxyz_to_xyzw() in kernels.py
-            return [q[1], q[2], q[3], q[0]]
-
-        def fill_arr_from_dict(arr: np.ndarray, d: dict[int, Any]):
-            # fast way to fill an array from a dictionary
-            # keys and values can also be tuples of integers
-            keys = np.array(list(d.keys()), dtype=int)
-            vals = np.array(list(d.values()), dtype=int)
-            if keys.ndim == 1:
-                arr[keys] = vals
-            else:
-                arr[tuple(keys.T)] = vals
-
         # Solver option resolution priority (highest to lowest):
         #   1. Constructor argument (e.g., impratio=5.0) - same value for all worlds
         #   2. Newton model custom attribute (model.mujoco.<option>) - supports per-world values
