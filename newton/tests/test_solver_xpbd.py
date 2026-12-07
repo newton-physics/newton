@@ -479,6 +479,64 @@ def test_elastic_spring_compliance_is_iteration_independent(test, device):
             test.assertAlmostEqual(float(state_out.particle_q.numpy()[1, 0]), 21.0 / 11.0, places=5)
 
 
+def test_particle_deltas_are_cleared_by_apply(test, device):
+    """Keep the persistent particle deltas zeroed and match the differentiable path."""
+    builder = newton.ModelBuilder()
+    builder.add_cloth_grid(
+        pos=wp.vec3(0.0, 0.0, 1.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=6,
+        dim_y=6,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+        edge_ke=10.0,
+        add_springs=True,
+        spring_ke=1.0e3,
+        spring_kd=1.0,
+        particle_radius=0.06,
+    )
+    model = builder.finalize(device=device, requires_grad=True)
+    # Start stretched so that the springs, the bending and the particle contacts all contribute.
+    particle_q_start = model.particle_q.numpy() * np.array([1.2, 0.8, 1.0], dtype=np.float32)
+    solver = newton.solvers.SolverXPBD(model, iterations=3)
+    dt = 1.0 / 600.0
+    steps = 8
+
+    def step_without_grad():
+        state_in = model.state(requires_grad=False)
+        state_out = model.state(requires_grad=False)
+        state_in.particle_q.assign(particle_q_start)
+        state_out.particle_q.assign(particle_q_start)
+        for _ in range(steps):
+            solver.step(state_in, state_out, control=None, contacts=None, dt=dt)
+            test.assertFalse(np.any(solver._particle_deltas.numpy()))
+            state_in, state_out = state_out, state_in
+        return state_in.particle_q.numpy()
+
+    # The non-differentiable path accumulates into a solver-owned buffer that the apply kernel clears.
+    particle_q = step_without_grad()
+    test.assertGreater(float(np.abs(particle_q - particle_q_start).max()), 1.0e-3)
+
+    # The differentiable path allocates and zero-fills its deltas at each iteration.
+    state_in = model.state(requires_grad=True)
+    state_in.particle_q.assign(particle_q_start)
+    for _ in range(steps):
+        state_out = model.state(requires_grad=True)
+        solver.step(state_in, state_out, control=None, contacts=None, dt=dt)
+        state_in = state_out
+    test.assertFalse(np.any(solver._particle_deltas.numpy()))
+    np.testing.assert_allclose(particle_q, state_in.particle_q.numpy(), rtol=0.0, atol=1.0e-6)
+
+    # The delta of an inactive particle is cleared although it is never applied.
+    flags = model.particle_flags.numpy()
+    flags[10] &= ~int(newton.ParticleFlags.ACTIVE)
+    model.particle_flags.assign(flags)
+    particle_q = step_without_grad()
+    np.testing.assert_array_equal(particle_q[10], particle_q_start[10])
+
+
 def test_elastic_bending_compliance_is_iteration_independent(test, device):
     """Verify converged bending constraints preserve finite compliance."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2780,6 +2838,14 @@ add_function_test(
     TestSolverXPBD,
     "test_particle_particle_friction_uses_relative_velocity",
     test_particle_particle_friction_uses_relative_velocity,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_particle_deltas_are_cleared_by_apply",
+    test_particle_deltas_are_cleared_by_apply,
     devices=devices,
     check_output=False,
 )

@@ -1,0 +1,1 @@
+Reduce `SolverXPBD` per-step overhead for particles outside differentiable simulation: the kernel that applies the particle constraint deltas also clears them, and the deltas live in a solver-owned buffer, which removes one zero-fill per iteration and one allocation per step. Results are unchanged and no API or configuration changes are required.

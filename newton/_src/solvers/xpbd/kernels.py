@@ -760,6 +760,53 @@ def apply_particle_deltas(
     v_out[tid] = v_new
 
 
+@wp.kernel(enable_backward=False)
+def apply_particle_deltas_and_reset(
+    x_orig: wp.array[wp.vec3],
+    x_pred: wp.array[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    dt: float,
+    v_max: float,
+    delta: wp.array[wp.vec3],
+    x_out: wp.array[wp.vec3],
+    v_out: wp.array[wp.vec3],
+):
+    """Variant of :func:`apply_particle_deltas` that also clears each delta it consumes.
+
+    The constraint kernels of the next iteration then accumulate into zeros without a separate
+    zero-fill of ``delta``. Not differentiable, since it overwrites an array it reads.
+    """
+    tid = wp.tid()
+
+    # constraint deltas, consumed and reset for the next iteration (inactive particles included)
+    d = delta[tid]
+    delta[tid] = wp.vec3(0.0)
+
+    flags = particle_flags[tid]
+    if (flags & ParticleFlags.ACTIVE) == 0:
+        return
+
+    x0 = x_orig[tid]
+    xp = x_pred[tid]
+
+    if flags & ParticleFlags.KINEMATIC:
+        x_out[tid] = xp
+        v_out[tid] = (xp - x0) / dt
+        return
+
+    x_new = xp + d
+    v_new = (x_new - x0) / dt
+
+    # enforce velocity limit to prevent instability
+    v_new_mag = wp.length(v_new)
+    if v_new_mag > v_max:
+        v_new *= v_max / v_new_mag
+        x_new = x0 + v_new * dt
+
+    x_out[tid] = x_new
+    v_out[tid] = v_new
+
+
 @wp.kernel
 def apply_body_deltas(
     q_in: wp.array[wp.transform],
