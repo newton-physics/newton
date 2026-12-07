@@ -1003,10 +1003,9 @@ def remesh_mesh(
             "simplify" is a dependency-free, distance-bounded simplification based on Gaschler et
             al., "The Bounding Mesh Algorithm" (2015). Its only required argument is
             ``max_distance``: edges are collapsed until no further collapse keeps the surface within
-            that distance of the input. The distance is checked in both directions, by bounds
-            that hold on whole triangles down to pieces of ``max_distance / 8``, below which
-            corners are checked. Watertight, self-intersection-free
-            input stays watertight, of the same genus, and free of self-intersections; boundary and
+            that distance of the input. The two-sided (Hausdorff) distance is proved, not
+            sampled: collapses that cannot be proved within it are rejected. Watertight,
+            self-intersection-free input stays watertight, of the same genus, and free of self-intersections; boundary and
             non-manifold vertices are kept. Pass ``bound="outer"`` (or ``"inner"``) for a result
             that encloses (or is enclosed by) the input, for example for conservative collision
             geometry. Both require outward-facing triangles.

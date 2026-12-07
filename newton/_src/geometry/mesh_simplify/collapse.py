@@ -16,8 +16,9 @@ Every candidate collapse is validated before it is executed:
   distance on all of it, and for bounding meshes lies behind (outer) or in front of (inner) it;
 * self-intersection: new faces may not intersect other faces (hashed grid of the current faces).
 
-Proofs stop at a floor of max_distance / 8, where pieces are accepted on their corners. New vertices
-are rounded to the float32 output before they are checked.
+Below pieces of max_distance / 8 the distance must hold by the Lipschitz bound alone, or the
+collapse is rejected; only the side of bounding meshes is then checked at corners. New vertices are
+rounded to the float32 output before they are checked, and unmoved vertices are returned bit-exact.
 
 The loop runs in single-threaded Warp CPU kernels; the host only rebuilds the grid and reseeds the
 heap between passes.
@@ -64,7 +65,9 @@ _ST_STATUS = wp.constant(2)
 _ST_REBUILD_AT = wp.constant(3)
 _ST_NEEDED = wp.constant(4)
 _ST_LEAVES = wp.constant(5)
-_STATE_SIZE = 6
+_ST_FACE_X = wp.constant(6)
+_ST_LEAVES_FULL = wp.constant(7)
+_STATE_SIZE = 8
 
 _STATUS_DONE = wp.constant(0)
 _STATUS_REBUILD_GRID = wp.constant(1)
@@ -81,6 +84,8 @@ class _Data:
     locked: wp.array[wp.int32]
     # signed distance of each vertex to the original surface (see _signed_dist)
     vert_dist: wp.array[wp.float64]
+    # an original face within vert_dist of each vertex
+    vert_face: wp.array[wp.int32]
     version: wp.array[wp.int32]
     dirty: wp.array[wp.int32]
     quad_a: wp.array[wp.mat33d]
@@ -111,9 +116,12 @@ class _Data:
     plane_d: wp.array[wp.float64]
     pts: wp.array[wp.int32]
     stack: wp.array[wp.vec3d]
+    stack_face: wp.array[wp.vec3i]
     leaf_stack: wp.array[wp.vec3d]
     fan: wp.array[wp.vec3d]
     state: wp.array[wp.int32]
+    # float32 output position of each vertex; out[nv] holds that of the last evaluated collapse
+    out: wp.array[wp.vec3]
     # parameters; positions are relative to center
     center: wp.vec3d
     max_dist: wp.float64
@@ -253,8 +261,25 @@ def _signed_dist(d: _Data, p: wp.vec3d):
 
 
 @wp.func
-def _face_near_original(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, s: wp.vec3d):
-    """A face with corner distances s lies near the original surface.
+def _covers(d: _Data, face: int, a: wp.vec3d, b: wp.vec3d, c: wp.vec3d):
+    """a, b, and c are within max_dist of original face ``face``, hence so is their triangle."""
+    if face < 0:
+        return False
+    o = d.orig_tri[face]
+    q0 = d.orig_pos[o[0]]
+    q1 = d.orig_pos[o[1]]
+    q2 = d.orig_pos[o[2]]
+    eps_sq = d.max_dist * d.max_dist
+    return (
+        dist_sq_point_tri(a, q0, q1, q2) <= eps_sq
+        and dist_sq_point_tri(b, q0, q1, q2) <= eps_sq
+        and dist_sq_point_tri(c, q0, q1, q2) <= eps_sq
+    )
+
+
+@wp.func
+def _face_near_original(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, s: wp.vec3d, fc: wp.vec3i):
+    """A face with corner distances s and nearby original faces fc lies near the original surface.
 
     The face is bisected at its longest edge down to edge length max_dist and every midpoint is
     checked: within max_dist and, for bounding meshes, on the correct side. Refinement stops early
@@ -269,6 +294,7 @@ def _face_near_original(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, s: w
     d.stack[1] = p1
     d.stack[2] = p2
     d.stack[3] = s
+    d.stack_face[0] = fc
     n = int(1)
     while n > 0:
         n -= 1
@@ -276,6 +302,7 @@ def _face_near_original(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, s: w
         b = d.stack[4 * n + 1]
         c = d.stack[4 * n + 2]
         sd = d.stack[4 * n + 3]
+        fd = d.stack_face[n]
         lab = wp.length_sq(b - a)
         lbc = wp.length_sq(c - b)
         lca = wp.length_sq(a - c)
@@ -286,6 +313,7 @@ def _face_near_original(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, s: w
             b = c
             c = t
             sd = wp.vec3d(sd[1], sd[2], sd[0])
+            fd = wp.vec3i(fd[1], fd[2], fd[0])
             lab = lbc
         elif lca > lab:
             t = c
@@ -293,14 +321,26 @@ def _face_near_original(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, s: w
             b = a
             a = t
             sd = wp.vec3d(sd[2], sd[0], sd[1])
+            fd = wp.vec3i(fd[2], fd[0], fd[1])
             lab = lca
-        if lab <= _FLOOR_SQ * eps * eps:
-            continue
         r = wp.sqrt(lab) * inv_sqrt3
         smax = wp.max(wp.max(wp.abs(sd[0]), wp.abs(sd[1])), wp.abs(sd[2]))
         smin = wp.min(wp.min(sd[0], sd[1]), sd[2])
-        if smax + r <= eps and (d.bound == 0 or smin >= r):
+        near = smax + r <= eps
+        if near and (d.bound == 0 or smin >= r):
             continue
+        # convexity with the original faces nearest to the corners, before any query
+        if _covers(d, fd[0], a, b, c):
+            continue
+        if fd[1] != fd[0] and _covers(d, fd[1], a, b, c):
+            continue
+        if fd[2] != fd[0] and fd[2] != fd[1] and _covers(d, fd[2], a, b, c):
+            continue
+        if lab <= _FLOOR_SQ * eps * eps:
+            # floor: the distance must be proved by the Lipschitz bound, the side is left to corners
+            if near:
+                continue
+            return False
         m = wp.float64(0.5) * (a + b)
         ok, sm, face = _signed_dist(d, m)
         if not ok or n + 2 > _MAX_STACK:
@@ -321,12 +361,14 @@ def _face_near_original(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, s: w
             d.stack[4 * n + 1] = m
             d.stack[4 * n + 2] = c
             d.stack[4 * n + 3] = wp.vec3d(sd[0], sm, sd[2])
+            d.stack_face[n] = wp.vec3i(fd[0], face, fd[2])
             n += 1
         if not (in_b and in_c):
             d.stack[4 * n] = m
             d.stack[4 * n + 1] = b
             d.stack[4 * n + 2] = c
             d.stack[4 * n + 3] = wp.vec3d(sm, sd[1], sd[2])
+            d.stack_face[n] = wp.vec3i(face, fd[1], fd[2])
             n += 1
     return True
 
@@ -350,9 +392,9 @@ def _fan_closest(d: _Data, p: wp.vec3d, count: int):
 def _cover(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, count: int, start: int):
     """Fan face (ring index) that covers triangle p0 p1 p2: its corners, and by convexity of the
     distance to one face the whole triangle, are within max_dist of it and, for bounding meshes,
-    behind its plane. Tries the faces from ``start`` on. Returns -1 if no face covers it, -2 if a
-    corner is farther than max_dist from every fan face, and -3 if a face covers the distance but
-    the triangle is not behind its plane.
+    behind its plane. Tries the faces from ``start`` on. Returns (result, face): result is the
+    covering face, -1 if no face covers it, -2 if a corner is farther than max_dist from every fan
+    face, or -3 if ``face`` covers the distance but the triangle is not behind its plane.
     """
     eps_sq = d.max_dist * d.max_dist
     lo = wp.min(wp.min(p0, p1), p2)
@@ -362,6 +404,7 @@ def _cover(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, count: int, start
     m1 = wp.float64(1.0e300)
     m2 = wp.float64(1.0e300)
     result = int(-1)
+    dist_face = int(-1)
     for k in range(count):
         s = (start + k) % count
         gap = wp.max(wp.max(d.fan[5 * s + 3] - hi, lo - d.fan[5 * s + 4]), zero)
@@ -378,14 +421,19 @@ def _cover(d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, count: int, start
         m2 = wp.min(m2, d2)
         if d0 <= eps_sq and d1 <= eps_sq and d2 <= eps_sq:
             if d.bound == 0:
-                return s
+                return s, s
             nrm = wp.normalize(wp.cross(f1 - f0, f2 - f0)) * wp.float64(d.bound)
-            if wp.dot(nrm, p0 - f0) <= d.tol and wp.dot(nrm, p1 - f0) <= d.tol and wp.dot(nrm, p2 - f0) <= d.tol:
-                return s
+            if (
+                wp.dot(nrm, p0 - f0) <= d.tol_surface
+                and wp.dot(nrm, p1 - f0) <= d.tol_surface
+                and wp.dot(nrm, p2 - f0) <= d.tol_surface
+            ):
+                return s, s
             result = -3
+            dist_face = s
     if m0 > eps_sq or m1 > eps_sq or m2 > eps_sq:
-        return -2
-    return result
+        return -2, -1
+    return result, dist_face
 
 
 @wp.func
@@ -405,7 +453,106 @@ def _behind_fan(d: _Data, p: wp.vec3d, a: int, b: int, keep: int, x: wp.vec3d, c
         if dist_sq_point_tri(p, p0, p1, p2) <= best_sq * (wp.float64(1.0) + wp.float64(1.0e-6)) + d.tol * d.tol:
             nrm = wp.normalize(wp.cross(p1 - p0, p2 - p0))
             side = wp.min(side, wp.float64(d.bound) * wp.dot(nrm, p - p0))
-    return side <= d.tol
+    return side <= d.tol_surface
+
+
+@wp.func
+def _corners_behind(
+    d: _Data, q0: wp.vec3d, q1: wp.vec3d, q2: wp.vec3d, a: int, b: int, keep: int, x: wp.vec3d, count: int, stamp: int
+):
+    """For bounding meshes: the corners of an original piece lie on the correct side of the fan,
+    except corners closer to a face outside the ring, which keep their side there."""
+    for c in range(3):
+        qc = q0
+        if c == 1:
+            qc = q1
+        elif c == 2:
+            qc = q2
+        _sc, dc = _fan_closest(d, qc, count)
+        if _behind_fan(d, qc, a, b, keep, x, count, dc):
+            continue
+        if not grid_any_closer(
+            d.grid,
+            qc,
+            dc * (wp.float64(1.0) - wp.float64(1.0e-9)),
+            d.pos,
+            d.tri,
+            d.tri_alive,
+            d.tri_mark,
+            stamp,
+            d.tri_tested,
+            _next_stamp(d),
+        ):
+            return False
+    return True
+
+
+@wp.func
+def _side_ok(
+    d: _Data, p0: wp.vec3d, p1: wp.vec3d, p2: wp.vec3d, a: int, b: int, keep: int, x: wp.vec3d, count: int, stamp: int
+):
+    """For bounding meshes: an original piece whose distance one fan face covers lies on the
+    correct side of the fan. Pieces behind a single covering face pass; the others are bisected
+    (on the scratch stack, nothing is stored) down to max_dist, where their corners are checked.
+    """
+    eps_sq = d.max_dist * d.max_dist
+    d.stack[0] = p0
+    d.stack[1] = p1
+    d.stack[2] = p2
+    n = int(1)
+    while n > 0:
+        n -= 1
+        q0 = d.stack[3 * n]
+        q1 = d.stack[3 * n + 1]
+        q2 = d.stack[3 * n + 2]
+        sf, _fd = _cover(d, q0, q1, q2, count, 0)
+        if sf >= 0:
+            continue
+        l01 = wp.length_sq(q1 - q0)
+        l12 = wp.length_sq(q2 - q1)
+        l20 = wp.length_sq(q0 - q2)
+        lmax = wp.max(wp.max(l01, l12), l20)
+        if lmax <= eps_sq:
+            if not _corners_behind(d, q0, q1, q2, a, b, keep, x, count, stamp):
+                return False
+            continue
+        # Lipschitz: corners behind the fan and farther from it than lmax / sqrt(3) leave no room
+        # for the fan to pass between them, so the whole piece is behind it
+        r_sq = lmax / wp.float64(3.0)
+        clear = bool(True)
+        for c in range(3):
+            qc = q0
+            if c == 1:
+                qc = q1
+            elif c == 2:
+                qc = q2
+            _sc, dc = _fan_closest(d, qc, count)
+            if dc < r_sq or not _behind_fan(d, qc, a, b, keep, x, count, dc):
+                clear = False
+                break
+        if clear:
+            continue
+        if 3 * (n + 2) > d.stack.shape[0]:
+            return False
+        if l12 > l01 and l12 >= l20:
+            tq = q0
+            q0 = q1
+            q1 = q2
+            q2 = tq
+        elif l20 > l01:
+            tq = q2
+            q2 = q1
+            q1 = q0
+            q0 = tq
+        m = wp.float64(0.5) * (q0 + q1)
+        d.stack[3 * n] = q0
+        d.stack[3 * n + 1] = m
+        d.stack[3 * n + 2] = q2
+        d.stack[3 * n + 3] = m
+        d.stack[3 * n + 4] = q1
+        d.stack[3 * n + 5] = q2
+        n += 2
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -472,6 +619,7 @@ def _evaluate(d: _Data, a: int, b: int):
                 k += 1
 
     x = d.pos[keep]
+    x32 = d.out[keep]
     if d.locked[keep] != 0:
         if not feasible(d.plane_n, d.plane_d, k, d.tol, x):
             return False, keep, zero, wp.float64(0.0), 0, stamp
@@ -479,8 +627,10 @@ def _evaluate(d: _Data, a: int, b: int):
         ok, xo = place(qa, qb, wp.float64(0.5) * (d.pos[a] + d.pos[b]), d.plane_n, d.plane_d, k, d.tol)
         if not ok:
             return False, keep, zero, wp.float64(0.0), 0, stamp
-        # validate exactly the float32 position that will be returned
-        x = wp.vec3d(wp.vec3(xo + d.center)) - d.center
+        # validate the float32 position that will be returned
+        x32 = wp.vec3(xo + d.center)
+        x = wp.vec3d(x32) - d.center
+    d.out[d.out.shape[0] - 1] = x32
     cost = wp.max(quadric_eval(qa, qb, qc, x), wp.float64(0.0))
     return True, keep, x, cost, count, stamp
 
@@ -508,6 +658,12 @@ def _validate(d: _Data, a: int, b: int, keep: int, x: wp.vec3d, count: int, stam
         if wp.length_sq(n_new) <= wp.float64(1.0e-24) * lmax * lmax:
             return False, 0, wp.float64(0.0)
 
+    # the new vertex must be near the original surface: one BVH query, before the grid scans whose
+    # cost grows with the size of the new faces
+    ok_x, s_x, face_x = _signed_dist(d, x)
+    if not ok_x:
+        return False, 0, wp.float64(0.0)
+
     # the new faces may not intersect each other
     for r in range(count):
         nidx, p0, p1, p2 = _subst(d, d.ring[r], a, b, keep, x)
@@ -517,24 +673,6 @@ def _validate(d: _Data, a: int, b: int, keep: int, x: wp.vec3d, count: int, stam
             nidx2, q0, q1, q2 = _subst(d, d.ring[s], a, b, keep, x)
             if not _degenerate(nidx2) and tris_intersect(nidx, p0, p1, p2, nidx2, q0, q1, q2):
                 return False, 0, wp.float64(0.0)
-
-    ok_x, s_x, _face_x = _signed_dist(d, x)
-    if not ok_x:
-        return False, 0, wp.float64(0.0)
-
-    # simplified -> original: the new vertex was checked above, now the new faces
-    for r in range(count):
-        nidx, p0, p1, p2 = _subst(d, d.ring[r], a, b, keep, x)
-        if _degenerate(nidx):
-            continue
-        sd = wp.vec3d()
-        for k in range(3):
-            if nidx[k] == keep:
-                sd[k] = s_x
-            else:
-                sd[k] = d.vert_dist[nidx[k]]
-        if not _face_near_original(d, p0, p1, p2, sd):
-            return False, 0, wp.float64(0.0)
 
     # no intersections with the rest of the mesh; counts the grid registrations the commit needs
     needed = int(0)
@@ -564,6 +702,23 @@ def _validate(d: _Data, a: int, b: int, keep: int, x: wp.vec3d, count: int, stam
             return False, 0, wp.float64(0.0)
         needed += visited
 
+    # simplified -> original: the new vertex was checked above, now the new faces
+    for r in range(count):
+        nidx, p0, p1, p2 = _subst(d, d.ring[r], a, b, keep, x)
+        if _degenerate(nidx):
+            continue
+        sd = wp.vec3d()
+        fc = wp.vec3i()
+        for k in range(3):
+            if nidx[k] == keep:
+                sd[k] = s_x
+                fc[k] = face_x
+            else:
+                sd[k] = d.vert_dist[nidx[k]]
+                fc[k] = d.vert_face[nidx[k]]
+        if not _face_near_original(d, p0, p1, p2, sd, fc):
+            return False, 0, wp.float64(0.0)
+
     # original -> simplified. The new faces and their boxes are cached; degenerate ones get an
     # empty box.
     big = wp.float64(1.0e300)
@@ -579,8 +734,8 @@ def _validate(d: _Data, a: int, b: int, keep: int, x: wp.vec3d, count: int, stam
             d.fan[5 * r + 3] = wp.min(wp.min(p0, p1), p2)
             d.fan[5 * r + 4] = wp.max(wp.max(p0, p1), p2)
     # Every leaf attached to the ring must be covered by one new face; leaves that straddle several
-    # faces are bisected down to the floor, where their corners alone are checked. The new leaves
-    # go to the free pool slots from state[_ST_LEAVES] on.
+    # faces are bisected down to the floor. The new leaves go to the free pool slots from
+    # state[_ST_LEAVES] on.
     floor_sq = _FLOOR_SQ * eps * eps
     used = d.state[_ST_LEAVES]
     k = used
@@ -596,19 +751,21 @@ def _validate(d: _Data, a: int, b: int, keep: int, x: wp.vec3d, count: int, stam
                 q0 = d.leaf_stack[3 * n]
                 q1 = d.leaf_stack[3 * n + 1]
                 q2 = d.leaf_stack[3 * n + 2]
-                sf = _cover(d, q0, q1, q2, count, r)
+                sf, fd = _cover(d, q0, q1, q2, count, r)
                 if sf == -2:
                     return False, 0, wp.float64(0.0)
+                if sf == -3:
+                    # one face covers the distance: only the side is left to check, without
+                    # storing the pieces that check visits
+                    if not _side_ok(d, q0, q1, q2, a, b, keep, x, count, stamp):
+                        return False, 0, wp.float64(0.0)
+                    sf = fd
                 if sf < 0:
                     l01 = wp.length_sq(q1 - q0)
                     l12 = wp.length_sq(q2 - q1)
                     l20 = wp.length_sq(q0 - q2)
-                    # the distance is proved down to the floor; the side of a leaf that one face
-                    # covers in distance is checked at corners at most max_dist apart
-                    lim = floor_sq
-                    if sf == -3:
-                        lim = eps * eps
-                    if wp.max(wp.max(l01, l12), l20) > lim:
+                    lmax = wp.max(wp.max(l01, l12), l20)
+                    if lmax > floor_sq:
                         if n + 2 > _MAX_STACK:
                             return False, 0, wp.float64(0.0)
                         # bisect the longest edge
@@ -631,35 +788,27 @@ def _validate(d: _Data, a: int, b: int, keep: int, x: wp.vec3d, count: int, stam
                         d.leaf_stack[3 * n + 5] = q2
                         n += 2
                         continue
-                    # small enough: the corners are within max_dist of the fan (checked by _cover)
-                    # and, for bounding meshes, behind it; attach to the face nearest the centroid
-                    if d.bound != 0:
-                        for c in range(3):
-                            qc = q0
-                            if c == 1:
-                                qc = q1
-                            elif c == 2:
-                                qc = q2
-                            _sc, dc = _fan_closest(d, qc, count)
-                            # a corner closer to a face outside the ring keeps its side there
-                            if grid_any_closer(
-                                d.grid,
-                                qc,
-                                dc * (wp.float64(1.0) - wp.float64(1.0e-9)),
-                                d.pos,
-                                d.tri,
-                                d.tri_alive,
-                                d.tri_mark,
-                                stamp,
-                                d.tri_tested,
-                                _next_stamp(d),
-                            ):
-                                continue
-                            if not _behind_fan(d, qc, a, b, keep, x, count, dc):
-                                return False, 0, wp.float64(0.0)
+                    # floor: the distance must hold by the Lipschitz bound (every point is within
+                    # lmax / sqrt(3) of a corner), the side of bounding meshes is checked at the
+                    # corners; attach to the face nearest the centroid
+                    dmax = wp.float64(0.0)
+                    for c in range(3):
+                        qc = q0
+                        if c == 1:
+                            qc = q1
+                        elif c == 2:
+                            qc = q2
+                        _sc, dc = _fan_closest(d, qc, count)
+                        dmax = wp.max(dmax, dc)
+                    if wp.sqrt(dmax) + wp.sqrt(lmax / wp.float64(3.0)) > eps:
+                        return False, 0, wp.float64(0.0)
+                    if d.bound != 0 and not _corners_behind(d, q0, q1, q2, a, b, keep, x, count, stamp):
+                        return False, 0, wp.float64(0.0)
                     sf, _dcen = _fan_closest(d, (q0 + q1 + q2) / wp.float64(3.0), count)
                 if k >= d.leaf_face.shape[0]:
-                    d.state[_ST_STATUS] = _STATUS_GROW_LEAVES
+                    # ask the host for a larger pool, unless it is at its cap: then reject
+                    if d.state[_ST_LEAVES_FULL] == 0:
+                        d.state[_ST_STATUS] = _STATUS_GROW_LEAVES
                     return False, 0, wp.float64(0.0)
                 d.leaf_a[k] = q0
                 d.leaf_b[k] = q1
@@ -670,6 +819,7 @@ def _validate(d: _Data, a: int, b: int, keep: int, x: wp.vec3d, count: int, stam
     n_pts = k - used
 
     d.state[_ST_NEEDED] = needed
+    d.state[_ST_FACE_X] = face_x
     return True, n_pts, s_x
 
 
@@ -754,7 +904,9 @@ def _commit(d: _Data, a: int, b: int, keep: int, x: wp.vec3d, s_x: wp.float64, c
     _unlink_dead(d, keep)
 
     d.pos[keep] = x
+    d.out[keep] = d.out[d.out.shape[0] - 1]
     d.vert_dist[keep] = s_x
+    d.vert_face[keep] = d.state[_ST_FACE_X]
     d.quad_a[keep] = d.quad_a[a] + d.quad_a[b]
     d.quad_b[keep] = d.quad_b[a] + d.quad_b[b]
     d.quad_c[keep] = d.quad_c[a] + d.quad_c[b]
@@ -920,14 +1072,25 @@ def remesh_simplify(
     """
     if bound not in _BOUND_SIGN:
         raise ValueError(f"bound must be one of {tuple(_BOUND_SIGN)}, got {bound!r}")
-    if not max_distance > 0.0:
-        raise ValueError(f"max_distance must be positive, got {max_distance}")
+    if not 0.0 < max_distance < np.inf:
+        raise ValueError(f"max_distance must be positive and finite, got {max_distance}")
     vertices = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
-    faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    faces = np.asarray(faces).reshape(-1, 3)
     if len(faces) == 0:
         return vertices.astype(np.float32), faces.astype(np.int32)
+    if not np.issubdtype(faces.dtype, np.integer):
+        raise ValueError(f"faces must hold integer indices, got {faces.dtype}")
+    faces = faces.astype(np.int64)
+    if faces.min() < 0 or faces.max() >= len(vertices):
+        raise ValueError(f"face indices must lie in [0, {len(vertices)}), got [{faces.min()}, {faces.max()}]")
+    if not np.isfinite(vertices[faces]).all():
+        raise ValueError("vertices referenced by faces must be finite")
 
-    pos, faces = preprocess.weld(vertices, faces)
+    # work on the float32 positions that will be returned, so that no check is undone by rounding
+    pos, faces = preprocess.weld(vertices.astype(np.float32).astype(np.float64), faces)
+    pos32 = pos.astype(np.float32)
+    if len(faces) == 0:
+        return pos32, faces.astype(np.int32)
     center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
     pos = pos - center  # better float32 precision in the BVH
     nv, m = len(pos), len(faces)
@@ -942,11 +1105,13 @@ def remesh_simplify(
         )
         d = _Data()
         d.pos = wp.array(pos, dtype=wp.vec3d)
+        d.out = wp.array(np.vstack([pos32, np.zeros((1, 3), np.float32)]), dtype=wp.vec3)
         d.tri = wp.array(faces.astype(np.int32), dtype=wp.vec3i)
         d.tri_alive = wp.ones(m, dtype=wp.int32)
         d.vert_alive = wp.ones(nv, dtype=wp.int32)
         d.locked = wp.array(preprocess.locked_vertices(faces, nv), dtype=wp.int32)
         d.vert_dist = wp.zeros(nv, dtype=wp.float64)
+        d.vert_face = wp.array(vert_head // 3, dtype=wp.int32)
         d.version = wp.zeros(nv, dtype=wp.int32)
         d.dirty = wp.zeros(nv, dtype=wp.int32)
         d.quad_a = wp.array(quad_a, dtype=wp.mat33d)
@@ -957,7 +1122,8 @@ def remesh_simplify(
         d.orig_mesh = orig_mesh.id
         d.orig_pos = wp.array(pos, dtype=wp.vec3d)
         d.orig_tri = wp.array(faces.astype(np.int32), dtype=wp.vec3i)
-        d.heap = heap_create(3 * m + 64 * nv)
+        # a full heap defers candidates to the next pass
+        d.heap = heap_create(4 * m + 1024)
         d.tri_mark = wp.zeros(m, dtype=wp.int32)
         d.tri_tested = wp.zeros(m, dtype=wp.int32)
         d.vert_mark = wp.zeros(nv, dtype=wp.int32)
@@ -968,6 +1134,7 @@ def remesh_simplify(
         d.leaf_stack = wp.zeros(3 * _MAX_STACK, dtype=wp.vec3d)
         d.fan = wp.zeros(5 * _MAX_RING, dtype=wp.vec3d)
         d.stack = wp.zeros(4 * _MAX_STACK, dtype=wp.vec3d)
+        d.stack_face = wp.zeros(_MAX_STACK, dtype=wp.vec3i)
         d.state = wp.zeros(_STATE_SIZE, dtype=wp.int32)
         d.center = wp.vec3d(*center)
         d.max_dist = float(max_distance)
@@ -1001,13 +1168,22 @@ def remesh_simplify(
             d.leaf_next.numpy()[:n] = nxt
             state[_ST_LEAVES] = n
 
+        last_grow = [-1]
+
         def grow_leaves():
-            # drop dead leaves; double the pool if it is still more than half full
+            # Drop dead leaves; double the pool if it is still more than half full, or if the last
+            # growth made no room for a single collapse, up to the cap.
             n = int(state[_ST_LEAVES])
             live = np.flatnonzero(d.leaf_face.numpy()[:n] >= 0)
             capacity = len(d.leaf_face)
-            if 2 * len(live) > capacity:
-                capacity *= 2
+            stalled = last_grow[0] == int(state[_ST_COLLAPSES])
+            last_grow[0] = int(state[_ST_COLLAPSES])
+            if 2 * len(live) > capacity or stalled:
+                if 2 * capacity <= max_leaves:
+                    capacity *= 2
+                elif stalled or 8 * len(live) > 7 * capacity:
+                    # at the cap and nearly full: reject collapses that need leaves until the next pass
+                    state[_ST_LEAVES_FULL] = 1
             set_leaves(
                 d.leaf_a.numpy()[live],
                 d.leaf_b.numpy()[live],
@@ -1016,6 +1192,8 @@ def remesh_simplify(
                 capacity,
             )
 
+        # about 80 bytes per leaf: at most a few hundred MB
+        max_leaves = 32 * m + (1 << 22)
         set_leaves(pos[faces[:, 0]], pos[faces[:, 1]], pos[faces[:, 2]], np.arange(m), 4 * m + 1024)
 
         def build_grid():
@@ -1031,6 +1209,9 @@ def remesh_simplify(
             t_pass = time.perf_counter()
             before = int(state[_ST_COLLAPSES])
             build_grid()
+            if state[_ST_LEAVES_FULL]:
+                state[_ST_LEAVES_FULL] = 0
+                grow_leaves()
             wp.launch(_seed_kernel, dim=1, inputs=[d, only_dirty])
             only_dirty = 1
             rebuilds = 0
@@ -1056,5 +1237,6 @@ def remesh_simplify(
     used = np.unique(out_faces)
     remap = np.full(nv, -1, dtype=np.int64)
     remap[used] = np.arange(len(used))
-    out_pos = (pos_np[used] + center).astype(np.float32)
+    # bit-exact: unmoved vertices keep their input values, moved ones the validated float32 values
+    out_pos = d.out.numpy()[used]
     return out_pos, remap[out_faces].astype(np.int32)

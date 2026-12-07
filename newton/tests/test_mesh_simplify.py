@@ -434,13 +434,17 @@ class TestMeshSimplify(unittest.TestCase):
     def test_open_mesh_keeps_boundary(self):
         v, f = _cube(8)
         f = f[v[f].mean(axis=1)[:, 2] < 0.49]  # remove the top side
+        # boundary just above z = 0, far from the bounding-box center: rounding through a centered
+        # frame would perturb it
+        v = v + np.array([0.3, 0.0, -0.5])
+        v[v[:, 2] == 0.0, 2] = 1.0e-12
         v1, f1 = remesh(v, f, method="simplify", max_distance=0.01)
         self.assertLess(len(f1), len(f))
         e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
         uniq, counts = np.unique(e, axis=0, return_counts=True)
-        boundary = v[np.unique(uniq[counts == 1])]
-        gap = np.min(np.linalg.norm(boundary[:, None] - v1[None], axis=2), axis=1)
-        self.assertLess(gap.max(), 1.0e-6)
+        out = {tuple(p) for p in v1.astype(np.float32)}
+        for p in v[np.unique(uniq[counts == 1])].astype(np.float32):
+            self.assertIn(tuple(p), out, "boundary vertices must be returned bit-exact")
 
     def test_unwelded_input(self):
         v, f = _torus(nu=48, nv=16)
