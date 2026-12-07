@@ -143,6 +143,12 @@ Standard observables
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+   * - ``TENDON_SEGMENT_TENSION``, ``TENDON_SEGMENT_LENGTH``,
+       ``TENDON_SEGMENT_ELONGATION``, ``TENDON_SEGMENT_ACTIVE``
+     - Axial tension [N], straight length [m], signed elongation [m], or activity,
+       indexed by authored tendon segment. The fields use the lowercase kind names.
+     - :class:`~newton.solvers.SolverXPBD` and :class:`~newton.solvers.SolverVBD`
+       (with at least one VBD iteration and native rigid-body integration)
 
 :class:`~newton.solvers.SolverKamino` computes acceleration as the discrete
 step-average ``(body_qd_out - body_qd_in) / dt``. Across an impact, this includes
