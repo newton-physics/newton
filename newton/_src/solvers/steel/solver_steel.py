@@ -57,7 +57,12 @@ from .contact_torsion import (
 )
 from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
 from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
-from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
+from .friction_patches import (
+    _FrictionPatchState,
+    finish_patch_impulses_of_routes,
+    link_patch_rows_of_routes,
+    seed_patch_impulses,
+)
 from .kernels import (
     CONTACT_GENERATION_NONE,
     CONTACT_ROW_FAMILIES,
@@ -7944,31 +7949,29 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         if self._friction_anchors_enabled:
             if has_contacts:
-                for route, parents, mu, impulses in self._patch_row_arrays():
-                    wp.launch(
-                        finish_patch_impulses,
-                        dim=contacts.rigid_contact_max,
-                        inputs=[
-                            contacts.rigid_contact_count,
-                            self._friction_patches.current,
-                            state_in.body_q,
-                            state_out.body_q,
-                            state_out.body_qd,
-                            model.body_com,
-                            self._body_to_articulation,
-                            contacts.rigid_contact_surface_velocity,
-                            self._contact_world,
-                            self._contact_slot,
-                            self._contact_path,
-                            self._contact_slots_needed,
-                            route,
-                            parents,
-                            mu,
-                            impulses,
-                            dt,
-                        ],
-                        device=model.device,
-                    )
+                route_active, route_arrays = self._patch_route_arrays()
+                wp.launch(
+                    finish_patch_impulses_of_routes,
+                    dim=contacts.rigid_contact_max,
+                    inputs=[
+                        contacts.rigid_contact_count,
+                        self._friction_patches.current,
+                        state_in.body_q,
+                        state_out.body_q,
+                        state_out.body_qd,
+                        model.body_com,
+                        self._body_to_articulation,
+                        contacts.rigid_contact_surface_velocity,
+                        self._contact_world,
+                        self._contact_slot,
+                        self._contact_path,
+                        self._contact_slots_needed,
+                        route_active,
+                        *(array for arrays in route_arrays for array in arrays),
+                        dt,
+                    ],
+                    device=model.device,
+                )
                 self._friction_patches.store(state_in)
             else:
                 self._friction_patches.previous.valid.zero_()
@@ -10013,6 +10016,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._propagation_active:
             yield 2, self._propagation_row_parent, self._propagation_row_mu, self._propagation_impulses
 
+    def _patch_route_arrays(self):
+        """Return which of the routes 0, 1, 2 hold contact rows and ``(row_parent, row_mu, impulses)`` of each.
+
+        An inactive route gets the dense arrays as placeholders, which the fused patch kernels do not touch.
+        """
+        routes = {route: arrays for route, *arrays in self._patch_row_arrays()}
+        active = wp.vec3i(*(int(route in routes) for route in range(3)))
+        return active, [routes.get(route, routes[0]) for route in range(3)]
+
     def _gather_warmstart(self, contacts: Contacts, route: int, dt: float) -> None:
         """Seed one row family's contact impulses (route 0 dense, 1 free-body, 2 propagation) from the previous step."""
         if route == 0:
@@ -11041,23 +11053,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._friction_anchors_enabled:
                 # Chain each region's normal rows and share the friction budget among the
                 # anchors that received rows.
-                for route, parents, mu, _impulses in self._patch_row_arrays():
-                    wp.launch(
-                        link_patch_rows,
-                        dim=contacts.rigid_contact_max,
-                        inputs=[
-                            contacts.rigid_contact_count,
-                            self._friction_patches.view,
-                            self._contact_world,
-                            self._contact_slot,
-                            self._contact_path,
-                            self._contact_slots_needed,
-                            route,
-                            parents,
-                            mu,
-                        ],
-                        device=model.device,
-                    )
+                route_active, route_arrays = self._patch_route_arrays()
+                wp.launch(
+                    link_patch_rows_of_routes,
+                    dim=contacts.rigid_contact_max,
+                    inputs=[
+                        contacts.rigid_contact_count,
+                        self._friction_patches.view,
+                        self._contact_world,
+                        self._contact_slot,
+                        self._contact_path,
+                        self._contact_slots_needed,
+                        route_active,
+                        *(array for parents, mu, _impulses in route_arrays for array in (parents, mu)),
+                    ],
+                    device=model.device,
+                )
 
         if mf_active:
             # Contact rows precede the free-body velocity-limit rows in each world.
