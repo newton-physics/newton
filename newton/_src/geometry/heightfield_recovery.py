@@ -9,6 +9,7 @@ import warp as wp
 
 from ..utils.heightfield import HeightfieldData, heightfield_point_below
 from .contact_data import CONTACT_SORT_CONVEX_SUB_KEY_BITS, ContactData
+from .mpr import create_support_map_function
 from .simplex_solver import create_solve_closest_distance
 from .support_function import GeoTypeEx
 from .types import GeoType
@@ -26,7 +27,11 @@ _cast_func = wp.func(inline=False) if tuple(int(v) for v in wp.__version__.split
 
 def create_heightfield_recovery(support_func: Any, writer_func: Any):
     """Create a full-shape cast along local -Z against a heightfield top triangle."""
-    solve_gjk = create_solve_closest_distance(support_func)
+    # Callers cache convex-hull interior points in ``shape.center``; reuse them
+    # instead of rescanning the hull vertices on every GJK call of the cast.
+    solve_gjk = create_solve_closest_distance(
+        support_func, create_support_map_function(support_func, use_precomputed_center=True)
+    )
 
     @_cast_func
     def recover(
@@ -129,6 +134,11 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
             terrain_point = (b * edge_b + c * edge_c) / wp.max(1.0, b + c)
             lift = terrain_point[2] - support[2]
 
+        if shape.shape_type == GeoType.SPHERE:
+            # Lift the sphere's bottom point instead of its witness: a vertical
+            # push at an off-center witness would spin the sphere, which
+            # friction then turns into rolling.
+            terrain_point = relative_position + (lift - shape.scale[0]) * up
         contact.contact_normal_a_to_b = wp.quat_rotate(rotation, up)
         contact.contact_point_center = wp.quat_rotate(rotation, terrain_point - (0.5 * lift) * up) + origin
         contact.contact_distance = -lift
@@ -166,8 +176,17 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
             world_up = wp.quat_rotate(field_rotation, wp.vec3(0.0, 0.0, 1.0))
             local_up = wp.quat_rotate_inv(orientation, world_up)
             highest = support_func(shape, local_up, provider)
-            center[2] = local_position[2] + wp.dot(highest, local_up)
-            if not heightfield_point_below(field, elevations, center):
+            highest = local_position + wp.quat_rotate_inv(field_rotation, wp.quat_rotate(orientation, highest))
+            # Test the highest point both over the center and over its own
+            # footprint position: on a slope a long shape can be buried
+            # everywhere while its top rises above the surface over the center.
+            top_over_center = wp.vec3(center[0], center[1], highest[2])
+            top_in_footprint = wp.vec3(
+                wp.clamp(highest[0], -field.hx, field.hx), wp.clamp(highest[1], -field.hy, field.hy), highest[2]
+            )
+            if not heightfield_point_below(field, elevations, top_over_center) and not heightfield_point_below(
+                field, elevations, top_in_footprint
+            ):
                 return False
         relative_position = wp.quat_rotate_inv(field_rotation, position - origin)
         triangle_top = wp.max(0.0, wp.max(terrain.scale[2], terrain.auxiliary[2]))
@@ -180,6 +199,10 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
         contact.margin_a = margin_a
         contact.margin_b = margin_b
         contact.gap_sum = gap
+        if shape.shape_type == GeoType.SPHERE or shape.shape_type == GeoType.CAPSULE:
+            # Keep the rounded-shape witness convention of the GJK/MPR path and
+            # of the contact reducer, which rebuilds this radius per shape type.
+            contact.radius_eff_b = shape.scale[0]
         contact.sort_sub_key = ((pair[2] << 1) | 1) << CONTACT_SORT_CONVEX_SUB_KEY_BITS
         recovered = recover(
             terrain,
@@ -196,7 +219,11 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
             writer,
             contact,
         )
-        # For a buried object only the top triangles supply contacts.
+        # For a buried object only the top triangles supply contacts, so a
+        # triangle that the shape's upward cast misses must not fall back to
+        # the prism, whose extruded walls would push the shape sideways. The
+        # shape's interior point lies below the surface (checked above), so
+        # the cast always hits the triangle over that point.
         return not rim or recovered
 
     return try_recovery

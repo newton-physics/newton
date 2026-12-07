@@ -745,7 +745,7 @@ class TestHeightfield(unittest.TestCase):
                     self.assertAlmostEqual(float(point0[deepest][2]), 0.0, places=5)
 
     def test_heightfield_sunken_sphere_has_no_skirt_contact(self):
-        """A sphere sunk past its radius must not collide with the neighboring cells' extruded walls.
+        """Verify a sphere sunk past its radius does not collide with the neighboring cells' extruded walls.
 
         Once the sphere's center is below the surface it lies inside one cell's prism but beside its
         neighbors', within a radius of their extruded side walls. Those walls are inside the terrain;
@@ -828,9 +828,73 @@ class TestHeightfield(unittest.TestCase):
                     deepest = int(np.argmin(distance))
                     self.assertAlmostEqual(float(distance[deepest]), -expected_lift, places=3)
                     np.testing.assert_allclose(normal[deepest], (0.0, 0.0, 1.0), atol=1.0e-6)
-                    point_x = float(point0[deepest, 0])
-                    top = slope * (abs(point_x) if valley else point_x)
-                    self.assertAlmostEqual(float(point0[deepest, 2]) - top, 0.0, places=4)
+                    # The vertical push acts below the sphere's center.
+                    np.testing.assert_allclose(point0[deepest, :2], (x, y), atol=1.0e-5)
+
+    def test_heightfield_recovers_buried_tilted_box(self):
+        """Recover a thin box buried parallel to a steep slope whose top rises above the surface over its center."""
+        slope = 2.0
+        half_extents = (2.0, 0.1, 0.02)
+        depth = 1.2
+        grid = np.linspace(-2.0, 2.0, 41, dtype=np.float32)
+        # Align the box's long axis with the slope direction (1, 0, slope).
+        rotation = wp.quat_from_axis_angle(wp.vec3(0.0, -1.0, 0.0), float(np.arctan(slope)))
+        expected_lift = depth + half_extents[2] * np.hypot(slope, 1.0)
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                builder = newton.ModelBuilder()
+                builder.add_shape_heightfield(
+                    heightfield=Heightfield(np.tile(slope * grid, (41, 1)), 41, 41, hx=2.0, hy=2.0)
+                )
+                body = builder.add_body(xform=wp.transform((0.0, 0.0, -depth), rotation))
+                builder.add_shape_box(body=body, hx=half_extents[0], hy=half_extents[1], hz=half_extents[2])
+                model = builder.finalize()
+                distance, normal, _point0 = self._get_contact_kinematics(
+                    model, model.state(), reduce_contacts=reduce_contacts
+                )
+                self.assertGreater(len(distance), 0, "buried box has no contact")
+                self.assertAlmostEqual(float(np.min(distance)), -expected_lift, places=3)
+                np.testing.assert_allclose(normal[:, 2], 1.0, atol=1.0e-6)
+
+    def test_heightfield_recovered_sphere_contact_acts_through_center(self):
+        """Verify sphere recovery contacts act through the center and stay valid when the sphere rotates."""
+        radius = 0.034
+        slope = 40.0
+        depth = 1.1
+        x, y = 0.037, 0.012
+        grid = np.linspace(-1.0, 1.0, 21, dtype=np.float32)
+        expected_lift = depth + radius * np.hypot(slope, 1.0)
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                builder = newton.ModelBuilder()
+                builder.rigid_gap = 0.002
+                builder.add_shape_heightfield(heightfield=Heightfield(np.tile(slope * grid, (21, 1)), 21, 21))
+                body = builder.add_body(xform=wp.transform((x, y, slope * x - depth), wp.quat_identity()))
+                builder.add_shape_sphere(body=body, radius=radius)
+                model = builder.finalize()
+                state = model.state()
+
+                pipeline = newton.CollisionPipeline(model, reduce_contacts=reduce_contacts)
+                contacts = pipeline.contacts()
+                distance = wp.empty(contacts.rigid_contact_max, dtype=float, device=model.device)
+                pipeline.collide(state, contacts)
+                newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distance)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertGreater(count, 0)
+                before = distance.numpy()[:count]
+                deepest = int(np.argmin(before))
+                self.assertAlmostEqual(float(before[deepest]), -expected_lift, places=3)
+                # A vertical push away from the center would spin the sphere.
+                point1 = contacts.rigid_contact_point1.numpy()[deepest]
+                np.testing.assert_allclose(point1[:2], 0.0, atol=1.0e-5)
+
+                # Rotating a sphere in place must not change its contact distances.
+                rotated = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi)
+                state.body_q.assign(
+                    np.array(((x, y, slope * x - depth, *rotated),), dtype=np.float32),
+                )
+                newton.eval_rigid_contact_kinematics(model, state, contacts, out_distance=distance)
+                np.testing.assert_allclose(distance.numpy()[:count], before, atol=1.0e-4)
 
     def test_heightfield_recovers_sphere_touching_top_edge(self):
         """Recover a sphere that intersects the real rim and ignore a sphere below it."""
@@ -846,7 +910,7 @@ class TestHeightfield(unittest.TestCase):
         deepest = int(np.argmin(distance))
         self.assertAlmostEqual(float(distance[deepest]), -0.01 - np.sqrt(radius**2 - 0.01**2), places=3)
         np.testing.assert_allclose(normal[deepest], (0.0, 0.0, 1.0), atol=1.0e-6)
-        np.testing.assert_allclose(point0[deepest, (0, 2)], (1.0, 0.0), atol=1.0e-5)
+        np.testing.assert_allclose(point0[deepest, :2], (1.01, 0.025), atol=1.0e-5)
 
         state.body_q.assign(np.array(((1.01, 0.025, -0.06, 0.0, 0.0, 0.0, 1.0),), dtype=np.float32))
         distance, _, _ = self._get_contact_kinematics(model, state)

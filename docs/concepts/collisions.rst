@@ -1037,6 +1037,19 @@ often be improved by attaching a precomputed SDF to the mesh (``mesh.build_sdf(.
    extraction from the grid. For soft contacts, the collision pipeline automatically
    samples the heightfield signed distance and normal.
 
+   Each cell triangle is extruded 1 m downward into a prism for GJK/MPR. Contacts on a
+   prism's extruded side or bottom faces are dropped, because those faces lie inside the
+   terrain and would push a sunken shape sideways. A convex shape whose interior point and
+   highest point both lie below the surface is treated as buried: instead of prism
+   contacts, each triangle under it yields one contact whose normal is the heightfield's
+   local +Z and whose depth is the vertical lift that clears that triangle. Outside the
+   grid footprint, such a contact is only generated when the shape intersects the top
+   triangle, since the terrain has no side walls there. The heightfield's broad-phase
+   bounds extend 2 m below its lowest sample, so shapes buried deeper than that receive no
+   heightfield contacts. :class:`~newton.solvers.SolverXPBD` additionally limits the
+   push-out speed of heightfield contacts to 1 m/s; other solvers resolve the reported
+   depth according to their own contact model.
+
 .. note::
    **SDF** in this table refers to shapes with precomputed SDF data. There is no
    ``GeoType.SDF`` enum value; this row is a conceptual collision mode for shapes
