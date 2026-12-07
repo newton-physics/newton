@@ -3,8 +3,8 @@
 
 """Rendering benchmarks for the site-backed camera sensor.
 
-``FastSensorCamera`` and ``FastSensorCameraPixel`` measure a Franka opening a
-kitchen drawer with tiled and pixel-priority rendering in CI. The other scene
+``FastSensorCamera`` measures a Franka opening a kitchen drawer and
+``FastSensorCameraCloth`` a cloth draping over a sphere in CI. The other scene
 benchmarks cover varying visual complexity and are intended for hill-climbing
 renderer performance:
 
@@ -1091,18 +1091,12 @@ class FastSensorCamera(SceneBenchmark):
     params = ([64], [4096], [MOTION_FRAME_COUNT])
 
 
-class FastSensorCameraPixel(SceneBenchmark):
-    scene = "franka_cabinet"
-    render_order = SensorCamera.RenderOrder.PIXEL_PRIORITY
-    params = ([64], [4096], [MOTION_FRAME_COUNT])
-
-
 class SensorCameraShapes256(SceneBenchmark):
     scene = "shapes_256"
     params = ([64], [4096], [MOTION_FRAME_COUNT])
 
 
-class SensorCameraCloth(SceneBenchmark):
+class FastSensorCameraCloth(SceneBenchmark):
     scene = "cloth"
     params = ([64], [4096], [MOTION_FRAME_COUNT])
 
@@ -1199,10 +1193,9 @@ if __name__ == "__main__":
 
     benchmark_list = {
         "FastSensorCamera": FastSensorCamera,
-        "FastSensorCameraPixel": FastSensorCameraPixel,
         "SensorCameraQuadruped": SensorCameraQuadruped,
         "SensorCameraShapes256": SensorCameraShapes256,
-        "SensorCameraCloth": SensorCameraCloth,
+        "FastSensorCameraCloth": FastSensorCameraCloth,
         "SensorCameraParticles": SensorCameraParticles,
         "SensorCameraGaussians": SensorCameraGaussians,
     }

@@ -668,7 +668,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "simulation.bench_mujoco.FastAllegro.track_p95_step_time",
             "simulation.bench_mujoco.FastAllegro.track_simulate",
             "simulation.bench_sensor_camera.FastSensorCamera.track_render_color_depth",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.track_render_color_depth",
+            "simulation.bench_sensor_camera.FastSensorCameraCloth.track_render_color_depth",
             "simulation.bench_inverse_dynamics.FastInverseDynamics.time_eval_inverse_dynamics_force",
         )
         dashboard_benchmarks = (
