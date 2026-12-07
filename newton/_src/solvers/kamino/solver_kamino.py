@@ -1220,8 +1220,9 @@ class SolverKamino(SolverBase, CouplingInterface):
             control: The control input.
                 Defaults to `None` which means the control values from the
                 :class:`Model` are used.
-            contacts: The contact information from Newton's collision pipeline.
-                Required when passing contact-indexed ``observables``.
+            contacts: The contacts detected by a Newton collision pipeline, or ``None`` when the
+                solver owns one. Contact-indexed ``observables`` must be allocated against these
+                contacts, or against :attr:`contacts` with an owned pipeline.
             dt: The time step (typically in seconds).
             observables: Optional solver observable arrays allocated by :meth:`observables`.
                 Contact points use ``state_in`` body frames; wrenches are world-frame
