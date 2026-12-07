@@ -357,10 +357,11 @@ class TestRedundantRowCheck(NewtonTestCase):
         with self.assertRaises(ValueError):
             shift.load(problem.dim, problem.row_offset, problem.rows, factor)
 
-        # Check that scratch arrays too small, of another batch size, or overlapping are rejected
+        # Check that scratch arrays empty, too small, of another batch size, or overlapping are rejected
         rows = problem.max_rows
         alias = wp.array(ptr=factor.ptr + 4, shape=(3, size - 1), dtype=wp.float32, device=self.device)
         for name, factor_scratch, block_scratch in (
+            ("empty", wp.zeros((3, 0), dtype=wp.float32, device=self.device), block),
             ("small", wp.zeros((3, rows * rows - 1), dtype=wp.float32, device=self.device), None),
             ("batch", wp.zeros((2, rows * rows), dtype=wp.float32, device=self.device), None),
             ("shared", factor, factor),

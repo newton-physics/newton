@@ -710,7 +710,9 @@ def _make_check_kernel():
 
 
 def _overlap(a: wp.array, b: wp.array) -> bool:
-    """Whether the memory spans of two arrays overlap."""
+    """Whether the memory spans of two arrays overlap, which empty arrays without memory never do."""
+    if a.ptr is None or b.ptr is None:
+        return False
     return a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
 
 
