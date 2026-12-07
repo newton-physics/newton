@@ -1895,8 +1895,9 @@ class SolverSteel(SolverBase, CouplingInterface):
           it nonnegative.
         - ``steel:rigid_body_max_linear_velocity`` [m/s] and ``steel:rigid_body_max_angular_velocity`` [rad/s]
           bound the velocity of free bodies (``physxRigidBody:maxLinearVelocity`` and
-          ``physxRigidBody:maxAngularVelocity``, default unbounded). The solver adds their rows only when
-          a free body has a finite limit at construction; notify ``BODY_PROPERTIES`` after editing them.
+          ``physxRigidBody:maxAngularVelocity``, default unbounded; zero and negative values also leave
+          the velocity unbounded). The solver adds their rows only when a free body has a finite positive
+          limit at construction; notify ``BODY_PROPERTIES`` after editing them.
         - ``steel:rigid_body_max_depenetration_velocity`` [m/s] bounds the Baumgarte correction
           velocity of penetrating contacts on free bodies and articulation links
           (``physxRigidBody:maxDepenetrationVelocity``, default unbounded). A contact takes the
@@ -2156,8 +2157,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             enable_joint_velocity_limits: Enforce :attr:`~newton.Model.joint_velocity_limit`
                 of PRISMATIC, REVOLUTE and D6 DOFs with one row pair per limited DOF, after
                 scaling articulation velocities that already exceed a limit. The free-body limits of
-                :meth:`register_custom_attributes` are enforced whenever those attributes are
-                registered, independently of this option.
+                :meth:`register_custom_attributes` are independent of this option. Their rows exist
+                only when a free body has a finite positive limit at construction; such a solver
+                applies later edits of any free body's limits on the next step. On a solver
+                constructed without one, notifying ``BODY_PROPERTIES`` after adding such a limit
+                raises :class:`ValueError`; construct a new solver to enforce it.
             velocity_limit_activation_fraction: Create the velocity-limit rows of a DOF only
                 when ``|qd| >= velocity_limit_activation_fraction * limit``. ``0`` creates
                 them for every limited DOF each step; ``inf`` never creates them. The gate
@@ -3550,8 +3554,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         carried bias wrench one step later unless ``MODEL_PROPERTIES`` is notified. A kinematic free
         body that was removed from the response at construction cannot become dynamic
         again; reconstruct the solver in that case. Body notifications re-read the rigid-body velocity
-        limits on the host and raise :class:`ValueError` when a free body gains a finite limit on a solver
-        constructed without one. Constraint changes re-check the MuJoCo
+        limits on the host and raise :class:`ValueError` when a free body gains a finite positive limit on a
+        solver constructed without one. Constraint changes re-check the MuJoCo
         equality rows: enabling one that the solver does not enforce raises
         :class:`NotImplementedError`. Capacity status in
         :attr:`constraint_overflow` is not cleared, see :meth:`reset`.
