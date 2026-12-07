@@ -1780,11 +1780,21 @@ def _immovable_shapes(model: Model) -> np.ndarray | None:
     return kinematic | ~attached if kinematic.any() else None
 
 
-def _immovable_shape_pair_count(model: Model, immovable: np.ndarray, shape_pairs: np.ndarray | None) -> int:
+def _immovable_shape_pair_count(
+    model: Model,
+    immovable: np.ndarray,
+    shape_pairs: np.ndarray | None,
+    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | None,
+) -> int:
     """Count the pairs of two ``immovable`` shapes in the host list ``shape_pairs``, or that NXN and SAP test."""
     if shape_pairs is None:
         # The broad phases read collision groups and flags as they are now, not as finalized.
-        topology = _shape_contact_pair_broad_phase_topology(model, current=True)
+        shape_flags = model.shape_flags.numpy()
+        if broad_phase is not None:
+            # A supplied broad phase tests the shapes it was built with, whatever the model's flags are.
+            shape_flags = np.zeros_like(shape_flags)
+            shape_flags[broad_phase.world_index_map.numpy()] = int(ShapeFlags.COLLIDE_SHAPES)
+        topology = _shape_contact_pair_broad_phase_topology(model, shape_flags=shape_flags)
         return int(topology.count_pairs(immovable).sum())
     first, second = shape_pairs.T
     shape_body = model.shape_body.numpy()
@@ -2674,7 +2684,9 @@ class CollisionPipeline:
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
 
         if immovable_shapes is not None:
-            immovable_pair_count = _immovable_shape_pair_count(model, immovable_shapes, explicit_pairs_host)
+            immovable_pair_count = _immovable_shape_pair_count(
+                model, immovable_shapes, explicit_pairs_host, broad_phase_instance
+            )
             if immovable_pair_count:
                 warnings.warn(
                     "CollisionPipeline no longer generates contacts for static-kinematic and kinematic-kinematic "

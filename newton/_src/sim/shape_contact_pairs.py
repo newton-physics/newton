@@ -546,7 +546,9 @@ def _shape_contact_pair_override(model: Model | ModelView) -> tuple[bool, wp.arr
     return False, None
 
 
-def _shape_contact_pair_broad_phase_topology(model: Model | ModelView, *, current: bool = False) -> _ShapeContactPairs:
+def _shape_contact_pair_broad_phase_topology(
+    model: Model | ModelView, *, shape_flags: np.ndarray | None = None
+) -> _ShapeContactPairs:
     """Return the pair topology the NXN and SAP broad phases enumerate from.
 
     Those broad phases never read ``model.shape_contact_pairs``. They test all shapes
@@ -556,22 +558,23 @@ def _shape_contact_pair_broad_phase_topology(model: Model | ModelView, *, curren
 
     Args:
         model: The simulation model.
-        current: Rebuild from the model arrays even when the finalized topology
-            exists, so that arrays edited after finalization count.
+        shape_flags: Rebuild from the model arrays even when the finalized topology
+            exists, so that arrays edited after finalization count, with these
+            flags in place of ``model.shape_flags``.
 
     Returns:
         The finalized topology, or one rebuilt from the model arrays when a pair
-        array was assigned or ``current`` is set.
+        array was assigned or ``shape_flags`` is given.
     """
     supplied, _ = _shape_contact_pair_override(model)
-    if not supplied and not current:
+    if not supplied and shape_flags is None:
         return _shape_contact_pair_topology(model)
     filters = np.asarray(model.shape_collision_filter_pairs_array(), dtype=np.int64).reshape((-1, 2))
     return _ShapeContactPairs(
         model.shape_body.numpy(),
         model.shape_world.numpy(),
         model.shape_collision_group.numpy(),
-        model.shape_flags.numpy(),
+        model.shape_flags.numpy() if shape_flags is None else shape_flags,
         (filters[:, 0] << 32) | filters[:, 1],
         model.world_count,
     )

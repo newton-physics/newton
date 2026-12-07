@@ -254,6 +254,31 @@ class TestKinematicLinks(unittest.TestCase):
                     count = _rigid_contact_count(model, broad_phase=broad_phase, include_static_kinematic_pairs=True)
                     self.assertEqual(count > 0, warns)
 
+    def test_immovable_pair_warning_follows_supplied_broad_phase(self):
+        model = _build_contact_pair("static", "kinematic")
+        colliding = model.shape_flags.numpy().copy()
+        kinematic_off = colliding.copy()
+        kinematic_off[1] = 0
+        # The broad phase's shapes decide, not the model's flags; without flags it tests every shape.
+        for model_flags, broad_phase_flags, warns in ((colliding, kinematic_off, False), (kinematic_off, None, True)):
+            model.shape_flags.assign(model_flags)
+            for broad_phase_type in (newton.geometry.BroadPhaseAllPairs, newton.geometry.BroadPhaseSAP):
+                with self.subTest(broad_phase=broad_phase_type.__name__, warns=warns):
+                    narrow_phase = newton.geometry.NarrowPhase(
+                        max_candidate_pairs=4,
+                        device=model.device,
+                        shape_aabb_lower=wp.zeros(model.shape_count, dtype=wp.vec3, device=model.device),
+                        shape_aabb_upper=wp.zeros(model.shape_count, dtype=wp.vec3, device=model.device),
+                    )
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", newton.NewtonWarning)
+                        newton.CollisionPipeline(
+                            model,
+                            broad_phase=broad_phase_type(model.shape_world, broad_phase_flags, device=model.device),
+                            narrow_phase=narrow_phase,
+                        )
+                    self.assertEqual(len(caught), int(warns))
+
     def test_immovable_filter_does_not_remove_dynamic_pairs(self):
         for shape_a, shape_b in [
             ("dynamic", "static"),
