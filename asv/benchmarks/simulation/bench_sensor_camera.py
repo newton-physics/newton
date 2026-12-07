@@ -16,14 +16,11 @@ renderer performance:
 - ``gaussians``: the camera circling a potted plant made of 20,000 Gaussian splats on a table.
 
 Like MuJoCo Warp's render benchmarks, every scene moves, and only the shape and particle BVH
-refit and the color and depth render, including the deformable sync it performs, are timed.
-Between timed frames, the robot and rigid scenes step their physics live, as MuJoCo Warp
-does: the Franka follows its task's joint targets and the ANYmal its locomotion policy, both
-with small per-world control noise so worlds drift apart, and the shapes fall under XPBD. Simulating the cloth and the granular
-material at every benchmark world count would take minutes, so one world's motion is
-simulated at setup and replayed into every world at a different phase. Physics never runs
-inside the timed region, so solver speed does not move the rendering numbers, though a
-change in how a scene moves still changes what is rendered.
+refit and the color and depth render, including its deformable sync, are timed. Between timed
+frames, the robot and rigid scenes step their physics live, with small per-world control noise
+so worlds drift apart. Simulating the cloth and the granular material at every world count
+would take minutes, so one world is simulated at setup and replayed into every world at a
+different phase.
 
 Each scene is described once as a :class:`ScenePreset` in :data:`SCENES` and is
 shared between the ASV benchmark classes and the preview generator, so
@@ -135,7 +132,7 @@ def _disable_collision_handling(builder: newton.ModelBuilder) -> None:
 
 def _anymal_policy_config() -> tuple[Path, dict]:
     """The newton-assets ANYmal C folder and its RL policy's configuration."""
-    import yaml  # noqa: PLC0415  # part of the examples extra, like the policy runtime
+    import yaml  # noqa: PLC0415  # part of the examples extra
 
     asset_path = newton.utils.download_asset("anybotics_anymal_c")
     with open(asset_path / "rl_policies" / "anymal.yaml", encoding="utf-8") as f:
@@ -444,14 +441,11 @@ def _build_gaussians() -> newton.ModelBuilder:
     return builder
 
 
-# A motion maps one world's builder and a loop phase in [0, 1) to that world's joint coordinates:
-# the joint position targets a robot follows.
 Motion = Callable[[newton.ModelBuilder, float], np.ndarray]
+"""Maps one world's builder and a loop phase in [0, 1) to its joint position targets."""
 
-# A recorder records one world's motion over a loop of MOTION_FRAME_COUNT frames, from the
-# scene's builder: body poses ``[frame, body, 7]`` and particle positions ``[frame, particle, 3]``,
-# ``None`` where the world has none.
 Recorder = Callable[[newton.ModelBuilder], tuple[np.ndarray | None, np.ndarray | None]]
+"""Records one world's motion loop: body poses ``[frame, body, 7]`` and particles ``[frame, particle, 3]``, or None."""
 
 MOTION_FRAME_COUNT = 120
 """Frames in one loop of a scene's motion, and frames each benchmark times."""
@@ -567,6 +561,9 @@ CONTROL_NOISE_STD = 0.01
 CONTROL_NOISE_RATE = 0.1
 """Time constant [s] of the joint target noise (MuJoCo Warp's default)."""
 
+_NOISE_DECAY = math.exp(-1.0 / (MOTION_FPS * CONTROL_NOISE_RATE))
+_NOISE_SCALE = CONTROL_NOISE_STD * math.sqrt(1.0 - _NOISE_DECAY**2)
+
 QUADRUPED_COMMAND = (0.0, 0.0, 1.5)
 """The ANYmal's velocity command, forward [m/s], lateral [m/s] and turning [rad/s]: turn in place."""
 
@@ -600,8 +597,7 @@ def noisy_joint_targets(
 ):
     """Set each world's driven joint targets to the task's targets at ``frame`` plus noise.
 
-    The noise is an Ornstein-Uhlenbeck process, like the one MuJoCo Warp's benchmarks add to
-    their controls, kept separate so it does not low-pass filter the task's targets.
+    The noise is kept in its own array so it does not low-pass filter the task's targets.
     """
     world, k = wp.tid()
     seed = (frame * noise.shape[0] + world) * noise.shape[1] + k
@@ -749,8 +745,6 @@ class Simulate(SceneMotion):
             self.coords = wp.array([c for c, _ in self.driven], dtype=wp.int32, device=device)
             self.half_range = wp.array([h for _, h in self.driven], dtype=wp.float32, device=device)
             self.noise = wp.zeros((rig.world_count, len(self.driven)), dtype=wp.float32, device=device)
-            self.rate = math.exp(-1.0 / (MOTION_FPS * CONTROL_NOISE_RATE))
-            self.scale = CONTROL_NOISE_STD * math.sqrt(1.0 - self.rate**2)
 
     def advance(self, rig: "SceneRig", frame: int) -> None:
         if self.driven:
@@ -763,8 +757,8 @@ class Simulate(SceneMotion):
                     self.half_range,
                     self.coords_per_world,
                     frame,
-                    self.rate,
-                    self.scale,
+                    _NOISE_DECAY,
+                    _NOISE_SCALE,
                     self.noise,
                 ],
                 outputs=[self.control.joint_target_q],
@@ -780,7 +774,7 @@ class Simulate(SceneMotion):
 
 
 class QuadrupedPolicy(SceneMotion):
-    """Walk the ANYmal with Newton's MuJoCo Warp-trained locomotion policy, as ``example_robot_policy`` does.
+    """Drive the ANYmal with Newton's MuJoCo Warp-trained locomotion policy, as ``example_robot_policy`` does.
 
     The policy acts every frame on a fixed velocity command, with control noise on its joint targets.
 
@@ -815,8 +809,6 @@ class QuadrupedPolicy(SceneMotion):
         self.previous_action = wp.zeros((rig.world_count, dofs), dtype=wp.float32, device=device)
         self.noise = wp.zeros((rig.world_count, dofs), dtype=wp.float32, device=device)
         self.half_range = wp.array(self.half_range, dtype=wp.float32, device=device)
-        self.rate = math.exp(-1.0 / (MOTION_FPS * CONTROL_NOISE_RATE))
-        self.scale = CONTROL_NOISE_STD * math.sqrt(1.0 - self.rate**2)
 
     def advance(self, rig: "SceneRig", frame: int) -> None:
         device = rig.model.device
@@ -836,8 +828,8 @@ class QuadrupedPolicy(SceneMotion):
                 self.default_q,
                 float(self.config["action_scale"]),
                 frame,
-                self.rate,
-                self.scale,
+                _NOISE_DECAY,
+                _NOISE_SCALE,
                 self.half_range,
                 self.noise,
                 self.previous_action,
