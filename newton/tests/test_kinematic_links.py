@@ -233,11 +233,11 @@ class TestKinematicLinks(unittest.TestCase):
                 with self.subTest(shape_a=shape_a, shape_b=shape_b, broad_phase=broad_phase, omitted=True):
                     if shape_a == "static" and shape_b == "static":
                         with warnings.catch_warnings():
-                            warnings.simplefilter("error", newton.NewtonWarning)
+                            warnings.simplefilter("error", newton.NewtonDeprecationWarning)
                             self.assertEqual(_rigid_contact_count(model, broad_phase=broad_phase), 0)
                     else:
-                        with self.assertWarnsRegex(newton.NewtonWarning, r"\(1 in this model\)") as caught:
-                            self.assertEqual(_rigid_contact_count(model, broad_phase=broad_phase), 0)
+                        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, r"\(1 in this model\)") as caught:
+                            self.assertGreater(_rigid_contact_count(model, broad_phase=broad_phase), 0)
                         self.assertEqual(caught.filename, __file__)
 
     def test_immovable_pair_warning_follows_groups_edited_after_finalize(self):
@@ -248,10 +248,9 @@ class TestKinematicLinks(unittest.TestCase):
                     model = _build_contact_pair("kinematic", "kinematic", groups=(1, 2) if warns else (1, 1))
                     model.shape_collision_group.assign(groups)
                     with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter("always", newton.NewtonWarning)
-                        self.assertEqual(_rigid_contact_count(model, broad_phase=broad_phase), 0)
-                    self.assertEqual(sum(issubclass(w.category, newton.NewtonWarning) for w in caught), int(warns))
-                    count = _rigid_contact_count(model, broad_phase=broad_phase, include_static_kinematic_pairs=True)
+                        warnings.simplefilter("always", newton.NewtonDeprecationWarning)
+                        count = _rigid_contact_count(model, broad_phase=broad_phase)
+                    self.assertEqual(len(caught), int(warns))
                     self.assertEqual(count > 0, warns)
 
     def test_immovable_pair_warning_follows_supplied_broad_phase(self):
@@ -271,7 +270,7 @@ class TestKinematicLinks(unittest.TestCase):
                         shape_aabb_upper=wp.zeros(model.shape_count, dtype=wp.vec3, device=model.device),
                     )
                     with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter("always", newton.NewtonWarning)
+                        warnings.simplefilter("always", newton.NewtonDeprecationWarning)
                         newton.CollisionPipeline(
                             model,
                             broad_phase=broad_phase_type(model.shape_world, broad_phase_flags, device=model.device),
@@ -296,7 +295,7 @@ class TestKinematicLinks(unittest.TestCase):
                     )
                     self.assertGreater(count, 0)
                     with warnings.catch_warnings():
-                        warnings.simplefilter("error", newton.NewtonWarning)
+                        warnings.simplefilter("error", newton.NewtonDeprecationWarning)
                         self.assertGreater(_rigid_contact_count(model, broad_phase=broad_phase), 0)
 
 

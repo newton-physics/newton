@@ -2089,7 +2089,7 @@ def _settle(model, solver, steps=12):
         model,
         rigid_contact_max=CONTACT_MAX,
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
-        include_static_kinematic_pairs=False,
+        include_static_kinematic_pairs=True,
     )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()

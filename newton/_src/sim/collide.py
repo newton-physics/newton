@@ -70,7 +70,7 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
-from ..utils.deprecation import external_stacklevel
+from ..utils.deprecation import warn_deprecation
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
 # option, which rejects some of them.
@@ -2019,9 +2019,13 @@ class CollisionPipeline:
                 and specialize internal buffers at construction, so do not modify or resize the
                 array while the pipeline is in use. Rebuild the pipeline after changing the pairs.
             include_static_kinematic_pairs: Whether to generate contacts for static-kinematic and
-                kinematic-kinematic pairs, which contacts cannot move. ``None`` (default) filters
-                them like ``False``, and warns when the model has such pairs at construction.
-                Static-static pairs are always filtered.
+                kinematic-kinematic pairs, which contacts cannot move. Set to ``False`` to filter
+                those pairs. Static-static pairs are always filtered. ``None`` (default) generates them.
+
+                .. deprecated:: 1.10
+                    Omitting the argument is deprecated for a model that has such pairs when the
+                    pipeline is constructed: the default will change to ``False``. Pass ``True``
+                    to keep their contacts.
             sdf_hydroelastic_config: Configuration for hydroelastic collision
                 handling. Defaults to None.
             shape_pairs_max: Override for the broad-phase candidate-pair
@@ -2224,7 +2228,7 @@ class CollisionPipeline:
         self.reduce_contacts = reduce_contacts
         self._body_pair_reduction = body_pair_reduction
         self.requires_grad = requires_grad
-        self.include_static_kinematic_pairs = bool(include_static_kinematic_pairs)
+        self.include_static_kinematic_pairs = include_static_kinematic_pairs is None or include_static_kinematic_pairs
         self.speculative_contact_gap_max = speculative_contact_gap_max
         self._speculative_enabled = speculative_contact_gap_max is not None
         contact_writer = write_contact_speculative if self._speculative_enabled else write_contact
@@ -2688,12 +2692,11 @@ class CollisionPipeline:
                 model, immovable_shapes, explicit_pairs_host, broad_phase_instance
             )
             if immovable_pair_count:
-                warnings.warn(
-                    "CollisionPipeline no longer generates contacts for static-kinematic and kinematic-kinematic "
-                    f"shape pairs by default ({immovable_pair_count} in this model). Pass "
-                    "include_static_kinematic_pairs=True to generate them, or False to silence this warning.",
-                    NewtonWarning,
-                    stacklevel=external_stacklevel(),
+                warn_deprecation(
+                    "CollisionPipeline generates contacts for static-kinematic and kinematic-kinematic shape pairs "
+                    f"({immovable_pair_count} in this model) because include_static_kinematic_pairs was omitted, "
+                    "which is deprecated in Newton 1.10: the default will change to False. Pass "
+                    "include_static_kinematic_pairs=True to keep these contacts, or False to filter them."
                 )
 
         # Marks shapes whose texture SDF queries assume the unit scale they had at construction.

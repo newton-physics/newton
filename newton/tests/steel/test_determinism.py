@@ -289,9 +289,9 @@ def _sample(state):
 
 def _make_pipeline(model, options):
     if options.get("contact_warmstart"):
-        return newton.CollisionPipeline(model, contact_matching="latest", include_static_kinematic_pairs=False)
+        return newton.CollisionPipeline(model, contact_matching="latest", include_static_kinematic_pairs=True)
     return newton.CollisionPipeline(
-        model, deterministic=wp.DeterministicMode.RUN_TO_RUN, include_static_kinematic_pairs=False
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN, include_static_kinematic_pairs=True
     )
 
 

@@ -875,7 +875,7 @@ def test_global_kinematic_floor_supports_every_world(test, device, solve_mode="s
     joint_qd[8] = -1.0
     state.joint_qd.assign(joint_qd)
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-    pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
+    pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
     solver.step(state, output, model.control(), contacts, _DT)
