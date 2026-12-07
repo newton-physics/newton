@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Directional recovery contacts against finite heightfield triangles."""
+"""Recovery contacts that cast buried convex shapes out of finite heightfield triangles."""
 
 from typing import Any
 
@@ -22,11 +22,77 @@ HEIGHTFIELD_RECOVERY_SPEED = wp.constant(1.0)
 
 _CAST_TOLERANCE = wp.constant(1.0e-5)
 _FOOTPRINT_TOLERANCE = wp.constant(1.0e-5)
+_ESCAPE_MAX_CELLS = wp.constant(64)
+"""Most grid cells under a buried shape whose normals select its escape direction; larger shapes escape along +Z."""
+
 _cast_func = wp.func(inline=False) if tuple(int(v) for v in wp.__version__.split(".")[:2]) >= (1, 18) else wp.func
 
 
+@wp.func
+def _cell_normals(field: HeightfieldData, elevations: wp.array[float], row: int, col: int):
+    """Return the unit normals of a cell's two triangles, in the split of ``get_triangle_shape_from_heightfield``."""
+    dx = 2.0 * field.hx / wp.float32(field.ncol - 1)
+    dy = 2.0 * field.hy / wp.float32(field.nrow - 1)
+    height_range = field.max_z - field.min_z
+    i = field.data_offset + row * field.ncol + col
+    z00 = elevations[i] * height_range
+    z10 = elevations[i + 1] * height_range - z00
+    z01 = elevations[i + field.ncol] * height_range - z00
+    z11 = elevations[i + field.ncol + 1] * height_range - z00
+    diagonal = wp.vec3(dx, dy, z11)
+    return (
+        wp.normalize(wp.cross(wp.vec3(dx, 0.0, z10), diagonal)),
+        wp.normalize(wp.cross(diagonal, wp.vec3(0.0, dy, z01))),
+    )
+
+
+@wp.func
+def _cell_range(field: HeightfieldData, lower: wp.vec3, upper: wp.vec3) -> wp.vec4i:
+    """Return the inclusive ``(col_begin, col_end, row_begin, row_end)`` cells under an XY rectangle."""
+    dx = 2.0 * field.hx / wp.float32(field.ncol - 1)
+    dy = 2.0 * field.hy / wp.float32(field.nrow - 1)
+    return wp.vec4i(
+        wp.clamp(wp.int32(wp.floor((lower[0] + field.hx) / dx)), 0, field.ncol - 2),
+        wp.clamp(wp.int32(wp.floor((upper[0] + field.hx) / dx)), 0, field.ncol - 2),
+        wp.clamp(wp.int32(wp.floor((lower[1] + field.hy) / dy)), 0, field.nrow - 2),
+        wp.clamp(wp.int32(wp.floor((upper[1] + field.hy) / dy)), 0, field.nrow - 2),
+    )
+
+
+@wp.func
+def _escape_margins(field: HeightfieldData, elevations: wp.array[float], cells: wp.vec4i, escape: wp.vec3):
+    """Return the smallest ``dot(n, escape)`` and the smallest ``n.z`` over the triangle normals ``n`` of ``cells``."""
+    worst_escape = float(1.0)
+    worst_up = float(1.0)
+    for row in range(cells[2], cells[3] + 1):
+        for col in range(cells[0], cells[1] + 1):
+            n0, n1 = _cell_normals(field, elevations, row, col)
+            worst_escape = wp.min(worst_escape, wp.min(wp.dot(n0, escape), wp.dot(n1, escape)))
+            worst_up = wp.min(worst_up, wp.min(n0[2], n1[2]))
+    return worst_escape, worst_up
+
+
+@wp.func
+def _cell_count(cells: wp.vec4i) -> int:
+    return (cells[1] - cells[0] + 1) * (cells[3] - cells[2] + 1)
+
+
+@wp.func
+def _mean_normal(field: HeightfieldData, elevations: wp.array[float], cells: wp.vec4i) -> wp.vec3:
+    total = wp.vec3(0.0)
+    for row in range(cells[2], cells[3] + 1):
+        for col in range(cells[0], cells[1] + 1):
+            n0, n1 = _cell_normals(field, elevations, row, col)
+            total += n0 + n1
+    return wp.normalize(total)
+
+
 def create_heightfield_recovery(support_func: Any, writer_func: Any):
-    """Create a full-shape cast along local -Z against a heightfield top triangle."""
+    """Create recovery contacts that cast a buried shape out of a heightfield top triangle.
+
+    The shape is cast along an escape direction chosen per shape pair, either the mean
+    normal of the faces under it or the heightfield's local +Z.
+    """
     # Callers cache convex-hull interior points in ``shape.center``; reuse them
     # instead of rescanning the hull vertices on every GJK call of the cast.
     solve_gjk = create_solve_closest_distance(
@@ -45,11 +111,12 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
         relative_rotation: wp.quat,
         relative_position: wp.vec3,
         rim: bool,
+        owner: bool,
+        escape: wp.vec3,
         provider: Any,
         writer: Any,
         contact: ContactData,
     ) -> bool:
-        up = wp.vec3(0.0, 0.0, 1.0)
         # Use the physical triangle, with no bottom or skirt in the support map.
         triangle = terrain
         triangle.shape_type = int(GeoTypeEx.TRIANGLE)
@@ -71,76 +138,95 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
         edge_b = triangle.scale
         edge_c = triangle.auxiliary
         normal = wp.cross(edge_b, edge_c)
-        if normal[2] <= 0.0:
+        rate = wp.dot(normal, escape)
+        if rate <= 0.0:
             return False
         direction = wp.quat_rotate_inv(relative_rotation, -wp.normalize(normal))
         support = wp.quat_rotate(relative_rotation, support_func(shape, direction, provider)) + relative_position
-        lift = -wp.dot(support, normal) / normal[2]
+        # Advance along the escape direction that brings the deepest point to the face plane.
+        plane_lift = -wp.dot(support, normal) / rate
+        lift = plane_lift
         if lift <= 0.0:
             return False
 
-        # Test the footprint in XY. Its conditioning is independent of the
-        # slope, unlike a 3D closest-point test on a very steep triangle.
-        b = (support[0] * edge_c[1] - support[1] * edge_c[0]) / normal[2]
-        c = (edge_b[0] * support[1] - edge_b[1] * support[0]) / normal[2]
-        terrain_point = support + lift * up
+        # Barycentric coordinates of the support point projected onto the face
+        # along the escape direction. Along +Z this is the XY footprint test,
+        # whose conditioning is independent of the slope.
+        b = wp.dot(escape, wp.cross(support, edge_c)) / rate
+        c = wp.dot(escape, wp.cross(edge_b, support)) / rate
+        terrain_point = support + lift * escape
 
         # The support plane gives the exact hit when the witness lands
         # inside the face. Otherwise advance against the finite triangle.
         if b < -_FOOTPRINT_TOLERANCE or c < -_FOOTPRINT_TOLERANCE or b + c > 1.0 + _FOOTPRINT_TOLERANCE:
             # For a sphere, the owning triangle is sufficient when its surface
             # reaches this support point. Other shapes benefit from a manifold.
-            if shape.shape_type == GeoType.SPHERE and heightfield_point_below(
-                field, elevations, local_origin + terrain_point - _CAST_TOLERANCE * up
+            if (
+                not owner
+                and shape.shape_type == GeoType.SPHERE
+                and heightfield_point_below(field, elevations, local_origin + terrain_point - _CAST_TOLERANCE * escape)
             ):
                 return False
-            direction = wp.quat_rotate_inv(relative_rotation, -up)
+            plane_point = terrain_point
+            direction = wp.quat_rotate_inv(relative_rotation, -escape)
             lowest = wp.quat_rotate(relative_rotation, support_func(shape, direction, provider)) + relative_position
-            lift = wp.max(0.0, wp.max(triangle.scale[2], triangle.auxiliary[2])) - lowest[2] + _CAST_TOLERANCE
+            lift = (
+                wp.max(0.0, wp.max(wp.dot(triangle.scale, escape), wp.dot(triangle.auxiliary, escape)))
+                - wp.dot(lowest, escape)
+                + _CAST_TOLERANCE
+            )
             hit = bool(False)
             for _iteration in range(24):
                 separated, terrain_point, _b, axis, gap = wp.static(solve_gjk.core)(
                     triangle,
                     shape,
                     relative_rotation,
-                    relative_position + lift * up,
+                    relative_position + lift * escape,
                     0.0,
                     provider,
                 )
                 if not separated or gap <= _CAST_TOLERANCE:
                     hit = True
                     break
-                if axis[2] <= 0.0:
+                rate = wp.dot(axis, escape)
+                if rate <= 0.0:
                     break
                 # The separating support plane gives a lower bound on the
                 # advance even when the GJK witness has not fully converged.
                 direction = wp.quat_rotate_inv(relative_rotation, -axis)
                 support = wp.quat_rotate(relative_rotation, support_func(shape, direction, provider))
-                support += relative_position + lift * up
+                support += relative_position + lift * escape
                 bound = wp.dot(support, axis) - wp.max(
                     0.0, wp.max(wp.dot(triangle.scale, axis), wp.dot(triangle.auxiliary, axis))
                 )
                 if bound <= 0.0:
                     break
-                lift -= bound / axis[2]
+                lift -= bound / rate
                 if lift <= 0.0:
                     break
             if not hit:
-                return False
+                if not owner:
+                    return False
+                # The shape's interior point lies behind this face, so its
+                # plane always gives a contact. A tilted escape direction can
+                # carry the projection past the triangle, and the neighbor
+                # that owns it may lie outside the candidate cells.
+                terrain_point = plane_point
+                lift = plane_lift
         else:
             # Adjacent grid cells can round their shared edge differently.
             b = wp.max(0.0, b)
             c = wp.max(0.0, c)
             terrain_point = (b * edge_b + c * edge_c) / wp.max(1.0, b + c)
-            lift = terrain_point[2] - support[2]
+            lift = wp.dot(terrain_point - support, escape)
 
         if shape.shape_type == GeoType.SPHERE:
-            # Lift the sphere's bottom point instead of its witness: a vertical
-            # push at an off-center witness would spin the sphere, which
-            # friction then turns into rolling.
-            terrain_point = relative_position + (lift - shape.scale[0]) * up
-        contact.contact_normal_a_to_b = wp.quat_rotate(rotation, up)
-        contact.contact_point_center = wp.quat_rotate(rotation, terrain_point - (0.5 * lift) * up) + origin
+            # Lift the sphere's point opposite the escape direction instead of
+            # its witness: a push at an off-center witness would spin the
+            # sphere, which friction then turns into rolling.
+            terrain_point = relative_position + (lift - shape.scale[0]) * escape
+        contact.contact_normal_a_to_b = wp.quat_rotate(rotation, escape)
+        contact.contact_point_center = wp.quat_rotate(rotation, terrain_point - (0.5 * lift) * escape) + origin
         contact.contact_distance = -lift
         writer_func(contact, writer, -1)
         return True
@@ -170,6 +256,8 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
         if shape.shape_type == GeoType.CONVEX_MESH:
             center += wp.quat_rotate_inv(field_rotation, wp.quat_rotate(orientation, shape.center))
         rim = wp.abs(center[0]) > field.hx or wp.abs(center[1]) > field.hy
+        owner = bool(False)
+        escape = wp.vec3(0.0, 0.0, 1.0)
         if not rim:
             if not heightfield_point_below(field, elevations, center):
                 return False
@@ -188,6 +276,73 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
                 field, elevations, top_in_footprint
             ):
                 return False
+
+            # Footprint of the shape in heightfield-local XY.
+            lower = local_position
+            upper = local_position
+            for axis in range(2):
+                world_axis = wp.quat_rotate(field_rotation, wp.vec3(1.0 - float(axis), float(axis), 0.0))
+                shape_axis = wp.quat_rotate_inv(orientation, world_axis)
+                upper[axis] += wp.dot(support_func(shape, shape_axis, provider), shape_axis)
+                lower[axis] += wp.dot(support_func(shape, -shape_axis, provider), shape_axis)
+
+            # The triangle under the interior point always yields a contact.
+            dx = 2.0 * field.hx / wp.float32(field.ncol - 1)
+            dy = 2.0 * field.hy / wp.float32(field.nrow - 1)
+            col_f = (center[0] + field.hx) / dx
+            row_f = (center[1] + field.hy) / dy
+            col = wp.min(wp.int32(col_f), field.ncol - 2)
+            row = wp.min(wp.int32(row_f), field.nrow - 2)
+            sub = int(0)
+            if col_f - wp.float32(col) < row_f - wp.float32(row):
+                sub = 1
+            owner = pair[2] == (row * (field.ncol - 1) + col) * 2 + sub
+
+            # A contact pushed along ``u`` reports the penetration below a face
+            # with normal ``n`` as ``depth / dot(n, u)``. Prefer the mean normal
+            # of the faces under the shape over +Z when its worst ``dot(n, u)``
+            # is larger: on a planar slope it is the face normal and the depth is
+            # exact, while in a symmetric valley it is +Z itself.
+            cells = _cell_range(field, lower, upper)
+            if _cell_count(cells) <= _ESCAPE_MAX_CELLS:
+                mean = _mean_normal(field, elevations, cells)
+                worst_mean, worst_up = _escape_margins(field, elevations, cells, mean)
+                if worst_mean > worst_up:
+                    # A tilted push also moves the shape sideways, through terrain
+                    # outside its footprint. Estimate that travel from the owning
+                    # face, and keep the tilt only if it still beats +Z over every
+                    # cell the shape sweeps and the path stays on the grid. Along
+                    # +Z the footprint does not move, and every face has n.z > 0,
+                    # so the shape always leaves the terrain.
+                    lower_normal, upper_normal = _cell_normals(field, elevations, row, col)
+                    owner_normal = lower_normal
+                    if sub == 1:
+                        owner_normal = upper_normal
+                    owner_corner = wp.vec3(
+                        -field.hx + wp.float32(col) * dx,
+                        -field.hy + wp.float32(row) * dy,
+                        field.min_z
+                        + elevations[field.data_offset + row * field.ncol + col] * (field.max_z - field.min_z),
+                    )
+                    shape_normal = wp.quat_rotate_inv(orientation, wp.quat_rotate(field_rotation, owner_normal))
+                    deepest = local_position + wp.quat_rotate_inv(
+                        field_rotation, wp.quat_rotate(orientation, support_func(shape, -shape_normal, provider))
+                    )
+                    travel = wp.max(0.0, wp.dot(owner_corner - deepest, owner_normal)) / wp.dot(owner_normal, mean)
+                    shift = travel * wp.vec3(mean[0], mean[1], 0.0)
+                    swept_lower = wp.min(lower, lower + shift)
+                    swept_upper = wp.max(upper, upper + shift)
+                    on_grid = (
+                        swept_lower[0] >= -field.hx
+                        and swept_upper[0] <= field.hx
+                        and swept_lower[1] >= -field.hy
+                        and swept_upper[1] <= field.hy
+                    )
+                    swept = _cell_range(field, swept_lower, swept_upper)
+                    if on_grid and _cell_count(swept) <= _ESCAPE_MAX_CELLS:
+                        worst_mean, worst_up = _escape_margins(field, elevations, swept, mean)
+                        if worst_mean > worst_up:
+                            escape = mean
         relative_position = wp.quat_rotate_inv(field_rotation, position - origin)
         triangle_top = wp.max(0.0, wp.max(terrain.scale[2], terrain.auxiliary[2]))
         if rim and relative_position[2] >= triangle_top:
@@ -215,15 +370,17 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
             wp.quat_inverse(field_rotation) * orientation,
             relative_position,
             rim,
+            owner,
+            escape,
             provider,
             writer,
             contact,
         )
         # For a buried object only the top triangles supply contacts, so a
-        # triangle that the shape's upward cast misses must not fall back to
-        # the prism, whose extruded walls would push the shape sideways. The
-        # shape's interior point lies below the surface (checked above), so
-        # the cast always hits the triangle over that point.
+        # triangle that the shape's cast misses must not fall back to the
+        # prism, whose extruded walls would push the shape sideways. The
+        # triangle over the interior point always writes a contact, so the
+        # shape keeps at least one.
         return not rim or recovered
 
     return try_recovery

@@ -1,1 +1,1 @@
-Fix convex shapes sunk into a heightfield being pushed sideways by neighboring cells, and recover deeply buried convex shapes straight up out of the terrain. ``SolverXPBD`` limits the push-out speed of heightfield contacts to 1 m/s.
+Fix convex shapes sunk into a heightfield being pushed sideways by neighboring cells, and recover deeply buried convex shapes out of the terrain along the slope normal, or straight up where faces conflict. ``SolverXPBD`` limits the push-out speed of heightfield contacts to 1 m/s.
