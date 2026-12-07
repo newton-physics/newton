@@ -12237,29 +12237,41 @@ class TestContypeConaffinityZero(unittest.TestCase):
         self.assertEqual(solver.mj_model.npair, 1)
 
     def test_explicit_pair_prefers_authored_geom_names(self):
-        """A pair resolves an authored geom name before a generated label elsewhere that ends the same way."""
+        """A pair resolves an authored geom name to that geom only, never to another shape whose label ends in it."""
         # Body b authors world_geom_1, and an unnamed worldbody geom parsed before it gets that label too: the second
-        # direct one when "other" is paired (pair geoms move to the end of their list), else the frame geom.
-        for partner in ("other", "ground"):
-            with self.subTest(partner=partner):
+        # direct one when "other" is paired (pair geoms move to the end of their list), else the frame geom. When
+        # ignore_classes drops b's geom, the pair is skipped instead of taking that label or b's site of that name.
+        for partner, ignore_classes in itertools.product(("other", "ground"), ((), ("skip",))):
+            with self.subTest(partner=partner, ignore_classes=ignore_classes):
                 mjcf = f"""<mujoco model="pair_names">
+                    <default><default class="skip"/></default>
                     <worldbody>
                         <geom size="0.1"/>
                         <geom name="other" size="0.1"/>
                         <geom size="0.1"/>
                         <geom name="ground" type="plane" size="1 1 0.1"/>
                         <frame pos="0 0 1">
-                            <body name="b"><freejoint/><geom name="world_geom_1" size="0.3"/></body>
+                            <body name="b">
+                                <freejoint/>
+                                <geom name="world_geom_1" class="skip" size="0.3"/>
+                                <site name="world_geom_1"/>
+                            </body>
                         </frame>
                         <frame pos="0 0 2"><geom size="0.1"/></frame>
                     </worldbody>
                     <contact><pair geom1="world_geom_1" geom2="{partner}"/></contact>
                 </mujoco>"""
                 builder = newton.ModelBuilder()
-                builder.add_mjcf(mjcf)
+                builder.add_mjcf(mjcf, ignore_classes=ignore_classes)
                 model = builder.finalize(device="cpu")
 
+                if ignore_classes:
+                    self.assertIn("pair_names/worldbody/world_geom_1", builder.shape_label)
+                    self.assertIn("pair_names/worldbody/b/world_geom_1", builder.shape_label)  # the site
+                    self.assertEqual(model.custom_frequency_counts.get("mujoco:pair", 0), 0)
+                    continue
                 authored = builder.shape_label.index("pair_names/worldbody/b/world_geom_1")
+                self.assertFalse(builder.shape_flags[authored] & ShapeFlags.SITE)  # b's site shares the label
                 self.assertLess(builder.shape_label.index("pair_names/worldbody/world_geom_1"), authored)
                 self.assertEqual(model.mujoco.pair_geom1.numpy().tolist(), [authored])
                 self.assertEqual(

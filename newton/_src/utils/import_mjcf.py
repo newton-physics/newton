@@ -3885,11 +3885,14 @@ def parse_mjcf(
     # Only parse contact pairs if custom attributes are registered
     has_pair_attrs = "mujoco:pair_geom1" in builder.custom_attributes
 
+    # Authored geom names, also of geoms that are not imported (e.g. through ignore_classes).
+    file_geom_names = {geom.attrib["name"] for geom in root.iter("geom") if "name" in geom.attrib}
+
     def _find_shape_idx(name: str) -> int | None:
         """Look up shape index by name, supporting hierarchical labels (e.g. "prefix/geom_name")."""
-        # An authored name comes first: a generated label under another prefix can end the same way.
-        if name in raw_geom_name_to_idx:
-            return raw_geom_name_to_idx[name]
+        # An authored name means only that geom, if imported: a site or generated label elsewhere can end the same way.
+        if name in file_geom_names:
+            return raw_geom_name_to_idx.get(name)
         for idx in range(start_shape_count, len(builder.shape_label)):
             label = builder.shape_label[idx]
             if label == name or label.endswith(f"/{name}"):
