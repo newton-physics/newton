@@ -8494,13 +8494,17 @@ class ModelBuilder:
         custom_attributes: dict[str, Any] | None = None,
         **kwargs,
     ) -> int:
-        """Adds a generic joint with custom linear and angular axes. The number of axes determines the number of degrees of freedom of the joint.
+        """Add a joint with ordered translation and rotation axes.
+
+        Each axis contributes one scalar coordinate. Translation comes first,
+        followed by intrinsic rotations in the supplied order. See
+        :ref:`d6-joint-conventions` for the coordinate and rate conventions.
 
         Args:
             parent: The index of the parent body.
             child: The index of the child body.
-            linear_axes: A list of linear axes.
-            angular_axes: A list of angular axes.
+            linear_axes: Enabled translation axes in the parent anchor frame at zero joint position.
+            angular_axes: Enabled rotation axes in the parent anchor frame at zero joint position.
             label: The label of the joint.
             parent_xform: The transform from the parent body frame to the joint parent anchor frame.
             child_xform: The transform from the child body frame to the joint child anchor frame.

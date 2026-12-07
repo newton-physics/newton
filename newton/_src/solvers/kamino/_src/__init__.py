@@ -20,6 +20,7 @@ from .core.conversions import (
     convert_model_joint_actuation,
     convert_model_joint_transforms,
     convert_model_materials,
+    d6_axis_frame_error,
     refresh_masked_body_inertia,
     validate_model_structural_updates,
 )
@@ -61,6 +62,7 @@ __all__ = [
     "convert_model_joint_actuation",
     "convert_model_joint_transforms",
     "convert_model_materials",
+    "d6_axis_frame_error",
     "refresh_masked_body_inertia",
     "reset_body_acceleration",
     "validate_model_structural_updates",

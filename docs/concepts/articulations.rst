@@ -527,8 +527,35 @@ Joint types
      - 7 (3D position + 4D quaternion)
      - 6
 
-D6 joints are the most general joint type in Newton and can be used to represent any combination of translational and rotational degrees of freedom.
-Prismatic, revolute, planar, and universal joints can be seen as special cases of the D6 joint.
+.. _d6-joint-conventions:
+
+D6 joint conventions
+^^^^^^^^^^^^^^^^^^^^
+
+:meth:`~newton.ModelBuilder.add_joint_d6` takes ordered lists of enabled
+translation and rotation axes in the parent joint anchor frame at zero joint
+position. Use up to three orthonormal axes in each list for consistent forward
+and inverse kinematics. A solver may impose additional restrictions, such as
+Kamino's :ref:`shared orthonormal frame <kamino-d6-joints>`.
+
+Relative translation is the sum of the linear axes scaled by their coordinates.
+Relative rotation is an intrinsic rotation sequence. Each earlier rotation
+carries the later axes with it. For example, if the angular axes are X then Y,
+the relative rotation is :math:`R_x(a)R_y(b)`. A planar D6 joint uses two
+linear axes in the plane and one angular axis perpendicular to it.
+
+Each enabled axis contributes one entry to both ``joint_q`` and ``joint_qd``.
+Linear entries come first in meters and meters per second, followed by angular
+entries in radians and radians per second. The angular rates are derivatives
+of the individual angles. The relative angular velocity is their weighted sum
+along the transported axes. A three-angle joint has a singular rate map at
+gimbal lock.
+
+Three angular axes give a gimbal layout with scalar coordinates. A
+``JointType.BALL`` joint stores orientation as a quaternion. Solver mappings
+can differ. For example, MuJoCo emits scalar hinges for angular axes in tree D6
+joints and can use a ball-like point constraint for a three-angular-axis D6
+loop closure.
 
 Definition of ``joint_q``
 ^^^^^^^^^^^^^^^^^^^^^^^^^

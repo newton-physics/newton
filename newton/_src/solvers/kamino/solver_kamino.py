@@ -923,8 +923,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             include_shape_contact_pairs=include_shape_contact_pairs,
             kinematic_only_immovable=config.dynamics_solver == "lox",
         )
-        if config.use_fk_solver and self._model_kamino.joints.d6_axes.size:
-            raise ValueError("General D6 joints require use_fk_solver=False.")
 
         geom_friction_mode = self._model_kamino.geoms.friction_mode
         if legacy_spatial_friction and geom_friction_mode is not None:
@@ -1948,12 +1946,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             )
 
         if d6_axis_frame_joint != sentinel:
-            joint = int(d6_axis_frame_joint)
-            raise ValueError(
-                f"Invalid joint configuration for SolverKamino:\n"
-                f"  - joint {joint} ({self.model.joint_label[joint]!r}): "
-                "D6 linear and angular axes must use the same orthonormal frame."
-            )
+            raise ValueError(self._kamino.d6_axis_frame_error(self.model, int(d6_axis_frame_joint)))
 
         if gimbal_handedness_joint != sentinel:
             joint = int(gimbal_handedness_joint)
