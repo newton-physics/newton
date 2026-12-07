@@ -604,6 +604,12 @@ add_example_batch(
             "test_options": {"num-frames": 200, "solver": "kamino", "world-count": 4},
             "test_suffix": "kamino",
         },
+        {
+            "devices": test_devices,
+            "test_options": {"num-frames": 200, "solver": "style3d", "world-count": 4},
+            "test_suffix": "style3d",
+            "allow_output_regexes": [(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
+        },
     ],
 )
 
@@ -1108,6 +1114,18 @@ add_example_test(
 )
 add_example_test(
     TestRobotExamples,
+    name="robot.example_robot_anymal_c_walk",
+    devices=cuda_test_devices,
+    test_options={
+        "requires": ("pxr.Usd", "onnx", "warp_nn", "trimesh", "collada"),
+        "num-frames": 500,
+        "solver": "style3d",
+    },
+    use_viewer=True,
+    test_suffix="style3d",
+)
+add_example_test(
+    TestRobotExamples,
     name="robot.example_robot_anymal_d",
     devices=test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500},
@@ -1156,6 +1174,14 @@ add_example_test(
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500},
     use_viewer=True,
+)
+add_example_test(
+    TestRobotExamples,
+    name="robot.example_robot_h1",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 4, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
 )
 add_example_test(
     TestRobotExamples,

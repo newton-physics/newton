@@ -17,6 +17,7 @@ Runs:
 - `python -m newton.examples robot_h1 --world-count 16`
   - 16 H1 humanoid robots appear.
 - `python -m newton.examples robot_h1 --solver kamino`
+- `python -m newton.examples robot_h1 --solver style3d`
 """
 
 import warp as wp
@@ -79,8 +80,12 @@ class Example:
                 h1.joint_target_mode[dof_id] = int(JointTargetMode.POSITION)
 
         builder = newton.ModelBuilder()
-        builder.default_shape_cfg.ke = 1.0e3
-        builder.default_shape_cfg.kd = 1.0e2
+        if self.solver_type == "style3d":
+            builder.default_shape_cfg.ke = 1.0e5
+            builder.default_shape_cfg.kd = 1.0e2
+        else:
+            builder.default_shape_cfg.ke = 1.0e3
+            builder.default_shape_cfg.kd = 1.0e2
         builder.add_ground_plane()
 
         builder.replicate(h1, self.world_count)
@@ -107,6 +112,18 @@ class Example:
             )
             solver_config.scc.use_schur_complement = True
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    augmented_lagrangian_rho_scale=1e2,
+                    affine_rigidity_ratio=1e2,
+                    joint_stiffness_ratio=1e2,
+                    linear_iterations=10,
+                    iterations=10,
+                ),
+            )
         else:
             self.solver = newton.solvers.SolverMuJoCo(
                 self.model,
@@ -225,7 +242,7 @@ class Example:
         add_ldl_arguments(parser)
         newton.examples.add_world_count_arg(parser)
         newton.examples.add_mujoco_contacts_arg(parser)
-        parser.add_argument("--solver", choices=["mujoco", "kamino"], default="mujoco")
+        parser.add_argument("--solver", choices=["mujoco", "kamino", "style3d"], default="mujoco")
         parser.add_argument(
             "--bilateral-solver-type",
             choices=("LDL", "LLTB", "LLTBRCM"),
