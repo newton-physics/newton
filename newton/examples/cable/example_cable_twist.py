@@ -217,7 +217,7 @@ class Example:
         # Finalize model
         self.model = builder.finalize()
 
-        self.collision_pipeline = newton.CollisionPipeline(self.model)
+        self.collision_pipeline = newton.CollisionPipeline(self.model, include_static_kinematic_pairs=False)
         if self.solver_type == "kamino":
             config = newton.solvers.SolverKamino.Config.from_model(self.model, dynamics_solver="lox")
             config.use_collision_detector = False

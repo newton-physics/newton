@@ -874,7 +874,7 @@ def run_model(model, num_frames=80, substeps=12, fps=60, return_solver=False):
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
 
     for _ in range(num_frames):
@@ -1393,16 +1393,23 @@ class TestTendonCapstan(unittest.TestCase):
             builder.add_tendon([newton.TendonGuide(body=body)])
         self.assertEqual(builder.tendon_start, [])
 
-    def test_rejects_terminal_dynamic_guide(self):
-        """Reject dynamic rollers at either end of an open route."""
+    def test_open_tendon_requires_endpoint_anchors(self):
+        """Reject pinholes and rollers at either endpoint before appending any route data."""
         builder = newton.ModelBuilder()
         body = builder.add_body(mass=0.0)
         anchor = newton.TendonGuide(body=body)
-        roller = newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1, dynamic=True)
-        for route in ([anchor, roller], [roller, anchor]):
-            with self.assertRaisesRegex(ValueError, "guides on both sides"):
-                builder.add_tendon(route)
-        self.assertEqual(builder.tendon_start, [])
+        for guide in (
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.PINHOLE),
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1),
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1, dynamic=True),
+        ):
+            for end, route in (("first", [guide, anchor]), ("last", [anchor, guide])):
+                with self.subTest(end=end, guide=guide):
+                    with self.assertRaisesRegex(ValueError, f"{end}.*ANCHOR"):
+                        builder.add_tendon(route)
+                    self.assertEqual(builder.tendon_count, 0)
+                    self.assertEqual(builder.tendon_guide_count, 0)
+                    self.assertEqual(builder.tendon_segment_count, 0)
 
     def test_rejects_differentiable_tendon_model(self):
         """Reject unsupported differentiable tendon simulation."""
@@ -1487,7 +1494,7 @@ def _kinematic_capstan_metrics(device, mu, num_frames=100, substeps=12, fps=60):
     solver = newton.solvers.SolverXPBD(model, iterations=8, joint_linear_relaxation=0.8)
     state_0, state_1 = model.state(), model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
     dt = 1.0 / fps / substeps
     peak_travel = 0.0
@@ -1652,7 +1659,7 @@ def _capstan_hysteresis_history(mu=0.2):
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
 
     loading_z = np.linspace(-2.0, -2.3, 31)
@@ -1846,7 +1853,7 @@ def _advance_grazing_route(solver, state, output, winding, target, dt, graphs):
     return output, state
 
 
-def test_dynamic_route_signed_arc_inventory(test, device):
+def test_dynamic_route_signed_arc_inventory(test, device, *, direct=False):
     """Conserve material through repeated negative-wrap activation and deactivation."""
     dt = 1.0 / 1200.0
     for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
@@ -1854,7 +1861,7 @@ def test_dynamic_route_signed_arc_inventory(test, device):
             for capture in (False, True) if wp.get_device(device).is_cuda else (False,):
                 with test.subTest(solver=solver_type.__name__, winding=winding, capture=capture):
                     model, _ = _build_grazing_route(device, winding)
-                    solver = solver_type(model, iterations=1)
+                    solver = solver_type(model, iterations=1, tendon_material_direct=direct)
                     state, output = model.state(), model.state()
                     control = model.control()
                     solver.step(state, output, control, None, dt)
@@ -1889,6 +1896,8 @@ def test_dynamic_route_signed_arc_inventory(test, device):
                             expected_stretch,
                             delta=1.0e-6,
                         )
+                        if direct:
+                            solver.check_tendon_material(state)
 
 
 def test_dynamic_route_deactivation_signed_arc(test, device):
@@ -2204,21 +2213,27 @@ def test_fixed_roller_turns_capstan(test, device):
             model = _winding_fixture(device, winding, turns, preload=True)
             theta = np.pi + 2.0 * np.pi * turns
             for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
-                with test.subTest(solver=solver_type.__name__, turns=turns, winding=winding):
-                    solver = solver_type(model, iterations=3)
-                    state, output = model.state(), model.state()
-                    solver.step(state, output, None, None, 1.0 / 240.0)
-                    test.assertAlmostEqual(float(output.tendon_guide_wrap_angle.numpy()[1]), theta, delta=2.0e-5)
-                    test.assertAlmostEqual(
-                        float(solver.tendon_guide_cap_ratio.numpy()[1]), np.exp(0.1 * theta), places=5
-                    )
-                    test.assertAlmostEqual(float(solver.tendon_total_cable.numpy()[0]), 3.97 + 0.1 * theta, places=5)
-                    test.assertAlmostEqual(
-                        float(get_tendon_total_lengths(solver, model, output)[0]), 4.0 + 0.1 * theta, places=5
-                    )
-                    tensions = (2.0 - output.tendon_segment_rest_length.numpy()) / 0.01
-                    expected_ratio = min(2.0, np.exp(0.1 * theta))
-                    test.assertAlmostEqual(float(tensions[0] / tensions[1]), expected_ratio, delta=0.002)
+                for direct in (False, True):
+                    with test.subTest(solver=solver_type.__name__, turns=turns, winding=winding, direct=direct):
+                        solver = solver_type(model, iterations=3, tendon_material_direct=direct)
+                        state, output = model.state(), model.state()
+                        solver.step(state, output, None, None, 1.0 / 240.0)
+                        if direct:
+                            solver.check_tendon_material(output)
+                            test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), 0)
+                        test.assertAlmostEqual(float(output.tendon_guide_wrap_angle.numpy()[1]), theta, delta=2.0e-5)
+                        test.assertAlmostEqual(
+                            float(solver.tendon_guide_cap_ratio.numpy()[1]), np.exp(0.1 * theta), places=5
+                        )
+                        test.assertAlmostEqual(
+                            float(solver.tendon_total_cable.numpy()[0]), 3.97 + 0.1 * theta, places=5
+                        )
+                        test.assertAlmostEqual(
+                            float(get_tendon_total_lengths(solver, model, output)[0]), 4.0 + 0.1 * theta, places=5
+                        )
+                        tensions = (2.0 - output.tendon_segment_rest_length.numpy()) / 0.01
+                        expected_ratio = min(2.0, np.exp(0.1 * theta))
+                        test.assertAlmostEqual(float(tensions[0] / tensions[1]), expected_ratio, delta=0.002)
 
 
 def test_fixed_roller_initial_long_arc(test, device):
@@ -2564,7 +2579,7 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
         )
 
 
-def test_xpbd_tendon_observables_after_rebound(test, device):
+def test_xpbd_tendon_observables_after_rebound(test, device, *, direct=False):
     """Balance differently damped segments at a frictionless pinhole after rebound."""
     with wp.ScopedDevice(device):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2591,7 +2606,12 @@ def test_xpbd_tendon_observables_after_rebound(test, device):
         for relaxation in (0.8, 1.0):
             with test.subTest(rigid_contact_relaxation=relaxation):
                 solver = newton.solvers.SolverXPBD(
-                    model, iterations=2, enable_restitution=True, rigid_contact_relaxation=relaxation
+                    model,
+                    iterations=2,
+                    enable_restitution=True,
+                    rigid_contact_relaxation=relaxation,
+                    tendon_material_direct=direct,
+                    tendon_settle_tol=1.0e-6,
                 )
                 k = solver.ObservableKind
                 obs = solver.observables({k.TENDON_SEGMENT_TENSION, k.TENDON_SEGMENT_ELONGATION})
@@ -2600,6 +2620,8 @@ def test_xpbd_tendon_observables_after_rebound(test, device):
                 pipeline.collide(state, contacts)
                 solver.step(state, out, control, contacts, dt, observables=obs)
 
+                if direct:
+                    solver.check_tendon_material(out)
                 rebound_speed = out.body_qd.numpy()[ball, 2]
                 test.assertGreater(rebound_speed, 1.0)
                 stretch = obs.tendon_segment_elongation.numpy()
@@ -2621,6 +2643,8 @@ def test_xpbd_tendon_observables_after_rebound(test, device):
                     state, out = out, state
                     pipeline.collide(state, contacts)
                     solver.step(state, out, control, contacts, dt, observables=obs)
+                    if direct:
+                        solver.check_tendon_material(out)
                     np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), 0.0, atol=1e-5)
                     test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
                     test.assertAlmostEqual(float(out.body_qd.numpy()[ball, 2]), 2.0, delta=1e-4)
@@ -3529,7 +3553,7 @@ def test_slack_pinhole_does_not_redistribute(test, device):
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
+        collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = collision_pipeline.contacts()
 
         initial = solver.tendon_segment_rest_length.numpy().copy()
@@ -4006,7 +4030,7 @@ def test_pretension_during_pinhole_translation(test, device):
                         state, result = result, state
 
 
-def test_routed_damping_during_pull_and_slide(test, device):
+def test_routed_damping_during_pull_and_slide(test, device, *, direct=False):
     """Distinguish elastic elongation from cable translating through frictionless guides."""
     dt, compliance, damping, preload = 1.0 / 60.0, 0.01, 1.0, 5.0
 
@@ -4036,7 +4060,9 @@ def test_routed_damping_during_pull_and_slide(test, device):
                         builder.add_tendon(guides)
                         builder.color()
                         model = builder.finalize()
-                        solver = solver_cls(model, iterations=10, tendon_settle_tol=1.0e-6)
+                        solver = solver_cls(
+                            model, iterations=10, tendon_settle_tol=1.0e-6, tendon_material_direct=direct
+                        )
                         state, result, control = model.state(), model.state(), model.control()
                         velocities = state.body_qd.numpy()
                         velocities[right, 1] = -1.0
@@ -4046,6 +4072,10 @@ def test_routed_damping_during_pull_and_slide(test, device):
                         for step in range(40):
                             solver.step(state, result, control, None, dt)
                             if step in (0, 4, 39):
+                                if direct:
+                                    solver.check_tendon_material(result)
+                                    if step == 0 and n == 2:
+                                        test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), 0)
                                 q = result.body_q.numpy()
                                 route = np.array(points, dtype=float)
                                 route[-1] = q[right, :3]

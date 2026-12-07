@@ -528,16 +528,19 @@ def load_tendon_history(
     right: wp.array[wp.vec3],
     active: wp.array[wp.bool],
     angle: wp.array[wp.float64],
+    failure: wp.array[wp.vec2i],
     initial_rest: wp.array[float],
     initial_left: wp.array[wp.vec3],
     initial_right: wp.array[wp.vec3],
     initial_active: wp.array[wp.bool],
     initial_angle: wp.array[wp.float64],
+    initial_failure: wp.array[wp.vec2i],
     out_rest: wp.array[float],
     out_left: wp.array[wp.vec3],
     out_right: wp.array[wp.vec3],
     out_active: wp.array[wp.bool],
     out_angle: wp.array[wp.float64],
+    out_failure: wp.array[wp.vec2i],
     angle_step: wp.array[wp.float64],
 ):
     """Load a trajectory's history, seeding newly created states from the authored route."""
@@ -547,6 +550,8 @@ def load_tendon_history(
     out_active[guide] = active[guide] if ready else initial_active[guide]
     out_angle[guide] = angle[guide] if ready else initial_angle[guide]
     angle_step[guide] = out_angle[guide]
+    if guide == tendon_start[tendon]:
+        out_failure[tendon] = failure[tendon] if ready else initial_failure[tendon]
     if guide < tendon_start[tendon + 1] - 1:
         seg = guide - tendon
         out_rest[seg] = rest[seg] if ready else initial_rest[seg]
@@ -563,11 +568,13 @@ def save_tendon_history(
     right: wp.array[wp.vec3],
     active: wp.array[wp.bool],
     angle: wp.array[wp.float64],
+    failure: wp.array[wp.vec2i],
     out_rest: wp.array[float],
     out_left: wp.array[wp.vec3],
     out_right: wp.array[wp.vec3],
     out_active: wp.array[wp.bool],
     out_angle: wp.array[wp.float64],
+    out_failure: wp.array[wp.vec2i],
     initialized: wp.array[wp.bool],
 ):
     """Store accepted material and routing history without exporting solver scratch."""
@@ -577,6 +584,7 @@ def save_tendon_history(
     out_angle[guide] = angle[guide]
     if guide == tendon_start[tendon]:
         initialized[tendon] = True
+        out_failure[tendon] = failure[tendon]
     if guide < tendon_start[tendon + 1] - 1:
         seg = guide - tendon
         out_rest[seg] = rest[seg]
@@ -1677,6 +1685,159 @@ def snapshot_tendon_extension(
         extension[seg] = wp.max(length[seg] - material, 0.0)
 
 
+@wp.func
+def _initialize_tendon_material(
+    tendon_id: int,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_q_prev: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    tendon_start: wp.array[int],
+    tendon_guide_body: wp.array[int],
+    tendon_guide_type: wp.array[int],
+    tendon_guide_radius: wp.array[float],
+    tendon_guide_wrap_angle: wp.array[wp.float64],
+    tendon_guide_offset: wp.array[wp.vec3],
+    tendon_guide_axis: wp.array[wp.vec3],
+    seg_rest_length: wp.array[float],
+    seg_rest_length_step: wp.array[float],
+    seg_route_rest_length: wp.array[float],
+    seg_stretch: wp.array[float],
+    other_rates: wp.array[wp.vec2],
+    seg_damping_tension: wp.array[float],
+    seg_active: wp.array[int],
+    seg_active_guide_l: wp.array[int],
+    seg_active_guide_r: wp.array[int],
+    seg_active_damping: wp.array[float],
+    tendon_guide_active: wp.array[bool],
+    tendon_guide_active_step: wp.array[bool],
+    seg_attachment_l: wp.array[wp.vec3],
+    seg_attachment_r: wp.array[wp.vec3],
+    seg_length: wp.array[float],
+    seg_attachment_l_local: wp.array[wp.vec3],
+    seg_attachment_r_local: wp.array[wp.vec3],
+    tendon_cone_sweep_count: wp.array[int],
+    damping_from_pose_delta: int,
+    dt: float,
+    apply_rolling_transfer: int,
+    apply_pinhole_slip: int,
+    report_material_exhaustion: int,
+    guide_material_transfer: wp.array[float],
+) -> float:
+    """Rebase the material trial and collect the signed body motion available for damping."""
+    guide_start = tendon_start[tendon_id]
+    guide_end = tendon_start[tendon_id + 1]
+    num_guides = guide_end - guide_start
+    num_segs = num_guides - 1
+    tendon_cone_sweep_count[tendon_id] = 0
+    if num_segs < 1:
+        return 0.0
+
+    # Each preceding tendon contributes one fewer segment than guides, so the
+    # segment prefix is the guide prefix minus the number of preceding tendons.
+    seg_offset = guide_start - tendon_id
+
+    min_rest = 1.0e-6
+    material_added = float(0.0)
+
+    has_damping = int(0)
+    for s in range(num_segs):
+        seg = seg_offset + s
+        if seg_active[seg] and seg_active_damping[seg] != 0.0:
+            has_damping = 1
+        other_rates[seg] = wp.vec2()
+        seg_damping_tension[seg] = 0.0
+        seg_rest_length[seg] = seg_route_rest_length[seg]
+
+    for i in range(1, num_guides - 1):
+        guide_idx = guide_start + i
+        guide_material_transfer[guide_idx] = 0.0
+        if tendon_guide_type[guide_idx] != int(TendonGuideType.ROLLER):
+            continue
+        if not tendon_guide_active[guide_idx]:
+            continue
+        if tendon_guide_active_step[guide_idx]:
+            continue
+
+        seg_left = seg_offset + i - 1
+        seg_right = seg_left + 1
+        arc_rest = float(tendon_guide_wrap_angle[guide_idx]) * tendon_guide_radius[guide_idx]
+        raw_free_rest = seg_rest_length_step[seg_left] - arc_rest
+        rest_l, rest_r = _split_free_material(raw_free_rest, seg_length[seg_left], seg_length[seg_right], min_rest)
+        if report_material_exhaustion != 0:
+            # Allow float32 cancellation in the arc subtraction and split.
+            roundoff = 1.0e-6 * wp.max(wp.max(wp.abs(seg_rest_length_step[seg_left]), wp.abs(arc_rest)), min_rest)
+            added = rest_l + rest_r - raw_free_rest
+            if added > roundoff:
+                material_added = material_added + added
+        seg_rest_length[seg_left] = rest_l
+        seg_rest_length[seg_right] = rest_r
+
+    if apply_rolling_transfer != 0 or apply_pinhole_slip != 0:
+        # Snapshot the per-segment stretch d = len - rest ONCE, at its own (~1e-7) scale. The
+        # capstan sweeps below run on this stored d, not on a fresh len-rest each sweep: for a
+        # stiff cable d is a tiny difference of ~1e-3 lengths, so recomputing it every sweep
+        # loses the (even tinier) friction transfers to float32 cancellation. len is constant
+        # during this call (bodies move only in the stretch solve), so the cancellation is paid
+        # once here; the sweeps then accumulate transfers precisely. rest is rebuilt at the end.
+        first = seg_offset
+        rates = wp.vec2()
+        for s_snap in range(num_segs):
+            seg = seg_offset + s_snap
+            if seg_active[seg] != 0:
+                len_snap = seg_length[seg]
+                # raw (signed) stretch: negative when the span is slack -- preserved so the
+                # rebuild below conserves total cable length (rest = len - stretch).
+                seg_stretch[seg] = len_snap - seg_rest_length[seg]
+                if has_damping != 0:
+                    if damping_from_pose_delta != 0:
+                        rate = tendon_segment_length_rate_from_poses(
+                            dt,
+                            body_q,
+                            body_q_prev,
+                            body_com,
+                            tendon_guide_body,
+                            tendon_guide_type,
+                            tendon_guide_offset,
+                            tendon_guide_axis,
+                            seg_active_guide_l[seg],
+                            seg_active_guide_r[seg],
+                            seg_attachment_l_local[seg],
+                            seg_attachment_r_local[seg],
+                            seg_attachment_l[seg],
+                            seg_attachment_r[seg],
+                        )
+                    else:
+                        rate = tendon_segment_length_rate(
+                            body_q,
+                            body_qd,
+                            body_com,
+                            tendon_guide_body,
+                            tendon_guide_type,
+                            tendon_guide_offset,
+                            tendon_guide_axis,
+                            seg_active_guide_l[seg],
+                            seg_active_guide_r[seg],
+                            seg_attachment_l[seg],
+                            seg_attachment_r[seg],
+                        )
+
+                    seg_damping_tension[seg] = seg_active_damping[seg] * rate
+                    other_rates[seg] = _signed_parts(rate)
+                    rates += other_rates[seg]
+            if has_damping and (
+                s_snap == num_segs - 1 or tendon_guide_type[guide_start + s_snap + 1] == int(TendonGuideType.ANCHOR)
+            ):
+                # Material can carry elongation across guides, but never across
+                # an anchor. Include motion of undamped neighbors as drive.
+                for k in range(first, seg + 1):
+                    other_rates[k] = rates - other_rates[k]
+                first = seg + 1
+                rates = wp.vec2()
+
+    return material_added
+
+
 @wp.kernel
 def solve_tendon_material(
     body_q: wp.array[wp.transform],
@@ -1740,106 +1901,131 @@ def solve_tendon_material(
     # segment prefix is the guide prefix minus the number of preceding tendons.
     seg_offset = guide_start - tendon_id
 
+    material_added = _initialize_tendon_material(
+        tendon_id,
+        body_q,
+        body_qd,
+        body_q_prev,
+        body_com,
+        tendon_start,
+        tendon_guide_body,
+        tendon_guide_type,
+        tendon_guide_radius,
+        tendon_guide_wrap_angle,
+        tendon_guide_offset,
+        tendon_guide_axis,
+        seg_rest_length,
+        seg_rest_length_step,
+        seg_route_rest_length,
+        seg_stretch,
+        other_rates,
+        seg_damping_tension,
+        seg_active,
+        seg_active_guide_l,
+        seg_active_guide_r,
+        seg_active_damping,
+        tendon_guide_active,
+        tendon_guide_active_step,
+        seg_attachment_l,
+        seg_attachment_r,
+        seg_length,
+        seg_attachment_l_local,
+        seg_attachment_r_local,
+        tendon_cone_sweep_count,
+        damping_from_pose_delta,
+        dt,
+        apply_rolling_transfer,
+        apply_pinhole_slip,
+        report_material_exhaustion,
+        guide_material_transfer,
+    )
+
+    material_added = _sweep_tendon_material(
+        tendon_id,
+        guide_start,
+        num_guides,
+        seg_offset,
+        seg_rest_length,
+        seg_stretch,
+        extension_start,
+        other_rates,
+        seg_damping_tension,
+        seg_active,
+        seg_active_compliance,
+        seg_active_damping,
+        dt,
+        tendon_guide_type,
+        tendon_guide_active,
+        tendon_guide_active_step,
+        seg_length,
+        seg_rolling_delta_l,
+        seg_rolling_delta_r,
+        tendon_guide_cone_seg_l,
+        tendon_guide_cone_seg_r,
+        tendon_guide_cap_ratio,
+        tendon_cone_sweep_count,
+        apply_rolling_transfer,
+        apply_pinhole_slip,
+        adaptive_cone_sweeps,
+        tendon_max_sweeps,
+        tendon_settle_tol,
+        tendon_settle_atol,
+        report_material_exhaustion,
+        material_added,
+        guide_material_transfer,
+    )
+    if report_material_exhaustion != 0 and material_added > 0.0:
+        wp.printf(
+            "ERROR: Tendon %d material rest-length floor added %g m of cable. "
+            "The accepted material solve cannot conserve cable length; rest lengths and tensions are invalid. "
+            "Check wrapped-arc growth, available cable material, and material-solver convergence.\n",
+            tendon_id,
+            material_added,
+        )
+
+
+@wp.func
+def _sweep_tendon_material(
+    tendon_id: int,
+    guide_start: int,
+    num_guides: int,
+    seg_offset: int,
+    seg_rest_length: wp.array[float],
+    seg_stretch: wp.array[float],
+    extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
+    seg_damping_tension: wp.array[float],
+    seg_active: wp.array[int],
+    seg_active_compliance: wp.array[float],
+    seg_active_damping: wp.array[float],
+    dt: float,
+    tendon_guide_type: wp.array[int],
+    tendon_guide_active: wp.array[bool],
+    tendon_guide_active_step: wp.array[bool],
+    seg_length: wp.array[float],
+    seg_rolling_delta_l: wp.array[float],
+    seg_rolling_delta_r: wp.array[float],
+    tendon_guide_cone_seg_l: wp.array[int],
+    tendon_guide_cone_seg_r: wp.array[int],
+    tendon_guide_cap_ratio: wp.array[float],
+    tendon_cone_sweep_count: wp.array[int],
+    apply_rolling_transfer: int,
+    apply_pinhole_slip: int,
+    adaptive_cone_sweeps: int,
+    tendon_max_sweeps: int,
+    tendon_settle_tol: float,
+    tendon_settle_atol: float,
+    report_material_exhaustion: int,
+    initial_material_added: float,
+    guide_material_transfer: wp.array[float],
+) -> float:
+    """Apply rolling and project the initialized material trial in place."""
+    material_added = initial_material_added
     min_rest = 1.0e-6
-    material_added = float(0.0)
-
-    has_damping = int(0)
-    for s in range(num_segs):
-        seg = seg_offset + s
-        if seg_active[seg] and seg_active_damping[seg] != 0.0:
-            has_damping = 1
-        other_rates[seg] = wp.vec2()
-        seg_damping_tension[seg] = 0.0
-        seg_rest_length[seg] = seg_route_rest_length[seg]
-
-    nonlocal_cone_rows = int(0)
-    for i in range(1, num_guides - 1):
-        guide_idx = guide_start + i
-        guide_material_transfer[guide_idx] = 0.0
-        if tendon_guide_type[guide_idx] != int(TendonGuideType.ROLLER):
-            continue
-        if not tendon_guide_active[guide_idx]:
-            continue
-        if tendon_guide_active_step[guide_idx]:
-            continue
-
-        seg_left = seg_offset + i - 1
-        seg_right = seg_left + 1
-        arc_rest = float(tendon_guide_wrap_angle[guide_idx]) * tendon_guide_radius[guide_idx]
-        raw_free_rest = seg_rest_length_step[seg_left] - arc_rest
-        rest_l, rest_r = _split_free_material(raw_free_rest, seg_length[seg_left], seg_length[seg_right], min_rest)
-        if report_material_exhaustion != 0:
-            # Allow float32 cancellation in the arc subtraction and split.
-            roundoff = 1.0e-6 * wp.max(wp.max(wp.abs(seg_rest_length_step[seg_left]), wp.abs(arc_rest)), min_rest)
-            added = rest_l + rest_r - raw_free_rest
-            if added > roundoff:
-                material_added = material_added + added
-        seg_rest_length[seg_left] = rest_l
-        seg_rest_length[seg_right] = rest_r
-
+    guide_end = guide_start + num_guides
+    num_segs = num_guides - 1
     if apply_rolling_transfer != 0 or apply_pinhole_slip != 0:
         inv_dt = 1.0 / dt
-        # Snapshot the per-segment stretch d = len - rest ONCE, at its own (~1e-7) scale. The
-        # capstan sweeps below run on this stored d, not on a fresh len-rest each sweep: for a
-        # stiff cable d is a tiny difference of ~1e-3 lengths, so recomputing it every sweep
-        # loses the (even tinier) friction transfers to float32 cancellation. len is constant
-        # during this call (bodies move only in the stretch solve), so the cancellation is paid
-        # once here; the sweeps then accumulate transfers precisely. rest is rebuilt at the end.
-        first = seg_offset
-        rates = wp.vec2()
-        for s_snap in range(num_segs):
-            seg = seg_offset + s_snap
-            if seg_active[seg] != 0:
-                len_snap = seg_length[seg]
-                # raw (signed) stretch: negative when the span is slack -- preserved so the
-                # rebuild below conserves total cable length (rest = len - stretch).
-                seg_stretch[seg] = len_snap - seg_rest_length[seg]
-                if has_damping != 0:
-                    if damping_from_pose_delta != 0:
-                        rate = tendon_segment_length_rate_from_poses(
-                            dt,
-                            body_q,
-                            body_q_prev,
-                            body_com,
-                            tendon_guide_body,
-                            tendon_guide_type,
-                            tendon_guide_offset,
-                            tendon_guide_axis,
-                            seg_active_guide_l[seg],
-                            seg_active_guide_r[seg],
-                            seg_attachment_l_local[seg],
-                            seg_attachment_r_local[seg],
-                            seg_attachment_l[seg],
-                            seg_attachment_r[seg],
-                        )
-                    else:
-                        rate = tendon_segment_length_rate(
-                            body_q,
-                            body_qd,
-                            body_com,
-                            tendon_guide_body,
-                            tendon_guide_type,
-                            tendon_guide_offset,
-                            tendon_guide_axis,
-                            seg_active_guide_l[seg],
-                            seg_active_guide_r[seg],
-                            seg_attachment_l[seg],
-                            seg_attachment_r[seg],
-                        )
-
-                    seg_damping_tension[seg] = seg_active_damping[seg] * rate
-                    other_rates[seg] = _signed_parts(rate)
-                    rates += other_rates[seg]
-            if has_damping and (
-                s_snap == num_segs - 1 or tendon_guide_type[guide_start + s_snap + 1] == int(TendonGuideType.ANCHOR)
-            ):
-                # Material can carry elongation across guides, but never across
-                # an anchor. Include motion of undamped neighbors as drive.
-                for k in range(first, seg + 1):
-                    other_rates[k] = rates - other_rates[k]
-                first = seg + 1
-                rates = wp.vec2()
-
         # Rolling supplies the full no-slip trial; friction decides how much
         # can stick. Applying a beta-scaled increment after projection would
         # leave the final material state outside the cone.
@@ -1867,6 +2053,7 @@ def solve_tendon_material(
                 if tendon_guide_type[guide_start + i_policy] == int(TendonGuideType.PINHOLE):
                     material_sweep_count = int(32)
 
+        nonlocal_cone_rows = int(0)
         converged = int(0)
         for material_sweep in range(material_sweep_count):
             if converged != 0:
@@ -2145,11 +2332,4 @@ def solve_tendon_material(
                     seg_active_damping[seg] * inv_dt,
                 )
 
-    if report_material_exhaustion != 0 and material_added > 0.0:
-        wp.printf(
-            "ERROR: Tendon %d material rest-length floor added %g m of cable. "
-            "The accepted material solve cannot conserve cable length; rest lengths and tensions are invalid. "
-            "Check wrapped-arc growth, available cable material, and material-solver convergence.\n",
-            tendon_id,
-            material_added,
-        )
+    return material_added

@@ -21,15 +21,11 @@ import numpy as np
 import warp as wp
 
 from .....core.types import override
+from .....utils.deprecation import warn_deprecation
 from . import conjugate, factorize
 from .blas import zero_dense_blocks
 from .conjugate_fused import MAX_BLOCKS_PER_ROW, build_row_index, build_transpose_index, make_fused_cr_kernel
 from .core import DenseLinearOperatorData, DenseSquareMultiLinearInfo, make_dtype_tolerance, validate_dense_matrix_shape
-from .sparse_matrix import (
-    BlockSparseMatrices,
-    allocate_block_sparse_from_dense,
-    dense_to_block_sparse_copy_values,
-)
 from .sparse_operator import BlockSparseLinearOperators
 from .types import IndexType, ScalarType
 
@@ -58,6 +54,19 @@ def _matrix_storage_shape(A: DenseLinearOperatorData) -> tuple[int, int]:
     if A.mat is not None:
         return max(A.info.num_blocks, A.mat.shape[0]), max(A.info.max_dimension**2, A.mat.shape[1])
     return A.info.matrix_shape
+
+
+_REMOVED_SPARSE_KWARGS = ("discover_sparse", "sparse_block_size", "sparse_threshold")
+
+
+def _pop_removed_sparse_kwargs(kwargs: dict[str, Any]) -> None:
+    for key in _REMOVED_SPARSE_KWARGS:
+        if key in kwargs:
+            kwargs.pop(key)
+            warn_deprecation(
+                f"Iterative linear solver option '{key}' is deprecated in Newton 1.9, has no effect, "
+                "and will be removed. Use sparse_dynamics=True with sparse_jacobian=True instead."
+            )
 
 
 class LinearSolver(ABC, Generic[ScalarType, IndexType]):
@@ -308,14 +317,7 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
         self._batched_operator: conjugate.BatchedLinearOperator[ScalarType, IndexType] | None = None
         self._use_graph_conditionals: bool = kwargs.pop("use_graph_conditionals", True)
         self.loop_granularity = loop_granularity
-
-        # Sparse discovery settings (via kwargs)
-        self._discover_sparse: bool = kwargs.pop("discover_sparse", False)
-        self._sparse_block_size: int = kwargs.pop("sparse_block_size", 4)
-        self._sparse_threshold: float = kwargs.pop("sparse_threshold", 0.5)
-        self._sparse_bsm: BlockSparseMatrices[ScalarType, IndexType, Any] | None = None
-        self._sparse_operator: conjugate.BatchedLinearOperator[ScalarType, IndexType] | None = None
-        self._sparse_solver: Any = None  # Set by concrete classes
+        _pop_removed_sparse_kwargs(kwargs)
 
         super().__init__(
             operator=operator,
@@ -361,18 +363,11 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
         """
         Ingest a linear operator and allocate any necessary internal memory.
 
-        Accepts BatchedLinearOperator, DenseLinearOperatorData, or BlockSparseMatrices.
+        Accepts BatchedLinearOperator, DenseLinearOperatorData, or BlockSparseLinearOperators.
         """
         if operator is None:
             raise ValueError("A valid linear operator must be provided!")
-
-        # Update sparse settings from kwargs if provided
-        if "discover_sparse" in kwargs:
-            self._discover_sparse = kwargs.pop("discover_sparse")
-        if "sparse_block_size" in kwargs:
-            self._sparse_block_size = kwargs.pop("sparse_block_size")
-        if "sparse_threshold" in kwargs:
-            self._sparse_threshold = kwargs.pop("sparse_threshold")
+        _pop_removed_sparse_kwargs(kwargs)
 
         self._batched_operator = self._to_batched_operator(operator)
 
@@ -408,21 +403,6 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
             elif not isinstance(self._maxiter, wp.array):
                 raise ValueError("The provided maxiter is not a valid wp.array or int!")
 
-        # Allocate block-sparse matrix if sparse discovery is enabled
-        if self._discover_sparse:
-            if not isinstance(operator, DenseLinearOperatorData):
-                raise ValueError("discover_sparse requires a DenseLinearOperatorData operator.")
-            self._sparse_bsm = allocate_block_sparse_from_dense(
-                dense_op=operator,
-                block_size=self._sparse_block_size,
-                sparsity_threshold=self._sparse_threshold,
-                device=self._device,
-            )
-            # Create sparse operator (will be populated at compute time)
-            self._sparse_operator = conjugate.BatchedLinearOperator.from_block_sparse(
-                self._sparse_bsm, self._batched_operator.active_dims
-            )
-
         self._allocate_impl(operator, **kwargs)
 
     @override
@@ -452,15 +432,6 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
         Raw-Jacobian solvers override this to rebuild their per-step index structures outside the
         captured loop. The default is a no-op so callers can invoke it unconditionally.
         """
-
-    def _update_sparse_bsm(self) -> None:
-        """Updates the block-sparse matrix from the dense operator. Called during compute()."""
-        if self._discover_sparse and self._sparse_bsm is not None and self._operator is not None:
-            dense_to_block_sparse_copy_values(
-                dense_op=self._operator,
-                bsm=self._sparse_bsm,
-                block_size=self._sparse_block_size,
-            )
 
 
 ###
@@ -561,11 +532,13 @@ class LLTSequentialSolver(DirectSolver[ScalarType, IndexType]):
         raise NotImplementedError("LLT matrix reconstruction is not yet implemented.")
 
     @override
-    def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType]) -> None:
-        # Solve the system L * y = b and L^T * x = y
+    def _solve_impl(
+        self, b: wp.array[ScalarType], x: wp.array[ScalarType], active_dim: wp.array[wp.int32] | None = None
+    ) -> None:
+        # Solve the system L * y = b and L^T * x = y, skipping the blocks with a zero active dimension
         factorize.llt_sequential_solve(
             num_blocks=self._operator.info.num_blocks,
-            dim=self._operator.info.dim,
+            dim=self._operator.info.dim if active_dim is None else active_dim,
             vio=self._operator.info.vio,
             L=self._L,
             b=b,
@@ -763,13 +736,15 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
         raise NotImplementedError("LLT matrix reconstruction is not yet implemented.")
 
     @override
-    def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType]) -> None:
-        # Solve the system L * y = b and L^T * x = y
+    def _solve_impl(
+        self, b: wp.array[ScalarType], x: wp.array[ScalarType], active_dim: wp.array[wp.int32] | None = None
+    ) -> None:
+        # Solve the system L * y = b and L^T * x = y, skipping the blocks with a zero active dimension
         factorize.llt_blocked_solve(
             kernel=self._solve_kernel,
             num_blocks=self._operator.info.num_blocks,
             block_dim=self._solve_block_dim,
-            dim=self._operator.info.dim,
+            dim=self._operator.info.dim if active_dim is None else active_dim,
             vio=self._operator.info.vio,
             L=self._L,
             b=b,
@@ -848,20 +823,6 @@ class ConjugateGradientSolver(IterativeSolver[ScalarType, IndexType]):
             loop_granularity=self.loop_granularity,
         )
 
-        if self._discover_sparse and self._sparse_operator is not None:
-            self._sparse_solver = conjugate.CGSolver(
-                A=self._sparse_operator,
-                world_active=self._world_active,
-                atol=self.atol,
-                rtol=self.rtol,
-                maxiter=self._maxiter,
-                Mi=self._Mi,
-                callback=None,
-                use_graph=True,
-                use_graph_conditionals=self._use_graph_conditionals,
-                loop_granularity=self.loop_granularity,
-            )
-
     @override
     def _reset_impl(self, A: wp.array[ScalarType] | None = None, **kwargs: dict[str, Any]) -> None:
         if self._jacobi_preconditioner is not None:
@@ -875,7 +836,6 @@ class ConjugateGradientSolver(IterativeSolver[ScalarType, IndexType]):
             raise ValueError(f"{self.__class__.__name__} cannot be re-used with a different matrix.")
         if self._Mi is not None:
             self._update_preconditioner()
-        self._update_sparse_bsm()
 
     @override
     def _solve_inplace_impl(self, x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
@@ -883,11 +843,10 @@ class ConjugateGradientSolver(IterativeSolver[ScalarType, IndexType]):
 
     @override
     def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
-        solver = self._sparse_solver or self.solver
-        if solver is None:
+        if self.solver is None:
             raise ValueError("ConjugateGradientSolver.allocate() must be called before solve().")
 
-        self._solve_iterations, self._solve_residual_norm, _ = solver.solve(
+        self._solve_iterations, self._solve_residual_norm, _ = self.solver.solve(
             b=b,
             x=x,
         )
@@ -959,20 +918,6 @@ class ConjugateResidualSolver(IterativeSolver[ScalarType, IndexType]):
             loop_granularity=self.loop_granularity,
         )
 
-        if self._discover_sparse and self._sparse_operator is not None:
-            self._sparse_solver = conjugate.CRSolver(
-                A=self._sparse_operator,
-                world_active=self._world_active,
-                atol=self.atol,
-                rtol=self.rtol,
-                maxiter=self._maxiter,
-                Mi=self._Mi,
-                callback=None,
-                use_graph=True,
-                use_graph_conditionals=self._use_graph_conditionals,
-                loop_granularity=self.loop_granularity,
-            )
-
     @override
     def _reset_impl(self, A: wp.array[ScalarType] | None = None, **kwargs: dict[str, Any]) -> None:
         if self._jacobi_preconditioner is not None:
@@ -986,7 +931,6 @@ class ConjugateResidualSolver(IterativeSolver[ScalarType, IndexType]):
             raise ValueError(f"{self.__class__.__name__} cannot be re-used with a different matrix.")
         if self._Mi is not None:
             self._update_preconditioner()
-        self._update_sparse_bsm()
 
     @override
     def _solve_inplace_impl(self, x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
@@ -994,11 +938,10 @@ class ConjugateResidualSolver(IterativeSolver[ScalarType, IndexType]):
 
     @override
     def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
-        solver = self._sparse_solver or self.solver
-        if solver is None:
+        if self.solver is None:
             raise ValueError("ConjugateResidualSolver.allocate() must be called before solve().")
 
-        self._solve_iterations, self._solve_residual_norm, _ = solver.solve(
+        self._solve_iterations, self._solve_residual_norm, _ = self.solver.solve(
             b=b,
             x=x,
         )
