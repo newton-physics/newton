@@ -105,7 +105,8 @@ ratio using the capstan relation
 T_tight / T_slack <= exp(mu * theta)
 ```
 
-where `theta` is the current wrap angle. A zero coefficient permits free slip;
+where `theta` is the current wrap angle. The solver caps the exponent at 20,
+so additional turns cannot raise the tension ratio above `exp(20)`. A zero coefficient permits free slip;
 larger values increasingly resist material transfer.
 
 For a roller, `initial_wraps=0` selects the arc from the incoming
@@ -319,14 +320,15 @@ and reject unsupported semantics rather than silently discard them.
   host synchronization. It does not stop the simulation or repair the material
   budget; reported rest lengths and tensions are invalid after this error.
 - Fixed roller wraps must remain nonnegative. Crossing below zero emits a
-  diagnostic from the accepted pose.
+  diagnostic from the accepted pose. A dynamic roller may cross zero before its
+  next routing update; a negative wrap that stays engaged after that update is reported.
 - Dynamic candidates cannot change their authored order or attach between
   non-neighboring guides.
 - Circular neighbors with parallel axes use an exact common tangent, including
   when their centers are axially offset. Overlapping circles
   can have a valid external tangent; an internal tangent requires their center
   distance projected into the roller plane to exceed the sum of their radii.
-  A dynamic guide with a missing or collapsed initial bypass starts inactive.
+  With `initial_wraps=None`, a dynamic guide with a missing or collapsed initial bypass starts inactive.
   Later undefined bypasses preserve its previous active state. Tilted-axis bypass
   tangents use an iterative solve; if it does not converge within the geometric and float32
   precision tolerance, routing emits a diagnostic, keeps the previous active

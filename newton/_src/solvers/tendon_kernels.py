@@ -1540,7 +1540,7 @@ def update_tendon_cone_rows(
             theta_full = raw + turns * period
             wrap_angle[guide_idx] = theta_full
             roller_theta = float(wp.abs(theta_full))
-            if not is_dynamic and report_unsupported_wrap != 0 and theta_full < wp.float64(0.0):
+            if report_unsupported_wrap != 0 and theta_full < wp.float64(0.0):
                 wrap_tol = _roller_wrap_roundoff(
                     center,
                     normal,
@@ -1550,10 +1550,19 @@ def update_tendon_cone_rows(
                     seg_attachment_l[seg_right],
                     seg_attachment_r[seg_right],
                 )
-                if theta_full < -wp.float64(wrap_tol):
+                if theta_full < -wp.float64(wrap_tol) and not is_dynamic:
                     wp.printf(
                         "ERROR: Tendon %d ROLLER guide %d crossed the supported wrap range below zero "
                         "(oriented angle %f deg). Correct the winding or use dynamic routing.\n",
+                        tendon_id,
+                        guide_idx,
+                        float(theta_full) * 180.0 / wp.pi,
+                    )
+                elif theta_full < -wp.float64(wrap_tol) and wrap_at_start[guide_idx] < -wp.float64(wrap_tol):
+                    # A first crossing can detach at the next routing update.
+                    wp.printf(
+                        "ERROR: Tendon %d dynamic ROLLER guide %d remains engaged with a negative wrap "
+                        "(oriented angle %f deg). Check the route geometry and winding.\n",
                         tendon_id,
                         guide_idx,
                         float(theta_full) * 180.0 / wp.pi,
@@ -1603,7 +1612,7 @@ def update_tendon_cone_rows(
 @wp.func
 def _split_free_material(budget: float, length_l: float, length_r: float, min_rest: float):
     free = wp.max(budget, 2.0 * min_rest)
-    left = wp.max(min_rest, free * length_l / wp.max(length_l + length_r, 1.0e-8))
+    left = wp.clamp(free * length_l / wp.max(length_l + length_r, 1.0e-8), min_rest, free - min_rest)
     return left, wp.max(min_rest, free - left)
 
 

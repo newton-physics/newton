@@ -19,6 +19,7 @@ import warp as wp
 import newton
 from newton import Axis, NewtonWarning, TendonGuideFlags, TendonGuideType
 from newton._src.solvers.tendon_kernels import (
+    _split_free_material,
     _tendon_segment_attachment_points,
     signed_arc_length,
     tangent_point_circle,
@@ -2090,6 +2091,42 @@ def test_dynamic_roller_winds_from_tangency(test, device):
             angle = out.tendon_guide_wrap_angle.numpy()[1]
             test.assertAlmostEqual(np.rad2deg(angle), 350.0, delta=0.002)
             test.assertAlmostEqual(out.tendon_segment_rest_length.numpy().sum() + 0.1 * angle, 6.0, delta=2.0e-5)
+
+            # Reverse the prescribed motions from a fresh tangent start. The
+            # potential bypass intersects the disk, so this negative wrap persists.
+            solver = cls(model, iterations=1)
+            state, out = model.state(), model.state()
+            for body, degrees in ((left, 175), (right, -175)):
+                poses[body, 3:] = wp.quat_from_axis_angle(axis, float(np.deg2rad(degrees)))
+            state.body_q.assign(poses)
+            capture = StdOutCapture()
+            wp.synchronize_device(device)
+            capture.begin()
+            try:
+                solver.step(state, out, None, None, 1.0 / 240.0)
+                solver.step(out, state, None, None, 1.0 / 240.0)
+                wp.synchronize_device(device)
+            finally:
+                message = capture.end()
+            test.assertTrue(state.tendon_guide_active.numpy()[1])
+            test.assertAlmostEqual(np.rad2deg(state.tendon_guide_wrap_angle.numpy()[1]), -350.0, delta=0.002)
+            if sys.platform != "win32":
+                test.assertIn("remains engaged with a negative wrap", message)
+
+
+@wp.kernel
+def _measure_engagement_split(lengths: wp.array[wp.vec2], out: wp.array[wp.vec2]):
+    i = wp.tid()
+    left, right = _split_free_material(2.1e-6, lengths[i][0], lengths[i][1], 1.0e-6)
+    out[i] = wp.vec2(left, right)
+
+
+def test_engagement_split_preserves_material(test, device):
+    """Leave enough material for both new segments when either hits its floor."""
+    legs = wp.array([(1.0, 9.0), (9.0, 1.0)], dtype=wp.vec2, device=device)
+    rest = wp.empty(2, dtype=wp.vec2, device=device)
+    wp.launch(_measure_engagement_split, dim=2, inputs=[legs], outputs=[rest], device=device)
+    np.testing.assert_allclose(rest.numpy(), [[1e-6, 1.1e-6], [1.1e-6, 1e-6]], rtol=2e-7, atol=0)
 
 
 def test_dynamic_roller_authored_long_arc(test, device):
@@ -5358,6 +5395,7 @@ add_test(TestTendonCapstan, "fixed_half_turn_material_reference", devices, test_
 add_test(TestTendonCapstan, "fixed_roller_turns_capstan", devices, test_fixed_roller_turns_capstan)
 add_test(TestTendonCapstan, "dynamic_roller_wind_release_reengage", devices, test_dynamic_roller_wind_release_reengage)
 add_test(TestTendonCapstan, "dynamic_roller_winds_from_tangency", devices, test_dynamic_roller_winds_from_tangency)
+add_test(TestTendonCapstan, "engagement_split_preserves_material", devices, test_engagement_split_preserves_material)
 add_test(TestTendonCapstan, "dynamic_roller_first_step_across_pi", devices, test_dynamic_roller_first_step_across_pi)
 add_test(TestTendonCapstan, "dynamic_roller_authored_long_arc", devices, test_dynamic_roller_authored_long_arc)
 add_test(TestTendonCapstan, "fixed_roller_initial_long_arc", devices, test_fixed_roller_initial_long_arc)
