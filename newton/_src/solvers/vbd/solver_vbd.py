@@ -1469,6 +1469,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self.body_body_contact_normal_rho = wp.zeros(0, dtype=float, device=self.device)
             self.body_body_contact_material_ke = wp.zeros(0, dtype=float, device=self.device)
             self.body_body_contact_material_kd = wp.zeros(0, dtype=float, device=self.device)
+            self.body_body_contact_start_compression = wp.zeros(0, dtype=float, device=self.device)
             # Friction record per contact: (sliding, torsional, rolling).
             self.body_body_contact_material_mu = wp.zeros(0, dtype=wp.vec3, device=self.device)
             self.body_body_contact_tangent_rho = wp.zeros(0, dtype=wp.mat22, device=self.device)
@@ -2000,6 +2001,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.body_body_contact_normal_rho = wp.zeros(rigid_contact_max, dtype=float, device=self.device)
         self.body_body_contact_material_ke = wp.zeros(rigid_contact_max, dtype=float, device=self.device)
         self.body_body_contact_material_kd = wp.zeros(rigid_contact_max, dtype=float, device=self.device)
+        # Compression of each closing-damped row at its previous poses, stored by contact setup.
+        self.body_body_contact_start_compression = wp.zeros(rigid_contact_max, dtype=float, device=self.device)
         # Friction record per contact: (sliding, torsional, rolling).
         self.body_body_contact_material_mu = wp.zeros(rigid_contact_max, dtype=wp.vec3, device=self.device)
         self.body_body_contact_tangent_rho = wp.zeros(rigid_contact_max, dtype=wp.mat22, device=self.device)
@@ -3982,6 +3985,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.body_body_contact_torsional_rho,
                 self.body_body_contact_rolling_rho,
                 self.body_body_contact_lambda_angular,
+                self.body_body_contact_start_compression,
             ],
             device=self.device,
         )
@@ -4765,6 +4769,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.body_body_contact_normal_rho,
                         self.body_body_contact_material_ke,
                         self.body_body_contact_material_kd,
+                        self.body_body_contact_start_compression,
                         self.body_body_contact_material_mu,
                         self.body_body_contact_tangent_rho,
                         self.body_body_contact_torsional_rho,
@@ -4932,6 +4937,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.rigid_contact_alpha,
                     self.body_body_contact_material_ke,
                     self.body_body_contact_material_kd,
+                    self.body_body_contact_start_compression,
                     self.rigid_contact_damping_bidirectional,
                     self.body_body_contact_tangent_rho,
                     self.body_body_contact_normal_rho,
@@ -5044,6 +5050,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.body_body_contact_normal_rho,
                 self.body_body_contact_material_ke,
                 self.body_body_contact_material_kd,
+                self.body_body_contact_start_compression,
                 self.body_body_contact_material_mu,
                 self.body_body_contact_tangent_rho,
                 self.body_body_contact_lambda,
@@ -5234,6 +5241,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.body_body_contact_normal_rho,
                 self.body_body_contact_material_ke,
                 self.body_body_contact_material_kd,
+                None,  # Reconstruct compression from the caller's effective pose history.
                 self.body_body_contact_material_mu,
                 self.body_body_contact_tangent_rho,
                 self.body_body_contact_lambda,

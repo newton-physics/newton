@@ -51,6 +51,7 @@ from newton._src.solvers.vbd.rigid_vbd_kernels import (
     _contact_angular_conditioning_scales,
     _contact_angular_conditioning_scales_from_mobility,
     _contact_damped_normal_response,
+    _contact_start_compression,
     _contact_tangent_conditioning_scale,
     _eval_body_particle_contact,
     _eval_soft_ef_contact,
@@ -135,17 +136,18 @@ def evaluate_rigid_contact_normal_sliding(
     X_wb = body_q[body_b_index] if body_b_index >= 0 else wp.transform_identity()
     body_b_com_local = body_com[body_b_index] if body_b_index >= 0 else wp.vec3(0.0)
 
+    prev_a = contact_point_a_local
+    if body_a_index >= 0:
+        prev_a = wp.transform_point(body_q_prev[body_a_index], contact_point_a_local)
+    prev_b = contact_point_b_local
+    if body_b_index >= 0:
+        prev_b = wp.transform_point(body_q_prev[body_b_index], contact_point_b_local)
+    contact_margin = raw_penetration_depth + wp.dot(
+        contact_normal,
+        wp.transform_point(X_wb, contact_point_b_local) - wp.transform_point(X_wa, contact_point_a_local),
+    )
     normal_active, f_n, normal_primal_k, explicit_kd, contact_lam_eff, lam_n = _evaluate_contact_normal_row(
-        body_a_index,
-        body_b_index,
-        body_q_prev,
-        contact_point_a_local,
-        contact_point_b_local,
-        raw_penetration_depth
-        + wp.dot(
-            contact_normal,
-            wp.transform_point(X_wb, contact_point_b_local) - wp.transform_point(X_wa, contact_point_a_local),
-        ),
+        _contact_start_compression(prev_a, prev_b, contact_normal, contact_margin),
         raw_penetration_depth - penetration_depth,
         contact_normal,
         penetration_depth,
@@ -1123,12 +1125,12 @@ def _eval_damped_normal_row_scale_kernel(
         raw = margin - wp.dot(normal, point_b - point_a)
         penetration = raw - bias
         _active, force, metric, _kd, _lam_eff, _lam_n = _evaluate_contact_normal_row(
-            body_a,
-            body_a + 1,
-            previous_q,
-            wp.vec3(0.0),
-            wp.vec3(0.0),
-            margin,
+            _contact_start_compression(
+                wp.transform_point(previous_q[body_a], wp.vec3(0.0)),
+                wp.transform_point(previous_q[body_a + 1], wp.vec3(0.0)),
+                normal,
+                margin,
+            ),
             bias,
             normal,
             penetration,
@@ -2256,6 +2258,7 @@ def _check_structural_tangent_floor(test, device, joint_ll, expected_normal_rho)
                 wp.zeros(1, dtype=float, device=device),
                 wp.zeros(1, dtype=wp.mat22, device=device),
                 wp.zeros(1, dtype=wp.vec3, device=device),
+                wp.zeros(1, dtype=float, device=device),
             ],
             device=device,
         )
@@ -2282,6 +2285,7 @@ def _rigid_contact_conditioning_follows_joint_directions(test, device):
     mimic_multiplier = 2.0
     limit_ke = 2.0e4
     angular_inertial = 0.4 * mass * radius**2 / dt**2
+    soft_twist = 1.0e-8
 
     def normal_rho(
         case,
@@ -2398,9 +2402,8 @@ def _rigid_contact_conditioning_follows_joint_directions(test, device):
                 axis=(0.0, 1.0, 0.0),
             )
             builder.add_articulation([joint])
-        elif case == "parent_hinge_offset":
-            # The contacting body is the parent of a hinge about y at its origin, straight above the contact; the
-            # child hangs clear of the ground.
+        elif case in ("parent_hinge_offset", "rod_twist_stiffer", "rod_bend_stiffer"):
+            # The parent contacts the ground. The child hangs clear.
             other = builder.add_link(
                 xform=wp.transform((0.0, 0.0, 5.0 * radius), wp.quat_identity()),
                 mass=mass,
@@ -2408,13 +2411,23 @@ def _rigid_contact_conditioning_follows_joint_directions(test, device):
                 lock_inertia=True,
             )
             root = builder.add_joint_free(body)
-            joint = builder.add_joint_revolute(
-                body,
-                other,
-                parent_xform=wp.transform_identity(),
-                child_xform=wp.transform((0.0, 0.0, -4.0 * radius), wp.quat_identity()),
-                axis=(0.0, 1.0, 0.0),
-            )
+            if case != "parent_hinge_offset":
+                twist_stiffer = case == "rod_twist_stiffer"
+                joint = builder.add_joint_rod(
+                    body,
+                    other,
+                    child_xform=wp.transform(
+                        (0.0, radius, -4.0 * radius), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * math.pi)
+                    ),
+                    stretch_stiffness=stretch,
+                    shear_stiffness=shear,
+                    bend_stiffness=(0.5 if twist_stiffer else 1.0) * angular_inertial,
+                    twist_stiffness=(1.0 if twist_stiffer else 0.25) * angular_inertial,
+                )
+            else:
+                joint = builder.add_joint_revolute(
+                    body, other, child_xform=wp.transform((0.0, 0.0, -4.0 * radius), wp.quat_identity()), axis=(0, 1, 0)
+                )
             builder.add_articulation([root, joint])
         elif case in ("rod_across", "rod_along"):
             # A rod joint stretches along its local z axis.
@@ -2429,7 +2442,7 @@ def _rigid_contact_conditioning_follows_joint_directions(test, device):
                 stretch_stiffness=stretch,
                 shear_stiffness=shear,
                 bend_stiffness=1.0,
-                twist_stiffness=1.0,
+                twist_stiffness=soft_twist if case == "rod_along" else 1.0,
             )
             builder.add_articulation([joint])
         builder.color()
@@ -2452,10 +2465,16 @@ def _rigid_contact_conditioning_follows_joint_directions(test, device):
             solver.step(state_0, state_1, None, contacts, dt)
             state_0, state_1 = state_1, state_0
         test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
+        if case == "rod_along":
+            # Both rod frames are aligned with world z and both anchors are at the COM.
+            # Only material twist contributes to the angular z diagonal.
+            twist_z = float(solver.body_joint_h_aa.numpy()[body, 2, 2])
+            test.assertAlmostEqual(twist_z, soft_twist, delta=1.0e-5 * soft_twist)
         return float(solver.body_body_contact_normal_rho.numpy()[0])
 
     # The contact is under the center of mass, so the inertial scale is m / dt^2.
     inertial = mass / dt**2
+    extra_axial_compliance = 1.0 / (stretch - shear)
     expected = {
         "free": inertial,
         "along": inertial,
@@ -2466,6 +2485,13 @@ def _rigid_contact_conditioning_follows_joint_directions(test, device):
         "mimic_follower": inertial + joint_ke,
         "mimic_reference": inertial + mimic_multiplier**2 * joint_ke,
         "mimic_shared_parent": inertial,
+        # Let I be angular inertia / dt^2. The parent carries the isotropic linear share at its COM;
+        # the extra axial stiffness acts one radius away. Bend and twist act on the rod's posed strain
+        # rows: at 90 degrees (0, 0, 2) and (0, -2, 0) for bend, (-1, 0, -1) for twist. With bend b and
+        # twist t in units of I, the x-z block is [[1 + t, t], [t, 1 + 4*b + t]]; eliminating z leaves
+        # 1 + t - t^2 / (1 + 4*b + t) about x: 1.75*I for (0.5, 1) and 26/21 = 1.2381*I for (1, 0.25).
+        "rod_twist_stiffer": inertial + shear + 1.0 / (extra_axial_compliance + radius**2 / (1.75 * angular_inertial)),
+        "rod_bend_stiffer": inertial + shear + 1.0 / (extra_axial_compliance + radius**2 / (1.2381 * angular_inertial)),
         "rod_across": inertial + shear,
         "rod_along": inertial + stretch,
         # With the center of mass beside the contact normal a free body also turns. A prismatic joint
@@ -3060,6 +3086,7 @@ def _rigid_contact_dual_update_computes_lambda(test, device):
                 wp.zeros(1, dtype=int, device=device),
                 0.0,
                 contact_ke,
+                wp.zeros(2, dtype=float, device=device),
                 wp.zeros(2, dtype=float, device=device),
                 False,
                 wp.array([wp.mat22(10.0, 10.0, 1.0, 0.0)] * 2, dtype=wp.mat22, device=device),
@@ -4126,6 +4153,7 @@ def _body_body_contact_damping_ignores_rho(test, device):
                 contact_normal_rho,
                 material_ke,
                 material_kd,
+                wp.zeros(4, dtype=float, device=device),
                 material_mu,
                 contact_tangent_rho,
                 contact_lambda,
