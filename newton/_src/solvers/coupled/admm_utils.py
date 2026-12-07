@@ -834,6 +834,35 @@ def solve_coulomb_isotropic(mu: float, normal: wp.vec3, u: wp.vec3):
     return u
 
 
+@wp.func
+def contact_u_row(
+    u_min_i: float,
+    W_i: float,
+    rho: float,
+    friction_i: float,
+    n: wp.vec3,
+    lambda_i: wp.vec3,
+    Jv_i: wp.vec3,
+) -> wp.vec3:
+    """Local contact solve of one compact active contact row."""
+    p = Jv_i
+    denom = rho * W_i
+    if denom > 0.0:
+        p = p - lambda_i / denom
+
+    if u_min_i <= _INACTIVE_U_MIN:
+        return p
+
+    mu = wp.max(0.0, friction_i)
+    shifted = p - u_min_i * n
+    if wp.dot(shifted, n) >= 0.0:
+        # The separating projection is the identity. Subtracting and adding a
+        # large speculative gap/dt offset would lose small velocity components
+        # and create an artificial ADMM residual and contact force.
+        return p
+    return solve_coulomb_isotropic(mu, n, shifted) + u_min_i * n
+
+
 @wp.kernel(enable_backward=False)
 def contact_u_update_kernel(
     active_count: wp.array[int],
@@ -850,44 +879,7 @@ def contact_u_update_kernel(
     i = wp.tid()
     if i >= active_count[0]:
         return
-
-    W_i = W[i]
-    p = Jv[i]
-    denom = rho * W_i
-    if denom > 0.0:
-        p = p - lambda_k[i] / denom
-
-    u_min_i = u_min[i]
-    if u_min_i <= _INACTIVE_U_MIN:
-        u_out[i] = p
-        return
-
-    n = normal[i]
-    mu = wp.max(0.0, friction[i])
-    shifted = p - u_min_i * n
-    if wp.dot(shifted, n) >= 0.0:
-        # The separating projection is the identity. Subtracting and adding a
-        # large speculative gap/dt offset would lose small velocity components
-        # and create an artificial ADMM residual and contact force.
-        u_out[i] = p
-        return
-    u_out[i] = solve_coulomb_isotropic(mu, n, shifted) + u_min_i * n
-
-
-@wp.kernel(enable_backward=False)
-def contact_lambda_update_kernel(
-    active_count: wp.array[int],
-    rho: float,
-    W: wp.array[float],
-    u: wp.array[wp.vec3],
-    Jv: wp.array[wp.vec3],
-    lambda_inout: wp.array[wp.vec3],
-):
-    """Dual update for compact active contact rows."""
-    i = wp.tid()
-    if i >= active_count[0]:
-        return
-    lambda_inout[i] = lambda_inout[i] + rho * W[i] * (u[i] - Jv[i])
+    u_out[i] = contact_u_row(u_min[i], W[i], rho, friction[i], normal[i], lambda_k[i], Jv[i])
 
 
 # ----------------------------------------------------------------------
@@ -2097,3 +2089,136 @@ def contact_pp_fill_from_particle_contacts_kernel(
     W[dst] = weight
     friction[dst] = particle_mu
     lambda_[dst] = lambda0
+
+
+# ----------------------------------------------------------------------
+# Fused per-row kernels
+# ----------------------------------------------------------------------
+#
+# A row of these updates only depends on what the previous kernels wrote for the same row, so the
+# kernels of a sequence are one launch. Each fused kernel writes the same arrays, with the same
+# arithmetic, as the sequence it replaces.
+
+
+@wp.kernel(enable_backward=False)
+def contact_rr_dual_update_kernel(
+    active_count: wp.array[int],
+    body_a: wp.array[int],
+    point_a_local: wp.array[wp.vec3],
+    point_a_offset_local: wp.array[wp.vec3],
+    body_b: wp.array[int],
+    point_b_local: wp.array[wp.vec3],
+    point_b_offset_local: wp.array[wp.vec3],
+    body_q_a: wp.array[wp.transform],
+    body_com_a: wp.array[wp.vec3],
+    body_qd_a: wp.array[wp.spatial_vector],
+    body_q_b: wp.array[wp.transform],
+    body_com_b: wp.array[wp.vec3],
+    body_qd_b: wp.array[wp.spatial_vector],
+    u_min: wp.array[float],
+    W: wp.array[float],
+    rho: float,
+    friction: wp.array[float],
+    normal: wp.array[wp.vec3],
+    Jv: wp.array[wp.vec3],
+    u: wp.array[wp.vec3],
+    lambda_inout: wp.array[wp.vec3],
+):
+    """Relative velocity (:func:`contact_rr_compute_Jv_kernel`), local solve
+    (:func:`contact_u_update_kernel`) and dual update of compact active contact rows."""
+    i = wp.tid()
+    if i >= active_count[0]:
+        return
+    ba = body_a[i]
+    bb = body_b[i]
+
+    xform_a = body_q_a[ba]
+    point_a = contact_surface_point(xform_a, point_a_local[i], point_a_offset_local[i])
+    arm_a = point_a - wp.transform_point(xform_a, body_com_a[ba])
+    vel_a = velocity_at_point(body_qd_a[ba], arm_a)
+
+    xform_b = body_q_b[bb]
+    point_b = contact_surface_point(xform_b, point_b_local[i], point_b_offset_local[i])
+    arm_b = point_b - wp.transform_point(xform_b, body_com_b[bb])
+    vel_b = velocity_at_point(body_qd_b[bb], arm_b)
+
+    Jv_i = vel_a - vel_b
+    Jv[i] = Jv_i
+    W_i = W[i]
+    lambda_i = lambda_inout[i]
+    u_i = contact_u_row(u_min[i], W_i, rho, friction[i], normal[i], lambda_i, Jv_i)
+    u[i] = u_i
+    lambda_inout[i] = lambda_i + rho * W_i * (u_i - Jv_i)
+
+
+@wp.kernel(enable_backward=False)
+def contact_rp_dual_update_kernel(
+    active_count: wp.array[int],
+    body_id: wp.array[int],
+    point_body_local: wp.array[wp.vec3],
+    particle_id: wp.array[int],
+    body_sign: wp.array[int],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_qd: wp.array[wp.spatial_vector],
+    particle_qd: wp.array[wp.vec3],
+    u_min: wp.array[float],
+    W: wp.array[float],
+    rho: float,
+    friction: wp.array[float],
+    normal: wp.array[wp.vec3],
+    Jv: wp.array[wp.vec3],
+    u: wp.array[wp.vec3],
+    lambda_inout: wp.array[wp.vec3],
+):
+    """Relative velocity (:func:`contact_rp_compute_Jv_kernel`), local solve
+    (:func:`contact_u_update_kernel`) and dual update of compact active contact rows."""
+    i = wp.tid()
+    if i >= active_count[0]:
+        return
+    b = body_id[i]
+    p = particle_id[i]
+    xform = body_q[b]
+    world_pt = wp.transform_point(xform, point_body_local[i])
+    arm = world_pt - wp.transform_point(xform, body_com[b])
+    body_v = velocity_at_point(body_qd[b], arm)
+    particle_v = particle_qd[p]
+    Jv_i = particle_v - body_v
+    if body_sign[i] > 0:
+        Jv_i = body_v - particle_v
+    Jv[i] = Jv_i
+    W_i = W[i]
+    lambda_i = lambda_inout[i]
+    u_i = contact_u_row(u_min[i], W_i, rho, friction[i], normal[i], lambda_i, Jv_i)
+    u[i] = u_i
+    lambda_inout[i] = lambda_i + rho * W_i * (u_i - Jv_i)
+
+
+@wp.kernel(enable_backward=False)
+def contact_pp_dual_update_kernel(
+    active_count: wp.array[int],
+    particle_a: wp.array[int],
+    particle_b: wp.array[int],
+    particle_qd_a: wp.array[wp.vec3],
+    particle_qd_b: wp.array[wp.vec3],
+    u_min: wp.array[float],
+    W: wp.array[float],
+    rho: float,
+    friction: wp.array[float],
+    normal: wp.array[wp.vec3],
+    Jv: wp.array[wp.vec3],
+    u: wp.array[wp.vec3],
+    lambda_inout: wp.array[wp.vec3],
+):
+    """Relative velocity (:func:`contact_pp_compute_Jv_kernel`), local solve
+    (:func:`contact_u_update_kernel`) and dual update of compact active contact rows."""
+    i = wp.tid()
+    if i >= active_count[0]:
+        return
+    Jv_i = particle_qd_a[particle_a[i]] - particle_qd_b[particle_b[i]]
+    Jv[i] = Jv_i
+    W_i = W[i]
+    lambda_i = lambda_inout[i]
+    u_i = contact_u_row(u_min[i], W_i, rho, friction[i], normal[i], lambda_i, Jv_i)
+    u[i] = u_i
+    lambda_inout[i] = lambda_i + rho * W_i * (u_i - Jv_i)

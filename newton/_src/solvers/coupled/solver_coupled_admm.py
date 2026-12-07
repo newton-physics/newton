@@ -50,16 +50,17 @@ from .admm_utils import (
     attach_rr_revolute_angular_local_compute_u_target_kernel,
     body_gravity_compensation_lumped_kernel,
     compute_interface_weights_kernel,
-    contact_lambda_update_kernel,
     contact_pp_accumulate_forces_kernel,
     contact_pp_compute_Jv_kernel,
     contact_pp_compute_u_min_kernel,
+    contact_pp_dual_update_kernel,
     contact_pp_fill_from_particle_contacts_kernel,
     contact_pp_reset_kernel,
     contact_pp_snapshot_kernel,
     contact_rp_accumulate_forces_kernel,
     contact_rp_compute_Jv_kernel,
     contact_rp_compute_u_min_kernel,
+    contact_rp_dual_update_kernel,
     contact_rp_fill_from_soft_contacts_kernel,
     contact_rp_reset_kernel,
     contact_rp_snapshot_kernel,
@@ -67,6 +68,7 @@ from .admm_utils import (
     contact_rr_clear_contact_snapshot_kernel,
     contact_rr_compute_Jv_kernel,
     contact_rr_compute_u_min_kernel,
+    contact_rr_dual_update_kernel,
     contact_rr_fill_from_rigid_contacts_kernel,
     contact_rr_reset_kernel,
     contact_rr_snapshot_by_contact_kernel,
@@ -3910,16 +3912,6 @@ class SolverCoupledADMM(SolverCoupled):
             device=self.model.device,
         )
 
-    def _update_admm_contact_dual(self, group: _AdmmContactGroup) -> None:
-        self._update_admm_contact_u(group)
-        wp.launch(
-            contact_lambda_update_kernel,
-            dim=group.count,
-            inputs=[group.active_count, float(self._coupling.rho), group.W, group.u, group.Jv],
-            outputs=[group.lambda_],
-            device=self.model.device,
-        )
-
     def _accumulate_admm_forces(
         self,
         iteration_k: int,
@@ -4406,8 +4398,9 @@ class SolverCoupledADMM(SolverCoupled):
                 continue
             entry_a = self._entries[group.body_entry_name_a]
             entry_b = self._entries[group.body_entry_name_b]
+            # Relative velocity, local solve and dual update of a row: one launch.
             wp.launch(
-                contact_rr_compute_Jv_kernel,
+                contact_rr_dual_update_kernel,
                 dim=group.count,
                 inputs=[
                     group.active_count,
@@ -4423,18 +4416,23 @@ class SolverCoupledADMM(SolverCoupled):
                     entry_b.state_0.body_q,
                     entry_b.view.body_com,
                     entry_b.state_1.body_qd,
+                    group.u_min,
+                    group.W,
+                    float(coupling.rho),
+                    group.friction,
+                    group.normal,
                 ],
-                outputs=[group.Jv],
+                outputs=[group.Jv, group.u, group.lambda_],
                 device=self.model.device,
             )
-            self._update_admm_contact_dual(group)
         for group in self._admm_dynamic_rp_contact_groups:
             if group.count == 0:
                 continue
             body_entry = self._entries[group.body_entry_name]
             particle_entry = self._entries[group.particle_entry_name]
+            # Relative velocity, local solve and dual update of a row: one launch.
             wp.launch(
-                contact_rp_compute_Jv_kernel,
+                contact_rp_dual_update_kernel,
                 dim=group.count,
                 inputs=[
                     group.active_count,
@@ -4446,18 +4444,23 @@ class SolverCoupledADMM(SolverCoupled):
                     body_entry.view.body_com,
                     body_entry.state_1.body_qd,
                     particle_entry.state_1.particle_qd,
+                    group.u_min,
+                    group.W,
+                    float(coupling.rho),
+                    group.friction,
+                    group.normal,
                 ],
-                outputs=[group.Jv],
+                outputs=[group.Jv, group.u, group.lambda_],
                 device=self.model.device,
             )
-            self._update_admm_contact_dual(group)
         for group in self._admm_dynamic_pp_contact_groups:
             if group.count == 0:
                 continue
             entry_a = self._entries[group.particle_entry_name_a]
             entry_b = self._entries[group.particle_entry_name_b]
+            # Relative velocity, local solve and dual update of a row: one launch.
             wp.launch(
-                contact_pp_compute_Jv_kernel,
+                contact_pp_dual_update_kernel,
                 dim=group.count,
                 inputs=[
                     group.active_count,
@@ -4465,8 +4468,12 @@ class SolverCoupledADMM(SolverCoupled):
                     group.particle_ids_b,
                     entry_a.state_1.particle_qd,
                     entry_b.state_1.particle_qd,
+                    group.u_min,
+                    group.W,
+                    float(coupling.rho),
+                    group.friction,
+                    group.normal,
                 ],
-                outputs=[group.Jv],
+                outputs=[group.Jv, group.u, group.lambda_],
                 device=self.model.device,
             )
-            self._update_admm_contact_dual(group)
