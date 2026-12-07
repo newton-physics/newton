@@ -682,6 +682,70 @@ class TestModelBuilderReplicate(unittest.TestCase):
         with mock.patch.object(builder, "add_world", side_effect=AssertionError("unexpected scalar merge")):
             builder.replicate(source, 2)
 
+    def test_world_parent_filters_across_copies(self):
+        """Filter a copied root against existing static shapes and vice versa, without restoring edited pairs."""
+        # Copied fixed roots should avoid existing planes but still collide with their own explicitly unfiltered plane.
+        source = ModelBuilder()
+        root = source.add_link()
+        source.add_joint_fixed(-1, root)
+        source.add_shape_sphere(root, radius=0.1)
+        source.add_ground_plane()
+        source.shape_collision_filter_pairs.clear()  # Keep this copy's own root and plane colliding.
+
+        for separate in (True, False):
+            with self.subTest(separate=separate):
+                scene = ModelBuilder()
+                scene.add_ground_plane()
+                scene.replicate(source, 2, separate_worlds=separate)
+                expected = [(0, 1), (0, 3)]
+                if not separate:
+                    expected += [(2, 3), (1, 4)]  # Each root also filters the *other* copy's plane.
+                pairs = scene.shape_collision_filter_pairs
+                self.assertCountEqual(pairs, expected)
+                contacts = [(1, 2), (3, 4)] if separate else [(1, 2), (1, 3), (3, 4)]
+                self.assertCountEqual(map(tuple, scene.finalize(device="cpu").shape_contact_pairs.numpy()), contacts)
+
+                # A copied plane in the global scope sees both existing roots.
+                floor = ModelBuilder()
+                floor.add_ground_plane()
+                scene.add_builder(floor)
+                self.assertCountEqual(pairs, [*expected, (1, 5), (3, 5)])
+                late = ModelBuilder()
+                late.replicate(source, 2, separate_worlds=separate)
+                # Copy into compact storage before reading the public pair list, unlike `scene` above.
+                self.assertNotIsInstance(late._shape_collision_filter_pairs, list)
+                late.add_builder(floor)
+                late.add_ground_plane()
+                self.assertCountEqual(
+                    map(tuple, late.finalize(device="cpu").shape_contact_pairs.numpy()),
+                    [(a - 1, b - 1) for a, b in contacts],
+                )
+
+    def test_flatten_world_parent_filters(self):
+        """Add newly applicable exclusions when a multi-world source is copied into a single world."""
+        # Copying into one world should filter the root against the plane that was in a different source world.
+        source = ModelBuilder()
+        source.begin_world()
+        source.add_ground_plane()
+        source.end_world()
+        source.begin_world()
+        root = source.add_link()
+        source.add_joint_revolute(-1, root, collision_filter_parent=True)
+        source.add_shape_sphere(root, radius=0.1)
+        source.add_shape_sphere(root, radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_filter_parent=False))
+        source.end_world()
+        self.assertEqual(source.shape_collision_filter_pairs, [])
+        for authored in ([[1, 2]], [[1, 2], [1, 0]]):
+            with self.subTest(authored=authored):
+                source.shape_collision_filter_pairs = authored
+                scene = ModelBuilder()
+                scene.add_world(source)
+                scene.replicate(source, 2)
+                expected = [(a + start, b + start) for start in (0, 3, 6) for a, b in ((0, 1), (1, 2))]
+                self.assertCountEqual([tuple(sorted(p)) for p in scene.shape_collision_filter_pairs], expected)
+                model = scene.finalize(device="cpu")
+                self.assertCountEqual(map(tuple, model.shape_contact_pairs.numpy()), [(0, 2), (3, 5), (6, 8)])
+
     def test_replicated_worlds_cache_contact_pairs_without_filters(self):
         """Reuse one contact-pair template when replicated worlds have no filters."""
         source = ModelBuilder()

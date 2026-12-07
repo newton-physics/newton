@@ -2634,6 +2634,46 @@ class TestModelMesh(unittest.TestCase):
         pair = (min(mesh_shape, ground_shape), max(mesh_shape, ground_shape))
         self.assertNotIn(pair, builder.shape_collision_filter_pairs)
 
+    def test_collision_filter_collapsed_base_joint_to_world(self):
+        """A joint moved onto the world by collapse_fixed_joints() does not filter its link against static shapes,
+        whether they are added before or after the collapse, or before copying."""
+
+        def robot(kept_fixed, plane=False):
+            b = ModelBuilder()
+            if plane:
+                b.add_ground_plane()
+            base = b.add_link()
+            b.add_shape_box(base, hx=0.2, hy=0.2, hz=0.1)
+            link = b.add_link()
+            b.add_shape_sphere(link, radius=0.1)
+            root = b.add_joint_fixed(-1, base)
+            if kept_fixed:
+                joint = b.add_joint_fixed(base, link, collision_filter_parent=True, label="keep")
+            else:
+                joint = b.add_joint_revolute(base, link, axis=newton.Axis.Y)
+            b.add_articulation([root, joint])
+            b.collapse_fixed_joints(joints_to_keep=["keep"])
+            return b
+
+        for kept_fixed in (False, True):
+            plane_after = ModelBuilder()
+            plane_after.add_builder(robot(kept_fixed))
+            plane_after.add_ground_plane()
+            plane_before = ModelBuilder()
+            plane_before.add_ground_plane()
+            plane_before.replicate(robot(kept_fixed), 2)
+            cases = {
+                "plane before collapse": robot(kept_fixed, plane=True),
+                "plane after collapse": plane_after,
+                "plane before replicate": plane_before,
+            }
+            for case, builder in cases.items():
+                with self.subTest(kept_fixed=kept_fixed, case=case):
+                    plane = builder.shape_type.index(newton.GeoType.PLANE)
+                    for s, b in enumerate(builder.shape_body):
+                        if b >= 0:
+                            self.assertNotIn((min(s, plane), max(s, plane)), builder.shape_collision_filter_pairs)
+
     def test_validate_structure_invalid_shape_body(self):
         """Test that _validate_structure catches invalid shape_body references."""
         builder = ModelBuilder()
