@@ -928,7 +928,7 @@ def remesh_convex_hull(vertices: np.ndarray, maxhullvert: int = 0, eps: float = 
     return verts, faces
 
 
-RemeshingMethod = Literal["ftetwild", "alphashape", "quadratic", "convex_hull", "poisson"]
+RemeshingMethod = Literal["ftetwild", "alphashape", "quadratic", "convex_hull", "poisson", "simplify"]
 
 
 def remesh(
@@ -945,7 +945,8 @@ def remesh(
         vertices: A numpy array of shape (N, 3) containing the vertex positions.
         faces: A numpy array of shape (M, 3) containing the vertex indices of the faces.
         method: The remeshing method to use. One of "ftetwild", "quadratic", "convex_hull",
-            "alphashape", or "poisson".
+            "alphashape", "poisson", or "simplify". "simplify" needs no optional dependencies and
+            takes ``max_distance`` and ``bound``; see :func:`newton.utils.remesh_mesh`.
         visualize: Whether to render the input and output meshes using matplotlib.
         **remeshing_kwargs: Additional keyword arguments passed to the remeshing function.
 
@@ -964,6 +965,10 @@ def remesh(
         from newton._src.geometry.remesh import remesh_poisson  # noqa: PLC0415
 
         new_vertices, new_faces = remesh_poisson(vertices, faces, **remeshing_kwargs)
+    elif method == "simplify":
+        from .mesh_simplify import remesh_simplify  # noqa: PLC0415
+
+        new_vertices, new_faces = remesh_simplify(vertices, faces, **remeshing_kwargs)
     else:
         raise ValueError(f"Unknown remeshing method: {method}")
 
@@ -992,8 +997,19 @@ def remesh_mesh(
     Args:
         mesh: The mesh to be remeshed.
         method: The remeshing method to use.
-            One of "ftetwild", "quadratic", "convex_hull", "alphashape", or "poisson".
+            One of "ftetwild", "quadratic", "convex_hull", "alphashape", "poisson", or "simplify".
             Defaults to "quadratic".
+
+            "simplify" is a dependency-free, distance-bounded simplification based on Gaschler et
+            al., "The Bounding Mesh Algorithm" (2015). Its only required argument is
+            ``max_distance``: edges are collapsed until no further collapse keeps the surface within
+            that distance of the input. The distance is checked in both directions, by bounds
+            that hold on whole triangles down to pieces of ``max_distance / 8``, below which
+            corners are checked. Watertight, self-intersection-free
+            input stays watertight, of the same genus, and free of self-intersections; boundary and
+            non-manifold vertices are kept. Pass ``bound="outer"`` (or ``"inner"``) for a result
+            that encloses (or is enclosed by) the input, for example for conservative collision
+            geometry. Both require outward-facing triangles.
         recompute_inertia: If True, recompute the mass, center of mass,
             and inertia tensor of the mesh after remeshing. Defaults to False.
         inplace: If True, modify the mesh in place. If False,
