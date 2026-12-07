@@ -23,12 +23,10 @@ class TestTendonBuilder(unittest.TestCase):
         for invalid in (-1, 0.5, True, 2**31):
             with self.subTest(turns=invalid), self.assertRaisesRegex(ValueError, "initial_wraps"):
                 builder.add_tendon([anchor, guide(**roller, initial_wraps=invalid), anchor])
-        for route in (
-            [anchor, guide(body=-1, initial_wraps=0), anchor],
-            [guide(**roller, initial_wraps=0), anchor],
-        ):
-            with self.assertRaisesRegex(ValueError, "initial_wraps"):
-                builder.add_tendon(route)
+        with self.assertRaisesRegex(ValueError, "initial_wraps"):
+            builder.add_tendon([anchor, guide(body=-1, initial_wraps=0), anchor])
+        with self.assertRaisesRegex(ValueError, "first guide.*ANCHOR"):
+            builder.add_tendon([guide(**roller, initial_wraps=0), anchor])
         builder.add_tendon([anchor, guide(**roller, initial_wraps=np.int32(2)), anchor])
         copies = newton.ModelBuilder()
         copies.replicate(builder, 2)
