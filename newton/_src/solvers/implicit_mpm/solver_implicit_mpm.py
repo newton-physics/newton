@@ -2138,7 +2138,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             and model.device.is_cuda
             and not model.requires_grad
             and config.integration_scheme == "pic"
-            and self.max_active_cell_count > 0
             and self._sparse_rebuildable
             and wp.is_conditional_graph_supported()
         )
@@ -2376,8 +2375,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         or physics, rather than advancing a clipped working set. Consume on
         the GPU, or call check_sparse_grid_rebuild_status at a diagnostic or
         final validation boundary. None means legacy host checks are required.
-        Experimental: configure capacities before capture and resolve this
-        solver-owned view again after changing layout.
+
+        .. experimental::
+
+            Resolve this solver-owned view again after changing capacities.
         """
         return self._step_status if self._device_guarded else None
 
@@ -2653,11 +2654,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         IDs are compacted when membership changes. Positive page sizes compact
         requested contiguous original-ID pages instead; page membership is
         cached while individual lane activity still refreshes every substep.
-        Every particle keeps
-        its original model index, material properties, and full state on the
-        device. Dormant particles retain their constitutive history. This
-        reduces FEM evaluation and workspace capacities; activity planning and
-        state preservation still inspect the full particle backing arrays.
+        Every particle keeps its original model index, material properties,
+        and constitutive history on the device. Activity planning and state
+        preservation still inspect the full particle backing arrays.
 
         Requires ``Config.reuse_grid_topology=True`` for guarded device stepping.
         Call after settling and activity classification, outside graph capture.
