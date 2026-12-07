@@ -774,8 +774,8 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
             warnings.simplefilter("error", DeprecationWarning)
             solver.update_contacts(contacts, model.state())
 
-    def test_update_contacts_exports_geometry(self):
-        """Export contact geometry without a deprecation warning."""
+    def test_update_contacts_leaves_newton_contacts_unchanged(self):
+        """Leave the solved Newton contacts unchanged, without a deprecation warning."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         SolverKamino.register_custom_attributes(builder)
         basics.build_sphere_on_plane(builder=builder, z_offset=-0.01)
@@ -786,18 +786,16 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         state_in, state_out = model.state(), model.state()
         pipeline.collide(state_in, contacts)
         solver.step(state_in, state_out, None, contacts, SIM_DT)
+        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        fields = ("rigid_contact_count", "rigid_contact_shape0", "rigid_contact_point0", "rigid_contact_normal")
+        before = {name: getattr(contacts, name).numpy().copy() for name in fields}
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
-            solver.update_contacts(contacts, state_in)
+            solver.update_contacts(contacts, state_out)
 
-        count = int(contacts.rigid_contact_count.numpy()[0])
-        self.assertGreater(count, 0)
-        self.assertTrue(np.all(np.isfinite(contacts.rigid_contact_point0.numpy()[:count])))
-        self.assertTrue(np.all(np.isfinite(contacts.rigid_contact_point1.numpy()[:count])))
-        np.testing.assert_allclose(
-            np.linalg.norm(contacts.rigid_contact_normal.numpy()[:count], axis=1), 1.0, atol=1e-6
-        )
+        for name in fields:
+            np.testing.assert_array_equal(getattr(contacts, name).numpy(), before[name], err_msg=name)
 
     def test_step_with_zero_max_contacts(self):
         """Verify SolverKamino.step() succeeds when the model admits no possible contacts."""

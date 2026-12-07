@@ -1451,13 +1451,13 @@ class SolverKamino(SolverBase, CouplingInterface):
 
     @override
     def update_contacts(self, contacts: Contacts, state: State | None = None) -> None:
-        """Update contact geometry from Kamino.
+        """Leave ``contacts`` unchanged.
 
-        Writes the contacts detected by Kamino into the rigid-contact geometry arrays of
-        ``contacts``. Request :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F`
-        and pass the resulting container to :meth:`step` to obtain contact forces.
+        Kamino solves Newton contacts, which already hold their geometry: the ``contacts``
+        passed to :meth:`step`, or :attr:`contacts` when the solver owns a collision pipeline.
+        Request :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` and pass the
+        resulting container to :meth:`step` to obtain contact forces.
         """
-        self._populate_contact_observables(contacts, state, None)
 
     def _populate_contact_observables(
         self,
