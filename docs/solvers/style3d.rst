@@ -193,6 +193,23 @@ accepts the correction when it reduces the preconditioned residual norm.
 Finite contact stiffness permits penetration. Tune the contact material
 separately from ``affine_rigidity_ratio``.
 
+Mesh-contact coupling
+---------------------
+
+By default, the PCG solve uses only the per-particle diagonal blocks of the
+mesh-contact Hessian. To include coupling between vertices in a vertex-face
+contact, edge-edge contact, or edge-face untangling constraint, enable the
+option on a solver with deformable mesh collisions before stepping or
+capturing a CUDA graph:
+
+.. code-block:: python
+
+   solver.collision.enable_contact_off_diagonal = True
+
+The solver caches each active contact's vertex indices, weights, and local
+Hessian to apply the cross-vertex blocks during matrix-vector products.
+The preconditioner uses the per-particle diagonal blocks in both modes.
+
 Examples
 --------
 
