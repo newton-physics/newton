@@ -144,7 +144,7 @@ _UR10_INVALID_INERTIA_WARNING_RE = (
     r"small sphere approximated inertia was used\. Either specify correct values in the mass properties, or add "
     r"collider\(s\) to any shape\(s\) that you wish to automatically compute mass properties for\. If you do not "
     r"want the objects to collide, add colliders regardless then disable the 'enable collision' property\. "
-    r"\[python\d+\.\d+\]\n?"
+    r"\[[^\]\n]+\]\n?"
 )
 _ANYMAL_MATERIAL_BINDING_WARNING_RE = (
     r"(?m)(?:^.*Warning: in BindingsAtPrim at line \d+ of [^\n]*materialBindingAPI\.cpp "
