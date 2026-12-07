@@ -102,8 +102,6 @@ def _reject_material(workspace: _TendonMaterialWorkspace, tendon: int, row: int,
 
 @wp.func
 def _project_component(workspace: _TendonMaterialWorkspace, tendon: int, row: int, count: int) -> bool:
-    # Native indexing assumes contiguous arrays. All buffers below are private 1-D
-    # allocations. Packing in segment order gives row + count <= segment_end.
     if workspace.count[row] != count:
         workspace.valid[row] = 0
     workspace.count[row] = count
@@ -501,7 +499,7 @@ def solve_tendon_material_direct(
                         spare = wp.float64(0.0)
                         roundoff = wp.float64(0.0)
             if finite and feasible:
-                settled, added = _sweep_tendon_material(
+                added = _sweep_tendon_material(
                     tendon_id,
                     guide_start,
                     guide_end - guide_start,
@@ -533,7 +531,6 @@ def solve_tendon_material_direct(
                     1,
                     0.0,
                     guide_material_transfer,
-                    True,
                 )
                 for seg in range(segment_start, segment_end):
                     if seg_active[seg] != 0:
@@ -542,12 +539,12 @@ def solve_tendon_material_direct(
                         finite = finite and wp.isfinite(tension + seg_damping_tension[seg])
                 for guide in range(guide_start + 1, guide_end - 1):
                     finite = finite and wp.isfinite(guide_material_transfer[guide])
-                if settled and added == 0.0 and finite:
+                if added == 0.0 and finite:
                     return
                 if added > 0.0:
                     workspace.status[row] = int(TendonMaterialStatus.BOUND_INCOMPATIBLE)
                 else:
-                    workspace.status[row] = int(TendonMaterialStatus.SWEEPS_NOT_CONVERGED)
+                    workspace.status[row] = int(TendonMaterialStatus.BAD_INPUT)
             elif not finite:
                 workspace.status[row] = int(TendonMaterialStatus.BAD_INPUT)
             else:
@@ -561,8 +558,6 @@ def solve_tendon_material_direct(
         if accepted_pose != 0 and failure[tendon_id][0] == 0:
             row = workspace.failed_component[tendon_id]
             code = workspace.status[row]
-            if code == int(TendonMaterialStatus.SWEEPS_NOT_CONVERGED):
-                row = -1  # Sweeps check the entire tendon.
             failure[tendon_id] = wp.vec2i(code, row)
             wp.printf(
                 "Error: direct tendon material solve rejected accepted pose "

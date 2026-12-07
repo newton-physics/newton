@@ -60,9 +60,6 @@ class TendonMaterialStatus(IntEnum):
     SWEEPS_REQUIRED = -7
     """Use sweeps for a tendon outside the direct solver's size or compliance range."""
 
-    SWEEPS_NOT_CONVERGED = -8
-    """Fallback sweeps did not satisfy the requested force tolerance."""
-
 
 # Kernels can allocate uninitialized arrays from Warp 1.20; older versions pay for a zero-fill.
 _scratch = wp.empty if tuple(int(part) for part in wp.config.version.split(".")[:2]) >= (1, 20) else wp.zeros

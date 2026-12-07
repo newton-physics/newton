@@ -183,7 +183,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Zero disables early-out; must be finite and nonnegative.
             tendon_settle_atol: Absolute final capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.
-                With zero relative tolerance, only direct-mode fallback checks this tolerance after its last sweep.
             tendon_activation_tol: Relative radius gap that inactive dynamic rollers must cross before activation.
             tendon_material_direct: Select the linear finite-friction material projection.
 

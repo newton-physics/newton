@@ -544,7 +544,7 @@ def test_high_friction_matches_sweeps_without_retry(test, device):
 
 
 def test_checked_sweep_fallback(test, device):
-    """Retry only the rejected tendon and detect an insufficient sweep budget."""
+    """Keep the ordinary sweep result when a rejected tendon uses its full budget."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     for size in (2, 32, 33):
         builder.begin_world()
@@ -583,6 +583,8 @@ def test_checked_sweep_fallback(test, device):
                 run()
             wp.capture_launch(capture.graph)
         outputs.append(solver.tendon_segment_stretch.numpy())
+        if not direct:
+            sweep_solver = solver
         if direct:
             counts = solver.tendon_cone_sweep_count.numpy()
             test.assertEqual(counts[0], 0)
@@ -594,27 +596,52 @@ def test_checked_sweep_fallback(test, device):
             np.testing.assert_allclose(outputs[-2], outputs[-1], rtol=1e-6, atol=1e-11)
             for start, end in ((0, 2), (2, 34), (34, 67)):
                 test.assertAlmostEqual(outputs[-1][start:end].sum(dtype=float), 0.001, delta=1e-9)
-            # The same snapshot now has one sweep. Unsettled tendons must retain
-            # their previous rest lengths and no provisional slip.
-            solver.tendon_max_sweeps = 1
-            solver.tendon_segment_rest_length.assign(rest)
-            run()
-            np.testing.assert_array_equal(solver.tendon_segment_rest_length.numpy()[2:], rest[2:])
-            np.testing.assert_array_equal(solver._tendon_guide_material_transfer.numpy()[3:], 0.0)
-            test.assertEqual(workspace.status.numpy()[2], TendonMaterialStatus.SWEEPS_NOT_CONVERGED)
-            # Disabling early-out still certifies the last sweep, including
-            # the case where convergence occurs exactly at the budget.
-            solver.tendon_settle_tol = 0.0
-            # Allow a few float32 ulps of the 100 N load for reconstruction.
-            solver.tendon_settle_atol = float(4 * np.spacing(np.float32(100.0)))
-            solver.tendon_max_sweeps = 32
-            run()
-            np.testing.assert_array_equal(solver.tendon_cone_sweep_count.numpy(), [0, 32, 32])
-            final = solver.tendon_segment_stretch.numpy()
-            np.testing.assert_allclose(final, outputs[-1], atol=1e-10)
-            for start, end in ((2, 34), (34, 67)):
-                tension = final[start:end].astype(np.float64) / np.float32(1.0e-5)
-                test.assertLessEqual(np.max(np.abs(tension[:-1] - 8.0 * tension[1:])), solver.tendon_settle_atol)
+            for tol, budget in ((1e-6, 1), (0.0, 3)):
+                for candidate in (sweep_solver, solver):
+                    candidate.tendon_max_sweeps = budget
+                    candidate.tendon_settle_tol = tol
+                    candidate.tendon_segment_rest_length.assign(rest)
+                    candidate._solve_tendon_material(
+                        None, None, None, 0.01, damping_from_pose_delta=False, accepted_pose=True
+                    )
+                np.testing.assert_array_equal(solver._tendon_material_failure.numpy()[:, 0], 0)
+                np.testing.assert_array_equal(solver.tendon_cone_sweep_count.numpy(), [0, budget, budget])
+                actual = solver.tendon_segment_rest_length.numpy()[2:]
+                test.assertFalse(np.array_equal(actual, rest[2:]))
+                np.testing.assert_array_equal(actual, sweep_solver.tendon_segment_rest_length.numpy()[2:])
+                np.testing.assert_array_equal(
+                    solver._tendon_guide_material_transfer.numpy()[3:],
+                    sweep_solver._tendon_guide_material_transfer.numpy()[3:],
+                )
+
+
+def test_oversized_tendon_keeps_sweep_progress(test, device):
+    """Carry an exhausted fallback's material forward under load, just as in sweep mode."""
+    with wp.ScopedDevice(device):
+        model, slider = build_stiff_pinhole_capstan(n_pinholes=40, mu=0.25, compliance=1e-5)
+        pull = np.zeros((model.body_count, 6), dtype=np.float32)
+        pull[slider, 2] = -10.0
+        reference = []
+        for direct in (False, True):
+            solver = newton.solvers.SolverXPBD(
+                model, iterations=64, joint_linear_relaxation=0.8, tendon_material_direct=direct
+            )
+            a, b, control = model.state(), model.state(), model.control()
+            a.body_f.assign(pull)
+            b.body_f.assign(pull)
+            for step in range(2):
+                solver.step(a, b, control, None, 1 / 2400)
+                solver.check_tendon_material(b)
+                test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), solver.tendon_max_sweeps)
+                rest = b.tendon_segment_rest_length.numpy()
+                tension = solver.tendon_segment_material_tension.numpy()
+                if direct:
+                    np.testing.assert_array_equal(rest, reference[step][0])
+                    np.testing.assert_array_equal(tension, reference[step][1])
+                else:
+                    test.assertGreater(float(tension[0]), 0.0)
+                    reference.append((rest.copy(), tension.copy()))
+                a, b = b, a
 
 
 def test_fallback_restarts_all_components(test, device):
@@ -1137,6 +1164,7 @@ for function in (
     test_workspace_limits_each_anchor_component,
     test_high_friction_matches_sweeps_without_retry,
     test_checked_sweep_fallback,
+    test_oversized_tendon_keeps_sweep_progress,
     test_fallback_restarts_all_components,
     test_direct_steps_and_state_replay,
     test_direct_rest_edit_and_partial_reset,

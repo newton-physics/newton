@@ -169,6 +169,7 @@ Both solvers accept `tendon_material_direct=True` to try a coupled finite-fricti
 solve of each anchor-separated tendon component.
 It supports the existing linear compliance and damping law, full rolling
 transport, and dynamic circular guides. Sweeps remain the default.
+Warp 1.20 or newer avoids zero-initializing the direct solver's scratch arrays on each cold solve.
 
 If a tendon has more than 32 authored segments between anchors or an authored
 compliance below `1e-25 m/N`, it goes straight to sweeps. If a direct result fails
@@ -179,8 +180,8 @@ sweeps if a guide misses tolerance. A large compliance difference between segmen
 rejection more likely, even if every compliance exceeds the minimum. The outcome
 also depends on the applied load and route; there is no fixed supported ratio
 between the largest and smallest compliance. Fallback uses `tendon_max_sweeps`, `tendon_settle_tol`,
-and `tendon_settle_atol`. With zero relative tolerance, it runs the full sweep
-budget and checks the final result against the absolute tolerance.
+and `tendon_settle_atol`. Like ordinary sweeps, fallback keeps the material
+distribution reached at the sweep limit. Zero relative tolerance disables early-out.
 VBD retains its effective compliance floor. Reconstruct the solver to switch
 modes. Direct mode does not support differentiation or external rigid-body integration.
 
@@ -195,7 +196,7 @@ accepted pose. Intermediate body iterates can be retried without latching a
 failure. An accepted failure remains in the State through subsequent steps and
 `State.assign()`; a later successful solve does not clear it. Discard the affected
 trajectory, correct its input, and reset its tendon history before retrying.
-Invalid routes, material deficits, and fallback sweeps that miss tolerance are
+Invalid routes, non-finite material data, and material deficits are
 reported with the world and tendon indices.
 
 Slack cable can have more than one zero-tension allocation. Direct keeps an

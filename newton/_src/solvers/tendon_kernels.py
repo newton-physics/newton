@@ -1787,7 +1787,7 @@ def solve_tendon_material(
         guide_material_transfer,
     )
 
-    _, material_added = _sweep_tendon_material(
+    material_added = _sweep_tendon_material(
         tendon_id,
         guide_start,
         num_guides,
@@ -1819,7 +1819,6 @@ def solve_tendon_material(
         report_material_exhaustion,
         material_added,
         guide_material_transfer,
-        False,
     )
     if report_material_exhaustion != 0 and material_added > 0.0:
         wp.printf(
@@ -1864,14 +1863,12 @@ def _sweep_tendon_material(
     report_material_exhaustion: int,
     initial_material_added: float,
     guide_material_transfer: wp.array[float],
-    certify_final: bool,
-) -> tuple[bool, float]:
+) -> float:
     """Apply rolling and project the initialized material trial in place."""
     material_added = initial_material_added
     min_rest = 1.0e-6
     guide_end = guide_start + num_guides
     num_segs = num_guides - 1
-    converged = int(1)
     if apply_rolling_transfer != 0 or apply_pinhole_slip != 0:
         inv_dt = 1.0 / dt
         # Rolling supplies the full no-slip trial; friction decides how much
@@ -1908,8 +1905,6 @@ def _sweep_tendon_material(
 
             tendon_cone_sweep_count[tendon_id] = tendon_cone_sweep_count[tendon_id] + 1
             converged = int(adaptive_cone_sweeps != 0 and tendon_settle_tol > 0.0)
-            if certify_final and material_sweep == material_sweep_count - 1:
-                converged = 1
             previous_guide = int(-1)
             for order in range(1, num_guides - 1):
                 i = order
@@ -2181,4 +2176,4 @@ def _sweep_tendon_material(
                     seg_active_damping[seg] * inv_dt,
                 )
 
-    return converged != 0, material_added
+    return material_added
