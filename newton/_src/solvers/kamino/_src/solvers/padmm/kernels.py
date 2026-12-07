@@ -98,6 +98,17 @@ CONTROL_CONVERGED = wp.constant(wp.int32(2))
 
 
 ###
+# Functions
+###
+
+
+@wp.func
+def _is_stopped(status: PADMMStatus, config: PADMMConfigStruct) -> wp.bool:
+    """Returns whether the world converged or exhausted its iteration budget."""
+    return status.converged > 0 or status.iterations >= config.max_iterations
+
+
+###
 # Kernels
 ###
 
@@ -629,7 +640,7 @@ def make_desaxce_correction_and_velocity_bias_kernel(has_contacts: bool, collect
         ncts = problem_dim[wid]
         status = solver_status[wid]
 
-        if tid >= ncts or status.converged > 0:
+        if tid >= ncts or _is_stopped(status, solver_config[wid]):
             return
 
         vio = problem_vio[wid]
@@ -697,6 +708,7 @@ def _compute_projection_argument(
     # Inputs
     problem_dim: wp.array[wp.int32],
     problem_vio: wp.array[wp.int32],
+    solver_config: wp.array[PADMMConfigStruct],
     solver_penalty: wp.array[PADMMPenalty],
     solver_status: wp.array[PADMMStatus],
     solver_rho_scale: wp.array[wp.float32],
@@ -714,8 +726,8 @@ def _compute_projection_argument(
     # Retrieve the solver status
     status = solver_status[wid]
 
-    # Skip if row index exceed the problem size or if the solver has already converged
-    if tid >= ncts or status.converged > 0:
+    # Skip if row index exceed the problem size or if the solver has already stopped
+    if tid >= ncts or _is_stopped(status, solver_config[wid]):
         return
 
     # Retrieve the index offset of the vector block of the world
@@ -750,6 +762,7 @@ def _project_to_feasible_cone(
     problem_mu: wp.array[wp.float32],
     problem_bound_lower: wp.array[wp.float32],
     problem_bound_upper: wp.array[wp.float32],
+    solver_config: wp.array[PADMMConfigStruct],
     solver_status: wp.array[PADMMStatus],
     # Outputs:
     solver_y: wp.array[wp.float32],
@@ -765,8 +778,8 @@ def _project_to_feasible_cone(
     nl = problem_nl[wid]
     nc = problem_nc[wid]
 
-    # Skip if row index exceed the problem size or if the solver has already converged
-    if iid >= (nbc + nl + nc) or status.converged > 0:
+    # Skip if row index exceed the problem size or if the solver has already stopped
+    if iid >= (nbc + nl + nc) or _is_stopped(status, solver_config[wid]):
         return
 
     # Retrieve the index offset of the vector block of the world
@@ -921,8 +934,8 @@ def make_update_dual_variables_and_compute_primal_dual_residuals(
         # Retrieve the solver status
         status = solver_status[wid]
 
-        # Skip if row index exceed the problem size or if the solver has already converged
-        if tid >= ncts or status.converged > 0:
+        # Skip if row index exceed the problem size or if the solver has already stopped
+        if tid >= ncts or _is_stopped(status, solver_config[wid]):
             return
 
         # Retrieve the index offset of the vector block of the world
@@ -1074,7 +1087,7 @@ def _make_project_dual_convergence_accel_kernel(
         # refresh the previous-state buffers so later status and info collection observe
         # consistent iterates, but skip the bookkeeping below so that the terminal state is
         # never overwritten and `solver_state_done` is decremented exactly once per world.
-        if status.converged or status.iterations >= config.max_iterations:
+        if _is_stopped(status, config):
             num_cache_iterations = (ncts + num_threads_per_block - 1) // num_threads_per_block
             for ii in range(num_cache_iterations):
                 local_id = tid + ii * num_threads_per_block
@@ -1257,9 +1270,9 @@ def _make_project_dual_convergence_accel_kernel(
 
             if status.iterations > 1 and r_p_max <= config.primal_tolerance and r_d_max <= config.dual_tolerance:
                 status.converged = 1
-                solver_state_active_dim[wid] = 0
 
-            if status.converged or status.iterations >= config.max_iterations:
+            if _is_stopped(status, config):
+                solver_state_active_dim[wid] = 0
                 wp.atomic_sub(solver_state_done, 0, 1)
 
             if status.converged:
@@ -1390,11 +1403,12 @@ def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int):
         # Retrieve the thread index as the world index + thread index within block
         wid, tid = wp.tid()
 
-        # Retrieve the solver status
+        # Retrieve the solver status and configurations
         status = solver_status[wid]
+        config = solver_config[wid]
 
-        # Skip this step if already converged
-        if status.converged:
+        # Skip this step if already stopped
+        if _is_stopped(status, config):
             return
 
         # Update iteration counter
@@ -1403,19 +1417,12 @@ def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int):
         # Capture the size of the residuals arrays
         ncts = problem_dim[wid]
 
-        # Retrieve the solver configurations
-        config = solver_config[wid]
-
         # Retrieve the index offset of the vector block
         vio = problem_vio[wid]
 
         # Extract the solver tolerances
         eps_p = config.primal_tolerance
         eps_d = config.dual_tolerance
-
-        # Extract the maximum number of iterations
-        maxiters = config.max_iterations
-
         # Compute element-wise max over each residual vector to compute the infinity-norm
         r_p_max = wp.float32(0.0)
         r_d_max = wp.float32(0.0)
@@ -1467,10 +1474,10 @@ def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int):
             # Check and store convergence state
             if status.iterations > 1 and r_p_max <= eps_p and r_d_max <= eps_d:
                 status.converged = 1
-                solver_state_active_dim[wid] = 0
 
             # If converged or reached max iterations, decrement the number of active worlds
-            if status.converged or status.iterations >= maxiters:
+            if _is_stopped(status, config):
+                solver_state_active_dim[wid] = 0
                 wp.atomic_sub(solver_state_done, 0, 1)
 
             # Store the updated status

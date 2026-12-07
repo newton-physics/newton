@@ -1241,7 +1241,7 @@ class PADMMSolver:
         # TODO: We should do this in-place
         # wp.copy(self._data.state.x, self._data.state.v)
         # problem._delassus.solve_inplace(x=self._data.state.x)
-        # A converged world keeps its iterates, so a direct solver skips it
+        # A stopped world keeps its iterates, so a direct solver skips it
         if self._skip_converged_solves:
             problem._delassus.solve(v=self._data.state.v, x=self._data.state.x, active_dim=self._data.state.active_dim)
         else:
@@ -1267,6 +1267,7 @@ class PADMMSolver:
                 # Inputs:
                 problem.data.dim,
                 problem.data.vio,
+                self._data.config,
                 self._data.penalty,
                 self._data.status,
                 self._data.state.rho_scale,
@@ -1307,6 +1308,7 @@ class PADMMSolver:
                 problem.data.mu,
                 problem.data.bound_lower,
                 problem.data.bound_upper,
+                self._data.config,
                 self._data.status,
                 # Outputs:
                 self._data.state.y,

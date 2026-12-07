@@ -1090,7 +1090,7 @@ class TestPADMMSolver(NewtonTestCase):
         self.assertEqual(int(status["restart"]), 0)
         self.assertEqual(int(status["num_restarts"]), 0)
 
-    def test_11_apadmm_honors_per_world_iteration_budgets(self):
+    def test_11_padmm_honors_per_world_iteration_budgets(self):
         """Give each world exactly its own iteration budget when the budgets differ.
 
         A world that exhausts its budget must stop advancing rather than keep stepping on
@@ -1100,8 +1100,8 @@ class TestPADMMSolver(NewtonTestCase):
         budgets = [3, 8]
         modes = [False, True] if self.default_device.is_cuda else [False]
 
-        for use_graph_conditionals in modes:
-            with self.subTest(use_graph_conditionals=use_graph_conditionals):
+        for use_acceleration, use_graph_conditionals in itertools.product((False, True), modes):
+            with self.subTest(use_acceleration=use_acceleration, use_graph_conditionals=use_graph_conditionals):
 
                 def builder_fn():
                     builder = ModelBuilder()
@@ -1129,7 +1129,7 @@ class TestPADMMSolver(NewtonTestCase):
                     problem=test.problem,
                     config=configs,
                     warmstart=PADMMWarmStartMode.NONE,
-                    use_acceleration=True,
+                    use_acceleration=use_acceleration,
                     use_graph_conditionals=use_graph_conditionals,
                 )
                 solver.coldstart()
