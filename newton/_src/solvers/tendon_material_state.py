@@ -401,10 +401,14 @@ def solve_tendon_material_direct(
                     continue
                 slope = seg_active_damping[seg] / dt
                 start = extension_start[seg]
+                if start > 0.0:
+                    # On the unsaturated taut branch, T = x/c + slope*(x-start).
+                    compliance[seg] = c / (1.0 + c * slope)
+                    offset[seg] = -slope * start
+                    continue
                 zero = _zero_tension_stretch(c, start, bounds, slope)
                 x = seg_stretch[seg]
-                # Preserve the exact slack interval. On a taut trial the secant
-                # also matches its tension; the final guide forces are checked below.
+                # Preserve the slack interval on take-up; match the trial tension if taut.
                 force = x / c + tendon_damping_tension(x, start, bounds, slope)
                 if x > zero and force > 0.0:
                     compliance[seg] = (x - zero) / force
@@ -436,6 +440,17 @@ def solve_tendon_material_direct(
         )
         if valid and damped:
             for seg in range(segment_start, segment_end):
+                if seg_active[seg] == 0:
+                    continue
+                c = seg_active_compliance[seg]
+                if c > 0.0 and extension_start[seg] > 0.0 and seg_active_damping[seg] > 0.0:
+                    # A taut-branch extrapolation cannot choose how to distribute slack.
+                    bounds = tendon_damping_bounds(seg_damping_tension[seg], seg_active_damping[seg], other_rates[seg])
+                    if bounds[0] != bounds[1] and seg_stretch[seg] <= _zero_tension_stretch(
+                        c, extension_start[seg], bounds, seg_active_damping[seg] / dt
+                    ):
+                        valid = _reject_material(workspace, tendon_id, seg, int(TendonMaterialStatus.SWEEPS_REQUIRED))
+                        break
                 guide = workspace.next_guide[seg]
                 if guide >= 0 and not _material_sweep_guide_converged(
                     guide,

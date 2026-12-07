@@ -3602,6 +3602,8 @@ def test_routed_damping_during_pull_and_slide(test, device, *, direct=False):
                             if step in (0, 4, 39):
                                 if direct:
                                     solver.check_tendon_material(result)
+                                    if step == 0 and n == 2:
+                                        test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), 0)
                                 q = result.body_q.numpy()
                                 route = np.array(points, dtype=float)
                                 route[-1] = q[right, :3]
