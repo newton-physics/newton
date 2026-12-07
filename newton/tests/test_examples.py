@@ -128,6 +128,9 @@ _ALLEGRO_BODY_DENSITY_WARNING_RE = (
     r"Ignoring body-level density\.\n"
     r"  return parse_usd\(\n?"
 )
+_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE = (
+    r"^Warning: Orthographic camera /OmniverseKit_(?:Front|Top|Right) is not supported; skipping\.\n?"
+)
 _MULTICCD_UNSUPPORTED_PAIR_WARNING_RE = (
     r"^.*mujoco_warp[/\\]_src[/\\]io\.py:\d+: UserWarning: MULTICCD is enabled, but the scene contains "
     r"CCD pairs without multicontact support: \[\('CAPSULE', 'MESH'\)\]\. "
@@ -1240,6 +1243,7 @@ add_example_test(
     allow_output_regexes=[
         (_material_binding_warning_re("/World/envs/env_0/object/DexCube"), "stderr"),
         (_ALLEGRO_BODY_DENSITY_WARNING_RE, "stderr"),
+        (_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE, "stderr"),
     ],
     use_viewer=True,
 )
@@ -1251,6 +1255,7 @@ add_example_test(
     allow_output_regexes=[
         (_material_binding_warning_re("/World/envs/env_0/object/DexCube"), "stderr"),
         (_ALLEGRO_BODY_DENSITY_WARNING_RE, "stderr"),
+        (_KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE, "stderr"),
     ],
     use_viewer=True,
     test_suffix="kamino",
