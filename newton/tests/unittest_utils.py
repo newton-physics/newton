@@ -897,10 +897,6 @@ def add_function_test(cls, name, func, devices=None, check_output=True, requires
         )
 
 
-# helper that first calls the test function to generate all kernel permutations
-# so that compilation is done in one-shot instead of per-test
-
-
 def write_junit_results(
     outfile: str,
     test_records: list,
