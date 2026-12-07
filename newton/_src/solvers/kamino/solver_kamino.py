@@ -312,7 +312,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         integrator: Literal["euler", "moreau"] = "euler"
         """
         The time-integrator to use for state integration. The ``"moreau"`` option requires
-        a solver-owned collision pipeline.\n
+        a solver-owned collision pipeline, otherwise :class:`SolverKamino` raises a ``ValueError``.\n
 
         See available options in the `integrators` module.\n
         Defaults to `"euler"`.
@@ -863,6 +863,9 @@ class SolverKamino(SolverBase, CouplingInterface):
                 Optional Newton collision pipeline owned and run by the solver inside
                 :meth:`step`: at the start of the step with the ``"euler"`` integrator,
                 and at the mid-point with ``"moreau"``.
+
+        Raises:
+            ValueError: If the ``"moreau"`` integrator is selected without ``collision_pipeline``.
         """
         # Initialize the base solver
         super().__init__(model=model, collision_pipeline=collision_pipeline)
@@ -882,6 +885,12 @@ class SolverKamino(SolverBase, CouplingInterface):
             config.validate()
         config, legacy_spatial_friction = self._resolve_spatial_friction(model, config)
         self._config = config
+        if config.integrator == "moreau" and collision_pipeline is None:
+            raise ValueError(
+                "The 'moreau' integrator detects contacts at the mid-point of every step and requires a "
+                "solver-owned collision pipeline: pass collision_pipeline=newton.CollisionPipeline(model) "
+                "and step with contacts=None, or use integrator='euler'."
+            )
 
         # Validate solver-specific model compatibility after resolving the selected backend.
         self._validate_model_compatibility(model, self._config)

@@ -304,8 +304,7 @@ The impulse still spans the full timestep :math:`h`. These coefficients enforce
 the spring-damper law at the end of the step using the linearized constraint
 position. Moreau requires a solver-owned collision pipeline,
 ``SolverKamino(model, collision_pipeline=...)``, so contacts are evaluated at the
-midpoint. The existing fallback to Euler for external contacts
-also uses Euler compliance coefficients. Hard-row recovery retains its existing
+midpoint; without one, the solver raises a ``ValueError``. Hard-row recovery retains its existing
 full-step coefficients under either integrator.
 
 The solver adds :math:`E` to the physical constraint operator and adds the

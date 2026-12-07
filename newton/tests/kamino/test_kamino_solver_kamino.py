@@ -26,7 +26,7 @@ from newton._src.solvers.kamino._src.core.shapes import GeoType
 from newton._src.solvers.kamino._src.core.state import StateKamino
 from newton._src.solvers.kamino._src.dynamics import DualProblem
 from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino
-from newton._src.solvers.kamino._src.integrators import ContactDetector, IntegratorEuler, IntegratorMoreauJean
+from newton._src.solvers.kamino._src.integrators import ContactDetector, IntegratorMoreauJean
 from newton._src.solvers.kamino._src.kinematics.jacobians import DenseSystemJacobians, SparseSystemJacobians
 from newton._src.solvers.kamino._src.kinematics.joints import JointCorrectionMode, compute_joints_data
 from newton._src.solvers.kamino._src.kinematics.limits import LimitsKamino
@@ -752,17 +752,11 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
                 np.testing.assert_allclose(actual_points, contacts.rigid_contact_point0.numpy()[:count], atol=1e-5)
                 np.testing.assert_allclose(actual_points1, contacts.rigid_contact_point1.numpy()[:count], atol=1e-5)
 
-    def test_external_contacts_use_euler(self):
-        """Verify external-contact configurations warn and pick Euler."""
+    def test_moreau_requires_owned_pipeline(self):
+        """Reject the Moreau-Jean integrator without a solver-owned collision pipeline."""
         model = self._make_three_world_model()
-        with self.assertLogs(level="WARNING") as logs:
-            solver = SolverKamino(
-                model,
-                config=SolverKamino.Config(integrator="moreau"),
-            )
-
-        self.assertIsInstance(solver._solver_kamino._integrator, IntegratorEuler)
-        self.assertTrue(any("Falling back to the 'euler' integrator" in message for message in logs.output))
+        with self.assertRaisesRegex(ValueError, "collision_pipeline=newton.CollisionPipeline"):
+            SolverKamino(model, config=SolverKamino.Config(integrator="moreau"))
 
     def test_external_collisions_preserve_explicit_rigid_contact_max(self):
         """Verify external collisions preserve an explicit contact capacity."""
