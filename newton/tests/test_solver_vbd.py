@@ -825,7 +825,7 @@ def _eval_vertex_triangle_uniform_motion_kernel(
 
 
 @wp.kernel
-def _eval_separating_contact_damping_kernel(
+def _eval_contact_damping_kernel(
     soft_pos: wp.array[wp.vec3],
     soft_pos_prev: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
@@ -835,17 +835,16 @@ def _eval_separating_contact_damping_kernel(
     damping_forces: wp.array2d[wp.vec3],
     damping_hessians: wp.array2d[wp.mat33],
 ):
-    """Row 0 uses one-sided damping, row 1 bidirectional damping (the default for soft contacts).
+    """Row 0 uses one-sided damping, row 1 bidirectional damping.
 
     Columns: soft-soft vertex-triangle, rigid-soft body-particle, rigid-rigid body-body.
-    Every contact separates along +z, so one-sided damping must stay zero.
     """
     mode = wp.tid()
     bidirectional = mode == 1
     dt = 0.1
     normal = wp.vec3(0.0, 0.0, 1.0)
 
-    # Soft-soft: vertex 3 moves away from triangle (0, 1, 2) while inside the contact radius.
+    # Soft-soft: vertex 3 stays within the contact radius of triangle (0, 1, 2).
     (
         _has_contact_damped,
         _soft_force_0_damped,
@@ -875,8 +874,8 @@ def _eval_separating_contact_damping_kernel(
     damping_forces[mode, 0] = soft_force_damped - soft_force_undamped
     damping_hessians[mode, 0] = soft_hessian_damped - soft_hessian_undamped
 
-    # Rigid-soft: the shared body-particle force law with a separating relative translation.
-    relative_translation = wp.vec3(0.0, 0.0, 0.01)
+    # Rigid-soft: use the same relative motion as the body-body row.
+    relative_translation = wp.transform_get_translation(body_q[0]) - wp.transform_get_translation(body_q_prev[0])
     body_particle_force_damped, body_particle_hessian_damped = _compute_body_particle_contact_force(
         0.05, 0.1, normal, relative_translation, 100.0, 20.0, 0.0, 0.01, dt, False, bidirectional
     )
@@ -886,7 +885,7 @@ def _eval_separating_contact_damping_kernel(
     damping_forces[mode, 1] = body_particle_force_damped - body_particle_force_undamped
     damping_hessians[mode, 1] = body_particle_hessian_damped - body_particle_hessian_undamped
 
-    # Rigid-rigid: body 0 lifts off a static shape (body index -1) along the contact normal.
+    # Rigid-rigid: body 0 is in contact with a static shape (body index -1).
     (
         _force_a_damped,
         _torque_a_damped,
@@ -3899,8 +3898,8 @@ def _self_contact_damping_uses_relative_gap_rate(test, device):
         np.testing.assert_allclose(hessians.numpy()[1], hessians.numpy()[0], rtol=1.0e-6, atol=1.0e-6)
 
 
-def _contact_damping_bidirectional_damps_separation(test, device):
-    """Separating contacts receive damping only with the bidirectional option of their contact type."""
+def _contact_damping_direction(test, device):
+    """Check the damping force and normal Hessian on approach, at rest, and on release."""
     with wp.ScopedDevice(device):
         soft_pos_np = np.array(
             [
@@ -3912,40 +3911,41 @@ def _contact_damping_bidirectional_damps_separation(test, device):
             dtype=np.float32,
         )
         soft_pos_prev_np = soft_pos_np.copy()
-        soft_pos_prev_np[3, 2] = 0.02  # the vertex rises by 0.03 over dt = 0.1
         soft_pos = wp.array(soft_pos_np, dtype=wp.vec3, device=device)
-        soft_pos_prev = wp.array(soft_pos_prev_np, dtype=wp.vec3, device=device)
+        soft_pos_prev = wp.empty_like(soft_pos)
         tri_indices = wp.array(np.array([[0, 1, 2]], dtype=np.int32), dtype=wp.int32, ndim=2, device=device)
         body_q = wp.array(
             [wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity())], dtype=wp.transform, device=device
         )
-        body_q_prev = wp.array(
-            [wp.transform(wp.vec3(0.0, 0.0, 0.04), wp.quat_identity())], dtype=wp.transform, device=device
-        )
+        body_q_prev = wp.empty_like(body_q)
         body_com = wp.zeros(1, dtype=wp.vec3, device=device)
         damping_forces = wp.zeros((2, 3), dtype=wp.vec3, device=device)
         damping_hessians = wp.zeros((2, 3), dtype=wp.mat33, device=device)
 
-        wp.launch(
-            _eval_separating_contact_damping_kernel,
-            dim=2,
-            inputs=[soft_pos, soft_pos_prev, tri_indices, body_q, body_q_prev, body_com],
-            outputs=[damping_forces, damping_hessians],
-            device=device,
-        )
-
-        forces = damping_forces.numpy()
-        hessians = damping_hessians.numpy()
-        # Default: one-sided damping ignores every separating contact.
-        np.testing.assert_allclose(forces[0], 0.0, rtol=0.0, atol=1.0e-6)
-        np.testing.assert_allclose(hessians[0], 0.0, rtol=0.0, atol=1.0e-6)
-        # Bidirectional: -kd * gap_rate * n with the matching (kd / dt) n n^T Hessian.
-        # Soft-soft: kd 50, gap rate 0.3 m/s; rigid-soft: kd 20, gap 0.01 m per dt; rigid-rigid: kd 20, 0.1 m/s.
-        n_outer = np.outer([0.0, 0.0, 1.0], [0.0, 0.0, 1.0])
-        expected_forces = np.array([[0.0, 0.0, -15.0], [0.0, 0.0, -2.0], [0.0, 0.0, -2.0]])
-        expected_hessians = np.stack([500.0 * n_outer, 200.0 * n_outer, 200.0 * n_outer])
-        np.testing.assert_allclose(forces[1], expected_forces, rtol=1.0e-5, atol=1.0e-6)
-        np.testing.assert_allclose(hessians[1], expected_hessians, rtol=1.0e-5, atol=1.0e-6)
+        # Normal motion over 0.1 s: 3 cm for vertex-triangle, 1 cm for each rigid row.
+        normal = np.array([0.0, 0.0, 1.0])
+        magnitudes = np.array([15.0, 2.0, 2.0])[:, None] * normal
+        normal_hessians = np.array([500.0, 200.0, 200.0])[:, None, None] * np.outer(normal, normal)
+        for direction in (-1, 0, 1):
+            with test.subTest(direction=direction):
+                soft_pos_prev_np[3, 2] = 0.05 - direction * 0.03
+                soft_pos_prev.assign(soft_pos_prev_np)
+                body_q_prev.assign([wp.transform(wp.vec3(0.0, 0.0, 0.05 - direction * 0.01), wp.quat_identity())])
+                wp.launch(
+                    _eval_contact_damping_kernel,
+                    dim=2,
+                    inputs=[soft_pos, soft_pos_prev, tri_indices, body_q, body_q_prev, body_com],
+                    outputs=[damping_forces, damping_hessians],
+                    device=device,
+                )
+                forces = damping_forces.numpy()
+                hessians = damping_hessians.numpy()
+                np.testing.assert_allclose(forces[0], magnitudes if direction < 0 else 0.0, atol=1.0e-5)
+                np.testing.assert_allclose(hessians[0], normal_hessians if direction < 0 else 0.0, atol=1.0e-5)
+                np.testing.assert_allclose(forces[1], -direction * magnitudes, atol=1.0e-5)
+                # The self-contact dead zone also suppresses its two-sided Hessian at rest.
+                np.testing.assert_allclose(hessians[1, 0], normal_hessians[0] if direction else 0.0, atol=1.0e-5)
+                np.testing.assert_allclose(hessians[1, 1:], normal_hessians[1:], atol=1.0e-5)
 
     if wp.get_device(device).is_cpu:
         # The constructor checks need no GPU; one device is enough.
@@ -3954,7 +3954,7 @@ def _contact_damping_bidirectional_damps_separation(test, device):
         builder.color()
         model = builder.finalize(device=device)
         solver = newton.solvers.SolverVBD(model)
-        test.assertTrue(solver.soft_contact_damping_bidirectional)
+        test.assertFalse(solver.soft_contact_damping_bidirectional)
         test.assertFalse(solver.rigid_contact_damping_bidirectional)
         solver = newton.solvers.SolverVBD(
             model, soft_contact_damping_bidirectional=False, rigid_contact_damping_bidirectional=True
@@ -8020,8 +8020,8 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBD,
-    "test_contact_damping_bidirectional_damps_separation",
-    _contact_damping_bidirectional_damps_separation,
+    "test_contact_damping_direction",
+    _contact_damping_direction,
     devices=devices,
 )
 add_function_test(

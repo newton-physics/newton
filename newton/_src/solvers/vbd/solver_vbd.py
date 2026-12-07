@@ -463,7 +463,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Common parameters
         iterations: int | None = None,
         friction_epsilon: float = 1e-2,
-        soft_contact_damping_bidirectional: bool = True,
+        soft_contact_damping_bidirectional: bool = False,
         dat_conservative_bound_relaxation: float = 0.85,
         integrate_with_external_rigid_solver: bool = False,
         # Particle parameters
@@ -526,14 +526,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             soft_contact_damping_bidirectional: Whether the damping of soft contacts (soft self-contact, driven
                 by ``Model.soft_contact_kd``, and rigid-soft contacts, driven by the mean of
                 ``Model.soft_contact_kd`` and the shape's ``Model.shape_material_kd``) also acts while a
-                contact separates. With the default ``True`` the normal damper and its Hessian act while the
-                gap closes and while it opens, for every contact that is still within its contact radius.
-                The self-contact damper acts on the change of the contact distance over the substep, so a
-                rigid motion of a contact pair gives no damping force.
-                With ``False`` the damper acts only while the gap closes and leaves the rebound undamped; in
-                the card stack of ``example_cloth_poker_cards`` (issue #3494) that stack kept bouncing, and a
-                larger ``soft_contact_kd`` made it worse. Two-sided damping also opposes the opening motion,
-                so it can delay release, and a large ``soft_contact_kd`` can hold a separating pair briefly.
+                contact separates. By default, the normal damper and its Hessian act only while the gap closes.
+                Set this to ``True`` to damp the rebound while the pair is still in contact. This can delay release.
+                The self-contact damper uses the change in contact distance over the substep, so a rigid
+                motion of the pair gives no damping force in either mode.
             dat_conservative_bound_relaxation: Relaxation factor in (0, 1) shared by every Divide-and-Truncate
                 (DAT) truncation: soft self-contact (``particle_enable_self_contact``) and rigid-soft
                 (``rigid_soft_enable_dat``). It scales every truncation scalar, and each side's motion

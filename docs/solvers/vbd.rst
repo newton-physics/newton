@@ -701,9 +701,9 @@ stability. Damping (``damp_collision``) acts on the gap rate :math:`\dot d =
 closest point, so a rigid motion of the pair gives :math:`\dot d = 0`. The force is
 :math:`\mathbf{f}_d = -\mathtt{soft\_contact\_kd}\;\dot d\,\mathbf{n}` with the
 Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. By default
-(``soft_contact_damping_bidirectional=True``) it acts while the gap closes and
-while it opens. ``soft_contact_damping_bidirectional=False`` keeps
-closing-only damping, which leaves a separating pair undamped.
+it acts only while the gap closes (:math:`\dot d < -10^{-6}` m/s).
+Set ``soft_contact_damping_bidirectional=True`` to also damp an opening gap
+(:math:`\dot d > 10^{-6}` m/s).
 
 *Rigid-soft contact* acts between a soft contact point and one shape of a
 rigid or static body. The point is a particle, or, with full-surface mesh
@@ -725,9 +725,9 @@ barrier law. Damping and friction have the same form as for self-contact,
 written in world space (``compute_projected_isotropic_friction``): the damping force
 :math:`-k_d\,\dot d\,\mathbf{n}`, with :math:`\dot d =
 \mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}/h` the normal rate of the point
-relative to the shape, acts in both directions by default, or only while the
-point approaches the shape with
-``soft_contact_damping_bidirectional=False``, and the friction force is :math:`-\mu\, f_n\,
+relative to the shape, acts only while the point approaches the shape by default.
+Set ``soft_contact_damping_bidirectional=True`` to damp separation as well.
+The friction force is :math:`-\mu\, f_n\,
 f_1(\lVert\mathbf{u}_t\rVert)\,\hat{\mathbf{u}}_t`, with :math:`\mathbf{u}_t`
 the tangential slip of the point relative to the shape surface over the step.
 The force is distributed to the particles by their barycentric weights, and
