@@ -9413,23 +9413,24 @@ def gather_propagation_unit_meta(
     body_b: wp.array2d[int],
     body_local_slot: wp.array[int],
     constraint_count: wp.array[int],
-    ring_overflow_cursor: wp.array[int],
     straight_line: int,
     # out
     unit_meta: wp.array[int],
-    ring_overflow: wp.array[int],
+    ring_overflow_count: wp.array[int],
 ):
     """Pack the static record of every colored unit, indexed by its position in color order.
 
     Words: start slot, local slots of bodies a and b, the stored patch-ring length, the first
     ``PROPAGATION_UNIT_RING`` ring members, the member after them, the row count, the
     straight-line kind (1 a contact row with its friction pair, 2 a lone contact row, 0 the
-    row loop) and the rest of the ring in ``ring_overflow`` (offset | count << 20, or -1).
+    row loop) and the overflow-list word, -1 until :func:`place_propagation_ring_overflow` fills it.
+    ``ring_overflow_count`` gets the length of the rest of each unit's ring.
     """
     tid = wp.tid()
     world = tid // propagation_max_constraints
     pos = tid - world * propagation_max_constraints
     if pos >= world_color_offsets[world * n_color_entries + n_color_entries - 1]:
+        ring_overflow_count[tid] = 0
         return
     slot = world_row_order[tid]
     ba = body_a[world, slot]
@@ -9459,24 +9460,14 @@ def gather_propagation_unit_meta(
         member = -1
     unit_meta[base + 3] = n
     unit_meta[base + 4 + PROPAGATION_UNIT_RING] = member
-    # The rest of a long ring, in ring order, goes to the world's overflow list for parallel loads.
-    overflow = int(-1)
+    count = int(0)
     if member >= 0:
-        count = int(0)
         walk = member
         while walk >= 0 and walk != slot:
             count += 1
             walk = row_parent[world, walk]
-        offset = wp.atomic_add(ring_overflow_cursor, world, count)
-        if offset + count <= propagation_max_constraints and offset < (1 << 20) and count < 1024:
-            walk = member
-            q = int(0)
-            while walk >= 0 and walk != slot:
-                ring_overflow[world * propagation_max_constraints + offset + q] = walk
-                q += 1
-                walk = row_parent[world, walk]
-            overflow = offset | (count << 20)
-    unit_meta[base + 7 + PROPAGATION_UNIT_RING] = overflow
+    ring_overflow_count[tid] = count
+    unit_meta[base + 7 + PROPAGATION_UNIT_RING] = -1
     # Rows of the unit: its first row and the friction rows following it, then its contact torsion row.
     m = wp.min(constraint_count[world], int(row_type.shape[1]))
     rows = int(1)
@@ -9507,6 +9498,37 @@ def gather_propagation_unit_meta(
     ):
         standard = 2  # a lone contact row
     unit_meta[base + 6 + PROPAGATION_UNIT_RING] = standard
+
+
+@wp.kernel(enable_backward=False)
+def place_propagation_ring_overflow(
+    propagation_max_constraints: int,
+    row_parent: wp.array2d[int],
+    ring_overflow_count: wp.array[int],
+    ring_overflow_offset: wp.array[int],
+    # out
+    unit_meta: wp.array[int],
+    ring_overflow: wp.array[int],
+):
+    """Copy the rest of each long ring, in ring order, to its world's overflow list at the unit's scanned offset."""
+    tid = wp.tid()
+    count = ring_overflow_count[tid]
+    if count == 0:
+        return
+    world = tid // propagation_max_constraints
+    world_base = world * propagation_max_constraints
+    offset = ring_overflow_offset[tid] - ring_overflow_offset[world_base]
+    if offset + count > propagation_max_constraints or offset >= (1 << 20) or count >= 1024:
+        return
+    base = tid * PROPAGATION_UNIT_META
+    slot = unit_meta[base + 0]
+    walk = unit_meta[base + 4 + PROPAGATION_UNIT_RING]
+    q = int(0)
+    while walk >= 0 and walk != slot:
+        ring_overflow[world_base + offset + q] = walk
+        q += 1
+        walk = row_parent[world, walk]
+    unit_meta[base + 7 + PROPAGATION_UNIT_RING] = offset | (count << 20)
 
 
 @wp.kernel
