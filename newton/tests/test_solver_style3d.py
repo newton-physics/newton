@@ -397,7 +397,8 @@ def test_mesh_contact_off_diagonal_hessian(test, device):
     collision.stiff_ee = collision.stiff_ef = 0.0
     collision.enable_contact_off_diagonal = True
     positions = model.particle_q.numpy().copy()
-    positions[a] = positions[face].mean(axis=0) + (0.0, 0.0, 0.005)
+    positions[a] = positions[face].mean(axis=0)
+    positions[a, 2] += 0.005
     q = wp.array(positions, dtype=wp.vec3, device=device)
     dt = 1.0 / 60.0
     collision.frame_begin(q, wp.zeros_like(q), dt)
