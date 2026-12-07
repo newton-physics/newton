@@ -117,6 +117,22 @@ class TestKaminoD6(unittest.TestCase):
                 np.testing.assert_allclose(np.abs(alignment), 1.0, atol=2.0e-6, rtol=0.0)
                 np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0)
 
+                for velocity_source in (SolverKamino.ResetConfig.FromJointU, SolverKamino.ResetConfig.FromActuatorU):
+                    with self.subTest(velocity_source=velocity_source.__name__):
+                        state.joint_q.assign(q)
+                        state.body_qd.zero_()
+                        solver.reset(
+                            state,
+                            config=SolverKamino.ResetConfig(
+                                body_poses=SolverKamino.ResetConfig.Preserve(),
+                                body_velocities=velocity_source(qd),
+                            ),
+                        )
+                        np.testing.assert_array_equal(state.body_q.numpy(), actual_q)
+                        np.testing.assert_allclose(
+                            state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0
+                        )
+
                 if sparse:
                     axes = model.joint_axis.numpy()
                     axes[0] *= -1.0
@@ -283,6 +299,37 @@ class TestKaminoD6(unittest.TestCase):
                 rotation = wp.quatf(*result.body_q.numpy()[body, 3:])
                 follower_axis = wp.quat_rotate(rotation, wp.vec3f(0, 0, 1))
                 self.assertGreater(follower_axis[2], -0.9999)
+
+    def test_fk_passive_two_axis_d6_jacobian(self):
+        """Evaluate the locked angular row of a passive D6 joint at a rotated pose."""
+        builder = newton.ModelBuilder()
+        child = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+        cfg = builder.JointDofConfig
+        joint = builder.add_joint_d6(
+            -1,
+            child,
+            linear_axes=[cfg(axis=(0, 1, 0))],
+            angular_axes=[cfg(axis=(1, 0, 0)), cfg(axis=(0, 0, 1))],
+        )
+        builder.add_articulation([joint])
+        model = builder.finalize(device=self.device)
+        state = model.state()
+        state.joint_q.assign(np.array((0.1, 0.7, 0.8), dtype=np.float32))
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        kamino = ModelKamino.from_newton(model)
+        fk = ForwardKinematicsSolver(kamino, config=ForwardKinematicsSolver.Config(use_sparsity=True))
+        actuator_q = wp.zeros(0, dtype=wp.float32, device=self.device)
+        target = fk.eval_target_relative_transforms(actuator_q, None)
+        np.testing.assert_allclose(fk.eval_kinematic_constraints(state.body_q, target).numpy(), 0.0, atol=1.0e-6)
+
+        dense = fk.eval_kinematic_constraints_jacobian(state.body_q, target).numpy()[0]
+        fk.assemble_sparse_jacobian(state.body_q, target)
+        rows, cols = fk.data.problem.sparse_jacobian.dims.numpy()[0]
+        sparse = fk.data.problem.sparse_jacobian.numpy()[0]
+        np.testing.assert_allclose(dense[:rows, :cols], sparse, atol=1.0e-6, rtol=0.0)
+        # The angular constraint must respond to motion out of the allowed rotation manifold.
+        self.assertGreater(np.linalg.norm(dense[rows - 1, 3:cols]), 1.0)
 
     def test_d6_closes_a_kinematic_loop(self):
         """Couple two world sliders through a D6 loop and constrain only the locked motion."""

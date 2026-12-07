@@ -616,6 +616,12 @@ class ForwardKinematicsSolver:
             # Joints — helper data for model updates validation
             self.data.joints.built_actuated = to_warp_int32_array(built_fk_actuated)
             self.data.joints.actuation_violations = wp.empty(2, dtype=wp.int32)
+            if self.model.joints.fk_act_flag is None:
+                self.source_actuated_coords_offset = self.model.joints.actuated_coords_offset
+                self.source_actuated_dofs_offset = self.model.joints.actuated_dofs_offset
+            else:
+                self.source_actuated_coords_offset = to_warp_int32_array(actuated_coords_offset_prev)
+                self.source_actuated_dofs_offset = to_warp_int32_array(actuated_dofs_offset_prev)
 
             # Joints — FK joints model
             self.data.joints.dof_type = to_warp_int32_array(joint_dof_type)
@@ -2334,6 +2340,8 @@ class ForwardKinematicsSolver:
         base_u: wp.array[wp.spatial_vectorf] | wp.array2d[wp.spatial_vectorf] | None = None,
         target_rel_transforms: wp.array[wp.transformf] | None = None,
         world_mask: wp.array[wp.bool] | None = None,
+        *,
+        actuator_q_ref: wp.array[wp.float32] | None = None,
     ):
         """
         Graph-capturable function solving for body velocities as a post-processing to the FK solve.
@@ -2357,6 +2365,8 @@ class ForwardKinematicsSolver:
                 base pose. Shape of ``(num_fk_joints,)``. If not provided, inferred from ``body_q``.
             world_mask: Per-world boolean flags selecting which worlds to process, shape ``(num_worlds,)``.
                 Defaults to all worlds.
+            actuator_q_ref: Reference coordinates in the main model's FK actuator order, used to select
+                the angular branch for D6 joint rates. If omitted, use the principal branch.
 
         Raises:
             ValueError: If ``batch_size`` was not requested beforehand, if any input array is not on this
@@ -2369,6 +2379,7 @@ class ForwardKinematicsSolver:
             ("base_u", base_u),
             ("target_rel_transforms", target_rel_transforms),
             ("world_mask", world_mask),
+            ("actuator_q_ref", actuator_q_ref),
         ):
             if arr is not None and arr.device != self.device:
                 raise ValueError(f"{name} must be on the solver's device")
@@ -2395,16 +2406,24 @@ class ForwardKinematicsSolver:
         # Use default mask with all worlds if not provided
         world_mask = self.data.dimensions.all_worlds_mask if world_mask is None else world_mask
 
+        fk_q_ref = None
+        if actuator_q_ref is not None and self.data.joints.d6_axes.size:
+            expected_shape = (self.model.size.sum_of_num_fk_actuated_joint_coords,)
+            if actuator_q_ref.shape != expected_shape:
+                raise ValueError(f"actuator_q_ref must have shape {expected_shape}")
+            fk_q_ref = self.data.problem.actuator_q_next
+            self._eval_target_actuator_q(self.data.problem.base_q_default, actuator_q_ref, fk_q_ref)
+
         # Extract target relative transformations from state if not provided
         if target_rel_transforms is None:
-            self._eval_actuator_coords(body_q, self.data.problem.actuator_q_next)
+            self._eval_actuator_coords(body_q, self.data.problem.actuator_q_next, fk_q_ref)
             self._eval_target_relative_transformations(
                 self.data.problem.actuator_q_next, self.data.problem.target_rel_transforms, world_mask
             )
             target_rel_transforms = self.data.problem.target_rel_transforms
 
         # Compute velocities
-        self._solve_for_body_velocities(target_rel_transforms, base_u, actuator_u, body_q, body_u, world_mask)
+        self._solve_for_body_velocities(target_rel_transforms, base_u, actuator_u, body_q, body_u, world_mask, fk_q_ref)
 
     def run_fk_solve(
         self,

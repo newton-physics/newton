@@ -1478,7 +1478,6 @@ def _extract_actuators_state_from_joints(
     # Inputs:
     world_mask: wp.array[wp.bool],  # None also supported
     model_joint_wid: wp.array[wp.int32],
-    model_joint_act_type: wp.array[wp.int32],
     model_joint_coords_offset: wp.array[wp.int32],
     model_joint_dofs_offset: wp.array[wp.int32],
     model_joint_actuated_coords_offset: wp.array[wp.int32],
@@ -1492,28 +1491,19 @@ def _extract_actuators_state_from_joints(
     # Retrieve the joint index from the thread grid
     jid = wp.tid()
 
-    # Retrieve the world index and actuation type of the joint
+    # Skip joints in masked worlds.
     wid = model_joint_wid[jid]
-    act_type = model_joint_act_type[jid]
-
-    # Early exit the operation if the joint's world is flagged as skipped or if the joint is not actuated
-    if (world_mask and not world_mask[wid]) or act_type == JointActuationType.PASSIVE:
+    if world_mask and not world_mask[wid]:
         return
 
     # Retrieve the joint model data
     jq_start = model_joint_coords_offset[jid]
-    num_coords = model_joint_coords_offset[jid + 1] - jq_start
     jd_start = model_joint_dofs_offset[jid]
-    num_dofs = model_joint_dofs_offset[jid + 1] - jd_start
     aq_start = model_joint_actuated_coords_offset[jid]
     ad_start = model_joint_actuated_dofs_offset[jid]
-
-    # TODO: Change to use array slice assignment when supported in Warp
-    # # Store the actuated joint coordinates and velocities
-    # actuator_q[aq_start : aq_start + num_coords] = joint_q[jq_start : jq_start + num_coords]
-    # actuator_u[ad_start : ad_start + num_dofs] = joint_u[jd_start : jd_start + num_dofs]
-
-    # Store the actuated joint coordinates and velocities
+    # Passive joints have empty blocks in the packed FK layout.
+    num_coords = model_joint_actuated_coords_offset[jid + 1] - aq_start
+    num_dofs = model_joint_actuated_dofs_offset[jid + 1] - ad_start
     for j in range(num_coords):
         actuator_q[aq_start + j] = joint_q[jq_start + j]
     for j in range(num_dofs):
@@ -1659,6 +1649,9 @@ def extract_actuators_state_from_joints(
     actuator_q: wp.array[wp.float32],
     actuator_u: wp.array[wp.float32],
     world_mask: wp.array[wp.bool] | None = None,
+    *,
+    actuated_coords_offset: wp.array[wp.int32],
+    actuated_dofs_offset: wp.array[wp.int32],
 ):
     """
     Extracts the states of the actuated joints from the full joint state arrays.
@@ -1678,6 +1671,8 @@ def extract_actuators_state_from_joints(
             Shape of ``(sum_of_actuated_joint_dofs,)``.
         world_mask: Per-world boolean mask. If provided, indicates in which worlds to perform the operation.
             Shape of ``(num_worlds,)``.
+        actuated_coords_offset: Packed actuator-coordinate offsets including the terminal offset.
+        actuated_dofs_offset: Packed actuator-DoF offsets including the terminal offset.
     """
     wp.launch(
         _extract_actuators_state_from_joints,
@@ -1685,11 +1680,10 @@ def extract_actuators_state_from_joints(
         inputs=[
             world_mask,
             model.joints.wid,
-            model.joints.act_type,
             model.joints.coords_offset,
             model.joints.dofs_offset,
-            model.joints.actuated_coords_offset,
-            model.joints.actuated_dofs_offset,
+            actuated_coords_offset,
+            actuated_dofs_offset,
             joint_q,
             joint_u,
         ],

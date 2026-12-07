@@ -360,8 +360,10 @@ class SolverKaminoImpl(SolverBase):
             self._base_q = wp.zeros(shape=(self._model.size.num_worlds,), dtype=wp.transformf)
             self._base_u = wp.zeros(shape=(self._model.size.num_worlds,), dtype=wp.spatial_vectorf)
             self._bodies_u_zeros = wp.zeros(shape=(self._model.size.sum_of_num_bodies,), dtype=wp.spatial_vectorf)
-            self._actuators_q = wp.zeros(shape=(self._model.size.sum_of_num_actuated_joint_coords,), dtype=wp.float32)
-            self._actuators_u = wp.zeros(shape=(self._model.size.sum_of_num_actuated_joint_dofs,), dtype=wp.float32)
+            self._actuators_q = wp.zeros(
+                shape=(self._model.size.sum_of_num_fk_actuated_joint_coords,), dtype=wp.float32
+            )
+            self._actuators_u = wp.zeros(shape=(self._model.size.sum_of_num_fk_actuated_joint_dofs,), dtype=wp.float32)
 
         # Allocate the contacts warmstarter if enabled
         self._ws_limits: WarmstarterLimits | None = None
@@ -633,15 +635,30 @@ class SolverKaminoImpl(SolverBase):
             actuator_q = config.body_poses.actuator_q
         if isinstance(config.body_velocities, SolverKamino.ResetConfig.FromActuatorU):
             actuator_u = config.body_velocities.actuator_u
-        if joint_q is not None or joint_u is not None:
+        use_d6_q_ref = (
+            self._solver_fk is not None
+            and self._model.joints.d6_axes.size > 0
+            and joint_q is None
+            and actuator_q is None
+            and (joint_u is not None or actuator_u is not None)
+        )
+        if joint_q is not None or joint_u is not None or use_d6_q_ref:
+            if self._solver_fk is None:
+                quantity = "coordinates" if joint_q is not None else "velocities"
+                raise RuntimeError(f"The FK solver must be enabled to use resets from joint {quantity}.")
+            source_q = joint_q if joint_q is not None else state.q_j
+            if use_d6_q_ref and isinstance(config.body_poses, SolverKamino.ResetConfig.ToDefault):
+                source_q = self._model.joints.q_j_0
             # Extract joint state into pre-allocated actuator state buffers
             extract_actuators_state_from_joints(
                 model=self._model,
-                joint_q=joint_q if joint_q is not None else state.q_j,
+                joint_q=source_q,
                 joint_u=joint_u if joint_u is not None else state.dq_j,
                 actuator_q=self._actuators_q,
                 actuator_u=self._actuators_u,
                 world_mask=world_mask,
+                actuated_coords_offset=self._solver_fk.source_actuated_coords_offset,
+                actuated_dofs_offset=self._solver_fk.source_actuated_dofs_offset,
             )
             actuator_q = self._actuators_q if joint_q is not None else actuator_q
             actuator_u = self._actuators_u if joint_u is not None else actuator_u
@@ -745,6 +762,7 @@ class SolverKaminoImpl(SolverBase):
                 base_u=base_u,
                 target_rel_transforms=None,
                 world_mask=world_mask,
+                actuator_q_ref=self._actuators_q if use_d6_q_ref else None,
             )
         elif isinstance(config.body_velocities, SolverKamino.ResetConfig.ToDefault):
             reset_body_velocities(self._model, state, world_mask)

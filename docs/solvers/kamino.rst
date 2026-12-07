@@ -520,10 +520,11 @@ axes, individual Euler rates become indeterminate at gimbal lock. Kamino
 uses the minimum-norm rate split at float32 rank loss and the exact coordinate
 derivative at regular poses.
 
-Set ``use_fk_solver=True`` to initialize a model with Kamino's optional
-forward kinematics solver, including D6 joints in closed loops. A joint
-participates as either passive or actuated. For an actuated D6 joint, supply
-all its enabled coordinates and, when solving velocities, their rates.
+Set ``use_fk_solver=True`` to enable Kamino's optional forward kinematics
+solver, including for D6 joints in closed loops. To run FK, write the desired
+actuated joint coordinates and rates to ``state.joint_q`` and ``state.joint_qd``
+and call ``solver.reset(state, config=SolverKamino.ResetConfig.from_joints())``.
+Supply all enabled coordinates and rates for each actuated D6 joint.
 Newton's :func:`newton.eval_fk` can also initialize articulated D6 body states.
 
 .. _kamino-rod-joints:
