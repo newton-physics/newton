@@ -225,6 +225,22 @@ class TestMuJoCoFlex(unittest.TestCase):
                     state_0, state_1 = state_1, state_0
                 np.testing.assert_allclose(state_0.particle_q.numpy()[1], [expected[integrator], 0.0, 0.0], atol=2.0e-3)
 
+        # MuJoCo merges springs between the same two particles into one edge with one rest length.
+        for rest_lengths, conflicting in (((1.0, 1.0), False), ((1.0, 1.2), True)):
+            with self.subTest(rest_lengths=rest_lengths):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.add_particle((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0)
+                builder.add_particle((1.1, 0.0, 0.0), (0.0, 0.0, 0.0), 1.0)
+                for rest_length in rest_lengths:
+                    builder.add_spring(0, 1, 100.0, 0.0, 0.0)
+                    builder.spring_rest_length[-1] = rest_length
+                model = builder.finalize(device="cpu")
+                if conflicting:
+                    with self.assertRaisesRegex(ValueError, "same two particles"):
+                        SolverMuJoCo(model, use_mujoco_cpu=True)
+                else:
+                    SolverMuJoCo(model, use_mujoco_cpu=True)
+
     def test_global_flex_gravity_mismatch_fails(self):
         """Reject different gravity for dynamic global flex particles and world 0 in one MuJoCo world."""
 

@@ -967,7 +967,9 @@ always converted, as in Newton's other solvers. Springs whose particles all
 belong to a 2D or 3D flex, such as cloth springs, form a separate flex that
 does not collide, so it does not push the cloth apart.
 MuJoCo stores one material per flex, so non-uniform values are averaged with a
-warning. Springs rest at their ``spring_rest_length``, while triangles and
+warning. Springs rest at their ``spring_rest_length``. MuJoCo merges springs
+that connect the same two particles into one edge, so such springs must share
+their rest length. Triangles and
 tetrahedra take their rest shapes from ``Model.particle_q``, not from
 ``tri_poses`` and ``tet_poses``. MJCF has no field for flex edge rest lengths,
 so a model written with ``save_to_mjcf`` rests its springs at their initial

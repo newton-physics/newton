@@ -9650,6 +9650,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             elemedge = self.mj_model.flex_elemedgeadr[mj_flex.id] + np.arange(len(rest_lengths))
             edges = self.mj_model.flex_edgeadr[mj_flex.id] + self.mj_model.flex_elemedge[elemedge]
             self._flexedge_length0[edges] = rest_lengths
+            # MuJoCo merges springs between the same two particles into one edge, which keeps one rest length.
+            if np.any(self._flexedge_length0[edges] != rest_lengths):
+                raise ValueError(
+                    "SolverMuJoCo merges springs that connect the same two particles into one flex edge, "
+                    "so those springs must have the same spring_rest_length."
+                )
         self.mj_model.flexedge_length0[:] = self._flexedge_length0
         self._has_site_dependent_constants = bool(
             np.any(self.mj_model.wrap_type == mujoco.mjtWrap.mjWRAP_SITE)
