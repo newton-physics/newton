@@ -14,7 +14,8 @@ import warp.sparse as sp
 
 import newton
 from newton._src.solvers.implicit_mpm import solve_rheology as solve_module
-from newton._src.solvers.implicit_mpm.implicit_mpm_solver_kernels import collision_weight_field
+from newton._src.solvers.implicit_mpm.implicit_mpm_model import MaterialParameters
+from newton._src.solvers.implicit_mpm.implicit_mpm_solver_kernels import collision_weight_field, solid_fraction_law
 from newton._src.solvers.implicit_mpm.rasterized_collisions import (
     _ALL_COLLIDER_WORLDS,
     Collider,
@@ -3320,6 +3321,140 @@ def test_inactive_viscous_particles(test, device):
     test.assertLess(state.particle_q.numpy()[-2, 1], initial[-2, 1])
 
 
+@wp.kernel
+def _solid_fraction_law_kernel(
+    material: MaterialParameters,
+    particle_Jp: wp.array[float],
+    friction: wp.array[float],
+    dilatancy: wp.array[float],
+):
+    i = wp.tid()
+    mu, theta = solid_fraction_law(i, material, particle_Jp[i])
+    friction[i] = mu
+    dilatancy[i] = theta
+
+
+def test_solid_fraction_law(test, device):
+    """Evaluate the solid-fraction law against hand-computed friction and dilatancy, including its bounds."""
+    # (friction, dilatancy, slope, solid fraction, critical solid fraction, Jp) and the expected friction and dilatancy
+    cases = (
+        ((0.5, 0.3, 0.0, 0.62, 0.59, 0.8), (0.5, 0.3)),  # disabled: the constant friction and dilatancy
+        ((0.5, 0.3, 4.0, 0.62, 0.59, 1.0), (0.62, 0.12 / 0.62)),  # dense: friction peak and dilation
+        ((0.5, 0.3, 4.0, 0.62, 0.59, 0.62 / 0.59), (0.5, 0.0)),  # dilated to the critical state
+        ((0.5, 0.3, 4.0, 0.62, 0.59, 2.0), (0.5, 0.0)),  # separated dense material keeps the critical fraction
+        ((0.5, 0.3, 4.0, 0.62, 0.59, 0.5), (2.14, 1.64 / 2.14)),  # the solid fraction is at most one
+        ((0.5, 0.0, 4.0, 0.56, 0.59, 1.0), (0.38, 0.0)),  # loose: less friction and no dilation
+        ((0.5, 0.0, 4.0, 0.56, 0.59, 2.0), (0.38, 0.0)),  # separated loose material keeps its initial fraction
+        ((0.5, 0.0, 4.0, 0.56, 0.59, 0.875), (0.70, 0.20 / 0.70)),  # compacted loose material becomes dense
+        ((0.1, 0.0, 10.0, 0.50, 0.59, 1.0), (0.0, 0.0)),  # the friction is floored at zero
+        ((0.0, 0.0, 4.0, 0.62, 0.59, 1.0), (0.12, 1.0)),  # the dilatancy factor is at most one
+    )
+    inputs = np.array([case[0] for case in cases])
+    material = MaterialParameters()
+    for column, name in enumerate(
+        ("friction", "dilatancy", "solid_fraction_slope", "solid_fraction", "solid_fraction_critical")
+    ):
+        setattr(material, name, wp.array(inputs[:, column], dtype=float, device=device))
+    friction = wp.empty(len(cases), dtype=float, device=device)
+    dilatancy = wp.empty(len(cases), dtype=float, device=device)
+    wp.launch(
+        _solid_fraction_law_kernel,
+        dim=len(cases),
+        inputs=[material, wp.array(inputs[:, 5], dtype=float, device=device)],
+        outputs=[friction, dilatancy],
+        device=device,
+    )
+    expected = np.array([case[1] for case in cases])
+    np.testing.assert_allclose(friction.numpy(), expected[:, 0], atol=1.0e-5)
+    np.testing.assert_allclose(dilatancy.numpy(), expected[:, 1], atol=1.0e-5)
+
+
+def test_solid_fraction_law_validation(test, device):
+    """Reject a negative slope and solid fractions outside (0, 1] for particles that use the solid-fraction law."""
+    builder = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(builder)
+    builder.add_particle(pos=(0.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.03)
+    builder.add_particle(pos=(1.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.03)
+    model = builder.finalize(device=device)
+    config = SolverImplicitMPM.Config(voxel_size=0.2)
+
+    # Without the law, the default zero solid fractions are not used
+    SolverImplicitMPM(model, config)
+
+    invalid = (
+        ("solid_fraction_slope", -1.0),
+        ("solid_fraction_slope", np.inf),
+        ("solid_fraction", 0.0),
+        ("solid_fraction", 1.5),
+        ("solid_fraction_critical", np.nan),
+    )
+    for name, value in invalid:
+        with test.subTest(name=name, value=value):
+            model.mpm.solid_fraction_slope.assign([0.0, 4.0])
+            model.mpm.solid_fraction.assign([0.0, 0.62])
+            model.mpm.solid_fraction_critical.assign([0.0, 0.59])
+            getattr(model.mpm, name).assign([0.0, value])
+            with test.assertRaisesRegex(ValueError, f"mpm:{name} .*particle 1"):
+                SolverImplicitMPM(model, config)
+
+
+def test_solid_fraction_law_simulation(test, device):
+    """Simulate the solid-fraction law against the constant friction and dilatancy it starts from.
+
+    Loose material keeps its initial solid fraction, so it flows like the constant lower friction
+    throughout. Dense material starts like the constant peak friction and dilatancy, then dilates,
+    which lowers its friction.
+    """
+    spacing = 0.01
+
+    def make_model(attributes):
+        builder = newton.ModelBuilder()
+        SolverImplicitMPM.register_custom_attributes(builder)
+        builder.add_particle_grid(
+            pos=wp.vec3(0.5 * spacing, 0.5 * spacing, 0.5 * spacing),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=4,
+            dim_y=4,
+            dim_z=8,
+            cell_x=spacing,
+            cell_y=spacing,
+            cell_z=spacing,
+            mass=1600.0 * spacing**3,
+            radius_mean=0.5 * spacing,
+            jitter=0.0,
+            custom_attributes=attributes,
+        )
+        builder.add_ground_plane()
+        return builder.finalize(device=device)
+
+    config = SolverImplicitMPM.Config(voxel_size=2.0 * spacing, max_iterations=200, tolerance=1.0e-5)
+    law = {"mpm:friction": 0.3, "mpm:solid_fraction_critical": 0.59, "mpm:solid_fraction_slope": 4.0}
+    cases = {
+        "loose": ({**law, "mpm:solid_fraction": 0.56}, {"mpm:friction": 0.18}),
+        "dense": ({**law, "mpm:solid_fraction": 0.62}, {"mpm:friction": 0.42, "mpm:dilatancy": 0.12 / 0.42}),
+    }
+    for name, attributes in cases.items():
+        solvers, states = [], []
+        for model in (make_model(attributes[0]), make_model(attributes[1])):
+            solvers.append(SolverImplicitMPM(model, config))
+            states.append([model.state(), model.state()])
+        velocity_difference = []
+        for _ in range(10):
+            for solver, state in zip(solvers, states, strict=True):
+                solver.step(state[0], state[1], None, None, 0.005)
+                state.reverse()
+            velocities = [state[0].particle_qd.numpy() for state in states]
+            velocity_difference.append(float(np.abs(velocities[0] - velocities[1]).max()))
+        with test.subTest(material=name):
+            if name == "loose":
+                test.assertLess(max(velocity_difference), 1.0e-5)
+            else:
+                test.assertLess(velocity_difference[0], 1.0e-5)
+                test.assertGreater(velocity_difference[-1], 1.0e-3)
+                test.assertGreater(float(states[0][0].mpm.particle_Jp.numpy().max()), 1.0)
+
+
 class TestImplicitMPM(unittest.TestCase):
     pass
 
@@ -3756,6 +3891,13 @@ add_function_test(
 )
 
 add_function_test(TestImplicitMPM, "test_inactive_viscous_particles", test_inactive_viscous_particles, devices=devices)
+add_function_test(TestImplicitMPM, "test_solid_fraction_law", test_solid_fraction_law, devices=devices)
+add_function_test(
+    TestImplicitMPM, "test_solid_fraction_law_validation", test_solid_fraction_law_validation, devices=devices
+)
+add_function_test(
+    TestImplicitMPM, "test_solid_fraction_law_simulation", test_solid_fraction_law_simulation, devices=devices
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)

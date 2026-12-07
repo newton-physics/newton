@@ -249,17 +249,40 @@ def extract_elastic_parameters(
 
 
 @wp.func
+def solid_fraction_law(i: int, material_parameters: MaterialParameters, particle_Jp: float):
+    """Friction and dilatancy factor of particle ``i``, which follow its solid fraction when the law is enabled.
+
+    With slope ``k > 0``, the solid fraction is ``phi = phi_0 / Jp``, at most one and at least
+    ``min(phi_0, phi_c)``; the friction is ``mu_c + k * (phi - phi_c)``, floored at zero, with the
+    critical-state friction ``mu_c = friction``, and the dilatancy angle is ``tan(psi) = k * max(phi - phi_c, 0)``.
+    The flow rule dilates at ``tan(psi) = dilatancy * friction``, which sets the returned dilatancy factor.
+    """
+    mu = material_parameters.friction[i]
+    dilatancy = material_parameters.dilatancy[i]
+    k = material_parameters.solid_fraction_slope[i]
+    if k > 0.0:
+        phi_0 = material_parameters.solid_fraction[i]
+        phi_c = material_parameters.solid_fraction_critical[i]
+        phi = wp.max(phi_0 / wp.max(particle_Jp, phi_0), wp.min(phi_0, phi_c))
+        mu = wp.max(mu + k * (phi - phi_c), 0.0)
+        dilatancy = 0.0
+        if mu > 0.0:
+            dilatancy = wp.min(k * wp.max(phi - phi_c, 0.0) / mu, 1.0)
+    return mu, dilatancy
+
+
+@wp.func
 def get_yield_parameters(i: int, material_parameters: MaterialParameters, particle_Jp: float, dt: float):
     h = hardening_law(particle_Jp, material_parameters.hardening[i])
 
-    mu = material_parameters.friction[i]
+    mu, dilatancy = solid_fraction_law(i, material_parameters, particle_Jp)
 
     return YieldParamVec.from_values(
         mu,
         material_parameters.yield_pressure[i] * h,
         material_parameters.tensile_yield_ratio[i],
         material_parameters.yield_stress[i] * h,
-        material_parameters.dilatancy[i],
+        dilatancy,
         material_parameters.viscosity[i] / dt,
     )
 
