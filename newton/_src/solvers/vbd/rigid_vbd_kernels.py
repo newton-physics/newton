@@ -5418,14 +5418,6 @@ def create_accumulate_body_body_contacts_per_body():
 
         if not contributed:
             return
-        if num_contacts == 1:
-            # A body occurs once in its color group, and only lane zero can reach this update.
-            body_forces[body_id] = body_forces[body_id] + force_acc
-            body_torques[body_id] = body_torques[body_id] + torque_acc
-            body_hessian_ll[body_id] = body_hessian_ll[body_id] + h_ll_acc
-            body_hessian_al[body_id] = body_hessian_al[body_id] + h_al_acc
-            body_hessian_aa[body_id] = body_hessian_aa[body_id] + h_aa_acc
-            return
         wp.atomic_add(body_forces, body_id, force_acc)
         wp.atomic_add(body_torques, body_id, torque_acc)
         wp.atomic_add(body_hessian_ll, body_id, h_ll_acc)
