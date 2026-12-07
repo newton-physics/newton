@@ -99,6 +99,46 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
         support_func, create_support_map_function(support_func, use_precomputed_center=True)
     )
 
+    @wp.func
+    def sweep_travel(
+        field: HeightfieldData,
+        elevations: wp.array[float],
+        cells: wp.vec4i,
+        shape: Any,
+        position: wp.vec3,
+        rotation: wp.quat,
+        escape: wp.vec3,
+        provider: Any,
+    ) -> float:
+        """Bound the travel along ``escape`` that clears every face of ``cells``.
+
+        Clearing the plane of a face bounds clearing the face itself, so the
+        result covers every recovery contact the shape gets over these cells.
+        ``position`` and ``rotation`` place the shape in the heightfield frame.
+        """
+        travel = float(0.0)
+        height_range = field.max_z - field.min_z
+        dx = 2.0 * field.hx / wp.float32(field.ncol - 1)
+        dy = 2.0 * field.hy / wp.float32(field.nrow - 1)
+        for row in range(cells[2], cells[3] + 1):
+            for col in range(cells[0], cells[1] + 1):
+                # Both triangles of a cell share its lower-left corner.
+                corner = wp.vec3(
+                    -field.hx + wp.float32(col) * dx,
+                    -field.hy + wp.float32(row) * dy,
+                    field.min_z + elevations[field.data_offset + row * field.ncol + col] * height_range,
+                )
+                n0, n1 = _cell_normals(field, elevations, row, col)
+                for k in range(2):
+                    normal = n0
+                    if k == 1:
+                        normal = n1
+                    deepest = wp.quat_rotate(
+                        rotation, support_func(shape, wp.quat_rotate_inv(rotation, -normal), provider)
+                    )
+                    travel = wp.max(travel, wp.dot(corner - position - deepest, normal) / wp.dot(normal, escape))
+        return travel
+
     @_cast_func
     def recover(
         terrain: Any,
@@ -220,11 +260,16 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
             terrain_point = (b * edge_b + c * edge_c) / wp.max(1.0, b + c)
             lift = wp.dot(terrain_point - support, escape)
 
-        if shape.shape_type == GeoType.SPHERE:
-            # Lift the sphere's point opposite the escape direction instead of
-            # its witness: a push at an off-center witness would spin the
-            # sphere, which friction then turns into rolling.
-            terrain_point = relative_position + (lift - shape.scale[0]) * escape
+        if shape.shape_type == GeoType.SPHERE or shape.shape_type == GeoType.CAPSULE:
+            # Anchor the push on the core nearest the witness, the sphere center
+            # or the capsule axis: a push off the core has a lever arm about it
+            # and would spin the shape, which friction then turns into rolling.
+            witness = wp.quat_rotate_inv(relative_rotation, terrain_point - lift * escape - relative_position)
+            core = wp.vec3(0.0)
+            if shape.shape_type == GeoType.CAPSULE:
+                core = wp.vec3(0.0, 0.0, wp.clamp(witness[2], -shape.scale[1], shape.scale[1]))
+            core = wp.quat_rotate(relative_rotation, core) + relative_position
+            terrain_point = core + (lift - shape.scale[0]) * escape
         contact.contact_normal_a_to_b = wp.quat_rotate(rotation, escape)
         contact.contact_point_center = wp.quat_rotate(rotation, terrain_point - (0.5 * lift) * escape) + origin
         contact.contact_distance = -lift
@@ -277,11 +322,13 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
             ):
                 return False
 
-            # Footprint of the shape in heightfield-local XY.
+            # Bounds of the shape in heightfield-local space.
             lower = local_position
             upper = local_position
-            for axis in range(2):
-                world_axis = wp.quat_rotate(field_rotation, wp.vec3(1.0 - float(axis), float(axis), 0.0))
+            for axis in range(3):
+                local_axis = wp.vec3(0.0)
+                local_axis[axis] = 1.0
+                world_axis = wp.quat_rotate(field_rotation, local_axis)
                 shape_axis = wp.quat_rotate_inv(orientation, world_axis)
                 upper[axis] += wp.dot(support_func(shape, shape_axis, provider), shape_axis)
                 lower[axis] += wp.dot(support_func(shape, -shape_axis, provider), shape_axis)
@@ -309,26 +356,22 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
                 worst_mean, worst_up = _escape_margins(field, elevations, cells, mean)
                 if worst_mean > worst_up:
                     # A tilted push also moves the shape sideways, through terrain
-                    # outside its footprint. Estimate that travel from the owning
-                    # face, and keep the tilt only if it still beats +Z over every
-                    # cell the shape sweeps and the path stays on the grid. Along
-                    # +Z the footprint does not move, and every face has n.z > 0,
-                    # so the shape always leaves the terrain.
-                    lower_normal, upper_normal = _cell_normals(field, elevations, row, col)
-                    owner_normal = lower_normal
-                    if sub == 1:
-                        owner_normal = upper_normal
-                    owner_corner = wp.vec3(
-                        -field.hx + wp.float32(col) * dx,
-                        -field.hy + wp.float32(row) * dy,
-                        field.min_z
-                        + elevations[field.data_offset + row * field.ncol + col] * (field.max_z - field.min_z),
+                    # outside its footprint. Bound that travel over every face
+                    # under the shape, as the reported depths can come from any
+                    # of them, and keep the tilt only if it still beats
+                    # +Z over every cell the shape sweeps and the path stays on
+                    # the grid. Along +Z the footprint does not move, and every
+                    # face has n.z > 0, so the shape always leaves the terrain.
+                    travel = sweep_travel(
+                        field,
+                        elevations,
+                        cells,
+                        shape,
+                        local_position,
+                        wp.quat_inverse(field_rotation) * orientation,
+                        mean,
+                        provider,
                     )
-                    shape_normal = wp.quat_rotate_inv(orientation, wp.quat_rotate(field_rotation, owner_normal))
-                    deepest = local_position + wp.quat_rotate_inv(
-                        field_rotation, wp.quat_rotate(orientation, support_func(shape, -shape_normal, provider))
-                    )
-                    travel = wp.max(0.0, wp.dot(owner_corner - deepest, owner_normal)) / wp.dot(owner_normal, mean)
                     shift = travel * wp.vec3(mean[0], mean[1], 0.0)
                     swept_lower = wp.min(lower, lower + shift)
                     swept_upper = wp.max(upper, upper + shift)

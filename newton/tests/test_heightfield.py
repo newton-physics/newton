@@ -861,6 +861,47 @@ class TestHeightfield(unittest.TestCase):
                 self.assertAlmostEqual(float(distance[deepest]), -expected_lift, places=3)
                 np.testing.assert_allclose(normal[deepest], escape, atol=1.0e-5)
 
+    def test_heightfield_buried_escape_bounds_whole_sweep(self):
+        """Verify a neighboring face whose lift carries the shape off the grid also forces a +Z escape."""
+        # The face under the sphere alone would keep the tilted path on the grid.
+        data = np.tile(np.array((0.2, 0.0, 2.0, 4.0, 6.0), dtype=np.float32), (5, 1))
+        builder = newton.ModelBuilder()
+        builder.add_shape_heightfield(heightfield=Heightfield(data, 5, 5, hx=2.0, hy=1.0))
+        body = builder.add_body(xform=wp.transform((-0.85, 0.25, -1.35), wp.quat_identity()))
+        builder.add_shape_sphere(body=body, radius=0.3)
+        model = builder.finalize()
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                distance, normal, _point0 = self._get_contact_kinematics(
+                    model, model.state(), reduce_contacts=reduce_contacts
+                )
+                self.assertGreater(len(distance), 0)
+                np.testing.assert_allclose(normal, np.tile((0.0, 0.0, 1.0), (len(normal), 1)), atol=1.0e-6)
+
+    def test_heightfield_recovered_capsule_contact_acts_on_axis(self):
+        """Verify capsule recovery contacts act on the capsule axis."""
+        radius = 0.034
+        half_height = 0.1
+        slope = 40.0
+        x = 0.037
+        grid = np.linspace(-1.0, 1.0, 21, dtype=np.float32)
+        builder = newton.ModelBuilder()
+        builder.add_shape_heightfield(heightfield=Heightfield(np.tile(slope * grid, (21, 1)), 21, 21))
+        body = builder.add_body(xform=wp.transform((x, 0.012, slope * x - 1.1), wp.quat_identity()))
+        builder.add_shape_capsule(body=body, radius=radius, half_height=half_height)
+        model = builder.finalize()
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                pipeline = newton.CollisionPipeline(model, reduce_contacts=reduce_contacts)
+                contacts = pipeline.contacts()
+                pipeline.collide(model.state(), contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertGreater(count, 0)
+                # The capsule axis is its local Z; an anchor off it would spin the capsule.
+                point1 = contacts.rigid_contact_point1.numpy()[:count]
+                np.testing.assert_allclose(point1[:, :2], 0.0, atol=1.0e-5)
+                self.assertTrue(np.all(np.abs(point1[:, 2]) <= half_height + 1.0e-5))
+
     def test_heightfield_recovers_buried_tilted_box(self):
         """Recover a thin box buried parallel to a steep slope whose top rises above the surface over its center."""
         slope = 2.0
