@@ -1452,6 +1452,12 @@ def eval_rigid_tau(
     end = articulation_end[index]
     count = end - start
 
+    # The descendant-wrench accumulator of this articulation starts from zero; clearing it here
+    # (every accumulated body is the child of a joint of the same articulation) saves the
+    # caller a separate fill of the whole array.
+    for i in range(start, end):
+        body_ft_s[joint_child[i]] = wp.spatial_vector()
+
     # compute joint forces
     for offset in range(count):
         # for backwards traversal

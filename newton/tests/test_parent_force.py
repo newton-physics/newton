@@ -103,6 +103,41 @@ def test_parent_force_solver_observables(test, device, solver_fn):
     np.testing.assert_allclose(parent_f[3:6], [0, 0, 0], atol=1e-2)
 
 
+def test_featherstone_parent_outside_articulation(test, device):
+    """Verify the solver keeps clearing ``body_ft_s`` when a joint's parent is outside its articulation.
+
+    ``eval_rigid_tau`` clears the accumulator of the children of its own joints only. The base
+    body here is the parent of the articulation's joint but the child of none, so the wrench
+    accumulated into its entry would pile up from step to step unless the solver clears the
+    array itself. The check uses a third body that no kernel writes, because the solver reads
+    per-body data that is never written for such a base and its values are not reproducible.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81), up_axis=newton.Axis.Z)
+    base = builder.add_link()
+    builder.add_shape_box(base, hx=0.1, hy=0.1, hz=0.1)
+    link = builder.add_link()
+    builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+    spare = builder.add_link()
+    builder.add_shape_box(spare, hx=0.1, hy=0.1, hz=0.1)
+    joint = builder.add_joint_revolute(
+        base, link, child_xform=wp.transform(wp.vec3(0, 0, 1), wp.quat_identity()), axis=wp.vec3(0, 1, 0)
+    )
+    builder.add_articulation([joint])
+    model = builder.finalize(device=device)
+
+    solver = newton.solvers.SolverFeatherstone(model)
+    test.assertTrue(solver._body_ft_s_needs_clear)
+    tree_model = _setup_pendulum(device, joint_axis=wp.vec3(0, 1, 0), child_offset=wp.vec3(0, 0, 1))
+    test.assertFalse(newton.solvers.SolverFeatherstone(tree_model)._body_ft_s_needs_clear)
+
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    solver.step(state_0, state_1, None, None, 5e-3)
+    solver.body_ft_s.fill_(wp.spatial_vector(7.0))
+    solver.step(state_0, state_1, None, None, 5e-3)
+    np.testing.assert_array_equal(solver.body_ft_s.numpy()[spare], np.zeros(6))
+
+
 def test_parent_force_solver_observables_xpbd(test, device):
     """Write XPBD parent forces without allocating an extended State attribute."""
     model = _setup_pendulum(
@@ -294,6 +329,12 @@ for device in devices:
         test_parent_force_solver_observables,
         devices=[device],
         solver_fn=newton.solvers.SolverFeatherstone,
+    )
+    add_function_test(
+        TestParentForce,
+        "test_featherstone_parent_outside_articulation",
+        test_featherstone_parent_outside_articulation,
+        devices=[device],
     )
     add_function_test(
         TestParentForce,

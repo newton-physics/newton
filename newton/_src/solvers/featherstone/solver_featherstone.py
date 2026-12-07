@@ -67,6 +67,23 @@ def _group_view(array: wp.array, start: int, shape: tuple[int, int, int]) -> wp.
     return array[start : start + int(np.prod(shape))].reshape(shape)
 
 
+def _has_parent_outside_articulation(model: Model) -> bool:
+    """Whether a joint of an articulation has a parent body that is not the child of a joint of the same articulation."""
+    if not model.articulation_count:
+        return False
+    articulation_start = model.articulation_start.numpy()[: model.articulation_count]
+    articulation_end = model.articulation_end.numpy()[: model.articulation_count]
+    joint_parent = model.joint_parent.numpy()
+    joint_child = model.joint_child.numpy()
+    body_articulation = np.full(model.body_count, -1, dtype=np.int64)
+    joint_articulation = np.full(model.joint_count, -1, dtype=np.int64)
+    for articulation, (start, end) in enumerate(zip(articulation_start, articulation_end, strict=True)):
+        joint_articulation[start:end] = articulation
+        body_articulation[joint_child[start:end]] = articulation
+    articulated = (joint_articulation >= 0) & (joint_parent >= 0)
+    return bool(np.any(body_articulation[joint_parent[articulated]] != joint_articulation[articulated]))
+
+
 class SolverFeatherstone(SolverBase, CouplingInterface):
     """A semi-implicit integrator using symplectic Euler that operates
     on reduced (also called generalized) coordinates to simulate articulated rigid body dynamics
@@ -186,6 +203,11 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         super().__init__(model)
         warn_unsupported_friction_modes(model, "SolverFeatherstone")
         self._has_joint_mimics = has_supported_joint_mimics(model, "SolverFeatherstone")
+        # ``eval_rigid_tau`` clears the descendant-wrench accumulator of the children of its own
+        # joints. A joint whose parent body is not one of them (an articulation attached to a body
+        # outside it) accumulates into an entry the kernel does not clear: keep the per-step clear
+        # of the whole array for such models.
+        self._body_ft_s_needs_clear = _has_parent_outside_articulation(model)
         if self._has_joint_mimics:
             mimic_joints = model.joint_mimic_joint.numpy()
             articulations = model.joint_articulation.numpy()
@@ -855,8 +877,10 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     body_parent_f.zero_()
 
                 if model.articulation_count:
-                    # evaluate joint torques
-                    state_aug.body_ft_s.zero_()
+                    # evaluate joint torques (the kernel clears its ``body_ft_s`` accumulator itself,
+                    # unless a joint accumulates into a body outside its articulation)
+                    if self._body_ft_s_needs_clear:
+                        state_aug.body_ft_s.zero_()
                     wp.launch(
                         eval_rigid_tau,
                         dim=model.articulation_count,
