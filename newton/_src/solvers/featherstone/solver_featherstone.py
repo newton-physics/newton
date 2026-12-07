@@ -779,8 +779,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
 
                 # Evaluate solve-frame Featherstone scratch data. Only internal spatial quantities
                 # use ``body_solve_origin``; public state twists and wrenches keep their COM/world contract.
-                state_aug.body_f_s.zero_()
-
+                # ``body_f_s`` needs no clear: the pass writes the entry of every articulated body, and
+                # the entries of other bodies keep the zero they were allocated with.
                 wp.launch(
                     eval_rigid_id,
                     dim=model.articulation_count,
@@ -1081,8 +1081,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         self._mass_scratch_holder = state_aug
                         self._mass_scratch_armature = armature
 
-                    # solve for qdd
-                    state_aug.joint_qdd.zero_()
+                    # solve for qdd (the solve writes every DOF of every articulation; no clear needed)
                     solve_H = self._mass_scratch_holder.H
                     # the armature the factorization used; the solve adjoint
                     # deposits its gradient here
