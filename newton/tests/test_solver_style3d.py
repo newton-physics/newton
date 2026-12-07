@@ -215,6 +215,21 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
     history = solver._tet_volume_targets.numpy().copy()
     test.assertGreater(np.linalg.norm(history[0] - np.eye(3)), 1.0e-4)
     target_ptr = solver._tet_volume_targets.ptr
+
+    unsupported_contacts = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True).contacts()
+    with test.assertRaisesRegex(NotImplementedError, "does not support full-surface soft contacts"):
+        solver.step(state_in, state_out, model.control(), unsupported_contacts, 0.01)
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), history)
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    result_after_rejection = state_out.particle_q.numpy().copy()
+    velocity_after_rejection = state_out.particle_qd.numpy().copy()
+    solver._tet_volume_targets.assign(history)
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    np.testing.assert_allclose(state_out.particle_q.numpy(), result_after_rejection, atol=2.0e-6)
+    np.testing.assert_allclose(state_out.particle_qd.numpy(), velocity_after_rejection, atol=2.0e-6)
+
+    history = np.diag([1.5, 1.0, 2.0 / 3.0]).astype(np.float32)[None]
+    solver._tet_volume_targets.assign(history)
     solver.reset(state_in, flags=newton.StateFlags.BODY_Q)
     np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), history)
     mask = wp.zeros(model.world_count + 1, dtype=wp.bool, device=device)
@@ -228,6 +243,7 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
     np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
     model.particle_world.assign(original_worlds)
     mask.fill_(True)
+    solver._tet_volume_targets.assign(history)
     solver.reset(state_in, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)
     np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
     test.assertEqual(solver._tet_volume_targets.ptr, target_ptr)
@@ -417,7 +433,7 @@ def test_mesh_contact_off_diagonal_hessian(test, device):
 def test_usd_tet_matches_builder(test, device):
     """A USD volume and its builder equivalent produce the same Style3D step."""
     try:
-        import pxr.Usd  # noqa: F401
+        from pxr import Usd
     except ImportError:
         test.skipTest("USD is not installed")
 
@@ -426,7 +442,8 @@ def test_usd_tet_matches_builder(test, device):
     for builder in (usd_builder, direct_builder):
         newton.solvers.SolverStyle3D.register_custom_attributes(builder)
 
-    usd_builder.add_usd(str(Path(__file__).parent / "assets" / "tetmesh_with_material.usda"))
+    stage = Usd.Stage.Open(str(Path(__file__).parent / "assets" / "tetmesh_with_material.usda"))
+    usd_builder.add_usd(stage)
     direct_builder.add_soft_mesh(
         pos=wp.vec3(0.0),
         rot=wp.quat_identity(),
@@ -457,6 +474,16 @@ def test_usd_tet_matches_builder(test, device):
         outputs.append((state_out.particle_q.numpy(), state_out.particle_qd.numpy()))
     for actual, expected in zip(outputs[0], outputs[1], strict=True):
         np.testing.assert_allclose(actual, expected, atol=1.0e-4, rtol=1.0e-5)
+
+    negative_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+    newton.solvers.SolverStyle3D.register_custom_attributes(negative_builder)
+    stage.SetEditTarget(stage.GetSessionLayer())
+    stage.GetAttributeAtPath("/World/PhysicsMaterial.physics:poissonsRatio").Set(-0.2)
+    negative_builder.add_usd(stage)
+    negative_model = negative_builder.finalize(device=device)
+    test.assertLess(float(negative_model.tet_materials.numpy()[0, 1]), 0.0)
+    with test.assertRaisesRegex(ValueError, "material coefficients must be finite and nonnegative"):
+        newton.solvers.SolverStyle3D(negative_model)
 
 
 def test_config_constructor_options(test, device):

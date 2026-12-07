@@ -269,7 +269,10 @@ The example browser's Reset button recreates the example and its solver.
 The volume term uses the tetrahedron's material Lamé parameter ``lambda``
 directly. Rest tetrahedra must
 have positive orientation, and material coefficients must be finite and
-nonnegative. The tetrahedral damping coefficient is currently unused.
+nonnegative. Consequently, a USD material with a negative Poisson ratio is
+valid input to the shared deformable-volume importer but is rejected by
+Style3D because its converted ``lambda`` is negative. The tetrahedral damping
+coefficient is currently unused.
 
 USD-authored volumes use the existing deformable-volume importer and its
 standard tetrahedral model arrays; no additional material schema is introduced.
