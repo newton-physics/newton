@@ -60,6 +60,9 @@ DEFAULT_LIMIT_V3F = wp.vec3f(FLOAT32_MAX)
 DEFAULT_LIMIT_V4F = wp.vec4f(FLOAT32_MAX)
 DEFAULT_LIMIT_V7F = vec7f(FLOAT32_MAX)
 
+GIMBAL_RANK_LOSS_TOL = wp.constant(wp.float32(1.0e-7))
+"""Determinant below which a three-angle chart has lost float32 rank (gimbal lock)."""
+
 
 ###
 # Functions - Coordinate Correction
@@ -259,9 +262,16 @@ def select_gimbal_coords(j_q_j: wp.quatf, reference: wp.vec3f, third_axis_sign: 
         correct_rotational_coord(alternative[1], reference[1]),
         correct_rotational_coord(alternative[2], reference[2]),
     )
+    coords = principal
     if wp.length_sq(alternative - reference) < wp.length_sq(principal - reference):
-        return alternative
-    return principal
+        coords = alternative
+    # At gimbal lock the rotation fixes only a combination of the outer angles.
+    # Move along the chart's null direction to the member nearest the reference.
+    axes = gimbal_transported_axes(coords, third_axis_sign)
+    if wp.abs(wp.determinant(axes)) < GIMBAL_RANK_LOSS_TOL:
+        null = wp.vec3f(wp.sign(wp.dot(wp.vec3f(axes[:, 0]), wp.vec3f(axes[:, 2]))), 0.0, -1.0)
+        coords += null * (0.5 * wp.dot(reference - coords, null))
+    return coords
 
 
 @wp.func
@@ -289,7 +299,7 @@ def gimbal_reciprocal_axes(coords: wp.vec3f, third_axis_sign: wp.float32) -> wp.
     )
     c12 = wp.cross(a1, a2)
     det = wp.dot(a0, c12)
-    if wp.abs(det) < 1.0e-7:
+    if wp.abs(det) < GIMBAL_RANK_LOSS_TOL:
         # At float32 rank loss, use the minimum-norm rate split. Regular
         # charts retain their exact inverse, including near the singularity.
         sign = wp.sign(wp.dot(a0, a2))

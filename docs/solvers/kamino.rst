@@ -524,7 +524,10 @@ Set ``use_fk_solver=True`` to enable Kamino's optional forward kinematics
 solver, including for D6 joints in closed loops. To run FK, write the desired
 actuated joint coordinates and rates to ``state.joint_q`` and ``state.joint_qd``
 and call ``solver.reset(state, config=SolverKamino.ResetConfig.from_joints())``.
-Supply all enabled coordinates and rates for each actuated D6 joint.
+Supply all enabled coordinates and rates for each actuated D6 joint. A
+velocity-only reset keeps the body poses and uses ``state.joint_q`` to choose
+among the D6 angle sets that describe the same pose, so keep it consistent with
+``state.body_q``.
 Newton's :func:`newton.eval_fk` can also initialize articulated D6 body states.
 
 .. _kamino-rod-joints:

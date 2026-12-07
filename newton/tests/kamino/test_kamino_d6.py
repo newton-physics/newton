@@ -76,9 +76,13 @@ class TestKaminoD6(unittest.TestCase):
     def test_fk_general_d6_pose_and_twist(self):
         """Match Newton FK for driven D6 joints with different angular layouts."""
         builder = newton.ModelBuilder()
-        SolverKamino.register_custom_attributes(builder, fk_actuation_flags={0: 1, 1: 1})
+        SolverKamino.register_custom_attributes(builder, fk_actuation_flags={0: 1, 1: 1, 2: 1})
         cfg = builder.JointDofConfig
-        for angular_axes in (((1, 0, 0), (0, 1, 0)), ((1, 0, 0), (0, 0, 1), (0, 1, 0))):
+        for angular_axes in (
+            ((1, 0, 0), (0, 1, 0)),
+            ((1, 0, 0), (0, 0, 1), (0, 1, 0)),
+            ((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+        ):
             builder.begin_world()
             child = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
             joint = builder.add_joint_d6(
@@ -93,8 +97,12 @@ class TestKaminoD6(unittest.TestCase):
             builder.end_world()
         model = builder.finalize(device=self.device)
         # The second joint uses a left-handed chart outside its principal branch.
-        q = wp.array([0.13, 0.4, -0.3, -0.08, 0.2, 1.9, -0.4], dtype=wp.float32, device=self.device)
-        qd = wp.array([0.27, -0.43, 0.39, -0.2, 0.1, 0.6, -0.4], dtype=wp.float32, device=self.device)
+        # The third joint is at gimbal lock, where only the sum of its outer angles is
+        # determined by the pose, but the outer angles still set the angular velocity.
+        q = np.array([0.13, 0.4, -0.3, -0.08, 0.2, 1.9, -0.4, 0.05, 0.7, np.pi / 2, -0.7], dtype=np.float32)
+        qd = np.array([0.27, -0.43, 0.39, -0.2, 0.1, 0.6, -0.4, 0.1, 0.0, 1.0, 0.0], dtype=np.float32)
+        q = wp.array(q, dtype=wp.float32, device=self.device)
+        qd = wp.array(qd, dtype=wp.float32, device=self.device)
         expected = model.state()
         newton.eval_fk(model, q, qd, expected)
         for sparse in (False, True):
@@ -343,7 +351,7 @@ class TestKaminoD6(unittest.TestCase):
             parent,
             child,
             linear_axes=[builder.JointDofConfig(axis=axis) for axis in _LINEAR[1:]],
-            angular_axes=[builder.JointDofConfig(axis=axis) for axis in _ANGULAR[:2]],
+            angular_axes=[builder.JointDofConfig(axis=axis) for axis in _ANGULAR],
         )
         model = builder.finalize(device=self.device, skip_validation_joints=True)
         # The driven slider fixes y while the passive D6 closes the loop in x.

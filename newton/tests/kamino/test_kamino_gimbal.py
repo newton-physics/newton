@@ -375,6 +375,29 @@ class TestGimbal(NewtonTestCase):
                 )
                 np.testing.assert_allclose(selected.numpy(), expected, atol=1.0e-5)
 
+            # At gimbal lock only one combination of the outer angles is
+            # observable; the reference must fix the split between them.
+            for side in (1.0, -1.0):
+                with self.subTest(third_axis_sign=third_axis_sign, side=side):
+                    coords = np.array([[0.7, side * np.pi / 2.0, -0.4]], dtype=np.float32)
+                    selected = wp.empty(1, dtype=wp.vec3f, device="cpu")
+                    product = wp.empty(1, dtype=wp.mat33f, device="cpu")
+                    power = wp.empty(1, dtype=wp.vec2f, device="cpu")
+                    wp.launch(
+                        _evaluate_gimbal_chart,
+                        dim=1,
+                        inputs=[
+                            wp.array(coords, dtype=wp.vec3f, device="cpu"),
+                            wp.array(coords, dtype=wp.vec3f, device="cpu"),
+                            wp.array([[0.2, -0.4, 0.3]], dtype=wp.vec3f, device="cpu"),
+                            wp.array([[0.7, -0.6, 0.5]], dtype=wp.vec3f, device="cpu"),
+                            third_axis_sign,
+                        ],
+                        outputs=[selected, product, power],
+                        device="cpu",
+                    )
+                    np.testing.assert_allclose(selected.numpy(), coords, atol=1.0e-5)
+
     def test_reciprocal_basis_preserves_power(self):
         """Preserve dual-basis identity and generalized power away from singularity."""
         selected = wp.empty(1, dtype=wp.vec3f, device="cpu")
