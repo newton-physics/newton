@@ -322,6 +322,55 @@ class TestRedundantRowCheck(NewtonTestCase):
         problem.detect(shift, reuse=True)
         self.assertEqual(int(shift.pivot_rows.numpy()[0]), 0)
 
+    def test_09_scratch_of_the_caller(self):
+        """Check that the checks give the same result in wider scratch arrays of the caller, whatever their content."""
+        problem = self.problem
+        size = (problem.max_rows + 7) ** 2
+        factor = wp.full((3, size), np.nan, dtype=wp.float32, device=self.device)
+        block = wp.full((3, size), np.nan, dtype=wp.float32, device=self.device)
+        shift = RedundantRowShift(
+            3,
+            problem.max_rows,
+            threshold=1e-5,
+            check=True,
+            factor_scratch=factor,
+            block_scratch=block,
+            device=self.device,
+        )
+        self.assertIs(shift._factor, factor)
+        self.assertIs(shift._ordered_block, block)
+        problem.detect(shift)
+        np.testing.assert_array_equal(shift.shifted.numpy(), self.reference)
+        np.testing.assert_array_equal(shift._reference.numpy(), self.shift._reference.numpy())
+
+        # Check that keeping a redundant row still fails the check, and that the valid rows pass it again
+        flags = self.reference.copy()
+        flags[1, np.flatnonzero(flags[1])[0]] = 0
+        shift.shifted.assign(flags)
+        problem.detect(shift, reuse=True)
+        np.testing.assert_array_equal(shift.pivot_rows.numpy() > 0, [False, True, False])
+        np.testing.assert_array_equal(shift.shifted.numpy(), self.reference)
+        problem.detect(shift, reuse=True)
+        np.testing.assert_array_equal(shift.pivot_rows.numpy(), [0, 0, 0])
+
+        # Check that scratch arrays too small, of another batch size, or shared are rejected
+        rows = problem.max_rows
+        for name, factor_scratch, block_scratch in (
+            ("small", wp.zeros((3, rows * rows - 1), dtype=wp.float32, device=self.device), None),
+            ("batch", wp.zeros((2, rows * rows), dtype=wp.float32, device=self.device), None),
+            ("shared", factor, factor),
+        ):
+            with self.subTest(scratch=name), self.assertRaises(ValueError):
+                RedundantRowShift(
+                    3,
+                    rows,
+                    threshold=1e-5,
+                    check=True,
+                    factor_scratch=factor_scratch,
+                    block_scratch=block_scratch,
+                    device=self.device,
+                )
+
 
 if __name__ == "__main__":
     newton.utils.setup_console_logging()

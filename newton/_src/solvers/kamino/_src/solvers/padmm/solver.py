@@ -24,7 +24,7 @@ from ...core.size import SizeKamino
 from ...dynamics.dual import DualProblem
 from ...geometry.contacts import ContactsKamino
 from ...kinematics.limits import LimitsKamino
-from ...linalg import IterativeSolver, RedundantRowShift
+from ...linalg import IterativeSolver, LLTBlockedRCMSolver, LLTBlockedSolver, RedundantRowShift
 from ...utils.tile import get_block_dim, get_tile_size
 from ..common import check_uniform_redundancy_config, has_kinematic_loops
 from .kernels import (
@@ -369,12 +369,22 @@ class PADMMSolver:
             self._num_kinematic_cts = model.info.num_joint_kinematic_cts
             self._redundant_joints_update = self._config[0].redundant_kinematics_update
 
+            # Check the redundant rows in the buffers of the dense Delassus factorization, recomputed right after
+            factor_scratch = block_scratch = None
+            solver = None if problem.sparse else problem.delassus.solver
+            if isinstance(solver, (LLTBlockedSolver, LLTBlockedRCMSolver)):
+                factor_scratch = solver.L
+            if isinstance(solver, LLTBlockedRCMSolver):
+                block_scratch = solver.A_hat
+
             self._redundant_joints = RedundantRowShift(
                 num_worlds=self._size.num_worlds,
                 max_rows=self._size.max_of_num_kinematic_joint_cts,
                 threshold=self._config[0].redundant_kinematics_pivot_threshold,
                 check=self._redundant_joints_update == "checked",
                 sparse=problem.sparse,
+                factor_scratch=factor_scratch,
+                block_scratch=block_scratch,
                 device=self._device,
             )
 
