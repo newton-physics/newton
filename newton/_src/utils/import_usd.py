@@ -2742,6 +2742,7 @@ def parse_usd(
             joint_path: str,
             enabled: bool,
             custom_attrs: dict[str, Any],
+            collision_filter_parent: bool | None,
         ) -> None:
             try:
                 # A world-side weld anchor or relpose is in stage coordinates, which incoming_world_xform places.
@@ -2757,6 +2758,7 @@ def parse_usd(
                     enabled,
                     custom_attrs,
                     world_xform=incoming_world_xform,
+                    collision_filter_parent=collision_filter_parent,
                 )
             except ValueError:
                 warnings.warn(
@@ -2802,6 +2804,10 @@ def parse_usd(
                 body1_idx, site1_local_pos = body1_info
                 target0 = _get_first_target(joint_prim, "physics:body0")
                 target1 = _get_first_target(joint_prim, "physics:body1")
+                collision_attr = joint_prim.GetAttribute("physics:collisionEnabled")
+                filter_parent = (
+                    not joint_desc.collisionEnabled if collision_attr and collision_attr.HasAuthoredValue() else None
+                )
 
                 if is_connect:
                     # Use the authored localPose0 when target0 is a known body or the world
@@ -2823,6 +2829,7 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            filter_parent,
                         )
                     else:
                         _add_equality_constraint(
@@ -2867,6 +2874,7 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            filter_parent,
                         )
                     else:
                         _add_equality_constraint(
