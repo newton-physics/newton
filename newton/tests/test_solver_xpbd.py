@@ -537,6 +537,55 @@ def test_particle_deltas_are_cleared_by_apply(test, device):
     np.testing.assert_array_equal(particle_q[10], particle_q_start[10])
 
 
+def test_particle_deltas_recover_from_interrupted_step(test, device):
+    """Clear deltas left behind by a step that raised between a constraint kernel and the apply."""
+    builder = newton.ModelBuilder()
+    builder.add_cloth_grid(
+        pos=wp.vec3(0.0, 0.0, 1.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=6,
+        dim_y=6,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+        edge_ke=10.0,
+        add_springs=True,
+        spring_ke=1.0e3,
+        spring_kd=1.0,
+        particle_radius=0.06,
+    )
+    model = builder.finalize(device=device)
+    particle_q_start = model.particle_q.numpy() * np.array([1.2, 0.8, 1.0], dtype=np.float32)
+    dt = 1.0 / 600.0
+
+    def step(solver):
+        state_in = model.state()
+        state_out = model.state()
+        state_in.particle_q.assign(particle_q_start)
+        solver.step(state_in, state_out, control=None, contacts=None, dt=dt)
+        return state_out.particle_q.numpy()
+
+    reference_q = step(newton.solvers.SolverXPBD(model, iterations=3))
+
+    solver = newton.solvers.SolverXPBD(model, iterations=3)
+    launch = wp.launch
+
+    def fail_on_apply(*args, **kwargs):
+        if (kwargs["kernel"] if "kernel" in kwargs else args[0]) is xpbd_kernels.apply_particle_deltas_and_reset:
+            raise RuntimeError("interrupted")
+        return launch(*args, **kwargs)
+
+    with mock.patch.object(wp, "launch", side_effect=fail_on_apply):
+        with test.assertRaisesRegex(RuntimeError, "interrupted"):
+            step(solver)
+    test.assertTrue(np.any(solver._particle_deltas.numpy()))
+
+    particle_q = step(solver)
+    test.assertFalse(np.any(solver._particle_deltas.numpy()))
+    np.testing.assert_allclose(particle_q, reference_q, rtol=0.0, atol=1.0e-6)
+
+
 def test_elastic_bending_compliance_is_iteration_independent(test, device):
     """Verify converged bending constraints preserve finite compliance."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2846,6 +2895,14 @@ add_function_test(
     TestSolverXPBD,
     "test_particle_deltas_are_cleared_by_apply",
     test_particle_deltas_are_cleared_by_apply,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_particle_deltas_recover_from_interrupted_step",
+    test_particle_deltas_recover_from_interrupted_step,
     devices=devices,
     check_output=False,
 )

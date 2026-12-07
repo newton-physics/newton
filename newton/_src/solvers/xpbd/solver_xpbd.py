@@ -246,6 +246,9 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._particle_deltas = (
             wp.zeros(model.particle_count, dtype=wp.vec3, device=model.device) if model.particle_count else None
         )
+        # True while an iteration has accumulated deltas that are not applied yet. It stays set only if a
+        # step is interrupted there by an exception, in which case the next step clears the buffer.
+        self._particle_deltas_pending = False
 
         # helper variables to track constraint resolution vars
         self._particle_delta_counter = 0
@@ -615,6 +618,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 else:
                     # Already zero (see __init__): no allocation per step, no zero-fill per iteration.
                     particle_deltas = self._particle_deltas
+                    if self._particle_deltas_pending:
+                        # A previous step was interrupted between a constraint kernel and the apply.
+                        particle_deltas.zero_()
+                        self._particle_deltas_pending = False
 
                 self.integrate_particles(model, state_in, state_out, dt, control=control)
                 particle_inv_mass = self._particle_inv_mass_effective(requires_grad)
@@ -713,6 +720,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 particle_deltas = wp.zeros_like(particle_deltas)
                             else:
                                 particle_deltas.zero_()
+                        else:
+                            self._particle_deltas_pending = True
 
                         # particle-rigid body contacts (besides ground plane)
                         if model.shape_count and contacts is not None:
@@ -850,6 +859,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         particle_q, particle_qd = self._apply_particle_deltas(
                             model, state_in, state_out, particle_deltas, dt
                         )
+                        self._particle_deltas_pending = False
 
                     # handle rigid bodies
                     # ----------------------------
