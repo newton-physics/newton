@@ -202,10 +202,11 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         super().__init__(model)
         warn_unsupported_friction_modes(model, "SolverFeatherstone")
         self._has_joint_mimics = has_supported_joint_mimics(model, "SolverFeatherstone")
-        # ``eval_rigid_tau`` clears the descendant-wrench accumulator of the children of its own
+        # ``eval_rigid_tau`` can clear the descendant-wrench accumulator of the children of its own
         # joints. A joint whose parent body is not one of them (an articulation attached to a body
-        # outside it) accumulates into an entry the kernel does not clear: keep the per-step clear
-        # of the whole array for such models.
+        # outside it) accumulates into an entry that this articulation does not clear, and that
+        # another articulation's thread could clear after the accumulation: for such models the
+        # solver keeps the per-step clear of the whole array and the kernel clears nothing.
         self._body_ft_s_needs_clear = _has_parent_outside_articulation(model)
         if self._has_joint_mimics:
             mimic_joints = model.joint_mimic_joint.numpy()
@@ -856,7 +857,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
 
                 if model.articulation_count:
                     # evaluate joint torques (the kernel clears its ``body_ft_s`` accumulator itself,
-                    # unless a joint accumulates into a body outside its articulation)
+                    # unless a joint accumulates into a body outside its articulation: the array is
+                    # then zeroed here and the kernel leaves it alone)
                     if self._body_ft_s_needs_clear:
                         state_aug.body_ft_s.zero_()
                     wp.launch(
@@ -892,6 +894,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             state_aug.body_solve_origin,
                             state_aug.body_f_s,
                             body_f,
+                            0 if self._body_ft_s_needs_clear else 1,  # clear_body_ft_s
                         ],
                         outputs=[
                             state_aug.body_ft_s,

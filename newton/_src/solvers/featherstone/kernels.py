@@ -1477,6 +1477,7 @@ def eval_rigid_tau(
     body_solve_origin: wp.array[wp.vec3],
     body_fb_s: wp.array[wp.spatial_vector],
     body_f_ext: wp.array[wp.spatial_vector],
+    clear_body_ft_s: int,  # 0 when the caller has zeroed body_ft_s itself
     # outputs
     body_ft_s: wp.array[wp.spatial_vector],
     tau: wp.array[float],
@@ -1492,11 +1493,14 @@ def eval_rigid_tau(
     end = articulation_end[index]
     count = end - start
 
-    # The descendant-wrench accumulator of this articulation starts from zero; clearing it here
-    # (every accumulated body is the child of a joint of the same articulation) saves the
-    # caller a separate fill of the whole array.
-    for i in range(start, end):
-        body_ft_s[joint_child[i]] = wp.spatial_vector()
+    # The descendant-wrench accumulator of this articulation starts from zero. Clearing it here
+    # saves the caller a separate fill of the whole array, and is valid when every accumulated
+    # body is the child of a joint of the same articulation. When a joint's parent body belongs
+    # to another articulation, that articulation's thread could clear the entry after this one
+    # has accumulated into it: the caller then zeroes the array before the launch and passes 0.
+    if clear_body_ft_s != 0:
+        for i in range(start, end):
+            body_ft_s[joint_child[i]] = wp.spatial_vector()
 
     # compute joint forces
     for offset in range(count):
