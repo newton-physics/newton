@@ -222,10 +222,10 @@ The ``basic_shapes``, ``basic_dzhanibekov``, ``balance_bird``,
 .. code-block:: console
 
    uv run --extra examples -m newton.examples basic_shapes --solver style3d
-   uv run -m newton.examples basic_dzhanibekov --solver style3d
-   uv run -m newton.examples balance_bird --solver style3d
-   uv run -m newton.examples domino_spiral --solver style3d
-   uv run -m newton.examples pyramid --solver style3d
+   uv run --extra examples -m newton.examples basic_dzhanibekov --solver style3d
+   uv run --extra examples -m newton.examples balance_bird --solver style3d
+   uv run --extra examples -m newton.examples domino_spiral --solver style3d
+   uv run --extra examples -m newton.examples pyramid --solver style3d
 
 The coupled ``balls_dropped_into_bag`` example drops five rigid balls
 into an open cloth bag suspended by two fixed handles at 60 FPS with two
@@ -233,7 +233,7 @@ substeps per frame:
 
 .. code-block:: console
 
-   uv run -m newton.examples balls_dropped_into_bag
+   uv run --extra examples -m newton.examples balls_dropped_into_bag
 
 Tetrahedral elasticity
 ---------------------

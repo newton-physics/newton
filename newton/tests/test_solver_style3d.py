@@ -324,7 +324,7 @@ def test_mesh_contact_off_diagonal_hessian(test, device):
     a, b = edges[edge_id, 2:]
     opposite = max(edges[edge_id, :2])
     face_edge_id = next(i for i, edge in enumerate(edges) if set(edge[2:]) == set(face[:2]))
-    positions = model.particle_q.numpy()
+    positions = model.particle_q.numpy().copy()
     positions[face] = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
     collision.radius = 0.02
     collision.stiff_vf = collision.stiff_ee = collision.stiff_ef = 1.0
@@ -392,6 +392,25 @@ def test_mesh_contact_off_diagonal_hessian(test, device):
                 np.testing.assert_allclose(collision.contact_hessian_diags.numpy(), expected_diag, atol=2e-6)
                 np.testing.assert_allclose(product.numpy(), expected, atol=2e-6)
             candidates.zero_()
+
+    # Translating every vertex equally preserves the gaps of all detected VF contacts.
+    collision.stiff_ee = collision.stiff_ef = 0.0
+    collision.enable_contact_off_diagonal = True
+    positions = model.particle_q.numpy().copy()
+    positions[a] = positions[face].mean(axis=0) + (0.0, 0.0, 0.005)
+    q = wp.array(positions, dtype=wp.vec3, device=device)
+    dt = 1.0 / 60.0
+    collision.frame_begin(q, wp.zeros_like(q), dt)
+    candidates = collision.broad_phase_vf.numpy()[:, a]
+    test.assertIn(0, candidates[1 : 1 + candidates[0]])
+    forces.zero_()
+    collision.accumulate_contact_force(
+        dt, 0, None, state.body_q, state.body_q, q, forces, q, stiffness, include_body_contacts=False
+    )
+    test.assertGreater(collision.contact_hessian_diags.numpy()[a, 2, 2], 0.0)
+    x.fill_(wp.vec3(0.0, 0.0, 1.0))
+    collision.hessian_multiply(x, product)
+    np.testing.assert_allclose(product.numpy(), 0.0, atol=2e-6)
 
 
 def test_usd_tet_matches_builder(test, device):
