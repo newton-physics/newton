@@ -18,7 +18,9 @@ import warp as wp
 
 from ..sim import Model, State
 from ..sim.tendon import TendonGuideFlags, TendonGuideType
+from .solver import SolverBase
 from .tendon_kernels import (
+    export_tendon_segment_observables,
     load_tendon_history,
     mark_tendon_initialized,
     mark_tendon_rebaseline_worlds,
@@ -194,6 +196,38 @@ _TENDON_FIXED_MODEL_FIELDS = (
 
 class TendonStateMixin:
     """Shared routing workspace; persistent material history belongs to State."""
+
+    _TENDON_OBSERVABLES = frozenset(
+        {
+            SolverBase.ObservableKind.TENDON_SEGMENT_TENSION,
+            SolverBase.ObservableKind.TENDON_SEGMENT_LENGTH,
+            SolverBase.ObservableKind.TENDON_SEGMENT_ELONGATION,
+            SolverBase.ObservableKind.TENDON_SEGMENT_ACTIVE,
+        }
+    )
+
+    def _export_tendon_observables(self, obs: SolverBase.Observables | None) -> None:
+        if obs is None or not self.model.tendon_segment_count or self._TENDON_OBSERVABLES.isdisjoint(obs.kinds):
+            return
+        wp.launch(
+            export_tendon_segment_observables,
+            dim=self.model.tendon_segment_count,
+            inputs=[
+                self.tendon_segment_active,
+                self.tendon_segment_attachment_l,
+                self.tendon_segment_attachment_r,
+                self.tendon_segment_rest_length,
+                self.tendon_segment_material_tension,
+                self.tendon_segment_damping_tension,
+            ],
+            outputs=[
+                obs.tendon_segment_tension,
+                obs.tendon_segment_length,
+                obs.tendon_segment_elongation,
+                obs.tendon_segment_active,
+            ],
+            device=self.model.device,
+        )
 
     def _load_tendon_history(self, state: State) -> None:
         """Restore the input trajectory before updating its route or material."""

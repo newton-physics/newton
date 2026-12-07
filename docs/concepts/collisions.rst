@@ -726,6 +726,11 @@ Filter pairs are automatically populated in several cases:
   joints with two explicit bodies, ``physics:collisionEnabled`` controls this filter with
   inverse polarity; joints to world do not create a body-pair filter. Also applies to
   max-coordinate jointed bodies.
+- **Builder joints to the world**: A joint with ``parent=-1`` and ``collision_filter_parent=True``
+  filters its child's shapes against static shapes (``body=-1``). Both shapes must have shape
+  collision and parent filtering enabled. Their worlds must match unless either shape is global
+  (world ``-1``). For joints to the world, :class:`~newton.ModelBuilder` enables this filter by default
+  for fixed joints only. The same rule applies when copying a builder into a scene.
 - **Disabled self-collision**: All shape pairs within an articulation when ``enable_self_collisions=False``
 - **USD filtered pairs**: Pairs defined by ``physics:filteredPairs`` relationships in USD files
 - **USD collision disabled**: Shapes with ``physics:collisionEnabled=false`` (filtered against all other shapes)

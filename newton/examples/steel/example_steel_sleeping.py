@@ -134,9 +134,9 @@ class Example:
 
         scene, self.body_tower, self.block = build_scene()
         builder = newton.ModelBuilder()
+        builder.add_ground_plane()
         # Replicate once so the bodies belong to world 0 rather than the global world.
         builder.replicate(scene, 1)
-        builder.add_ground_plane()
         self.model = builder.finalize()
 
         self.solver = SolverSteel(
