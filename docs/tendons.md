@@ -165,7 +165,7 @@ constraints, relaxation may need adjustment for strongly coupled routes.
 
 ### Observing a tendon
 
-XPBD and VBD report each free segment's transmitted axial tension in newtons at the end of the requested step. Friction can make the actuator-side and link-side tensions different. For example, to read the link-side tension of a fixed route whose last guide is attached to the link:
+XPBD and VBD report each free segment's transmitted axial tension in newtons at the end of the requested step. Friction can make the actuator-side and link-side tensions different. In XPBD, a hard (zero-compliance) segment with zero effective mass along its direction, such as one between two fixed guides or with both guides on the same body, cannot resolve a reaction and reports 0 N even when the cable around it is loaded; read the load from a neighbouring segment with a movable endpoint. For example, to read the link-side tension of a fixed route whose last guide is attached to the link:
 
 ```python
 k = solver.ObservableKind

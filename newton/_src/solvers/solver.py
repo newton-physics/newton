@@ -461,7 +461,7 @@ class SolverBase:
         tendon_segment_tension: wp.array[wp.float32] | None = field(  # noqa: RUF009
             dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
         )
-        """Total transmitted axial tension [N], including damping; zero under compression. Shape ``(tendon_segment_count,)``."""
+        """Total transmitted axial tension [N], including damping; zero under compression. In XPBD, also zero for a hard segment with zero effective mass, which cannot resolve a reaction (see the tendon guide). Shape ``(tendon_segment_count,)``."""
 
         tendon_segment_length: wp.array[wp.float32] | None = field(  # noqa: RUF009
             dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
