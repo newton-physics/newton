@@ -468,6 +468,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         integrate_with_external_rigid_solver: bool = False,
         # Particle parameters
         particle_enable_self_contact: bool = False,
+        particle_self_contact_hessian_scaling: bool = False,
         particle_self_contact_radius: float | None = None,
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
@@ -545,6 +546,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
                 trajectory reference is refreshed only when detection runs.
+            particle_self_contact_hessian_scaling: Whether to enlarge the soft self-contact Hessian
+                blocks of vertices that share a contact and a color. VBD solves all vertices of one
+                color at the same time, each with its own contact block, and neglects the contact
+                coupling between them. When one contact has several vertices in the same color, they
+                can overshoot together; resting stacks then drift sideways and show large contact
+                force spikes. With ``True`` each such vertex uses a block that bounds the coupled
+                contact curvature of the simultaneous step. Contact forces are unchanged. The larger
+                blocks make each iteration more conservative, so a scene can need more ``iterations``
+                to reach the same contact force balance, and the scaling also enlarges the contact
+                damping term, which can increase jitter when ``Model.soft_contact_kd / dt`` is larger
+                than ``Model.soft_contact_ke``. Rigid-soft contacts are not affected.
             particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
                 ``particle_self_contact_gap`` instead. When set, the legacy interpretation applies
                 exactly: radius = interaction distance and ``particle_self_contact_margin`` = detection
@@ -1040,6 +1052,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.iterations = iterations
         self.friction_epsilon = friction_epsilon
         self.soft_contact_damping_bidirectional = bool(soft_contact_damping_bidirectional)
+        self.particle_self_contact_hessian_scaling = bool(particle_self_contact_hessian_scaling)
         self.rigid_contact_damping_bidirectional = bool(rigid_contact_damping_bidirectional)
         self.rigid_soft_contact_use_log_barrier = bool(rigid_soft_contact_use_log_barrier)
 
@@ -4362,6 +4375,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.friction_epsilon,
                         self.soft_contact_damping_bidirectional,
                         self._self_contact_edge_edge_parallel_epsilon,
+                        self.particle_self_contact_hessian_scaling,
+                        self.model.particle_flags,
+                        self.model.particle_mass,
                     ],
                     outputs=[self.particle_forces, self.particle_hessians],
                     device=self.device,

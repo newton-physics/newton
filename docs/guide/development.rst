@@ -907,6 +907,34 @@ GPU access during the measurement interval. The remaining samples do not affect 
 fails instead of publishing metrics if its final simulation state is invalid, has non-normalized body rotations,
 or exceeds the workload's body-speed bounds.
 
+.. _soft-contact-fidelity-benchmark:
+
+Soft contact fidelity benchmark
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``simulation.bench_soft_contact_fidelity.SoftContactFidelity`` tracks the quality of a soft contact solution
+instead of its run time. Free cloth sheets or tetrahedral pads settle on a ground plane with
+:class:`~newton.solvers.SolverVBD` self-contact and then rest. The exact rest state does not move and the ground
+carries the weight of the stack, so the benchmark reports the distance from that state, averaged over the last
+1.5 seconds of a 5 second run:
+
+* lateral drift: the largest horizontal displacement of a layer's center from its start position, in ``mm``;
+* rest jitter: the RMS distance of each vertex from the midpoint of its positions one frame earlier and one frame
+  later, in ``um``; a steady slide gives zero;
+* rest speed: the RMS particle speed, in ``mm/s``;
+* ground reaction error: the relative difference between the sum of the particle-ground penalty forces at the end
+  of a frame and the weight of the stack, in ``%``; and
+* smallest layer gap: the smallest vertical distance between two neighboring layers, in ``mm``; a negative value
+  means that one layer passed through another.
+
+The parameters are the scene, ``particle_self_contact_hessian_scaling``, and the VBD iteration count, so the
+series of one scene also shows how each solver setting responds to a larger iteration budget. The benchmark runs
+on a CUDA device and is not part of the pull-request gate. One configuration can be run directly:
+
+.. code-block:: console
+
+    python asv/benchmarks/simulation/bench_soft_contact_fidelity.py --scene cloth_stack_5 --hessian-scaling 1 --iterations 40
+
 Benchmarks can also be run against a range of commits using the ``commit1..commit2`` syntax.
 This is useful for comparing performance across several recent changes:
 

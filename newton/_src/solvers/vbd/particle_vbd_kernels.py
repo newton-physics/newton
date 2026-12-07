@@ -788,6 +788,40 @@ def damp_collision(
 
 
 @wp.func
+def same_color_contact_hessian_scales(weights: wp.vec4, same_color: wp.vec4):
+    """Factors that turn the contact Hessian blocks ``w_i^2 B`` into ``|w_i| S B``.
+
+    A self-contact couples its four vertices through ``H_ij = w_i w_j B``, with the
+    signed closest-point weights ``w_i`` and the positive semidefinite pair matrix
+    ``B``. VBD solves every vertex of one color at the same time, each with its own
+    block ``w_i^2 B``. When a contact has more than one vertex in that color, these
+    blocks underestimate the curvature of the simultaneous step and the vertices
+    overshoot. With ``S`` the sum of ``|w_j|`` over the contact vertices solved in the
+    current color, Cauchy-Schwarz gives
+    ``||sum_j w_j d_j||_B^2 <= S sum_j |w_j| ||d_j||_B^2`` for their displacements
+    ``d_j``, so the blocks ``|w_i| S B`` bound the coupled contact curvature.
+
+    Args:
+        weights: Signed closest-point weights of the four contact vertices.
+        same_color: One for each contact vertex that the current color solves, zero
+            otherwise. All zeros leaves every block unchanged.
+
+    Returns:
+        Per-vertex factors ``S / |w_i|`` for the vertices marked in ``same_color``
+        and one for the others.
+    """
+    weight_sum = float(0.0)
+    for j in range(4):
+        weight_sum += same_color[j] * wp.abs(weights[j])
+    scales = wp.vec4(1.0)
+    for j in range(4):
+        w = wp.abs(weights[j])
+        if same_color[j] > 0.0 and w > 1.0e-12:
+            scales[j] = weight_sum / w
+    return scales
+
+
+@wp.func
 def evaluate_edge_edge_contact_2_vertices(
     e1: int,
     e2: int,
@@ -802,6 +836,7 @@ def evaluate_edge_edge_contact_2_vertices(
     dt: float,
     edge_edge_parallel_epsilon: float,
     contact_damping_bidirectional: bool,
+    same_color: wp.vec4 = wp.vec4(0.0),  # noqa: B008  # Warp bakes @wp.func defaults at compile time
 ):
     r"""
     Returns the edge-edge contact force and hessian, including the friction force.
@@ -815,6 +850,8 @@ def evaluate_edge_edge_contact_2_vertices(
         collision_radius
         collision_stiffness
         dt
+        same_color: Marks the vertices (e1 v0, e1 v1, e2 v0, e2 v1) whose Hessian blocks
+            are scaled by :func:`same_color_contact_hessian_scales`; zeros disable it.
     """
     e1_v1 = edge_indices[e1, 2]
     e1_v2 = edge_indices[e1, 3]
@@ -913,6 +950,10 @@ def evaluate_edge_edge_contact_2_vertices(
         collision_force_1 += damping_force + bs[1] * friction_force
         collision_hessian_1 += damping_hessian + bs[1] * bs[1] * friction_hessian
 
+        hessian_scales = same_color_contact_hessian_scales(bs, same_color)
+        collision_hessian_0 = hessian_scales[0] * collision_hessian_0
+        collision_hessian_1 = hessian_scales[1] * collision_hessian_1
+
         return True, collision_force_0, collision_force_1, collision_hessian_0, collision_hessian_1
     else:
         collision_force = wp.vec3(0.0, 0.0, 0.0)
@@ -935,7 +976,13 @@ def evaluate_vertex_triangle_collision_force_hessian_4_vertices(
     friction_epsilon: float,
     dt: float,
     contact_damping_bidirectional: bool,
+    same_color: wp.vec4 = wp.vec4(0.0),  # noqa: B008  # Warp bakes @wp.func defaults at compile time
 ):
+    """Return the vertex-triangle contact force and Hessian of all four vertices.
+
+    ``same_color`` marks the vertices (triangle a, b, c, then the vertex) whose Hessian
+    blocks are scaled by :func:`same_color_contact_hessian_scales`; zeros disable it.
+    """
     a = pos[tri_indices[tri, 0]]
     b = pos[tri_indices[tri, 1]]
     c = pos[tri_indices[tri, 2]]
@@ -1031,6 +1078,12 @@ def evaluate_vertex_triangle_collision_force_hessian_4_vertices(
         )
         collision_force_3 += damping_force + bs[3] * friction_force
         collision_hessian_3 += damping_hessian + bs[3] * bs[3] * friction_hessian
+
+        hessian_scales = same_color_contact_hessian_scales(bs, same_color)
+        collision_hessian_0 = hessian_scales[0] * collision_hessian_0
+        collision_hessian_1 = hessian_scales[1] * collision_hessian_1
+        collision_hessian_2 = hessian_scales[2] * collision_hessian_2
+        collision_hessian_3 = hessian_scales[3] * collision_hessian_3
         return (
             True,
             collision_force_0,
@@ -1125,6 +1178,22 @@ def vbd_particle_is_fixed(flags: wp.int32, mass: float) -> bool:
     return (flags & ParticleFlags.ACTIVE) == 0 or mass == 0.0 or (flags & ParticleFlags.KINEMATIC) != 0
 
 
+@wp.func
+def vbd_particle_moves_in_color(
+    particle: int,
+    color: int,
+    particle_colors: wp.array[int],
+    particle_flags: wp.array[wp.int32],
+    particle_mass: wp.array[float],
+) -> float:
+    """Return one when ``color`` solves a displacement for ``particle``, zero otherwise."""
+    if particle_colors[particle] != color:
+        return 0.0
+    if vbd_particle_is_fixed(particle_flags[particle], particle_mass[particle]):
+        return 0.0
+    return 1.0
+
+
 @wp.kernel
 def vbd_apply_particle_kinematic_targets(
     particle_flags: wp.array[wp.int32],
@@ -1193,10 +1262,20 @@ def accumulate_self_contact_force_and_hessian(
     friction_epsilon: float,
     contact_damping_bidirectional: bool,
     edge_edge_parallel_epsilon: float,
+    hessian_scaling: bool,
+    particle_flags: wp.array[wp.int32],
+    particle_mass: wp.array[float],
     # outputs: particle force and hessian
     particle_forces: wp.array[wp.vec3],
     particle_hessians: wp.array[wp.mat33],
 ):
+    """Accumulate the soft self-contact force and Hessian of the vertices in ``current_color``.
+
+    A contact vertex with the signed closest-point weight ``w`` receives the Hessian
+    block ``w^2 B``. With ``hessian_scaling``, a vertex that moves in the current color
+    receives ``|w| S B`` instead, see :func:`same_color_contact_hessian_scales`. The
+    forces are the same in both cases.
+    """
     t_id = wp.tid()
     primitive_id = t_id // NUM_THREADS_PER_COLLISION_PRIMITIVE
     t_id_current_primitive = t_id % NUM_THREADS_PER_COLLISION_PRIMITIVE
@@ -1218,6 +1297,22 @@ def accumulate_self_contact_force_and_hessian(
                 c_e1_v1 = particle_colors[e1_v1]
                 c_e1_v2 = particle_colors[e1_v2]
                 if c_e1_v1 == current_color or c_e1_v2 == current_color:
+                    same_color = wp.vec4(0.0)
+                    if hessian_scaling:
+                        same_color = wp.vec4(
+                            vbd_particle_moves_in_color(
+                                e1_v1, current_color, particle_colors, particle_flags, particle_mass
+                            ),
+                            vbd_particle_moves_in_color(
+                                e1_v2, current_color, particle_colors, particle_flags, particle_mass
+                            ),
+                            vbd_particle_moves_in_color(
+                                edge_indices[e2_idx, 2], current_color, particle_colors, particle_flags, particle_mass
+                            ),
+                            vbd_particle_moves_in_color(
+                                edge_indices[e2_idx, 3], current_color, particle_colors, particle_flags, particle_mass
+                            ),
+                        )
                     has_contact, collision_force_0, collision_force_1, collision_hessian_0, collision_hessian_1 = (
                         evaluate_edge_edge_contact_2_vertices(
                             e1_idx,
@@ -1233,6 +1328,7 @@ def accumulate_self_contact_force_and_hessian(
                             dt,
                             edge_edge_parallel_epsilon,
                             contact_damping_bidirectional,
+                            same_color,
                         )
                     )
 
@@ -1273,6 +1369,22 @@ def accumulate_self_contact_force_and_hessian(
                     or c_tri_b == current_color
                     or c_tri_c == current_color
                 ):
+                    same_color = wp.vec4(0.0)
+                    if hessian_scaling:
+                        same_color = wp.vec4(
+                            vbd_particle_moves_in_color(
+                                tri_a, current_color, particle_colors, particle_flags, particle_mass
+                            ),
+                            vbd_particle_moves_in_color(
+                                tri_b, current_color, particle_colors, particle_flags, particle_mass
+                            ),
+                            vbd_particle_moves_in_color(
+                                tri_c, current_color, particle_colors, particle_flags, particle_mass
+                            ),
+                            vbd_particle_moves_in_color(
+                                particle_idx, current_color, particle_colors, particle_flags, particle_mass
+                            ),
+                        )
                     (
                         has_contact,
                         collision_force_0,
@@ -1296,6 +1408,7 @@ def accumulate_self_contact_force_and_hessian(
                         friction_epsilon,
                         dt,
                         contact_damping_bidirectional,
+                        same_color,
                     )
 
                     if has_contact:

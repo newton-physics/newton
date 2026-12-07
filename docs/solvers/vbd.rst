@@ -705,6 +705,29 @@ Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. By defau
 while it opens. ``soft_contact_damping_bidirectional=False`` keeps
 closing-only damping, which leaves a separating pair undamped.
 
+A contact couples its four vertices: with the signed closest-point weights
+:math:`w_i` and the pair matrix :math:`\mathbf{B}` (normal stiffness, damping
+and friction terms), the contact Hessian has the blocks :math:`w_i w_j
+\mathbf{B}`. The block solve of a vertex uses only its own block :math:`w_i^2
+\mathbf{B}`. This is exact when one vertex of the contact moves at a time, but
+all vertices of one color move at the same time, and the graph coloring only
+separates vertices that share an element, not vertices that share a contact.
+When a contact has several vertices in the current color, their blocks
+underestimate the curvature of the simultaneous step and the vertices can
+overshoot together. ``particle_self_contact_hessian_scaling=True`` replaces
+the block of each such vertex with :math:`|w_i|\,S\,\mathbf{B}`, where
+:math:`S = \sum_j |w_j|` runs over the contact vertices that move in the
+current color. By the Cauchy-Schwarz inequality,
+:math:`\lVert\sum_j w_j \mathbf{d}_j\rVert_{\mathbf{B}}^2 \le S \sum_j |w_j|\,
+\lVert\mathbf{d}_j\rVert_{\mathbf{B}}^2` for their displacements
+:math:`\mathbf{d}_j`, so the scaled blocks bound the coupled contact curvature.
+The forces do not change, so the converged solution is the same; a contact
+with one vertex in the current color keeps its block. The larger blocks
+make each iteration more conservative: resting stacks stop drifting and
+jittering, but the contact forces need more iterations to reach the force
+balance of the step (see the :ref:`soft contact fidelity benchmark
+<soft-contact-fidelity-benchmark>`).
+
 *Rigid-soft contact* acts between a soft contact point and one shape of a
 rigid or static body. The point is a particle, or, with full-surface mesh
 contact (``enable_rigid_soft_full_surface_contact``), a barycentric point on a
