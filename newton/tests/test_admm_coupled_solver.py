@@ -1825,8 +1825,12 @@ class TestAdmmIterationInputs(unittest.TestCase):
     def test_inputs_prepared_once_per_step(self):
         """Iterations after the first reuse the entry inputs and give the result of preparing them again."""
         n_steps = 4
-        body_q, body_qd, filter_calls = self._run(reuse_inputs=True, n_steps=n_steps)
-        body_q_ref, body_qd_ref, filter_calls_ref = self._run(reuse_inputs=False, n_steps=n_steps)
+        # The two runs are compared exactly, so they run on the CPU device: on CUDA, SolverXPBD adds the
+        # contact deltas of a body with atomics, whose order (and so the last bits) can differ between runs.
+        # What is tested, the preparation of the entry inputs, is host code and does not depend on the device.
+        with wp.ScopedDevice("cpu"):
+            body_q, body_qd, filter_calls = self._run(reuse_inputs=True, n_steps=n_steps)
+            body_q_ref, body_qd_ref, filter_calls_ref = self._run(reuse_inputs=False, n_steps=n_steps)
 
         self.assertEqual(len(filter_calls), 2 * n_steps)
         self.assertEqual(len(filter_calls_ref), 2 * 3 * n_steps)
