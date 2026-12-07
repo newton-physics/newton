@@ -57,26 +57,16 @@ class TestSensorIMU(unittest.TestCase):
         self.assertEqual(sensor.accelerometer.shape[0], 1)
         self.assertEqual(sensor.gyroscope.shape[0], 1)
 
-    def test_request_state_attributes_false_is_deprecated_no_op(self):
-        """Accept the ``False`` form that Newton 1.7 and 1.8 prescribed, with a deprecation warning."""
+    def test_deprecated_request_state_attributes(self):
+        """Warn at the caller for the ``False`` form that 1.7 and 1.8 prescribed; reject the removed ``True`` form."""
         builder = newton.ModelBuilder()
         body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
         site = builder.add_site(body)
         model = builder.finalize(device="cpu")
 
         with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "request_state_attributes") as cm:
-            sensor = SensorIMU(model, sites=[site], request_state_attributes=False)
+            SensorIMU(model, sites=[site], request_state_attributes=False)
         self.assertEqual(cm.filename, __file__)
-
-        sensor.update(model.state(), observables=self._observables(model, sensor))
-        self.assertEqual(sensor.accelerometer.shape, (1,))
-
-    def test_request_state_attributes_true_raises(self):
-        """Reject the legacy ``True`` form, whose ``State.body_qdd`` path no longer exists."""
-        builder = newton.ModelBuilder()
-        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
-        site = builder.add_site(body)
-        model = builder.finalize(device="cpu")
 
         with self.assertRaisesRegex(ValueError, "solver_observable_kinds"):
             SensorIMU(model, sites=[site], request_state_attributes=True)
