@@ -297,8 +297,9 @@ class SolverStyle3D(SolverBase):
         self._set_module_options(
             {
                 "deterministic": effective_deterministic,
-                # The narrow-phase candidate loops need an explicit bound for graph replay.
-                "deterministic_max_records": 95
+                # Untangling emits three face updates per candidate and two final
+                # edge updates per output array; buffer row zero stores the count.
+                "deterministic_max_records": 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
                 if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
                 else 0,
             },

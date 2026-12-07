@@ -175,14 +175,15 @@ def _build_style3d_contact_scene(device):
     return builder.finalize(device=device)
 
 
-def _assert_style3d_deterministic_options():
+def _assert_style3d_deterministic_options(solver):
     style_options = wp.get_module_options(module=style3d_kernels)
     collision_options = wp.get_module_options(module=style3d_collision_kernels)
     if style_options["deterministic"] != DETERMINISTIC_MODE:
         raise AssertionError(f"Style3D kernels run with {style_options['deterministic']!r}")
     if collision_options["deterministic"] != DETERMINISTIC_MODE:
         raise AssertionError(f"Style3D collision kernels run with {collision_options['deterministic']!r}")
-    if collision_options["deterministic_max_records"] != 95:
+    expected_records = 3 * (solver.collision.broad_phase_ef.shape[0] - 1) + 2
+    if collision_options["deterministic_max_records"] != expected_records:
         raise AssertionError(f"Style3D collision record bound is {collision_options['deterministic_max_records']}")
 
 
@@ -207,7 +208,7 @@ def _run_style3d_contact_rollout(device, use_graph):
         nonlocal state_in, state_out
         solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
         state_in, state_out = state_out, state_in
-        _assert_style3d_deterministic_options()
+        _assert_style3d_deterministic_options(solver)
 
     if use_graph:
         # Exercise eager overflow checks before capture, with a default-mode step
@@ -225,7 +226,7 @@ def _run_style3d_contact_rollout(device, use_graph):
             for _ in range(2):
                 solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
                 state_in, state_out = state_out, state_in
-        _assert_style3d_deterministic_options()
+        _assert_style3d_deterministic_options(solver)
         for _ in range(3):
             wp.capture_launch(capture.graph)
         return _snapshot(state_in, ("particle_q", "particle_qd"))

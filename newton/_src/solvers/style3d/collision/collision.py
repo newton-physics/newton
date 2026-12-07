@@ -23,6 +23,9 @@ class Collision:
     Collision handler for cloth simulation.
     """
 
+    _BROAD_PHASE_BUFFER_ROWS = 32
+    """Number of rows per candidate buffer, including the count in row zero."""
+
     def __init__(self, model: Model):
         """
         Initialize the collision handler, including BVHs and buffers.
@@ -40,9 +43,15 @@ class Collision:
         self.tri_bvh = BvhTri(model.tri_count, self.model.device)
         self.edge_bvh = BvhEdge(model.edge_count, self.model.device)
         self.body_contact_max = model.shape_count * model.particle_count
-        self.broad_phase_ee = wp.array(shape=(32, model.edge_count), dtype=int, device=self.model.device)
-        self.broad_phase_ef = wp.array(shape=(32, model.edge_count), dtype=int, device=self.model.device)
-        self.broad_phase_vf = wp.array(shape=(32, model.particle_count), dtype=int, device=self.model.device)
+        self.broad_phase_ee = wp.array(
+            shape=(self._BROAD_PHASE_BUFFER_ROWS, model.edge_count), dtype=int, device=self.model.device
+        )
+        self.broad_phase_ef = wp.array(
+            shape=(self._BROAD_PHASE_BUFFER_ROWS, model.edge_count), dtype=int, device=self.model.device
+        )
+        self.broad_phase_vf = wp.array(
+            shape=(self._BROAD_PHASE_BUFFER_ROWS, model.particle_count), dtype=int, device=self.model.device
+        )
 
         self.Hx = wp.zeros(model.particle_count, dtype=wp.vec3, device=self.model.device)
         self.contact_hessian_diags = wp.zeros(model.particle_count, dtype=wp.mat33, device=self.model.device)
