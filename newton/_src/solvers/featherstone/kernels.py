@@ -1723,8 +1723,9 @@ def eval_rigid_id_bias_tau(
 
 
 # builds spatial Jacobian J which is an (joint_count*6)x(dof_count) matrix
-@wp.kernel
-def eval_rigid_jacobian(
+@wp.func
+def rigid_jacobian(
+    index: int,
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
     articulation_J_start: wp.array[int],
@@ -1734,9 +1735,6 @@ def eval_rigid_jacobian(
     # outputs
     J: wp.array[float],
 ):
-    # one thread per-articulation
-    index = wp.tid()
-
     joint_start = articulation_start[index]
     joint_end = articulation_end[index]
     joint_count = joint_end - joint_start
@@ -1765,6 +1763,30 @@ def eval_rigid_jacobian(
                     J[J_offset + dense_index(articulation_dof_count, row_start + k, col)] = S[k]
 
             j = joint_ancestor[j]
+
+
+@wp.kernel
+def eval_rigid_jacobian(
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    articulation_J_start: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    # outputs
+    J: wp.array[float],
+):
+    # one thread per-articulation
+    rigid_jacobian(
+        wp.tid(),
+        articulation_start,
+        articulation_end,
+        articulation_J_start,
+        joint_ancestor,
+        joint_qd_start,
+        joint_S_s,
+        J,
+    )
 
 
 @wp.func
@@ -1984,6 +2006,54 @@ def eval_dense_cholesky_batched(
     R_start = R_starts[batch]
 
     dense_cholesky(n, A, R, A_start, R_start, L)
+
+
+@wp.kernel
+def eval_rigid_inertia_cholesky(
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    articulation_J_start: wp.array[int],
+    articulation_M_start: wp.array[int],
+    articulation_H_start: wp.array[int],
+    articulation_dof_start: wp.array[int],
+    M_rows: wp.array[int],
+    J_rows: wp.array[int],
+    J_cols: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_I_s: wp.array[wp.spatial_matrix],
+    R: wp.array[float],
+    # outputs
+    J: wp.array[float],
+    M: wp.array[float],
+    P: wp.array[float],
+    H: wp.array[float],
+    L: wp.array[float],
+):
+    """Joint-space inertia of one articulation per thread and its Cholesky factor, in one launch.
+
+    Builds ``J`` and ``M``, forms ``P = M J`` and ``H = J^T P`` and factors ``H + diag(R)``: the
+    same functions in the same order as :func:`eval_rigid_jacobian`, :func:`eval_rigid_mass`, two
+    :func:`eval_dense_gemm_batched` launches and :func:`eval_dense_cholesky_batched`. Each thread
+    only reads and writes the blocks of its own articulation.
+    """
+    index = wp.tid()
+
+    rigid_jacobian(
+        index, articulation_start, articulation_end, articulation_J_start, joint_ancestor, joint_qd_start, joint_S_s, J
+    )
+
+    joint_start = articulation_start[index]
+    joint_count = articulation_end[index] - joint_start
+    M_start = articulation_M_start[index]
+    J_start = articulation_J_start[index]
+    H_start = articulation_H_start[index]
+    spatial_mass(body_I_s, joint_start, joint_count, M_start, M)
+
+    dense_gemm(M_rows[index], J_cols[index], J_rows[index], False, False, M_start, J_start, J_start, M, J, P)
+    dense_gemm(J_cols[index], J_cols[index], J_rows[index], True, False, J_start, J_start, H_start, J, P, H)
+    dense_cholesky(J_cols[index], H, R, H_start, articulation_dof_start[index], L)
 
 
 @wp.func
