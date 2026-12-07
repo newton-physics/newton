@@ -206,6 +206,9 @@ capturing a CUDA graph:
 
    solver.collision.enable_contact_off_diagonal = True
 
+If you change this option after capturing a solver step, recapture the CUDA
+graph before replaying it.
+
 The solver caches each active contact's vertex indices, weights, and local
 Hessian to apply the cross-vertex blocks during matrix-vector products.
 The preconditioner uses the per-particle diagonal blocks in both modes.
@@ -218,7 +221,7 @@ The ``basic_shapes``, ``basic_dzhanibekov``, ``balance_bird``,
 
 .. code-block:: console
 
-   uv run -m newton.examples basic_shapes --solver style3d
+   uv run --extra examples -m newton.examples basic_shapes --solver style3d
    uv run -m newton.examples basic_dzhanibekov --solver style3d
    uv run -m newton.examples balance_bird --solver style3d
    uv run -m newton.examples domino_spiral --solver style3d

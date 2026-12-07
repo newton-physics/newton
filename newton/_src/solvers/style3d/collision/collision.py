@@ -52,7 +52,11 @@ class Collision:
 
     @property
     def enable_contact_off_diagonal(self) -> bool:
-        """Include cross-vertex mesh-contact blocks in PCG (default False)."""
+        """Include cross-vertex mesh-contact blocks in PCG (default False).
+
+        If a CUDA graph captures the solver step, recapture it after enabling
+        or disabling this option. Capture fixes which contact kernels run.
+        """
         return bool(self._mesh_contact_hessian_stencils)
 
     @enable_contact_off_diagonal.setter

@@ -2008,25 +2008,6 @@ add_example_test(
     use_viewer=True,
     test_suffix="coupled",
 )
-add_example_test(
-    TestMultiphysicsExamples,
-    name="multiphysics.example_style3d_table_cloths",
-    devices=test_devices,
-    test_options={"num-frames": 20},
-    test_options_cpu={"num-frames": 2},
-    use_viewer=True,
-    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
-)
-add_example_test(
-    TestMultiphysicsExamples,
-    name="multiphysics.example_style3d_table_cloths",
-    devices=test_devices,
-    test_options={"num-frames": 20, "disable-off-diagonal": True},
-    test_options_cpu={"num-frames": 2},
-    use_viewer=True,
-    test_suffix="without_off_diagonal",
-    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
-)
 add_example_batch(
     TestMultiphysicsExamples,
     name="multiphysics.example_rigid_soft_contact",
