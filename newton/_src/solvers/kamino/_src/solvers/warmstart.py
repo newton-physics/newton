@@ -57,6 +57,20 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 ###
 
 
+def _check_cache_capacity(what: str, sources: list[wp.array], destinations: list[wp.array]):
+    """Raise if a source array is longer than the cache array it is copied to.
+
+    The copy kernels index every pair with the same range and only guard the read, so a source
+    longer than its cache array would write past it. The check reads host-side shapes only.
+    """
+    for src, dst in zip(sources, destinations, strict=True):
+        if src.shape[0] > dst.shape[0]:
+            raise ValueError(
+                f"The {what} to cache hold arrays of {src.shape[0]} elements, "
+                f"more than the {dst.shape[0]} elements of the warmstart cache they are copied to."
+            )
+
+
 @wp.kernel
 def _copy_limits_to_cache(
     # Inputs:
@@ -1082,11 +1096,13 @@ class WarmstarterLimits:
         # Otherwise, copy over the limits data to the internal cache
         sources = [limits.model_active_limits, limits.key, limits.velocity, limits.reaction, limits.wid]
         cache = self._cache
+        destinations = [cache.model_active_limits, cache.key, cache.velocity, cache.reaction, cache.wid]
+        _check_cache_capacity("limits", sources, destinations)
         wp.launch(
             _copy_limits_to_cache,
             dim=max(a.shape[0] for a in sources),
             inputs=sources,
-            outputs=[cache.model_active_limits, cache.key, cache.velocity, cache.reaction, cache.wid],
+            outputs=destinations,
             device=cache.key.device,
         )
 
@@ -1392,21 +1408,23 @@ class WarmstarterContacts:
             contacts.wid,
         ]
         cache = self._cache
+        destinations = [
+            cache.model_active_contacts,
+            cache.bid_AB,
+            cache.position_A,
+            cache.position_B,
+            cache.frame,
+            cache.key,
+            cache.velocity,
+            cache.reaction,
+            cache.wid,
+        ]
+        _check_cache_capacity("contacts", sources, destinations)
         wp.launch(
             _copy_contacts_to_cache,
             dim=max(a.shape[0] for a in sources),
             inputs=sources,
-            outputs=[
-                cache.model_active_contacts,
-                cache.bid_AB,
-                cache.position_A,
-                cache.position_B,
-                cache.frame,
-                cache.key,
-                cache.velocity,
-                cache.reaction,
-                cache.wid,
-            ],
+            outputs=destinations,
             device=cache.key.device,
         )
 
