@@ -353,12 +353,18 @@ class TestRedundantRowCheck(NewtonTestCase):
         problem.detect(shift, reuse=True)
         np.testing.assert_array_equal(shift.pivot_rows.numpy(), [0, 0, 0])
 
-        # Check that scratch arrays too small, of another batch size, or shared are rejected
+        # Check that loading matrices overlapping the scratch is rejected
+        with self.assertRaises(ValueError):
+            shift.load(problem.dim, problem.row_offset, problem.rows, factor)
+
+        # Check that scratch arrays too small, of another batch size, or overlapping are rejected
         rows = problem.max_rows
+        alias = wp.array(ptr=factor.ptr + 4, shape=(3, size - 1), dtype=wp.float32, device=self.device)
         for name, factor_scratch, block_scratch in (
             ("small", wp.zeros((3, rows * rows - 1), dtype=wp.float32, device=self.device), None),
             ("batch", wp.zeros((2, rows * rows), dtype=wp.float32, device=self.device), None),
             ("shared", factor, factor),
+            ("overlapping", factor, alias),
         ):
             with self.subTest(scratch=name), self.assertRaises(ValueError):
                 RedundantRowShift(

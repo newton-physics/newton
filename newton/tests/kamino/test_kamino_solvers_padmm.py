@@ -1526,6 +1526,14 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                     solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
                     detection = solver._redundant_joints
 
+                    # Check that the checks use the buffers of a blocked Cholesky Delassus factorization
+                    if update == "checked" and not sparse:
+                        delassus = test.problem.delassus.solver
+                        shares_factor = linear_solver in (LLTBlockedSolver, LLTBlockedRCMSolver)
+                        shares_block = linear_solver is LLTBlockedRCMSolver
+                        self.assertEqual(detection._factor is getattr(delassus, "L", None), shares_factor)
+                        self.assertEqual(detection._ordered_block is getattr(delassus, "A_hat", None), shares_block)
+
                     # Detect the redundant rows before or at the first solve, and reuse them at the second one
                     if update == "once":
                         test.build()
@@ -1581,21 +1589,6 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
         ):
             with self.subTest(option=name), self.assertRaises(ValueError):
                 check_uniform_redundancy_config([PADMMSolver.Config(), PADMMSolver.Config(**{name: value})], "PADMM")
-
-    def test_05b_redundant_kinematics_check_shares_delassus_buffers(self):
-        """Check that the redundant row check uses the buffers of a blocked Cholesky Delassus factorization."""
-        for linear_solver, shares_factor, shares_block in (
-            (LLTBlockedSolver, True, False),
-            (LLTBlockedRCMSolver, True, True),
-            (LLTSequentialSolver, False, False),
-        ):
-            with self.subTest(linear_solver=linear_solver.__name__):
-                test = make_redundant_fourbar(self.default_device, sparse=False, linear_solver=linear_solver)
-                solver = PADMMSolver(model=test.model, problem=test.problem, config=PADMMSolver.Config())
-                detection = solver._redundant_joints
-                delassus = test.problem.delassus.solver
-                self.assertEqual(detection._factor is getattr(delassus, "L", None), shares_factor)
-                self.assertEqual(detection._ordered_block is getattr(delassus, "A_hat", None), shares_block)
 
     def test_06_redundant_kinematics_detection_requires_loops(self):
         """Check that the redundant kinematics detection is only allocated for models with closed loops."""
