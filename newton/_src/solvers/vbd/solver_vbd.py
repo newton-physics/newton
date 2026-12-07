@@ -2881,6 +2881,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._update_tendon_routing(state_in, dt, True)
             self._snapshot_tendon_segment_length_reference(state_in.body_q, dt)
 
+        # Particle VBD updates state_in.particle_q in place and nothing reads state_out.particle_q during the
+        # iterations (collision detection uses the state_in view), so one synchronization after them is enough.
+        if self.model.particle_count > 0:
+            wp.copy(state_out.particle_q, state_in.particle_q)
+
         # Opt-in contact force export: evaluate at the final iterate while the pose history the
         # iterations used is still intact (finalization advances it below).
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
@@ -2892,8 +2897,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if update_tendon_diagnostics:
             self._update_tendon_segment_diagnostics(state_out, dt)
             self._export_tendon_observables(observables)
-        if self.iterations == 0 and self.model.particle_count > 0:
-            wp.copy(state_out.particle_q, state_in.particle_q)
         self._finalize_particles(state_out, dt)
         self._save_tendon_history(state_out)
 
@@ -4425,8 +4428,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
             self._penetration_free_truncation(state_in, contacts)
 
-        wp.copy(state_out.particle_q, state_in.particle_q)
-
     def _update_tendon_routing(self, state_in: State, dt: float, report_diagnostics: bool) -> None:
         """Update VBD routed-tendon geometry and rolling rest transfer for this iteration."""
         model = self.model
@@ -5292,7 +5293,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         No arrays are copied: internal rigid iterations update
         ``state_in.body_q`` in place, externally integrated rigid bodies are
         supplied through ``state_out``. Particle VBD updates ``state_in.particle_q``
-        in place; ``state_out`` is only synchronized at the end of each iteration.
+        in place; ``state_out`` is only synchronized after the last iteration.
         """
         view = State()
         if self.integrate_with_external_rigid_solver:
