@@ -14,6 +14,14 @@ from ..exceptions import NewtonWarning
 from ..sim.builder import ModelBuilder
 from ..sim.enums import JointType
 
+# NewtonVbdCurvesMaterialAPI properties supply per-joint builder attributes from a bound material.
+VBD_CURVES_MATERIAL_ATTRIBUTES = {
+    "visco_tau": "newton:vbd:rod:relaxationTime",
+    "visco_bend_ratio": "newton:vbd:rod:bendRelaxationRatio",
+    "visco_twist_ratio": "newton:vbd:rod:twistRelaxationRatio",
+    "visco_stretch_ratio": "newton:vbd:rod:stretchRelaxationRatio",
+}
+
 
 def clamp_imported_opacity(value: float, source: str) -> float | None:
     """Clamp display-only importer data without failing the model import."""

@@ -176,8 +176,8 @@ class TestUSDDeformableCable(unittest.TestCase):
         return (min(s1, s2), max(s1, s2)) in set(builder.shape_collision_filter_pairs)
 
     def test_welded_cable_joint_custom_attributes(self):
-        """Use the representative curve's joint attributes and report heterogeneous asset data."""
-        from pxr import Gf, Sdf
+        """Use the first curve's material and joint settings when welded curves differ."""
+        from pxr import Gf, Sdf, UsdShade
 
         stage = self._author_attached_cable_pair(gap=0.0)
         scene = stage.GetPrimAtPath("/PhysicsScene")
@@ -187,15 +187,22 @@ class TestUSDDeformableCable(unittest.TestCase):
         label.SetCustomDataByKey("frequency", "joint")
         for suffix, ratio in (("A", 2.0), ("B", 3.0)):
             prim = stage.GetPrimAtPath(f"/World/Cable{suffix}")
-            prim.CreateAttribute("newton:vbd:visco_stretch_ratio", Sdf.ValueTypeNames.Float4).Set(
+            material = _bind_deformable_material(stage, prim, f"/World/Material{suffix}").GetPrim()
+            material.AddAppliedSchema("NewtonVbdCurvesMaterialAPI")
+            material.CreateAttribute("newton:vbd:rod:stretchRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
                 Gf.Vec4f(ratio, 0, 0, 0)
             )
-            prim.CreateAttribute("newton:vbd:visco_tau", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0.5, 0, 0, 0))
+            material.CreateAttribute("newton:vbd:rod:relaxationTime", Sdf.ValueTypeNames.Float4).Set(
+                Gf.Vec4f(0.5, 0, 0, 0)
+            )
             prim.CreateAttribute("newton:test:tuple_vec", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(1.0, 2.0, 3.0))
             prim.CreateAttribute("newton:test:material_label", Sdf.ValueTypeNames.String).Set("rubber")
-        single = _add_cable_curve(stage, "/World/SingleCable", [(0, 2, 1), (0.1, 2, 1), (0.2, 2, 1)]).GetPrim()
+        single = _add_cable_curve(stage, "/World/Bundle/SingleCable", [(0, 2, 1), (0.1, 2, 1), (0.2, 2, 1)]).GetPrim()
+        shared_material = UsdShade.Material.Get(stage, "/World/MaterialA")
+        UsdShade.MaterialBindingAPI.Apply(single.GetParent()).Bind(shared_material, materialPurpose="physics")
         single.CreateAttribute("newton:test:material_label", Sdf.ValueTypeNames.String).Set("rope")
-        single.CreateAttribute("newton:vbd:visco_bend_ratio", Sdf.ValueTypeNames.Float4).Set(
+        single.CreateAttribute("newton:vbd:dahl_eps_max", Sdf.ValueTypeNames.Float).Set(0.25)
+        shared_material.GetPrim().CreateAttribute("newton:vbd:rod:bendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
             Gf.Vec4f(4.0, 0, 0, 0), 1.0
         )
         builder = newton.ModelBuilder()
@@ -215,22 +222,42 @@ class TestUSDDeformableCable(unittest.TestCase):
             cables = builder.add_usd(stage, return_deformable_results=True)["path_cable_map"]
         self.assertTrue(any("differing joint custom attributes" in message for message in logs.output))
         model = builder.finalize(device="cpu")
-        single_joints = set(cables["/World/SingleCable"][1])
+        single_joints = set(cables[str(single.GetPath())][1])
         rods = model.joint_type.numpy() == int(newton.JointType.ROD)
         welded_rods = np.array([rod and i not in single_joints for i, rod in enumerate(rods)])
         self.assertGreater(np.count_nonzero(welded_rods), 0)
         self.assertTrue(single_joints)
-        np.testing.assert_array_equal(
-            model.vbd.visco_stretch_ratio.numpy()[welded_rods], [[2.0, 0.0, 0.0, 0.0]] * welded_rods.sum()
-        )
-        np.testing.assert_array_equal(
-            model.vbd.visco_tau.numpy()[welded_rods], [[0.5, 0.0, 0.0, 0.0]] * welded_rods.sum()
-        )
+        np.testing.assert_array_equal(model.vbd.visco_stretch_ratio.numpy()[rods], [[2.0, 0.0, 0.0, 0.0]] * rods.sum())
+        np.testing.assert_array_equal(model.vbd.visco_tau.numpy()[rods], [[0.5, 0.0, 0.0, 0.0]] * rods.sum())
         np.testing.assert_array_equal(model.test.tuple_vec.numpy()[welded_rods], [[1.0, 2.0, 3.0]] * welded_rods.sum())
         expected_labels = ["rope" if i in single_joints else ("rubber" if rod else "dry") for i, rod in enumerate(rods)]
         self.assertEqual(model.test.material_label, expected_labels)
+        np.testing.assert_array_equal(model.vbd.dahl_eps_max.numpy()[list(single_joints)], 0.25)
         np.testing.assert_array_equal(model.vbd.visco_bend_ratio.numpy()[list(single_joints)], 0.0)
-        np.testing.assert_array_equal(model.vbd.visco_stretch_ratio.numpy()[~welded_rods], 0.0)
+        np.testing.assert_array_equal(model.vbd.visco_stretch_ratio.numpy()[~rods], 0.0)
+
+    def test_cable_relaxation_material_reserves_only_authored_values(self):
+        """A curve-only value leaves relaxation unallocated; an explicit material zero reserves it."""
+        from pxr import Gf, Sdf
+
+        stage = _deformable_stage()
+        curve = _add_cable_curve(stage, "/World/Cable", [(0, 0, 1), (0.1, 0, 1), (0.2, 0, 1)]).GetPrim()
+        material = _bind_deformable_material(stage, curve, "/World/Material").GetPrim()
+        material.AddAppliedSchema("NewtonVbdCurvesMaterialAPI")
+        name = "newton:vbd:rod:relaxationTime"
+        curve.CreateAttribute(name, Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(1.0))
+        material.CreateAttribute("newton:vbd:rod:bendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(2), 1.0)
+        for author_zero in (False, True):
+            with self.subTest(author_zero=author_zero):
+                if author_zero:
+                    material.CreateAttribute(name, Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0.0))
+                builder = newton.ModelBuilder()
+                newton.solvers.SolverVBD.register_custom_attributes(builder)
+                builder.add_usd(stage)
+                model = builder.finalize(device="cpu")
+                self.assertEqual("vbd:visco_tau" in model.attribute_specs, author_zero)
+                if author_zero:
+                    np.testing.assert_array_equal(model.vbd.visco_tau.numpy(), 0.0)
 
     def test_welded_cable_joint_custom_attribute_retry(self):
         """Reject malformed curve data before adding the graph and import matching boolean values on retry."""

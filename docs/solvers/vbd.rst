@@ -237,15 +237,27 @@ such as ``model.vbd.visco_tau.fill_(tau)``, author an explicit zero on one
 joint before finalizing.
 
 For USD import, call ``SolverVBD.register_custom_attributes(builder)`` before
-``builder.add_usd(...)``. To set the same bending branch as above, add these
-properties to the cable curve:
+``builder.add_usd(...)``. Author relaxation on the cable's bound physics
+material. For example, two cables bound to this material share a 0.5 s bending
+branch with twice their respective equilibrium bend stiffness:
 
 .. code-block:: usda
 
-   custom float4 newton:vbd:visco_tau = (0.5, 0, 0, 0)
-   custom float4 newton:vbd:visco_bend_ratio = (2, 0, 0, 0)
+   def Material "CableMaterial" (
+       prepend apiSchemas = ["NewtonVbdCurvesMaterialAPI"]
+   )
+   {
+       uniform float4 newton:vbd:rod:relaxationTime = (0.5, 0, 0, 0)
+       uniform float4 newton:vbd:rod:bendRelaxationRatio = (2, 0, 0, 0)
+   }
 
-A scalar fills all four branches. Author ``visco_*_ke`` in the units above.
+Bind it on each cable with ``rel material:binding:physics = </CableMaterial>``.
+Use ``twistRelaxationRatio`` or ``stretchRelaxationRatio`` in the same namespace
+for twist or axial stretch. Author values at USD default time. With a schema
+package that predates this API, author the same names as ``custom float4``
+properties on the material. For absolute per-joint stiffness, use the curve
+properties ``newton:vbd:visco_{bend,twist,stretch}_ke`` in the units above.
+A scalar custom property fills all four branches.
 For welded cables, see :ref:`how the importer selects joint attributes <usd_cable_joint_attributes>`.
 
 After editing the material of an enabled model, call

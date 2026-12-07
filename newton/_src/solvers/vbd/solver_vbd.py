@@ -38,6 +38,7 @@ from ...sim import (
 from ...sim.collide import _count_soft_particle_rigid_contact_pairs
 from ...sim.joint_mimic import has_supported_joint_mimics
 from ...utils import is_graph_capture_allocation_enabled
+from ...utils.import_utils import VBD_CURVES_MATERIAL_ATTRIBUTES
 from ...utils.mesh import build_vertex_adjacency_with_warp
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
@@ -2673,8 +2674,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         Attributes are declared in the ``vbd`` namespace so they can be authored
         in scenes. The Dahl attributes are authored in USD as
         ``newton:vbd:<attr>``; the solver settings above use the names listed there.
-        The rod relaxation attributes also use ``newton:vbd:<attr>``. On a USD cable
-        curve, joint custom attributes apply to every rod joint generated from it.
+        Cables read the rod relaxation time and three stiffness ratios from the bound
+        physics material under ``newton:vbd:rod:``. Absolute branch stiffnesses use
+        ``newton:vbd:visco_*_ke`` on the curve. See :ref:`vbd-cable-relaxation`.
 
         Dahl rod friction is enabled per joint only where both
         ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau`` are authored
@@ -2740,6 +2742,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 dtype=wp.vec4,
                 default=wp.vec4(0.0),
                 namespace="vbd",
+                usd_attribute_name=VBD_CURVES_MATERIAL_ATTRIBUTES.get(name),
                 notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
             )
             builder.add_custom_attribute(attribute)

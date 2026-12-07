@@ -62,6 +62,7 @@ from .import_usd_deformable_utils import (
     _warn_subset_material_bindings,
 )
 from .import_usd_deformable_visual import _record_cable_visual_bind_poses
+from .import_utils import VBD_CURVES_MATERIAL_ATTRIBUTES
 
 logger = logging.getLogger(__name__)
 
@@ -631,20 +632,39 @@ def _apply_local_rod_material_gains(
 
 
 def _cable_joint_custom_attributes(builder: ModelBuilder, prim: Usd.Prim) -> dict[str, Any]:
-    """Read joint custom attributes (such as ``newton:vbd:*``) explicitly authored on a cable curve.
+    """Read registered joint inputs from the curve and VBD relaxation inputs from its bound material.
 
     Wildcard (``"*"``) attributes derive values from joint prims, so they do not apply to curves.
     """
-    attributes = [
-        attribute
-        for attribute in builder.get_custom_attributes_by_frequency([Model.AttributeFrequency.JOINT])
-        if attribute.usd_attribute_name != "*"
-    ]
-    return usd.get_custom_attribute_values(prim, attributes, context={"builder": builder})
+    from pxr import Usd
+
+    curve_attributes = []
+    material_attributes = []
+    for attribute in builder.get_custom_attributes_by_frequency([Model.AttributeFrequency.JOINT]):
+        if attribute.usd_attribute_name == "*":
+            continue
+        if attribute.namespace == "vbd" and attribute.usd_attribute_name == VBD_CURVES_MATERIAL_ATTRIBUTES.get(
+            attribute.name
+        ):
+            material_attributes.append(attribute)
+        else:
+            curve_attributes.append(attribute)
+    context = {"builder": builder}
+    values = usd.get_custom_attribute_values(prim, curve_attributes, context=context)
+    if material_attributes and (material := usd._find_physics_material_prim(prim)) is not None:
+        # A typed fallback also resolves to zero. Only an authored default reserves relaxation storage.
+        authored = [
+            spec
+            for spec in material_attributes
+            if (prop := material.GetAttribute(spec.usd_attribute_name))
+            and prop.GetResolveInfo(Usd.TimeCode.Default()).GetSource() == Usd.ResolveInfoSourceDefault
+        ]
+        values.update(usd.get_custom_attribute_values(material, authored, context=context))
+    return values
 
 
 def _apply_cable_joint_custom_attributes(builder: ModelBuilder, values: dict[str, Any], joints: list[int]) -> None:
-    """Apply curve-authored joint custom attributes to every rod joint generated from the curve."""
+    """Apply the cable's resolved inputs to every generated rod joint."""
     if values:
         for joint in joints:
             builder._process_custom_attributes(joint, values, Model.AttributeFrequency.JOINT)  # pyright: ignore[reportPrivateUsage]

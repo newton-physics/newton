@@ -1069,7 +1069,7 @@ def test_relaxation_history_reset_capture_and_pose_init(test, device):
 
 
 @requires("pxr.Usd")
-def test_usd_cable_curve_authors_relaxation(test, device):
+def test_usd_cable_material_authors_relaxation(test, device):
     """Match a loaded USD cable's pose and relaxation history to an identical builder-authored material."""
     from pxr import Gf, Sdf, UsdGeom
 
@@ -1078,7 +1078,8 @@ def test_usd_cable_curve_authors_relaxation(test, device):
     points = [(0.0, 0.0, 1.0), (0.1, 0.0, 1.0), (0.25, 0.0, 1.0), (0.3, 0.0, 1.0)]
     radius, youngs, poissons = 0.01, 1.0e6, 0.3
     prim = _add_cable_curve(stage, "/World/Cable", points, thickness=2.0 * radius).GetPrim()
-    _bind_deformable_material(stage, prim, "/World/Material", youngsModulus=youngs, poissonsRatio=poissons)
+    material = _bind_deformable_material(stage, prim, "/World/Material", youngsModulus=youngs, poissonsRatio=poissons)
+    material.GetPrim().AddAppliedSchema("NewtonVbdCurvesMaterialAPI")
     authored = {
         "visco_tau": (3.5, 0.5, 0.0, 0.0),
         "visco_bend_ratio": (9.9, 0.0, 0.0, 0.0),
@@ -1088,8 +1089,17 @@ def test_usd_cable_curve_authors_relaxation(test, device):
         "visco_twist_ke": (0.0, 0.2, 0.0, 0.0),
         "visco_stretch_ke": (3.0, 0.0, 0.0, 0.0),
     }
-    for name, value in authored.items():
-        prim.CreateAttribute(f"newton:vbd:{name}", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(*value))
+    for name, usd_name in (
+        ("visco_tau", "relaxationTime"),
+        ("visco_bend_ratio", "bendRelaxationRatio"),
+        ("visco_twist_ratio", "twistRelaxationRatio"),
+        ("visco_stretch_ratio", "stretchRelaxationRatio"),
+    ):
+        material.GetPrim().CreateAttribute(f"newton:vbd:rod:{usd_name}", Sdf.ValueTypeNames.Float4).Set(
+            Gf.Vec4f(*authored[name])
+        )
+    for name in ("visco_bend_ke", "visco_twist_ke", "visco_stretch_ke"):
+        prim.CreateAttribute(f"newton:vbd:{name}", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(*authored[name]))
     builder = newton.ModelBuilder()
     newton.solvers.SolverVBD.register_custom_attributes(builder)
     builder.add_custom_attribute(
@@ -1199,8 +1209,8 @@ add_function_test(
 )
 add_function_test(
     TestVBDRelaxation,
-    "test_usd_cable_curve_authors_relaxation",
-    test_usd_cable_curve_authors_relaxation,
+    "test_usd_cable_material_authors_relaxation",
+    test_usd_cable_material_authors_relaxation,
     devices=["cpu"],
 )
 
