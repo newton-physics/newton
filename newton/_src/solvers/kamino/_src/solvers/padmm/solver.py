@@ -370,8 +370,9 @@ class PADMMSolver:
             self._redundant_joints_update = self._config[0].redundant_kinematics_update
 
             # Check the redundant rows in the buffers of the dense Delassus factorization, recomputed right after
+            check = self._redundant_joints_update == "checked"
             factor_scratch = block_scratch = None
-            solver = None if problem.sparse else problem.delassus.solver
+            solver = None if problem.sparse or not check else problem.delassus.solver
             if isinstance(solver, (LLTBlockedSolver, LLTBlockedRCMSolver)):
                 factor_scratch = solver.L
             if isinstance(solver, LLTBlockedRCMSolver):
@@ -381,7 +382,7 @@ class PADMMSolver:
                 num_worlds=self._size.num_worlds,
                 max_rows=self._size.max_of_num_kinematic_joint_cts,
                 threshold=self._config[0].redundant_kinematics_pivot_threshold,
-                check=self._redundant_joints_update == "checked",
+                check=check,
                 sparse=problem.sparse,
                 factor_scratch=factor_scratch,
                 block_scratch=block_scratch,

@@ -710,8 +710,8 @@ def _make_check_kernel():
 
 
 def _overlap(a: wp.array, b: wp.array) -> bool:
-    """Whether the memory spans of two arrays overlap, which empty arrays without memory never do."""
-    if a.ptr is None or b.ptr is None:
+    """Whether the memory spans of two arrays overlap, which empty arrays never do."""
+    if a.capacity == 0 or b.capacity == 0:
         return False
     return a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
 
@@ -754,7 +754,7 @@ class RedundantRowShift:
         check: Whether to allocate the scratch of :meth:`check`.
         sparse: Whether to allocate the blocks assembled by :meth:`assemble`.
         factor_scratch: An array of shape ``(num_worlds, size)`` with ``size >= max_rows**2`` holding the factors
-            of :meth:`check` instead of an allocated one, e.g. the factors of a matrix factorized after each
+            of :meth:`check` instead of an allocated one, only with ``check``, e.g. the factors of a matrix factorized after each
             :meth:`detect`. Its content is overwritten by :meth:`detect` and :meth:`check`, so it must not overlap
             the matrices loaded with :meth:`load`.
         block_scratch: An array like ``factor_scratch``, not overlapping it, holding the blocks factorized by
@@ -778,6 +778,8 @@ class RedundantRowShift:
             raise ValueError(f"Invalid threshold: {threshold}. Must be in the range [0, 1).")
         if block_dim < 32 or block_dim & (block_dim - 1):
             raise ValueError(f"Invalid block dimension: {block_dim}. Must be a power of two of at least 32.")
+        if not check and (factor_scratch is not None or block_scratch is not None):
+            raise ValueError("The scratch arrays of the checks require `check`.")
         if factor_scratch is not None and block_scratch is not None and _overlap(factor_scratch, block_scratch):
             raise ValueError("The factor and block scratch arrays must not overlap.")
         device = wp.get_device(device)
