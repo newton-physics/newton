@@ -2101,6 +2101,7 @@ def _build_model(
     free_count=0,
     free_first=False,
     robot_count=1,
+    robot_spacing=(0.105, 0.0),
     prescribed=False,
     heterogeneous=False,
     boxes=False,
@@ -2141,7 +2142,7 @@ def _build_model(
     for robot in range(robot_count):
         robot_q_start = len(env.joint_q)
         root = env.add_link(
-            xform=wp.transform(wp.vec3(robot * 0.105, 0, 0.16), wp.quat_identity()),
+            xform=wp.transform(wp.vec3(robot * robot_spacing[0], robot * robot_spacing[1], 0.16), wp.quat_identity()),
             mass=2.0,
             inertia=wp.mat33(np.eye(3) * 0.03),
         )
@@ -2676,26 +2677,47 @@ class TestSteelSparseSolver(unittest.TestCase):
         for name in STATE_FIELDS:
             self.assertTrue(np.all(np.isfinite(getattr(dense[2], name).numpy())), name)
 
-    def test_dense_row_bound_leaves_out_the_sparse_factor_group(self):
-        """Admit sparse rows that fit their 32-bit indices although the group's articulations x rows would not."""
-        # 40 tripods in two worlds: 40 x 512 dense rows pass the lowered limit, 2 worlds x 512 rows x support 14 fit it.
-        cases = []
-        for limit in (2**31 - 1, 16_000):
-            model = _build_model(robot_count=20)
-            with mock.patch("newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX", limit):
-                solver = _make_solver(model, True, articulation_constraint_max=512)
-            self.assertEqual(solver._sparse_mass_matrix_size, 9)
-            state, out = model.state(), model.state()
-            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-            pipeline = newton.CollisionPipeline(model, rigid_contact_max=256)
-            cases.append((model, solver, state, out, model.control(), pipeline, pipeline.contacts()))
-        self.assertEqual(cases[1][1]._sparse_row_dof.size, 14_336)
-        for _ in range(4):
-            for case in cases:
-                _step(case)
-        self.assert_states_close(cases[0][2], cases[1][2])
-        for name in STATE_FIELDS:
-            self.assertTrue(np.all(np.isfinite(getattr(cases[1][2], name).numpy())), name)
+    def test_dense_row_bound_leaves_out_every_group_under_sparse_factors(self):
+        """Admit sparse rows that fit their 32-bit indices although a group's articulations x rows would not."""
+        # 2 worlds x 512 rows x support 14 fit the lowered limit; 40 tripods or 40 free bodies x 512 rows pass it.
+        limit = "newton._src.solvers.steel.solver_steel._INT32_INDEX_MAX"
+        options = {
+            "articulation_constraint_max": 512,
+            "free_body_constraint_max": 512,
+            "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+        }
+        for free_count in (0, 20):
+            with self.subTest(free_count=free_count):
+                cases = []
+                for index_max in (2**31 - 1, 16_000):
+                    # Tripods 1 m apart touch only the ground, their own feet and the free bodies.
+                    model = _build_model(robot_count=20, robot_spacing=(0.0, 1.0), free_count=free_count)
+                    with mock.patch(limit, index_max):
+                        solver = _make_solver(model, True, **options)
+                    self.assertEqual(solver._sparse_mass_matrix_size, 9)
+                    state, out = model.state(), model.state()
+                    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                    pipeline = newton.CollisionPipeline(
+                        model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN
+                    )
+                    cases.append((model, solver, state, out, model.control(), pipeline, pipeline.contacts()))
+                self.assertEqual(cases[1][1]._sparse_row_dof.size, 14_336)
+                for _ in range(4):
+                    for case in cases:
+                        _step(case)
+                        self.assertLessEqual(case[6].rigid_contact_count.numpy()[0], case[6].rigid_contact_max)
+                        self.assertFalse(case[1].constraint_overflow.numpy().any())
+                for name in STATE_FIELDS:
+                    values = getattr(cases[1][2], name).numpy()
+                    self.assertTrue(np.all(np.isfinite(values)), name)
+                    np.testing.assert_array_equal(getattr(cases[0][2], name).numpy(), values, err_msg=name)
+                # The dense factors launch these rows.
+                with mock.patch(limit, 16_000), self.assertRaisesRegex(ValueError, "dense row launches"):
+                    _make_solver(model, False, **options)
+        # Free bodies alone take the dense launch.
+        model = _build_model(robot_count=0, free_count=20)
+        with mock.patch(limit, 16_000), self.assertRaisesRegex(ValueError, "dense row launches"):
+            _make_solver(model, True, **options)
 
     def test_free_body_rows_are_checked_before_the_sparse_rows_are_allocated(self):
         """Reject free-body rows past their 32-bit indices before the sparse factor setup allocates its rows."""

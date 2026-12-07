@@ -430,7 +430,8 @@ def _check_int32_index_range(
         worlds: Solver worlds.
         dense_rows: ``articulation_constraint_max``.
         world_dofs: DOFs of the largest world.
-        dense_group_articulations: Articulations of the largest mass-matrix size group.
+        dense_group_articulations: Articulations of the largest mass-matrix size group, or zero when no
+            group launches dense rows.
         dense_gather_dofs: Largest ``articulations x DOFs`` of a size group whose rows are gathered into
             the world rows, or zero when no gather runs.
         sparse_diagonal: Whether the sparse-diagonal contact solve stores its row Jacobians.
@@ -6615,9 +6616,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             worlds=self._world_count,
             dense_rows=self._articulation_constraint_max,
             world_dofs=self._max_world_dofs,
-            # The sparse factor group launches no dense rows.
-            dense_group_articulations=max(
-                (n for size, n in self._n_arts_by_size.items() if size != self._sparse_mass_matrix_size), default=0
+            # The sparse factor solve launches no dense rows for any group, free bodies included.
+            dense_group_articulations=(
+                0 if self._sparse_mass_matrix_size is not None else max(self._n_arts_by_size.values(), default=0)
             ),
             dense_gather_dofs=max((n * size for size, n in self._n_arts_by_size.items()), default=0) if gather else 0,
             sparse_diagonal=self._sparse_diagonal_contact_solve,
