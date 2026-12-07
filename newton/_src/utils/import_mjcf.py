@@ -3752,7 +3752,7 @@ def parse_mjcf(
     # Used to resolve equality constraints and actuators that reference entities by their short name.
     body_name_to_idx: dict[str, int] = {}
     site_name_to_idx: dict[str, int] = {}
-    # Spatial tendons need exact authored names within this import, without label aliases.
+    # Spatial tendons and contact pairs need exact authored names within this import, without label aliases.
     raw_site_name_to_idx: dict[str, int] = {}
     raw_geom_name_to_idx: dict[str, int] = {}
     # Per name stem, the lowest index that may still be unused (every index below it is taken).
@@ -3887,6 +3887,9 @@ def parse_mjcf(
 
     def _find_shape_idx(name: str) -> int | None:
         """Look up shape index by name, supporting hierarchical labels (e.g. "prefix/geom_name")."""
+        # An authored name comes first: a generated label under another prefix can end the same way.
+        if name in raw_geom_name_to_idx:
+            return raw_geom_name_to_idx[name]
         for idx in range(start_shape_count, len(builder.shape_label)):
             label = builder.shape_label[idx]
             if label == name or label.endswith(f"/{name}"):
