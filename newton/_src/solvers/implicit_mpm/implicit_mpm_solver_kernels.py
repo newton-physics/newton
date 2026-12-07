@@ -85,38 +85,23 @@ def integrate_active_fraction(
 
 
 @fem.integrand
-def integrate_collider_fraction(
+def integrate_particle_scalar(
     s: fem.Sample,
-    domain: fem.Domain,
     phi: fem.Field,
-    sdf: fem.Field,
-    inv_cell_volume: float,
-):
-    return phi(s) * wp.where(sdf(s) <= 0.0, inv_cell_volume, 0.0)
-
-
-@fem.integrand
-def integrate_collider_fraction_apic(
-    s: fem.Sample,
     domain: fem.Domain,
-    phi: fem.Field,
-    sdf: fem.Field,
-    sdf_gradient: fem.Field,
     inv_cell_volume: float,
+    particle_flags: wp.array[wp.int32],
+    values: wp.array[float],
 ):
-    # APIC collider fraction prediction
-    node_count = fem.node_count(sdf, s)
-    pos = domain(s)
-    min_sdf = float(INFINITY)
-    for k in range(node_count):
-        s_node = fem.at_node(sdf, s, k)
-        sdf_value = sdf(s_node, k)
-        sdf_gradient_value = sdf_gradient(s_node, k)
+    """Active-particle volume integral of a per-particle scalar (one where ``values`` is null) against the
+    nonnegative part of ``phi``, in cell volumes; needs generic assembly to clamp each node's shape function."""
+    if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
+        return 0.0
 
-        node_offset = pos - domain(s_node)
-        min_sdf = wp.min(min_sdf, sdf_value + wp.dot(sdf_gradient_value, node_offset))
-
-    return phi(s) * wp.where(min_sdf <= 0.0, inv_cell_volume, 0.0)
+    value = float(1.0)
+    if values:
+        value = values[s.qp_index]
+    return wp.max(phi(s), 0.0) * value * inv_cell_volume
 
 
 @fem.integrand
@@ -139,6 +124,21 @@ def integrate_mass(
     return phi(s) * density * inv_cell_volume
 
 
+@wp.kernel
+def inertial_delassus_scale(
+    densities: wp.array[float],
+    dt_sq_over_dx_sq: float,
+    scale: wp.array[float],
+):
+    """Inertial Delassus scale dt^2 / (rho dx^2) of a full cell [1/Pa] for each density; a unit density keeps it
+    positive without positive-density material."""
+    i = wp.tid()
+    density = densities[i]
+    if density <= 0.0:
+        density = 1.0
+    scale[i] = dt_sq_over_dx_sq / density
+
+
 @fem.integrand
 def integrate_velocity(
     s: fem.Sample,
@@ -148,6 +148,8 @@ def integrate_velocity(
     dt: float,
     gravity: wp.array[wp.vec3],
     particle_world: wp.array[wp.int32],
+    particle_f: wp.array[wp.vec3],
+    particle_inv_mass: wp.array[float],
     inv_cell_volume: float,
     particle_density: wp.array[float],
     particle_flags: wp.array[wp.int32],
@@ -157,12 +159,14 @@ def integrate_velocity(
 
     vel_adv = velocities[s.qp_index]
     world_idx = particle_world[s.qp_index]
-    world_g = gravity[world_idx]
+    accel = gravity[world_idx]
+    if particle_f:
+        accel += particle_f[s.qp_index] * particle_inv_mass[s.qp_index]
 
     rho = particle_density[s.qp_index]
     vel_adv = wp.where(
         rho > 0.0,
-        rho * (vel_adv + dt * world_g),
+        rho * (vel_adv + dt * accel),
         INFINITY * vel_adv,
     )
     return wp.dot(u(s), vel_adv) * inv_cell_volume
@@ -348,17 +352,6 @@ def integrate_particle_stress(
 
 
 @wp.kernel
-def average_yield_parameters(
-    yield_parameters_int: wp.array[YieldParamVec],
-    particle_volume: wp.array[float],
-    yield_parameters_avg: wp.array[YieldParamVec],
-):
-    i = wp.tid()
-    pvol = particle_volume[i]
-    yield_parameters_avg[i] = wp.max(YieldParamVec(0.0), yield_parameters_int[i] / wp.max(pvol, EPSILON))
-
-
-@wp.kernel
 def average_elastic_parameters(
     elastic_parameters_int: wp.array[wp.vec3],
     particle_volume: wp.array[float],
@@ -428,6 +421,7 @@ def update_particle_strains(
     stress: fem.Field,
     dt: float,
     kinematic_elastic_strain: bool,
+    enable_compliance: bool,
     particle_flags: wp.array[wp.int32],
     particle_density: wp.array[float],
     particle_volume: wp.array[float],
@@ -456,6 +450,8 @@ def update_particle_strains(
 
     elastic_parameters_vec = get_elastic_parameters(s.qp_index, material_parameters)
     compliance, _poisson, _damping = extract_elastic_parameters(elastic_parameters_vec)
+    # Without compliance, every particle keeps the rigid elastic strain
+    compliance = wp.where(enable_compliance, compliance, 0.0)
 
     yield_parameters_vec = get_yield_parameters(s.qp_index, material_parameters, particle_Jp_new, dt)
     stress_0 = fem.SymmetricTensorMapper.value_to_dof_3d(stress(s))
@@ -554,18 +550,26 @@ def strain_delta_form(
 
 
 @wp.kernel
-def compute_unilateral_strain_offset(
-    max_fraction: float,
-    particle_volume: wp.array[float],
-    collider_volume: wp.array[float],
-    node_volume: wp.array[float],
+def add_critical_strain_offset(
+    eigenvectors: wp.array3d[float],
+    critical_strain_offset: wp.array[float],
     unilateral_strain_offset: wp.array[float],
 ):
-    i = wp.tid()
+    """Add the critical packing bound of each strain mode, which only ever relaxes compression.
 
-    spherical_part = max_fraction * (node_volume[i] - collider_volume[i]) - particle_volume[i]
-    spherical_part = wp.max(spherical_part, 0.0)
-    unilateral_strain_offset[i] = spherical_part
+    The bound rotates with the strain basis like other dual vectors, then clamps to
+    nonnegative values per mode. ``eigenvectors`` may be empty for an untransformed basis.
+    """
+    i = wp.tid()
+    offset = critical_strain_offset[i]
+    if eigenvectors.shape[0] > 0:
+        nodes_per_element = eigenvectors.shape[1]
+        element = i // nodes_per_element
+        local_node = i - element * nodes_per_element
+        offset = float(0.0)
+        for k in range(nodes_per_element):
+            offset += eigenvectors[element, local_node, k] * critical_strain_offset[element * nodes_per_element + k]
+    unilateral_strain_offset[i] += wp.max(offset, 0.0)
 
 
 @wp.func
@@ -771,6 +775,7 @@ def rotate_matrix_rows(
     eigenvectors: wp.array3d[float],
     mat_offsets: wp.array[int],
     mat_columns: wp.array[int],
+    mat_row_counts: wp.array[int],
     mat_values: wp.array[Any],
     mat_values_out: wp.array[Any],
 ):
@@ -779,7 +784,7 @@ def rotate_matrix_rows(
     nodes_per_elt = eigenvectors.shape[1]
     node_count = eigenvectors.shape[0] * nodes_per_elt
 
-    row = wps.bsr_row_index(mat_offsets, node_count, block)
+    row = wps.bsr_row_index(mat_offsets, node_count, block, mat_row_counts)
     if row == -1:
         return
 
@@ -792,7 +797,7 @@ def rotate_matrix_rows(
     val = mat_values.dtype(0.0)
     for k in range(nodes_per_elt):
         row_k = element * nodes_per_elt + k
-        block_k = wps.bsr_block_index(row_k, col, mat_offsets, mat_columns)
+        block_k = wps.bsr_block_index(row_k, col, mat_offsets, mat_columns, mat_row_counts)
         if block_k != -1:
             val += ev[elt_node, k] * mat_values[block_k]
 
@@ -885,6 +890,7 @@ def rotate_matrix_columns(
     eigenvectors: wp.array3d[float],
     mat_offsets: wp.array[int],
     mat_columns: wp.array[int],
+    mat_row_counts: wp.array[int],
     mat_values: wp.array[Any],
     mat_values_out: wp.array[Any],
 ):
@@ -893,7 +899,7 @@ def rotate_matrix_columns(
     nodes_per_elt = eigenvectors.shape[1]
     node_count = eigenvectors.shape[0] * nodes_per_elt
 
-    row = wps.bsr_row_index(mat_offsets, node_count, block)
+    row = wps.bsr_row_index(mat_offsets, node_count, block, mat_row_counts)
     if row == -1:
         return
 
@@ -907,7 +913,7 @@ def rotate_matrix_columns(
     val = mat_values.dtype(0.0)
     for k in range(nodes_per_elt):
         col_k = element * nodes_per_elt + k
-        block_k = wps.bsr_block_index(row, col_k, mat_offsets, mat_columns)
+        block_k = wps.bsr_block_index(row, col_k, mat_offsets, mat_columns, mat_row_counts)
         if block_k != -1:
             val += ev[elt_node, k] * mat_values[block_k]
 
@@ -962,14 +968,6 @@ def compute_bounds(
     if lane == 0:
         wp.atomic_min(lower_bounds, 0, tile_min)
         wp.atomic_max(upper_bounds, 0, tile_max)
-
-
-@wp.kernel
-def clamp_coordinates(
-    coords: wp.array[wp.vec3],
-):
-    i = wp.tid()
-    coords[i] = wp.min(wp.max(coords[i], wp.vec3(0.0)), wp.vec3(1.0))
 
 
 @wp.kernel
@@ -1554,7 +1552,9 @@ def scatter_point_dof_values(
     nid = wp.tid()
     sid = space_node_indices[nid]
     if sid != fem.NULL_NODE_INDEX:
-        particle_values[cell_particle_indices[sid]] = dof_values[nid]
+        particle = cell_particle_indices[sid]
+        if particle >= 0:
+            particle_values[particle] = dof_values[nid]
 
 
 @wp.kernel
@@ -1567,8 +1567,11 @@ def gather_point_dof_values(
     """Load point-basis values from their particles; point nodes are cell-sorted particle positions."""
     nid = wp.tid()
     sid = space_node_indices[nid]
+    particle = -1
     if sid != fem.NULL_NODE_INDEX:
-        dof_values[nid] = particle_values[cell_particle_indices[sid]]
+        particle = cell_particle_indices[sid]
+    if particle >= 0:
+        dof_values[nid] = particle_values[particle]
     else:
         dof_values[nid] = dof_values.dtype(0.0)
 

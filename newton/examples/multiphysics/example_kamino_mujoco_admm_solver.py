@@ -61,7 +61,6 @@ def _make_kamino_config() -> SolverKamino.Config:
     config.padmm.max_iterations = 120
     config.padmm.primal_tolerance = 1.0e-5
     config.padmm.dual_tolerance = 1.0e-5
-    config.padmm.compl_tolerance = 1.0e-5
     config.padmm.rho_0 = 0.1
     config.padmm.use_acceleration = True
     config.padmm.warmstart_mode = "containers"
@@ -134,8 +133,8 @@ class Example:
         joints_per_world = template.joint_count
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        builder.replicate(template, copy_count=self.world_count)
         builder.add_ground_plane()
+        builder.replicate(template, copy_count=self.world_count)
         self._expand_world_indices(bodies_per_world, joints_per_world)
 
         builder.color()

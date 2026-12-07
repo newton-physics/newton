@@ -1,0 +1,1 @@
+Allocate the `SolverKamino` state attributes `joint_lambdas_dyn`, `joint_lambdas_f` and `joint_lambdas_tau` in `Model.state()` when `SolverKamino.register_custom_attributes()` is used, and store them with one entry per joint DoF: each entry holds the force of that DoF's constraint, or zero if the DoF has none. They previously held one entry per constraint row.

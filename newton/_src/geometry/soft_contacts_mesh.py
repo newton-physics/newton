@@ -28,6 +28,11 @@ from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_c
 from .soft_contacts_sdf import _shape_frames
 from .tri_mesh_collision import TriMeshCollisionDetector
 from .types import GeoType
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from ..sim.contacts import Contacts
@@ -1230,7 +1235,7 @@ def launch_soft_mesh_contacts(*, model: Model, state: State, contacts: Contacts,
     contacts._soft_contact_mesh_data = data
     # A previous mesh row may now contain an analytic contact. Explicit tags also
     # survive the row reordering performed by coupled contact buffers.
-    contacts._soft_contact_mesh_features.fill_(wp.vec3i(-1, -1, -1))
+    contacts._soft_contact_mesh_features.view(wp.int32).fill_(-1)
     wp.launch(
         _begin_mesh_contacts,
         dim=1,

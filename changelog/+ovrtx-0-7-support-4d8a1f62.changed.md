@@ -1,0 +1,1 @@
+Support OVRTX 0.7 and OVStage 0.4 in `ViewerRTX`, including typed token and material-path writes and column-based borrowed-stage reads mapped to the requested prim paths, while preserving compatibility with OVRTX 0.6 and OVStage 0.3. Upgrade `ovrtx` and `ovstage` together to a validated pair listed in the visualization guide.

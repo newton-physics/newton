@@ -6,11 +6,62 @@
 from __future__ import annotations
 
 from enum import IntEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import warp as wp
 
 from ..core.size import SizeKamino
+
+if TYPE_CHECKING:
+    from ..core.model import ModelKamino
+
+
+def has_kinematic_loops(model: ModelKamino) -> bool:
+    """
+    Returns whether the joints with kinematic constraints form a closed loop in any world of the model.
+
+    Without loops, each kinematic joint constrains a distinct body relative to the rest of its tree,
+    so the kinematic constraints are never redundant. Immovable bodies count as the world body.
+    """
+    if model.size.sum_of_num_joints == 0:
+        return False
+
+    # Union-find over the bodies, with one node per world for the world body and the immovable bodies
+    num_bodies = model.size.sum_of_num_bodies
+    root = list(range(num_bodies + model.size.num_worlds))
+    for bid, (wid, immovable) in enumerate(
+        zip(model.bodies.wid.numpy(), model.bodies.is_immovable.numpy(), strict=True)
+    ):
+        if immovable:
+            root[bid] = num_bodies + int(wid)
+
+    def find(node: int) -> int:
+        while root[node] != node:
+            root[node] = root[root[node]]
+            node = root[node]
+        return node
+
+    # Detect a loop when a joint connects two bodies that are already connected
+    joints = model.joints
+    for wid, bid_B, bid_F, num_cts in zip(
+        joints.wid.numpy(), joints.bid_B.numpy(), joints.bid_F.numpy(), joints.num_kinematic_cts.numpy(), strict=True
+    ):
+        if num_cts == 0:
+            continue
+        base = find(int(bid_B) if bid_B >= 0 else num_bodies + int(wid))
+        follower = find(int(bid_F) if bid_F >= 0 else num_bodies + int(wid))
+        if base == follower:
+            return True
+        root[follower] = base
+    return False
+
+
+def check_uniform_redundancy_config(configs: list[Any], solver_name: str) -> None:
+    """Raises if the worlds differ in their redundant kinematics settings, which apply to all worlds."""
+    options = ("detect_redundant_kinematics", "redundant_kinematics_pivot_threshold", "redundant_kinematics_update")
+    first = configs[0]
+    if any(getattr(c, name) != getattr(first, name) for c in configs[1:] for name in options):
+        raise ValueError(f"All worlds must use the same {solver_name} redundant kinematics configuration.")
 
 
 class WarmStartMode(IntEnum):
@@ -48,13 +99,16 @@ class WarmStartMode(IntEnum):
 
 
 class DualSolution:
-    """Constraint impulse and post-event velocity arrays for a dual solver."""
+    """Constraint impulses and constraint-law velocity arrays for a dual solver."""
 
     def __init__(self, size: SizeKamino | None = None):
         self.lambdas: wp.array[wp.float32] | None = None
         """Constraint impulses, shape ``(sum_of_max_total_cts,)``."""
         self.v_plus: wp.array[wp.float32] | None = None
-        """Post-event constraint-space velocities, shape ``(sum_of_max_total_cts,)``."""
+        """Constraint-law velocities, including biases and physical compliance times impulse.
+
+        These differ from measured relative body velocities. Shape ``(sum_of_max_total_cts,)``.
+        """
         if size is not None:
             self.finalize(size)
 
@@ -67,6 +121,23 @@ class DualSolution:
         """Reset all solution arrays to zero."""
         self.lambdas.zero_()
         self.v_plus.zero_()
+
+
+@wp.func
+def tolerance_scaled_residual(residual: wp.float32, tolerance: wp.float32) -> wp.float32:
+    """Return ``residual / tolerance``, or zero or infinity for a zero tolerance.
+
+    A zero tolerance passes only for a zero residual, so the result is at most
+    one exactly when ``residual <= tolerance``. Non-finite residuals return
+    infinity, because a later maximum would drop NaN.
+    """
+    if not wp.isfinite(residual):
+        return wp.inf
+    if tolerance > 0.0:
+        return residual / tolerance
+    if residual > 0.0:
+        return wp.inf
+    return 0.0
 
 
 @wp.kernel

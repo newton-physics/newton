@@ -1,0 +1,1 @@
+Place worlds hidden by `ViewerBase.set_visible_worlds()` on a separate grid beside the visible worlds in `ViewerBase.set_world_offsets()`, instead of at a zero offset, so revealing them with `reflow=False` does not overlap visible worlds. Read `world_offsets` only for visible worlds if you relied on hidden worlds staying at the origin.

@@ -18,14 +18,19 @@ from sphinx.ext.autodoc import ClassDocumenter
 
 
 class _ClassDocumenter(ClassDocumenter):
-    """Keep None-valued members only when their declarations are documented."""
+    """Keep None-valued members only when their declarations are documented, and hide deprecated aliases."""
 
     def filter_members(self, members, want_all):
         return [
             (name, member, isattr)
             for name, member, isattr in super().filter_members(members, want_all)
-            if member is not None or isattr
+            if (member is not None or isattr) and not self._is_deprecated_alias(name)
         ]
+
+    def _is_deprecated_alias(self, name: str) -> bool:
+        """Return whether *name* is a public alias of a private class, which the API pages omit."""
+        raw = getattr(self.object, "__dict__", {}).get(name)
+        return isinstance(raw, type) and raw.__name__.startswith("_") and not name.startswith("_")
 
 
 def _should_skip_member(

@@ -1,0 +1,1 @@
+Log the status output of the examples through `logging` instead of `print()`, so applications that configure logging can route or silence it. Unless logging is configured, `newton.examples.init()` now prints the `INFO` records a script logs through its own logger, and the examples' warnings and errors go to stderr with a `Warning:` or `Error:` prefix.

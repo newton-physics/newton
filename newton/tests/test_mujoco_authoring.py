@@ -3,13 +3,16 @@
 
 """Tests for programmatic MuJoCo-specific model authoring helpers."""
 
+import array
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton.solvers import mujoco
+from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
 
 def _add_revolute(builder: newton.ModelBuilder, label: str) -> tuple[int, int]:
@@ -27,6 +30,7 @@ def _add_revolute(builder: newton.ModelBuilder, label: str) -> tuple[int, int]:
 class TestMuJoCoActuatorAuthoring(unittest.TestCase):
     """Tests for public MuJoCo actuator authoring helpers."""
 
+    @requires(*MUJOCO_MODULES)
     def test_add_actuator_dcmotor(self):
         """Match native shortcut resolution without duplicating dynamics tests."""
         native = newton.solvers.SolverMuJoCo.import_mujoco()[0]
@@ -116,6 +120,7 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
         np.testing.assert_array_equal(solver.mj_model.actuator_gaintype, int(native.mjtGain.mjGAIN_DCMOTOR))
         self.assertEqual(solver.mj_model.nu, 4)
 
+    @requires(*MUJOCO_MODULES)
     def test_add_actuator_dcmotor_nominal_inference_uses_damping(self):
         """Include actuator damping when inferring electrical parameters."""
         native = newton.solvers.SolverMuJoCo.import_mujoco()[0]
@@ -177,6 +182,7 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dof"):
             mujoco.add_actuator_motor(builder, target=mujoco.ActuatorTarget.joint(joint))
 
+    @requires(*MUJOCO_MODULES)
     def test_d6_actuator_drives_selected_axis(self):
         """Drive each D6 axis through both local and absolute DOF targets."""
         native = newton.solvers.SolverMuJoCo.import_mujoco()[0]
@@ -210,6 +216,7 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
                     expected[1 + dof] = 2.0
                     np.testing.assert_allclose(data.qfrc_actuator, expected, atol=1e-7)
 
+    @requires(*MUJOCO_MODULES)
     def test_ball_free_targets_require_native_gear(self):
         """Reject ambiguous Newton DOF selection on native ball/free transmissions."""
         rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), np.pi / 2)
@@ -257,6 +264,7 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
                     self.assertGreater(velocities[0][angular_start + 1], 0.0)
                     self.assertAlmostEqual(velocities[0][angular_start], 0.0, places=6)
 
+    @requires(*MUJOCO_MODULES)
     def test_zero_feedback_gains(self):
         """Allow a damping-only position actuator and a disabled velocity actuator."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -276,6 +284,7 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
             with self.subTest(gains=gains), self.assertRaisesRegex(ValueError, "nonnegative"):
                 mujoco.add_actuator_position(builder, target, **gains)
 
+    @requires(*MUJOCO_MODULES)
     def test_import_actuator_damping_and_armature(self):
         """Preserve scalar and vector passive properties on native MuJoCo."""
         for damping in ("3", "1 0 0"):
@@ -370,6 +379,7 @@ class TestMuJoCoActuatorAuthoring(unittest.TestCase):
             [[1, -1], [1, -1], [1, 2], [1, -1], [1, 2]],
         )
 
+    @requires(*MUJOCO_MODULES)
     def test_remap_mjcf_actuator_targets_when_merging_builders(self):
         """Offset imported ctrl-direct actuator targets for each merged builder copy."""
         for actuator in (
@@ -415,8 +425,8 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
 
         pair = mujoco.add_contact_pair(
             builder,
-            shape0,
-            shape1,
+            geom1=shape0,
+            geom2=shape1,
             condim=4,
             friction=(0.8, 0.7, 0.01, 0.02, 0.03),
             margin=0.01,
@@ -428,6 +438,24 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         np.testing.assert_array_equal(model.mujoco.pair_geom2.numpy(), [shape1])
         np.testing.assert_array_equal(model.mujoco.pair_condim.numpy(), [4])
         np.testing.assert_allclose(model.mujoco.pair_friction.numpy(), [[0.8, 0.7, 0.01, 0.02, 0.03]])
+
+    @requires(*MUJOCO_MODULES)
+    def test_contact_pair_defaults_match_mujoco(self):
+        """Keep both copies of the pair defaults equal to MuJoCo's."""
+        reference = newton.solvers.SolverMuJoCo.import_mujoco()[0].MjSpec().add_pair()
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        shape0 = builder.add_shape_box(body=-1, hx=0.1, hy=0.1, hz=0.1)
+        shape1 = builder.add_shape_sphere(body=-1, radius=0.1)
+        mujoco.add_contact_pair(builder, shape0, shape1)
+        model = builder.finalize()
+
+        for field in ("condim", "solref", "solreffriction", "solimp", "margin", "gap", "friction"):
+            expected = getattr(reference, field)
+            with self.subTest(field=field):
+                registered = builder.custom_attributes[f"mujoco:pair_{field}"].default
+                np.testing.assert_allclose(registered, expected, rtol=1e-6)
+                np.testing.assert_allclose(getattr(model.mujoco, f"pair_{field}").numpy()[0], expected, rtol=1e-6)
 
     def test_reject_contact_pair_across_worlds(self):
         """Reject contact pairs whose shapes belong to another world."""
@@ -468,6 +496,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         )
         np.testing.assert_array_equal(model.mujoco.actuator_trnid.numpy(), [[tendon, -1]])
 
+    @requires(*MUJOCO_MODULES)
     def test_add_spatial_tendon(self):
         """Compile complete spatial tendon branches with a wrapping geom and pulley."""
         builder = newton.ModelBuilder()
@@ -591,6 +620,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
                 self.assertEqual(builder._custom_frequency_counts.get("mujoco:tendon", 0), 0)
                 self.assertEqual(builder._custom_frequency_counts.get("mujoco:tendon_joint", 0), 0)
 
+    @requires(*MUJOCO_MODULES)
     def test_weld_default_preserves_initial_relative_pose(self):
         """An omitted weld pose preserves the offset; explicit identity removes it."""
         for use_mujoco_cpu in (True, False):
@@ -617,6 +647,71 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
                     positions = state0.body_q.numpy()[:, :3]
                     np.testing.assert_allclose(positions[1] - positions[0], [expected_offset, 0.0, 0.0], atol=1e-5)
 
+    @requires(*MUJOCO_MODULES)
+    def test_weld_runtime_relpose_overrides_inferred_pose(self):
+        """An explicit relpose set at runtime survives MuJoCo's constant refresh."""
+        for use_mujoco_cpu in (True, False):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                bodies = [
+                    builder.add_body(
+                        xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()),
+                        mass=1.0,
+                        inertia=wp.mat33(np.eye(3)),
+                    )
+                    for x in (0.0, 0.5)
+                ]
+                weld = mujoco.add_equality_weld(builder, *bodies)
+                model = builder.finalize()
+                solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+
+                relpose = model.mujoco.equality_constraint_relpose.numpy()
+                relpose[weld] = wp.transform_identity()
+                model.mujoco.equality_constraint_relpose.assign(relpose)
+                solver.notify_model_changed(
+                    newton.ModelFlags.CONSTRAINT_PROPERTIES | newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+                )
+                solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+                state0, state1 = model.state(), model.state()
+                control = model.control()
+                for _ in range(200):
+                    solver.step(state0, state1, control, None, 0.002)
+                    state0, state1 = state1, state0
+                positions = state0.body_q.numpy()[:, :3]
+                np.testing.assert_allclose(positions[1] - positions[0], [0.0, 0.0, 0.0], atol=1e-5)
+
+    @requires(*MUJOCO_MODULES)
+    def test_weld_relpose_inference_per_world(self):
+        """Each world infers or keeps its weld pose according to its own authored relpose."""
+        blueprint = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        bodies = [
+            blueprint.add_body(
+                xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()),
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3)),
+            )
+            for x in (0.0, 0.5)
+        ]
+        mujoco.add_equality_weld(blueprint, *bodies)
+        for explicit_world in (0, 1):
+            with self.subTest(explicit_world=explicit_world):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.replicate(blueprint, 2)
+                model = builder.finalize()
+                relpose = model.mujoco.equality_constraint_relpose.numpy()
+                relpose[explicit_world] = wp.transform_identity()
+                model.mujoco.equality_constraint_relpose.assign(relpose)
+                solver = newton.solvers.SolverMuJoCo(
+                    model, use_mujoco_cpu=False, disable_contacts=True, kinematic_switchable_roots=False
+                )
+
+                eq_data = solver.mjw_model.eq_data.numpy()[:, 0]
+                offsets = np.linalg.norm(eq_data[:, 3:6], axis=1)
+                expected = [0.0, 0.5] if explicit_world == 0 else [0.5, 0.0]
+                np.testing.assert_allclose(offsets, expected, atol=1e-6)
+                np.testing.assert_array_equal(eq_data[:, 11], 0.0)
+
     def test_add_equality_helpers(self):
         """Create typed MuJoCo equality-constraint rows."""
         builder = newton.ModelBuilder()
@@ -640,6 +735,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         np.testing.assert_allclose(model.mujoco.equality_constraint_anchor.numpy()[0], [0.1, 0.2, 0.3])
         np.testing.assert_allclose(model.mujoco.equality_constraint_polycoef.numpy()[2], [1.0, 2.0, 0.0, 0.0, 0.0])
 
+    @requires(*MUJOCO_MODULES)
     def test_add_equality_tendon(self):
         """Remap tendon equalities per world and propagate runtime polycoef updates."""
         blueprint = newton.ModelBuilder()
@@ -653,7 +749,9 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         np.testing.assert_array_equal(model.mujoco.equality_constraint_tendon1.numpy(), [0, 2])
         np.testing.assert_array_equal(model.mujoco.equality_constraint_tendon2.numpy(), [1, 3])
 
-        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False, disable_contacts=True)
+        solver = newton.solvers.SolverMuJoCo(
+            model, use_mujoco_cpu=False, disable_contacts=True, kinematic_switchable_roots=False
+        )
         native = newton.solvers.SolverMuJoCo.import_mujoco()[0]
         np.testing.assert_array_equal(solver.mj_model.eq_type, [native.mjtEq.mjEQ_TENDON])
         np.testing.assert_array_equal(solver.mj_model.eq_obj1id, [0])
@@ -664,6 +762,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         solver.notify_model_changed(newton.ModelFlags.CONSTRAINT_PROPERTIES)
         np.testing.assert_allclose(solver.mjw_model.eq_data.numpy()[:, 0, :5], polycoef)
 
+    @requires(*MUJOCO_MODULES)
     def test_reject_heterogeneous_tendon_equality_targets(self):
         """Reject separate worlds whose tendon equalities target different world-relative tendons."""
         for swap_world1, error in ((False, None), (True, "tendon1 mismatch at position 0")):
@@ -762,6 +861,86 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
                         helper(builder, *operands, custom_attributes=extras)
                     self.assertEqual(builder._custom_frequency_counts.get("mujoco:equality_constraint", 0), 0)
 
+    @requires(*MUJOCO_MODULES)
+    def test_copy_world_equality_frames(self):
+        """Place world-side equality frames through ordinary and bulk builder copies."""
+        blueprint = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        pose = wp.transform((1.0, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.3))
+        body = blueprint.add_body(xform=pose, mass=1.0, inertia=wp.mat33(np.eye(3)))
+        anchor = wp.vec3(0.2, -0.1, 0.4)
+        mujoco.add_equality_connect(blueprint, -1, body, anchor=anchor)
+        mujoco.add_equality_connect(blueprint, body, anchor=anchor)
+        mujoco.add_equality_weld(blueprint, body, relpose=wp.transform_inverse(pose))
+        mujoco.add_equality_weld(blueprint, -1, body, relpose=pose)
+        mujoco.add_equality_weld(blueprint, body)
+        mujoco.add_equality_weld(blueprint, -1, body)
+        placement = wp.transform((2.0, 3.0, 4.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5))
+        placements = (placement, wp.transform_identity(), wp.transform_inverse(placement))
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_world(blueprint, xform=placements[0])
+        builder.replicate(blueprint, 2, xforms=placements[1:])
+        model = builder.finalize()
+        anchors = model.mujoco.equality_constraint_anchor.numpy().reshape(3, 6, 3)
+        relposes = model.mujoco.equality_constraint_relpose.numpy().reshape(3, 6, 7)
+        for world, xform in enumerate(placements):
+            with self.subTest(world=world):
+                np.testing.assert_allclose(anchors[world, 0], wp.transform_point(xform, anchor), atol=1e-6)
+                np.testing.assert_allclose(anchors[world, 1], anchor, atol=1e-6)
+                np.testing.assert_allclose(anchors[world, [2, 4]], np.tile(xform.p, (2, 1)), atol=1e-6)
+                held_pose = xform * pose * wp.transform(*relposes[world, 2])
+                np.testing.assert_allclose(held_pose, wp.transform(anchors[world, 2], wp.quat_identity()), atol=1e-6)
+                np.testing.assert_allclose(relposes[world, 3], xform * pose, atol=1e-6)
+                np.testing.assert_array_equal(relposes[world, 4:, 3:], np.zeros((2, 4)))
+        solver = newton.solvers.SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
+        state, output = model.state(), model.state()
+        solver.step(state, output, model.control(), None, 0.01)
+        np.testing.assert_allclose(output.body_q.numpy(), model.body_q.numpy(), atol=1e-6)
+
+    def test_copy_world_equality_defaults(self):
+        """Place sparse equality rows with omitted or partially authored frames."""
+        placement = wp.transform((2.0, 3.0, 4.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5))
+        for explicit_anchor in (False, True):
+            with self.subTest(explicit_anchor=explicit_anchor):
+                blueprint = newton.ModelBuilder()
+                body = blueprint.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                row = {"mujoco:equality_constraint_body2": body}
+                anchor = wp.vec3()
+                if explicit_anchor:
+                    # Any value finalize() accepts as a vector, not only Warp ones.
+                    row["mujoco:equality_constraint_anchor"] = array.array("f", (0.2, -0.1, 0.4))
+                    anchor = wp.vec3(*row["mujoco:equality_constraint_anchor"])
+                blueprint.add_custom_values(**row)
+                blueprint.add_custom_values(
+                    **{
+                        "mujoco:equality_constraint_type": newton.solvers.SolverMuJoCo.EqType.WELD,
+                        "mujoco:equality_constraint_body1": body,
+                        "mujoco:equality_constraint_body2": None,
+                    }
+                )
+                builder = newton.ModelBuilder()
+                builder.add_world(blueprint)
+                builder.replicate(blueprint, 3, xforms=[placement, placement, wp.transform_identity()])
+                anchors = builder.custom_attributes["mujoco:equality_constraint_anchor"].values
+                placed = np.tile((wp.transform_point(placement, anchor), placement.p), (2, 1))
+                np.testing.assert_allclose(anchors[2:6], placed, atol=1e-6)
+                relposes = builder.custom_attributes["mujoco:equality_constraint_relpose"].values
+                np.testing.assert_allclose(
+                    [pose.q for pose in relposes[3:6:2]], np.tile(wp.quat_inverse(placement.q), (2, 1)), atol=1e-6
+                )
+                # Later rows may leave frames the placed copies filled to their defaults, also in a copy of the builder.
+                builder.add_world(blueprint)
+                builder.add_custom_values(**row)
+                outer = newton.ModelBuilder()
+                outer.add_builder(builder)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    outer.finalize(device="cpu")
+                warned = " ".join(str(warning.message) for warning in caught)
+                self.assertNotIn("equality_constraint_relpose", warned)
+                if not explicit_anchor:
+                    self.assertNotIn("equality_constraint_anchor", warned)
+
+    @requires(*MUJOCO_MODULES)
     def test_weld_preserves_each_world_initial_pose(self):
         """Infer weld-to-world poses per copy and preserve them across notifications."""
         blueprint = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -771,7 +950,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         builder.add_world(blueprint)
         builder.add_world(blueprint, xform=wp.transform(wp.vec3(2.0, 0.0, 1.0), wp.quat_identity()))
         model = builder.finalize()
-        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False, separate_worlds=True, disable_contacts=True)
+        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False, disable_contacts=True)
         initial = solver.mjw_model.eq_data.numpy().copy()
         solver.notify_model_changed(newton.ModelFlags.CONSTRAINT_PROPERTIES)
         solver.notify_model_changed(newton.ModelFlags.ACTUATOR_PROPERTIES)

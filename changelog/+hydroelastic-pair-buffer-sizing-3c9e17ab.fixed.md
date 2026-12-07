@@ -1,0 +1,1 @@
+Fix the hydroelastic shape-pair buffer overflowing with the `"sap"` and `"nxn"` broad phases after `model.shape_contact_pairs` was assigned. Those broad phases do not read the array, so hydroelastic contact is now set up for every pair they can emit; pairs that fell back to ordinary contact in that case now use hydroelastic contact.

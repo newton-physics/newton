@@ -3,15 +3,17 @@
 
 """Utilities for simulation data logging and plotting."""
 
+import logging
 import os
 
 import numpy as np
 
 import newton
 
-from .. import logger as msg
 from ..control import JointSpacePIDController
 from .simulator import Simulator
+
+logger = logging.getLogger(__name__)
 
 ###
 # Module interface
@@ -65,7 +67,7 @@ class SimulationLogger:
 
         # Warn if multiple worlds are present
         if sim.model.size.num_worlds > 1:
-            msg.warning("SimulationLogger currently only records data from the first world.")
+            logger.warning("SimulationLogger currently only records data from the first world.")
 
         # Attempt to initialize matplotlib for plotting
         self.initialize_plt()
@@ -82,8 +84,6 @@ class SimulationLogger:
         self.log_padmm_iters = np.zeros((self._max_frames,), dtype=np.int32)
         self.log_padmm_r_p = np.zeros((self._max_frames,), dtype=np.float32)
         self.log_padmm_r_d = np.zeros((self._max_frames,), dtype=np.float32)
-        self.log_padmm_r_c = np.zeros((self._max_frames,), dtype=np.float32)
-
         # Extract actuated DOF indices
         self._nja: int = self._sim.model.size.sum_of_num_actuated_joints
         self._njaq: int = self._sim.model.size.sum_of_num_actuated_joint_coords
@@ -91,9 +91,11 @@ class SimulationLogger:
         if self._njaq != self._nja:
             self._nja = 0
             self._njaq = 0
-            msg.warning(
-                f"Number of actuated joint coordinates ({self._njaq}) does not match "
-                f"number of actuated joints ({self._nja}), skipping joint logging."
+            logger.warning(
+                "Number of actuated joint coordinates (%s) does not match "
+                "number of actuated joints (%s), skipping joint logging.",
+                self._njaq,
+                self._nja,
             )
         else:
             joint_target_mode_np = sim.model_newton.joint_target_mode.numpy()
@@ -149,7 +151,7 @@ class SimulationLogger:
         TODO
         """
         if self._frames >= self._max_frames:
-            msg.warning("Maximum logging frames reached, skipping data logging.")
+            logger.warning("Maximum logging frames reached, skipping data logging.")
             return
 
         # Log unilateral constraints info
@@ -162,8 +164,6 @@ class SimulationLogger:
         self.log_padmm_iters[self._frames] = self._sim.solver.solver_fd.data.status.numpy()[0][1]
         self.log_padmm_r_p[self._frames] = self._sim.solver.solver_fd.data.status.numpy()[0][2]
         self.log_padmm_r_d[self._frames] = self._sim.solver.solver_fd.data.status.numpy()[0][3]
-        self.log_padmm_r_c[self._frames] = self._sim.solver.solver_fd.data.status.numpy()[0][4]
-
         # Log joint actuator info if available
         if self._njaq > 0 and self._nja > 0 and self._njaq == self._nja:
             self.log_q_j[self._frames, :] = self._sim.state.q_j.numpy()[self._actuated_dofs]
@@ -213,12 +213,12 @@ class SimulationLogger:
         """
         # Attempt to initialize matplotlib
         if self.plt is None:
-            msg.warning("matplotlib is not available, skipping plotting.")
+            logger.warning("matplotlib is not available, skipping plotting.")
             return
 
         # Check if there are any logged frames
         if self._frames == 0:
-            msg.warning("No logged frames to plot, skipping solver info plotting.")
+            logger.warning("No logged frames to plot, skipping solver info plotting.")
             return
 
         # Create an array for time logging
@@ -228,7 +228,7 @@ class SimulationLogger:
 
         # Plot the PADMM convergence information
         padmm_iters_path = os.path.join(path, "padmm_status.png") if path is not None else None
-        _, axs = self.plt.subplots(4, 1, figsize=(10, 10), sharex=True)
+        _, axs = self.plt.subplots(3, 1, figsize=(10, 8), sharex=True)
 
         # Plot the PADMM iterations
         axs[0].step(time, self.log_padmm_iters[: self._frames], label="PADMM Iterations", color="blue")
@@ -257,16 +257,6 @@ class SimulationLogger:
         axs[2].set_xlabel("Time (s)")
         axs[2].legend()
         axs[2].grid()
-
-        # Plot the PADMM complementarity residuals
-        eps_c = self._sim.config.solver.padmm.compl_tolerance
-        axs[3].step(time, self.log_padmm_r_c[: self._frames], label="PADMM Complementarity Residual", color="red")
-        axs[3].axhline(eps_c, color="black", linestyle="--", linewidth=1.0, label=f"eps_c={eps_c:.1e}")
-        axs[3].set_title("PADMM Complementarity Residual")
-        axs[3].set_ylabel("Complementarity Residual")
-        axs[3].set_xlabel("Time (s)")
-        axs[3].legend()
-        axs[3].grid()
 
         # Adjust layout
         self.plt.tight_layout()
@@ -316,17 +306,17 @@ class SimulationLogger:
         """
         # Attempt to initialize matplotlib
         if self.plt is None:
-            msg.warning("matplotlib is not available, skipping plotting.")
+            logger.warning("matplotlib is not available, skipping plotting.")
             return
 
         # Check if there are any logged frames
         if self._frames == 0:
-            msg.warning("No logged frames to plot, skipping solver info plotting.")
+            logger.warning("No logged frames to plot, skipping solver info plotting.")
             return
 
         # Ensure that joint logging data is available
         if self._njaq == 0 or self._nja == 0:
-            msg.warning("No actuated joints to plot, skipping joint-tracking plotting.")
+            logger.warning("No actuated joints to plot, skipping joint-tracking plotting.")
             return
 
         # Create an array for time logging
@@ -388,17 +378,17 @@ class SimulationLogger:
         """
         # Attempt to initialize matplotlib
         if self.plt is None:
-            msg.warning("matplotlib is not available, skipping plotting.")
+            logger.warning("matplotlib is not available, skipping plotting.")
             return
 
         # Check if there are any logged frames
         if self._frames == 0:
-            msg.warning("No logged frames to plot, skipping solution metrics plotting.")
+            logger.warning("No logged frames to plot, skipping solution metrics plotting.")
             return
 
         # Ensure that solution metrics data is available
         if self._sim.metrics is None:
-            msg.warning("No solution metrics to plot, skipping solution metrics plotting.")
+            logger.warning("No solution metrics to plot, skipping solution metrics plotting.")
             return
 
         # Create an array for time logging

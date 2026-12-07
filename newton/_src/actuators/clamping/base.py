@@ -7,6 +7,8 @@ from typing import Any, ClassVar
 
 import warp as wp
 
+from ..space import DriveOutputSpace
+
 
 class ClampingBase:
     """Base class for actuator output effort clamping.
@@ -15,6 +17,9 @@ class ClampingBase:
     actuator output effort — symmetric limits, velocity-dependent
     saturation, position-dependent curves, etc.  They read from a
     source effort buffer and write bounded values to a destination buffer.
+    Each clamp declares its input space. DUTY clamps run before an explicit
+    motor model; EFFORT clamps model limits without a motor. An actuator
+    rejects clamps whose space differs from the drive output.
 
     **Validation contract:**  :meth:`resolve_arguments` validates scalar
     parameter values before they are batched into Warp arrays.
@@ -22,6 +27,9 @@ class ClampingBase:
     reading back array contents would force a synchronous device-to-host
     copy on every construction.
     """
+
+    input_space: DriveOutputSpace = DriveOutputSpace.EFFORT
+    """Space accepted by this clamp. Physical effort clamps keep the default."""
 
     SHARED_PARAMS: ClassVar[set[str]] = set()
 
@@ -44,7 +52,7 @@ class ClampingBase:
 
         Args:
             device: Warp device to use.
-            num_actuators: Number of actuators (DOFs) this clamping manages.
+            num_actuators: Number of actuators this clamping manages.
         """
 
     evaluate_clamp: ClassVar[wp.Function | None] = None
@@ -83,6 +91,8 @@ class ClampingBase:
         pos_indices: wp.array[wp.uint32],
         vel_indices: wp.array[wp.uint32],
         device: wp.Device | None = None,
+        *,
+        supply_voltage: wp.array[float] | None = None,
     ) -> None:
         """Read effort from *src*, apply clamping, write to *dst*.
 
@@ -94,10 +104,16 @@ class ClampingBase:
         Args:
             src_forces: Input effort buffer [N or N·m] to read. Shape ``(N,)``.
             dst_forces: Output effort buffer [N or N·m] to write. Shape ``(N,)``.
-            positions: Joint positions [m or rad].
-            velocities: Joint velocities [m/s or rad/s].
-            pos_indices: Indices into *positions* for each DOF.
-            vel_indices: Indices into *velocities* for each DOF.
+            positions: Actuator positions [m or rad], measured by the
+                sensor if the actuator has one, see
+                :meth:`TransmissionBase.compute_state <newton.actuators.TransmissionBase.compute_state>`.
+            velocities: Actuator velocities [m/s or rad/s] of the simulated
+                joints, see
+                :meth:`TransmissionBase.compute_velocity <newton.actuators.TransmissionBase.compute_velocity>`.
+            pos_indices: Index of each actuator into *positions*.
+            vel_indices: Index of each actuator into *velocities*.
             device: Warp device for kernel launches.
+            supply_voltage: Supply voltage [V], shape (N,), passed to DUTY clamps
+                when the actuator has a motor.
         """
         raise NotImplementedError(f"{type(self).__name__} must implement modify_forces")

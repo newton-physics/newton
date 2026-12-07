@@ -14,6 +14,7 @@ from ...core.math import FLOAT32_EPS, FLOAT32_MAX
 from ..common import (
     apply_dual_preconditioner_to_solution as _apply_dual_preconditioner_to_solution,
 )
+from ..common import tolerance_scaled_residual
 from ..common import (
     warmstart_contact_constraints as _warmstart_contact_constraints,
 )
@@ -24,7 +25,6 @@ from ..common import (
     warmstart_limit_constraints as _warmstart_limit_constraints,
 )
 from .math import (
-    compute_box_complementarity_residual,
     compute_cwise_vec_div,
     compute_cwise_vec_mul,
     compute_desaxce_corrections,
@@ -50,7 +50,6 @@ from .types import PADMMConfigStruct, PADMMPenalty, PADMMPenaltyUpdate, PADMMSta
 __all__ = [
     "_apply_dual_preconditioner_to_solution",
     "_apply_dual_preconditioner_to_state",
-    "_compute_complementarity_residuals",
     "_compute_desaxce_correction",
     "_compute_final_desaxce_correction",
     "_compute_projection_argument",
@@ -67,6 +66,7 @@ __all__ = [
     "_warmstart_desaxce_correction",
     "_warmstart_joint_constraints",
     "_warmstart_limit_constraints",
+    "_write_padmm_world_residual",
     "make_collect_solver_info_kernel",
     "make_collect_solver_info_kernel_sparse",
     "make_desaxce_correction_and_velocity_bias_kernel",
@@ -95,6 +95,17 @@ CONTROL_RESTART = wp.constant(wp.int32(1))
 
 CONTROL_CONVERGED = wp.constant(wp.int32(2))
 """Control bit set when the world met all convergence tolerances."""
+
+
+###
+# Functions
+###
+
+
+@wp.func
+def _is_stopped(status: PADMMStatus, config: PADMMConfigStruct) -> wp.bool:
+    """Returns whether the world converged or exhausted its iteration budget."""
+    return status.converged > 0 or status.iterations >= config.max_iterations
 
 
 ###
@@ -130,6 +141,41 @@ def _reset_solver_data(
     # Reset the solver state variables to zero
     lambdas[thread_offset] = 0.0
     v_plus[thread_offset] = 0.0
+
+
+@wp.kernel
+def _fill_rho_scale(
+    # Inputs:
+    problem_dim: wp.array[wp.int32],
+    problem_nbc: wp.array[wp.int32],
+    problem_nl: wp.array[wp.int32],
+    problem_nc: wp.array[wp.int32],
+    problem_bcgo: wp.array[wp.int32],
+    problem_lcgo: wp.array[wp.int32],
+    problem_ccgo: wp.array[wp.int32],
+    problem_vio: wp.array[wp.int32],
+    solver_config: wp.array[PADMMConfigStruct],
+    # Outputs:
+    rho_scale: wp.array[wp.float32],
+):
+    # Retrieve the world and constraint indices from the 2D thread grid
+    wid, tid = wp.tid()
+
+    # Skip if row index exceed the problem size
+    if tid >= problem_dim[wid]:
+        return
+
+    # Scale the penalty of the bilateral joint rows only
+    bcgo = problem_bcgo[wid]
+    lcgo = problem_lcgo[wid]
+    ccgo = problem_ccgo[wid]
+    bounded = tid >= bcgo and tid < bcgo + problem_nbc[wid]
+    limit = tid >= lcgo and tid < lcgo + problem_nl[wid]
+    contact = tid >= ccgo and tid < ccgo + 3 * problem_nc[wid]
+    scale = wp.float32(1.0)
+    if not (bounded or limit or contact):
+        scale = solver_config[wid].joint_rho_scale
+    rho_scale[problem_vio[wid] + tid] = scale
 
 
 @wp.kernel
@@ -216,12 +262,14 @@ def make_initialize_solver_kernel(use_acceleration: bool = False):
     @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
     def _initialize_solver(
         # Inputs:
+        problem_dim: wp.array[wp.int32],
         solver_config: wp.array[PADMMConfigStruct],
         # Outputs:
         solver_status: wp.array[PADMMStatus],
         solver_penalty: wp.array[PADMMPenalty],
         solver_state_sigma: wp.array[wp.vec2f],
         solver_state_a_p: wp.array[wp.float32],
+        solver_state_active_dim: wp.array[wp.int32],
         linear_solver_atol: wp.array[wp.float32],
     ):
         # Retrieve the world index as thread index
@@ -238,7 +286,6 @@ def make_initialize_solver_kernel(use_acceleration: bool = False):
         status.converged = wp.int32(0)
         status.r_p = wp.float32(0.0)
         status.r_d = wp.float32(0.0)
-        status.r_c = wp.float32(0.0)
         # NOTE: We initialize acceleration-related
         # entries only if acceleration is enabled
         if wp.static(use_acceleration):
@@ -276,6 +323,9 @@ def make_initialize_solver_kernel(use_acceleration: bool = False):
             linear_solver_atol[wid] = wp.where(
                 config.linear_solver_tolerance > 0.0, config.linear_solver_tolerance, FLOAT32_EPS
             )
+
+        # Every world starts with its full dimension in the direct linear solves
+        solver_state_active_dim[wid] = problem_dim[wid]
 
     # Return the initialization kernel
     return _initialize_solver
@@ -326,14 +376,17 @@ def make_update_proximal_regularization_kernel(method: PADMMPenaltyUpdate):
 def _update_delassus_proximal_regularization(
     # Inputs:
     problem_dim: wp.array[wp.int32],
-    problem_mio: wp.array[wp.int32],
+    problem_vio: wp.array[wp.int32],
+    solver_penalty: wp.array[PADMMPenalty],
     solver_status: wp.array[PADMMStatus],
     solver_state_sigma: wp.array[wp.vec2f],
+    solver_state_rho_scale: wp.array[wp.float32],
     # Outputs:
-    D: wp.array[wp.float32],
+    D_storage: wp.array2d[wp.float32],
 ):
     # Retrieve the thread index
     wid, tid = wp.tid()
+    D = D_storage[wid]
 
     # Retrieve the number of active constraints in the world
     ncts = problem_dim[wid]
@@ -345,14 +398,59 @@ def _update_delassus_proximal_regularization(
     if tid >= ncts or status.converged > 0:
         return
 
-    # Retrieve the matrix index offset of the world
-    mio = problem_mio[wid]
-
-    # Retrieve the (current, previous) proximal regularization pair
+    # Retrieve the (current, previous) proximal regularization pair, without the unscaled share of the penalty
     sigma = solver_state_sigma[wid]
+    penalty = solver_penalty[wid]
+    unscaled = 1.0 - solver_state_rho_scale[problem_vio[wid] + tid]
 
     # Add the proximal regularization to the diagonal of the Delassus matrix
-    D[mio + ncts * tid + tid] += sigma[0] - sigma[1]
+    D[ncts * tid + tid] += sigma[0] - sigma[1] - unscaled * (penalty.rho - penalty.rho_p)
+
+
+@wp.func
+def _get_row_shift(
+    shift_row_offset: wp.array[wp.int32],
+    shift_num_rows: wp.array[wp.int32],
+    shifts: wp.array2d[wp.float32],
+    wid: wp.int32,
+    tid: wp.int32,
+) -> wp.float32:
+    """Returns the diagonal shift of a row dropped as redundant, or zero."""
+    if shifts:
+        row = tid - shift_row_offset[wid]
+        if row >= 0 and row < shift_num_rows[wid]:
+            return shifts[wid, row]
+    return wp.float32(0.0)
+
+
+@wp.kernel
+def _restore_uniform_regularization(
+    # Inputs:
+    problem_dim: wp.array[wp.int32],
+    problem_vio: wp.array[wp.int32],
+    solver_config: wp.array[PADMMConfigStruct],
+    solver_state_sigma: wp.array[wp.vec2f],
+    solver_state_rho_scale: wp.array[wp.float32],
+    shift_row_offset: wp.array[wp.int32],
+    shift_num_rows: wp.array[wp.int32],
+    shifts: wp.array2d[wp.float32],
+    # Outputs:
+    D_storage: wp.array2d[wp.float32],
+):
+    # Retrieve the thread index
+    wid, tid = wp.tid()
+    D = D_storage[wid]
+
+    # Skip if row index exceed the problem size
+    ncts = problem_dim[wid]
+    if tid >= ncts:
+        return
+
+    # Complete the regularization of the scaled rows to the uniform `sigma`, and remove the shifts of the dropped rows
+    sigma = solver_state_sigma[wid][0]
+    unscaled = 1.0 - solver_state_rho_scale[problem_vio[wid] + tid]
+    shift = _get_row_shift(shift_row_offset, shift_num_rows, shifts, wid, tid)
+    D[ncts * tid + tid] += unscaled * (sigma - solver_config[wid].eta) - shift
 
 
 @wp.kernel
@@ -363,6 +461,10 @@ def _update_delassus_proximal_regularization_sparse(
     solver_config: wp.array[PADMMConfigStruct],
     solver_penalty: wp.array[PADMMPenalty],
     solver_status: wp.array[PADMMStatus],
+    solver_state_rho_scale: wp.array[wp.float32],
+    shift_row_offset: wp.array[wp.int32],
+    shift_num_rows: wp.array[wp.int32],
+    shifts: wp.array2d[wp.float32],
     # Outputs:
     delassus_eta: wp.array[wp.float32],
 ):
@@ -388,7 +490,11 @@ def _update_delassus_proximal_regularization_sparse(
         return
 
     # Set the proximal regularization term: eta + rho
-    delassus_eta[mio + tid] = solver_config[wid].eta + solver_penalty[wid].rho
+    eta = solver_config[wid].eta + solver_penalty[wid].rho * solver_state_rho_scale[mio + tid]
+
+    # Add the shifts of the redundant rows, if any
+    eta += _get_row_shift(shift_row_offset, shift_num_rows, shifts, wid, tid)
+    delassus_eta[mio + tid] = eta
 
 
 @wp.kernel
@@ -452,6 +558,7 @@ def _compute_velocity_bias(
     solver_config: wp.array[PADMMConfigStruct],
     solver_penalty: wp.array[PADMMPenalty],
     solver_status: wp.array[PADMMStatus],
+    solver_rho_scale: wp.array[wp.float32],
     solver_s: wp.array[wp.float32],
     solver_x_p: wp.array[wp.float32],
     solver_y_p: wp.array[wp.float32],
@@ -475,12 +582,12 @@ def _compute_velocity_bias(
     # Retrieve the index offset of the vector block of the world
     vio = problem_vio[wid]
 
-    # Retrieve solver parameters
-    eta = solver_config[wid].eta
-    rho = solver_penalty[wid].rho
-
     # Compute the index offset of the vector block of the world
     thread_offset = vio + tid
+
+    # Retrieve solver parameters
+    eta = solver_config[wid].eta
+    rho = solver_penalty[wid].rho * solver_rho_scale[thread_offset]
 
     # Retrieve the solver state
     v_f = problem_v_f[thread_offset]
@@ -520,6 +627,7 @@ def make_desaxce_correction_and_velocity_bias_kernel(has_contacts: bool, collect
         solver_config: wp.array[PADMMConfigStruct],
         solver_penalty: wp.array[PADMMPenalty],
         solver_status: wp.array[PADMMStatus],
+        solver_rho_scale: wp.array[wp.float32],
         solver_x_p: wp.array[wp.float32],
         solver_y_p: wp.array[wp.float32],
         solver_z_p: wp.array[wp.float32],
@@ -532,14 +640,14 @@ def make_desaxce_correction_and_velocity_bias_kernel(has_contacts: bool, collect
         ncts = problem_dim[wid]
         status = solver_status[wid]
 
-        if tid >= ncts or status.converged > 0:
+        if tid >= ncts or _is_stopped(status, solver_config[wid]):
             return
 
         vio = problem_vio[wid]
         thread_offset = vio + tid
 
         eta = solver_config[wid].eta
-        rho = solver_penalty[wid].rho
+        rho = solver_penalty[wid].rho * solver_rho_scale[thread_offset]
 
         v_f = problem_v_f[thread_offset]
         x_p = solver_x_p[thread_offset]
@@ -571,13 +679,39 @@ def make_desaxce_correction_and_velocity_bias_kernel(has_contacts: bool, collect
     return _compute_desaxce_correction_and_velocity_bias
 
 
+@wp.func
+def _compute_projection_argument_row(x: wp.float32, z_hat: wp.float32, rho: wp.float32) -> wp.float32:
+    """
+    Returns the argument `x - z_hat / rho` of the projection onto the feasible set of a row.
+
+    A zero penalty only occurs on bilateral rows, whose projection is the identity, and thus returns `x`.
+    """
+    if rho > 0.0:
+        return x - (1.0 / rho) * z_hat
+    return x
+
+
+@wp.func
+def _compute_dual_variable_row(x: wp.float32, y: wp.float32, z_p: wp.float32, rho: wp.float32) -> wp.float32:
+    """
+    Returns the dual variable update `z_p + rho * (y - x)` of a row.
+
+    A zero penalty only occurs on bilateral rows, whose dual variable vanishes.
+    """
+    if rho > 0.0:
+        return z_p + rho * (y - x)
+    return wp.float32(0.0)
+
+
 @wp.kernel
 def _compute_projection_argument(
     # Inputs
     problem_dim: wp.array[wp.int32],
     problem_vio: wp.array[wp.int32],
+    solver_config: wp.array[PADMMConfigStruct],
     solver_penalty: wp.array[PADMMPenalty],
     solver_status: wp.array[PADMMStatus],
+    solver_rho_scale: wp.array[wp.float32],
     solver_z_hat: wp.array[wp.float32],
     solver_x: wp.array[wp.float32],
     # Outputs
@@ -592,25 +726,25 @@ def _compute_projection_argument(
     # Retrieve the solver status
     status = solver_status[wid]
 
-    # Skip if row index exceed the problem size or if the solver has already converged
-    if tid >= ncts or status.converged > 0:
+    # Skip if row index exceed the problem size or if the solver has already stopped
+    if tid >= ncts or _is_stopped(status, solver_config[wid]):
         return
 
     # Retrieve the index offset of the vector block of the world
     vio = problem_vio[wid]
 
-    # Capture the ALM penalty
-    rho = solver_penalty[wid].rho
-
     # Compute the index offset of the vector block of the world
     thread_offset = vio + tid
+
+    # Capture the ALM penalty
+    rho = solver_penalty[wid].rho * solver_rho_scale[thread_offset]
 
     # Retrieve the solver state variables
     z_hat = solver_z_hat[thread_offset]
     x = solver_x[thread_offset]
 
     # Compute and store the updated values back to the solver state
-    solver_y[thread_offset] = x - (1.0 / rho) * z_hat
+    solver_y[thread_offset] = _compute_projection_argument_row(x, z_hat, rho)
 
 
 @wp.kernel
@@ -628,6 +762,7 @@ def _project_to_feasible_cone(
     problem_mu: wp.array[wp.float32],
     problem_bound_lower: wp.array[wp.float32],
     problem_bound_upper: wp.array[wp.float32],
+    solver_config: wp.array[PADMMConfigStruct],
     solver_status: wp.array[PADMMStatus],
     # Outputs:
     solver_y: wp.array[wp.float32],
@@ -643,8 +778,8 @@ def _project_to_feasible_cone(
     nl = problem_nl[wid]
     nc = problem_nc[wid]
 
-    # Skip if row index exceed the problem size or if the solver has already converged
-    if iid >= (nbc + nl + nc) or status.converged > 0:
+    # Skip if row index exceed the problem size or if the solver has already stopped
+    if iid >= (nbc + nl + nc) or _is_stopped(status, solver_config[wid]):
         return
 
     # Retrieve the index offset of the vector block of the world
@@ -695,7 +830,53 @@ def _project_to_feasible_cone(
         solver_y[ccio_j + 2] = y_proj[2]
 
 
-def make_update_dual_variables_and_compute_primal_dual_residuals(use_acceleration: bool = False):
+@wp.func
+def _get_delassus_regularization(
+    sparse: wp.bool, sigma: wp.vec2f, eta: wp.float32, rho: wp.float32, rho_scale: wp.float32
+) -> wp.float32:
+    """
+    Returns the proximal regularization held by the Delassus operator on a row in the current iteration.
+
+    The dense matrix holds the regularization `sigma` set before the iterations, with the penalty `sigma - eta`
+    scaled by `rho_scale`, while the sparse operator is updated with the current scaled ALM penalty.
+    """
+    if sparse:
+        return eta + rho * rho_scale
+    return sigma[0] - (1.0 - rho_scale) * (sigma[0] - eta)
+
+
+@wp.func
+def _compute_delassus_dual_residual(
+    iterations: wp.int32,
+    P_i: wp.float32,
+    sigma: wp.float32,
+    v_i: wp.float32,
+    x_i: wp.float32,
+    Dx_p: wp.array[wp.float32],
+    index: wp.int32,
+    r_d_standard: wp.float32,
+) -> wp.float32:
+    """
+    Computes the Delassus-weighted dual residual `P^{-1} D (x - x_p)` of a constraint row,
+    and stores the product `D x` for the next iteration.
+
+    The product is recovered from the regularized linear system `(D + sigma I) x = v` as
+    `D x = v - sigma x`. The first iteration has no previous product and falls back to
+    the standard residual.
+    """
+    Dx_i = v_i - sigma * x_i
+    r_d = r_d_standard
+    if iterations > 0:
+        r_d = (1.0 / P_i) * (Dx_i - Dx_p[index])
+    Dx_p[index] = Dx_i
+    return r_d
+
+
+def make_update_dual_variables_and_compute_primal_dual_residuals(
+    use_acceleration: bool = False,
+    delassus_dual_residual: bool = False,
+    contact_primal_relative_tolerance: float = 0.0,
+):
     """
     Creates a kernel to update the dual variables and compute the primal and dual residuals.
 
@@ -703,6 +884,10 @@ def make_update_dual_variables_and_compute_primal_dual_residuals(use_acceleratio
 
     Args:
         use_acceleration: Flag indicating whether acceleration is enabled. Defaults to False.
+        delassus_dual_residual: Flag indicating whether the dual residual is weighted by
+            the Delassus matrix instead of the proximal parameters. Defaults to False.
+        contact_primal_relative_tolerance: Relative primal tolerance of the contacts, see
+            :func:`_make_project_dual_convergence_accel_kernel`. Defaults to 0.0.
 
     Returns:
         The kernel function to update dual variables and compute residuals.
@@ -713,10 +898,19 @@ def make_update_dual_variables_and_compute_primal_dual_residuals(use_acceleratio
         # Inputs:
         problem_dim: wp.array[wp.int32],
         problem_vio: wp.array[wp.int32],
+        problem_nc: wp.array[wp.int32],
+        problem_ccgo: wp.array[wp.int32],
         problem_P: wp.array[wp.float32],
         solver_config: wp.array[PADMMConfigStruct],
         solver_penalty: wp.array[PADMMPenalty],
         solver_status: wp.array[PADMMStatus],
+        problem_sparse: wp.bool,
+        solver_sigma: wp.array[wp.vec2f],
+        solver_rho_scale: wp.array[wp.float32],
+        shift_row_offset: wp.array[wp.int32],
+        shift_num_rows: wp.array[wp.int32],
+        shifts: wp.array2d[wp.float32],
+        solver_v: wp.array[wp.float32],
         solver_x: wp.array[wp.float32],
         solver_y: wp.array[wp.float32],
         solver_x_p: wp.array[wp.float32],
@@ -724,6 +918,7 @@ def make_update_dual_variables_and_compute_primal_dual_residuals(use_acceleratio
         solver_z_p: wp.array[wp.float32],
         # Outputs:
         solver_z: wp.array[wp.float32],
+        solver_Dx_p: wp.array[wp.float32],
         solver_r_prim: wp.array[wp.float32],
         solver_r_dual: wp.array[wp.float32],
         solver_r_dx: wp.array[wp.float32],
@@ -739,19 +934,20 @@ def make_update_dual_variables_and_compute_primal_dual_residuals(use_acceleratio
         # Retrieve the solver status
         status = solver_status[wid]
 
-        # Skip if row index exceed the problem size or if the solver has already converged
-        if tid >= ncts or status.converged > 0:
+        # Skip if row index exceed the problem size or if the solver has already stopped
+        if tid >= ncts or _is_stopped(status, solver_config[wid]):
             return
 
         # Retrieve the index offset of the vector block of the world
         vio = problem_vio[wid]
 
-        # Capture proximal parameter and the ALM penalty
-        eta = solver_config[wid].eta
-        rho = solver_penalty[wid].rho
-
         # Compute the index offset of the vector block of the world
         thread_offset = vio + tid
+
+        # Capture proximal parameter and the ALM penalty of the row
+        eta = solver_config[wid].eta
+        rho_w = solver_penalty[wid].rho
+        rho = rho_w * solver_rho_scale[thread_offset]
 
         # Retrieve
         P_i = problem_P[thread_offset]
@@ -764,14 +960,42 @@ def make_update_dual_variables_and_compute_primal_dual_residuals(use_acceleratio
         z_p = solver_z_p[thread_offset]
 
         # Compute and store the dual variable update
-        z = z_p + rho * (y - x)
+        z = _compute_dual_variable_row(x, y, z_p, rho)
         solver_z[thread_offset] = z
 
         # Compute the primal residual as the consensus of the primal and slack variable
-        solver_r_prim[thread_offset] = P_i * (x - y)
+        r_p = P_i * (x - y)
+
+        # Relax the primal tolerance of contact rows by the dual variable of their contact
+        if wp.static(contact_primal_relative_tolerance > 0.0):
+            tol_p = solver_config[wid].primal_tolerance
+            ccgo = problem_ccgo[wid]
+            if tol_p > 0.0 and tid >= ccgo and tid < ccgo + 3 * problem_nc[wid]:
+                ccio_j = vio + ccgo + 3 * ((tid - ccgo) // 3)
+                z_max = wp.float32(0.0)
+                for comp in range(3):
+                    idx = ccio_j + comp
+                    z_k = _compute_dual_variable_row(
+                        solver_x[idx], solver_y[idx], solver_z_p[idx], rho_w * solver_rho_scale[idx]
+                    )
+                    z_max = wp.max(z_max, wp.abs(z_k))
+                r_p *= tol_p / (tol_p + wp.static(contact_primal_relative_tolerance) * z_max)
+        solver_r_prim[thread_offset] = r_p
 
         # Compute the dual residual using the ADMM-specific shortcut
-        solver_r_dual[thread_offset] = (1.0 / P_i) * (eta * (x - x_p) + rho * (y - y_p))
+        r_d = (1.0 / P_i) * (eta * (x - x_p) + rho * (y - y_p))
+        if wp.static(delassus_dual_residual):
+            sigma = _get_delassus_regularization(
+                problem_sparse, solver_sigma[wid], eta, rho_w, solver_rho_scale[thread_offset]
+            )
+            r_d = _compute_delassus_dual_residual(
+                status.iterations, P_i, sigma, solver_v[thread_offset], x, solver_Dx_p, thread_offset, r_d
+            )
+
+            # Exclude the dropped redundant rows, whose velocity follows from the kept rows
+            if _get_row_shift(shift_row_offset, shift_num_rows, shifts, wid, tid) > 0.0:
+                r_d = 0.0
+        solver_r_dual[thread_offset] = r_d
 
         # Compute the individual iterate residuals only if acceleration is enabled
         # NOTE: These are used to compute the combined residual
@@ -786,12 +1010,18 @@ def make_update_dual_variables_and_compute_primal_dual_residuals(use_acceleratio
 
 
 @functools.cache
-def _make_project_dual_convergence_accel_kernel(reduction_size: int):
+def _make_project_dual_convergence_accel_kernel(
+    reduction_size: int, delassus_dual_residual: bool = False, contact_primal_relative_tolerance: float = 0.0
+):
     """Create one accelerated PADMM projection/update kernel per world.
 
     Each block owns one world. Threads sweep the world's constraints, write the
     slack and dual variables, reduce residual metrics, update convergence and
     acceleration state, then cache the current iterates for the next iteration.
+    If ``delassus_dual_residual`` is set, the dual residual is weighted by the
+    Delassus matrix instead of the proximal parameters. A positive
+    ``contact_primal_relative_tolerance`` adds that multiple of the largest dual
+    variable component of each contact to its primal tolerance.
     """
 
     @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
@@ -814,6 +1044,13 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
         solver_config: wp.array[PADMMConfigStruct],
         solver_penalty: wp.array[PADMMPenalty],
         solver_state_a_p: wp.array[wp.float32],
+        problem_sparse: wp.bool,
+        solver_state_sigma: wp.array[wp.vec2f],
+        solver_state_rho_scale: wp.array[wp.float32],
+        shift_row_offset: wp.array[wp.int32],
+        shift_num_rows: wp.array[wp.int32],
+        shifts: wp.array2d[wp.float32],
+        solver_state_v: wp.array[wp.float32],
         solver_state_x: wp.array[wp.float32],
         solver_state_x_p: wp.array[wp.float32],
         solver_state_y_hat_in: wp.array[wp.float32],
@@ -823,7 +1060,9 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
         # Outputs:
         solver_state_y: wp.array[wp.float32],
         solver_state_z: wp.array[wp.float32],
+        solver_state_Dx_p: wp.array[wp.float32],
         solver_state_done: wp.array[wp.int32],
+        solver_state_active_dim: wp.array[wp.int32],
         solver_state_a: wp.array[wp.float32],
         solver_state_a_factor: wp.array[wp.float32],
         solver_status: wp.array[PADMMStatus],
@@ -848,7 +1087,7 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
         # refresh the previous-state buffers so later status and info collection observe
         # consistent iterates, but skip the bookkeeping below so that the terminal state is
         # never overwritten and `solver_state_done` is decremented exactly once per world.
-        if status.converged or status.iterations >= config.max_iterations:
+        if _is_stopped(status, config):
             num_cache_iterations = (ncts + num_threads_per_block - 1) // num_threads_per_block
             for ii in range(num_cache_iterations):
                 local_id = tid + ii * num_threads_per_block
@@ -872,10 +1111,10 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
         rho = pen.rho
         inv_rho = 1.0 / rho
         eta = config.eta
+        sigma = _get_delassus_regularization(problem_sparse, solver_state_sigma[wid], eta, rho, 1.0)
 
         r_p_local = wp.float32(0.0)
         r_d_local = wp.float32(0.0)
-        r_c_local = wp.float32(0.0)
         r_dx_local = wp.float32(0.0)
         r_dy_local = wp.float32(0.0)
         r_dz_local = wp.float32(0.0)
@@ -898,12 +1137,8 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
                         y1 = solver_state_x[ccio_j + 1] - inv_rho * solver_state_z_hat_in[ccio_j + 1]
                         y2 = solver_state_x[ccio_j + 2] - inv_rho * solver_state_z_hat_in[ccio_j + 2]
                         y_proj = project_to_coulomb_cone(wp.vec3f(y0, y1, y2), problem_mu[cio + cid])
-                        x_c = wp.vec3f(
-                            solver_state_x[ccio_j],
-                            solver_state_x[ccio_j + 1],
-                            solver_state_x[ccio_j + 2],
-                        )
                         z_c = wp.vec3f(0.0, 0.0, 0.0)
+                        r_p_c = wp.float32(0.0)
 
                         for comp in range(3):
                             idx = ccio_j + comp
@@ -921,21 +1156,33 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
 
                             r_p = p_i * (x - y)
                             r_d = (1.0 / p_i) * (eta * (x - x_p) + rho * (y - y_p))
+                            if wp.static(delassus_dual_residual):
+                                r_d = _compute_delassus_dual_residual(
+                                    status.iterations, p_i, sigma, solver_state_v[idx], x, solver_state_Dx_p, idx, r_d
+                                )
                             r_dx = p_i * (x - x_p)
                             r_dy = p_i * (y - y_p)
                             r_dz = (1.0 / p_i) * (z - z_p)
 
-                            r_p_local = wp.max(r_p_local, wp.abs(r_p))
+                            r_p_c = wp.max(r_p_c, wp.abs(r_p))
                             r_d_local = wp.max(r_d_local, wp.abs(r_d))
                             r_dx_local += r_dx * r_dx
                             r_dy_local += r_dy * r_dy
                             r_dz_local += r_dz * r_dz
 
-                        r_c_local = wp.max(r_c_local, wp.abs(wp.dot(x_c, z_c)))
+                        # Relax the primal tolerance by the contact velocity, whose rounding bounds it from below,
+                        # i.e. test `r_p_c <= tol + rel * |z_c|` against the absolute tolerance `tol`
+                        if wp.static(contact_primal_relative_tolerance > 0.0):
+                            tol_p = config.primal_tolerance
+                            if tol_p > 0.0:
+                                z_max = wp.max(wp.abs(z_c[0]), wp.max(wp.abs(z_c[1]), wp.abs(z_c[2])))
+                                r_p_c *= tol_p / (tol_p + wp.static(contact_primal_relative_tolerance) * z_max)
+                        r_p_local = wp.max(r_p_local, r_p_c)
                 else:
+                    rho_i = rho * solver_state_rho_scale[thread_offset]
                     x = solver_state_x[thread_offset]
                     z_p = solver_state_z_hat_in[thread_offset]
-                    y = x - inv_rho * z_p
+                    y = _compute_projection_argument_row(x, z_p, rho_i)
                     is_bounded = nbc > 0 and local_id >= bcgo and local_id < bcgo + nbc
                     bio = problem_bcio[wid] + local_id - bcgo
                     if is_bounded:
@@ -951,13 +1198,30 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
                     y_p = solver_state_y_hat_in[thread_offset]
                     z_prev = solver_state_z_hat_in[thread_offset]
                     p_i = problem_P[thread_offset]
-                    z = z_prev + rho * (y - x)
+                    z = _compute_dual_variable_row(x, y, z_prev, rho_i)
 
                     solver_state_y[thread_offset] = y
                     solver_state_z[thread_offset] = z
 
                     r_p = p_i * (x - y)
-                    r_d = (1.0 / p_i) * (eta * (x - x_p) + rho * (y - y_p))
+                    r_d = (1.0 / p_i) * (eta * (x - x_p) + rho_i * (y - y_p))
+                    if wp.static(delassus_dual_residual):
+                        r_d = _compute_delassus_dual_residual(
+                            status.iterations,
+                            p_i,
+                            _get_delassus_regularization(
+                                problem_sparse, solver_state_sigma[wid], eta, rho, solver_state_rho_scale[thread_offset]
+                            ),
+                            solver_state_v[thread_offset],
+                            x,
+                            solver_state_Dx_p,
+                            thread_offset,
+                            r_d,
+                        )
+
+                        # Exclude the dropped redundant rows, whose velocity follows from the kept rows
+                        if _get_row_shift(shift_row_offset, shift_num_rows, shifts, wid, local_id) > 0.0:
+                            r_d = 0.0
                     r_dx = p_i * (x - x_p)
                     r_dy = p_i * (y - y_p)
                     r_dz = (1.0 / p_i) * (z - z_prev)
@@ -968,21 +1232,9 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
                     r_dy_local += r_dy * r_dy
                     r_dz_local += r_dz * r_dz
 
-                    if is_bounded:
-                        r_box = compute_box_complementarity_residual(
-                            x,
-                            z,
-                            problem_bound_lower[bio],
-                            problem_bound_upper[bio],
-                        )
-                        r_c_local = wp.max(r_c_local, wp.abs(r_box))
-                    elif nl > 0 and local_id >= lcgo and local_id < lcgo + nl:
-                        r_c_local = wp.max(r_c_local, wp.abs(x * z))
-
         # Reduce per-thread residual contributions to world-level metrics.
         r_p_tile = wp.tile_zeros(shape=reduction_size, dtype=wp.float32, storage="shared")
         r_d_tile = wp.tile_zeros(shape=reduction_size, dtype=wp.float32, storage="shared")
-        r_c_tile = wp.tile_zeros(shape=reduction_size, dtype=wp.float32, storage="shared")
         r_dx_tile = wp.tile_zeros(shape=reduction_size, dtype=wp.float32, storage="shared")
         r_dy_tile = wp.tile_zeros(shape=reduction_size, dtype=wp.float32, storage="shared")
         r_dz_tile = wp.tile_zeros(shape=reduction_size, dtype=wp.float32, storage="shared")
@@ -990,14 +1242,12 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
         active_thread = tid < num_threads_per_block
         wp.tile_scatter_masked(r_p_tile, tid, r_p_local, active_thread)
         wp.tile_scatter_masked(r_d_tile, tid, r_d_local, active_thread)
-        wp.tile_scatter_masked(r_c_tile, tid, r_c_local, active_thread)
         wp.tile_scatter_masked(r_dx_tile, tid, r_dx_local, active_thread)
         wp.tile_scatter_masked(r_dy_tile, tid, r_dy_local, active_thread)
         wp.tile_scatter_masked(r_dz_tile, tid, r_dz_local, active_thread)
 
         r_p_max = wp.tile_max(r_p_tile)[0]
         r_d_max = wp.tile_max(r_d_tile)[0]
-        r_c_max = wp.tile_max(r_c_tile)[0]
         r_dx_l2_sum = wp.tile_sum(r_dx_tile)[0]
         r_dy_l2_sum = wp.tile_sum(r_dy_tile)[0]
         r_dz_l2_sum = wp.tile_sum(r_dz_tile)[0]
@@ -1007,7 +1257,6 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
             status.iterations += 1
             status.r_p = r_p_max
             status.r_d = r_d_max
-            status.r_c = r_c_max
 
             # Inexact-ADMM: schedule the inner linear-solver tolerance from the primal residual
             # (looser early, tighter as PADMM converges). A 0 ratio keeps the fixed inner tolerance.
@@ -1019,15 +1268,11 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
             status.r_dz = wp.sqrt(r_dz_l2_sum)
             status.r_a = rho * r_dy_l2_sum + (1.0 / rho) * r_dz_l2_sum
 
-            if (
-                status.iterations > 1
-                and r_p_max <= config.primal_tolerance
-                and r_d_max <= config.dual_tolerance
-                and r_c_max <= config.compl_tolerance
-            ):
+            if status.iterations > 1 and r_p_max <= config.primal_tolerance and r_d_max <= config.dual_tolerance:
                 status.converged = 1
 
-            if status.converged or status.iterations >= config.max_iterations:
+            if _is_stopped(status, config):
+                solver_state_active_dim[wid] = 0
                 wp.atomic_sub(solver_state_done, 0, 1)
 
             if status.converged:
@@ -1102,89 +1347,6 @@ def _make_project_dual_convergence_accel_kernel(reduction_size: int):
     return _project_dual_convergence_accel
 
 
-@wp.kernel
-def _compute_complementarity_residuals(
-    # Inputs:
-    problem_nbc: wp.array[wp.int32],
-    problem_nl: wp.array[wp.int32],
-    problem_nc: wp.array[wp.int32],
-    problem_vio: wp.array[wp.int32],
-    problem_bcio: wp.array[wp.int32],
-    problem_iio: wp.array[wp.int32],
-    problem_bcgo: wp.array[wp.int32],
-    problem_lcgo: wp.array[wp.int32],
-    problem_ccgo: wp.array[wp.int32],
-    solver_status: wp.array[PADMMStatus],
-    solver_x: wp.array[wp.float32],
-    solver_z: wp.array[wp.float32],
-    problem_bound_lower: wp.array[wp.float32],
-    problem_bound_upper: wp.array[wp.float32],
-    # Outputs:
-    solver_r_c: wp.array[wp.float32],
-):
-    # Retrieve the thread index as the inequality entity index
-    wid, iid = wp.tid()
-
-    # Retrieve the solver status
-    status = solver_status[wid]
-
-    # Retrieve the number of active inequality entities in the world
-    nbc = problem_nbc[wid]
-    nl = problem_nl[wid]
-    nc = problem_nc[wid]
-
-    # Skip if row index exceed the problem size or if the solver has already converged
-    if iid >= (nbc + nl + nc) or status.converged > 0:
-        return
-
-    # Retrieve the index offsets of the inequality elements
-    iio = problem_iio[wid]
-
-    # Retrieve the index offset of the vector block of the world
-    vio = problem_vio[wid]
-
-    # Compute the index offset of the vector block of the world
-    iio_i = iio + iid
-
-    # Check if the thread should handle a bounded-multiplier constraint.
-    if nbc > 0 and iid < nbc:
-        # Retrieve the bound constraint group offset of the world
-        bcgo = problem_bcgo[wid]
-        # Compute the constraint index offset of the bound element
-        bcio_j = vio + bcgo + iid
-        # Compute the bound index offset
-        bio = problem_bcio[wid] + iid
-        # Compute directional complementarity with the lower and upper box faces
-        solver_r_c[iio_i] = compute_box_complementarity_residual(
-            solver_x[bcio_j],
-            solver_z[bcio_j],
-            problem_bound_lower[bio],
-            problem_bound_upper[bio],
-        )
-    # Check if the thread should handle a limit
-    elif nl > 0 and iid < nbc + nl:
-        # Retrieve the limit constraint group offset of the world
-        lcgo = problem_lcgo[wid]
-        # Compute the constraint index offset of the limit element
-        lcio_j = vio + lcgo + iid - nbc
-        # Compute the scalar product of the primal and dual variables
-        solver_r_c[iio_i] = solver_x[lcio_j] * solver_z[lcio_j]
-
-    # Check if the thread should handle a contact
-    elif nc > 0 and iid >= nbc + nl:
-        # Retrieve the limit constraint group offset of the world
-        ccgo = problem_ccgo[wid]
-        # Compute the index of the contact element in the inequalities array
-        cid = iid - nbc - nl
-        # Compute the index offset of the contact constraint
-        ccio_j = vio + ccgo + 3 * cid
-        # Capture 3D vectors
-        x_c = wp.vec3f(solver_x[ccio_j], solver_x[ccio_j + 1], solver_x[ccio_j + 2])
-        z_c = wp.vec3f(solver_z[ccio_j], solver_z[ccio_j + 1], solver_z[ccio_j + 2])
-        # Compute the inner product of the primal and dual variables
-        solver_r_c[iio_i] = wp.dot(x_c, z_c)
-
-
 @wp.func
 def _update_penalty(
     config: PADMMConfigStruct, pen: PADMMPenalty, iterations: wp.int32, r_p: wp.float32, r_d: wp.float32
@@ -1220,25 +1382,20 @@ def mul_mask(mask: Any, value: Any):
 
 
 @functools.cache
-def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int, n_compl_max: int):
+def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int):
     num_tiles_cts = (n_cts_max + tile_size - 1) // tile_size
-    num_tiles_i = (n_compl_max + tile_size - 1) // tile_size
 
     @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
     def _compute_infnorm_residuals(
         # Inputs:
-        problem_nbc: wp.array[wp.int32],
-        problem_nl: wp.array[wp.int32],
-        problem_nc: wp.array[wp.int32],
-        problem_iio: wp.array[wp.int32],
         problem_dim: wp.array[wp.int32],
         problem_vio: wp.array[wp.int32],
         solver_config: wp.array[PADMMConfigStruct],
         solver_r_p: wp.array[wp.float32],
         solver_r_d: wp.array[wp.float32],
-        solver_r_c: wp.array[wp.float32],
         # Outputs:
         solver_state_done: wp.array[wp.int32],
+        solver_state_active_dim: wp.array[wp.int32],
         solver_status: wp.array[PADMMStatus],
         solver_penalty: wp.array[PADMMPenalty],
         linear_solver_atol: wp.array[wp.float32],
@@ -1246,37 +1403,26 @@ def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int, n_com
         # Retrieve the thread index as the world index + thread index within block
         wid, tid = wp.tid()
 
-        # Retrieve the solver status
+        # Retrieve the solver status and configurations
         status = solver_status[wid]
+        config = solver_config[wid]
 
-        # Skip this step if already converged
-        if status.converged:
+        # Skip this step if already stopped
+        if _is_stopped(status, config):
             return
 
         # Update iteration counter
         status.iterations += 1
 
         # Capture the size of the residuals arrays
-        nbc = problem_nbc[wid]
-        nl = problem_nl[wid]
-        nc = problem_nc[wid]
         ncts = problem_dim[wid]
 
-        # Retrieve the solver configurations
-        config = solver_config[wid]
-
-        # Retrieve the index offsets of the vector block and inequality elements
+        # Retrieve the index offset of the vector block
         vio = problem_vio[wid]
-        iio = problem_iio[wid]
 
         # Extract the solver tolerances
         eps_p = config.primal_tolerance
         eps_d = config.dual_tolerance
-        eps_c = config.compl_tolerance
-
-        # Extract the maximum number of iterations
-        maxiters = config.max_iterations
-
         # Compute element-wise max over each residual vector to compute the infinity-norm
         r_p_max = wp.float32(0.0)
         r_d_max = wp.float32(0.0)
@@ -1315,38 +1461,10 @@ def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int, n_com
             r_p_max = wp.tile_max(r_p_max_acc)[0]
             r_d_max = wp.tile_max(r_d_max_acc)[0]
 
-        # Compute the infinity-norm of the complementarity residuals.
-        ni = nbc + nl + nc
-        r_c_max = wp.float32(0.0)
-        if wp.static(num_tiles_i > 1):
-            r_c_max_acc = wp.tile_zeros(num_tiles_i, dtype=wp.float32, storage="shared")
-        for tile_id in range(num_tiles_i):
-            i_id_tile = tile_id * tile_size
-            if i_id_tile >= ni:
-                break
-            iio_tile = iio + i_id_tile
-
-            # Mask out extra entries in case of heterogenous worlds
-            need_mask = i_id_tile > ni - tile_size
-            if need_mask:
-                mask = wp.tile_map(less_than_op, wp.tile_arange(tile_size, dtype=wp.int32), ni - i_id_tile)
-
-            tile = wp.tile_load(solver_r_c, shape=tile_size, offset=iio_tile)
-            tile = wp.tile_map(wp.abs, tile)
-            if need_mask:
-                tile = wp.tile_map(mul_mask, mask, tile)
-            if wp.static(num_tiles_i > 1):
-                r_c_max_acc[tile_id] = wp.tile_max(tile)[0]
-            else:
-                r_c_max = wp.tile_max(tile)[0]
-        if wp.static(num_tiles_i > 1):
-            r_c_max = wp.tile_max(r_c_max_acc)[0]
-
         if tid == 0:
             # Store the scalar metric residuals in the solver status
             status.r_p = r_p_max
             status.r_d = r_d_max
-            status.r_c = r_c_max
 
             # Inexact-ADMM: schedule the inner linear-solver tolerance from the primal residual
             # (looser early, tighter as PADMM converges). A 0 ratio keeps the fixed inner tolerance.
@@ -1354,11 +1472,12 @@ def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int, n_com
                 linear_solver_atol[wid] = wp.max(config.linear_solver_tolerance_ratio * r_p_max, FLOAT32_EPS)
 
             # Check and store convergence state
-            if status.iterations > 1 and r_p_max <= eps_p and r_d_max <= eps_d and r_c_max <= eps_c:
+            if status.iterations > 1 and r_p_max <= eps_p and r_d_max <= eps_d:
                 status.converged = 1
 
             # If converged or reached max iterations, decrement the number of active worlds
-            if status.converged or status.iterations >= maxiters:
+            if _is_stopped(status, config):
+                solver_state_active_dim[wid] = 0
                 wp.atomic_sub(solver_state_done, 0, 1)
 
             # Store the updated status
@@ -1396,14 +1515,18 @@ def make_collect_solver_info_kernel(use_acceleration: bool):
         problem_ccgo: wp.array[wp.int32],
         problem_dim: wp.array[wp.int32],
         problem_vio: wp.array[wp.int32],
-        problem_mio: wp.array[wp.int32],
         problem_mu: wp.array[wp.float32],
         problem_v_f: wp.array[wp.float32],
-        problem_D: wp.array[wp.float32],
+        problem_D_storage: wp.array2d[wp.float32],
         problem_P: wp.array[wp.float32],
         problem_bound_lower: wp.array[wp.float32],
         problem_bound_upper: wp.array[wp.float32],
+        solver_config: wp.array[PADMMConfigStruct],
         solver_state_sigma: wp.array[wp.vec2f],
+        solver_state_rho_scale: wp.array[wp.float32],
+        shift_row_offset: wp.array[wp.int32],
+        shift_num_rows: wp.array[wp.int32],
+        shifts: wp.array2d[wp.float32],
         solver_state_s: wp.array[wp.float32],
         solver_state_x: wp.array[wp.float32],
         solver_state_x_p: wp.array[wp.float32],
@@ -1434,7 +1557,6 @@ def make_collect_solver_info_kernel(use_acceleration: bool):
         solver_info_r_dz: wp.array[wp.float32],
         solver_info_r_primal: wp.array[wp.float32],
         solver_info_r_dual: wp.array[wp.float32],
-        solver_info_r_compl: wp.array[wp.float32],
         solver_info_r_pd: wp.array[wp.float32],
         solver_info_r_dp: wp.array[wp.float32],
         solver_info_r_comb: wp.array[wp.float32],
@@ -1446,6 +1568,7 @@ def make_collect_solver_info_kernel(use_acceleration: bool):
     ):
         # Retrieve the thread index as the world index
         wid = wp.tid()
+        problem_D = problem_D_storage[wid]
 
         # Retrieve the world-specific data
         nbc = problem_nbc[wid]
@@ -1458,7 +1581,6 @@ def make_collect_solver_info_kernel(use_acceleration: bool):
         lcgo = problem_lcgo[wid]
         ccgo = problem_ccgo[wid]
         vio = problem_vio[wid]
-        mio = problem_mio[wid]
         rio = solver_info_offset[wid]
         penalty = solver_penalty[wid]
         status = solver_status[wid]
@@ -1484,7 +1606,15 @@ def make_collect_solver_info_kernel(use_acceleration: bool):
         compute_cwise_vec_mul(ncts, vio, problem_P, solver_state_y, solver_info_lambdas)
 
         # Compute the post-event constraint-space velocity from the current solution: v_plus = v_f + D @ lambda
-        compute_gemv(ncts, vio, mio, sigma[0], problem_P, problem_D, solver_state_y, problem_v_f, solver_info_v_plus)
+        # NOTE: The diagonal of `D` lacks the unscaled share of the penalty, see `_update_delassus_proximal_regularization`,
+        # and holds the shifts of the dropped redundant rows
+        compute_gemv(ncts, vio, sigma[0], problem_P, problem_D, solver_state_y, problem_v_f, solver_info_v_plus)
+        rho = sigma[0] - solver_config[wid].eta
+        for i in range(ncts):
+            v_i = vio + i
+            unscaled = 1.0 - solver_state_rho_scale[v_i]
+            shift = _get_row_shift(shift_row_offset, shift_num_rows, shifts, wid, i)
+            solver_info_v_plus[v_i] += (unscaled * rho - shift) * solver_state_y[v_i] / problem_P[v_i]
 
         # Compute the De Saxce correction for each contact as: s = G(v_plus)
         compute_desaxce_corrections(nc, cio, vio, ccgo, problem_mu, solver_info_v_plus, solver_info_s)
@@ -1584,7 +1714,6 @@ def make_collect_solver_info_kernel(use_acceleration: bool):
         solver_info_r_dz[iio] = r_dz
         solver_info_r_primal[iio] = status.r_p
         solver_info_r_dual[iio] = status.r_d
-        solver_info_r_compl[iio] = status.r_c
         solver_info_r_pd[iio] = r_pd
         solver_info_r_dp[iio] = r_dp
         solver_info_r_ncp_primal[iio] = r_ncp_p
@@ -1667,7 +1796,6 @@ def make_collect_solver_info_kernel_sparse(use_acceleration: bool):
         solver_info_r_dz: wp.array[wp.float32],
         solver_info_r_primal: wp.array[wp.float32],
         solver_info_r_dual: wp.array[wp.float32],
-        solver_info_r_compl: wp.array[wp.float32],
         solver_info_r_pd: wp.array[wp.float32],
         solver_info_r_dp: wp.array[wp.float32],
         solver_info_r_comb: wp.array[wp.float32],
@@ -1815,7 +1943,6 @@ def make_collect_solver_info_kernel_sparse(use_acceleration: bool):
         solver_info_r_dz[iio] = r_dz
         solver_info_r_primal[iio] = status.r_p
         solver_info_r_dual[iio] = status.r_d
-        solver_info_r_compl[iio] = status.r_c
         solver_info_r_pd[iio] = r_pd
         solver_info_r_dp[iio] = r_dp
         solver_info_r_ncp_primal[iio] = r_ncp_p
@@ -1960,3 +2087,21 @@ def _compute_solution_vectors(
 
     # Update constraint reactions: lambda = y
     solver_lambdas[thread_offset] = y
+
+
+@wp.kernel
+def _write_padmm_world_residual(
+    # Inputs:
+    solver_config: wp.array[PADMMConfigStruct],
+    solver_status: wp.array[PADMMStatus],
+    # Outputs:
+    world_residual: wp.array[wp.float32],
+):
+    """Write the largest terminal residual of each world relative to its stopping tolerance."""
+    wid = wp.tid()
+    config = solver_config[wid]
+    status = solver_status[wid]
+    world_residual[wid] = wp.max(
+        tolerance_scaled_residual(status.r_p, config.primal_tolerance),
+        tolerance_scaled_residual(status.r_d, config.dual_tolerance),
+    )

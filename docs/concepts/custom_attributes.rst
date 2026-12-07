@@ -42,7 +42,7 @@ Declaring Custom Attributes
 Custom attributes must be declared before use via the :meth:`newton.ModelBuilder.add_custom_attribute` method. Each declaration specifies:
 
 * **name**: Attribute name
-* **frequency**: Determines array size and indexing—either a :class:`~newton.Model.AttributeFrequency` enum value (e.g., ``BODY``, ``SHAPE``, ``JOINT``, ``JOINT_DOF``, ``JOINT_COORD``, ``ARTICULATION``, ``ONCE``) or a string for custom frequencies
+* **frequency**: Determines array size and indexing—either a :class:`~newton.Model.AttributeFrequency` enum value (e.g., ``BODY``, ``SHAPE``, ``JOINT``, ``JOINT_DOF``, ``JOINT_COORD``, ``ARTICULATION``, ``WORLD``, ``ONCE``) or a string for custom frequencies. ``WORLD`` attributes have ``world_count + 1`` entries; the final entry belongs to global world ``-1`` (see :ref:`Per-world attributes`)
 * **dtype**: Warp data type (``wp.float32``, ``wp.vec3``, ``wp.quat``, etc.) or ``str`` for string attributes stored as Python lists
 * **assignment**: Which simulation object owns the attribute (``MODEL``, ``STATE``, ``CONTROL``, ``CONTACT``)
 * **default** (optional): Default value for unspecified entities. When omitted, a sensible zero-value is derived from the dtype (``0`` for scalars, identity for quaternions, ``False`` for booleans, ``""`` for strings)
@@ -131,6 +131,18 @@ When **no namespace** is specified, attributes are added directly to their assig
    )
    # → Accessible as: model.gravity_scale (array of length 1)
 
+   # WORLD frequency attributes - one value per world plus the global world
+   builder.add_custom_attribute(
+       ModelBuilder.CustomAttribute(
+           name="friction_scale",
+           frequency=Model.AttributeFrequency.WORLD,
+           dtype=wp.float32,
+           default=1.0,
+           assignment=Model.AttributeAssignment.MODEL
+       )
+   )
+   # → Accessible as: model.friction_scale (array of length world_count + 1)
+
    # String dtype attributes - stored as Python lists, not Warp arrays
    builder.add_custom_attribute(
        ModelBuilder.CustomAttribute(
@@ -217,7 +229,7 @@ Before loading assets, register solver-specific attributes:
 
    model_mujoco = builder_mujoco.finalize()
    assert hasattr(model_mujoco, "mujoco")
-   assert hasattr(model_mujoco.mujoco, "condim")
+   assert hasattr(model_mujoco.mujoco, "geom_priority")
 
 MuJoCo boolean custom attributes use a ``parse_bool`` transformer (registered by :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`) that handles strings (``"true"``/``"false"``), integers, and native booleans.
 
@@ -461,8 +473,9 @@ For more information about USD integration and the schema resolver system, see :
 Values per deformable object
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-USD imports record curves, surfaces, and volumes, but do not yet read custom
-values at ``CURVE``, ``SURFACE``, or ``VOLUME`` frequency. Unassigned rows keep
+USD imports record curves, surfaces, volumes, and point sets, but do not yet
+read custom values at ``CURVE``, ``SURFACE``, ``VOLUME``, or ``POINT_SET``
+frequency. Unassigned rows keep
 the registered attribute's default. This limitation does not affect ordinary
 deformable material parsing or the supported per-particle, per-tetrahedron,
 and per-triangle custom arrays on a ``TetMesh``.
@@ -970,8 +983,12 @@ like explicit values. The source builder and its declared default stay unchanged
 
 ``ONCE`` attributes have one value for the whole model. A source default does
 not replace an existing destination value; an explicit source value does.
-``WORLD`` reference defaults are copied into the destination world. Adding
-global entities with ``add_builder()`` does not create a world row.
+``WORLD`` values and reference defaults are copied into the destination world.
+A merge places all source entities in one world, so the source's explicit values,
+including its global value (key ``-1``), must agree; different values raise
+:class:`ValueError` before any entity is copied. Adding global entities with
+``add_builder()`` writes the global-world entry instead, never world ``0``; as for
+``ONCE``, a source reference default does not replace an existing global value.
 
 For scalar and integer-vector references, copying offsets each nonnegative
 index and preserves negative ones. Vector values may be lists, tuples, NumPy
@@ -980,9 +997,10 @@ or articulation IDs, default references for existing rows follow the same remap
 as explicit values. References to removed objects become ``-1``. These operations
 do not change the declared default for rows added later.
 
-Use ``Model.AttributeFrequency.CURVE``, ``SURFACE``, or ``VOLUME`` to reference
-built-in deformable objects. The strings ``"curve"``, ``"surface"``, and
-``"volume"`` refer to custom frequencies, regardless of registration order.
+Use ``Model.AttributeFrequency.CURVE``, ``SURFACE``, ``VOLUME``, or
+``POINT_SET`` to reference built-in deformable objects. The strings
+``"curve"``, ``"surface"``, ``"volume"``, and ``"point_set"`` refer to custom
+frequencies, regardless of registration order.
 Existing built-in strings such as ``"body"`` and ``"world"`` remain supported.
 Registering an attribute does not rewrite its ``references`` field. Finalized
 model metadata uses enum values for built-in references and strings for custom
@@ -1043,7 +1061,7 @@ Use :meth:`~newton.Model.get_custom_frequency_count` to get the count for a cust
    pair_count = model.custom_frequency_counts.get("mujoco:pair", 0)
 
 .. note::
-   When querying, use the full frequency key with namespace prefix (e.g., ``"mujoco:pair"``). This matches how attribute keys work: ``model.get_attribute_frequency("mujoco:condim")`` for a namespaced attribute.
+   When querying, use the full frequency key with namespace prefix (e.g., ``"mujoco:pair"``). This matches how attribute keys work: ``model.get_attribute_frequency("mujoco:geom_priority")`` for a namespaced attribute.
 
 ArticulationView Limitations
 ----------------------------

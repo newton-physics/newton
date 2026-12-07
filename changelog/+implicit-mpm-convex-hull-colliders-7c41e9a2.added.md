@@ -1,0 +1,1 @@
+Accept convex-hull shapes (`GeoType.CONVEX_MESH`) as `SolverImplicitMPM` colliders. A convex hull collides by the hull of its vertices, as in the rigid collision detection, instead of raising `NotImplementedError`. Building the hull requires `scipy` (`newton[importers]`).

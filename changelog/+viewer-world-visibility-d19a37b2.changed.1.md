@@ -1,0 +1,1 @@
+Apply world offsets and world visibility to loose particles and deformable surfaces in ViewerGL, including with `legacy_gui=True` and in headless mode, so they move with their world's rigid shapes. Other viewer backends keep drawing particles and deformables without world offsets.

@@ -90,6 +90,15 @@ def _check_builder_method_matches_importer_function_signature(func, method):
 
 
 class TestApi(unittest.TestCase):
+    def test_narrow_phase_keeps_pipeline_controls_private(self):
+        """Keep topology specializations and counter ownership out of the public API."""
+        from newton.geometry import NarrowPhase  # noqa: PLC0415
+
+        parameters = inspect.signature(NarrowPhase).parameters
+        for name in ("_tetrahedron_separation",):
+            self.assertNotIn(name, parameters)
+        self.assertNotIn("_counters_prepared", inspect.signature(NarrowPhase.launch_custom_write).parameters)
+
     def test_joint_target_layout_flag_removed(self):
         """Expose coordinate-shaped position targets without a layout switch."""
         import newton  # noqa: PLC0415
@@ -208,6 +217,34 @@ class TestApi(unittest.TestCase):
         self.assertEqual(link_sig.parameters["xform"].kind, inspect.Parameter.KEYWORD_ONLY)
         self.assertEqual(solver_sig.parameters["angular_damping"].kind, inspect.Parameter.KEYWORD_ONLY)
 
+    def test_particle_element_options_are_keyword_only(self):
+        """Rebind positional particle and element options with a deprecation warning."""
+        import warp as wp  # noqa: PLC0415
+
+        import newton  # noqa: PLC0415
+
+        for method_name, first_option in (
+            ("add_particle", "radius"),
+            ("add_particles", "radius"),
+            ("add_spring", "custom_attributes"),
+            ("add_tetrahedron", "k_mu"),
+        ):
+            with self.subTest(method=method_name):
+                parameter = inspect.signature(getattr(newton.ModelBuilder, method_name)).parameters[first_option]
+                self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+
+        builder = newton.ModelBuilder()
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "Passing 'radius' positionally"):
+            builder.add_particle(wp.vec3(0.0), wp.vec3(0.0), 1.0, 0.25)
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "Passing 'radius', 'flags' positionally"):
+            corners = [wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0), wp.vec3(0.0, 0.0, 1.0)]
+            builder.add_particles(corners, [wp.vec3(0.0)] * 3, [1.0] * 3, [0.5] * 3, [0] * 3)
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "Passing 'k_mu', 'k_lambda' positionally"):
+            builder.add_tetrahedron(0, 1, 2, 3, 10.0, 20.0)
+        self.assertEqual(builder.particle_radius, [0.25, 0.5, 0.5, 0.5])
+        self.assertEqual(builder.particle_flags[1:], [0, 0, 0])
+        self.assertEqual(builder.tet_materials[0][:2], (10.0, 20.0))
+
     def test_shape_opacity_follows_color(self):
         """Keep shape display arguments adjacent and keyword-only."""
         import newton  # noqa: PLC0415
@@ -235,6 +272,32 @@ class TestApi(unittest.TestCase):
                 opacity = parameters[color_index + 1]
                 self.assertEqual(opacity.name, "opacity")
                 self.assertEqual(opacity.kind, inspect.Parameter.KEYWORD_ONLY)
+
+    def test_viewer_workspace_icons_exist_in_atlas(self):
+        """Ensure every icon referenced by ViewerWorkspace exists in the viewer atlas."""
+        import newton  # noqa: PLC0415
+        from newton._src.viewer.gui.icons import ICON_NAMES  # noqa: PLC0415
+        from newton._src.viewer.gui.workspace import ViewerWorkspace  # noqa: PLC0415
+
+        valid_icons = set(ICON_NAMES)
+        for geo_id, icon in ViewerWorkspace.SHAPE_ICONS.items():
+            with self.subTest(geo_id=geo_id, icon=icon):
+                self.assertIn(icon, valid_icons, f"SHAPE_ICONS[{geo_id!r}] maps to unknown icon {icon!r}")
+        for joint in newton.JointType:
+            with self.subTest(joint=joint.name):
+                icon = ViewerWorkspace.joint_icon(joint)
+                self.assertIn(icon, valid_icons, f"JointType.{joint.name} maps to unknown icon {icon!r}")
+
+    def test_viewer_attribute_summary_covers_all_core_specs(self):
+        """Ensure attribute_summary formats every core Model AttributeSpec including notify_flags cleanly."""
+        import newton  # noqa: PLC0415
+        from newton._src.viewer.viewer_attributes import Assignment, attribute_summary  # noqa: PLC0415
+
+        for name, spec in newton.Model._CORE_ATTRIBUTE_SPECS.items():
+            summary = attribute_summary(name, spec, None, Assignment.MODEL)
+            self.assertIn(f"Model.{name}", summary)
+            if spec.notify_flags is not None:
+                self.assertIn("Notify flags:", summary)
 
 
 if __name__ == "__main__":

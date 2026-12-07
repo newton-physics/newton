@@ -1,11 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+
+from __future__ import annotations
+
 import ctypes
+import itertools
 import logging
 import os
 import sys
 import warnings
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import warp as wp
@@ -27,6 +32,10 @@ from .shaders import (
     ShaderSky,
     ShadowShader,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +189,321 @@ def fill_line_vertex_data(
     vertices[vertex_idx + 1].color = colors[tid]
 
 
+# Some drivers (Apple's OpenGL over Metal) lose precision when rasterizing
+# triangles that are much larger than the view frustum: huge ground meshes
+# shadow themselves or drop out of the frame. Triangles larger than this are
+# replaced by their intersections with rings of boxes around the camera.
+CAMERA_CLIP_TRIANGLE_SIZE = 1.0e4
+# Half size of the innermost box. Pieces of up to 512 m near the camera render
+# without artifacts. Each ring of boxes around it is four times larger, so the
+# size of the pieces grows with their distance from the camera.
+CAMERA_CLIP_HALF_SIZE = 256.0
+_CAMERA_CLIP_MAX_HALF_SIZE = 1.0e8
+# The camera may move this far from the center of the boxes before they are
+# rebuilt; a quarter of the innermost half size keeps nearby pieces small.
+_CAMERA_CLIP_RECENTER_DISTANCE = 0.25 * CAMERA_CLIP_HALF_SIZE
+# Rings overlap the next smaller ring by this fraction of its half size, so
+# rounding at the T-junctions where rings meet cannot open hairline cracks.
+_CAMERA_CLIP_RING_OVERLAP = 1.0e-3
+
+
+def _camera_clip_boxes(center, reach, overlap=True):
+    """Return boxes around ``center`` that cover at least ``reach`` along each axis.
+
+    The first box is the innermost one. Each further ring of 26 boxes fills a
+    box four times larger, minus the previous one.
+
+    Args:
+        center: World-space center of the boxes.
+        reach: Distance from ``center`` the boxes must cover along each axis.
+        overlap: Whether each ring overlaps the next smaller one. Transparent
+            surfaces need rings that do not overlap, so that every point
+            blends once; there, hairline cracks matter less than in opaque ones.
+    """
+    half_size = CAMERA_CLIP_HALF_SIZE
+    reach = min(reach, _CAMERA_CLIP_MAX_HALF_SIZE)
+    boxes = [(center - half_size, center + half_size)]
+    while half_size < reach:
+        inner = half_size * (1.0 - _CAMERA_CLIP_RING_OVERLAP) if overlap else half_size
+        # Stop the outermost ring at the reach instead of overshooting it.
+        half_size = min(4.0 * half_size, max(reach, 2.0 * half_size))
+        cuts = np.array((-half_size, -inner, inner, half_size))
+        for cell in itertools.product(range(3), repeat=3):
+            if cell != (1, 1, 1):
+                index = np.array(cell)
+                boxes.append((center + cuts[index], center + cuts[index + 1]))
+    return boxes
+
+
+def _point_vertex_attributes(vbo, ebo, stride):
+    """Point attributes 0-2 of the bound VAO at a packed ``RenderVertex`` buffer."""
+    gl = RendererGL.gl
+    gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
+    for location, (size, offset) in enumerate(((3, 0), (3, 12), (2, 24))):
+        gl.glVertexAttribPointer(location, size, gl.GL_FLOAT, gl.GL_FALSE, stride, ctypes.c_void_p(offset))
+        gl.glEnableVertexAttribArray(location)
+
+
+def _upload_buffer(buffer, data):
+    """Upload ``data`` to ``buffer`` without touching the bound VAO."""
+    gl = RendererGL.gl
+    gl.glBindBuffer(gl.GL_COPY_WRITE_BUFFER, buffer)
+    gl.glBufferData(gl.GL_COPY_WRITE_BUFFER, data.nbytes, data.ctypes.data if data.nbytes else None, gl.GL_DYNAMIC_DRAW)
+    gl.glBindBuffer(gl.GL_COPY_WRITE_BUFFER, 0)
+
+
+def _drawing_polygon_lines() -> bool:
+    """Return whether polygons are currently rasterized as lines (edge overlay and wireframe passes)."""
+    gl = RendererGL.gl
+    mode = (gl.GLint * 2)()
+    gl.glGetIntegerv(gl.GL_POLYGON_MODE, mode)
+    return mode[0] == gl.GL_LINE
+
+
+def _clip_polygon(polygon, source_edges, axis, sign, bound):
+    """Keep the part of a convex polygon with ``sign * (x[axis] - bound) <= 0``.
+
+    ``source_edges[i]`` tells whether the edge from vertex ``i`` to the next one
+    lies on an edge of the source mesh rather than on a clip plane.
+    """
+    distance = sign * (polygon[:, axis] - bound)
+    inside = distance <= 0.0
+    # A polygon that lies on a lower face belongs to the neighboring box whose
+    # upper face that is, so a surface on a shared face is kept exactly once.
+    if sign < 0.0 and not distance.any():
+        return polygon[:0], source_edges[:0]
+    if inside.all():
+        return polygon, source_edges
+    if not inside.any():
+        return polygon[:0], source_edges[:0]
+    clipped = []
+    clipped_edges = []
+    for i in range(len(polygon)):
+        j = (i + 1) % len(polygon)
+        if inside[i]:
+            clipped.append(polygon[i])
+            clipped_edges.append(source_edges[i])
+        if inside[i] != inside[j]:
+            t = distance[i] / (distance[i] - distance[j])
+            clipped.append(polygon[i] + t * (polygon[j] - polygon[i]))
+            # Leaving the box continues along the clip plane; entering it continues along edge i.
+            clipped_edges.append(not inside[i] and source_edges[i])
+    return np.array(clipped), np.array(clipped_edges)
+
+
+def _clip_triangles_to_boxes(vertices, triangles, xform, boxes):
+    """Clip local-space triangles to world-space boxes.
+
+    Args:
+        vertices: Local vertices as ``(n, 8)`` rows of position, normal and UV.
+        triangles: Vertex indices with shape ``(m, 3)``.
+        xform: Instance matrix in the column-major layout of the instance buffer.
+        boxes: ``(lower, upper)`` world-space corners of each box.
+
+    Returns:
+        Packed float32 vertices, uint32 triangle indices, and uint32 line
+        indices of the parts of the source edges that lie inside the boxes.
+    """
+    world = vertices[:, :3] @ xform[:3, :3] + xform[3, :3]
+    corners = world[triangles]
+    corner_min = corners.min(axis=1)
+    corner_max = corners.max(axis=1)
+    out_vertices = []
+    out_triangles = []
+    out_lines = []
+    count = 0
+    for lower, upper in boxes:
+        overlapping = np.all(corner_max >= lower, axis=1) & np.all(corner_min <= upper, axis=1)
+        for triangle in triangles[overlapping]:
+            # Clip in world space and carry the local attributes along.
+            polygon = np.concatenate((world[triangle], vertices[triangle]), axis=1)
+            source_edges = np.ones(3, dtype=bool)
+            for axis in range(3):
+                polygon, source_edges = _clip_polygon(polygon, source_edges, axis, 1.0, upper[axis])
+                polygon, source_edges = _clip_polygon(polygon, source_edges, axis, -1.0, lower[axis])
+            if len(polygon) < 3:
+                continue
+            out_vertices.append(polygon[:, 3:])
+            out_triangles.append([(count, count + k, count + k + 1) for k in range(1, len(polygon) - 1)])
+            out_lines.append(
+                [(count + k, count + (k + 1) % len(polygon)) for k in range(len(polygon)) if source_edges[k]]
+            )
+            count += len(polygon)
+    if not out_vertices:
+        return np.zeros((0, 8), dtype=np.float32), np.zeros(0, dtype=np.uint32), np.zeros(0, dtype=np.uint32)
+    return (
+        np.ascontiguousarray(np.concatenate(out_vertices), dtype=np.float32),
+        np.concatenate([np.asarray(t, dtype=np.uint32).reshape(-1) for t in out_triangles]),
+        np.concatenate([np.asarray(t, dtype=np.uint32).reshape(-1) for t in out_lines]),
+    )
+
+
+def _clip_triangles_to_box(vertices, triangles, xform, lower, upper):
+    """Clip local-space triangles to one world-space box; see :func:`_clip_triangles_to_boxes`."""
+    return _clip_triangles_to_boxes(vertices, triangles, xform, [(lower, upper)])
+
+
+class _CameraClip:
+    """Camera-centered pieces of the huge triangles of a mesh.
+
+    Only triangles larger than :data:`CAMERA_CLIP_TRIANGLE_SIZE` are clipped.
+    The other triangles keep drawing from the mesh's own buffers through a
+    filtered index buffer.
+    """
+
+    def __init__(self):
+        self.active = False
+        self.num_indices = 0
+        self.num_line_indices = 0
+        self.num_kept_indices = 0
+        self.vbo = None
+        self.ebo = None
+        self.kept_ebo = None
+        self._huge = None
+        self._planes = None
+        self._line_depth_bias = 0.0
+        self._center = None
+        self._key = None
+        self._mask_key = None
+
+    def destroy(self):
+        gl = RendererGL.gl
+        try:
+            if self.vbo is not None:
+                gl.glDeleteBuffers(1, self.vbo)
+                gl.glDeleteBuffers(1, self.ebo)
+                gl.glDeleteBuffers(1, self.kept_ebo)
+        except Exception:
+            pass
+        self.vbo = None
+        self.ebo = None
+        self.kept_ebo = None
+
+    def update(self, mesh, xform, view, transparent=False):
+        """Refresh the clipped pieces for the current camera.
+
+        Args:
+            mesh: The :class:`MeshGL` whose huge triangles are clipped.
+            xform: Instance matrix, or ``None`` to draw ``mesh`` unclipped.
+            view: The :class:`_CameraClipView` of the current frame.
+            transparent: Whether the geometry is blended, so that its pieces
+                must not overlap.
+        """
+        triangles = None
+        if xform is not None and mesh.is_huge(xform):
+            triangles = mesh.host_triangles()
+        if triangles is None:
+            if self.active:
+                # Free the host copy once this object stops clipping. Another
+                # object that still clips the mesh reads it back once more.
+                mesh.release_host_triangles()
+            self.reset()
+            return
+
+        gl = RendererGL.gl
+        if self.vbo is None:
+            buffers = (gl.GLuint * 3)()
+            gl.glGenBuffers(3, buffers)
+            self.vbo, self.ebo, self.kept_ebo = (gl.GLuint(b) for b in buffers)
+
+        vertices, indices, extents = triangles
+        mask_key = (id(mesh), mesh.version, xform.tobytes())
+        if mask_key != self._mask_key:
+            # Squared world size of each triangle: the local extents scaled by the
+            # lengths of the instance axes.
+            world_size_sq = (extents**2) @ np.sum(xform[:3, :3] ** 2, axis=1)
+            huge = world_size_sq > CAMERA_CLIP_TRIANGLE_SIZE**2
+            kept = np.ascontiguousarray(indices[~huge].reshape(-1), dtype=np.uint32)
+            _upload_buffer(self.kept_ebo, kept)
+            self.num_kept_indices = len(kept)
+            # Keep only the vertices of the huge triangles for re-clipping.
+            used, remapped = np.unique(indices[huge], return_inverse=True)
+            self._huge = (vertices[used], remapped.reshape(-1, 3))
+            corners = (self._huge[0][:, :3] @ xform[:3, :3] + xform[3, :3])[self._huge[1]]
+            normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+            normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1.0e-30)
+            self._planes = (normals, np.einsum("ij,ij->i", normals, corners[:, 0]))
+            self._mask_key = mask_key
+            self._key = None
+
+        camera_pos = np.asarray(view.camera_pos, dtype=np.float64)
+        # Source edges drawn as lines get no polygon offset. Bias them by the
+        # depth difference that half a pixel of the closest huge surface spans
+        # at the camera's height above it, doubled for margin.
+        normals, offsets = self._planes
+        height = np.min(np.abs(normals @ camera_pos - offsets)) if len(offsets) else np.inf
+        self._line_depth_bias = min(1.0e-3, 2.0 * view.line_depth_scale / max(height, 1.0e-6))
+
+        key = (mask_key, float(view.reach), transparent)
+        # While the camera stays within the recenter distance of the center, the
+        # pieces near it stay small and the padded boxes still reach the frustum.
+        if (
+            self.active
+            and key == self._key
+            and np.max(np.abs(camera_pos - self._center)) <= _CAMERA_CLIP_RECENTER_DISTANCE
+        ):
+            return
+
+        self._key = key
+        self._center = camera_pos
+        clipped_vertices, clipped_triangles, clipped_lines = _clip_triangles_to_boxes(
+            *self._huge,
+            xform,
+            # Pad the reach by the distance the camera may move before the next re-clip.
+            _camera_clip_boxes(camera_pos, view.reach + _CAMERA_CLIP_RECENTER_DISTANCE, overlap=not transparent),
+        )
+        # Store the line indices after the triangles so the edge overlay and
+        # wireframe passes can draw only the source mesh's edges.
+        _upload_buffer(self.vbo, clipped_vertices)
+        _upload_buffer(self.ebo, np.concatenate((clipped_triangles, clipped_lines)))
+        self.num_indices = len(clipped_triangles)
+        self.num_line_indices = len(clipped_lines)
+        self.active = True
+
+    def draw(self, vao, mesh, draw):
+        """Draw the kept triangles of ``mesh`` and the clipped pieces through ``vao``.
+
+        Args:
+            vao: Vertex array object bound to the buffers of ``mesh``.
+            mesh: The clipped :class:`MeshGL`.
+            draw: Callable taking the primitive, index count and byte offset.
+        """
+        gl = RendererGL.gl
+        gl.glBindVertexArray(vao)
+        if self.num_kept_indices:
+            gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, self.kept_ebo)
+            draw(gl.GL_TRIANGLES, self.num_kept_indices, None)
+        _point_vertex_attributes(self.vbo, self.ebo, mesh.vertex_byte_size)
+        if not _drawing_polygon_lines():
+            if self.num_indices:
+                draw(gl.GL_TRIANGLES, self.num_indices, None)
+        elif self.num_line_indices:
+            # Polygon offset does not apply to lines; move them toward the camera instead.
+            gl.glDepthRange(0.0, 1.0 - self._line_depth_bias)
+            draw(gl.GL_LINES, self.num_line_indices, ctypes.c_void_p(4 * self.num_indices))
+            gl.glDepthRange(0.0, 1.0)
+        _point_vertex_attributes(mesh.vbo, mesh.ebo, mesh.vertex_byte_size)
+
+    def reset(self):
+        """Forget the clipped pieces, for example after the mesh changed."""
+        self.active = False
+        self._center = None
+        self._key = None
+        self._mask_key = None
+
+
+class _CameraClipView(NamedTuple):
+    """Camera quantities that camera clipping needs for a frame."""
+
+    camera_pos: tuple[float, float, float]
+    """World-space camera position."""
+    reach: float
+    """Distance from the camera to the far corners of the view frustum."""
+    line_depth_scale: float
+    """Window depth that one pixel spans on a surface at unit distance below the camera."""
+
+
 class MeshGL:
     """Encapsulates mesh data and OpenGL buffers for a shape."""
 
@@ -207,6 +531,14 @@ class MeshGL:
         # Store references to input buffers and rendering data
         self.device = device
         self.hidden = hidden
+        # Inspection display state assigned by the viewer workspace.
+        self._physics_role: str | None = None
+        """X-ray role: ``"visual"``, ``"collision"``, ``"deformable"``, or None."""
+        self._physics_static = False
+        self._surface_grid = 0
+        """Adaptive surface-grid mode for wireframe and X-ray views; 0 disables it."""
+        self._display_lod = None
+        """Distance-based detail levels for large SDF isosurfaces, or None."""
         self.backface_culling = backface_culling
         self.dynamic = dynamic
 
@@ -217,6 +549,11 @@ class MeshGL:
         self._texture_source = None
         self.opacity = 1.0
         self._capsule_instancing = False
+        self.version = 0
+        self._host_triangles = None
+        self._host_triangles_version = -1
+        self._local_size = None
+        self._camera_clip = _CameraClip()
 
         # Set up vertex attributes in the packed format the shaders expect
         self.vertex_byte_size = 12 + 12 + 8
@@ -296,6 +633,8 @@ class MeshGL:
             # CUDA must release the registration before OpenGL deletes the buffer.
             self.vertex_cuda_buffer = None
             self.index_cuda_buffer = None
+            if hasattr(self, "_camera_clip"):
+                self._camera_clip.destroy()
             if hasattr(self, "vao"):
                 gl.glDeleteVertexArrays(1, self.vao)
             if hasattr(self, "vbo"):
@@ -323,6 +662,7 @@ class MeshGL:
             raise RuntimeError("Number of indices exceeds mesh capacity")
 
         self._points = points
+        self.version += 1
         self.opacity = float(np.clip(1.0 if opacity is None else opacity, 0.0, 1.0))
         self.num_points = len(points)
         self.num_indices = len(indices)
@@ -384,6 +724,66 @@ class MeshGL:
                 gl.glBufferData(gl.GL_ARRAY_BUFFER, host_vertices.nbytes, host_vertices.ctypes.data, gl.GL_STATIC_DRAW)
 
         self.update_texture(texture, reuse_texture=reuse_texture)
+
+    def is_huge(self, xform) -> bool:
+        """Return whether ``xform`` scales a triangle of this mesh beyond :data:`CAMERA_CLIP_TRIANGLE_SIZE`.
+
+        The triangle size is measured once and only the size is kept. Later
+        updates, such as skinning, read the mesh back only while it is huge, so
+        ordinary animated meshes keep their device-only update path.
+        """
+        if self.dynamic or self._capsule_instancing or self.indices is None or self.num_indices < 3:
+            return False
+        if self._local_size is None:
+            positions, triangles, _ = self._read_positions_and_triangles()
+            self._measure_triangle_size(positions, triangles)
+        if np.linalg.norm(xform[:3, :3] * self._local_size[:, None]) <= CAMERA_CLIP_TRIANGLE_SIZE:
+            return False
+        # Re-check sizes that changed since the first measurement.
+        self.host_triangles()
+        return np.linalg.norm(xform[:3, :3] * self._local_size[:, None]) > CAMERA_CLIP_TRIANGLE_SIZE
+
+    def host_triangles(self):
+        """Return host vertices, triangles and the extent of each triangle along the local axes.
+
+        Only meshes that need clipping keep this copy.
+        """
+        if self._host_triangles_version != self.version:
+            positions, triangles, host = self._read_positions_and_triangles()
+            extents = self._triangle_extents(positions, triangles)
+            self._local_size = extents.max(axis=0).astype(np.float64)
+            vertices = np.concatenate((positions, host["normal"], host["uv"]), axis=1).astype(np.float64)
+            self._host_triangles = (vertices, triangles.astype(np.int64), extents)
+            self._host_triangles_version = self.version
+        return self._host_triangles
+
+    def release_host_triangles(self):
+        """Free the host copy of the mesh, keeping only its triangle size."""
+        self._host_triangles = None
+        self._host_triangles_version = -1
+
+    def _read_positions_and_triangles(self):
+        host = self.vertices[: self.num_points].numpy()
+        return host["pos"], self.indices[: self.num_indices].numpy().reshape(-1, 3), host
+
+    @staticmethod
+    def _triangle_extents(positions, triangles):
+        """Return the extent of each triangle along each local axis."""
+        extents = np.empty((len(triangles), 3), dtype=positions.dtype)
+        for axis in range(3):
+            # Per-axis extents keep the temporaries at O(triangles).
+            a, b, c = (positions[triangles[:, k], axis] for k in range(3))
+            extents[:, axis] = np.maximum(np.maximum(a, b), c) - np.minimum(np.minimum(a, b), c)
+        return extents
+
+    def _measure_triangle_size(self, positions, triangles):
+        """Store the largest triangle extent along each local axis."""
+        self._local_size = self._triangle_extents(positions, triangles).max(axis=0).astype(np.float64)
+
+    def update_camera_clip(self, view):
+        """Clip huge triangles around the camera described by the :class:`_CameraClipView` ``view``."""
+        xform = None if self.hidden else np.eye(4)
+        self._camera_clip.update(self, xform, view, self.has_transparency())
 
     def recompute_normals(self):
         if self._points is None or self.indices is None:
@@ -455,7 +855,14 @@ class MeshGL:
             gl.glBindVertexArray(self.vao)
             gl.glVertexAttrib1f(9, self.opacity)
             gl.glVertexAttrib1f(10, 0.0)
-            gl.glDrawElements(gl.GL_TRIANGLES, self.num_indices, gl.GL_UNSIGNED_INT, None)
+            if self._camera_clip.active:
+                self._camera_clip.draw(
+                    self.vao,
+                    self,
+                    lambda mode, count, offset: gl.glDrawElements(mode, count, gl.GL_UNSIGNED_INT, offset),
+                )
+            else:
+                gl.glDrawElements(gl.GL_TRIANGLES, self.num_indices, gl.GL_UNSIGNED_INT, None)
             gl.glBindVertexArray(0)
 
     def has_transparency(self) -> bool:
@@ -571,7 +978,7 @@ class LinesGL:
             finally:
                 self.vertex_cuda_buffer.unmap()
         else:
-            host_vertices = self.vertices.numpy()
+            host_vertices = self.vertices[: 2 * self.num_lines].numpy()
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.vbo)
             gl.glBufferData(gl.GL_ARRAY_BUFFER, host_vertices.nbytes, host_vertices.ctypes.data, gl.GL_DYNAMIC_DRAW)
 
@@ -607,7 +1014,7 @@ class WireframeShapeGL:
         self.world_matrix = np.eye(4, dtype=np.float32)
         self._owns_gl = True
 
-        vertex_byte_size = 6 * 4
+        vertex_byte_size = vertex_data.shape[1] * 4
 
         self.vao = gl.GLuint()
         gl.glGenVertexArrays(1, self.vao)
@@ -625,10 +1032,17 @@ class WireframeShapeGL:
         gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, gl.GL_FALSE, vertex_byte_size, ctypes.c_void_p(3 * 4))
         gl.glEnableVertexAttribArray(1)
 
+        if vertex_data.shape[1] == 12:
+            for attribute in (2, 3):
+                gl.glVertexAttribPointer(
+                    attribute, 3, gl.GL_FLOAT, False, vertex_byte_size, ctypes.c_void_p(attribute * 12)
+                )
+                gl.glEnableVertexAttribArray(attribute)
+
         gl.glBindVertexArray(0)
 
     @classmethod
-    def create_shared(cls, owner: "WireframeShapeGL") -> "WireframeShapeGL":
+    def create_shared(cls, owner: WireframeShapeGL) -> WireframeShapeGL:
         """Create an instance that shares *owner*'s VAO/VBO."""
         obj = cls.__new__(cls)
         obj.vao = owner.vao
@@ -758,6 +1172,12 @@ class MeshInstancerGL:
         self.mesh = mesh
         self.device = mesh.device
         self.hidden = False
+        # Inspection display state assigned by the viewer workspace.
+        self._physics_role: str | None = None
+        """X-ray role: ``"visual"``, ``"collision"``, ``"deformable"``, or None."""
+        self._physics_static = False
+        self._surface_grid = 0
+        """Adaptive surface-grid mode for wireframe and X-ray views; 0 disables it."""
         self.instance_transform_buffer = None
         self.instance_color_buffer = None
         self.instance_material_buffer = None
@@ -767,6 +1187,11 @@ class MeshInstancerGL:
 
         self._has_transparency = False
         self._opacity_attribute_enabled = False
+        self._host_transforms = None
+        self._lod_draws = None
+        self._camera_clip = _CameraClip()
+        # Host copy of the single instance matrix, kept for camera clipping.
+        self._clip_xform = None
 
         self.allocate(num_instances)
         self.active_instances = num_instances
@@ -778,6 +1203,8 @@ class MeshInstancerGL:
         """Clean up OpenGL resources."""
         # CUDA must release the registration before OpenGL deletes the buffer.
         self._instance_transform_cuda_buffer = None
+        if hasattr(self, "_camera_clip"):
+            self._camera_clip.destroy()
         try:
             gl = RendererGL.gl
             if getattr(self, "vao", None) is not None:
@@ -878,28 +1305,7 @@ class MeshInstancerGL:
     def _bind_mesh_buffers(self):
         gl = RendererGL.gl
         gl.glBindVertexArray(self.vao)
-        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, self.mesh.ebo)
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.mesh.vbo)
-        gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, gl.GL_FALSE, self.mesh.vertex_byte_size, ctypes.c_void_p(0))
-        gl.glEnableVertexAttribArray(0)
-        gl.glVertexAttribPointer(
-            1,
-            3,
-            gl.GL_FLOAT,
-            gl.GL_FALSE,
-            self.mesh.vertex_byte_size,
-            ctypes.c_void_p(3 * 4),
-        )
-        gl.glEnableVertexAttribArray(1)
-        gl.glVertexAttribPointer(
-            2,
-            2,
-            gl.GL_FLOAT,
-            gl.GL_FALSE,
-            self.mesh.vertex_byte_size,
-            ctypes.c_void_p(6 * 4),
-        )
-        gl.glEnableVertexAttribArray(2)
+        _point_vertex_attributes(self.mesh.vbo, self.mesh.ebo, self.mesh.vertex_byte_size)
         gl.glBindVertexArray(0)
 
     def set_mesh(self, mesh):
@@ -945,7 +1351,7 @@ class MeshInstancerGL:
             )
 
         self.active_instances = active_count
-        # Upload the full buffer; only the first `active_instances` rows are rendered
+        # Upload only active rows, retaining the reusable device allocation.
         self._update_vbo(self.world_xforms, colors, materials, opacities)
 
     # helper to update instance transforms from points
@@ -983,15 +1389,23 @@ class MeshInstancerGL:
         active_count = self.active_instances
 
         if self._instance_transform_cuda_buffer is not None:
+            self._host_transforms = None
             vbo_transforms = self._instance_transform_cuda_buffer.map(dtype=wp.mat44, shape=(self.num_instances,))
             try:
-                wp.copy(vbo_transforms, xforms)
+                wp.copy(vbo_transforms, xforms, count=active_count)
             finally:
                 self._instance_transform_cuda_buffer.unmap()
+            # A single instance may be a huge ground; its 64-byte matrix is cheap to read back.
+            if active_count == 1:
+                self._set_clip_xform(xforms[:1].numpy())
+            else:
+                self._clip_xform = None
         else:
-            host_transforms = xforms.numpy()
+            host_transforms = xforms[:active_count].numpy()
+            self._host_transforms = host_transforms
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instance_transform_buffer)
             gl.glBufferData(gl.GL_ARRAY_BUFFER, host_transforms.nbytes, host_transforms.ctypes.data, gl.GL_DYNAMIC_DRAW)
+            self._set_clip_xform(host_transforms)
 
         # update other properties through CPU for now
         if colors is not None:
@@ -1021,10 +1435,12 @@ class MeshInstancerGL:
         if count > self.num_instances:
             raise ValueError(f"Active instance count ({count}) exceeds allocated capacity ({self.num_instances}).")
         self.active_instances = count
+        self._host_transforms = host_transforms_np[:count]
         if count > 0:
             nbytes = count * self.transform_byte_size
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instance_transform_buffer)
             gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, nbytes, host_transforms_np.ctypes.data)
+        self._set_clip_xform(host_transforms_np)
         if colors is not None:
             host_colors = np.ascontiguousarray(colors.numpy(), dtype=np.float32)
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instance_color_buffer)
@@ -1035,6 +1451,17 @@ class MeshInstancerGL:
             gl.glBufferData(gl.GL_ARRAY_BUFFER, host_materials.nbytes, host_materials.ctypes.data, gl.GL_STATIC_DRAW)
         if count > 0:
             self._update_opacity_buffer(count, opacities)
+
+    def _set_clip_xform(self, host_transforms):
+        if self.active_instances == 1:
+            self._clip_xform = np.asarray(host_transforms, dtype=np.float64).reshape(-1, 4, 4)[0].copy()
+        else:
+            self._clip_xform = None
+
+    def update_camera_clip(self, view):
+        """Clip huge triangles around the camera described by the :class:`_CameraClipView` ``view``."""
+        xform = None if self.hidden or self.active_instances != 1 else self._clip_xform
+        self._camera_clip.update(self.mesh, xform, view, self.has_transparency())
 
     def _update_opacity_buffer(self, count: int, opacities: wp.array | None):
         gl = RendererGL.gl
@@ -1108,15 +1535,86 @@ class MeshInstancerGL:
 
         gl.glBindVertexArray(self.vao)
         gl.glVertexAttrib1f(10, float(self.mesh._capsule_instancing))
-        gl.glDrawElementsInstanced(
-            gl.GL_TRIANGLES, self.mesh.num_indices, gl.GL_UNSIGNED_INT, None, self.active_instances
-        )
+        if self._lod_draws is not None:
+            original = self.mesh
+            for mesh, start, count in self._lod_draws:
+                self.mesh = mesh
+                self._bind_mesh_buffers()
+                gl.glBindVertexArray(self.vao)
+                self._instance_offset(start)
+                gl.glDrawElementsInstanced(gl.GL_TRIANGLES, mesh.num_indices, gl.GL_UNSIGNED_INT, None, count)
+            self.mesh = original
+            self._bind_mesh_buffers()
+            gl.glBindVertexArray(self.vao)
+            self._instance_offset(0)
+        elif self._camera_clip.active:
+            self._camera_clip.draw(
+                self.vao,
+                self.mesh,
+                lambda mode, count, offset: gl.glDrawElementsInstanced(
+                    mode, count, gl.GL_UNSIGNED_INT, offset, self.active_instances
+                ),
+            )
+        else:
+            gl.glDrawElementsInstanced(
+                gl.GL_TRIANGLES, self.mesh.num_indices, gl.GL_UNSIGNED_INT, None, self.active_instances
+            )
         gl.glBindVertexArray(0)
+
+    def _instance_offset(self, start: int) -> None:
+        """Select contiguous instance rows without repacking or losing picking IDs."""
+        gl = RendererGL.gl
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.instance_transform_buffer)
+        for i in range(4):
+            gl.glVertexAttribPointer(3 + i, 4, gl.GL_FLOAT, gl.GL_FALSE, 64, ctypes.c_void_p(start * 64 + i * 16))
+        for location, size, buffer in (
+            (7, 3, self.instance_color_buffer),
+            (8, 4, self.instance_material_buffer),
+            (9, 1, self.instance_opacity_buffer),
+        ):
+            if buffer is not None:
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, buffer)
+                gl.glVertexAttribPointer(
+                    location, size, gl.GL_FLOAT, gl.GL_FALSE, size * 4, ctypes.c_void_p(start * size * 4)
+                )
 
 
 class RendererGL:
     gl = None  # Class-level variable to hold the imported module
     _fallback_texture = None  # 1x1 white texture bound when no albedo is set (suppresses macOS GL warning)
+
+    # Sample count of the multi-sampled framebuffer the scene is rendered into
+    # (see _setup_frame_buffer). The window config asks for the same count so the
+    # two agree, but the scene does not depend on it: it is always resolved into
+    # a texture that is then drawn to the window.
+    MSAA_SAMPLES = 4
+
+    # The shaders target GLSL 330 core.
+    MIN_GL_VERSION = (3, 3)
+
+    # Lazily created inspection shaders; close() releases each one that exists.
+    _INSPECTION_SHADERS = (
+        "_selection_outline",
+        "_selection_surface_shader",
+        "_joint_shader",
+        "_contact_label_shader",
+        "_physics_contact_shader",
+        "_surface_grid_shader",
+        "_physics_collision_shader",
+        "_physics_shell_shader",
+    )
+
+    @staticmethod
+    def _check_gl_version(context):
+        import pyglet
+
+        info = context.get_info()
+        if not info.have_version(*RendererGL.MIN_GL_VERSION):
+            major, minor = RendererGL.MIN_GL_VERSION
+            raise pyglet.gl.ContextException(
+                f"ViewerGL requires OpenGL {major}.{minor} or newer, but the driver provides "
+                f"OpenGL {info.get_version_string()} ({info.get_renderer()})."
+            )
 
     @classmethod
     def initialize_gl(cls):
@@ -1142,6 +1640,44 @@ class RendererGL:
         return cls._fallback_texture
 
     def __init__(self, title="Newton", screen_width=1920, screen_height=1080, vsync=True, headless=None, device=None):
+        # Declared first so close() can release them after a partial initialization.
+        for name in self._INSPECTION_SHADERS:
+            setattr(self, name, None)
+        # Inspection display state, set by the viewer workspace.
+        self._physics_xray = False
+        """Draw collision, visual and deformable roles with the X-ray inspection passes."""
+        self._workspace_rect: tuple[int, int, int, int] | None = None
+        """Framebuffer rectangle of the docked viewport, or None for the whole window."""
+        self._surface_grid_enabled = False
+        """Overlay adaptive surface grids on objects with a nonzero ``_surface_grid``."""
+        self._surface_grid_objects = ()
+        # X-ray pass settings, synchronized from the workspace viewport controls.
+        self._xray_opacity = 0.65
+        """Opacity of visual shells in X-ray mode."""
+        self._xray_edges = True
+        self._xray_deformable_opacity = 0.28
+        """Opacity of deformable surfaces and skins in X-ray mode."""
+        self._xray_deformable_edges = True
+        self._xray_collision_opacity = 0.196
+        """Opacity of collision shapes in X-ray mode."""
+        self._xray_collision_edges = True
+        self._xray_proximity_range = 0.0
+        """Fade distance in multiples of ``_xray_inspection_radius``; 0 disables proximity fading."""
+        self._xray_adaptive = True
+        """Adapt X-ray wireframe detail to screen size."""
+        self._xray_inspection_radius = 0.0
+        """Largest collision radius of the visible movable shapes [m]."""
+        # Selection and contact overlays, set by the workspace inspectors.
+        self._selection_scale = 1.0
+        """GUI scale applied to selection outline widths."""
+        self._contact_labels = ()
+        """Paused contact witness points and their label text."""
+        self._contact_selection = None
+        """Contact line batch name, first selected contact and count, or None."""
+        self._contact_label_scale = 1.0
+        """GUI scale applied to contact label text."""
+        self._joint_triangles = None
+        """Selected joint angle arcs as triangle data, or None."""
         self.draw_sky = True
         self.draw_fps = True
         self.draw_shadows = True
@@ -1149,6 +1685,10 @@ class RendererGL:
         self.wireframe_line_width = 1.5  # pixels
         self.line_width = 1.5  # pixels, for all log_lines batches
         self.arrow_scale = 1.0  # screen-space multiplier on arrow line width and arrowhead size
+        self.contact_arrow_scale = 1.0
+        self.contact_normal_max_pixels = 80.0
+        self.contact_force_max_pixels = 64.0
+        self.contact_disk_scale = 0.85
         self.arrow_length_scale = 1.0  # multiplier on contact-arrow world-space length
         self.joint_scale = 1.0  # multiplier on joint-axis line length
         self.com_scale = 1.0  # multiplier on COM sphere radius
@@ -1175,17 +1715,6 @@ class RendererGL:
         self.ambient_sky = (0.8, 0.8, 0.85)
         self.ambient_ground = (0.3, 0.3, 0.35)
 
-        # On Wayland, PyOpenGL defaults to EGL which cannot see the GLX context
-        # that pyglet creates via XWayland. Force GLX so both libraries agree.
-        # Must be set before PyOpenGL is first imported (platform is selected
-        # once at import time).
-        if "PYOPENGL_PLATFORM" not in os.environ:
-            # WAYLAND_DISPLAY is the primary indicator; XDG_SESSION_TYPE is
-            # checked as a fallback for sessions where the socket is not yet set.
-            is_wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or os.environ.get("XDG_SESSION_TYPE") == "wayland"
-            if is_wayland:
-                os.environ["PYOPENGL_PLATFORM"] = "glx"
-
         try:
             import pyglet
 
@@ -1201,11 +1730,16 @@ class RendererGL:
         except ImportError as e:
             raise Exception("OpenGLRenderer requires pyglet (version >= 2.0) to be installed.") from e
 
+        # pyglet's shadow context, if any, shows the driver's version before we open a
+        # window; on OpenGL 1.1 drivers, creating windows can raise spurious GL errors.
+        if gl.current_context is not None:
+            self._check_gl_version(gl.current_context)
+
         self._title = title
 
         try:
             # try to enable MSAA
-            config = pyglet.gl.Config(sample_buffers=1, samples=8, double_buffer=True)
+            config = pyglet.gl.Config(sample_buffers=1, samples=RendererGL.MSAA_SAMPLES, double_buffer=True)
             self.window = pyglet.window.Window(
                 width=screen_width,
                 height=screen_height,
@@ -1215,11 +1749,11 @@ class RendererGL:
                 visible=not headless,
                 config=config,
             )
-            gl.glEnable(gl.GL_MULTISAMPLE)
-            # remember sample count for later (e.g., resolving FBO)
-            self.msaa_samples = 4
         except pyglet.window.NoSuchConfigException:
-            logger.warning("Could not get MSAA config, falling back to non-AA.")
+            # Only the window's own buffer loses multi-sampling here, so the
+            # scene keeps its MSAA framebuffer. _setup_frame_buffer still turns
+            # MSAA off if that framebuffer comes back incomplete.
+            logger.warning("Could not get an MSAA window config.")
             self.window = pyglet.window.Window(
                 width=screen_width,
                 height=screen_height,
@@ -1228,7 +1762,22 @@ class RendererGL:
                 vsync=vsync,
                 visible=not headless,
             )
-            self.msaa_samples = 0
+
+        try:
+            self._check_gl_version(self.window.context)
+            self._setup_renderer(gl, headless, device)
+        except BaseException:
+            # pyglet would otherwise keep the window open for the rest of the process.
+            self.window.close()
+            raise
+
+    def _setup_renderer(self, gl, headless, device):
+        """Set up the GL state, resources, and event handling for the new window."""
+        import pyglet
+
+        gl.glEnable(gl.GL_MULTISAMPLE)
+        # remember sample count for later (e.g., resolving FBO)
+        self.msaa_samples = RendererGL.MSAA_SAMPLES
 
         set_window_icon(self.window)
 
@@ -1291,6 +1840,7 @@ class RendererGL:
         self._frame_depth_texture = None
         self._frame_fbo = None
         self._frame_pbo = None
+        self._selection_instances = ()
         self._oit_fbo = None
         self._oit_accum_texture = None
         self._oit_reveal_texture = None
@@ -1336,6 +1886,38 @@ class RendererGL:
 
         if not headless:
             self._setup_window_callbacks()
+
+    def preload_inspection_shaders(self) -> None:
+        """Compile interactive display programs while the GUI is being initialized.
+
+        Keep framebuffer storage and scene geometry lazy: compiling the selection,
+        joint, contact, grid, and X-ray programs does not require a model or an
+        OIT framebuffer. Non-GUI callers retain the existing first-use paths.
+        """
+        from .contact_labels import ContactLabels  # noqa: PLC0415
+        from .joint_glyphs import JointGlyphShader  # noqa: PLC0415
+        from .physics_view import PhysicsContactShader, PhysicsShellShader, PhysicsSurfaceShader  # noqa: PLC0415
+        from .selection import SelectionOutline, SelectionSurfaceShader  # noqa: PLC0415
+        from .surface_grid import SurfaceGridShader  # noqa: PLC0415
+
+        self._make_current()
+        factories = (
+            ("_selection_outline", SelectionOutline),
+            ("_selection_surface_shader", SelectionSurfaceShader),
+            ("_joint_shader", JointGlyphShader),
+            ("_contact_label_shader", ContactLabels),
+            ("_physics_contact_shader", PhysicsContactShader),
+            ("_surface_grid_shader", SurfaceGridShader),
+            ("_physics_collision_shader", PhysicsSurfaceShader),
+            ("_physics_shell_shader", PhysicsShellShader),
+        )
+        for name, factory in factories:
+            if getattr(self, name) is None:
+                setattr(self, name, factory(self.gl))
+        if self._oit_resolve_shader is None:
+            self._oit_resolve_shader = OITResolveShader(self.gl)
+        if self._shape_transparent_shader is None:
+            self._shape_transparent_shader = ShaderShape(self.gl, enable_transparency=True)
 
     @property
     def shadow_radius(self) -> float:
@@ -1394,6 +1976,10 @@ class RendererGL:
                 # This is a non-fatal error that can be safely ignored
                 pass
 
+    def _get_scene_viewport(self) -> tuple[int, int, int, int]:
+        """Return the visible scene rectangle in framebuffer pixels."""
+        return self._workspace_rect or (0, 0, self._screen_width, self._screen_height)
+
     def render(self, camera, objects, lines=None, wireframe_shapes=None, arrows=None):
         gl = RendererGL.gl
         self._make_current()
@@ -1402,6 +1988,7 @@ class RendererGL:
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glDepthMask(True)
         gl.glDepthRange(0.0, 1.0)
+        gl.glDisable(gl.GL_SCISSOR_TEST)
 
         self.camera = camera
 
@@ -1415,9 +2002,36 @@ class RendererGL:
             d = _sun_dirs.get(camera.up_axis, _sun_dirs[2])
             self._sun_direction = d / np.linalg.norm(d)
 
+        # The far corners of the view frustum are its farthest visible points.
+        aspect = self.camera.width / self.camera.height if self.camera.height > 0 else 1.0
+        tan_half_fov = np.tan(np.radians(self.camera.fov) / 2.0)
+        viewport_height = max(self._get_scene_viewport()[3], 1)
+        clip_view = _CameraClipView(
+            camera_pos=tuple(self.camera.pos),
+            reach=self.camera.far * np.sqrt(1.0 + tan_half_fov**2 * (aspect**2 + 1.0)),
+            # Window depth is about 1 - near / distance, so a pixel that spans
+            # 2 tan(fov / 2) / height radians spans near * that much depth on a
+            # surface at unit height below the camera.
+            line_depth_scale=self.camera.near * 2.0 * tan_half_fov / viewport_height,
+        )
+        for obj in objects.values():
+            update_camera_clip = getattr(obj, "update_camera_clip", None)
+            if update_camera_clip is not None:
+                update_camera_clip(clip_view)
+
         # Store matrices for other methods
         self._view_matrix = self.camera.get_view_matrix()
         self._projection_matrix = self.camera.get_projection_matrix()
+        # Preparing a level may lazily add cached prototypes to the object map.
+        for obj in tuple(objects.values()):
+            lod = obj.mesh._display_lod if isinstance(obj, MeshInstancerGL) else None
+            if lod is not None and not obj.hidden:
+                lod.prepare(self, obj)
+        # Contact glyphs use the same analytic disks in every display mode.
+        # Keep them out of geometry and shadow passes.
+        contact_disks = {name: obj for name, obj in objects.items() if "/contacts/modes" in name}
+        if contact_disks:
+            objects = {name: obj for name, obj in objects.items() if name not in contact_disks}
         scene_has_transparency = self._scene_has_transparency(objects)
 
         # Lazy-load environment map after a valid GL context is active
@@ -1437,13 +2051,19 @@ class RendererGL:
             # Note: lines are skipped during shadow pass since they don't cast shadows
             self._render_shadow_map(objects, scene_has_transparency=scene_has_transparency)
 
-        # reset viewport
-        gl.glViewport(0, 0, self._screen_width, self._screen_height)
+        # Rasterize at the visible viewport's native resolution. The backing
+        # texture stays window-sized for UI capture, but panels incur no scene
+        # fragment shading or depth writes.
+        viewport = self._get_scene_viewport()
+        gl.glViewport(*viewport)
 
         has_msaa = getattr(self, "msaa_samples", 0) > 0 and self._frame_msaa_fbo is not None
 
         # select target framebuffer (MSAA or regular) for scene rendering
         target_fbo = self._frame_msaa_fbo if has_msaa else self._frame_fbo
+        if has_msaa:
+            gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self._frame_fbo)
+            gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
 
         # ---------------------------------------
         # Set texture as render target for MSAA resolve
@@ -1454,24 +2074,24 @@ class RendererGL:
         gl.glClearColor(*self.sky_upper, 1)
         gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
         gl.glBindVertexArray(0)
+        gl.glScissor(*viewport)
+        gl.glEnable(gl.GL_SCISSOR_TEST)
 
-        msaa_resolved = self._render_scene(objects, scene_has_transparency=scene_has_transparency)
-
-        # Render lines after main scene but before MSAA resolve
-        if lines:
-            self._render_lines(lines)
-
-        if arrows:
-            self._render_arrows(arrows)
-
-        if wireframe_shapes:
-            self._render_wireframe_shapes(wireframe_shapes)
+        msaa_resolved = self._render_scene(
+            objects,
+            scene_has_transparency=scene_has_transparency,
+            lines=lines,
+            arrows=arrows,
+            wireframe_shapes=wireframe_shapes,
+            contact_disks=contact_disks,
+        )
 
         # ------------------------------------------------------------------
         # If MSAA is enabled, resolve the multi-sample buffer into texture FBO
         # ------------------------------------------------------------------
         if has_msaa and not msaa_resolved:
             self._resolve_msaa_frame()
+        gl.glDisable(gl.GL_SCISSOR_TEST)
 
         # ------------------------------------------------------------------
         # Draw resolved texture to the screen
@@ -1491,6 +2111,8 @@ class RendererGL:
                 gl.glDrawElements(gl.GL_TRIANGLES, len(self._frame_indices), gl.GL_UNSIGNED_INT, None)
                 gl.glBindVertexArray(0)
                 gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+
+        gl.glViewport(0, 0, self._screen_width, self._screen_height)
 
         if self.draw_fps:
             gl.glClear(gl.GL_DEPTH_BUFFER_BIT)
@@ -1521,6 +2143,7 @@ class RendererGL:
 
         screen_w = max(int(self._screen_width), 1)
         screen_h = max(int(self._screen_height), 1)
+        view_x, view_y, view_w, view_h = self._get_scene_viewport()
 
         assert self._frame_fbo is not None
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self._frame_fbo)
@@ -1529,19 +2152,20 @@ class RendererGL:
         gl.glDisable(gl.GL_DEPTH_TEST)
         gl.glDepthMask(True)
         gl.glDisable(gl.GL_BLEND)
+        gl.glDisable(gl.GL_SCISSOR_TEST)
         gl.glViewport(0, 0, screen_w, screen_h)
         gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
         gl.glDepthMask(False)
 
         if texture_id is not None and texture_id != 0:
-            draw_x, draw_y = 0, 0
-            draw_w, draw_h = screen_w, screen_h
+            draw_x, draw_y = view_x, view_y
+            draw_w, draw_h = view_w, view_h
             if texture_width > 0 and texture_height > 0:
-                scale = min(screen_w / float(texture_width), screen_h / float(texture_height))
+                scale = min(view_w / float(texture_width), view_h / float(texture_height))
                 draw_w = max(1, int(round(texture_width * scale)))
                 draw_h = max(1, int(round(texture_height * scale)))
-                draw_x = max(0, (screen_w - draw_w) // 2)
-                draw_y = max(0, (screen_h - draw_h) // 2)
+                draw_x = view_x + max(0, (view_w - draw_w) // 2)
+                draw_y = view_y + max(0, (view_h - draw_h) // 2)
 
             gl.glViewport(draw_x, draw_y, draw_w, draw_h)
             gl.glActiveTexture(gl.GL_TEXTURE0)
@@ -1567,6 +2191,7 @@ class RendererGL:
                 gl.glDrawElements(gl.GL_TRIANGLES, len(self._frame_indices), gl.GL_UNSIGNED_INT, None)
                 gl.glBindVertexArray(0)
             gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+        gl.glViewport(0, 0, screen_w, screen_h)
 
         err = gl.glGetError()
         assert err == gl.GL_NO_ERROR, hex(err)
@@ -1590,6 +2215,9 @@ class RendererGL:
         Args:
             enabled: If True, enable vsync; if False, disable vsync.
         """
+        # A closed pyglet window has no GL context to apply the swap interval to.
+        if self.window.context is None:
+            return
         self.window.set_vsync(enabled)
 
     def get_vsync(self) -> bool:
@@ -1605,6 +2233,11 @@ class RendererGL:
 
     def close(self):
         self._make_current()
+        for name in self._INSPECTION_SHADERS:
+            shader = getattr(self, name)
+            if shader is not None:
+                shader.destroy()
+                setattr(self, name, None)
 
         if not self.headless:
             self.app.event_loop.dispatch_event("on_exit")
@@ -2096,10 +2729,12 @@ class RendererGL:
         self._shadow_texture = gl.GLuint()
         gl.glGenTextures(1, self._shadow_texture)
         gl.glBindTexture(gl.GL_TEXTURE_2D, self._shadow_texture)
+        # Receiver-plane corrections need precise depths across the light's large
+        # range; an unsized format lets drivers choose a low-precision depth map.
         gl.glTexImage2D(
             gl.GL_TEXTURE_2D,
             0,
-            gl.GL_DEPTH_COMPONENT,
+            gl.GL_DEPTH_COMPONENT32F,
             self._shadow_width,
             self._shadow_height,
             0,
@@ -2134,9 +2769,21 @@ class RendererGL:
         light_far = 1000.0
         camera_pos = np.array(self.camera.pos, dtype=np.float32)
         light_pos = self._sun_direction * extents
+        light_target = np.zeros(3, dtype=np.float32)
+        if self._physics_xray:
+            # Spend the existing map's texels on the inspected region. A fixed
+            # 20 m map cannot resolve contact shadows on centimeter-scale links.
+            # Keep the light's depth range independent of this lateral zoom so
+            # small extents never move the caster behind the light near plane.
+            light_target = np.asarray(self.camera.pivot, dtype=np.float32) - camera_pos
+            _, _, width, height = self._get_scene_viewport()
+            view_radius = self.camera.pivot_distance * np.tan(np.radians(self.camera.fov) * 0.5)
+            view_radius *= max(1.0, width / max(height, 1))
+            extents = min(extents, max(4.0 * view_radius, 1e-4))
+            light_pos += light_target
         light_proj = Mat4.orthogonal_projection(-extents, extents, -extents, extents, light_near, light_far)
 
-        light_view = Mat4.look_at(Vec3(*light_pos), Vec3(0.0, 0.0, 0.0), Vec3(*self.camera.get_up()))
+        light_view = Mat4.look_at(Vec3(*light_pos), Vec3(*light_target), Vec3(*self.camera.get_up()))
         self._light_space_matrix = np.array(light_proj @ light_view, dtype=np.float32)
 
         self._shadow_shader.update(self._light_space_matrix, camera_pos)
@@ -2147,27 +2794,42 @@ class RendererGL:
             shadow_objects = {
                 k: v
                 for k, v in objects.items()
-                if getattr(v, "cast_shadow", True) and not self._object_has_transparency(v)
+                if getattr(v, "cast_shadow", True) and not self._object_has_transparency(v, for_shadow=True)
             }
         else:
             shadow_objects = {k: v for k, v in objects.items() if getattr(v, "cast_shadow", True)}
-        with self._shadow_shader:
-            self._draw_objects(shadow_objects)
+        scene_draws = []
+        try:
+            for obj in shadow_objects.values():
+                lod = obj.mesh._display_lod if isinstance(obj, MeshInstancerGL) else None
+                if lod is not None and not obj.hidden:
+                    scene_draws.append((obj, obj._lod_draws))
+                    obj._lod_draws = lod.shadow_draws(self, obj)
+            with self._shadow_shader:
+                self._draw_objects(shadow_objects)
+        finally:
+            for obj, draws in scene_draws:
+                obj._lod_draws = draws
 
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0)
 
         check_gl_error()
 
     def _update_shape_shader(self, shader):
+        x, y, width, height = self._get_scene_viewport()
         shader.update(
             view_matrix=self._view_matrix,
             projection_matrix=self._projection_matrix,
-            viewport_size=(self._screen_width, self._screen_height),
+            viewport_size=(width, height),
+            viewport_origin=(x, y),
             view_pos=self.camera.pos,
             fog_color=self.sky_lower,
             up_axis=self.camera.up_axis,
             sun_direction=self._sun_direction,
             enable_shadows=self.draw_shadows,
+            # Keep contact edges precise while letting light through the
+            # inspection view, including its opaque ground and support planes.
+            shadow_strength=0.45 if self._physics_xray else 1.0,
             shadow_texture=self._shadow_texture,
             light_space_matrix=self._light_space_matrix,
             light_color=self._light_color,
@@ -2187,6 +2849,11 @@ class RendererGL:
         self,
         objects,
         scene_has_transparency: bool = False,
+        *,
+        lines: Sequence[LinesGL] | None = None,
+        arrows: Sequence[LinesGL] | None = None,
+        wireframe_shapes: Sequence[WireframeShapeGL] | None = None,
+        contact_disks: Sequence[MeshInstancerGL] | None = None,
     ) -> bool:
         gl = RendererGL.gl
         msaa_resolved = False
@@ -2194,12 +2861,40 @@ class RendererGL:
         if self.draw_sky:
             self._draw_sky()
 
-        if self.draw_wireframe:
-            gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
-
         self._update_shape_shader(self._shape_shader)
 
         opaque_objects, transparent_objects = self._split_transparent_objects(objects, scene_has_transparency)
+        self._surface_grid_objects = (
+            tuple(obj for obj in objects.values() if not obj.hidden and obj._surface_grid)
+            if self._surface_grid_enabled
+            else ()
+        )
+        shells, collisions = [], []
+        if self._physics_xray:
+            normal_transparent = []
+            for name, obj in transparent_objects:
+                role = obj._physics_role
+                if role in ("visual", "deformable"):
+                    if not obj.hidden:
+                        shells.append((name, obj))
+                elif role == "collision":
+                    if not obj.hidden:
+                        collisions.append((name, obj))
+                else:
+                    normal_transparent.append((name, obj))
+            transparent_objects = normal_transparent
+
+        wires = []
+        if self.draw_wireframe:
+            # Keep ground/grid surfaces as a spatial reference in wire mode.
+            opaque_objects = opaque_objects.copy()
+            for name, obj in tuple(opaque_objects.items()):
+                if getattr(obj, "draw_edge", True):
+                    if not obj.hidden:
+                        wires.append((name, obj))
+                    del opaque_objects[name]
+            wires.extend((name, obj) for name, obj in transparent_objects if not obj.hidden)
+            transparent_objects = []
 
         with self._shape_shader:
             gl.glDisable(gl.GL_BLEND)
@@ -2207,32 +2902,24 @@ class RendererGL:
             gl.glVertexAttrib1f(9, 1.0)
             self._draw_objects(opaque_objects)
 
-        if transparent_objects:
-            oit_supported = self._ensure_transparency_resources()
-            assert self._shape_transparent_shader is not None
-            self._update_shape_shader(self._shape_transparent_shader)
-            self._shape_transparent_shader.set_oit_enabled(oit_supported)
-            with self._shape_transparent_shader:
-                if not oit_supported:
-                    # Blend straight into the active target so transparency still
-                    # benefits from MSAA and no early resolve is needed.
-                    self._render_blended_transparent_objects(transparent_objects)
-                else:
-                    if getattr(self, "msaa_samples", 0) > 0 and self._frame_msaa_fbo is not None:
-                        self._resolve_msaa_frame()
-                        msaa_resolved = True
-                    self._render_transparent_objects(transparent_objects)
+        if collisions:
+            self._render_physics_collisions(collisions, opaque=True)
 
         gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
 
         # Edge overlay: redraw the same geometry as lines with polygon offset
         # to avoid z-fighting (per @mmacklin review on #2300).
-        if self.draw_edges:
+        if self.draw_edges and not self.draw_wireframe:
             # Skip objects that opted out of the edge overlay (e.g. ground
             # planes) via the per-object draw_edge flag. Mirrors the cast_shadow
             # filter in _render_shadow_map and keeps the decision off the checker
             # material bit (see #2808 review).
-            edge_objects = {k: v for k, v in objects.items() if getattr(v, "draw_edge", True)}
+            edge_objects = {
+                k: v
+                for k, v in objects.items()
+                if getattr(v, "draw_edge", True)
+                and not (self._physics_xray and v._physics_role in ("visual", "collision", "deformable"))
+            }
             self._edge_shader.update(
                 view_matrix=self._view_matrix,
                 projection_matrix=self._projection_matrix,
@@ -2247,6 +2934,83 @@ class RendererGL:
             gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
             gl.glDisable(gl.GL_POLYGON_OFFSET_LINE)
 
+        envelopes = {}
+        if wireframe_shapes and self._physics_xray:
+            envelopes = {
+                name: obj for name, obj in wireframe_shapes.items() if "/sdf_margin_wf/" in name and not obj.hidden
+            }
+            wireframe_shapes = {name: obj for name, obj in wireframe_shapes.items() if name not in envelopes}
+
+        # Diagnostics participate in scene depth. Composite transparent surfaces
+        # afterward so those in front attenuate glyphs, while surfaces behind
+        # them fail the same depth test as they do for ordinary geometry.
+        if lines:
+            self._render_lines(lines)
+        if arrows:
+            self._render_arrows(arrows)
+        if wireframe_shapes:
+            self._render_wireframe_shapes(wireframe_shapes)
+        if contact_disks:
+            if self._physics_contact_shader is None:
+                from .physics_view import PhysicsContactShader  # noqa: PLC0415
+
+                self._physics_contact_shader = PhysicsContactShader(gl)
+            self._physics_contact_shader.render(self, contact_disks)
+        if self._contact_labels:
+            if self._contact_label_shader is None:
+                from .contact_labels import ContactLabels  # noqa: PLC0415
+
+                self._contact_label_shader = ContactLabels(gl)
+            self._contact_label_shader.render(self, self._contact_labels)
+        if self._joint_triangles is not None:
+            if self._joint_shader is None:
+                from .joint_glyphs import JointGlyphShader  # noqa: PLC0415
+
+                self._joint_shader = JointGlyphShader(gl)
+            self._joint_shader.render(self._joint_triangles[0], depth_equal=True)
+
+        has_msaa = getattr(self, "msaa_samples", 0) > 0 and self._frame_msaa_fbo is not None
+        if self._selection_instances:
+            if has_msaa:
+                self._resolve_msaa_frame()
+                msaa_resolved = True
+            if self._selection_outline is None:
+                from .selection import SelectionOutline  # noqa: PLC0415
+
+                self._selection_outline = SelectionOutline(gl)
+            self._selection_outline.render(self, self._selection_instances)
+
+        joint_transparency = self._joint_triangles is not None and len(self._joint_triangles[1])
+        selected_surfaces = any(index == -1 for _, index in self._selection_instances)
+        if (
+            transparent_objects
+            or shells
+            or collisions
+            or wires
+            or joint_transparency
+            or selected_surfaces
+            or envelopes
+            or self._surface_grid_objects
+        ):
+            oit_supported = self._ensure_transparency_resources()
+            assert self._shape_transparent_shader is not None
+            self._update_shape_shader(self._shape_transparent_shader)
+            self._shape_transparent_shader.set_oit_enabled(oit_supported)
+            with self._shape_transparent_shader:
+                if not oit_supported:
+                    target = self._frame_msaa_fbo if has_msaa and not msaa_resolved else self._frame_fbo
+                    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, target)
+                    self._render_blended_transparent_objects(
+                        transparent_objects, shells=shells, collisions=collisions, wires=wires, envelopes=envelopes
+                    )
+                else:
+                    if has_msaa and not msaa_resolved:
+                        self._resolve_msaa_frame()
+                        msaa_resolved = True
+                    self._render_transparent_objects(
+                        transparent_objects, shells=shells, collisions=collisions, wires=wires, envelopes=envelopes
+                    )
+
         check_gl_error()
         return msaa_resolved
 
@@ -2257,21 +3021,30 @@ class RendererGL:
         gl.glReadBuffer(gl.GL_COLOR_ATTACHMENT0)
         gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self._frame_fbo)
         gl.glDrawBuffer(gl.GL_COLOR_ATTACHMENT0)
+        x, y, width, height = self._get_scene_viewport()
         gl.glBlitFramebuffer(
-            0,
-            0,
-            self._screen_width,
-            self._screen_height,
-            0,
-            0,
-            self._screen_width,
-            self._screen_height,
+            x,
+            y,
+            x + width,
+            y + height,
+            x,
+            y,
+            x + width,
+            y + height,
             gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT,
             gl.GL_NEAREST,
         )
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self._frame_fbo)
 
-    def _render_blended_transparent_objects(self, transparent_objects):
+    def _render_blended_transparent_objects(
+        self,
+        transparent_objects,
+        *,
+        shells: Sequence[MeshInstancerGL] = (),
+        collisions: Sequence[MeshInstancerGL] = (),
+        wires: Sequence[MeshInstancerGL] = (),
+        envelopes: Sequence[WireframeShapeGL] | None = None,
+    ):
         """Draw transparent objects with source-alpha blending into the active target.
 
         Used when weighted OIT is unavailable. Blending is unsorted, so
@@ -2284,13 +3057,40 @@ class RendererGL:
         gl.glBlendEquation(gl.GL_FUNC_ADD)
         gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
         gl.glDepthMask(False)
+        # Like other diagnostics, selection must be attenuated by transparent
+        # foreground surfaces even on the non-OIT fallback path.
+        self._render_selected_surfaces(oit=False)
+        self._shape_transparent_shader.use()
+        if self.draw_wireframe:
+            gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
         for _name, obj in transparent_objects:
             if hasattr(obj, "render"):
                 obj.render()
+        if shells:
+            self._render_physics_shells(shells, oit=False)
+        if collisions:
+            self._render_physics_collisions(collisions, opaque=False, oit=False)
+            self._render_physics_shells(collisions, oit=False, collision=True)
+        if wires:
+            self._render_physics_shells(wires, oit=False, wire_only=True)
+        self._render_surface_grid(oit=False)
+        gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
+        if self._joint_triangles is not None:
+            self._joint_shader.render(self._joint_triangles[1])
+        if envelopes:
+            self._render_wireframe_shapes(envelopes, transparent=True)
         gl.glDepthMask(True)
         gl.glDisable(gl.GL_BLEND)
 
-    def _render_transparent_objects(self, transparent_objects):
+    def _render_transparent_objects(
+        self,
+        transparent_objects,
+        *,
+        shells: Sequence[MeshInstancerGL] = (),
+        collisions: Sequence[MeshInstancerGL] = (),
+        wires: Sequence[MeshInstancerGL] = (),
+        envelopes: Sequence[WireframeShapeGL] | None = None,
+    ):
         gl = RendererGL.gl
         assert self._oit_resolve_shader is not None
 
@@ -2303,9 +3103,25 @@ class RendererGL:
         gl.glBlendFunci(0, gl.GL_ONE, gl.GL_ONE)
         gl.glBlendFunci(1, gl.GL_ZERO, gl.GL_ONE_MINUS_SRC_COLOR)
         gl.glDepthMask(False)
+        if self.draw_wireframe:
+            gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
         for _name, obj in transparent_objects:
             if hasattr(obj, "render"):
                 obj.render()
+        if shells:
+            self._render_physics_shells(shells, oit=True)
+        if collisions:
+            self._render_physics_collisions(collisions, opaque=False, oit=True)
+            self._render_physics_shells(collisions, oit=True, collision=True)
+        if wires:
+            self._render_physics_shells(wires, oit=True, wire_only=True)
+        self._render_surface_grid(oit=True)
+        gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
+        if self._joint_triangles is not None:
+            self._joint_shader.render(self._joint_triangles[1], oit=True, reference=self.camera.pivot_distance)
+        self._render_selected_surfaces(oit=True)
+        if envelopes:
+            self._render_wireframe_shapes(envelopes, oit=True, transparent=True)
         gl.glDepthMask(True)
         gl.glDisable(gl.GL_BLEND)
 
@@ -2333,11 +3149,51 @@ class RendererGL:
         gl.glDisable(gl.GL_BLEND)
         gl.glEnable(gl.GL_DEPTH_TEST)
 
+    def _render_selected_surfaces(self, *, oit: bool) -> None:
+        meshes = [obj for obj, index in self._selection_instances if index == -1]
+        if not meshes:
+            return
+        if self._selection_surface_shader is None:
+            from .selection import SelectionSurfaceShader  # noqa: PLC0415
+
+            self._selection_surface_shader = SelectionSurfaceShader(self.gl)
+        self._selection_surface_shader.render(self, meshes, oit=oit)
+
+    def _render_surface_grid(self, *, oit: bool) -> None:
+        if not self._surface_grid_objects:
+            return
+        if self._surface_grid_shader is None:
+            from .surface_grid import SurfaceGridShader  # noqa: PLC0415
+
+            self._surface_grid_shader = SurfaceGridShader(self.gl)
+        self._surface_grid_shader.render(self, self._surface_grid_objects, oit=oit)
+
+    def _render_physics_collisions(
+        self, objects: Sequence[MeshInstancerGL], *, opaque: bool, oit: bool = False, visual: bool = False
+    ) -> None:
+        if self._physics_collision_shader is None:
+            from .physics_view import PhysicsSurfaceShader  # noqa: PLC0415
+
+            self._physics_collision_shader = PhysicsSurfaceShader(self.gl)
+        self._physics_collision_shader.render(self, objects, opaque=opaque, oit=oit, visual=visual)
+
+    def _render_physics_shells(
+        self, objects: Sequence[MeshInstancerGL], *, oit: bool, collision: bool = False, wire_only: bool = False
+    ) -> None:
+        if not collision and not wire_only:
+            self._render_physics_collisions(objects, opaque=False, oit=oit, visual=True)
+        if self._physics_shell_shader is None:
+            from .physics_view import PhysicsShellShader  # noqa: PLC0415
+
+            self._physics_shell_shader = PhysicsShellShader(self.gl)
+        self._physics_shell_shader.render(self, objects, oit=oit, collision=collision, wire_only=wire_only)
+
     def _render_lines(self, lines):
         """Render all line objects using the geometry-shader wide-line pipeline."""
         gl = RendererGL.gl
-        inv_asp = float(self._screen_height) / float(max(self._screen_width, 1))
-        clip_width = max(0.0, self.line_width) * 2.0 / max(self._screen_height, 1)
+        _, _, width, height = self._get_scene_viewport()
+        inv_asp = float(height) / float(max(width, 1))
+        clip_width = max(0.0, self.line_width) * 2.0 / max(height, 1)
 
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glDisable(gl.GL_CULL_FACE)
@@ -2354,7 +3210,31 @@ class RendererGL:
                 alpha=1.0,
             )
             self._wireframe_shader.set_world(identity)
-            for line_obj in lines.values():
+            selection = self._contact_selection
+            for name, line_obj in lines.items():
+                witness = name.endswith("/contacts/witnesses")
+                selected = (
+                    selection[1] // selection[2]
+                    if witness and selection is not None and selection[0] == name.removesuffix("/witnesses") + "/modes"
+                    else -1
+                )
+                gl.glUniform1i(self._wireframe_shader.loc_selected_line, selected)
+                gl.glUniform1f(self._wireframe_shader.loc_alpha, 0.9 if witness else 1.0)
+                # Match the collision-shell fade distance without reading any
+                # per-contact data. Near witnesses stay clear; distant connectors
+                # recede while preserving scene depth and selection color.
+                fade_distance = 0.0
+                if witness and self._physics_xray:
+                    # Connectors are narrow diagnostics, so let them recede
+                    # sooner than the much broader surface shells.
+                    fade_distance = (
+                        0.25 * self._xray_inspection_radius * self._projection_matrix[5] * self._xray_proximity_range
+                    )
+                gl.glUniform1f(self._wireframe_shader.loc_fade_distance, fade_distance)
+                gl.glUniform1f(
+                    self._wireframe_shader.loc_line_width,
+                    max(clip_width, 4.0 / max(height, 1)) if witness else clip_width,
+                )
                 if hasattr(line_obj, "render"):
                     line_obj.render()
 
@@ -2364,10 +3244,11 @@ class RendererGL:
     def _render_arrows(self, arrows):
         """Render arrow batches (wide line + arrowhead triangle per segment)."""
         gl = RendererGL.gl
-        inv_asp = float(self._screen_height) / float(max(self._screen_width, 1))
+        _, _, width, height = self._get_scene_viewport()
+        inv_asp = float(height) / float(max(width, 1))
         scale = max(0.0, self.arrow_scale)
-        clip_width = (2.0 * scale) * 2.0 / max(self._screen_height, 1)
-        clip_arrow = (8.0 * scale) * 2.0 / max(self._screen_height, 1)
+        clip_width = (2.0 * scale) * 2.0 / max(height, 1)
+        clip_arrow = (8.0 * scale) * 2.0 / max(height, 1)
 
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glDisable(gl.GL_CULL_FACE)
@@ -2385,34 +3266,57 @@ class RendererGL:
                 alpha=1.0,
             )
             self._arrow_shader.set_world(identity)
-            for arrow_obj in arrows.values():
+            for name, arrow_obj in arrows.items():
                 if hasattr(arrow_obj, "render"):
+                    normal = "/contacts/normals" in name
+                    force = "/contacts/forces" in name
+                    # Keep linear force scaling below the display cap; extreme
+                    # impulses must not draw lines across the whole viewport.
+                    limit = (
+                        self.contact_force_max_pixels if force else self.contact_normal_max_pixels if normal else 0.0
+                    )
+                    thickness = self.contact_arrow_scale if force or normal else 1.0
+                    gl.glUniform1f(self._arrow_shader.loc_line_width, clip_width * thickness)
+                    gl.glUniform1f(self._arrow_shader.loc_arrow_size, clip_arrow * thickness)
+                    gl.glUniform1f(self._arrow_shader.loc_max_length, limit * 2.0 / max(height, 1))
                     arrow_obj.render()
 
         gl.glDisable(gl.GL_BLEND)
         check_gl_error()
 
-    def _render_wireframe_shapes(self, wireframe_shapes):
+    def _render_wireframe_shapes(self, wireframe_shapes, *, oit: bool = False, transparent: bool = False):
         """Render wireframe shapes using the geometry-shader line expansion."""
         gl = RendererGL.gl
-        inv_asp = float(self._screen_height) / float(max(self._screen_width, 1))
-        clip_width = self.wireframe_line_width * 2.0 / max(self._screen_height, 1)
+        _, _, width, height = self._get_scene_viewport()
+        inv_asp = float(height) / float(max(width, 1))
+        clip_width = self.wireframe_line_width * 2.0 / max(height, 1)
 
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glDisable(gl.GL_CULL_FACE)
         gl.glEnable(gl.GL_BLEND)
-        gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+        if not oit:
+            gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
 
         with self._wireframe_shader:
             self._wireframe_shader.update_frame(
                 self._view_matrix, self._projection_matrix, inv_asp, line_width=clip_width
             )
-            for shape in wireframe_shapes.values():
+            gl.glUniform1i(self._wireframe_shader.loc_oit, oit)
+            gl.glUniform1f(self._wireframe_shader.loc_reference, 1.0 / max(self.camera.pivot_distance, 1e-6))
+            for name, shape in wireframe_shapes.items():
+                adaptive = self._physics_xray and "/sdf_margin_wf/" in name
+                gl.glUniform1f(self._wireframe_shader.loc_adaptive, float(height) if adaptive else 0.0)
+                gl.glUniform1f(self._wireframe_shader.loc_alpha, 0.48 if adaptive else 0.7)
+                gl.glUniform1f(
+                    self._wireframe_shader.loc_line_width,
+                    min(clip_width, 2.0 / max(height, 1)) if adaptive else clip_width,
+                )
                 if not shape.hidden and shape.num_vertices > 0:
                     self._wireframe_shader.set_world(shape.world_matrix)
                     shape.render()
 
-        gl.glDisable(gl.GL_BLEND)
+        if not transparent:
+            gl.glDisable(gl.GL_BLEND)
         check_gl_error()
 
     def _draw_objects(self, objects):
@@ -2422,7 +3326,13 @@ class RendererGL:
 
         check_gl_error()
 
-    def _object_has_transparency(self, obj) -> bool:
+    def _object_has_transparency(self, obj, *, for_shadow: bool = False) -> bool:
+        if self._physics_xray:
+            role = obj._physics_role
+            # Proximity is a viewing aid; physical shadows must stay stable as
+            # the camera moves. Still respect genuinely hidden/alpha materials.
+            if role in ("visual", "collision", "deformable") and not for_shadow:
+                return True
         has_transparency = getattr(obj, "has_transparency", False)
         return bool(has_transparency() if callable(has_transparency) else has_transparency)
 

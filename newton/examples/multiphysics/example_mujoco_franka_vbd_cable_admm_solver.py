@@ -144,9 +144,10 @@ class Example:
         shapes_per_world = template.shape_count
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        builder.replicate(template, copy_count=self.world_count)
-        self._expand_world_indices(bodies_per_world, joints_per_world, shapes_per_world)
         self.ground_shapes = [self._emit_ground_plane(builder)]
+        shape_start = builder.shape_count
+        builder.replicate(template, copy_count=self.world_count)
+        self._expand_world_indices(bodies_per_world, joints_per_world, shapes_per_world, shape_start)
 
         builder.color()
         self.model = builder.finalize()
@@ -328,7 +329,6 @@ class Example:
         )
         return builder.add_rod(
             rod=rod,
-            body_frame_origin="start",
             cfg=cable_cfg,
             stretch_stiffness=stretch_stiffness,
             stretch_damping=2.0e-2,
@@ -391,16 +391,20 @@ class Example:
         builder.add_articulation(joints, label="xpbd_chain")
         return bodies, joints
 
-    def _expand_world_indices(self, bodies_per_world: int, joints_per_world: int, shapes_per_world: int) -> None:
-        def expand(ids: list[int], stride: int) -> list[int]:
-            return [world * stride + id_ for world in range(self.world_count) for id_ in ids]
+    def _expand_world_indices(
+        self, bodies_per_world: int, joints_per_world: int, shapes_per_world: int, shape_start: int
+    ) -> None:
+        """Expand template ids to all worlds; replicated shapes begin at ``shape_start``."""
+
+        def expand(ids: list[int], stride: int, start: int = 0) -> list[int]:
+            return [start + world * stride + id_ for world in range(self.world_count) for id_ in ids]
 
         self.franka_bodies = expand(self.franka_bodies, bodies_per_world)
         self.franka_joints = expand(self.franka_joints, joints_per_world)
-        self.franka_shapes = expand(self.franka_shapes, shapes_per_world)
+        self.franka_shapes = expand(self.franka_shapes, shapes_per_world, shape_start)
         self.payload_bodies = expand(self.payload_bodies, bodies_per_world)
         self.payload_joints = expand(self.payload_joints, joints_per_world)
-        self.payload_shapes = expand(self.payload_shapes, shapes_per_world)
+        self.payload_shapes = expand(self.payload_shapes, shapes_per_world, shape_start)
 
     def _count_admm_shape_pairs_per_world(self) -> None:
         shape_body = self.model.shape_body.numpy()
@@ -573,13 +577,18 @@ class Example:
         )
         wp.copy(dest=self.control_joint_target_q[:, : self.n_coords], src=self.ik_joint_q)
 
-        for _ in range(self.sim_substeps):
+        # A captured frame must end on the buffer it started from, so an odd count copies its last substep back.
+        need_state_copy = self.use_graph and self.sim_substeps % 2 == 1
+        for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
             newton.examples.apply_coupled_viewer_forces(self, self.state_0)
             self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
             newton.eval_ik(self.model, self.state_1, self.state_1.joint_q, self.state_1.joint_qd)
-            self.state_0, self.state_1 = self.state_1, self.state_0
+            if need_state_copy and substep == self.sim_substeps - 1:
+                self.state_0.assign(self.state_1)
+            else:
+                self.state_0, self.state_1 = self.state_1, self.state_0
 
     def step(self):
         self.update_ik_targets()

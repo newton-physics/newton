@@ -1,0 +1,1 @@
+Add an optional `requires_grad` argument to `DriveBase.finalize()`. `Actuator` passes it to drives whose override accepts it, so custom drives can allocate differentiable state only when the actuator needs it; overrides with the previous signature keep working.
