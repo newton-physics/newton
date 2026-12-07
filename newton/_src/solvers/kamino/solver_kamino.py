@@ -948,17 +948,22 @@ class SolverKamino(SolverBase, CouplingInterface):
             rigid_contact_max = model.rigid_contact_max
 
         # Round up to the nearest multiple of the world count to account for Kamino's per world capacity.
+        # NOTE: An owned pipeline without capacity allocates no contacts, since ContactsKamino reads
+        # a zero capacity as its default capacity.
         # TODO: Bound the per-world capacity more tightly.
-        world_max_contacts = [(rigid_contact_max + world_count - 1) // world_count] * world_count
-        self._contacts_kamino = self._kamino.ContactsKamino(
-            capacity=world_max_contacts,
-            device=self.model.device,
-            remappable=True,
-        )
+        self._contacts_kamino = None
+        if collision_pipeline is None or rigid_contact_max > 0:
+            world_max_contacts = [(rigid_contact_max + world_count - 1) // world_count] * world_count
+            self._contacts_kamino = self._kamino.ContactsKamino(
+                capacity=world_max_contacts,
+                device=self.model.device,
+                remappable=True,
+            )
 
         # Run the owned pipeline at the mid-point when integrating with Moreau-Jean
+        midpoint_detection = collision_pipeline is not None and config.integrator == "moreau" and model.body_count > 0
         self._pipeline_detector = None
-        if collision_pipeline is not None and config.integrator == "moreau" and model.body_count > 0:
+        if midpoint_detection and self._contacts_kamino is not None:
             self._pipeline_detector = _PipelineDetector(self)
 
         # Initialize the internal Kamino solver
@@ -966,7 +971,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             model=self._model_kamino,
             contacts=self._contacts_kamino,
             config=self._config,
-            midpoint_detection=self._pipeline_detector is not None,
+            midpoint_detection=midpoint_detection,
         )
 
         # Initialize the internal Kamino control wrapper
@@ -1259,9 +1264,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         elif contacts is not None:
             if rigid_mode == SolverBase.CollisionFrequencyType.PRE_INIT:
                 self._run_rigid_collision(state_in, dt)
-            if self.model.body_count > 0:
+            if self.model.body_count > 0 and self._contacts_kamino is not None:
                 self._convert_newton_contacts(state_in, contacts, self._contacts_kamino, dt)
-        else:
+        elif self._contacts_kamino is not None:
             # Clear the internal contacts container to avoid using stale contacts from previous steps.
             self._contacts_kamino.clear()
 
@@ -1484,7 +1489,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             raise TypeError(f"state must be of type State, got {type(state)}")
 
         # Skip the conversion if contacts have not been allocated
-        if self._contacts_kamino.model_max_contacts_host == 0:
+        if self._contacts_kamino is None:
             return
 
         # If all checks pass, proceed to convert contacts from Kamino to Newton format

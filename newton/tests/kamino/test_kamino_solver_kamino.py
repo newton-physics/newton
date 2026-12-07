@@ -810,6 +810,17 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         state_out = model.state()
         solver.step(state_in, state_out, None, None, dt=1.0 / 60.0)
 
+        # An owned pipeline without capacity reserves no contact constraints
+        for integrator, integrator_class in (("euler", "IntegratorEuler"), ("moreau", "IntegratorMoreauJean")):
+            with self.subTest(integrator=integrator):
+                pipeline = newton.CollisionPipeline(model, rigid_contact_max=0)
+                config = SolverKamino.Config(integrator=integrator)
+                solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+                self.assertIsNone(solver._contacts_kamino)
+                self.assertEqual(solver._model_kamino.size.sum_of_max_contacts, 0)
+                self.assertEqual(type(solver._solver_kamino._integrator).__name__, integrator_class)
+                solver.step(state_in, state_out, None, None, dt=1.0 / 60.0)
+
 
 def _tolerance_scaled(residual: np.ndarray, tolerance: np.ndarray) -> np.ndarray:
     """Divide by tolerance; a zero tolerance maps zero residuals to zero and others to infinity.
