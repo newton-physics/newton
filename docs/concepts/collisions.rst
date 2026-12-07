@@ -2838,8 +2838,9 @@ argument on :class:`~CollisionPipeline` selects one of three modes:
   travelling with one body's translation, then overwrite
   each matched contact's body-frame contact points (``point0``/``point1``),
   offsets (``offset0``/``offset1``), and world-frame ``normal`` with the
-  saved previous-frame values when the contact is penetrating and the saved
-  witnesses remain within the position threshold of the fresh witnesses.
+  saved previous-frame values when the margin-adjusted gap is at most the
+  position threshold and both saved witnesses remain within that threshold
+  of the fresh witnesses.
   The remaining contact fields
   (``shape0``/``shape1``, ``margin0``/``margin1``) are either key-derived
   or per-shape constants and so are already identical for a matched
@@ -2933,7 +2934,8 @@ narrow-phase geometry. A travelling contact can retain its match index and
 solver history even when its material witnesses move around a rolling or
 spinning body. If either transported witness lies farther than
 ``contact_matching_pos_threshold`` from its fresh contact point, replay keeps
-the fresh geometry. Matched separated contacts also keep fresh geometry.
+the fresh geometry. It also keeps fresh geometry when the gap along the fresh
+normal, after subtracting both contact margins, exceeds that same threshold.
 The retained geometry becomes the saved history for the next frame.
 A contact is reported as broken when neither matching rule accepts a previous
 contact or the normal threshold fails. One-to-one matching can also reject a

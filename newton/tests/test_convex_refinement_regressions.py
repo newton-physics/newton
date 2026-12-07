@@ -374,6 +374,35 @@ def test_refinement_triangle_box_seam(test, device):
     test.assertGreater(float(np.max(np.linalg.norm(normals[:, :2], axis=1))), 0.1)
 
 
+def test_refinement_sphere_on_scaled_mesh_crease(test, device):
+    """Keep sphere contacts on creases amplified by nonuniform mesh scale."""
+    mesh = newton.Mesh(
+        [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, -1.0e-7), (0.0, -1.0, -1.0e-7)],
+        [0, 1, 2, 1, 0, 3],
+        compute_inertia=False,
+    )
+    builder = newton.ModelBuilder()
+    pairs = []
+    for i, scale in enumerate(((1.0, 1.0, 1.0), (1.0, 1.0, 1.0e7), (-1.0, 1.0, 1.0e7))):
+        x = 3.0 * i
+        mesh_shape = builder.add_shape_mesh(-1, xform=wp.transform((x, 0.0, 0.0)), mesh=mesh, scale=scale)
+        body = builder.add_body(xform=wp.transform((x, 0.0, 0.112)))
+        sphere = builder.add_shape_sphere(body, radius=0.12)
+        pairs.append((mesh_shape, sphere))
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    shape1 = contacts.rigid_contact_shape1.numpy()[:count]
+    for mesh_shape, sphere in pairs:
+        with test.subTest(mesh_shape=mesh_shape):
+            test.assertTrue(
+                np.any(((shape0 == mesh_shape) & (shape1 == sphere)) | ((shape1 == mesh_shape) & (shape0 == sphere)))
+            )
+
+
 def _bottle_heel_hull():
     """Return the beveled bottle-heel hull of the bottling-plant products."""
     angles = np.arange(21) * (2.0 * np.pi / 21)
@@ -949,6 +978,7 @@ for function in (
     test_refinement_unconverged_query_separation,
     test_refinement_triangle_box_depth,
     test_refinement_triangle_box_seam,
+    test_refinement_sphere_on_scaled_mesh_crease,
     test_refinement_triangle_hull_seam_support,
     test_refinement_triangle_hull_tilted_seam_support,
     test_refinement_triangle_hull_chamfer_seam,

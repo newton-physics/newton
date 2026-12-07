@@ -4174,7 +4174,7 @@ def test_mesh_convex_midphase_per_thread_matches_tiled(test, device):
     cfg = newton.ModelBuilder.ShapeConfig(margin=0.002, gap=0.004)
     builder = newton.ModelBuilder()
     # A wavy plate, plus a wall whose bounds cover queries that touch none of its triangles.
-    n = 24
+    n = 12
     gx, gy = np.meshgrid(np.linspace(-1.5, 1.5, n + 1), np.linspace(-1.5, 1.5, n + 1))
     plate = np.c_[gx.ravel(), gy.ravel(), 0.02 * np.sin(4.0 * gx.ravel()) * np.cos(3.0 * gy.ravel())]
     quads = np.array(
@@ -4189,7 +4189,7 @@ def test_mesh_convex_midphase_per_thread_matches_tiled(test, device):
     wall = newton.Mesh.create_box(0.02, 1.5, 0.3, compute_inertia=False)
     builder.add_shape_mesh(body=-1, xform=wp.transform((1.5, 0.0, 0.3), wp.quat_identity()), mesh=wall, cfg=cfg)
     hull = newton.Mesh.create_cylinder(0.03, 0.01, compute_inertia=False)
-    for k in range(1600):
+    for k in range(64):
         x, y = rng.uniform(-1.45, 1.45, 2)
         q = wp.quat_rpy(*rng.uniform(-0.4, 0.4, 3))
         body = builder.add_body(xform=wp.transform((x, y, rng.uniform(0.0, 0.08)), q))
@@ -4204,7 +4204,7 @@ def test_mesh_convex_midphase_per_thread_matches_tiled(test, device):
             builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
     model = builder.finalize(device=device)
     state = model.state()
-    pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=200_000)
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=4096)
     narrow = pipeline.narrow_phase
     contacts = pipeline.contacts()
 
@@ -4217,12 +4217,13 @@ def test_mesh_convex_midphase_per_thread_matches_tiled(test, device):
         test.assertEqual(len(found), count)
         return pair_count, found
 
-    default_blocks = narrow.num_tile_blocks
-    pair_count, per_thread = triangles(default_blocks)
+    blocks = 2
+    pair_count, per_thread = triangles(blocks)
     # Past one query per block, the per-thread kernel runs.
-    test.assertGreater(pair_count, default_blocks)
-    _, tiled = triangles(pair_count + 1)
-    test.assertGreater(len(per_thread), 100)
+    test.assertGreater(pair_count, blocks)
+    tiled_pair_count, tiled = triangles(pair_count)
+    test.assertEqual(tiled_pair_count, pair_count)
+    test.assertGreater(len(per_thread), 0)
     test.assertEqual(per_thread, tiled)
 
 

@@ -382,15 +382,15 @@ _CONVEX_SUPPORT_MIN_VERTICES = 256
 _CONVEX_SUPPORT_LUT_RESOLUTION = 32
 
 
-def _coplanar_triangle_edges(source: Mesh) -> np.ndarray:
-    """Mark manifold interior edges shared by consistently wound coplanar faces."""
+def _coplanar_triangle_edges(source: Mesh, scale: tuple[float, float, float]) -> np.ndarray:
+    """Mark manifold interior edges shared by consistently wound faces after scaling."""
     vertices, remap = np.unique(np.asarray(source.vertices, dtype=np.float64), axis=0, return_inverse=True)
     triangles = remap[np.asarray(source.indices).reshape(-1, 3)]
     masks = np.zeros(len(triangles), dtype=np.int32)
     if len(triangles) < 2:
         return masks
     points = vertices[triangles]
-    normals = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+    normals = np.cross((points[:, 1] - points[:, 0]) * scale, (points[:, 2] - points[:, 0]) * scale)
     lengths = np.linalg.norm(normals, axis=1)
     normals /= np.maximum(lengths[:, None], np.finfo(np.float64).tiny)
     edges = np.stack((triangles, np.roll(triangles, -1, axis=1)), axis=-1).reshape(-1, 2)
@@ -17021,13 +17021,18 @@ class ModelBuilder:
             for shape_idx in colliding_mesh_indices.tolist():
                 source = generated_shape_sources[shape_idx]
                 if isinstance(source, Mesh):
-                    source_key = hash(source)
+                    # Reflections and uniform scale preserve angles between face normals.
+                    sx, sy, sz = map(abs, shape_scale_arr[shape_idx].tolist())
+                    uniform = sx == sy == sz and sx > 0.0
+                    scale = (1.0, 1.0, 1.0) if uniform else (sx, sy, sz)
+                    source_key = (hash(source), scale)
                     if source_key not in triangle_cache:
                         owner = self.shape_source[shape_idx]
-                        masks = owner._coplanar_edge_masks
+                        masks = owner._coplanar_edge_masks if uniform else None
                         if masks is None:
-                            masks = _coplanar_triangle_edges(source)
-                            owner._coplanar_edge_masks = masks
+                            masks = _coplanar_triangle_edges(source, scale)
+                            if uniform:
+                                owner._coplanar_edge_masks = masks
                         packed = (-1, -1, -1, 0)
                         if np.any(masks):
                             packed = (-1, -1, neighbor_offset, _MESH_COPLANAR_EDGES)

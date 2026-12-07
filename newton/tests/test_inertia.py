@@ -16,6 +16,7 @@ from newton._src.geometry.inertia import (
     compute_inertia_mesh,
     compute_inertia_shape,
     compute_inertia_sphere,
+    transform_inertia,
 )
 from newton._src.geometry.types import GeoType
 from newton.tests.unittest_utils import assert_np_equal
@@ -71,12 +72,12 @@ class TestInertia(unittest.TestCase):
                 np.asarray(builder.body_inv_inertia[body]).reshape(3, 3), np.linalg.inv(expected), atol=1e-6, rtol=3e-6
             )
 
-    def test_compound_body_accumulation_is_bit_exact(self):
-        """Keep the float32 accumulation of shape mass into a body bit for bit."""
+    def test_compound_body_accumulation_matches_warp(self):
+        """Compare host mass accumulation with the original Warp arithmetic."""
         builder = newton.ModelBuilder()
         body = builder.add_body()
         rng = np.random.default_rng(7)
-        mass, com, inertia = 0.0, np.zeros(3, dtype=np.float32), np.zeros((3, 3), dtype=np.float32)
+        mass, com, inertia = 0.0, wp.vec3(0.0), wp.mat33(0.0)
         for _ in range(8):
             half = rng.uniform(0.05, 0.5, size=3)
             xform = wp.transform(wp.vec3(*rng.uniform(-1.0, 1.0, size=3)), wp.quat_rpy(*rng.uniform(-3.0, 3.0, size=3)))
@@ -85,29 +86,25 @@ class TestInertia(unittest.TestCase):
             shape_mass, shape_com, shape_inertia = compute_inertia_shape(
                 GeoType.BOX, tuple(float(h) for h in wp.vec3(*half)), None, builder.default_shape_cfg.density
             )
-            shape_com = np.asarray(wp.transform_point(xform, shape_com), dtype=np.float32)
+            shape_com = wp.transform_point(xform, shape_com)
             new_mass = mass + shape_mass
-            new_com = (com * np.float32(mass) + shape_com * np.float32(shape_mass)) / np.float32(new_mass)
-            com_offset, shape_offset = new_com - com, new_com - shape_com
-            rotation = np.asarray(wp.quat_to_matrix(xform.q)).reshape(3, 3)
-            identity = np.eye(3, dtype=np.float32)
-            inertia = (
-                inertia
-                + np.float32(mass) * (np.dot(com_offset, com_offset) * identity - np.outer(com_offset, com_offset))
-            ) + (
-                rotation @ np.asarray(shape_inertia).reshape(3, 3) @ rotation.T
-                + np.float32(shape_mass)
-                * (np.dot(shape_offset, shape_offset) * identity - np.outer(shape_offset, shape_offset))
+            new_com = (com * mass + shape_com * shape_mass) / new_mass
+            inertia = transform_inertia(mass, inertia, new_com - com, wp.quat_identity()) + transform_inertia(
+                shape_mass, shape_inertia, new_com - shape_com, xform.q
             )
-            inertia = np.asarray(wp.mat33(inertia)).reshape(3, 3)
             mass, com = new_mass, new_com
             np.testing.assert_array_equal(builder.body_mass[body], mass)
-            np.testing.assert_array_equal(np.asarray(builder.body_com[body]), com)
-            np.testing.assert_array_equal(np.asarray(builder.body_inertia[body]).reshape(3, 3), inertia)
-            np.testing.assert_array_equal(
-                np.asarray(builder.body_inv_inertia[body]).reshape(3, 3),
-                np.asarray(wp.mat33(np.linalg.inv(inertia.astype(np.float64)))).reshape(3, 3),
-            )
+            expected_inertia = np.asarray(inertia).reshape(3, 3)
+            expected_inverse = np.linalg.inv(expected_inertia.astype(np.float64))
+            for actual, expected in (
+                (builder.body_com[body], np.asarray(com)),
+                (builder.body_inertia[body], expected_inertia),
+                (builder.body_inv_inertia[body], expected_inverse),
+            ):
+                # The float32 dot products and matrix products can round differently.
+                # Scale the tolerance by the whole value to allow cancellation near zero.
+                atol = 8 * np.finfo(np.float32).eps * np.max(np.abs(expected))
+                np.testing.assert_allclose(np.asarray(actual).reshape(expected.shape), expected, rtol=0.0, atol=atol)
 
     def test_cube_mesh_inertia(self):
         # Unit cube

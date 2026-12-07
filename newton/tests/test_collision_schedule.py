@@ -947,6 +947,8 @@ def test_collision_schedule_captures_mesh_mesh_sdf(test, device):
     Conditional graph bodies cannot allocate memory, so the mesh-mesh block-offset scans must use
     preallocated scratch. The recorded frame must find the same contacts as an eager one.
     """
+    if not wp.is_conditional_graph_supported():
+        test.skipTest("CUDA graph capture requires conditional graph support")
     mesh = _box_mesh(0.05)
     counts = []
     for capture in (False, True):

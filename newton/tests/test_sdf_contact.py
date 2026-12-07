@@ -1023,8 +1023,10 @@ class TestSDFContact(unittest.TestCase):
                 pipeline.collide(state, contacts)
                 narrow = pipeline.narrow_phase
                 weight = int(narrow.mesh_plane_total_weight.numpy()[0])
-                budget = max(256, weight // narrow.num_mesh_plane_blocks)
-                self.assertEqual(int(narrow.mesh_plane_block_counts.numpy()[0]), (weight + budget - 1) // budget)
+                budget = max(256, weight // narrow.mesh_plane_target_blocks)
+                blocks = int(narrow.mesh_plane_block_counts.numpy()[0])
+                self.assertEqual(blocks, (weight + budget - 1) // budget)
+                self.assertGreater(blocks, 1)
                 count = int(contacts.rigid_contact_count.numpy()[0])
                 self.assertGreater(count, 0)
                 fields = ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1")
@@ -1032,7 +1034,9 @@ class TestSDFContact(unittest.TestCase):
                     field: getattr(contacts, "rigid_contact_" + field).numpy()[:count].copy() for field in fields
                 }
                 narrow.num_mesh_plane_blocks = 1
+                narrow.mesh_plane_target_blocks = 1
                 pipeline.collide(state, contacts)
+                self.assertEqual(int(narrow.mesh_plane_block_counts.numpy()[0]), 1)
                 self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), count)
                 for field in fields:
                     np.testing.assert_array_equal(
