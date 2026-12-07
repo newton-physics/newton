@@ -1672,8 +1672,8 @@ class DelassusOperator:
         Args:
             v: The right-hand side vector of the linear system.
             x: The array to hold the solution.
-            active_dim: Optional per-world dimensions for a direct solver to use instead of
-                those of the matrix. A world with a zero entry is skipped and keeps its ``x``.
+            active_dim: Optional per-world dimensions, for direct solvers. A world with a zero entry
+                is skipped and keeps its ``x``; otherwise the entry must equal the world's ``info.dim``.
 
         Raises:
             ValueError: If the Delassus matrix is not allocated or the factorizer is not available.
