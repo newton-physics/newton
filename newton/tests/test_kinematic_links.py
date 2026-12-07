@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -229,6 +230,30 @@ class TestKinematicLinks(unittest.TestCase):
                     else:
                         self.assertGreater(count, 0)
 
+                with self.subTest(shape_a=shape_a, shape_b=shape_b, broad_phase=broad_phase, omitted=True):
+                    if shape_a == "static" and shape_b == "static":
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("error", newton.NewtonWarning)
+                            self.assertEqual(_rigid_contact_count(model, broad_phase=broad_phase), 0)
+                    else:
+                        with self.assertWarnsRegex(newton.NewtonWarning, r"\(1 in this model\)") as caught:
+                            self.assertEqual(_rigid_contact_count(model, broad_phase=broad_phase), 0)
+                        self.assertEqual(caught.filename, __file__)
+
+    def test_immovable_pair_warning_follows_groups_edited_after_finalize(self):
+        for groups, warns in (((1, 1), True), ((1, 2), False)):
+            for broad_phase in ("nxn", "sap"):
+                with self.subTest(groups=groups, broad_phase=broad_phase):
+                    # Finalize with the opposite outcome, then edit the groups.
+                    model = _build_contact_pair("kinematic", "kinematic", groups=(1, 2) if warns else (1, 1))
+                    model.shape_collision_group.assign(groups)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", newton.NewtonWarning)
+                        self.assertEqual(_rigid_contact_count(model, broad_phase=broad_phase), 0)
+                    self.assertEqual(sum(issubclass(w.category, newton.NewtonWarning) for w in caught), int(warns))
+                    count = _rigid_contact_count(model, broad_phase=broad_phase, include_static_kinematic_pairs=True)
+                    self.assertEqual(count > 0, warns)
+
     def test_immovable_filter_does_not_remove_dynamic_pairs(self):
         for shape_a, shape_b in [
             ("dynamic", "static"),
@@ -245,6 +270,9 @@ class TestKinematicLinks(unittest.TestCase):
                         include_static_kinematic_pairs=False,
                     )
                     self.assertGreater(count, 0)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", newton.NewtonWarning)
+                        self.assertGreater(_rigid_contact_count(model, broad_phase=broad_phase), 0)
 
 
 class TestKinematicLinksCanonical(unittest.TestCase):
@@ -296,25 +324,27 @@ def _configure_contact_defaults(builder: ModelBuilder) -> None:
     builder.default_shape_cfg.kf = 0.5
 
 
-def _build_contact_pair(shape_a: str, shape_b: str) -> newton.Model:
+def _build_contact_pair(shape_a: str, shape_b: str, groups: tuple[int, int] = (1, 1)) -> newton.Model:
     builder = ModelBuilder(gravity=(0.0, 0.0, 0.0))
     _configure_contact_defaults(builder)
 
-    def add_sphere(kind: str, x: float) -> None:
+    def add_sphere(kind: str, x: float, group: int) -> None:
         xform = wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
+        cfg = builder.default_shape_cfg.copy()
+        cfg.collision_group = group
         if kind == "static":
-            builder.add_shape_sphere(-1, xform=xform, radius=0.5)
+            builder.add_shape_sphere(-1, xform=xform, radius=0.5, cfg=cfg)
         elif kind == "kinematic":
             body = builder.add_body(xform=xform, mass=1.0, is_kinematic=True)
-            builder.add_shape_sphere(body, radius=0.5)
+            builder.add_shape_sphere(body, radius=0.5, cfg=cfg)
         elif kind == "dynamic":
             body = builder.add_body(xform=xform, mass=1.0)
-            builder.add_shape_sphere(body, radius=0.5)
+            builder.add_shape_sphere(body, radius=0.5, cfg=cfg)
         else:
             raise ValueError(f"Unsupported shape kind: {kind}")
 
-    add_sphere(shape_a, -0.25)
-    add_sphere(shape_b, 0.25)
+    add_sphere(shape_a, -0.25, groups[0])
+    add_sphere(shape_b, 0.25, groups[1])
     return builder.finalize(requires_grad=False)
 
 
@@ -322,7 +352,7 @@ def _rigid_contact_count(
     model: newton.Model,
     *,
     broad_phase: str = "explicit",
-    include_static_kinematic_pairs: bool = True,
+    include_static_kinematic_pairs: bool | None = None,
 ) -> int:
     pipeline = newton.CollisionPipeline(
         model,

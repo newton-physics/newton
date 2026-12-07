@@ -2086,7 +2086,10 @@ def _colored_solver(model, **kwargs):
 
 def _settle(model, solver, steps=12):
     pipeline = newton.CollisionPipeline(
-        model, rigid_contact_max=CONTACT_MAX, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        model,
+        rigid_contact_max=CONTACT_MAX,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        include_static_kinematic_pairs=False,
     )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()

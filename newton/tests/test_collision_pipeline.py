@@ -3607,6 +3607,7 @@ class TestShapePairsMaxScaling(unittest.TestCase):
             model,
             broad_phase="explicit",
             shape_pairs_filtered=shape_pairs,
+            include_static_kinematic_pairs=True,
         )
         contacts = pipeline.contacts()
 

@@ -873,7 +873,7 @@ def run_model(model, num_frames=80, substeps=12, fps=60, return_solver=False):
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
     contacts = collision_pipeline.contacts()
 
     for _ in range(num_frames):
@@ -1486,7 +1486,7 @@ def _kinematic_capstan_metrics(device, mu, num_frames=100, substeps=12, fps=60):
     solver = newton.solvers.SolverXPBD(model, iterations=8, joint_linear_relaxation=0.8)
     state_0, state_1 = model.state(), model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
     contacts = collision_pipeline.contacts()
     dt = 1.0 / fps / substeps
     peak_travel = 0.0
@@ -1651,7 +1651,7 @@ def _capstan_hysteresis_history(mu=0.2):
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
     contacts = collision_pipeline.contacts()
 
     loading_z = np.linspace(-2.0, -2.3, 31)
@@ -3070,7 +3070,7 @@ def test_slack_pinhole_does_not_redistribute(test, device):
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
+        collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
         contacts = collision_pipeline.contacts()
 
         initial = solver.tendon_segment_rest_length.numpy().copy()

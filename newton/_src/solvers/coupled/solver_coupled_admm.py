@@ -1107,6 +1107,7 @@ class SolverCoupledADMM(SolverCoupled):
                 self.model,
                 broad_phase="explicit",
                 shape_pairs_filtered=admm_shape_pairs,
+                include_static_kinematic_pairs=False,
                 rigid_contact_max=rigid_contact_max,
                 soft_contact_max=None if self._admm_rigid_particle_contact_specs else 0,
                 soft_contact_gap=0.0,

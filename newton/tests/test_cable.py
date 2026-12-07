@@ -882,7 +882,7 @@ def _cable_bend_stiffness_impl(test: unittest.TestCase, device):
 
     state0, state1 = model.state(), model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=False)
     contacts = collision_pipeline.contacts()
     solver = newton.solvers.SolverVBD(model, iterations=10)
 

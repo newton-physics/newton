@@ -692,7 +692,9 @@ UsdPhysics ``physics:filteredPairs`` relationships).
 
 The built-in broad phases reject pairs of shapes attached to the same non-static
 body and static-static pairs. These inherent exclusions are therefore not stored
-in the explicit filter-pair list.
+in the explicit filter-pair list. :class:`~newton.CollisionPipeline` also skips
+static-kinematic and kinematic-kinematic pairs, whose contacts cannot move either
+shape, unless it is constructed with ``include_static_kinematic_pairs=True``.
 
 .. testcode:: filter-pairs
 
