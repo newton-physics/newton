@@ -17,6 +17,7 @@ Runs:
 """
 
 import argparse
+import logging
 import tempfile
 from pathlib import Path
 
@@ -27,6 +28,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.geometry import HydroelasticSDF
+
+logger = logging.getLogger(__name__)
 
 # Assembly type for the nut and bolt
 ASSEMBLY_STR = "m20_loose"
@@ -235,7 +238,9 @@ class Example:
             rigid_contact_max=self.rigid_contact_max,
             broad_phase=self.broad_phase_mode,
             sdf_hydroelastic_config=sdf_hydroelastic_config,
-            deterministic=self.deterministic,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN
+            if self.deterministic
+            else wp.DeterministicMode.NOT_GUARANTEED,
         )
 
         # Create solver based on user choice
@@ -298,9 +303,9 @@ class Example:
         self.capture()
 
     def _build_nut_bolt_scene(self) -> newton.ModelBuilder:
-        print("Downloading nut/bolt assets...")
+        logger.info("Downloading nut/bolt assets...")
         asset_path = newton.examples.download_external_git_folder(ISAACGYM_ENVS_REPO_URL, ISAACGYM_NUT_BOLT_FOLDER)
-        print(f"Assets downloaded to: {asset_path}")
+        logger.info("Assets downloaded to: %s", asset_path)
 
         world_builder = newton.ModelBuilder()
         world_builder.default_shape_cfg.gap = 0.001 * self.scene_scale
