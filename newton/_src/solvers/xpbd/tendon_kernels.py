@@ -35,6 +35,7 @@ def update_tendon_diagnostics(
     seg_attachment_r: wp.array[wp.vec3],
     seg_compliance: wp.array[float],
     seg_damping: wp.array[float],
+    seg_lambda: wp.array[float],
     extension_start: wp.array[float],
     other_rates: wp.array[wp.vec2],
     seg_active: wp.array[int],
@@ -44,11 +45,15 @@ def update_tendon_diagnostics(
     seg_material_tension: wp.array[float],
     seg_damping_tension: wp.array[float],
 ):
-    """Update XPBD tendon tension diagnostics from the accepted pose."""
+    """Update XPBD tendon tensions from the accepted pose and velocity."""
     seg = wp.tid()
     seg_material_tension[seg] = 0.0
     seg_damping_tension[seg] = 0.0
     if seg_active[seg] == 0:
+        return
+    if seg_compliance[seg] <= 0.0:
+        # Hard segments transmit the constraint impulse without elastic extension.
+        seg_material_tension[seg] = wp.max(-seg_lambda[seg] / dt, 0.0)
         return
 
     guide_l = seg_active_guide_l[seg]
