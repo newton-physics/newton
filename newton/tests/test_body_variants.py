@@ -95,6 +95,87 @@ class TestBodyVariants(unittest.TestCase):
         expected_ixx = 0.1 + np.asarray(spheres.body_inertia[0]).reshape(3, 3)[0, 0] + offset_inertia
         np.testing.assert_allclose(model.body_inertia.numpy()[:, 0, 0], [expected_ixx] * 2, rtol=1e-5)
 
+    @requires(*MUJOCO_MODULES)
+    def test_mujoco_inherited_variant_shape_and_site_poses(self):
+        """Keep inherited variant poses on the CPU MuJoCo Warp device."""
+        self._check_mujoco_inherited_variant_shape_and_site_poses("cpu")
+
+    @requires(*MUJOCO_MODULES)
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA is not available")
+    def test_mujoco_inherited_variant_shape_and_site_poses_cuda(self):
+        """Keep inherited variant poses on the CUDA MuJoCo Warp device."""
+        self._check_mujoco_inherited_variant_shape_and_site_poses("cuda:0")
+
+    def _check_mujoco_inherited_variant_shape_and_site_poses(self, device):
+        fixed_pose = wp.transform((0.3, -0.2, 0.1), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
+        global_pose = wp.transform((-0.7, 0.2, 0.3), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -0.2))
+        variant_poses = [
+            wp.transform((0.1, 0.2, -0.3), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.6)),
+            wp.transform((-0.4, 0.5, 0.2), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -0.7)),
+        ]
+        site_poses = [
+            wp.transform((0.2, -0.3, 0.4), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.8)),
+            wp.transform((-0.1, 0.6, -0.2), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.9)),
+        ]
+        cfg = newton.ModelBuilder.ShapeConfig(density=0.0)
+        variants = []
+        for index in range(2):
+            variant = newton.ModelBuilder()
+            body = variant.add_body()
+            variant.add_shape_box(body, xform=variant_poses[index], hx=0.1, hy=0.2, hz=0.3, cfg=cfg)
+            variant.add_site(body, xform=site_poses[index], type=newton.GeoType.BOX)
+            variants.append(variant)
+
+        env = newton.ModelBuilder()
+        body = env.add_body(mass=1.0, inertia=wp.diag(wp.vec3(1.0)))
+        env.add_shape_sphere(body, xform=fixed_pose, radius=0.1, cfg=cfg)
+        env.add_body_variants(body, variants)
+        scene = newton.ModelBuilder()
+        global_shape = scene.add_shape_sphere(-1, xform=global_pose, radius=0.12, cfg=cfg)
+        scene.replicate(env, 2)
+        model = scene.finalize(device=device)
+        _select(model, [0, 1])
+        original_transforms = model.shape_transform.numpy().copy()
+        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False)
+        np.testing.assert_array_equal(model.shape_transform.numpy(), original_transforms)
+
+        def assert_pose(position, orientation, expected):
+            np.testing.assert_allclose(position, expected.p, atol=1.0e-6, rtol=0.0)
+            np.testing.assert_allclose(
+                orientation, [expected.q.w, expected.q.x, expected.q.y, expected.q.z], atol=1.0e-6, rtol=0.0
+            )
+
+        def check_worlds(selection):
+            geom_mapping = solver.mjc_geom_to_newton_shape.numpy()
+            site_mapping = solver._mjc_site_to_newton_shape.numpy()
+            geom_pos = solver.mjw_model.geom_pos.numpy()
+            geom_quat = solver.mjw_model.geom_quat.numpy()
+            site_pos = solver.mjw_model.site_pos.numpy()
+            site_quat = solver.mjw_model.site_quat.numpy()
+            for world, selected in enumerate(selection):
+                fixed, variant, site = model.body_shapes[world]
+                for shape, expected in (
+                    (global_shape, global_pose),
+                    (fixed, fixed_pose),
+                    (variant, variant_poses[selected]),
+                ):
+                    geom = np.flatnonzero(geom_mapping[world] == shape)[0]
+                    assert_pose(geom_pos[world, geom], geom_quat[world, geom], expected)
+                    if world == 0 and selection == [0, 1]:
+                        assert_pose(solver.mj_model.geom_pos[geom], solver.mj_model.geom_quat[geom], expected)
+                site_index = np.flatnonzero(site_mapping[world] == site)[0]
+                assert_pose(site_pos[world, site_index], site_quat[world, site_index], site_poses[selected])
+                if world == 0 and selection == [0, 1]:
+                    assert_pose(
+                        solver.mj_model.site_pos[site_index],
+                        solver.mj_model.site_quat[site_index],
+                        site_poses[selected],
+                    )
+
+        check_worlds([0, 1])
+        solver.notify_model_changed(_select(model, [1, 0]))
+        check_worlds([1, 0])
+
     def test_select_body_variants(self):
         env = newton.ModelBuilder()
         body = env.add_body(xform=wp.transform((0.0, 0.0, 0.2), wp.quat_identity()), label="object")
