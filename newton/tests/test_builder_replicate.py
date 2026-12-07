@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import gc
 import unittest
 import warnings
@@ -1419,6 +1420,91 @@ class TestModelBuilderReplicate(unittest.TestCase):
         np.testing.assert_array_equal(supplies.loads.numpy(), [1, 2])
         np.testing.assert_array_equal(supplies.load_start.numpy(), [0, 1, 2])
         np.testing.assert_array_equal(supplies.world.numpy(), [1, 2])
+
+    @staticmethod
+    def _make_custom_value_builders() -> tuple[ModelBuilder, ModelBuilder]:
+        """Return a three-body source with sparse string and vector body values, and a destination."""
+
+        def declare(builder: ModelBuilder) -> None:
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="name", frequency=Model.AttributeFrequency.BODY, dtype=str, default="", namespace="test"
+                )
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="offset", frequency=Model.AttributeFrequency.BODY, dtype=wp.vec3, namespace="test"
+                )
+            )
+
+        source = ModelBuilder()
+        declare(source)
+        source.add_body(custom_attributes={"test:name": "a", "test:offset": wp.vec3(1.0, 2.0, 3.0)})
+        source.add_body()  # leaves both attributes at their defaults
+        source.add_body(custom_attributes={"test:name": "c/d-e", "test:offset": wp.vec3(4.0, 5.0, 6.0)})
+
+        destination = ModelBuilder()
+        declare(destination)
+        destination.add_body(custom_attributes={"test:name": "pre"})
+        return source, destination
+
+    def test_replicated_custom_attribute_rows_finalize_without_materializing(self):
+        """Replicated custom attribute rows reach finalize without a per-row values dict."""
+        source, scene = self._make_custom_value_builders()
+        scene.replicate(source, 3)
+
+        name_attr = scene.custom_attributes["test:name"]
+        offset_attr = scene.custom_attributes["test:offset"]
+        self.assertIn("_deferred_values", name_attr.__dict__)
+        self.assertIn("_deferred_values", offset_attr.__dict__)
+
+        model = scene.finalize(device="cpu")
+
+        self.assertIn("_deferred_values", name_attr.__dict__)
+        self.assertIn("_deferred_values", offset_attr.__dict__)
+        self.assertEqual(model.test.name, ["pre"] + ["a", "", "c/d-e"] * 3)
+        expected_offsets = np.zeros((10, 3), dtype=np.float32)
+        expected_offsets[1::3] = (1.0, 2.0, 3.0)
+        expected_offsets[3::3] = (4.0, 5.0, 6.0)
+        np.testing.assert_array_equal(model.test.offset.numpy(), expected_offsets)
+
+        # Public access materializes the rows in the order sequential merging inserts them.
+        self.assertEqual(
+            list(name_attr.values.items()),
+            [(0, "pre"), (1, "a"), (3, "c/d-e"), (4, "a"), (6, "c/d-e"), (7, "a"), (9, "c/d-e")],
+        )
+        self.assertNotIn("_deferred_values", name_attr.__dict__)
+        self.assertEqual(scene.finalize(device="cpu").test.name, model.test.name)
+
+    def test_custom_attribute_writes_after_replication_override_deferred_rows(self):
+        """Writes after replication override deferred rows, as with eagerly merged values."""
+        source, scene = self._make_custom_value_builders()
+        scene.replicate(source, 2)
+        scene.replicate(source, 2)
+        name_attr = scene.custom_attributes["test:name"]
+        shallow_copy = copy.copy(name_attr)
+
+        scene.add_body(custom_attributes={"test:name": "post"})
+        name_attr.values[3] = "override"
+
+        self.assertEqual(
+            scene.finalize(device="cpu").test.name,
+            ["pre", "a", "", "override"] + ["a", "", "c/d-e"] * 3 + ["post"],
+        )
+        # Shallow copies keep sharing one values dict.
+        self.assertIs(shallow_copy.values, name_attr.values)
+
+    def test_custom_attribute_assignment_replaces_deferred_rows(self):
+        """Assigning values replaces rows still deferred from replication."""
+        source, scene = self._make_custom_value_builders()
+        scene.replicate(source, 2)
+        name_attr = scene.custom_attributes["test:name"]
+        self.assertIn("_deferred_values", name_attr.__dict__)
+
+        name_attr.values = {2: "only"}
+
+        self.assertEqual(scene.finalize(device="cpu").test.name, ["", "", "only", "", "", "", ""])
+        self.assertEqual(name_attr.values, {2: "only"})
 
 
 @wp.kernel
