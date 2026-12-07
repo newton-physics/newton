@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 from enum import IntFlag
@@ -208,7 +209,7 @@ class SolverStyle3D(SolverBase):
         """
 
         iterations: int = 10
-        """Number of non-linear iterations per step. Must be at least 1."""
+        """Number of nonlinear iterations per step. Must be at least 1."""
 
         linear_iterations: int = 10
         """Number of iterations per PCG solve, capped by PCG capacity (999 by default).
@@ -222,12 +223,21 @@ class SolverStyle3D(SolverBase):
         affine_rigidity_ratio: float = 1e2
         """Dimensionless SO(3) stiffness ratio relative to mean directional inertia.
 
-        Zero disables the penalty. See :doc:`/solvers/style3d` for the stiffness
+        Zero disables the user penalty; the augmented-Lagrangian term remains
+        active when ``augmented_lagrangian_rho_scale`` is positive. See
+        :doc:`/solvers/style3d` for the stiffness
         formula and its distinction from contact stiffness.
         """
 
         joint_stiffness_ratio: float = 1e2
-        """Dimensionless joint penalty ratio relative to the point pair's reference effective mass."""
+        """Dimensionless joint penalty ratio relative to the point pair's reference effective mass.
+
+        Zero disables the user penalty; the augmented-Lagrangian term remains active when
+        ``augmented_lagrangian_rho_scale`` is positive.
+        """
+
+        augmented_lagrangian_rho_scale: float = 1e1
+        """Scale applied to the effective-mass-based AL penalty parameter; zero disables AL."""
 
         drag_spring_stiff: float = 1e2
         """Stiffness of the mouse-dragging spring [N/m]."""
@@ -615,20 +625,33 @@ class SolverStyle3D(SolverBase):
                 configuration. See :ref:`style3d-contact-forces` for conventions and supported rows.
 
         Raises:
-            ValueError: If :attr:`Config.iterations` is less than 1. Neither
-                input nor output state is modified in this case.
+            ValueError: If :attr:`Config.iterations` is less than one, a
+                stiffness ratio is non-finite or negative, or
+                ``augmented_lagrangian_rho_scale`` is non-finite or negative.
+                Neither input nor output state is modified in this case.
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
 
         if self.config.iterations < 1:
             raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
+        for name, ratio in (
+            ("affine_rigidity_ratio", self.config.affine_rigidity_ratio),
+            ("joint_stiffness_ratio", self.config.joint_stiffness_ratio),
+        ):
+            if not math.isfinite(ratio) or ratio < 0.0:
+                raise ValueError(f"Config.{name} must be finite and nonnegative, got {ratio}.")
+        rho_scale = self.config.augmented_lagrangian_rho_scale
+        if not math.isfinite(rho_scale) or rho_scale < 0.0:
+            raise ValueError(f"Config.augmented_lagrangian_rho_scale must be finite and nonnegative, got {rho_scale}.")
         if self.dynamics == SolverStyle3D.Dynamics.NONE or self._dof_block_count == 0:
             if observables is not None and observables.is_requested(self.ObservableKind.CONTACT_F):
                 observables.contact_f.zero_()
             return
 
         self._to_internal_state(state_in, dt)
+        if self._affine_body is not None:
+            self._affine_body.begin_augmented_lagrangian()
         particle_q = self._x[: self._particle_count] if self._particle_count else None
         particle_qd = self._v[: self._particle_count] if self._particle_count else None
 
@@ -778,7 +801,12 @@ class SolverStyle3D(SolverBase):
             if self._affine_body is not None:
                 # Orthogonality initializes the affine diagonal; joints add to it.
                 self._affine_body.eval_orthogonality(
-                    affine_x, affine_rhs, affine_diag, self.config.affine_rigidity_ratio, dt
+                    affine_x,
+                    affine_rhs,
+                    affine_diag,
+                    self.config.affine_rigidity_ratio,
+                    dt,
+                    rho_scale,
                 )
                 self._affine_body.eval_joints(
                     affine_x,
@@ -790,6 +818,7 @@ class SolverStyle3D(SolverBase):
                     x_prev=affine_prev,
                     control=control,
                     joint_qd=state_in.joint_qd,
+                    rho_scale=rho_scale,
                 )
 
             if self._contact is not None:
@@ -845,6 +874,23 @@ class SolverStyle3D(SolverBase):
                 outputs=[self._x, self._dx],
                 device=self.device,
             )
+
+            if self._affine_body is not None and rho_scale > 0.0:
+                self._affine_body.update_orthogonality_multipliers(affine_x, dt, rho_scale)
+                self._affine_body.eval_joints(
+                    affine_x,
+                    affine_inertia,
+                    affine_rhs,
+                    affine_diag,
+                    self.config.joint_stiffness_ratio,
+                    dt,
+                    x_prev=affine_prev,
+                    control=control,
+                    joint_qd=state_in.joint_qd,
+                    rho_scale=rho_scale,
+                    assemble=False,
+                )
+                self._affine_body.update_joint_multipliers(dt, rho_scale)
 
         if observables is not None and observables.is_requested(self.ObservableKind.CONTACT_F):
             contact_f = observables.contact_f

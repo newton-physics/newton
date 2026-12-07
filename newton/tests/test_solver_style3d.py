@@ -230,6 +230,7 @@ def test_config_constructor_options(test, device):
     np.testing.assert_allclose(actual[1], previous[1], atol=1e-6)
 
     default_config = newton.solvers.SolverStyle3D.Config()
+    test.assertEqual(default_config.augmented_lagrangian_rho_scale, 1.0)
     with test.assertWarnsRegex(NewtonDeprecationWarning, "config=SolverStyle3D.Config"):
         partial_solver = newton.solvers.SolverStyle3D(model, config=None, iterations=2, drag_spring_stiff=0.0)
     test.assertEqual(partial_solver.config, replace(default_config, iterations=2, drag_spring_stiff=0.0))
@@ -264,6 +265,28 @@ def test_config_constructor_options(test, device):
                 solver.step(state_in, state_out, control, contacts, 0.01)
             for array, expected in zip(arrays, before, strict=True):
                 np.testing.assert_array_equal(array.numpy(), expected)
+
+    for name in ("affine_rigidity_ratio", "joint_stiffness_ratio"):
+        for ratio in (-1.0, float("nan"), float("inf")):
+            with test.subTest(invalid_ratio=name, value=ratio):
+                solver.config = replace(valid_config, **{name: ratio})
+                with test.assertRaisesRegex(ValueError, f"Config.{name} must be finite and nonnegative"):
+                    solver.step(state_in, state_out, control, contacts, 0.01)
+                for array, expected in zip(arrays, before, strict=True):
+                    np.testing.assert_array_equal(array.numpy(), expected)
+
+    for rho_scale in (-1.0, float("nan"), float("inf")):
+        with test.subTest(invalid_rho_scale=rho_scale):
+            solver.config = replace(valid_config, augmented_lagrangian_rho_scale=rho_scale)
+            with test.assertRaisesRegex(
+                ValueError, "Config.augmented_lagrangian_rho_scale must be finite and nonnegative"
+            ):
+                solver.step(state_in, state_out, control, contacts, 0.01)
+            for array, expected in zip(arrays, before, strict=True):
+                np.testing.assert_array_equal(array.numpy(), expected)
+
+    solver.config = replace(valid_config, augmented_lagrangian_rho_scale=0.0)
+    solver.step(model.state(), model.state(), control, contacts, 0.01)
 
     none_solver = newton.solvers.SolverStyle3D(
         model,
@@ -722,7 +745,9 @@ def test_affine_body_linear_system(test, device):
             model.body_inertia.assign(initial_inertia)
             model.body_inv_inertia.assign(initial_inv_inertia)
             model.body_flags.assign(initial_flags)
-            config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0)
+            config = newton.solvers.SolverStyle3D.Config(
+                iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0, augmented_lagrangian_rho_scale=0.0
+            )
             solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=dynamics)
             state_in, state_out, state_ref = model.state(), model.state(), model.state()
             state_in.body_f.assign(forces)
@@ -982,7 +1007,9 @@ def test_rigid_contact_linear_system(test, device):
     # Select either material on the second body using the same contact geometry.
     frictionless_shape = builder.add_shape_sphere(1, radius=0.5, cfg=frictionless)
     model = builder.finalize(device=device)
-    config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0)
+    config = newton.solvers.SolverStyle3D.Config(
+        iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0, augmented_lagrangian_rho_scale=0.0
+    )
     solver = newton.solvers.SolverStyle3D(
         model, config=config, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
     )
@@ -1234,7 +1261,9 @@ def test_soft_contact_linear_system(test, device):
     model.soft_contact_kd = 3.0
     model.soft_contact_kf = 20.0
     model.soft_contact_mu = 0.2
-    config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0)
+    config = newton.solvers.SolverStyle3D.Config(
+        iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0, augmented_lagrangian_rho_scale=0.0
+    )
     solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=newton.solvers.SolverStyle3D.Dynamics.ALL)
     state_in, state_out = model.state(), model.state()
     contacts = newton.Contacts(0, 2, device=device)
@@ -1957,6 +1986,173 @@ def test_affine_joint_limits(test, device):
             test.assertGreater(np.linalg.norm(force[4 * child]), 0.0)
 
 
+def test_affine_augmented_lagrangian_multipliers(test, device):
+    """Apply SO(3) and point-pair AL multipliers on the next inner solve."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.add_joint_ball(-1, body)
+    model = builder.finalize(device=device)
+    affine = AffineBody(model)
+    state = model.state()
+    x = wp.zeros(4, dtype=wp.vec3, device=device)
+    affine.to_internal_state(state, x, wp.zeros_like(x), 0.01)
+
+    coordinates = x.numpy()
+    coordinates[0, 0] = 0.1
+    coordinates[1, 0] = 1.1
+    x.assign(coordinates)
+    rhs = wp.zeros_like(x)
+    diagonal = wp.zeros(4, dtype=wp.mat33, device=device)
+
+    affine.begin_augmented_lagrangian()
+    affine.eval_orthogonality(x, rhs, diagonal, 0.0, 0.01, rho_scale=1.0)
+    so3_rhs = rhs.numpy().copy()
+    so3_diag = diagonal.numpy().copy()
+    test.assertGreater(np.linalg.norm(rhs.numpy()), 0.0)
+    test.assertGreater(np.linalg.norm(diagonal.numpy()), 0.0)
+    affine.update_orthogonality_multipliers(x, 0.01, rho_scale=1.0)
+    so3_multiplier = affine._orthogonality_multipliers.numpy().copy()
+    test.assertGreater(np.linalg.norm(so3_multiplier), 0.0)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_orthogonality(x, rhs, diagonal, 0.0, 0.01, rho_scale=2.0)
+    np.testing.assert_allclose(rhs.numpy(), 2.0 * so3_rhs, rtol=2e-6, atol=2e-5)
+    np.testing.assert_allclose(diagonal.numpy(), 2.0 * so3_diag, rtol=2e-6, atol=2e-5)
+    affine.update_orthogonality_multipliers(x, 0.01, rho_scale=2.0)
+    np.testing.assert_allclose(affine._orthogonality_multipliers.numpy(), 2.0 * so3_multiplier, rtol=2e-6, atol=2e-5)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_orthogonality(x, rhs, diagonal, 1.0, 0.01, rho_scale=1.0)
+    force_before = rhs.numpy().copy()
+    affine.update_orthogonality_multipliers(x, 0.01, rho_scale=1.0)
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_orthogonality(x, rhs, diagonal, 1.0, 0.01, rho_scale=1.0)
+    test.assertGreater(np.linalg.norm(rhs.numpy() - force_before), 0.0)
+    test.assertGreater(np.linalg.norm(affine._orthogonality_multipliers.numpy()), 0.0)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_joints(x, x, rhs, diagonal, 1.0, 1.0, rho_scale=1.0)
+    force_before = rhs.numpy().copy()
+    affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_joints(x, x, rhs, diagonal, 1.0, 1.0, rho_scale=1.0)
+    force_after = rhs.numpy()
+    test.assertGreater(np.linalg.norm(force_after - force_before), 0.0)
+    test.assertGreater(np.linalg.norm(affine._joint_pair_multipliers.numpy()), 0.0)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_joints(x, x, rhs, diagonal, 0.0, 1.0, rho_scale=1.0)
+    pair_rhs = rhs.numpy().copy()
+    pair_diag = diagonal.numpy().copy()
+    test.assertGreater(np.linalg.norm(rhs.numpy()), 0.0)
+    test.assertGreater(np.linalg.norm(diagonal.numpy()), 0.0)
+    affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    pair_multiplier = affine._joint_pair_multipliers.numpy().copy()
+    test.assertGreater(np.linalg.norm(pair_multiplier), 0.0)
+
+    affine.begin_augmented_lagrangian()
+    rhs.zero_()
+    diagonal.zero_()
+    affine.eval_joints(x, x, rhs, diagonal, 0.0, 1.0, rho_scale=2.0)
+    np.testing.assert_allclose(rhs.numpy(), 2.0 * pair_rhs, rtol=2e-6, atol=2e-5)
+    np.testing.assert_allclose(diagonal.numpy(), 2.0 * pair_diag, rtol=2e-6, atol=2e-5)
+    affine.update_joint_multipliers(1.0, rho_scale=2.0)
+    np.testing.assert_allclose(affine._joint_pair_multipliers.numpy(), 2.0 * pair_multiplier, rtol=2e-6, atol=2e-5)
+
+    limit_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    limited_body = limit_builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    limit_joint = limit_builder.add_joint_revolute(
+        -1, limited_body, axis=(0.0, 0.0, 1.0), limit_lower=-0.2, limit_upper=0.35
+    )
+    limit_builder.add_articulation([limit_joint])
+    limit_model = limit_builder.finalize(device=device)
+    limit_state = limit_model.state()
+    limit_model.joint_q.assign(np.array([0.7], dtype=np.float32))
+    newton.eval_fk(limit_model, limit_model.joint_q, limit_model.joint_qd, limit_state)
+    limit_affine = AffineBody(limit_model)
+    limit_x = wp.zeros(4, dtype=wp.vec3, device=device)
+    limit_affine.to_internal_state(limit_state, limit_x, wp.zeros_like(limit_x), 0.01)
+    limit_rhs = wp.zeros_like(limit_x)
+    limit_diag = wp.zeros(4, dtype=wp.mat33, device=device)
+    limit_affine.begin_augmented_lagrangian()
+    limit_affine.eval_joints(limit_x, limit_x, limit_rhs, limit_diag, 0.0, 1.0, rho_scale=1.0)
+    limit_rhs_base = limit_rhs.numpy().copy()
+    limit_diag_base = limit_diag.numpy().copy()
+    test.assertGreater(np.linalg.norm(limit_rhs.numpy()), 0.0)
+    test.assertGreater(np.linalg.norm(limit_diag.numpy()), 0.0)
+    limit_affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    limit_multiplier_base = limit_affine._joint_limit_multipliers.numpy().copy()
+    test.assertGreater(float(np.abs(limit_multiplier_base).max()), 0.0)
+
+    limit_affine.begin_augmented_lagrangian()
+    limit_rhs.zero_()
+    limit_diag.zero_()
+    limit_affine.eval_joints(
+        limit_x,
+        limit_x,
+        limit_rhs,
+        limit_diag,
+        0.0,
+        1.0,
+        rho_scale=2.0,
+    )
+    np.testing.assert_allclose(limit_rhs.numpy(), 2.0 * limit_rhs_base, rtol=2e-6, atol=2e-5)
+    np.testing.assert_allclose(limit_diag.numpy(), 2.0 * limit_diag_base, rtol=2e-6, atol=2e-5)
+    limit_affine.update_joint_multipliers(1.0, rho_scale=2.0)
+    np.testing.assert_allclose(
+        limit_affine._joint_limit_multipliers.numpy(), 2.0 * limit_multiplier_base, rtol=2e-6, atol=2e-5
+    )
+
+    limit_affine.begin_augmented_lagrangian()
+    limit_rhs.zero_()
+    limit_diag.zero_()
+    limit_affine.eval_joints(limit_x, limit_x, limit_rhs, limit_diag, 1.0, 1.0, rho_scale=1.0)
+    limit_affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    test.assertGreater(float(np.abs(limit_affine._joint_limit_multipliers.numpy()).max()), 0.0)
+
+    solver = newton.solvers.SolverStyle3D(
+        model,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+        config=newton.solvers.SolverStyle3D.Config(
+            iterations=1,
+            linear_iterations=2,
+            augmented_lagrangian_rho_scale=1.0,
+            affine_rigidity_ratio=1.0,
+            joint_stiffness_ratio=1.0,
+        ),
+    )
+    state_in, state_out = model.state(), model.state()
+    contacts = newton.CollisionPipeline(model).contacts()
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    test.assertTrue(np.isfinite(state_out.body_q.numpy()).all())
+    test.assertTrue(np.isfinite(state_out.body_qd.numpy()).all())
+
+    penalty_only_solver = newton.solvers.SolverStyle3D(
+        model,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+        config=newton.solvers.SolverStyle3D.Config(
+            augmented_lagrangian_rho_scale=0.0,
+            affine_rigidity_ratio=1.0,
+            joint_stiffness_ratio=1.0,
+            iterations=1,
+            linear_iterations=2,
+        ),
+    )
+    penalty_only_solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    test.assertEqual(float(np.abs(penalty_only_solver._affine_body._orthogonality_multipliers.numpy()).max()), 0.0)
+    test.assertEqual(float(np.abs(penalty_only_solver._affine_body._joint_pair_multipliers.numpy()).max()), 0.0)
+
+
 def test_affine_joint_drives(test, device):
     """Compare all drive modes with scalar PD laws through independent FK Jacobians."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2467,6 +2663,15 @@ add_function_test(
     TestSolverStyle3D,
     "test_affine_joint_limits",
     test_affine_joint_limits,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_augmented_lagrangian_multipliers",
+    test_affine_augmented_lagrangian_multipliers,
     devices=devices,
     check_output=False,
 )

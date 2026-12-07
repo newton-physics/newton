@@ -63,6 +63,8 @@ def eval_affine_orthogonality_kernel(
     body_flags: wp.array[int],
     rigidity_ratio: float,
     dt: float,
+    rho_scale: float,
+    multipliers: wp.array[wp.mat33],
     # outputs
     rhs: wp.array[wp.vec3],
     hessian_diag: wp.array[wp.mat33],
@@ -75,13 +77,15 @@ def eval_affine_orthogonality_kernel(
     second moment. trace(S)/3 = trace(I)/6 is the mean directional inertia,
     so rigidity_ratio is dimensionless and k has units of energy.
     With R the closest proper rotation, P_R(X) = R sym(R^T X).
-    The force is -k P_R(A - R), removing tangential SVD roundoff.
-    Use H(X) = k P_R(X), a positive-semidefinite approximation that is
+    The penalty force is -k P_R(A - R), removing tangential SVD roundoff.
+    With AL, add the augmented term rho to the user penalty and apply the
+    unscaled symmetric multiplier force. Use H(X) = (k + rho) P_R(X), a
+    positive-semidefinite approximation that is
     exact at A = R and annihilates infinitesimal rotations R Omega.
     It is not the exact Hessian of the reduced energy away from SO(3).
 
-    For columns r_i of R, H_ii = k/2 (Id + r_i r_i^T) and
-    H_ij = k/2 r_j r_i^T for i != j. Cache B = sqrt(k/2) R so that
+    For columns r_i of R, H_ii = (k + rho)/2 (Id + r_i r_i^T) and
+    H_ij = (k + rho)/2 r_j r_i^T for i != j. Cache B = sqrt((k + rho)/2) R so that
     off-diagonal products use only b_j dot(b_i, x_j).
     Overwrite constraint-only diagonal blocks and cache each nonlinear
     iteration; the caller combines these blocks with the mass diagonal.
@@ -90,7 +94,7 @@ def eval_affine_orthogonality_kernel(
     start = 4 * body
     hessian_diag[start] = wp.mat33(0.0)
     if (
-        rigidity_ratio <= 0.0
+        (rigidity_ratio <= 0.0 and rho_scale <= 0.0)
         or body_mass[body] <= 0.0
         or (body_flags[body] & (BodyFlags.DYNAMIC | BodyFlags.KINEMATIC)) == 0
     ):
@@ -105,10 +109,17 @@ def eval_affine_orthogonality_kernel(
     U, _, V = wp.svd3(affine)
     rotation = wp.quat_to_matrix(wp.normalize(wp.quat_from_matrix(U @ wp.transpose(V))))
     residual_local = wp.transpose(rotation) @ (affine - rotation)
-    normal_residual = rotation @ (0.5 * (residual_local + wp.transpose(residual_local)))
+    constraint_local = 0.5 * (residual_local + wp.transpose(residual_local))
     stiffness = affine_rigidity(body_inertia[body], rigidity_ratio, dt)
-    force_columns = wp.transpose(-stiffness * normal_residual)
-    scaled = wp.sqrt(0.5 * stiffness) * rotation
+    effective_stiffness = stiffness
+    if rho_scale > 0.0:
+        support = rho_scale * affine_rigidity(body_inertia[body], 1.0, dt)
+        effective_stiffness += support
+    multiplier = 0.5 * (multipliers[body] + wp.transpose(multipliers[body]))
+    if rho_scale <= 0.0:
+        multiplier = wp.mat33(0.0)
+    force_columns = wp.transpose(-rotation @ (effective_stiffness * constraint_local + multiplier))
+    scaled = wp.sqrt(0.5 * effective_stiffness) * rotation
     scaled_rotation[body] = scaled
     scaled_columns = wp.transpose(scaled)
 
@@ -116,9 +127,46 @@ def eval_affine_orthogonality_kernel(
     rhs[start + 2] += force_columns[1]
     rhs[start + 3] += force_columns[2]
 
-    hessian_diag[start + 1] = 0.5 * stiffness * wp.identity(3, float) + wp.outer(scaled_columns[0], scaled_columns[0])
-    hessian_diag[start + 2] = 0.5 * stiffness * wp.identity(3, float) + wp.outer(scaled_columns[1], scaled_columns[1])
-    hessian_diag[start + 3] = 0.5 * stiffness * wp.identity(3, float) + wp.outer(scaled_columns[2], scaled_columns[2])
+    hessian_diag[start + 1] = 0.5 * effective_stiffness * wp.identity(3, float) + wp.outer(
+        scaled_columns[0], scaled_columns[0]
+    )
+    hessian_diag[start + 2] = 0.5 * effective_stiffness * wp.identity(3, float) + wp.outer(
+        scaled_columns[1], scaled_columns[1]
+    )
+    hessian_diag[start + 3] = 0.5 * effective_stiffness * wp.identity(3, float) + wp.outer(
+        scaled_columns[2], scaled_columns[2]
+    )
+
+
+@wp.kernel
+def update_affine_orthogonality_multipliers_kernel(
+    x: wp.array[wp.vec3],
+    body_mass: wp.array[float],
+    body_inertia: wp.array[wp.mat33],
+    body_flags: wp.array[int],
+    dt: float,
+    rho_scale: float,
+    multipliers: wp.array[wp.mat33],
+):
+    """Update the symmetric SO(3) AL multiplier after a nonlinear iteration."""
+    body = wp.tid()
+    if (
+        rho_scale <= 0.0
+        or body_mass[body] <= 0.0
+        or (body_flags[body] & (BodyFlags.DYNAMIC | BodyFlags.KINEMATIC)) == 0
+    ):
+        multipliers[body] = wp.mat33(0.0)
+        return
+
+    start = 4 * body
+    affine = wp.matrix_from_cols(x[start + 1], x[start + 2], x[start + 3])
+    U, _, V = wp.svd3(affine)
+    rotation = wp.quat_to_matrix(wp.normalize(wp.quat_from_matrix(U @ wp.transpose(V))))
+    residual_local = 0.5 * (
+        wp.transpose(rotation) @ (affine - rotation) + wp.transpose(wp.transpose(rotation) @ (affine - rotation))
+    )
+    support = rho_scale * affine_rigidity(body_inertia[body], 1.0, dt)
+    multipliers[body] = multipliers[body] + support * residual_local
 
 
 @wp.kernel
@@ -469,7 +517,7 @@ def eval_affine_point_pair(
         if extension > 0.0:
             transverse = stiffness * (extension / length)
         hessian = transverse * normal_projector + (stiffness - transverse) * wp.outer(direction, direction)
-    return anchor_b, force, hessian, sliding_direction, plane_normal
+    return anchor_b, separation, force, hessian, sliding_direction, plane_normal
 
 
 @wp.func
@@ -834,14 +882,23 @@ def eval_affine_joints_kernel(
     joint_enabled: wp.array[bool],
     body_fixed: wp.array[bool],
     primitives: wp.array[AffineJointPrimitives],
+    pair_multipliers: wp.array[wp.vec3],
+    limit_multipliers: wp.array[wp.vec2],
     stiffness_ratio: float,
+    rho_scale: float,
     inv_dt_sq: float,
+    joint_qd_count: int,
+    assemble: bool,
     # in/out
     tangents: wp.array[AffineJointTangent],
     # outputs
     pair_anchors_a: wp.array[wp.vec3],
     pair_anchors_b: wp.array[wp.vec3],
     pair_hessians: wp.array[wp.vec4],
+    pair_residuals: wp.array[wp.vec3],
+    limit_errors: wp.array[wp.vec2],
+    limit_rhos: wp.array[float],
+    limit_stiffnesses: wp.array[float],
     rhs: wp.array[wp.vec3],
     hessian_diag: wp.array[wp.mat33],
 ):
@@ -856,7 +913,9 @@ def eval_affine_joints_kernel(
     Drives share the coordinate's limit pair. qd uses the displacement from the
     step's input pose to this iterate, so kd/dt participates in the implicit solve.
     Drive gains retain their physical units; joint_stiffness_ratio scales limits
-    and structural constraints only. Effort and tangent are assembled independently.
+    and structural constraints only. With AL enabled, every constrained row also
+    receives rho equal to its effective-mass support, even when the user ratio is
+    zero. Effort and tangent are assembled independently.
     Prismatic, revolute, and D6 armature contributes generalized inertia using
     the input joint velocity as its inertial predictor.
     """
@@ -882,11 +941,20 @@ def eval_affine_joints_kernel(
         coordinate_count = linear_count + angular_count
     elif kind == JointType.REVOLUTE or kind == JointType.PRISMATIC or kind == JointType.DISTANCE:
         coordinate_count = 1
+    qd_start = joint_qd_start[joint]
+    qd_end = joint_qd_count
+    if joint + 1 < joint_qd_start.shape[0]:
+        qd_end = joint_qd_start[joint + 1]
+    for dof in range(qd_start, qd_end):
+        limit_errors[dof] = wp.vec2(-MAXVAL, -MAXVAL)
+        limit_rhos[dof] = 0.0
+        limit_stiffnesses[dof] = 0.0
     if not enabled or (primitive.pair_count == 0 and coordinate_count == 0):
         # Clear both count and cached Hessians so PCG cannot reuse an inactive joint.
         tangents[joint] = tangent
         for index in range(_JOINT_PAIR_CAPACITY):
             pair_hessians[slot_start + index] = wp.vec4(0.0)
+            pair_residuals[slot_start + index] = wp.vec3(0.0)
         return
 
     center_a, frame_a = affine_body_frame(tangent.body_a, x, x_inertia, body_flags)
@@ -961,6 +1029,7 @@ def eval_affine_joints_kernel(
         bodies[1] = -1
 
     for index in range(primitive.pair_count + coordinate_count):
+        slot = slot_start + tangent.pair_count
         anchor_a = wp.vec3(0.0)
         anchor_b = wp.vec3(0.0)
         translation_weight = float(1.0)
@@ -971,6 +1040,10 @@ def eval_affine_joints_kernel(
         if index < primitive.pair_count:
             anchor_a = primitive.anchors_a[index]
             stiffness = primitive.stiffness_coefficients[index] * stiffness_ratio * inv_dt_sq
+            pair_stiffness = stiffness
+            if rho_scale > 0.0:
+                support = rho_scale * primitive.stiffness_coefficients[index] * inv_dt_sq
+                pair_stiffness += support
             if (tangent.direction_mask & (1 << index)) != 0:
                 translation_weight = 0.0
             u = primitive.tangent_u
@@ -985,7 +1058,7 @@ def eval_affine_joints_kernel(
                 v = wp.transform_vector(joint_X_p[joint], local_v)
                 limits = wp.vec2(-wp.inf, wp.inf)
                 project = wp.length_sq(u) > 0.0 or wp.length_sq(v) > 0.0
-            anchor_b, force, hessian, sliding_direction, plane_normal = eval_affine_point_pair(
+            anchor_b, separation, force, hessian, sliding_direction, plane_normal = eval_affine_point_pair(
                 translation_weight * center_a,
                 frame_a,
                 anchor_a,
@@ -996,9 +1069,20 @@ def eval_affine_joints_kernel(
                 v,
                 limits,
                 project,
-                stiffness,
+                pair_stiffness,
                 0.0,
             )
+            augmented_multiplier = pair_multipliers[slot]
+            if wp.length_sq(plane_normal) > 0.0:
+                augmented_multiplier = wp.dot(augmented_multiplier, plane_normal) * plane_normal
+            elif wp.length_sq(sliding_direction) > 0.0:
+                augmented_multiplier = (
+                    augmented_multiplier - wp.dot(augmented_multiplier, sliding_direction) * sliding_direction
+                )
+            if rho_scale > 0.0:
+                force -= augmented_multiplier
+            stiffness = pair_stiffness
+            pair_residuals[slot] = separation
         else:
             axis = index - primitive.pair_count
             dof = axis_start + axis
@@ -1020,8 +1104,6 @@ def eval_affine_joints_kernel(
                     error = length - lower
                 elif upper >= 0.0 and upper < MAXVAL and length > upper:
                     error = length - upper
-                if error == 0.0:
-                    continue
                 # At coincidence, choose a stable parent-frame direction to open a minimum distance.
                 plane_normal = wp.normalize(wp.transform_vector(joint_X_p[joint], wp.vec3(1.0, 0.0, 0.0)))
                 plane_normal = wp.normalize(frame_b * plane_normal)
@@ -1064,6 +1146,20 @@ def eval_affine_joints_kernel(
                 reference_a = anchor_a
                 reference_b = inv_frame_b * lever
                 translation_weight = 0.0
+            lower_gap = float(-MAXVAL)
+            upper_gap = float(-MAXVAL)
+            if kind != JointType.PRISMATIC:
+                if lower > -MAXVAL:
+                    if kind == JointType.DISTANCE:
+                        lower_gap = (lower - wp.length(delta)) / scale
+                    else:
+                        lower_gap = (lower - coordinate) / scale
+                if upper < MAXVAL:
+                    if kind == JointType.DISTANCE:
+                        upper_gap = (wp.length(delta) - upper) / scale
+                    else:
+                        upper_gap = (coordinate - upper) / scale
+            limit_errors[dof] = wp.vec2(lower_gap, upper_gap)
             if kind == JointType.PRISMATIC or kind == JointType.REVOLUTE or kind == JointType.D6:
                 target = float(0.0)
                 target_velocity = float(0.0)
@@ -1105,32 +1201,50 @@ def eval_affine_joints_kernel(
                 armature_tangent = joint_armature[dof] * inv_dt_sq
                 drive_effort += armature_tangent * armature_error
                 drive_tangent += armature_tangent
-            if error == 0.0 and drive_effort == 0.0 and drive_tangent == 0.0:
+            # Use the feasible projected anchors for the mass coefficient; ratio/dt^2
+            # is applied here just as for structural rows, independently of joint_limit_ke.
+            effective_mass = affine_point_pair_effective_mass(
+                mass_body_a,
+                mass_body_b,
+                reference_a,
+                reference_b,
+                translation_weight,
+                body_mass,
+                body_inertia,
+                body_flags,
+            )
+            base_stiffness = effective_mass * stiffness_ratio * inv_dt_sq
+            active_limit = lower_gap >= 0.0 or upper_gap >= 0.0
+            stiffness = base_stiffness if active_limit else 0.0
+            support = rho_scale * effective_mass * inv_dt_sq
+            rho = support if active_limit else 0.0
+            if rho_scale > 0.0 and active_limit:
+                stiffness += rho
+            limit_rhos[dof] = rho
+            limit_stiffnesses[dof] = stiffness if active_limit else 0.0
+            lower_multiplier = float(0.0)
+            upper_multiplier = float(0.0)
+            lambda_pair = limit_multipliers[dof]
+            if rho_scale > 0.0:
+                if lower_gap >= 0.0:
+                    lower_multiplier = lambda_pair[0]
+                if upper_gap >= 0.0:
+                    upper_multiplier = lambda_pair[1]
+            if (
+                error == 0.0
+                and lower_multiplier == 0.0
+                and upper_multiplier == 0.0
+                and drive_effort == 0.0
+                and drive_tangent == 0.0
+            ):
                 continue
             if translation_weight == 0.0:
                 tangent.direction_mask = tangent.direction_mask | (1 << tangent.pair_count)
-            # Use the feasible projected anchors for the mass coefficient; ratio/dt^2
-            # is applied here just as for structural rows, independently of joint_limit_ke.
-            if error != 0.0:
-                stiffness = (
-                    affine_point_pair_effective_mass(
-                        mass_body_a,
-                        mass_body_b,
-                        reference_a,
-                        reference_b,
-                        translation_weight,
-                        body_mass,
-                        body_inertia,
-                        body_flags,
-                    )
-                    * stiffness_ratio
-                    * inv_dt_sq
-                )
             # The pair has unit normal (and a 1 m angular lever): J_q = scale J_pair.
             # Preserve the authored N/m or N*m/rad gain through both mappings.
-            force = (-stiffness * error + scale * drive_effort) * plane_normal
+            force += (lower_multiplier - upper_multiplier - stiffness * error + scale * drive_effort) * plane_normal
             stiffness += scale * scale * drive_tangent
-        slot = slot_start + tangent.pair_count
+            pair_residuals[slot] = wp.vec3(0.0)
         tangent.pair_count += 1
         pair_anchors_a[slot] = anchor_a
         pair_anchors_b[slot] = anchor_b
@@ -1144,6 +1258,8 @@ def eval_affine_joints_kernel(
             packed_stiffness = 0.0
             hessian = wp.outer(v, v)
         pair_hessians[slot] = wp.vec4(packed_stiffness, v[0], v[1], v[2])
+        if not assemble:
+            continue
         # Assemble the diagonal from the same representation that PCG multiplies.
         _, weights = affine_point_pair_jacobian(tangent.body_a, tangent.body_b, anchor_a, anchor_b, translation_weight)
         # Different anchors have different Jacobians: map each pair before summing.
@@ -1159,6 +1275,9 @@ def eval_affine_joints_kernel(
     tangents[joint] = tangent
     for index in range(tangent.pair_count, _JOINT_PAIR_CAPACITY):
         pair_hessians[slot_start + index] = wp.vec4(0.0)
+        pair_residuals[slot_start + index] = wp.vec3(0.0)
+    if not assemble:
+        return
     for side in range(2):
         if bodies[side] >= 0:
             for block in range(4):
@@ -1166,6 +1285,73 @@ def eval_affine_joints_kernel(
                 diagonal = wp.matrix_from_rows(diagonals[3 * row], diagonals[3 * row + 1], diagonals[3 * row + 2])
                 wp.atomic_add(rhs, 4 * bodies[side] + block, forces[row])
                 wp.atomic_add(hessian_diag, 4 * bodies[side] + block, diagonal)
+
+
+@wp.kernel
+def update_affine_joint_multipliers_kernel(
+    joint_type: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_qd_start: wp.array[int],
+    joint_qd_count: int,
+    joint_parent: wp.array[int],
+    joint_enabled: wp.array[bool],
+    body_fixed: wp.array[bool],
+    primitives: wp.array[AffineJointPrimitives],
+    pair_residuals: wp.array[wp.vec3],
+    limit_errors: wp.array[wp.vec2],
+    limit_rhos: wp.array[float],
+    limit_stiffnesses: wp.array[float],
+    rho_scale: float,
+    inv_dt_sq: float,
+    pair_multipliers: wp.array[wp.vec3],
+    limit_multipliers: wp.array[wp.vec2],
+):
+    """Update structural and active-limit AL multipliers after a nonlinear iteration."""
+    joint = wp.tid()
+    slot_start = joint * _JOINT_PAIR_CAPACITY
+    qd_start = joint_qd_start[joint]
+    qd_end = joint_qd_count
+    if joint + 1 < joint_qd_start.shape[0]:
+        qd_end = joint_qd_start[joint + 1]
+
+    enabled = joint_enabled[joint]
+    if (
+        is_weld(joint_type[joint], joint_dof_dim[joint, 0], joint_dof_dim[joint, 1])
+        and joint_parent[joint] >= 0
+        and body_fixed[joint_parent[joint]]
+    ):
+        enabled = False
+
+    primitive = primitives[joint]
+    if not enabled or rho_scale <= 0.0:
+        for index in range(_JOINT_PAIR_CAPACITY):
+            pair_multipliers[slot_start + index] = wp.vec3(0.0)
+        for dof in range(qd_start, qd_end):
+            limit_multipliers[dof] = wp.vec2(0.0)
+        return
+
+    for index in range(primitive.pair_count):
+        support = rho_scale * primitive.stiffness_coefficients[index] * inv_dt_sq
+        if support > 0.0:
+            pair_multipliers[slot_start + index] = (
+                pair_multipliers[slot_start + index] + support * pair_residuals[slot_start + index]
+            )
+        else:
+            pair_multipliers[slot_start + index] = wp.vec3(0.0)
+    for dof in range(qd_start, qd_end):
+        gaps = limit_errors[dof]
+        multipliers = limit_multipliers[dof]
+        rho = limit_rhos[dof]
+        stiffness = limit_stiffnesses[dof]
+        if gaps[0] < 0.0 or stiffness <= 0.0 or rho <= 0.0:
+            multipliers[0] = 0.0
+        else:
+            multipliers[0] = wp.max(0.0, multipliers[0] + rho * gaps[0])
+        if gaps[1] < 0.0 or stiffness <= 0.0 or rho <= 0.0:
+            multipliers[1] = 0.0
+        else:
+            multipliers[1] = wp.max(0.0, multipliers[1] + rho * gaps[1])
+        limit_multipliers[dof] = multipliers
 
 
 @wp.kernel
@@ -1265,6 +1451,12 @@ def init_joint_primitives(affine: "AffineBody") -> None:
     affine._joint_pair_anchors_a = wp.empty(pair_capacity, dtype=wp.vec3, device=model.device)
     affine._joint_pair_anchors_b = wp.empty(pair_capacity, dtype=wp.vec3, device=model.device)
     affine._joint_pair_hessians = wp.zeros(pair_capacity, dtype=wp.vec4, device=model.device)
+    affine._joint_pair_multipliers = wp.zeros(pair_capacity, dtype=wp.vec3, device=model.device)
+    affine._joint_pair_residuals = wp.zeros(pair_capacity, dtype=wp.vec3, device=model.device)
+    affine._joint_limit_multipliers = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
+    affine._joint_limit_errors = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
+    affine._joint_limit_rhos = wp.zeros(model.joint_dof_count, dtype=float, device=model.device)
+    affine._joint_limit_stiffnesses = wp.zeros(model.joint_dof_count, dtype=float, device=model.device)
     if model.joint_count:
         wp.launch(
             init_joint_primitives_kernel,
@@ -1310,6 +1502,13 @@ class AffineBody:
         init_joint_primitives(self)
         # Zero until orthogonality is evaluated; refreshed once per nonlinear iteration.
         self._orthogonality_scaled_rotation = wp.zeros(model.body_count, dtype=wp.mat33, device=model.device)
+        self._orthogonality_multipliers = wp.zeros(model.body_count, dtype=wp.mat33, device=model.device)
+
+    def begin_augmented_lagrangian(self) -> None:
+        """Clear AL multipliers for a new timestep."""
+        self._orthogonality_multipliers.zero_()
+        self._joint_pair_multipliers.zero_()
+        self._joint_limit_multipliers.zero_()
 
     def eval_orthogonality(
         self,
@@ -1318,19 +1517,47 @@ class AffineBody:
         hessian_diag: wp.array[wp.mat33],
         rigidity_ratio: float,
         dt: float,
+        rho_scale: float = 0.0,
     ) -> None:
         """Accumulate SO(3) forces and overwrite the constraint-only diagonal blocks.
 
         Pass affine views of length 4 * body_count for x, rhs, and hessian_diag.
         Call once per nonlinear iteration before off_diag_multiply, with a
         positive dt and nonnegative rigidity_ratio. The cached tangent remains
-        fixed throughout the linear solve. A ratio of zero clears the constraint.
+        fixed throughout the linear solve. A ratio of zero clears the user
+        penalty; a positive rho_scale adds the effective-mass AL curvature.
         """
         wp.launch(
             eval_affine_orthogonality_kernel,
             dim=self.model.body_count,
-            inputs=[x, self.model.body_mass, self.model.body_inertia, self.model.body_flags, rigidity_ratio, dt],
+            inputs=[
+                x,
+                self.model.body_mass,
+                self.model.body_inertia,
+                self.model.body_flags,
+                rigidity_ratio,
+                dt,
+                rho_scale,
+                self._orthogonality_multipliers,
+            ],
             outputs=[rhs, hessian_diag, self._orthogonality_scaled_rotation],
+            device=self.model.device,
+        )
+
+    def update_orthogonality_multipliers(self, x: wp.array[wp.vec3], dt: float, rho_scale: float = 0.0) -> None:
+        """Update SO(3) multipliers from the current affine configuration."""
+        wp.launch(
+            update_affine_orthogonality_multipliers_kernel,
+            dim=self.model.body_count,
+            inputs=[
+                x,
+                self.model.body_mass,
+                self.model.body_inertia,
+                self.model.body_flags,
+                dt,
+                rho_scale,
+            ],
+            outputs=[self._orthogonality_multipliers],
             device=self.model.device,
         )
 
@@ -1346,11 +1573,15 @@ class AffineBody:
         x_prev: wp.array[wp.vec3] | None = None,
         control: Control | None = None,
         joint_qd: wp.array[float] | None = None,
+        rho_scale: float = 0.0,
+        assemble: bool = True,
     ) -> None:
         """Assemble one joint per thread and freeze its tangent for the next PCG solve.
 
         ``joint_qd`` supplies the input generalized velocities for armature
         prediction. It defaults to the model's joint velocities for direct use.
+        Set ``assemble=False`` to refresh constraint residual caches without
+        adding forces or diagonal blocks to the current linear system.
         """
         if self.model.joint_count == 0:
             return
@@ -1391,17 +1622,53 @@ class AffineBody:
                 self.model.joint_enabled,
                 self._body_fixed,
                 self._joint_primitives,
+                self._joint_pair_multipliers,
+                self._joint_limit_multipliers,
                 max(0.0, stiffness_ratio),
+                rho_scale,
                 1.0 / (dt * dt),
+                self.model.joint_dof_count,
+                assemble,
             ],
             outputs=[
                 self._joint_tangents,
                 self._joint_pair_anchors_a,
                 self._joint_pair_anchors_b,
                 self._joint_pair_hessians,
+                self._joint_pair_residuals,
+                self._joint_limit_errors,
+                self._joint_limit_rhos,
+                self._joint_limit_stiffnesses,
                 rhs,
                 hessian_diag,
             ],
+            device=self.model.device,
+        )
+
+    def update_joint_multipliers(self, dt: float, rho_scale: float = 0.0) -> None:
+        """Update joint structural and active-limit AL multipliers."""
+        if self.model.joint_count == 0:
+            return
+        wp.launch(
+            update_affine_joint_multipliers_kernel,
+            dim=self.model.joint_count,
+            inputs=[
+                self.model.joint_type,
+                self.model.joint_dof_dim,
+                self.model.joint_qd_start,
+                self.model.joint_dof_count,
+                self.model.joint_parent,
+                self.model.joint_enabled,
+                self._body_fixed,
+                self._joint_primitives,
+                self._joint_pair_residuals,
+                self._joint_limit_errors,
+                self._joint_limit_rhos,
+                self._joint_limit_stiffnesses,
+                rho_scale,
+                1.0 / (dt * dt),
+            ],
+            outputs=[self._joint_pair_multipliers, self._joint_limit_multipliers],
             device=self.model.device,
         )
 
