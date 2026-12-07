@@ -18,7 +18,8 @@ from warp._src import types as warp_types
 from ..core.types import override
 from ..geometry import Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh
-from ..sim import Model, State
+from ..geometry.materials import MaterialPairProperties
+from ..sim import Model, ModelFlags, State
 from ..sim.shape_contact_pairs import _ShapeContactPairs
 from .viewer import ViewerBase
 
@@ -483,11 +484,24 @@ def serialize(obj, callback, _visited=None, _path="", format_type="json", cache:
                 if pair_count is not None:
                     attributes["shape_contact_pair_count"] = pair_count
                 attributes.pop("_shape_contact_pair_counts", None)
+                table = attributes.pop("_material_pair_table")
+                attributes.pop("_material_pair_columns")
+                attributes["material_pair_data"] = None
+                if table.values is not None:
+                    # Record named scalar arrays because the generic recorder skips Warp struct arrays.
+                    values = table.values.numpy()
+                    attributes["material_pair_data"] = {
+                        "keys": table.keys.numpy(),
+                        "values": {name: values[name] for name in values.dtype.names},
+                    }
                 # Keep the public name in the file; the skinning batches are derived from the
                 # meshes and rebuilt on demand.
                 attributes["deformable_visual_meshes"] = attributes.pop("_deformable_visual_meshes", ())
                 attributes["deformable_visual_mesh_count"] = len(attributes["deformable_visual_meshes"])
                 attributes.pop("_deformable_visual_skin_batches", None)
+            elif isinstance(obj, Model.AttributeNamespace):
+                # Runtime compatibility hooks are not model state; record the canonical arrays instead.
+                attributes = {name: value for name, value in attributes.items() if name != "_deprecated_aliases"}
             return {
                 "__type__": obj.__class__.__name__,
                 "__module__": obj.__class__.__module__,
@@ -708,6 +722,11 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
         _check_recorded_visual_meshes(source_dict, target_obj)
 
     for attr_name, source_value in source_dict.items():
+        if target_is_model and attr_name == "material_names":
+            # Shape material IDs and pair keys refer to this recorded registry.
+            target_obj.material_names = tuple(source_value)
+            continue
+
         if target_is_model and attr_name in {
             "_shape_collision_filter_pairs",
             "shape_collision_filter_pairs",
@@ -793,6 +812,17 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
             pass
 
     if target_is_model:
+        if "material_pair_data" in source_dict:
+            material_pairs = source_dict["material_pair_data"]
+            if material_pairs is None:
+                target_obj._set_material_pair_table([], None)
+            else:
+                fields = material_pairs["values"]
+                values = np.empty(fields["mu"].shape, dtype=MaterialPairProperties.numpy_dtype())
+                for name in values.dtype.names:
+                    values[name] = fields[name]
+                target_obj._set_material_pair_table(material_pairs["keys"], values)
+
         # Restore pair storage and topology; the count is derived from their contents.
         pairs = source_dict.get("shape_contact_pairs", source_dict.get("_shape_contact_pairs", _MISSING))
         if pairs is not _MISSING:
@@ -945,17 +975,6 @@ def deserialize(data, callback, _path="", format_type="json", cache: ArrayCache 
 
     # Unknown type - return the data as-is
     return data["value"] if isinstance(data, Mapping) and "value" in data else data
-
-
-def extract_type_path(class_str: str) -> str:
-    """
-    Extracts the fully qualified type name from a string like:
-    "<class 'warp.types.uint64'>"
-    """
-    # The format is always "<class '...'>", so we strip the prefix/suffix
-    if class_str.startswith("<class '") and class_str.endswith("'>"):
-        return class_str[len("<class '") : -len("'>")]
-    raise ValueError(f"Unexpected format: {class_str}")
 
 
 def extract_last_type_name(class_str: str) -> str:
@@ -1499,6 +1518,14 @@ class ViewerFile(ViewerBase):
             opacity: Optional display opacity in [0, 1].
         """
         pass
+
+    @override
+    def notify_model_changed(self, flags: ModelFlags | int) -> None:
+        if flags & ModelFlags.SHAPE_TYPE_AND_SOURCE and self._shape_geometry_changed():
+            raise NotImplementedError(
+                "ViewerFile does not support shape geometry changes such as body variant selection."
+            )
+        super().notify_model_changed(flags)
 
     @override
     def log_instances(

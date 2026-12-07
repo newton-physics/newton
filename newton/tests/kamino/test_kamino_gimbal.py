@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import unittest
 from dataclasses import dataclass
+from itertools import product
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton import Contacts
-from newton._src.sim import JointType
 from newton._src.solvers.kamino._src.core.joints import JointDoFType
 from newton._src.solvers.kamino._src.kinematics.joints import (
     gimbal_reciprocal_axes,
@@ -22,8 +22,9 @@ from newton._src.solvers.kamino._src.kinematics.joints import (
     select_gimbal_coords,
 )
 from newton.solvers import SolverKamino, SolverMuJoCo
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.extract import extract_cts_jacobians, extract_dofs_jacobians
+from newton.tests.unittest_utils import MUJOCO_MODULES, NewtonTestCase, requires
 
 _RH_AXES = (newton.Axis.X, newton.Axis.Y, newton.Axis.Z)
 _LH_AXES = (newton.Axis.X, newton.Axis.Z, newton.Axis.Y)
@@ -53,6 +54,14 @@ def _evaluate_gimbal_chart(
     basis_product[0] = wp.transpose(reciprocal) @ gimbal_transported_axes(selected[0], third_axis_sign)
     rates = map_gimbal_angular_velocity_to_rates(selected[0], omega[0], third_axis_sign)
     power[0] = wp.vec2f(wp.dot(effort[0], rates), wp.dot(reciprocal @ effort[0], omega[0]))
+
+
+@wp.kernel
+def _evaluate_reciprocal_rates(coords: wp.vec3f, sign: float, rates: wp.array[wp.vec3f]):
+    axes = gimbal_transported_axes(coords, sign)
+    reciprocal = wp.transpose(gimbal_reciprocal_axes(coords, sign))
+    rates[0] = reciprocal @ (axes @ wp.vec3f(1.0, 0.2, -1.0))
+    rates[1] = reciprocal @ wp.vec3f(axes[:, 0])
 
 
 def _build_rotational_d6(
@@ -125,8 +134,8 @@ def _build_fixture(
     configs = [
         newton.ModelBuilder.JointDofConfig(
             axis=axis,
-            target_pos=0.0,
-            target_vel=0.0,
+            target_q=0.0,
+            target_qd=0.0,
             target_ke=stiffness,
             target_kd=drive_damping,
             damping=passive_damping,
@@ -149,7 +158,7 @@ def _build_fixture(
     )
 
 
-def _make_solver(backend: str, model: newton.Model) -> SolverKamino | SolverMuJoCo:
+def _make_solver(backend: str, model: newton.Model, *, limit_compliance: bool = False) -> SolverKamino | SolverMuJoCo:
     """Create a configured collision-free conformance solver."""
     if backend == "kamino":
         config = SolverKamino.Config(
@@ -158,12 +167,14 @@ def _make_solver(backend: str, model: newton.Model) -> SolverKamino | SolverMuJo
             use_fk_solver=False,
             sparse_jacobian=True,
         )
-        config.constraints.alpha = 0.0
-        config.constraints.beta = 0.1
+        # Match alpha=0 and beta=0.1 at the rollout's 240 Hz timestep.
+        config.constraints.joint_recovery_time = 0.0
+        config.constraints.joint_recovery_speed = 0.0
+        config.constraints.limit_recovery_time = (1.0 / 240.0) * (1.0 / 0.1 - 1.0)
+        config.constraints.limit_compliance = limit_compliance
         config.padmm.max_iterations = 200
         config.padmm.primal_tolerance = 1.0e-6
         config.padmm.dual_tolerance = 1.0e-6
-        config.padmm.compl_tolerance = 1.0e-6
         return SolverKamino(model, config)
     if backend == "mjwarp":
         return SolverMuJoCo(
@@ -185,6 +196,7 @@ def _run(
     velocity_target: np.ndarray | None = None,
     steps: int = 1,
     record_trajectory: bool = True,
+    limit_compliance: bool = False,
     **fixture_kwargs,
 ) -> _Probe:
     """Run a D6 rollout and optionally retain each coordinate sample."""
@@ -212,7 +224,7 @@ def _run(
         values[fixture.qd_start : fixture.qd_start + 3] = velocity_target
         control.joint_target_qd.assign(values)
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
-    solver = _make_solver(backend, model)
+    solver = _make_solver(backend, model, limit_compliance=limit_compliance)
     contacts = Contacts(rigid_contact_max=0, soft_contact_max=0, device=model.device) if backend == "mjwarp" else None
     q_slice = slice(fixture.q_start, fixture.q_start + 3)
     qd_slice = slice(fixture.qd_start, fixture.qd_start + 3)
@@ -237,16 +249,14 @@ def _run(
     )
 
 
-class TestGimbal(unittest.TestCase):
+class TestGimbal(NewtonTestCase):
     """Verify the rotational D6 representation."""
 
     def setUp(self):
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
-
-    def tearDown(self):
-        self.default_device = None
 
     def test_rotational_d6_converts_to_gimbal(self):
         """Convert a three-angular-axis D6 joint to GIMBAL."""
@@ -296,24 +306,47 @@ class TestGimbal(unittest.TestCase):
         axes[qd_start + 1] = [1.0, 0.0, 0.0]
         model.joint_axis.assign(axes)
 
-        with self.assertRaisesRegex(ValueError, "universal and gimbal axes must be unit length and orthogonal"):
+        with self.assertRaisesRegex(
+            ValueError, "universal, Cartesian, and gimbal axes must be unit length and orthogonal"
+        ):
             SolverKamino(model)
 
-    def test_from_newton_derives_gimbal_handedness(self):
-        """Derive the gimbal type from the orientation of its three axes."""
-        limits = np.zeros(3, dtype=np.float32)
-        right_handed = JointDoFType.from_newton(JointType.D6, 3, 3, (0, 3), limits, limits, np.eye(3, dtype=np.float32))
-        left_handed = JointDoFType.from_newton(
-            JointType.D6,
-            3,
-            3,
-            (0, 3),
-            limits,
-            limits,
-            np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], dtype=np.float32),
-        )
-        self.assertEqual(right_handed, JointDoFType.GIMBAL)
-        self.assertEqual(left_handed, JointDoFType.GIMBAL_LEFT_HANDED)
+    def test_cartesian_rejects_invalid_axes(self):
+        """Accept both handednesses for translation and reject nonorthogonal axes."""
+        cases = {
+            "right-handed": (1.0, None),
+            "left-handed": (-1.0, None),
+            "not orthogonal": (1.0, "Cartesian, and gimbal axes must be unit length and orthogonal"),
+        }
+        for name, (sign, error) in cases.items():
+            with self.subTest(name):
+                builder = newton.ModelBuilder()
+                inertia = wp.mat33f(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+                parent = builder.add_link(mass=1.0, inertia=inertia)
+                child = builder.add_link(mass=1.0, inertia=inertia)
+                root = builder.add_joint_fixed(-1, parent)
+                cartesian = builder.add_joint_d6(
+                    parent,
+                    child,
+                    linear_axes=[
+                        newton.ModelBuilder.JointDofConfig(axis=tuple(sign * c for c in axis))
+                        for axis in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+                    ],
+                )
+                builder.add_articulation([root, cartesian])
+                model = builder.finalize(device=self.default_device)
+                if name == "not orthogonal":
+                    qd_start = model.joint_qd_start.numpy()[cartesian]
+                    axes = model.joint_axis.numpy()
+                    axes[qd_start + 2] = axes[qd_start]
+                    model.joint_axis.assign(axes)
+                if error is None:
+                    solver = SolverKamino(model)
+                    expected = JointDoFType.CARTESIAN if sign > 0.0 else JointDoFType.D6
+                    self.assertEqual(solver._model_kamino.joints.dof_type.numpy()[cartesian], expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        SolverKamino(model)
 
     def test_chart_selects_nearest_equivalent_branch(self):
         """Select the equivalent Euler branch nearest the authored reference."""
@@ -363,6 +396,30 @@ class TestGimbal(unittest.TestCase):
         )
         np.testing.assert_allclose(product.numpy()[0], np.eye(3), atol=1.0e-5)
         np.testing.assert_allclose(power.numpy()[0, 0], power.numpy()[0, 1], atol=1.0e-5)
+
+        # Inside the former damping cutoff, a regular chart must still map
+        # the derivative of its rotation to the authored Euler rates.
+        rates = wp.empty(2, dtype=wp.vec3f, device=self.default_device)
+        for sign, side in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)):
+            with self.subTest(sign=sign, side=side):
+                wp.launch(
+                    _evaluate_reciprocal_rates,
+                    dim=1,
+                    inputs=[wp.vec3f(0.8, side * (np.pi / 2 - 5.0e-4), 0.6), sign],
+                    outputs=[rates],
+                    device=self.default_device,
+                )
+                np.testing.assert_allclose(rates.numpy()[0], (1.0, 0.2, -1.0), atol=3.0e-4)
+                wp.launch(
+                    _evaluate_reciprocal_rates,
+                    dim=1,
+                    inputs=[wp.vec3f(0.8, side * np.pi / 2, 0.6), sign],
+                    outputs=[rates],
+                    device=self.default_device,
+                )
+                result = rates.numpy()
+                self.assertTrue(np.isfinite(result).all())
+                np.testing.assert_allclose(result[1], (0.5, 0.0, 0.5 * side * sign), atol=2.0e-6)
 
     def test_built_gimbal_jacobians_map_body_twists_to_rates(self):
         """Map body twists to authored rates through dense and sparse gimbal Jacobians."""
@@ -422,8 +479,8 @@ class TestGimbal(unittest.TestCase):
         state = model.state()
         q_start = model.joint_q_start.numpy()[d6]
         qd_start = model.joint_qd_start.numpy()[d6]
-        q = state.joint_q.numpy()
-        qd = state.joint_qd.numpy()
+        q = state.joint_q.numpy().copy()
+        qd = state.joint_qd.numpy().copy()
         q[q_start : q_start + 3] = [0.2, -0.3, 0.4]
         qd[qd_start : qd_start + 3] = [-0.1, 0.15, -0.2]
         state.joint_q.assign(q)
@@ -441,35 +498,43 @@ class TestGimbal(unittest.TestCase):
         )
 
     def test_limits(self):
-        """Drive each D6 coordinate to its own position limit."""
+        """Drive each D6 coordinate to its own limit with rigid and compliant stops."""
         lower = np.array([-0.15, -0.25, -0.35], dtype=np.float32)
         upper = np.array([0.2, 0.3, 0.4], dtype=np.float32)
         target = np.array([0.6, -0.6, 0.6], dtype=np.float32)
         expected = np.where(target > 0.0, upper, lower)
-        for axes in (_RH_AXES, _LH_AXES):
-            for fixed_base in (True, False):
-                with self.subTest(axes=axes, fixed_base=fixed_base):
-                    probe = _run(
-                        "kamino",
-                        fixed_base,
-                        axes,
-                        self.default_device,
-                        position_target=target,
-                        stiffness=100.0,
-                        drive_damping=15.0,
-                        lower=lower,
-                        upper=upper,
-                        steps=50,
-                        record_trajectory=False,
-                    )
-                    np.testing.assert_allclose(probe.q[-1], expected, atol=1.0e-2, rtol=0.0)
+        for axes, fixed_base in product((_RH_AXES, _LH_AXES), (True, False)):
+            with self.subTest(axes=axes, fixed_base=fixed_base):
+                trajectories = []
+                for limit_compliance in (False, True):
+                    with self.subTest(limit_compliance=limit_compliance):
+                        probe = _run(
+                            "kamino",
+                            fixed_base,
+                            axes,
+                            self.default_device,
+                            position_target=target,
+                            stiffness=100.0,
+                            drive_damping=15.0,
+                            lower=lower,
+                            upper=upper,
+                            limit_compliance=limit_compliance,
+                            steps=50,
+                        )
+                        trajectories.append(probe.q)
+                        np.testing.assert_allclose(probe.q[-1], expected, atol=1.0e-2, rtol=0.0)
+                # Both laws reach the stops, but must differ above solver noise on every axis.
+                peak_difference = np.max(np.abs(trajectories[1][1:-1] - trajectories[0][1:-1]), axis=0)
+                self.assertGreater(float(np.min(peak_difference)), 5.0e-4)
 
 
 @unittest.skipUnless(wp.get_cuda_device_count(), "requires CUDA device")
-class TestGimbalMJWarp(unittest.TestCase):
+@requires(*MUJOCO_MODULES)
+class TestGimbalMJWarp(NewtonTestCase):
     """Compare Kamino and MJWarp through the public Newton state layout."""
 
     def setUp(self):
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
@@ -602,5 +667,6 @@ class TestGimbalMJWarp(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    newton.utils.setup_console_logging()
     setup_tests()
     unittest.main()
