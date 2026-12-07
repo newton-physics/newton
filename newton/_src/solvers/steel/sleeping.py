@@ -266,13 +266,26 @@ class _SleepState:
         """Build conservative islands and propagate input wake events."""
         model = self.model
         device = model.device
-        self.root_awake.zero_()
-        self.root_veto.zero_()
-        self.root_supported.zero_()
-        self.root_ready.fill_(1)
-        self.old_group_wake.zero_()
-        self.incomplete.zero_()
-        wp.launch(_reset_parent, self.parent.size, [self.parent], device=device)
+        # One launch resets the per-node island state, instead of five fills, a one-element fill and a launch.
+        if not self.parent.size:
+            # no node to carry the reset of the one-element flags
+            self.incomplete.zero_()
+            self.solver._propagation_dynamics_active.zero_()
+        wp.launch(
+            _reset_islands,
+            self.parent.size,
+            [
+                self.parent,
+                self.root_awake,
+                self.root_veto,
+                self.root_supported,
+                self.root_ready,
+                self.old_group_wake,
+                self.incomplete,
+                self.solver._propagation_dynamics_active,
+            ],
+            device=device,
+        )
         if contacts is not None:
             wp.launch(
                 _join_contacts,
@@ -420,7 +433,7 @@ class _SleepState:
         )
         solver = self.solver
         skip = int(self.skip_constraints and self.skip_dynamics)
-        solver._propagation_dynamics_active.zero_()
+        # solver._propagation_dynamics_active was cleared by _reset_islands; no kernel in between reads it.
         wp.launch(
             _articulation_activity,
             self.parent.size,
@@ -845,9 +858,30 @@ def _wake_world_bodies(
 
 
 @wp.kernel(enable_backward=False)
-def _reset_parent(parent: wp.array[int]):
+def _reset_islands(
+    parent: wp.array[int],
+    root_awake: wp.array[int],
+    root_veto: wp.array[int],
+    root_supported: wp.array[int],
+    root_ready: wp.array[int],
+    old_group_wake: wp.array[int],
+    incomplete: wp.array[int],
+    any_sleepable_active: wp.array[int],
+):
+    """Start the island build: every node its own root, per-root flags at their defaults, no incomplete join.
+
+    Thread 0 also clears the two one-element flags that the kernels of ``begin`` raise with ``atomic_max``.
+    """
     i = wp.tid()
     parent[i] = i
+    root_awake[i] = 0
+    root_veto[i] = 0
+    root_supported[i] = 0
+    root_ready[i] = 1
+    old_group_wake[i] = 0
+    if i == 0:
+        incomplete[0] = 0
+        any_sleepable_active[0] = 0
 
 
 @wp.kernel(enable_backward=False)
