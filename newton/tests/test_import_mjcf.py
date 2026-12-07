@@ -8147,6 +8147,28 @@ class TestImportMjcfActuatorsFrames(unittest.TestCase):
         ):
             self.assertAlmostEqual(builder.shape_scale[builder.shape_label.index(label)][0], radius)
 
+        # A frame geom whose usual label is taken gets the lowest unused index.
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame_label_gap">
+    <worldbody>
+        <geom size="0.1"/>
+        <geom name="other" size="0.1"/>
+        <geom size="0.1"/>
+        <frame pos="0 0 1">
+            <geom size="0.1"/>
+            <geom size="0.1"/>
+        </frame>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+
+        self.assertEqual(
+            [label.rsplit("/", 1)[-1] for label in builder.shape_label],
+            ["world_geom_0", "other", "world_geom_2", "world_geom_1", "world_geom_3"],
+        )
+
     def test_site_size_defaults(self):
         """Test that site size matches MuJoCo behavior for partial values.
 

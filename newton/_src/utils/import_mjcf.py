@@ -1699,10 +1699,14 @@ def parse_mjcf(
             if geom_name is None:
                 # Keep the usual index unless another list (e.g. a <frame>) or an authored geom has the label.
                 taken = used_geom_names.setdefault(label_prefix, set())
-                index = geo_count
-                while (geom_name := f"{body_name}_geom_{index}{'_visual' if just_visual else ''}") in taken:
-                    index = max(index + 1, next_geom_index.get(name_key, 0))
-                next_geom_index[name_key] = max(index + 1, next_geom_index.get(name_key, 0))
+                suffix = "_visual" if just_visual else ""
+                geom_name = f"{body_name}_geom_{geo_count}{suffix}"
+                if geom_name in taken:
+                    # Otherwise take the lowest unused index; every index below the hint is taken.
+                    index = next_geom_index.get(name_key, 0)
+                    while (geom_name := f"{body_name}_geom_{index}{suffix}") in taken:
+                        index += 1
+                    next_geom_index[name_key] = index + 1
                 taken.add(geom_name)
             geom_type = geom_attrib.get("type", "sphere")
             fit_to_mesh = False
@@ -3751,7 +3755,7 @@ def parse_mjcf(
     # Spatial tendons need exact authored names within this import, without label aliases.
     raw_site_name_to_idx: dict[str, int] = {}
     raw_geom_name_to_idx: dict[str, int] = {}
-    # Index per name stem from which a generated name continues once its usual index is taken.
+    # Per name stem, the lowest index that may still be unused (every index below it is taken).
     next_geom_index: dict[tuple[str, str, bool], int] = {}
     joint_name_to_idx: dict[str, int] = {}
 
