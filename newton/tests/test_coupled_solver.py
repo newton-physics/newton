@@ -1181,6 +1181,81 @@ def test_coupled_model_omits_rod_with_replaced_joint(test, device):
     test.assertEqual(model.curve_label, ["complete", "cut"])
 
 
+class TestSolverCoupledEntryTasks(unittest.TestCase):
+    """The base coupled step records its entries as independent branches of a CUDA graph."""
+
+    @staticmethod
+    def _run(device, records_tasks=None, capture=False, groups=None):
+        builder = newton.ModelBuilder()
+        for i in range(3):
+            body = builder.add_body(
+                xform=wp.transform(wp.vec3(float(i), 0.0, 1.0), wp.quat_identity()),
+                mass=1.0 + i,
+                inertia=wp.mat33(np.eye(3)),
+            )
+            builder.add_shape_sphere(body=body, radius=0.1)
+        model = builder.finalize(device=device)
+        solver = SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("a", SolverSemiImplicit, bodies=[0, 1], substeps=3),
+                SolverCoupled.Entry("b", SolverSemiImplicit, bodies=[2]),
+            ],
+        )
+        if records_tasks is not None:
+            solver.records_tasks = records_tasks
+        state_0, state_1 = model.state(), model.state()
+        qd = state_0.body_qd.numpy()
+        qd[:, 0] = [0.5, -0.25, 1.0]
+        state_0.body_qd.assign(qd)
+        control = model.control()
+        dt = 1.0e-2
+        solver.step(state_0, state_1, control, None, dt)  # builds kernels and caches
+        state_0, state_1 = state_1, state_0
+        if not capture:
+            solver.step(state_0, state_1, control, None, dt)
+        else:
+
+            class spy(wp.ScopedTaskGroup):
+                def __enter__(self):
+                    group = super().__enter__()
+                    groups.append(group.recording)
+                    return group
+
+            with wp.ScopedDevice(device):
+                with mock.patch.object(wp, "ScopedTaskGroup", spy):
+                    with wp.ScopedCapture() as recorded:
+                        solver.step(state_0, state_1, control, None, dt)
+                wp.capture_launch(recorded.graph)
+        return state_1.body_q.numpy(), state_1.body_qd.numpy(), state_0.body_q.numpy()
+
+    @unittest.skipUnless(hasattr(wp, "ScopedTaskGroup"), "Warp has no task groups")
+    def test_recorded_step_with_entry_tasks_matches_sequential_step(self):
+        devices = get_cuda_test_devices()
+        if not devices:
+            self.skipTest("requires CUDA")
+        device = devices[0]
+        expected_q, expected_qd, initial_q = self._run(device)
+        self.assertFalse(np.array_equal(expected_q, initial_q))
+
+        # Recorded in a CUDA graph: one group for the step and one for each entry.
+        groups = []
+        q, qd, _ = self._run(device, capture=True, groups=groups)
+        self.assertEqual(groups, [True, True, True])
+        np.testing.assert_array_equal(q, expected_q)
+        np.testing.assert_array_equal(qd, expected_qd)
+
+        # Opted out, the recorded step is the sequential one: no group records anything.
+        groups = []
+        q, qd, _ = self._run(device, records_tasks=False, capture=True, groups=groups)
+        self.assertFalse(any(groups))
+        np.testing.assert_array_equal(q, expected_q)
+        np.testing.assert_array_equal(qd, expected_qd)
+
+    def test_proxy_coupler_records_no_tasks(self):
+        self.assertFalse(SolverCoupledProxy.records_tasks)
+
+
 class TestSolverCoupledBasic(unittest.TestCase):
     """Test SolverCoupled with two SemiImplicit solvers (simplest case)."""
 
