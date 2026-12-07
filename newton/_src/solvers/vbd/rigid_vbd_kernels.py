@@ -660,9 +660,7 @@ class RodBendTwistMeasure:
 
 
 @wp.func
-def _measure_rod_bend_twist_z(
-    q_wp: wp.quat, q_wc: wp.quat, use_bend: bool = True, use_twist: bool = True
-) -> RodBendTwistMeasure:
+def _measure_rod_bend_twist_z(q_wp: wp.quat, q_wc: wp.quat) -> RodBendTwistMeasure:
     """Measure bend/twist for SolverVBD rod joints whose material tangent is local +Z.
 
     The fixed rod material basis is local ``+X, +Y, +Z``.
@@ -681,10 +679,8 @@ def _measure_rod_bend_twist_z(
     measure.t1 = t1
     measure.m0 = m0
     measure.m1 = m1
-    if use_twist:
-        measure.twist = _transported_twist_angle_from_material_axes(t0, t1, m0, m1, m0)
-    if use_bend:
-        measure.kb_world = _finite_curvature_binormal(t0, t1, m0)
+    measure.twist = _transported_twist_angle_from_material_axes(t0, t1, m0, m1, m0)
+    measure.kb_world = _finite_curvature_binormal(t0, t1, m0)
     return measure
 
 
@@ -861,7 +857,6 @@ def _transported_twist_angle_jacobian_from_measure(
 def _rod_bend_twist_jacobian_z_from_measure(
     measure: RodBendTwistMeasure,
     is_parent: bool,
-    use_twist: bool = True,
 ) -> wp.mat33:
     """Jacobian of [bend_x, bend_y, twist_z] for rod joints with fixed local +Z.
 
@@ -876,9 +871,7 @@ def _rod_bend_twist_jacobian_z_from_measure(
     parent_y_world = wp.cross(measure.t0, measure.m0)
     bend_jacobian_x = wp.transpose(dkb_domega) * parent_x_world
     bend_jacobian_y = wp.transpose(dkb_domega) * parent_y_world
-    twist_jacobian = wp.vec3(0.0)
-    if use_twist:
-        twist_jacobian = _transported_twist_angle_jacobian_from_measure(measure, is_parent)
+    twist_jacobian = _transported_twist_angle_jacobian_from_measure(measure, is_parent)
     return wp.matrix_from_rows(bend_jacobian_x, bend_jacobian_y, twist_jacobian)
 
 
@@ -901,11 +894,6 @@ def _wrap_principal_angle(angle: float) -> float:
 
 
 @wp.func
-def _rod_local_bend_residual(q_wp: wp.quat, kb_world: wp.vec3, kb_rest_local: wp.vec3) -> wp.vec3:
-    return wp.quat_rotate(wp.quat_inverse(q_wp), kb_world) - kb_rest_local
-
-
-@wp.func
 def _assemble_geometric_rod_kappa_z(
     q_wp: wp.quat,
     kb_now_world: wp.vec3,
@@ -914,7 +902,8 @@ def _assemble_geometric_rod_kappa_z(
     twist_rest: float,
 ) -> wp.vec3:
     """Assemble [bend_x, bend_y, twist_z] for SolverVBD local +Z rod joints."""
-    bend_residual_local = _rod_local_bend_residual(q_wp, kb_now_world, kb_rest_local)
+    bend_now_local = wp.quat_rotate(wp.quat_inverse(q_wp), kb_now_world)
+    bend_residual_local = bend_now_local - kb_rest_local
     # In the local +Z convention, parent-frame x/y are bend and z is twist.
     # Wrap the twist delta of two atan2 angles into [-pi, pi] to avoid a ~2*pi
     # jump when rest/current straddle the branch cut (one revolution per joint).
@@ -1612,34 +1601,6 @@ def evaluate_angular_constraint_force_hessian(
 
 
 @wp.func
-def _rod_previous_damped_kappa_z(
-    q_wp: wp.quat,
-    q_wc: wp.quat,
-    kb_rest_local: wp.vec3,
-    twist_rest: float,
-    kappa_now: wp.vec3,
-    kd: wp.vec3,
-) -> wp.vec3:
-    """Measure previous bend and twist independently when their damping is enabled."""
-    t0 = _quat_rotate_local_z(q_wp)
-    t1 = _quat_rotate_local_z(q_wc)
-    m0 = _quat_rotate_local_x(q_wp)
-    bend_x = kappa_now[0]
-    bend_y = kappa_now[1]
-    twist_z = kappa_now[2]
-    if kd[0] != 0.0 or kd[1] != 0.0:
-        kb = _finite_curvature_binormal(t0, t1, m0)
-        bend = _rod_local_bend_residual(q_wp, kb, kb_rest_local)
-        bend_x = bend[0]
-        bend_y = bend[1]
-    if kd[2] != 0.0:
-        m1 = _quat_rotate_local_x(q_wc)
-        twist = _transported_twist_angle_from_material_axes(t0, t1, m0, m1, m0)
-        twist_z = _wrap_principal_angle(twist - twist_rest)
-    return wp.vec3(bend_x, bend_y, twist_z)
-
-
-@wp.func
 def evaluate_rod_bend_twist_force_hessian_z(
     q_wp: wp.quat,
     q_wc: wp.quat,
@@ -1656,32 +1617,16 @@ def evaluate_rod_bend_twist_force_hessian_z(
     K_damp_diag: wp.vec3,
     damping_active: bool,
     dt: float,
-    full_kinematics: bool = True,
 ):
     """Bend/twist torque and Hessian for SolverVBD local +Z rod joints.
 
     In the fixed rod material basis, local angular operators are diagonal:
     ``[bend_x, bend_y, twist_z]``. Keep them as vec3 row scales in the hot path
-    instead of building dense local matrices. Return all residual and Jacobian rows
-    by default. The body solve only needs rows contributing force or stiffness.
+    instead of building dense local matrices.
     """
-    use_twist = full_kinematics or K_elastic_diag[2] != 0.0 or K_damp_diag[2] != 0.0
-    use_bend = (
-        full_kinematics
-        or C0_force[0] != 0.0
-        or C0_force[1] != 0.0
-        or K_elastic_diag[0] != 0.0
-        or K_elastic_diag[1] != 0.0
-        or K_damp_diag[0] != 0.0
-        or K_damp_diag[1] != 0.0
-        or H_fric_diag[0] != 0.0
-        or H_fric_diag[1] != 0.0
-        or sigma0[0] != 0.0
-        or sigma0[1] != 0.0
-        or lambda_projected[0] != 0.0
-        or lambda_projected[1] != 0.0
-    )
-    measure = _measure_rod_bend_twist_z(q_wp, q_wc, use_bend, use_twist)
+    inv_dt = 1.0 / dt
+
+    measure = _measure_rod_bend_twist_z(q_wp, q_wc)
     kappa_now_vec = _assemble_geometric_rod_kappa_z(q_wp, measure.kb_world, measure.twist, kb_rest_local, twist_rest)
 
     # Bend and twist decouple in the material basis: the angular energy is a sum
@@ -1692,16 +1637,15 @@ def evaluate_rod_bend_twist_force_hessian_z(
     H_local_diag = K_elastic_diag + H_fric_diag
 
     if damping_active:
-        inv_dt = 1.0 / dt
-        kappa_prev_vec = _rod_previous_damped_kappa_z(
-            q_wp_prev, q_wc_prev, kb_rest_local, twist_rest, kappa_now_vec, K_damp_diag
+        prev_measure = _measure_rod_bend_twist_z(q_wp_prev, q_wc_prev)
+        kappa_prev_vec = _assemble_geometric_rod_kappa_z(
+            q_wp_prev, prev_measure.kb_world, prev_measure.twist, kb_rest_local, twist_rest
         )
         dkappa_dt = _rod_bend_twist_delta(kappa_now_vec, kappa_prev_vec) * inv_dt
         f_local = f_local + wp.cw_mul(K_damp_diag, dkappa_dt)
         H_local_diag = H_local_diag + inv_dt * K_damp_diag
 
-    twist_loaded = full_kinematics or f_local[2] != 0.0 or H_local_diag[2] != 0.0
-    J_body = _rod_bend_twist_jacobian_z_from_measure(measure, is_parent, twist_loaded)
+    J_body = _rod_bend_twist_jacobian_z_from_measure(measure, is_parent)
     # Gauss-Newton self Hessian: J^T diag(H_local_diag) J.
     H_aa = wp.transpose(J_body) * _diag_mul_mat33(H_local_diag, J_body)
     tau_world = -(wp.transpose(J_body) * f_local)
@@ -3237,7 +3181,6 @@ def evaluate_joint_force_hessian(
                 K_damp_diag,
                 damping_active,
                 dt,
-                False,  # The solve consumes torque and Hessian only.
             )
             total_torque = total_torque + rod_torque
             total_H_aa = total_H_aa + rod_H_aa
