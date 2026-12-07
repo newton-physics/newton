@@ -1,1 +1,1 @@
-Honor explicitly authored collision settings when importing MuJoCo CONNECT and WELD constraints from USD as Newton loop joints.
+Honor authored joint collision settings and the PhysicsScene `mjc:flag:filterparent` when importing MuJoCo CONNECT and WELD constraints from USD as Newton loop joints. World-anchored loops, including fixed weld joints with no authored collision setting, no longer filter the attached body against unrelated static shapes.
