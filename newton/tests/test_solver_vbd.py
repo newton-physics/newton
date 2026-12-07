@@ -1827,7 +1827,6 @@ def _rigid_contact_dual_update_computes_lambda(test, device):
                 contact_rho,
                 contact_rho,
                 0.0,
-                0,  # unbounded launch
                 penalty_k,
                 contact_lambda,
             ],
@@ -1848,14 +1847,14 @@ def _rigid_contact_dual_update_computes_lambda(test, device):
 
 
 def _rigid_contact_dual_worker_coverage(test, device):
-    """Cover the prefix, repeated worker strides, skipped contacts and inactive tail."""
+    """Cover repeated worker strides, skipped contacts, and the inactive tail."""
     capacity = 1151
     live = 1047
     with wp.ScopedDevice(device):
         count = wp.zeros(1, dtype=int)
         shape0 = wp.zeros(capacity, dtype=int)
         shape1_host = np.ones(capacity, dtype=np.int32)
-        shape1_host[[32, 95, 96]] = -1  # Invalid prefix/bulk rows.
+        shape1_host[[32, 95, 96]] = -1  # Invalid contact rows.
         shape1_host[352] = 0  # Both endpoints are static.
         shape1 = wp.array(shape1_host, dtype=int)
         shape_body = wp.array([-1, 0], dtype=int)
@@ -1882,7 +1881,8 @@ def _rigid_contact_dual_worker_coverage(test, device):
                 penalty.fill_(5.0)
                 wp.launch(
                     update_duals_body_body_contacts,
-                    dim=2 * 256,
+                    dim=capacity,
+                    max_blocks=2,
                     inputs=[
                         count,
                         shape0,
@@ -1908,7 +1908,6 @@ def _rigid_contact_dual_worker_coverage(test, device):
                         stiffness,
                         stiffness,
                         5.0,
-                        2,
                         penalty,
                         dual,
                     ],

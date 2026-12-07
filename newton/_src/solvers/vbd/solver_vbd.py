@@ -4701,15 +4701,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
 
         if contacts is not None and contacts.rigid_contact_max > 0 and model.shape_count > 0:
-            capacity = contacts.rigid_contact_max
-            worker_blocks = 0
-            if self.device.is_cuda and model.body_count < capacity // 4:
-                # Keep the graph launch fixed while workers follow the active contact count on the device.
-                worker_blocks = max(2, min(512, (capacity + 31) // 32, 64 + (model.body_count + 31) // 32))
             wp.launch(
                 kernel=update_duals_body_body_contacts,
-                dim=worker_blocks * 256 if worker_blocks else capacity,
-                block_dim=256,
+                max_blocks=4096 if self.device.is_cuda and model.body_count < contacts.rigid_contact_max // 4 else 0,
+                dim=contacts.rigid_contact_max,
                 inputs=[
                     contacts.rigid_contact_count,
                     contacts.rigid_contact_shape0,
@@ -4735,7 +4730,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.body_body_contact_tangent_rho,
                     self.body_body_contact_normal_rho,
                     self.rigid_linear_beta,
-                    worker_blocks,
                     self.body_body_contact_penalty_k,  # input/output
                     self.body_body_contact_lambda,  # input/output
                 ],
