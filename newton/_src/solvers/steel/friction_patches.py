@@ -169,8 +169,12 @@ def _prepare(
     recovery_phi: wp.array[float],
     frame: _PatchFrame,
     patches: FrictionPatches,
+    flood_pair_count: wp.array[int],
 ):
     c = wp.tid()
+    if c == 0:
+        # Start of the step's flood pair list; nothing reads the count before _list_flood_pairs.
+        flood_pair_count[0] = 0
     frame.indices[c] = c
     frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
     frame.owner[c] = -1
@@ -1630,6 +1634,7 @@ class _FrictionPatchState:
                 recovery_phi,
                 self.current,
                 self.view,
+                self._flood_pair_count,
             ],
             device=model.device,
         )
@@ -1651,7 +1656,6 @@ class _FrictionPatchState:
         # tests can compare them.
         flooded = model.device.is_cuda and getattr(self, "device_flood", True)
         if flooded:
-            self._flood_pair_count.zero_()
             wp.launch(
                 _list_flood_pairs,
                 dim=self.capacity,

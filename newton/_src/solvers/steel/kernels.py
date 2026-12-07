@@ -3514,6 +3514,8 @@ def build_mass_update_mask(
         flag = 1
     if articulation_active[tid] == 0:
         flag = 0
+    # The request is consumed here; nothing else reads it before the next step.
+    mass_update_requested[tid] = 0
     mass_update_mask[tid] = flag
     if flag != 0:
         mass_factor_dt[tid] = dt
@@ -7768,6 +7770,10 @@ def compute_mf_effective_mass_and_rhs(
     world = tid // mf_max_constraints
     i = tid % mf_max_constraints
     if i >= mf_constraint_count[world]:
+        # Unused rows read as zero, as after a fill of the two outputs.
+        if i < mf_rhs.shape[1]:
+            mf_rhs[world, i] = 0.0
+            mf_eff_mass_inv[world, i] = 0.0
         return
 
     ba = mf_body_a[world, i]

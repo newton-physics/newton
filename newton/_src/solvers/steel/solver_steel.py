@@ -555,14 +555,42 @@ def _validate_equality_constraints(model: Model) -> None:
 
 @wp.kernel
 def _clear_dense_row_state(
-    slot_counter: wp.array[int], dense_contact_world_flag: wp.array[int], dropped: wp.array2d[int]
+    slot_counter: wp.array[int],
+    dense_contact_world_flag: wp.array[int],
+    dropped: wp.array2d[int],
+    dense_first_rejected_slot: wp.array[int],
+    propagation_slot_counter: wp.array[int],
+    propagation_first_rejected_slot: wp.array[int],
+    propagation_constraint_count: wp.array[int],
+    unbounded_slot: int,
 ):
-    """Clear allocation state and row-loss counters together."""
+    """Clear the per-world allocation state, row counts and row-loss counters together."""
     world = wp.tid()
     slot_counter[world] = 0
     dense_contact_world_flag[world] = 0
     for family in range(dropped.shape[0]):
         dropped[family, world] = 0
+    dense_first_rejected_slot[world] = unbounded_slot
+    propagation_slot_counter[world] = 0
+    propagation_first_rejected_slot[world] = unbounded_slot
+    propagation_constraint_count[world] = 0
+
+
+@wp.kernel
+def _clear_free_body_row_state(
+    cross_world_contacts: wp.array[int],
+    mf_slot_counter: wp.array[int],
+    mf_first_rejected_slot: wp.array[int],
+    mf_constraint_count: wp.array[int],
+    unbounded_slot: int,
+):
+    """Clear the cross-world contact counts (one entry more than worlds) and the per-world free-body row state."""
+    i = wp.tid()
+    cross_world_contacts[i] = 0
+    if i < mf_slot_counter.shape[0]:
+        mf_slot_counter[i] = 0
+        mf_first_rejected_slot[i] = unbounded_slot
+        mf_constraint_count[i] = 0
 
 
 # Columns of SolverSteel._overflow_causes, one per kind of loss.
@@ -9500,7 +9528,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._H_by_size[size]],
                 device=model.device,
             )
-        self._mass_update_requested.zero_()
 
     def _init_paired_response_kernels(self, model: Model) -> None:
         """Resolve the paired response, inverse-factorization and factor-coordinate solve kernels."""
@@ -10254,11 +10281,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.launch(
             _clear_dense_row_state,
             dim=self._world_count,
-            inputs=[self._slot_counter, self._dense_contact_world_flag, self._row_dropped_all],
+            inputs=[
+                self._slot_counter,
+                self._dense_contact_world_flag,
+                self._row_dropped_all,
+                self._dense_first_rejected_slot,
+                self._propagation_slot_counter,
+                self._propagation_first_rejected_slot,
+                self._propagation_constraint_count,
+                _ROW_SLOT_UNBOUNDED,
+            ],
             device=model.device,
         )
+        if not self._world_count:
+            # The propagation row state keeps one entry without worlds, which the launch above does not reach.
+            self._propagation_slot_counter.zero_()
+            self._propagation_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
+            self._propagation_constraint_count.zero_()
         self._propagation_clear_rows()
-        self._dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         if self._has_drive_rows:
 
             def launch_drives(mode):
@@ -10305,13 +10345,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._has_contact_target_velocity:
             self._mf_target_velocity.zero_()
 
-        self._cross_world_contacts.zero_()
         if mf_active:
-            self._mf_slot_counter.zero_()
-            self._mf_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
-            # The finalize kernels only run when contacts exist.
-            self._mf_constraint_count.zero_()
+            # One launch for the cross-world counts and the per-world free-body row state.
+            # The finalize kernels only run when contacts exist, so the row count is cleared too.
+            wp.launch(
+                _clear_free_body_row_state,
+                dim=self._cross_world_contacts.shape[0],
+                inputs=[
+                    self._cross_world_contacts,
+                    self._mf_slot_counter,
+                    self._mf_first_rejected_slot,
+                    self._mf_constraint_count,
+                    _ROW_SLOT_UNBOUNDED,
+                ],
+                device=model.device,
+            )
             self._mf_impulses.zero_()
+        else:
+            self._cross_world_contacts.zero_()
 
         is_free_rigid = self._is_free_rigid if self._is_free_rigid is not None else self._dummy_is_free_rigid
         mf_slot_counter = self._mf_slot_counter if mf_active else self._dummy_mf_slot_counter
@@ -11455,8 +11506,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._mf_body_Hinv],
             device=model.device,
         )
-        self._mf_rhs.zero_()
-        self._mf_eff_mass_inv.zero_()
+        # The kernel writes zero to the rows past each world's count, so the two outputs need no fill.
         wp.launch(
             compute_mf_effective_mass_and_rhs,
             dim=self._world_count * self._free_body_constraint_max,
@@ -11996,10 +12046,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
 
     def _propagation_clear_rows(self) -> None:
-        """Reset the per-step propagation row and body state before the rows are allocated."""
-        self._propagation_slot_counter.zero_()
-        self._propagation_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
-        self._propagation_constraint_count.zero_()
+        """Reset the per-step propagation row and body state before the rows are allocated.
+
+        The per-world slot counter, first rejected slot and row count are cleared by
+        ``_clear_dense_row_state``, launched just before.
+        """
         if not self._propagation_active:
             return
         self._propagation_impulses.zero_()
