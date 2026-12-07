@@ -303,16 +303,30 @@ class _SleepState:
                 ],
                 device=device,
             )
-        wp.launch(_compress, self.parent.size, [self.parent], device=device)
-        wp.copy(self.wake_parent, self.parent)
+        wp.launch(_compress_and_copy, self.parent.size, [self.parent, self.wake_parent], device=device)
         wp.launch(
             _join_previous, self.parent.size, [self.art_awake, self.previous_root, self.wake_parent], device=device
         )
         wp.launch(_compress, self.parent.size, [self.wake_parent], device=device)
+        # Per-articulation inputs in one launch: awake and anchored flags of the island, and the vetoes of
+        # pinned articulations, changed model properties (consumed here) and gravity changes. They only raise
+        # per-root flags that nothing reads before _contact_boundaries and _veto_unsafe_islands.
         wp.launch(
-            _input_components,
+            _input_articulations,
             self.parent.size,
-            [self.parent, self.anchored, self.art_awake, self.root_awake, self.root_supported],
+            [
+                self.parent,
+                self.anchored,
+                self.art_awake,
+                self.pinned,
+                self.changed,
+                model.gravity,
+                self.last_gravity,
+                self.gravity_world,
+                self.root_awake,
+                self.root_supported,
+                self.root_veto,
+            ],
             device=device,
         )
         wp.launch(
@@ -353,15 +367,6 @@ class _SleepState:
                 self.valid,
                 self.root_veto,
             ],
-            device=device,
-        )
-        wp.launch(_veto_pinned, self.parent.size, [self.parent, self.pinned, self.root_veto], device=device)
-        wp.launch(_veto_pinned, self.parent.size, [self.parent, self.changed, self.root_veto], device=device)
-        self.changed.zero_()
-        wp.launch(
-            _gravity_change,
-            self.parent.size,
-            [model.gravity, self.last_gravity, self.gravity_world, self.parent, self.root_veto],
             device=device,
         )
         if contacts is not None:
@@ -462,23 +467,21 @@ class _SleepState:
             [self.joint_skip_art, skip, self.art_awake, solver._dynamics_joint_active],
             device=device,
         )
-        wp.launch(
-            _entity_activity,
-            model.body_count,
-            [self.body_nodes, skip, self.art_awake, solver._dynamics_body_active],
-            device=device,
-        )
         if self.skip_constraints:
+            # The three per-body masks in one launch.
             wp.launch(
-                _frozen_bodies,
+                _body_activity,
                 model.body_count,
-                [self.body_nodes, self.art_awake, self.asleep_steps, self.frozen_bodies],
-                device=device,
-            )
-            wp.launch(
-                _contact_response_mask,
-                model.body_count,
-                [self.body_nodes, self.art_awake, self.solver._body_has_response_dofs, self.contact_response_mask],
+                [
+                    self.body_nodes,
+                    skip,
+                    self.art_awake,
+                    self.asleep_steps,
+                    self.solver._body_has_response_dofs,
+                    solver._dynamics_body_active,
+                    self.frozen_bodies,
+                    self.contact_response_mask,
+                ],
                 device=device,
             )
             if self.limit_q_index is not None:
@@ -488,6 +491,13 @@ class _SleepState:
                     [self.dof_art, self.art_awake, self.solver._joint_limit_q_index, self.limit_q_index],
                     device=device,
                 )
+        else:
+            wp.launch(
+                _entity_activity,
+                model.body_count,
+                [self.body_nodes, skip, self.art_awake, solver._dynamics_body_active],
+                device=device,
+            )
 
     def parent_wrench_history_mask(self, active, dt, requested):
         """Mask the active articulations whose wrench this step computes: all if requested, else those near sleep."""
@@ -926,16 +936,47 @@ def _compress(parent: wp.array[int]):
 
 
 @wp.kernel(enable_backward=False)
-def _input_components(
+def _compress_and_copy(parent: wp.array[int], copy: wp.array[int]):
+    """:func:`_compress`, and the compressed forest also written to ``copy``.
+
+    Every thread writes the root of its node, which no thread changes, so ``copy`` equals ``parent`` afterwards.
+    """
+    i = wp.tid()
+    root = _root(parent, i)
+    parent[i] = root
+    copy[i] = root
+
+
+@wp.kernel(enable_backward=False)
+def _input_articulations(
     parent: wp.array[int],
     anchored: wp.array[int],
     awake: wp.array[int],
+    pinned: wp.array[int],
+    changed: wp.array[int],
+    gravity: wp.array[wp.vec3],
+    last_gravity: wp.array[wp.vec3],
+    gravity_world: wp.array[int],
     root_awake: wp.array[int],
     supported: wp.array[int],
+    veto: wp.array[int],
 ):
+    """Raise the per-island flags that depend on one articulation.
+
+    The island is awake if the articulation is and supported if it is anchored; a pinned articulation, a changed
+    model property (the ``changed`` entry is consumed here) and a gravity change of its world veto its sleep.
+    """
     i = wp.tid()
-    wp.atomic_max(root_awake, parent[i], awake[i])
-    wp.atomic_max(supported, parent[i], anchored[i])
+    root = parent[i]
+    wp.atomic_max(root_awake, root, awake[i])
+    wp.atomic_max(supported, root, anchored[i])
+    if pinned[i] != 0:
+        wp.atomic_max(veto, root, 1)
+    if changed[i] != 0:
+        wp.atomic_max(veto, root, 1)
+        changed[i] = 0
+    if _nonzero(wp.length(gravity[gravity_world[i]] - last_gravity[gravity_world[i]])):
+        wp.atomic_max(veto, root, 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -992,26 +1033,6 @@ def _input_dofs(
     if nodes[i] >= 0:
         if force[i] != 0.0 or ke[i] != 0.0 or kd[i] != 0.0 or spring[i] != 0.0 or (valid[0] != 0 and qd[i] != last[i]):
             wp.atomic_max(veto, parent[nodes[i]], 1)
-
-
-@wp.kernel(enable_backward=False)
-def _veto_pinned(parent: wp.array[int], pinned: wp.array[int], veto: wp.array[int]):
-    i = wp.tid()
-    if pinned[i] != 0:
-        wp.atomic_max(veto, parent[i], 1)
-
-
-@wp.kernel(enable_backward=False)
-def _gravity_change(
-    gravity: wp.array[wp.vec3],
-    last: wp.array[wp.vec3],
-    world: wp.array[int],
-    parent: wp.array[int],
-    veto: wp.array[int],
-):
-    i = wp.tid()
-    if _nonzero(wp.length(gravity[world[i]] - last[world[i]])):
-        wp.atomic_max(veto, parent[i], 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -1440,24 +1461,30 @@ def _veto_unsafe_islands(
 
 
 @wp.kernel(enable_backward=False)
-def _frozen_bodies(nodes: wp.array[int], awake: wp.array[int], asleep: wp.array[int], frozen: wp.array[int]):
-    """Bodies whose poses, contacts and friction history repeat: asleep now and through the previous step."""
-    i = wp.tid()
-    frozen[i] = 0
-    if nodes[i] >= 0 and awake[nodes[i]] == 0 and asleep[nodes[i]] >= 1:
-        frozen[i] = 1
-
-
-@wp.kernel(enable_backward=False)
-def _contact_response_mask(
+def _body_activity(
     nodes: wp.array[int],
+    skip: int,
     awake: wp.array[int],
+    asleep: wp.array[int],
     response: wp.array[int],
+    active: wp.array[int],
+    frozen: wp.array[int],
     mask: wp.array[int],
 ):
+    """Per-body masks of the step.
+
+    ``active``: the body's dynamics run (as :func:`_entity_activity`). ``frozen``: its pose, contacts and friction
+    history repeat, because it is asleep now and was through the previous step. ``mask``: it responds to contacts.
+    """
     i = wp.tid()
+    active[i] = 1
+    frozen[i] = 0
     mask[i] = response[i]
     if nodes[i] >= 0 and awake[nodes[i]] == 0:
+        if skip != 0:
+            active[i] = 0
+        if asleep[nodes[i]] >= 1:
+            frozen[i] = 1
         mask[i] = 0
 
 
