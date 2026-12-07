@@ -629,9 +629,20 @@ class _SleepState:
         wp.launch(
             _publish_components,
             self.parent.size,
-            [self.parent, self.root_ready, self.art_awake, self.previous_root, self.asleep_steps, self.step_stamp],
+            [
+                self.parent,
+                self.root_ready,
+                self.art_awake,
+                self.previous_root,
+                self.asleep_steps,
+                self.step_stamp,
+                self.valid,
+            ],
             device=device,
         )
+        if not self.parent.size:
+            self.valid.fill_(1)  # no node to mark the history valid
+        # Each freeze kernel also records its output as the next step's "last" state, instead of a copy afterwards.
         wp.launch(
             _freeze_coords,
             model.joint_coord_count,
@@ -643,6 +654,7 @@ class _SleepState:
                 self.root_veto,
                 state_in.joint_q,
                 state_out.joint_q,
+                self.last_q,
             ],
             device=device,
         )
@@ -658,6 +670,7 @@ class _SleepState:
                 state_out.joint_qd,
                 state_aug._joint_qdd,
                 self.solver._v_out,
+                self.last_qd,
             ],
             device=device,
         )
@@ -675,34 +688,17 @@ class _SleepState:
                 state_out.body_qd,
                 self.body_awake,
                 self.body_island,
+                self.last_parent_wrench_history_active,
+                self.parent_wrenches,
+                self.last_body_q,
+                self.last_body_qd,
+                self.last_parent_wrenches,
             ],
             device=device,
         )
         if model.body_count:
-            # A frozen body keeps the last computed joint wrench from before or at the step it fell asleep.
-            wp.launch(
-                _freeze_parent_wrenches,
-                model.body_count,
-                [
-                    self.body_nodes,
-                    self.parent,
-                    self.art_awake,
-                    self.step_asleep,
-                    self.root_veto,
-                    self.last_parent_wrench_history_active,
-                    self.last_parent_wrenches,
-                    self.parent_wrenches,
-                ],
-                device=device,
-            )
-            wp.copy(self.last_parent_wrenches, self.parent_wrenches)
             wp.copy(self.last_parent_wrench_history_active, self.parent_wrench_history_active)
-        wp.copy(self.last_q, state_out.joint_q)
-        wp.copy(self.last_qd, state_out.joint_qd)
-        wp.copy(self.last_body_q, state_out.body_q)
-        wp.copy(self.last_body_qd, state_out.body_qd)
         wp.copy(self.last_gravity, model.gravity)
-        self.valid.fill_(1)
 
 
 @wp.func
@@ -1245,10 +1241,13 @@ def _publish_components(
     previous: wp.array[int],
     asleep: wp.array[int],
     step_stamp: wp.array[int],
+    valid: wp.array[int],
 ):
     i = wp.tid()
     if i == 0:
         step_stamp[0] += 1
+        # The "last" state the freeze kernels record after this launch is valid for the next step.
+        valid[0] = 1
     awake[i] = 1 - ready[parent[i]]
     previous[i] = parent[i]
     if awake[i] == 0:
@@ -1272,10 +1271,12 @@ def _freeze_coords(
     veto: wp.array[int],
     source: wp.array[float],
     target: wp.array[float],
+    last: wp.array[float],
 ):
     i = wp.tid()
     if nodes[i] >= 0 and _frozen(nodes[i], parent, awake, step_asleep, veto):
         target[i] = source[i]
+    last[i] = target[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -1288,12 +1289,14 @@ def _freeze_dofs(
     qd: wp.array[float],
     qdd: wp.array[float],
     v: wp.array[float],
+    last: wp.array[float],
 ):
     i = wp.tid()
     if nodes[i] >= 0 and _frozen(nodes[i], parent, awake, step_asleep, veto):
         qd[i] = 0.0
         qdd[i] = 0.0
         v[i] = 0.0
+    last[i] = qd[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -1314,7 +1317,17 @@ def _freeze_bodies(
     qd: wp.array[wp.spatial_vector],
     body_awake: wp.array[int],
     body_island: wp.array[int],
+    wrench_source_current: wp.array[int],
+    wrench: wp.array[wp.spatial_vector],
+    last_q: wp.array[wp.transform],
+    last_qd: wp.array[wp.spatial_vector],
+    last_wrench: wp.array[wp.spatial_vector],
 ):
+    """Freeze the pose, velocity and parent wrench of a sleeping body and record them as the last state.
+
+    A frozen body keeps the last computed joint wrench from before or at the step it fell asleep; a body whose
+    last wrench was skipped keeps this step's, which the history mask computed.
+    """
     i = wp.tid()
     node = nodes[i]
     if node >= 0:
@@ -1323,6 +1336,11 @@ def _freeze_bodies(
         if _frozen(node, parent, awake, step_asleep, veto):
             target[i] = source[i]
             qd[i] = wp.spatial_vector()
+            if wrench_source_current[node] != 0:
+                wrench[i] = last_wrench[i]
+    last_q[i] = target[i]
+    last_qd[i] = qd[i]
+    last_wrench[i] = wrench[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -1339,24 +1357,6 @@ def _parent_wrench_history_active(
     history_active[i] = 0
     if active[i] != 0 and (requested != 0 or quiet_age[i] > 0.0 or quiet_age[i] + dt >= quiet_time):
         history_active[i] = 1
-
-
-@wp.kernel(enable_backward=False)
-def _freeze_parent_wrenches(
-    nodes: wp.array[int],
-    parent: wp.array[int],
-    awake: wp.array[int],
-    step_asleep: wp.array[int],
-    veto: wp.array[int],
-    source_current: wp.array[int],
-    source: wp.array[wp.spatial_vector],
-    target: wp.array[wp.spatial_vector],
-):
-    # A body whose last wrench was skipped keeps this step's, which the history mask computed.
-    i = wp.tid()
-    node = nodes[i]
-    if node >= 0 and source_current[node] != 0 and _frozen(node, parent, awake, step_asleep, veto):
-        target[i] = source[i]
 
 
 @wp.func
