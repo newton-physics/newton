@@ -310,7 +310,7 @@ class PlotLogger:
             "texture_id": texture_id[0],
             "size": (width, height),
             "source_shape": None,
-            "display_shape": None,
+            "group_shape": None,
             "value_min": 0.0,
             "value_max": 0.0,
         }
@@ -348,32 +348,29 @@ class PlotLogger:
         target_rows = max(1, min(rows, int(heatmap_height / min_cell_px)))
         display_array = self._downsample_heatmap(array, target_rows, target_cols)
         display_rows, display_cols = display_array.shape
-        # Dear ImGui samples textures linearly, so cells need whole pixels to keep sharp edges.
-        texture_width = max(display_cols, round(heatmap_width))
-        texture_height = max(display_rows, round(heatmap_height))
-        texture_state = self._ensure_array_texture(name, texture_width, texture_height)
+        texture_state = self._ensure_array_texture(name, display_cols, display_rows)
+        # Source cells per displayed cell; other group sizes can give a display array of the same shape.
+        group_shape = (-(-rows // target_rows), -(-cols // target_cols))
 
         if (
             name in self._array_dirty
             or texture_state["source_shape"] != array.shape
-            or texture_state["display_shape"] != display_array.shape
+            or texture_state["group_shape"] != group_shape
         ):
             rgba, value_min, value_max = self._colorize_heatmap(display_array)
-            pixel_rows = np.arange(texture_height) * display_rows // texture_height
-            pixel_cols = np.arange(texture_width) * display_cols // texture_width
-            # Copying whole RGBA pixels is far cheaper than indexing their bytes.
-            pixels = rgba.view(np.uint32)[..., 0].take(pixel_rows, axis=0).take(pixel_cols, axis=1)
-            rgba = pixels.view(np.uint8).reshape(texture_height, texture_width, 4)
             self._update_array_texture(texture_state["texture_id"], rgba)
             texture_state["source_shape"] = array.shape
-            texture_state["display_shape"] = display_array.shape
+            texture_state["group_shape"] = group_shape
             texture_state["value_min"] = value_min
             texture_state["value_max"] = value_max
             self._array_dirty.discard(name)
 
         draw_list = imgui.get_window_draw_list()
         origin = imgui.get_cursor_screen_pos()
+        # Dear ImGui samples images linearly by default, which would blur the cell edges.
+        draw_list.set_sampler_nearest()
         imgui.image(imgui.ImTextureRef(texture_state["texture_id"]), imgui.ImVec2(heatmap_width, heatmap_height))
+        draw_list.set_sampler_linear()
 
         border_color = imgui.color_convert_float4_to_u32(imgui.ImVec4(1.0, 1.0, 1.0, 0.25))
         draw_list.add_rect(

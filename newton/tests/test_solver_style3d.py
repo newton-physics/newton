@@ -1919,7 +1919,7 @@ add_function_test(
     devices=devices,
     check_output=False,
 )
-  
+
 add_function_test(
     TestSolverStyle3D,
     "test_global_particles_use_global_gravity",
