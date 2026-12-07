@@ -8724,8 +8724,8 @@ class ModelBuilder:
 
         Raises:
             TypeError: If a route entry is not a :class:`~newton.TendonGuide`.
-            ValueError: If geometry, material parameters, body references, or
-                dynamic-routing topology are invalid.
+            ValueError: If the route has fewer than two guides, either endpoint is not an anchor,
+                or its geometry, material parameters, body references, or dynamic-routing topology are invalid.
         """
         route = tuple(route)
         if len(route) < 2:
