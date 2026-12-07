@@ -1,16 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Rigid-MPM Coupled Solver
-#
-# Rigid boxes driven by MuJoCo or Kamino fall into a granular MPM bed.  The rigid bodies
-# are exposed to MPM as proxy colliders in the same shared model, and MPM
-# grid impulses are harvested back into rigid-body wrenches.
-#
-# Command: python -m newton.examples mujoco_mpm_coupled_solver
-#
-###########################################################################
+"""Example Rigid-MPM Coupled Solver
+
+Rigid boxes driven by MuJoCo or Kamino fall into a granular MPM bed.  The rigid bodies
+are exposed to MPM as proxy colliders in the same shared model, and MPM
+grid impulses are harvested back into rigid-body wrenches.
+
+Success criteria:
+- A granular MPM bed appears with several rigid boxes above it.
+- The rigid boxes fall into the granular bed.
+- The granular bed deforms and reacts to the rigid boxes through proxy coupling.
+- The boxes should remain above the sand/ground instead of falling through.
+- The MPM particles should remain bounded and above the ground.
+
+Runs:
+- `python -m newton.examples mujoco_mpm_coupled_solver`
+"""
 
 from __future__ import annotations
 
@@ -48,7 +54,6 @@ def _make_kamino_config() -> SolverKamino.Config:
     config.padmm.max_iterations = 120
     config.padmm.primal_tolerance = 1.0e-5
     config.padmm.dual_tolerance = 1.0e-5
-    config.padmm.compl_tolerance = 1.0e-5
     config.padmm.rho_0 = 0.1
     config.padmm.use_acceleration = True
     config.padmm.warmstart_mode = "containers"

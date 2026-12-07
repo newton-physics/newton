@@ -9,7 +9,10 @@ from typing import Any, ClassVar
 
 import warp as wp
 
+from ...utils.deprecation import warn_deprecation
+from ..space import DriveOutputSpace
 from ..utils import (
+    _TORCH_CHECKPOINT_DEPRECATION_MSG,
     _looks_like_torch_checkpoint,
     _parse_metadata_scale,
     load_checkpoint,
@@ -25,6 +28,52 @@ from .base import DriveBase
 
 if typing.TYPE_CHECKING:
     import torch
+
+
+def _flatten_lstm_weights(network: torch.nn.Module) -> None:
+    """Pack constant exported LSTM weights for cuDNN without changing the graph."""
+    import torch
+
+    if not isinstance(network, torch.fx.GraphModule):
+        return
+    for node in network.graph.nodes:
+        if node.op != "call_function" or node.target != torch.ops.aten.lstm.input:
+            continue
+        _, _, references, bias, layers, dropout, _, bidirectional, batch_first = node.args
+        # Leave dynamically computed weights to the exported graph.
+        if not all(isinstance(reference, torch.fx.Node) and reference.op == "get_attr" for reference in references):
+            continue
+        owners = [network.get_submodule(reference.target.rpartition(".")[0]) for reference in references]
+        names = [reference.target.rpartition(".")[2] for reference in references]
+        weights = [getattr(owner, name) for owner, name in zip(owners, names, strict=True)]
+        if not weights or not all(weight.is_cuda for weight in weights):
+            continue
+        hidden_size = weights[1].shape[0] // 4
+        recurrent_size = weights[1].shape[1]
+        # Use the eager LSTM layout without allocating replacement weights.
+        with torch.device("meta"):
+            lstm = torch.nn.LSTM(
+                weights[0].shape[1],
+                hidden_size,
+                num_layers=layers,
+                bias=bias,
+                batch_first=batch_first,
+                dropout=dropout,
+                bidirectional=bidirectional,
+                proj_size=recurrent_size if recurrent_size != hidden_size else 0,
+            )
+        # Assignment can mutate the original Parameters' gradient flags.
+        grad_flags = [weight.requires_grad for weight in weights]
+        lstm.load_state_dict(dict(zip(lstm.state_dict(), weights, strict=True)), assign=True)
+        lstm.flatten_parameters()
+        packed_weights = [weight for layer_weights in lstm.all_weights for weight in layer_weights]
+        for owner, name, original, packed, requires_grad in zip(
+            owners, names, weights, packed_weights, grad_flags, strict=True
+        ):
+            # Preserve registration and keep the packed storage alive.
+            value = packed if isinstance(original, torch.nn.Parameter) else packed.detach()
+            value.requires_grad_(requires_grad)
+            setattr(owner, name, value)
 
 
 @wp.kernel
@@ -116,19 +165,22 @@ class DriveNeuralLSTM(DriveBase):
     Torch checkpoints use the Torch backend and preserve the Torch state
     interface. They must be pt2 archives saved with ``torch.export.save``.
 
+    .. deprecated:: 1.8
+        Torch checkpoints are deprecated; export the network to ONNX.
+
     Checkpoints must record ``num_layers`` and ``hidden_size`` in metadata.
 
     ``.onnx`` checkpoints use Warp-NN. The exported ONNX model must have three
     inputs (input, initial hidden, and initial cell) and three graph outputs
     (effort, hidden output, and cell output). Metadata properties map those
-    names to drive roles.
+    names to drive roles. ONNX checkpoints currently support one LSTM layer.
 
     ONNX checkpoints support the implicit effort mode through a per-step
     linearization of the network; Torch checkpoints do not and must use the
     explicit mode.
     """
 
-    SHARED_PARAMS: ClassVar[set[str]] = {"model_path"}
+    SHARED_PARAMS: ClassVar[set[str]] = {"model_path", "output_space"}
 
     @dataclass
     class State(DriveBase.State):
@@ -174,19 +226,27 @@ class DriveNeuralLSTM(DriveBase):
         model_path = args["model_path"]
         if not model_path:
             raise ValueError("DriveNeuralLSTM requires a non-empty 'model_path'")
-        return {"model_path": model_path}
+        return {
+            "model_path": model_path,
+            "output_space": DriveOutputSpace(args.get("output_space", DriveOutputSpace.EFFORT)),
+        }
 
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: str, *, output_space: DriveOutputSpace = DriveOutputSpace.EFFORT):
         """Initialize the LSTM drive from a checkpoint file.
 
         Args:
             model_path: Path to the ``.onnx`` checkpoint or the pt2 archive
-                (``.pt2``, ``.pt``, or ``.pth``).
+                (``.pt2``, ``.pt``, or ``.pth``). Torch checkpoints are
+                deprecated since 1.8; use ONNX.
+            output_space: Interpretation of checkpoint outputs, EFFORT or DUTY.
+                The checkpoint must be trained for these units.
         """
+        self.output_space = DriveOutputSpace(output_space)
         self.model_path = model_path
 
         self._is_torch_checkpoint = _looks_like_torch_checkpoint(model_path)
         if self._is_torch_checkpoint:
+            warn_deprecation(_TORCH_CHECKPOINT_DEPRECATION_MSG)
             import torch
 
             self._torch_device = torch.device("cpu")
@@ -241,7 +301,7 @@ class DriveNeuralLSTM(DriveBase):
         self._next_cell: wp.array3d[float] | None = None
         self._grad_seed: wp.array2d[float] | None = None
 
-    def finalize(self, device: wp.Device, num_actuators: int) -> None:
+    def finalize(self, device: wp.Device, num_actuators: int, requires_grad: bool = False) -> None:
         self._device = device
         self._num_actuators = num_actuators
 
@@ -250,6 +310,8 @@ class DriveNeuralLSTM(DriveBase):
 
             self._torch_device = torch.device(f"cuda:{device.ordinal}" if device.is_cuda else "cpu")
             self.network = self.network.to(self._torch_device)
+            if device.is_cuda:
+                _flatten_lstm_weights(self.network)
             return
 
         runtime, _ = load_checkpoint(
@@ -463,7 +525,7 @@ class DriveNeuralLSTM(DriveBase):
         vel_indices: wp.array[wp.uint32],
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
-        forces: wp.array[float],
+        output: wp.array[float],
         state: DriveNeuralLSTM.State,
         dt: float,
         device: wp.Device | None = None,
@@ -481,7 +543,7 @@ class DriveNeuralLSTM(DriveBase):
                 pos_indices,
                 vel_indices,
                 target_pos_indices,
-                forces,
+                output,
                 state,
             )
             return
@@ -519,8 +581,8 @@ class DriveNeuralLSTM(DriveBase):
 
         wp.launch(
             _scale_effort_to_forces_kernel,
-            dim=len(forces),
-            inputs=[effort, forces, self.effort_scale, 1],
+            dim=len(output),
+            inputs=[effort, output, self.effort_scale, 1],
             device=device,
         )
 

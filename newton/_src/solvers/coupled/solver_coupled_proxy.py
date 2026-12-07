@@ -773,6 +773,9 @@ class SolverCoupledProxy(SolverCoupled):
                 proxy_keep.update(int(i) for i in mapping.proxy_joint_ids_global.numpy())
         return proxy_keep
 
+    def _iteration_restarts_possible(self) -> bool:
+        return int(self._coupling.iterations) > 1
+
     def _after_entries_constructed(self) -> None:
         self._refresh_proxy_view_maps()
         self._validate_in_place_proxy_entries()
@@ -1330,10 +1333,13 @@ class SolverCoupledProxy(SolverCoupled):
             self._apply_particle_mass_override(dst, proxy.proxy_ids_local, proxy_masses)
 
     def notify_model_changed(self, flags: int) -> None:
-        """Refresh proxy inertia after source solvers consume model updates."""
+        """Refresh proxy masses after source solvers consume model updates."""
         super().notify_model_changed(flags)
-        if int(flags) & int(ModelFlags.BODY_INERTIAL_PROPERTIES):
+        if int(flags) & self._effective_mass_refresh_flags():
             self._apply_proxy_body_effective_masses()
+        if int(flags) & int(ModelFlags.PARTICLE_PROPERTIES):
+            # The refresh above copied parent masses over the proxy particle masses.
+            self._apply_proxy_particle_effective_masses()
 
     def _step_coupled(
         self,

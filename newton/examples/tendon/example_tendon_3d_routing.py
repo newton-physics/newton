@@ -1,19 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Tendon 3D Routing
-#
-# Right-angle pulley drive with three cylinders.  P1 and P3 have their
-# axes along Y (wrapping in XZ) while P2 at 90 degrees has its axis
-# along X (wrapping in YZ).  The cable routes over P1, under P2, over
-# P3 with weights on both ends.  The inter-pulley cable segments run
-# approximately vertically, along the intersection of adjacent wrapping
-# planes.
-#
-# Command: python -m newton.examples tendon_3d_routing
-#
-###########################################################################
+"""Example Tendon 3D Routing
+
+Right-angle pulley drive with three cylinders.  P1 and P3 have their
+axes along Y (wrapping in XZ) while P2 at 90 degrees has its axis
+along X (wrapping in YZ).  The cable routes over P1, under P2, over
+P3 with weights on both ends.  The inter-pulley cable segments run
+approximately vertically, along the intersection of adjacent wrapping
+planes.
+
+Success criteria:
+- A cable connects a sphere and a heavier box through three pulleys, routing over the first, under
+  the middle, and over the third.
+- Adjacent pulleys route the cable in perpendicular planes, with approximately vertical spans
+  between them initially.
+- The weights move under gravity and all three pulleys rotate as the cable travels without explosive
+  stretching or disconnection.
+- The box lands on the ground before the sphere reaches P1; the sphere stays below P1 and settles
+  hanging from it instead of being thrown over the pulley.
+
+Runs:
+- `python -m newton.examples tendon_3d_routing`
+"""
 
 import numpy as np
 import warp as wp
@@ -48,7 +57,10 @@ class Example:
         self.p2_pos = wp.vec3(0.0, 0.0, 2.25)
         self.p3_pos = wp.vec3(self.r3, -self.r3, 3.55)
         self.left_start_pos = wp.vec3(-2.0 * self.r1, self.r1, 1.55)
-        self.right_start_pos = wp.vec3(2.0 * self.r3, -self.r3, 1.55)
+        # Start the heavier box low enough that it lands before the rising sphere
+        # reaches P1. Otherwise the sphere's momentum, and the spinning pulleys,
+        # throw it over P1, which the fixed-winding roller cannot represent.
+        self.right_start_pos = wp.vec3(2.0 * self.r3, -self.r3, 0.6)
 
         s = np.sin(np.pi / 4)
         c = np.cos(np.pi / 4)
@@ -287,6 +299,9 @@ class Example:
     def test_post_step(self):
         self._record_motion_sample()
         assert_tendon_total_length(self, rel_tol=0.06, allow_slack=True)
+        sphere_top = float(self.state_0.body_q.numpy()[3][2]) + 0.10
+        p1_bottom = float(self.p1_pos[2]) - self.r1
+        assert sphere_top < p1_bottom, f"Sphere was thrown up to P1: top z={sphere_top:.3f}"
         if self.sim_time < self.frame_dt * 1.5:
             att_l, att_r = get_tendon_attachment_worlds(self.solver, self.model, self.state_0)
             for i in range(self.model.tendon_segment_count):

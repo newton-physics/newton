@@ -7,8 +7,8 @@ newton.actuators
 GPU-accelerated actuator models for physics simulations.
 
 This module provides a modular library of actuator components — drives,
-clamping, and delay — that compute joint effort from simulation state and
-control targets. Components are composed into an :class:`Actuator` instance
+clamping, motors, command interfaces such as delay, sensors and transmissions — that compute joint effort from
+simulation state and control targets. Components are composed into an :class:`Actuator` instance
 and registered with :meth:`~newton.ModelBuilder.add_actuator` during model
 construction.
 
@@ -28,20 +28,32 @@ construction.
 
    Actuator
    ActuatorParsed
+   ActuatorSensorBase
+   ActuatorSensorEncoder
    ClampingBase
+   ClampingCurrentDuty
    ClampingDCMotor
    ClampingMaxEffort
    ClampingPositionBased
+   CommandInterfaceBase
+   CommandInterfaceDelay
    ComponentKind
-   Delay
    DriveBase
    DriveNeuralGRU
    DriveNeuralLSTM
    DriveNeuralMLP
+   DriveOutputSpace
    DrivePD
    DrivePID
    JointSpaceResponse
+   MotorDC
+   PowerSupplyBase
+   PowerSupplyBattery
+   PowerSupplyDCSource
    SchemaNames
+   TransmissionBase
+   TransmissionDirect
+   TransmissionFixed
 
 .. rubric:: Functions
 
@@ -49,6 +61,7 @@ construction.
    :toctree: _generated
    :signatures: long
 
+   get_actuator_schemas
    parse_actuator_prim
    register_actuator_component
 
@@ -59,15 +72,5 @@ construction.
 
    * - Name
      - Guidance
-   * - ``Clamping``
-     - Deprecated in 1.6; use ClampingBase instead.
-   * - ``Controller``
-     - Deprecated in 1.6; use DriveBase instead.
-   * - ``ControllerNeuralLSTM``
-     - Deprecated in 1.6; use DriveNeuralLSTM instead.
-   * - ``ControllerNeuralMLP``
-     - Deprecated in 1.6; use DriveNeuralMLP instead.
-   * - ``ControllerPD``
-     - Deprecated in 1.6; use DrivePD instead.
-   * - ``ControllerPID``
-     - Deprecated in 1.6; use DrivePID instead.
+   * - ``Delay``
+     - Deprecated in 1.9; use CommandInterfaceDelay instead.

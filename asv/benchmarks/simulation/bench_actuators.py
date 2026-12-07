@@ -35,8 +35,8 @@ def _build_g1(world_count: int) -> tuple[newton.Model, int]:
         g1.joint_target_kd[i] = 0.0
         g1.joint_target_mode[i] = int(newton.JointTargetMode.POSITION)
     builder = newton.ModelBuilder()
-    builder.replicate(g1, world_count)
     builder.add_ground_plane()
+    builder.replicate(g1, world_count)
     return builder.finalize(), g1.joint_dof_count
 
 
@@ -45,7 +45,9 @@ class _ActuatorBenchmark:
 
     ``drive`` selects the response: ``implicit`` (from
     :meth:`JointSpaceResponse.refresh`, usable with any solver) or
-    ``implicit_from_solve`` (from MuJoCo's factorized inertia).
+    ``implicit_from_solve`` (from MuJoCo's factorized inertia), and
+    ``implicit_bias`` (``implicit`` with the gravity and Coriolis bias force
+    from :func:`newton.eval_inverse_dynamics_passive`).
     Each CUDA graph replay advances two steps.
     """
 
@@ -91,7 +93,13 @@ class _ActuatorBenchmark:
             )
             self.response = JointSpaceResponse(model)
             self.actuator.set_effort_mode_implicit(self.response)
-            self.solve_inverse = None
+            self.refresh_from_solve = None
+            self.bias_force = None
+            if drive == "implicit_bias":
+                dof_count = model.joint_dof_count
+                self.gravity_force = wp.zeros(dof_count, dtype=float)
+                self.coriolis_force = wp.zeros(dof_count, dtype=float)
+                self.bias_force = wp.zeros(dof_count, dtype=float)
             if drive == "implicit_from_solve":
                 import mujoco_warp  # noqa: PLC0415
 
@@ -100,9 +108,12 @@ class _ActuatorBenchmark:
                 def solve_inverse(x, y):
                     mujoco_warp.solve_m(solver.mjw_model, solver.mjw_data, x, y)
 
-                self.solve_inverse = solve_inverse
-                # Factorize the inertia once so the first captured refresh reads a valid one.
-                self._step(self.state_0, self.state_1)
+                def refresh_from_solve():
+                    # The solver's step does not factorize the inertia.
+                    mujoco_warp.factor_m(solver.mjw_model, solver.mjw_data)
+                    self.response.refresh_from_solve(solve_inverse, dof_map=solver.mjc_dof_to_newton_dof)
+
+                self.refresh_from_solve = refresh_from_solve
 
             for _ in range(10):
                 self._step(self.state_0, self.state_1)
@@ -114,12 +125,17 @@ class _ActuatorBenchmark:
             wp.synchronize_device()
 
     def _step(self, state_in, state_out):
-        if self.solve_inverse is not None:
-            self.response.refresh_from_solve(self.solve_inverse, dof_map=self.solver.mjc_dof_to_newton_dof)
+        if self.refresh_from_solve is not None:
+            self.refresh_from_solve()
         else:
             self.response.refresh(state_in)
+        if self.bias_force is not None:
+            newton.eval_inverse_dynamics_passive(
+                self.model, state_in, gravity_force=self.gravity_force, coriolis_force=self.coriolis_force
+            )
+            wp.map(wp.add, self.gravity_force, self.coriolis_force, out=self.bias_force)
         self.control.joint_f.zero_()
-        self.actuator.step(state_in, self.control, dt=self.DT)
+        self.actuator.step(state_in, self.control, dt=self.DT, bias_force=self.bias_force)
         self.solver.step(state_in, state_out, self.control, None, self.DT)
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
@@ -131,12 +147,14 @@ class _ActuatorBenchmark:
     def teardown(self, drive, world_count):
         if not np.all(np.isfinite(self.state_0.joint_q.numpy())):
             raise RuntimeError("Actuator benchmark produced non-finite joint positions.")
+        if self.bias_force is not None and not np.any(self.bias_force.numpy()):
+            raise RuntimeError("Actuator benchmark produced an all-zero bias force.")
 
 
 class ActuatorG1(_ActuatorBenchmark):
     """Time 200 steps of 1024 G1 robots on SolverMuJoCo for each response source."""
 
-    params = [["implicit", "implicit_from_solve"], [1024]]
+    params = [["implicit", "implicit_from_solve", "implicit_bias"], [1024]]
     repeat = 3
 
 
