@@ -4203,9 +4203,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             else None
         )
 
-        # Zero out forces and hessians
-        self.particle_forces.zero_()
-        self.particle_hessians.zero_()
+        # particle_forces and particle_hessians are all zero here: every accumulation kernel below adds only
+        # to particles of the active color, and the elasticity solve of that color clears the entries it reads.
 
         # Iterate over color groups
         for color in range(len(self.model.particle_color_groups)):
