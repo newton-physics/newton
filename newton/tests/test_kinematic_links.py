@@ -265,7 +265,7 @@ def _uses_maximal_coordinates(solver) -> bool:
 
 
 def _create_contacts(model: newton.Model, solver):
-    if isinstance(solver, newton.solvers.SolverMuJoCo):
+    if isinstance(solver, newton.solvers.SolverMuJoCo) and solver._use_mujoco_contacts:
         return None, None
     collision_pipeline = newton.CollisionPipeline(model)
     return collision_pipeline, collision_pipeline.contacts()
@@ -850,6 +850,9 @@ solvers = {
     ),
     "mujoco_cpu": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True)),
     "mujoco_warp": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False)),
+    "mujoco_warp_mocap": requires(*MUJOCO_MODULES)(
+        lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False, kinematic_root_mode="mocap")
+    ),
     "xpbd": lambda model: newton.solvers.SolverXPBD(model, iterations=5, angular_damping=0.0),
     "semi_implicit": lambda model: newton.solvers.SolverSemiImplicit(model, angular_damping=0.0),
     "vbd": newton.solvers.SolverVBD,
@@ -862,7 +865,7 @@ for device in devices:
     for solver_name, solver_fn in solvers.items():
         if device.is_cuda and solver_name == "mujoco_cpu":
             continue
-        if device.is_cpu and solver_name in ("mujoco_warp", "steel_colored"):
+        if device.is_cpu and solver_name in ("mujoco_warp", "mujoco_warp_mocap", "steel_colored"):
             # On CPU the colored mode runs the serial propagation sweep.
             continue
 
@@ -903,8 +906,8 @@ for device in devices:
             devices=[device],
             solver_fn=solver_fn,
         )
-        # Kamino freezes body immovability when constructing the solver.
-        if solver_name != "lox":
+        # Kamino freezes body immovability when constructing the solver, and a mocap root has no DOFs to free.
+        if solver_name not in ("lox", "mujoco_warp_mocap"):
             add_function_test(
                 TestKinematicLinksCanonical,
                 f"test_kinematic_runtime_toggle_{solver_name}",
