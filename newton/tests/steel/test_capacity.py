@@ -937,9 +937,6 @@ add_function_test(
 )
 
 
-_FAMILY_KEYS = ("high_water", "raw_high_water", "dropped_contact_rows_high_water", "overflow_excess_high_water")
-
-
 def _scene(device):
     """Two worlds: a box on the ground next to a fixed-base slider resting on it, one world without contacts."""
     template = newton.ModelBuilder()

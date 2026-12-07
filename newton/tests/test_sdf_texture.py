@@ -43,8 +43,6 @@ from newton._src.geometry.sdf_utils import (
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
-_cuda_available = wp.is_cuda_available()
-
 
 def _create_box_mesh(half_extents: tuple[float, float, float] = (0.5, 0.5, 0.5)) -> Mesh:
     """Create a simple box mesh for testing."""
