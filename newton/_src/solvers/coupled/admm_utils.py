@@ -2222,3 +2222,52 @@ def contact_pp_dual_update_kernel(
     u_i = contact_u_row(u_min[i], W_i, rho, friction[i], normal[i], lambda_i, Jv_i)
     u[i] = u_i
     lambda_inout[i] = lambda_i + rho * W_i * (u_i - Jv_i)
+
+
+@wp.kernel(enable_backward=False)
+def body_force_input_lumped_kernel(
+    local_to_global: wp.array[int],
+    src_body_f: wp.array[wp.spatial_vector],
+    proximal_mass: wp.array[float],
+    body_inv_mass: wp.array[float],
+    body_gravity_acceleration: wp.array[wp.vec3],
+    body_f: wp.array[wp.spatial_vector],
+):
+    """Mapped copy of the external body forces, then :func:`body_gravity_compensation_lumped_kernel`."""
+    i = wp.tid()
+    global_id = local_to_global[i]
+    if global_id >= 0:
+        body_f[i] = src_body_f[global_id]
+
+    mass_lump = proximal_mass[i]
+    if mass_lump <= 0.0 or body_inv_mass[i] <= 0.0:
+        return
+
+    g = body_gravity_acceleration[i]
+    # Store, then add, as the two kernels did: no contraction with the product can change the rounding.
+    wp.atomic_add(body_f, i, wp.spatial_vector(-mass_lump * g, wp.vec3(0.0, 0.0, 0.0)))
+
+
+@wp.kernel(enable_backward=False)
+def particle_force_input_lumped_kernel(
+    local_to_global: wp.array[int],
+    src_particle_f: wp.array[wp.vec3],
+    proximal_mass: wp.array[float],
+    particle_inv_mass: wp.array[float],
+    particle_flags: wp.array[wp.int32],
+    particle_gravity_acceleration: wp.array[wp.vec3],
+    particle_f: wp.array[wp.vec3],
+):
+    """Mapped copy of the external particle forces, then :func:`particle_gravity_compensation_lumped_kernel`."""
+    i = wp.tid()
+    global_id = local_to_global[i]
+    if global_id >= 0:
+        particle_f[i] = src_particle_f[global_id]
+
+    mass_lump = proximal_mass[i]
+    if mass_lump <= 0.0 or particle_inv_mass[i] <= 0.0 or (particle_flags[i] & _PARTICLE_FLAG_ACTIVE) == 0:
+        return
+
+    g = particle_gravity_acceleration[i]
+    # Store, then add, as the two kernels did: no contraction with the product can change the rounding.
+    wp.atomic_add(particle_f, i, -mass_lump * g)

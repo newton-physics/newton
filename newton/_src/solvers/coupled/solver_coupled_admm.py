@@ -48,6 +48,7 @@ from .admm_utils import (
     attach_rr_revolute_angular_local_accumulate_forces_kernel,
     attach_rr_revolute_angular_local_compute_Jv_kernel,
     attach_rr_revolute_angular_local_compute_u_target_kernel,
+    body_force_input_lumped_kernel,
     body_gravity_compensation_lumped_kernel,
     compute_interface_weights_kernel,
     contact_pp_accumulate_forces_kernel,
@@ -81,6 +82,7 @@ from .admm_utils import (
     mark_global_indices_mask_kernel,
     mark_indices_mask_kernel,
     mark_local_indices_from_global_mask_kernel,
+    particle_force_input_lumped_kernel,
     particle_gravity_compensation_lumped_kernel,
     particle_particle_contacts_hashgrid_kernel,
     reset_admm_history_kernel,
@@ -3819,7 +3821,28 @@ class SolverCoupledADMM(SolverCoupled):
             self._apply_admm_velocity_proximal_shift(entry, buf, dt)
 
         if buf.body_f is not None:
-            if state_in.body_f is not None:
+            compensate = apply_proximal and buf.body_proximal_mass is not None and entry.view.body_count > 0
+            fused = (
+                compensate
+                and state_in.body_f is not None
+                and entry.body_local_to_global.shape[0] == entry.view.body_count
+            )
+            if fused:
+                # The mapped copy and the compensation write the same row: one launch.
+                wp.launch(
+                    body_force_input_lumped_kernel,
+                    dim=entry.view.body_count,
+                    inputs=[
+                        entry.body_local_to_global,
+                        state_in.body_f,
+                        buf.body_proximal_mass,
+                        entry.view.body_inv_mass,
+                        entry.body_gravity_acceleration,
+                    ],
+                    outputs=[buf.body_f],
+                    device=self.model.device,
+                )
+            elif state_in.body_f is not None:
                 wp.launch(
                     _copy_mapped_spatial_vector,
                     dim=entry.body_local_to_global.shape[0],
@@ -3828,7 +3851,7 @@ class SolverCoupledADMM(SolverCoupled):
                 )
             else:
                 buf.body_f.zero_()
-            if apply_proximal and buf.body_proximal_mass is not None and entry.view.body_count > 0:
+            if compensate and not fused:
                 wp.launch(
                     body_gravity_compensation_lumped_kernel,
                     dim=entry.view.body_count,
@@ -3841,7 +3864,28 @@ class SolverCoupledADMM(SolverCoupled):
                     device=self.model.device,
                 )
         if buf.particle_f is not None:
-            if state_in.particle_f is not None:
+            compensate = apply_proximal and buf.particle_proximal_mass is not None and entry.view.particle_count > 0
+            fused = (
+                compensate
+                and state_in.particle_f is not None
+                and entry.particle_local_to_global.shape[0] == entry.view.particle_count
+            )
+            if fused:
+                wp.launch(
+                    particle_force_input_lumped_kernel,
+                    dim=entry.view.particle_count,
+                    inputs=[
+                        entry.particle_local_to_global,
+                        state_in.particle_f,
+                        buf.particle_proximal_mass,
+                        entry.view.particle_inv_mass,
+                        entry.view.particle_flags,
+                        entry.particle_gravity_acceleration,
+                    ],
+                    outputs=[buf.particle_f],
+                    device=self.model.device,
+                )
+            elif state_in.particle_f is not None:
                 wp.launch(
                     _copy_mapped_vec3,
                     dim=entry.particle_local_to_global.shape[0],
@@ -3850,7 +3894,7 @@ class SolverCoupledADMM(SolverCoupled):
                 )
             else:
                 buf.particle_f.zero_()
-            if apply_proximal and buf.particle_proximal_mass is not None and entry.view.particle_count > 0:
+            if compensate and not fused:
                 wp.launch(
                     particle_gravity_compensation_lumped_kernel,
                     dim=entry.view.particle_count,
