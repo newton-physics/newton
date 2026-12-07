@@ -676,6 +676,9 @@ class SolverStyle3D(SolverBase):
         if self._dof_block_count == 0:
             return
 
+        if self._particle_count and contacts is not None:
+            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
+
         if self._affine_body is not None:
             ratio = self.config.affine_rigidity_ratio
             if not math.isfinite(ratio) or ratio < 0.0:

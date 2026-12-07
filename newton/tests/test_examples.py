@@ -2333,7 +2333,8 @@ add_example_test(
     TestUSDDependentExamples,
     name="softbody.example_softbody_franka",
     devices=cuda_test_devices,
-    test_options={"requires": ("pxr.Usd", "trimesh", "collada"), "solver": "style3d"},
+    # Style3D smoke test: replay the CUDA graph and check state bounds during the first 0.5 s.
+    test_options={"requires": ("pxr.Usd", "trimesh", "collada"), "num-frames": 30, "solver": "style3d"},
     use_viewer=True,
     test_suffix="style3d",
 )
