@@ -1746,5 +1746,94 @@ class TestAdmmCollisionDetection(unittest.TestCase):
         self.assertLess(final_tray_z, initial_tray_z - 1.0e-3)
 
 
+class TestAdmmIterationInputs(unittest.TestCase):
+    """The control and the contacts of a step are prepared once per entry, not once per ADMM iteration."""
+
+    @staticmethod
+    def _build(reuse_inputs: bool):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        builder.default_shape_cfg.density = 1000.0
+        builder.add_ground_plane()
+        # Body a hinges on the world so that its entry maps a joint DOF of the full-model control.
+        body_a = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+        builder.add_shape_box(body=body_a, hx=0.05, hy=0.05, hz=0.05)
+        hinge = builder.add_joint_revolute(
+            parent=-1,
+            child=body_a,
+            axis=newton.Axis.Z,
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()),
+        )
+        builder.add_articulation([hinge])
+        body_b = builder.add_body(xform=wp.transform(wp.vec3(0.08, 0.0, 0.05), wp.quat_identity()))
+        builder.add_shape_box(body=body_b, hx=0.05, hy=0.05, hz=0.05)
+        builder.color()
+        model = builder.finalize()
+        solver = SolverCoupledADMM(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="a", solver=lambda v: SolverXPBD(model=v, iterations=2), bodies=[body_a], joints=[hinge]
+                ),
+                SolverCoupled.Entry(name="b", solver=lambda v: SolverXPBD(model=v, iterations=2), bodies=[body_b]),
+            ],
+            coupling=SolverCoupledADMM.Config(
+                iterations=3,
+                gamma=1.0,
+                contact_pairs=[SolverCoupledADMM.ContactPair(source="a", destination="b")],
+            ),
+        )
+        filter_calls = []
+        contacts_for_entry = solver._contacts_for_entry
+
+        def counting_contacts_for_entry(entry, contacts):
+            filter_calls.append(entry.name)
+            return contacts_for_entry(entry, contacts)
+
+        solver._contacts_for_entry = counting_contacts_for_entry
+        if not reuse_inputs:
+            step_entry = solver._step_entry
+
+            def step_entry_without_reuse(entry, control, contacts, dt, **kwargs):
+                kwargs["reuse_inputs"] = False
+                return step_entry(entry, control, contacts, dt, **kwargs)
+
+            solver._step_entry = step_entry_without_reuse
+        return model, solver, filter_calls
+
+    def _run(self, reuse_inputs: bool, n_steps: int = 4):
+        model, solver, filter_calls = self._build(reuse_inputs)
+        state_0 = model.state()
+        state_1 = model.state()
+        control = model.control()
+        collision_pipeline = newton.CollisionPipeline(model)
+        contacts = collision_pipeline.contacts()
+        for step in range(n_steps):
+            state_0.clear_forces()
+            # A new control each step: the first iteration of every step has to copy it again.
+            joint_f = np.full(model.joint_dof_count, 0.25 * (step + 1), dtype=np.float32)
+            control.joint_f.assign(joint_f)
+            collision_pipeline.collide(state_0, contacts)
+            solver.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+            entry = solver._entries["a"]
+            mapped = entry.joint_dof_local_to_global.numpy() >= 0
+            self.assertTrue(np.any(mapped))
+            np.testing.assert_array_equal(entry.control.joint_f.numpy()[mapped], 0.25 * (step + 1))
+            state_0, state_1 = state_1, state_0
+        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+        return state_0.body_q.numpy(), state_0.body_qd.numpy(), filter_calls
+
+    def test_inputs_prepared_once_per_step(self):
+        """Iterations after the first reuse the entry inputs and give the result of preparing them again."""
+        n_steps = 4
+        body_q, body_qd, filter_calls = self._run(reuse_inputs=True, n_steps=n_steps)
+        body_q_ref, body_qd_ref, filter_calls_ref = self._run(reuse_inputs=False, n_steps=n_steps)
+
+        self.assertEqual(len(filter_calls), 2 * n_steps)
+        self.assertEqual(len(filter_calls_ref), 2 * 3 * n_steps)
+        self.assertTrue(np.all(np.isfinite(body_q)))
+        np.testing.assert_array_equal(body_q, body_q_ref)
+        np.testing.assert_array_equal(body_qd, body_qd_ref)
+
+
 if __name__ == "__main__":
     unittest.main()

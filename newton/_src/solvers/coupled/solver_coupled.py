@@ -3506,13 +3506,45 @@ class SolverCoupled(SolverBase, CouplingInterface):
         *,
         filter_contacts: bool = True,
         control_callback: Callable[[Control | None], None] | None = None,
+        reuse_inputs: bool = False,
     ) -> Contacts | None:
-        """Step one sub-solver entry, honoring its local substep count."""
-        if filter_contacts:
-            contacts = self._contacts_for_entry(entry, contacts)
-        control = _copy_control_to_entry(control, entry)
-        if control_callback is not None:
-            control_callback(control)
+        """Step one sub-solver entry, honoring its local substep count.
+
+        Args:
+            entry: Sub-solver entry to step.
+            control: Full-model control of the coupled step.
+            contacts: Full-model contacts of the coupled step.
+            dt: Time step [s].
+            filter_contacts: Whether to filter ``contacts`` down to the entry.
+            control_callback: Called with the entry-local control before the sub-solver steps.
+            reuse_inputs: The caller states that ``control`` and ``contacts`` are the same objects,
+                with the same contents, as in the previous call for this entry (a repeated solve
+                of one coupled step). The entry-local control and the filtered contacts of that
+                call are then passed to the sub-solver again instead of being copied and filtered
+                again. Ignored when ``control_callback`` is given or when the entry holds no
+                filtered copy of ``contacts``.
+
+        Returns:
+            The contacts passed to the sub-solver.
+        """
+        inputs_reused = False
+        if reuse_inputs and control_callback is None:
+            if not filter_contacts or contacts is None:
+                inputs_reused = True
+            elif self._entry_contact_sources.get(entry.name) is contacts:
+                filtered = self._entry_contact_buffers.get(entry.name)
+                if filtered is not None:
+                    contacts = filtered
+                    inputs_reused = True
+        if inputs_reused:
+            if control is not None and entry.control is not None:
+                control = entry.control
+        else:
+            if filter_contacts:
+                contacts = self._contacts_for_entry(entry, contacts)
+            control = _copy_control_to_entry(control, entry)
+            if control_callback is not None:
+                control_callback(control)
         entry_observables = None
         if self._active_observables is not None:
             entry_observables = self._active_observables.entry_observables[entry.name]

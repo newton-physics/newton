@@ -2989,7 +2989,9 @@ class SolverCoupledADMM(SolverCoupled):
                 self._apply_admm_force_inputs(entry, self._admm_buffers[name], dt)
 
             for entry in self._entries.values():
-                self._step_entry(entry, control, contacts, dt)
+                # The control and the contacts of the step do not change between its iterations:
+                # the entry-local copies made by the first iteration are passed again.
+                self._step_entry(entry, control, contacts, dt, reuse_inputs=k > 0)
 
             for name, entry in self._entries.items():
                 buf = self._admm_buffers[name]
