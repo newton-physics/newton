@@ -354,11 +354,13 @@ def _rigid_contact_count(
     broad_phase: str = "explicit",
     include_static_kinematic_pairs: bool | None = None,
 ) -> int:
-    pipeline = newton.CollisionPipeline(
-        model,
-        broad_phase=broad_phase,
-        include_static_kinematic_pairs=include_static_kinematic_pairs,
+    # None omits the argument, so the tests see the constructor's default.
+    kwargs = (
+        {}
+        if include_static_kinematic_pairs is None
+        else {"include_static_kinematic_pairs": include_static_kinematic_pairs}
     )
+    pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase, **kwargs)
     contacts = pipeline.contacts()
     pipeline.collide(model.state(), contacts)
     return int(contacts.rigid_contact_count.numpy()[0])
