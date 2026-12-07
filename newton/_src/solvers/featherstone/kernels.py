@@ -1024,39 +1024,9 @@ def compute_link_velocity(
     body_I_s[child] = I_s
 
 
-@wp.kernel
-def accumulate_free_distance_joint_f_to_body_force(
-    joint_type: wp.array[int],
-    joint_child: wp.array[int],
-    joint_qd_start: wp.array[int],
-    joint_f_public: wp.array[float],
-    body_f_ext: wp.array[wp.spatial_vector],
-):
-    """Accumulate FREE/DISTANCE public COM wrenches into the body-force buffer."""
-    joint_id = wp.tid()
-    jtype = joint_type[joint_id]
-    if jtype != JointType.FREE and jtype != JointType.DISTANCE:
-        return
-
-    qd_start = joint_qd_start[joint_id]
-    child = joint_child[joint_id]
-
-    force = wp.vec3(
-        joint_f_public[qd_start + 0],
-        joint_f_public[qd_start + 1],
-        joint_f_public[qd_start + 2],
-    )
-    torque_com = wp.vec3(
-        joint_f_public[qd_start + 3],
-        joint_f_public[qd_start + 4],
-        joint_f_public[qd_start + 5],
-    )
-
-    wp.atomic_add(body_f_ext, child, wp.spatial_vector(force, torque_com))
-
-
-@wp.kernel
-def convert_free_distance_joint_qd_public_to_internal(
+@wp.func
+def _convert_free_distance_joint_qd_public_to_internal(
+    joint_id: int,
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -1067,7 +1037,6 @@ def convert_free_distance_joint_qd_public_to_internal(
     joint_qd_public: wp.array[float],
     joint_qd_internal: wp.array[float],
 ):
-    joint_id = wp.tid()
     qd_start = joint_qd_start[joint_id]
     qd_end = joint_qd_start[joint_id + 1]
     jtype = joint_type[joint_id]
@@ -1107,6 +1076,32 @@ def convert_free_distance_joint_qd_public_to_internal(
     joint_qd_internal[qd_start + 3] = omega_parent[0]
     joint_qd_internal[qd_start + 4] = omega_parent[1]
     joint_qd_internal[qd_start + 5] = omega_parent[2]
+
+
+@wp.kernel
+def convert_free_distance_joint_qd_public_to_internal(
+    joint_type: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    joint_qd_public: wp.array[float],
+    joint_qd_internal: wp.array[float],
+):
+    _convert_free_distance_joint_qd_public_to_internal(
+        wp.tid(),
+        joint_type,
+        joint_parent,
+        joint_child,
+        joint_qd_start,
+        joint_X_p,
+        body_q,
+        body_com,
+        joint_qd_public,
+        joint_qd_internal,
+    )
 
 
 @wp.kernel
@@ -1201,14 +1196,44 @@ def convert_free_distance_joint_qd_internal_to_public(
 
 
 @wp.kernel
-def convert_free_distance_joint_f_public_to_internal(
+def prepare_free_distance_joint_inputs(
     joint_type: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    joint_qd_public: wp.array[float],
     joint_f_public: wp.array[float],
+    body_f_ext: wp.array[wp.spatial_vector],
+    joint_qd_internal: wp.array[float],
     joint_f_internal: wp.array[float],
 ):
-    """Copy non-free joint forces; FREE/DISTANCE wrenches are routed via body forces."""
+    """Convert the public joint velocities and joint forces of one joint to the solver's inputs.
+
+    Joint velocities go to the internal convention. Joint forces of non-free joints are copied;
+    FREE/DISTANCE wrenches are public COM wrenches and are accumulated into the body-force
+    buffer instead.
+
+    Each thread writes only the DOF range of its own joint and adds to the wrench of its child
+    body, and reads nothing that another thread of this launch writes.
+    """
     joint_id = wp.tid()
+
+    _convert_free_distance_joint_qd_public_to_internal(
+        joint_id,
+        joint_type,
+        joint_parent,
+        joint_child,
+        joint_qd_start,
+        joint_X_p,
+        body_q,
+        body_com,
+        joint_qd_public,
+        joint_qd_internal,
+    )
+
     qd_start = joint_qd_start[joint_id]
     qd_end = joint_qd_start[joint_id + 1]
     jtype = joint_type[joint_id]
@@ -1217,6 +1242,21 @@ def convert_free_distance_joint_f_public_to_internal(
         for i in range(qd_start, qd_end):
             joint_f_internal[i] = joint_f_public[i]
         return
+
+    force = wp.vec3(
+        joint_f_public[qd_start + 0],
+        joint_f_public[qd_start + 1],
+        joint_f_public[qd_start + 2],
+    )
+    torque_com = wp.vec3(
+        joint_f_public[qd_start + 3],
+        joint_f_public[qd_start + 4],
+        joint_f_public[qd_start + 5],
+    )
+
+    # The accumulation stays in the kernel body: inside a ``wp.func`` it would run a second
+    # time when the backward pass replays the function.
+    wp.atomic_add(body_f_ext, joint_child[joint_id], wp.spatial_vector(force, torque_com))
 
     for i in range(qd_start, qd_end):
         joint_f_internal[i] = 0.0

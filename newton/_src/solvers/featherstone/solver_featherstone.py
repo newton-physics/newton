@@ -26,14 +26,11 @@ from ..semi_implicit.kernels_particle import (
 from ..solver import SolverBase, warn_unsupported_friction_modes
 from . import kernels
 from .kernels import (
-    accumulate_free_distance_joint_f_to_body_force,
     apply_kinematic_armature,
     compute_body_parent_f,
     compute_com_transforms,
     compute_spatial_inertia,
-    convert_free_distance_joint_f_public_to_internal,
     convert_free_distance_joint_qd_internal_to_public,
-    convert_free_distance_joint_qd_public_to_internal,
     copy_kinematic_joint_state,
     correct_free_distance_body_pose_from_world_twist,
     create_inertia_matrix_cholesky_kernel,
@@ -50,6 +47,7 @@ from .kernels import (
     eval_rigid_tau,
     expand_mimic_accelerations,
     integrate_generalized_joints,
+    prepare_free_distance_joint_inputs,
     reconstruct_free_distance_joint_q_from_body_pose,
     reduce_mimic_forces,
     reduce_mimic_inertia,
@@ -725,16 +723,24 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 body_f = state_aug.body_f_ext
                 wp.copy(body_f, state_in.body_f)
                 if model.joint_count:
+                    # One launch per joint: FREE/DISTANCE wrenches into body_f, and the public joint
+                    # velocities and forces into the internal convention (inputs of the articulation
+                    # pass below; nothing in between writes what they read).
                     wp.launch(
-                        accumulate_free_distance_joint_f_to_body_force,
+                        prepare_free_distance_joint_inputs,
                         dim=model.joint_count,
                         inputs=[
                             model.joint_type,
+                            model.joint_parent,
                             model.joint_child,
                             model.joint_qd_start,
+                            model.joint_X_p,
+                            state_in.body_q,
+                            model.body_com,
+                            state_in.joint_qd,
                             control.joint_f,
                         ],
-                        outputs=[body_f],
+                        outputs=[body_f, state_aug.joint_qd_internal_in, state_aug.joint_f_internal],
                         device=model.device,
                     )
 
@@ -767,35 +773,6 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             # articulations
 
             if model.joint_count:
-                wp.launch(
-                    convert_free_distance_joint_qd_public_to_internal,
-                    dim=model.joint_count,
-                    inputs=[
-                        model.joint_type,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_qd_start,
-                        model.joint_X_p,
-                        state_in.body_q,
-                        model.body_com,
-                        state_in.joint_qd,
-                    ],
-                    outputs=[state_aug.joint_qd_internal_in],
-                    device=model.device,
-                )
-
-                wp.launch(
-                    convert_free_distance_joint_f_public_to_internal,
-                    dim=model.joint_count,
-                    inputs=[
-                        model.joint_type,
-                        model.joint_qd_start,
-                        control.joint_f,
-                    ],
-                    outputs=[state_aug.joint_f_internal],
-                    device=model.device,
-                )
-
                 # print("body_X_sc:")
                 # print(state_in.body_q.numpy())
 
