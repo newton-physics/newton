@@ -144,6 +144,9 @@ Sites in USD are identified by either the ``NewtonSiteAPI`` or the ``MjcSiteAPI`
 schema applied to geometric primitives. Both schemas are recognized equivalently
 by the importer; ``NewtonSiteAPI`` is preferred for new content,
 while ``MjcSiteAPI`` continues to be supported for MuJoCo-derived assets.
+Supported USD prim types for sites are ``Cube``, ``Sphere``, ``Plane``,
+``Capsule``, ``Cylinder``, ``Cone``, ``Mesh``, and ``ParticleField3DGaussianSplat``.
+``Mesh`` sites use one whole-mesh material and ignore material-subset bindings.
 
 .. code-block:: usda
 

@@ -593,7 +593,8 @@ def Xform "World" {{
 
                 # Ensure material subsets did not create duplicate/subset-labeled sites
                 subset_site_labels = [
-                    lbl for i, lbl in enumerate(model.shape_label)
+                    lbl
+                    for i, lbl in enumerate(model.shape_label)
                     if "SubsetMeshSite" in lbl and (shape_flags[i] & ShapeFlags.SITE)
                 ]
                 self.assertEqual(subset_site_labels, ["/Body/SubsetMeshSite"])
