@@ -1212,6 +1212,66 @@ add_example_test(
     use_viewer=True,
 )
 
+_TASKS_UNAVAILABLE_WARNING_RE = (
+    r"(?m)^Warning: --tasks [a-z-]+ is unavailable: Warp [^\n]* has no task groups\. "
+    r"Capturing the frame as a chain\.\n?"
+)
+
+
+class TestRobotActuatorNetworkExamples(NewtonTestCase):
+    pass
+
+
+add_example_batch(
+    TestRobotActuatorNetworkExamples,
+    name="robot.example_robot_actuator_networks",
+    variants=[
+        {
+            "devices": test_devices,
+            "test_options": {"requires": ("onnx", "warp_nn"), "num-frames": 200, "world-count": 4},
+            "test_suffix": "limbs",
+            # Released Warp versions have no task groups: the example says so and captures the frame as a chain.
+            "allow_output_regexes": [(_TASKS_UNAVAILABLE_WARNING_RE, "stderr")],
+        },
+        {
+            "devices": test_devices,
+            "test_options": {
+                "requires": ("onnx", "warp_nn"),
+                "num-frames": 200,
+                "world-count": 4,
+                "structure": "coordination",
+            },
+            "test_suffix": "coordination",
+            # Released Warp versions have no task groups: the example says so and captures the frame as a chain.
+            "allow_output_regexes": [(_TASKS_UNAVAILABLE_WARNING_RE, "stderr")],
+        },
+        {
+            "devices": test_devices,
+            "test_options": {
+                "requires": ("onnx", "warp_nn"),
+                "num-frames": 200,
+                "world-count": 4,
+                "structure": "coordination",
+                "tasks": "fork-join",
+            },
+            "test_suffix": "coordination_fork_join",
+            # Released Warp versions have no task groups: the example says so and captures the frame as a chain.
+            "allow_output_regexes": [(_TASKS_UNAVAILABLE_WARNING_RE, "stderr")],
+        },
+        {
+            "devices": test_devices,
+            "test_options": {
+                "requires": ("onnx", "warp_nn"),
+                "num-frames": 200,
+                "world-count": 4,
+                "structure": "coordination",
+                "tasks": "none",
+            },
+            "test_suffix": "coordination_chain",
+        },
+    ],
+)
+
 
 class TestRobotPolicyExamples(unittest.TestCase):
     pass
