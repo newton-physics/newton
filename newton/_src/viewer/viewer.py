@@ -1340,10 +1340,6 @@ class ViewerBase(ABC):
             return 0.0
         return float(np.median(radii[keep]))
 
-    def _arrow_scale(self) -> float:
-        """User multiplier on contact-arrow length and pixel width. Default 1.0."""
-        return 1.0
-
     def _joint_scale(self) -> float:
         """User multiplier on joint-axis line length. Default 1.0."""
         return 1.0

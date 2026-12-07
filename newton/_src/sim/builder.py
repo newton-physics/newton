@@ -2003,12 +2003,6 @@ class ModelBuilder:
             """Create appropriate empty container based on frequency type."""
             return [] if self.is_custom_frequency else {}
 
-        def _get_values_count(self) -> int:
-            """Get current count of values in this attribute."""
-            if self.values is None:
-                return 0
-            return len(self.values)
-
         def _values_with_defaults(self, count: int) -> dict[int, Any] | list[Any]:
             """Return explicit values for existing rows without changing this declaration."""
             if self.is_custom_frequency:

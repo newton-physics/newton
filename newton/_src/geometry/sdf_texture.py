@@ -97,7 +97,7 @@ def _validate_primitive_sdf_inputs(
 #   filter uses. Default for hydroelastic contact, where contact-force
 #   precision feeds back into the stress integration over the volume.
 #
-# * :func:`texture_sample_sdf_hw` / :func:`texture_sample_sdf_grad_hw` --
+# * :func:`texture_sample_sdf_hw` / :func:`texture_sample_sdf_grad_only_hw` --
 #   ``"hardware"`` path. One ``wp.texture_sample`` for the value, six
 #   centred-difference samples for the gradient. Far fewer texture fetches
 #   per query in principle; routes everything through the GPU's filter unit
@@ -1901,8 +1901,7 @@ def _texture_sample_sdf_grad_hw_impl_variant(
 ) -> wp.vec3:
     """Hardware FD gradient at ``local_pos``, with out-of-box extrapolation.
 
-    Shared body for :func:`texture_sample_sdf_grad_hw` and
-    :func:`texture_sample_sdf_grad_only_hw`. When ``local_pos`` is
+    Body of :func:`texture_sample_sdf_grad_only_hw`. When ``local_pos`` is
     outside the SDF box, returns the unit vector from the clamped
     boundary point to ``local_pos``. This inexpensive contact-normal
     approximation omits tangential field derivatives; use
@@ -1986,44 +1985,15 @@ def _texture_sample_sdf_grad_hw_impl(
 
 
 @wp.func
-def texture_sample_sdf_grad_hw(
-    sdf: TextureSDFData,
-    local_pos: wp.vec3,
-) -> tuple[float, wp.vec3]:
-    """Sample SDF value and gradient via the hardware filter (FD gradient).
-
-    Issues one hardware-filtered fetch for the value and six more
-    (one per ±axis) for a centred-difference gradient. The half-step
-    is ``0.5 / inv_sdf_dx[axis]`` so the metre-scale matches the
-    analytical-gradient path's. All fetches go through the texture
-    unit's filter so the entire SDF read path stays on the hardware
-    side -- pair with :func:`texture_sample_sdf_hw` in narrow-phase
-    contact kernels.
-
-    Args:
-        sdf: texture SDF data
-        local_pos: query position in local SDF space [m]
-
-    Returns:
-        Tuple of (distance [m], gradient [unitless]).
-    """
-    sdf_val = texture_sample_sdf_hw(sdf, local_pos)
-    grad = _texture_sample_sdf_grad_hw_impl(sdf, local_pos)
-    return sdf_val, grad
-
-
-@wp.func
 def texture_sample_sdf_grad_only_hw(
     sdf: TextureSDFData,
     local_pos: wp.vec3,
 ) -> wp.vec3:
     """Hardware FD gradient at ``local_pos``, no value sample.
 
-    Companion to :func:`texture_sample_sdf_grad_hw` for callers that
-    already know the SDF value at ``local_pos`` (e.g. the SDF
-    narrow-phase reuses Brent's converged value). Six HW samples
-    instead of seven; the centre value is computed by the caller
-    from prior context.
+    For callers that already know the SDF value at ``local_pos`` (e.g. the
+    SDF narrow-phase reuses Brent's converged value): six HW samples, and
+    the centre value is computed by the caller from prior context.
 
     When ``local_pos`` is outside the SDF box, the gradient is the
     unit vector from the clamped boundary point to ``local_pos``. Unlike

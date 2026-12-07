@@ -12,7 +12,7 @@ from ...math import (
     vec_min,
     velocity_at_point,
 )
-from ...sim import BodyFlags, JointType, Model, ShapeFrictionMode
+from ...sim import BodyFlags, JointType, ShapeFrictionMode
 from ...sim.articulation import eval_angular_coordinates
 from ...sim.contacts import contact_surface_point, contact_surface_separation
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_SLIDING_BIT, FRICTION_TORSIONAL_BIT
@@ -1778,89 +1778,6 @@ def solve_joint_mimics(
         if joint_impulse:
             wp.atomic_add(joint_impulse, follower, follower_child_gradient * delta_lambda)
             wp.atomic_add(joint_impulse, reference, impulse_reference_child * delta_lambda)
-
-
-@wp.kernel(module="unique")
-def apply_joint_mimic_deltas(
-    body_q: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_com: wp.array[wp.vec3],
-    body_inv_m: wp.array[float],
-    body_inv_I: wp.array[wp.mat33],
-    deltas: wp.array[wp.spatial_vector],
-    dt: float,
-):
-    """Apply velocity-like mimic corrections to maximal body state in place."""
-    body = wp.tid()
-    inv_m = body_inv_m[body]
-    if inv_m == 0.0:
-        return
-
-    pose = body_q[body]
-    rotation = wp.transform_get_rotation(pose)
-    delta = deltas[body]
-    linear_delta = wp.spatial_top(delta) * inv_m
-    angular_delta = wp.quat_rotate(
-        rotation,
-        body_inv_I[body] * wp.quat_rotate_inv(rotation, wp.spatial_bottom(delta)),
-    )
-
-    rotation_new = wp.normalize(rotation + 0.5 * wp.quat(angular_delta * dt, 0.0) * rotation)
-    com = body_com[body]
-    com_world = wp.transform_get_translation(pose) + wp.quat_rotate(rotation, com)
-    position_new = com_world + linear_delta * dt - wp.quat_rotate(rotation_new, com)
-
-    velocity = body_qd[body]
-    body_q[body] = wp.transform(position_new, rotation_new)
-    body_qd[body] = wp.spatial_vector(
-        wp.spatial_top(velocity) + linear_delta,
-        wp.spatial_bottom(velocity) + angular_delta,
-    )
-
-
-def project_joint_mimics(
-    model: Model,
-    body_q: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_inv_m: wp.array[float],
-    body_inv_I: wp.array[wp.mat33],
-    deltas: wp.array[wp.spatial_vector],
-    dt: float,
-) -> None:
-    """Perform one maximal-coordinate projection of supported mimic relationships."""
-    deltas.zero_()
-    wp.launch(
-        kernel=solve_joint_mimics,
-        dim=model.joint_count,
-        inputs=[
-            body_q,
-            model.body_com,
-            body_inv_m,
-            body_inv_I,
-            model.joint_type,
-            model.joint_enabled,
-            model.joint_parent,
-            model.joint_child,
-            model.joint_X_p,
-            model.joint_X_c,
-            model.joint_qd_start,
-            model.joint_dof_dim,
-            model.joint_axis,
-            model.joint_mimic_joint,
-            model.joint_mimic_coeffs,
-            1.0,
-            1.0,
-            dt,
-        ],
-        outputs=[deltas, None],
-        device=model.device,
-    )
-    wp.launch(
-        kernel=apply_joint_mimic_deltas,
-        dim=model.body_count,
-        inputs=[body_q, body_qd, model.body_com, body_inv_m, body_inv_I, deltas, dt],
-        device=model.device,
-    )
 
 
 @wp.func
