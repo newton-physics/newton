@@ -1090,7 +1090,7 @@ class TestPADMMSolver(NewtonTestCase):
         self.assertEqual(int(status["restart"]), 0)
         self.assertEqual(int(status["num_restarts"]), 0)
 
-    def test_11_apadmm_honors_per_world_iteration_budgets(self):
+    def test_11_padmm_honors_per_world_iteration_budgets(self):
         """Give each world exactly its own iteration budget when the budgets differ.
 
         A world that exhausts its budget must stop advancing rather than keep stepping on
@@ -1100,8 +1100,8 @@ class TestPADMMSolver(NewtonTestCase):
         budgets = [3, 8]
         modes = [False, True] if self.default_device.is_cuda else [False]
 
-        for use_graph_conditionals in modes:
-            with self.subTest(use_graph_conditionals=use_graph_conditionals):
+        for use_acceleration, use_graph_conditionals in itertools.product((False, True), modes):
+            with self.subTest(use_acceleration=use_acceleration, use_graph_conditionals=use_graph_conditionals):
 
                 def builder_fn():
                     builder = ModelBuilder()
@@ -1129,7 +1129,7 @@ class TestPADMMSolver(NewtonTestCase):
                     problem=test.problem,
                     config=configs,
                     warmstart=PADMMWarmStartMode.NONE,
-                    use_acceleration=True,
+                    use_acceleration=use_acceleration,
                     use_graph_conditionals=use_graph_conditionals,
                 )
                 solver.coldstart()
@@ -1137,6 +1137,47 @@ class TestPADMMSolver(NewtonTestCase):
 
                 status = solver.data.status.numpy()
                 self.assertEqual([int(status[w][1]) for w in range(len(budgets))], budgets)
+
+    def test_11b_padmm_stops_linear_solves_of_converged_worlds(self):
+        """Run the direct linear solves of a world until it converges, while the other worlds continue."""
+        budget = 40  # the unrolled loop runs past the convergence of both worlds
+
+        def builder_fn():
+            builder = ModelBuilder()
+            builder.replicate(basics.build_box_pendulum(ground=False), copy_count=2)
+            return builder
+
+        for use_acceleration in (False, True):
+            with self.subTest(use_acceleration=use_acceleration):
+                test = TestSetup(builder_fn=builder_fn, max_world_contacts=1, device=self.default_device)
+                test.build()
+                # The first world converges before the second one
+                options = {"max_iterations": budget, "unpenalized_bilateral_rows": False}
+                configs = [PADMMSolver.Config(primal_tolerance=t, dual_tolerance=t, **options) for t in (1e-3, 0.0)]
+                solver = PADMMSolver(
+                    model=test.model,
+                    problem=test.problem,
+                    config=configs,
+                    use_acceleration=use_acceleration,
+                    use_graph_conditionals=False,
+                )
+
+                # Count the linear solves that each world takes part in
+                linear_solver = test.problem.delassus.solver
+                solves = np.zeros(2, dtype=np.int64)
+
+                def counting_solve(b, x, active_dim, solve=linear_solver.solve, solves=solves):
+                    solves[:] += active_dim.numpy() > 0
+                    solve(b=b, x=x, active_dim=active_dim)
+
+                linear_solver.solve = counting_solve
+                solver.coldstart()
+                solver.solve(problem=test.problem)
+
+                iterations = solver.data.status.numpy()["iterations"].tolist()
+                self.assertLess(iterations[0], iterations[1])
+                self.assertLess(iterations[1], budget)
+                self.assertEqual(solves.tolist(), iterations)
 
     def assert_coulomb_cone_projection(self, cone: str, case: str, mu: float, x: list[float], expected: list[float]):
         """Assert one primal or dual Coulomb cone projection."""
