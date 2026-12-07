@@ -17196,7 +17196,6 @@ class ModelBuilder:
             m.shape_material_mu_static = wp.array(
                 self._resolve_shape_material_mu_static(), dtype=wp.float32, requires_grad=requires_grad
             )
-            m.shape_material_friction_mode = wp.array(self.shape_material_friction_mode, dtype=wp.int32)
 
             # ---------------------
             # Compute local AABBs and voxel resolutions for contact reduction
