@@ -382,8 +382,9 @@ class TestCollisionPipeline(unittest.TestCase):
         builder = newton.ModelBuilder()
         for _ in range(2):
             builder.begin_world()
-            for _ in range(2):
-                builder.add_shape_sphere(builder.add_body(), radius=0.1)
+            # A kinematic body makes the omitted include_static_kinematic_pairs inspect the pairs.
+            for is_kinematic in (True, False):
+                builder.add_shape_sphere(builder.add_body(is_kinematic=is_kinematic), radius=0.1)
             builder.end_world()
         for mode in ("explicit", "custom", "expert", "sap", "nxn"):
             with self.subTest(mode=mode):

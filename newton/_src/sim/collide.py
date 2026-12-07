@@ -1770,21 +1770,24 @@ def _warn_full_surface_fallbacks(model: Model, capable: np.ndarray) -> None:
     )
 
 
-def _immovable_shape_pair_count(model: Model, shape_pairs: wp.array[wp.vec2i] | None) -> int:
-    """Count the static-kinematic and kinematic-kinematic pairs of ``shape_pairs``, or of the NXN and SAP topology."""
+def _immovable_shapes(model: Model) -> np.ndarray | None:
+    """Return the mask of static and kinematic shapes, or ``None`` when no shape is kinematic."""
     shape_body = model.shape_body.numpy()
     attached = shape_body >= 0
     kinematic = np.zeros(len(shape_body), dtype=bool)
     if model.body_count:
         kinematic[attached] = (model.body_flags.numpy()[shape_body[attached]] & int(BodyFlags.KINEMATIC)) != 0
-    if not kinematic.any():
-        return 0
-    immovable = kinematic | ~attached
+    return kinematic | ~attached if kinematic.any() else None
+
+
+def _immovable_shape_pair_count(model: Model, immovable: np.ndarray, shape_pairs: np.ndarray | None) -> int:
+    """Count the pairs of two ``immovable`` shapes in the host list ``shape_pairs``, or that NXN and SAP test."""
     if shape_pairs is None:
         # The broad phases read collision groups and flags as they are now, not as finalized.
         topology = _shape_contact_pair_broad_phase_topology(model, current=True)
         return int(topology.count_pairs(immovable).sum())
-    first, second = shape_pairs.numpy().reshape((-1, 2)).T
+    first, second = shape_pairs.T
+    shape_body = model.shape_body.numpy()
     both_immovable = immovable[first] & immovable[second] & (shape_body[first] != shape_body[second])
     return int(np.count_nonzero(both_immovable))
 
@@ -2216,6 +2219,11 @@ class CollisionPipeline:
         self._speculative_enabled = speculative_contact_gap_max is not None
         contact_writer = write_contact_speculative if self._speculative_enabled else write_contact
 
+        # Host copy of the explicit pair list, read at most once during setup.
+        explicit_pairs_host = None
+        # None unless include_static_kinematic_pairs is omitted and a shape is kinematic.
+        immovable_shapes = _immovable_shapes(model) if include_static_kinematic_pairs is None else None
+
         unit_scale_sdf_shapes = None
         if using_expert_components:
             if broad_phase_instance is None or narrow_phase is None:
@@ -2245,7 +2253,13 @@ class CollisionPipeline:
                 self.shape_pairs_max = len(shape_pairs_filtered)
                 self.shape_pairs_excluded = None
                 self.shape_pairs_excluded_count = 0
-                self.broad_phase._warn_large_pair_count(shape_pairs_filtered, shape_world, model.world_count)
+                if immovable_shapes is not None:
+                    explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
+                self.broad_phase._warn_large_pair_count(
+                    shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
+                    shape_world,
+                    model.world_count,
+                )
             else:
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _compute_per_world_shape_pairs_max(model)
@@ -2274,8 +2288,6 @@ class CollisionPipeline:
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
         else:
             self.broad_phase_mode = mode_from_broad_phase if mode_from_broad_phase is not None else "explicit"
-            # Host copy of the explicit pair list, read at most once during setup.
-            explicit_pairs_host = None
 
             if self.broad_phase_mode == "explicit":
                 if shape_pairs_filtered is None:
@@ -2661,8 +2673,8 @@ class CollisionPipeline:
             )
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
 
-        if include_static_kinematic_pairs is None:
-            immovable_pair_count = _immovable_shape_pair_count(model, self.shape_pairs_filtered)
+        if immovable_shapes is not None:
+            immovable_pair_count = _immovable_shape_pair_count(model, immovable_shapes, explicit_pairs_host)
             if immovable_pair_count:
                 warnings.warn(
                     "CollisionPipeline no longer generates contacts for static-kinematic and kinematic-kinematic "
