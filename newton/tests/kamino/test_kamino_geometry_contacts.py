@@ -605,7 +605,6 @@ class TestGeometryContacts(NewtonTestCase):
         self.assertEqual(len(contacts.gapfunc), contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.frame), contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.material), contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.margins), contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.key), contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.reaction), contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.velocity), contacts.default_max_world_contacts)
@@ -640,7 +639,6 @@ class TestGeometryContacts(NewtonTestCase):
         self.assertEqual(len(contacts.gapfunc), num_worlds * contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.frame), num_worlds * contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.material), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.margins), num_worlds * contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.key), num_worlds * contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.reaction), num_worlds * contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.velocity), num_worlds * contacts.default_max_world_contacts)
@@ -677,7 +675,6 @@ class TestGeometryContacts(NewtonTestCase):
         self.assertEqual(len(contacts.gapfunc), maxnc)
         self.assertEqual(len(contacts.frame), maxnc)
         self.assertEqual(len(contacts.material), maxnc)
-        self.assertEqual(len(contacts.margins), maxnc)
         self.assertEqual(len(contacts.key), maxnc)
         self.assertEqual(len(contacts.reaction), maxnc)
         self.assertEqual(len(contacts.velocity), maxnc)
@@ -764,8 +761,8 @@ class TestGeometryContactConversions(NewtonTestCase):
         Models a "pure force at the contact point" (zero torque) as the input
         to N->K. Note that Newton's wrench is stored at the CoM of body0, so a
         non-zero ``f_world`` with zero torque does not generally round-trip
-        back to zero torque through the existing-contacts K->N path -- the
-        reconstructed torque is ``(r_pt_on_body0 - r_com_body0) x f_world``.
+        back to zero torque through K->N -- the reconstructed torque is
+        ``(r_pt_on_body0 - r_com_body0) x f_world``.
         """
         nc = int(contacts.rigid_contact_count.numpy()[0])
         contact_f = TestGeometryContactConversions._alloc_contact_f(contacts)
@@ -781,7 +778,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         contacts: Contacts,
         f_world: np.ndarray,
     ) -> np.ndarray:
-        """Compute the expected torque produced by the existing-contacts K->N path.
+        """Compute the expected torque produced by the K->N conversion.
 
         For each contact ``cid``, the kernel reconstructs the wrench as
         ``tau = (r_pt_on_body0 - r_com_body0) x f_world`` (world coordinates),
@@ -882,126 +879,13 @@ class TestGeometryContactConversions(NewtonTestCase):
         logger.debug("N->K: %d contacts converted, max |reaction| = %g", nc_kamino, float(np.max(np.abs(reactions))))
 
     ###
-    # K->N (active path)
+    # K->N
     ###
 
-    def test_02_kamino_to_newton_active(self):
-        """K->N active path repopulates geometry and (with forces) writes f_world on body0.
+    def test_03_kamino_to_newton(self):
+        """K->N writes Newton's wrench back at the original cid.
 
-        For the nunchaku-ground scene the active path writes Newton's
-        ``shape0`` = Kamino A = ground (static) and ``shape1`` = Kamino B =
-        dynamic body. body0 is the ground (``shape_body == -1``), so the
-        active kernel writes a zero-torque wrench whose linear part is
-        ``-quat_rotate(frame, reaction)``.
-        """
-        model, state, newton_contacts_orig = self._setup_newton_scene()
-        nc = int(newton_contacts_orig.rigid_contact_count.numpy()[0])
-        self.assertGreater(nc, 0)
-
-        kamino = ContactsKamino(capacity=newton_contacts_orig.rigid_contact_max, device=self.default_device)
-        convert_contacts_newton_to_kamino(model, state, newton_contacts_orig, kamino)
-
-        nc_kamino = int(kamino.model_active_contacts.numpy()[0])
-        self.assertGreater(nc_kamino, 0)
-
-        # Stuff a known local-frame reaction so we can verify K->N's rotation
-        # independently of the inverse-rotation performed in N->K.
-        reaction_local = np.tile(
-            np.array([0.11, -0.22, 0.33], dtype=np.float32),
-            (kamino.model_max_contacts_host, 1),
-        )
-        kamino.reaction.assign(reaction_local)
-
-        newton_out = Contacts(
-            rigid_contact_max=kamino.model_max_contacts_host,
-            soft_contact_max=0,
-            device=self.default_device,
-        )
-
-        newton_out_f = self._alloc_contact_f(newton_out)
-        convert_contacts_kamino_to_newton(
-            model,
-            state,
-            kamino,
-            newton_out,
-            clear_output=True,
-            convert_forces=True,
-            contact_f=newton_out_f,
-        )
-
-        nc_out = int(newton_out.rigid_contact_count.numpy()[0])
-        self.assertEqual(nc_out, nc_kamino)
-
-        # In nunchaku-ground every Kamino A is the ground, so Newton's shape0
-        # must correspond to a shape with no body (shape_body == -1).
-        shape_body = model.shape_body.numpy()
-        shape0 = newton_out.rigid_contact_shape0.numpy()[:nc_out]
-        for i in range(nc_out):
-            self.assertEqual(
-                int(shape_body[int(shape0[i])]),
-                -1,
-                f"Contact {i}: active path must write Newton shape0 = Kamino A (ground)",
-            )
-
-        # Verify body-local point0 transforms back to Kamino position_A.
-        body_q = state.body_q.numpy()
-        point0 = newton_out.rigid_contact_point0.numpy()[:nc_out]
-        point1 = newton_out.rigid_contact_point1.numpy()[:nc_out]
-        shape1 = newton_out.rigid_contact_shape1.numpy()[:nc_out]
-        pos_A = kamino.position_A.numpy()[:nc_kamino]
-        pos_B = kamino.position_B.numpy()[:nc_kamino]
-        for i in range(nc_out):
-            np.testing.assert_allclose(point0[i], pos_A[i], atol=1e-5)
-            b1 = int(shape_body[int(shape1[i])])
-            p1w = _transform_point(body_q[b1], point1[i]) if b1 >= 0 else point1[i]
-            np.testing.assert_allclose(p1w, pos_B[i], atol=1e-4)
-
-        # Wrench: linear part on body0 is ``-R(frame) @ reaction``, torque is
-        # zero (body0 is the static ground -> no moment arm in the kernel).
-        gapfunc = kamino.gapfunc.numpy()[:nc_kamino]
-        force_out = newton_out_f.numpy()[:nc_out]
-        for i in range(nc_out):
-            r_wc = _make_contact_frame_znorm_np(gapfunc[i, :3].astype(np.float64))
-            expected_linear = -(r_wc @ reaction_local[i].astype(np.float64))
-            np.testing.assert_allclose(
-                force_out[i, :3].astype(np.float64),
-                expected_linear,
-                atol=1e-5,
-                err_msg=f"Contact {i}: linear force mismatch",
-            )
-            np.testing.assert_allclose(
-                force_out[i, 3:].astype(np.float64),
-                np.zeros(3),
-                atol=1e-6,
-                err_msg=f"Contact {i}: torque must be zero when body0 is static",
-            )
-
-    def test_02b_kamino_to_newton_active_resets_offsets(self):
-        """K->N active path zeroes the offsets of reused Newton contacts, since its points are surface points."""
-        model, state, newton_contacts = self._setup_newton_scene()
-        nc = int(newton_contacts.rigid_contact_count.numpy()[0])
-        offsets = np.concatenate(
-            (newton_contacts.rigid_contact_offset0.numpy()[:nc], newton_contacts.rigid_contact_offset1.numpy()[:nc])
-        )
-        self.assertGreater(np.max(np.abs(offsets)), 0.0)
-
-        kamino = ContactsKamino(capacity=newton_contacts.rigid_contact_max, device=self.default_device)
-        convert_contacts_newton_to_kamino(model, state, newton_contacts, kamino)
-        convert_contacts_kamino_to_newton(model, state, kamino, newton_contacts, clear_output=True)
-
-        nc_out = int(newton_contacts.rigid_contact_count.numpy()[0])
-        self.assertGreater(nc_out, 0)
-        np.testing.assert_array_equal(newton_contacts.rigid_contact_offset0.numpy()[:nc_out], 0.0)
-        np.testing.assert_array_equal(newton_contacts.rigid_contact_offset1.numpy()[:nc_out], 0.0)
-
-    ###
-    # K->N (existing path)
-    ###
-
-    def test_03_kamino_to_newton_existing(self):
-        """K->N existing path writes Newton's wrench back at the original cid.
-
-        Verifies that the existing-contacts path:
+        Verifies that the conversion:
           - Preserves Newton's original ``rigid_contact_shape0/shape1`` and
             count (no clear).
           - Correctly identifies the static-swap and applies the sign such
@@ -1020,7 +904,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         shape1_orig = newton_contacts.rigid_contact_shape1.numpy()[:nc].copy()
         expected_torque = self._compute_expected_existing_torque(model, state, newton_contacts, f_world)
 
-        # N->K with remappable=True so the K->N existing path has remap data.
+        # N->K with remappable=True so that K->N has remap data.
         kamino = ContactsKamino(
             capacity=newton_contacts.rigid_contact_max,
             device=self.default_device,
@@ -1035,27 +919,19 @@ class TestGeometryContactConversions(NewtonTestCase):
         # Wipe the Newton-side ``force`` to make sure K->N actually rewrites it.
         contact_f.zero_()
 
-        # K->N existing path: only writes ``force``, keeps geometry intact.
-        convert_contacts_kamino_to_newton(
-            model,
-            state,
-            kamino,
-            newton_contacts,
-            clear_output=False,
-            convert_forces=True,
-            contact_f=contact_f,
-        )
+        # K->N only writes ``force``, keeps geometry intact.
+        convert_contacts_kamino_to_newton(model, state, kamino, newton_contacts, contact_f=contact_f)
 
         self.assertEqual(int(newton_contacts.rigid_contact_count.numpy()[0]), nc, "Count must be unchanged")
         np.testing.assert_array_equal(
             newton_contacts.rigid_contact_shape0.numpy()[:nc],
             shape0_orig,
-            err_msg="shape0 must be preserved by the existing-contacts path",
+            err_msg="shape0 must be preserved by K->N",
         )
         np.testing.assert_array_equal(
             newton_contacts.rigid_contact_shape1.numpy()[:nc],
             shape1_orig,
-            err_msg="shape1 must be preserved by the existing-contacts path",
+            err_msg="shape1 must be preserved by K->N",
         )
 
         # Only the contacts that were mapped through Kamino should have non-zero
@@ -1080,64 +956,11 @@ class TestGeometryContactConversions(NewtonTestCase):
             )
 
     ###
-    # Force round-trip across both K->N paths and both swap branches
+    # Force round-trip across both swap branches
     ###
 
-    def _run_active_roundtrip(self, builder_fn, f_world: np.ndarray, expected_linear_sign: int = 1):
-        """Helper: round-trip the linear force through the K->N active path.
-
-        The active path writes ``f_linear = -R(frame) @ reaction`` on Newton's
-        output ``body0``, which equals Kamino A. Whether this is also Newton's
-        *original* body0 depends on whether N->K took the swap branch:
-
-        - no-swap (``bid_1 >= 0``): Kamino A = Newton shape0, the output
-          force is still "on body0_in", and the round-trip preserves
-          ``+f_world`` (``expected_linear_sign = +1``).
-        - swap (``bid_1 < 0``): Kamino A = Newton shape1, the output
-          force is now "on body0_out = body1_in", which by Newton's third
-          law is ``-f_world`` (``expected_linear_sign = -1``).
-        """
-        model, state, contacts = self._setup_newton_scene(builder_fn=builder_fn)
-        nc = int(contacts.rigid_contact_count.numpy()[0])
-        self.assertGreater(nc, 0)
-        contact_f = self._seed_constant_linear_force(contacts, f_world)
-
-        kamino = ContactsKamino(capacity=contacts.rigid_contact_max, device=self.default_device)
-        convert_contacts_newton_to_kamino(model, state, contacts, kamino, convert_forces=True, contact_f=contact_f)
-        nc_kamino = int(kamino.model_active_contacts.numpy()[0])
-        self.assertGreater(nc_kamino, 0)
-
-        newton_rt = Contacts(
-            rigid_contact_max=kamino.model_max_contacts_host,
-            soft_contact_max=0,
-            device=self.default_device,
-        )
-
-        newton_rt_f = self._alloc_contact_f(newton_rt)
-        convert_contacts_kamino_to_newton(
-            model,
-            state,
-            kamino,
-            newton_rt,
-            clear_output=True,
-            convert_forces=True,
-            contact_f=newton_rt_f,
-        )
-
-        nc_rt = int(newton_rt.rigid_contact_count.numpy()[0])
-        self.assertEqual(nc_rt, nc_kamino)
-
-        force_rt = newton_rt_f.numpy()[:nc_rt]
-        for i in range(nc_rt):
-            np.testing.assert_allclose(
-                force_rt[i, :3].astype(np.float64),
-                expected_linear_sign * f_world,
-                atol=1e-5,
-                err_msg=f"Active-path round-trip: contact {i} linear force mismatch",
-            )
-
-    def _run_existing_roundtrip(self, builder_fn, f_world: np.ndarray):
-        """Helper: round-trip the linear force through the K->N existing path."""
+    def _run_roundtrip(self, builder_fn, f_world: np.ndarray):
+        """Helper: round-trip the linear force through N->K and K->N."""
         model, state, contacts = self._setup_newton_scene(builder_fn=builder_fn)
         nc = int(contacts.rigid_contact_count.numpy()[0])
         self.assertGreater(nc, 0)
@@ -1154,15 +977,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         self.assertGreater(nc_kamino, 0)
 
         contact_f.zero_()
-        convert_contacts_kamino_to_newton(
-            model,
-            state,
-            kamino,
-            contacts,
-            clear_output=False,
-            convert_forces=True,
-            contact_f=contact_f,
-        )
+        convert_contacts_kamino_to_newton(model, state, kamino, contacts, contact_f=contact_f)
 
         remap = kamino.remap.numpy()[:nc_kamino]
         force = contact_f.numpy()
@@ -1171,22 +986,21 @@ class TestGeometryContactConversions(NewtonTestCase):
                 force[cid_out, :3].astype(np.float64),
                 f_world,
                 atol=1e-5,
-                err_msg=f"Existing-path round-trip: cid={cid_out} linear force mismatch",
+                err_msg=f"Round-trip: cid={cid_out} linear force mismatch",
             )
             np.testing.assert_allclose(
                 force[cid_out, 3:].astype(np.float64),
                 expected_torque[cid_out],
                 atol=1e-5,
-                err_msg=f"Existing-path round-trip: cid={cid_out} torque mismatch",
+                err_msg=f"Round-trip: cid={cid_out} torque mismatch",
             )
 
     def test_04_roundtrip_force(self):
-        """Round-trip forces through both K->N paths and both N->K branches.
+        """Round-trip forces through both N->K branches.
 
-        For each ``(scene, path)`` combination, seed Newton with a constant
-        linear ``f_world`` and verify that the round-trip recovers the linear
-        force on the correct Newton body0 and the torque expected from the
-        reconstructed moment arm.
+        For each scene, seed Newton with a constant linear ``f_world`` and
+        verify that the round-trip recovers the linear force on the original
+        Newton body0 and the torque expected from the reconstructed moment arm.
 
         Scenes used:
 
@@ -1198,34 +1012,21 @@ class TestGeometryContactConversions(NewtonTestCase):
           sphere stays at ``shape1`` (Newton does not reorder non-ground
           static shapes), so N->K takes the swap branch (``bid_1 < 0``).
 
-        Active path: writes the wrench on Newton's output body0, which is
-        Kamino A. In the no-swap cases that equals Newton's original
-        body0, so ``force_rt.linear = +f_world``. In the swap case the
-        output body0 becomes the body originally identified by ``shape1``
-        (Newton's third law gives ``force_rt.linear = -f_world``).
-
-        Existing path: keeps Newton's original ``shape0``/``point0`` and
-        detects the swap via the preserved ``shape0``, so it always
-        recovers ``+f_world`` on the original body0.
+        K->N keeps Newton's original ``shape0``/``point0`` and detects the
+        swap via the preserved ``shape0``, so it always recovers ``+f_world``
+        on the original body0.
         """
         f_world = np.array([0.25, -0.4, 0.65], dtype=np.float64)
-
-        # Active path -- no-swap scenes preserve sign, swap scene flips it.
-        self._run_active_roundtrip(build_nunchaku_scene, f_world, expected_linear_sign=+1)
-        self._run_active_roundtrip(build_two_box_stack_scene, f_world, expected_linear_sign=+1)
-        self._run_active_roundtrip(build_dynamic_static_sphere_scene, f_world, expected_linear_sign=-1)
-
-        # Existing path -- always recovers +f_world on the original body0.
-        self._run_existing_roundtrip(build_nunchaku_scene, f_world)
-        self._run_existing_roundtrip(build_two_box_stack_scene, f_world)
-        self._run_existing_roundtrip(build_dynamic_static_sphere_scene, f_world)
+        self._run_roundtrip(build_nunchaku_scene, f_world)
+        self._run_roundtrip(build_two_box_stack_scene, f_world)
+        self._run_roundtrip(build_dynamic_static_sphere_scene, f_world)
 
     ###
     # Multi-world
     ###
 
     def test_05_multi_world(self):
-        """Multi-world N->K->N round-trip preserves geometry across heterogeneous worlds.
+        """Multi-world N->K->N round-trip preserves counts and forces across heterogeneous worlds.
 
         Scene layout (ground plane added first, shared across all worlds):
           - World 0: nunchaku (2 boxes + 1 sphere)
@@ -1233,9 +1034,8 @@ class TestGeometryContactConversions(NewtonTestCase):
           - World 2: single box
         Expected total: 22 contacts (9 + 9 + 4).
 
-        Also runs a force-seeding sanity check to ensure the multi-world
-        wrench round-trip preserves the linear force on the (swap-branch)
-        ground contacts.
+        Also checks that the multi-world wrench round-trip preserves the
+        linear force on the ground contacts.
         """
         f_world = np.array([0.0, 0.0, 1.25], dtype=np.float64)
 
@@ -1277,59 +1077,26 @@ class TestGeometryContactConversions(NewtonTestCase):
 
         contact_f = self._seed_constant_linear_force(contacts, f_world)
 
-        kamino_out = ContactsKamino(capacity=capacity_per_world, device=self.default_device)
+        kamino_out = ContactsKamino(capacity=capacity_per_world, device=self.default_device, remappable=True)
         convert_contacts_newton_to_kamino(model, state, contacts, kamino_out, convert_forces=True, contact_f=contact_f)
         nc_kamino = int(kamino_out.model_active_contacts.numpy()[0])
-        self.assertGreater(nc_kamino, 0)
+        self.assertEqual(nc_kamino, nc_orig)
+        np.testing.assert_array_equal(kamino_out.world_active_contacts.numpy(), [9, 9, 4])
 
-        newton_rt = Contacts(
-            rigid_contact_max=kamino_out.model_max_contacts_host,
-            soft_contact_max=0,
-            device=self.default_device,
-        )
-
-        newton_rt_f = self._alloc_contact_f(newton_rt)
-        convert_contacts_kamino_to_newton(
-            model,
-            state,
-            kamino_out,
-            newton_rt,
-            clear_output=True,
-            convert_forces=True,
-            contact_f=newton_rt_f,
-        )
-        nc_rt = int(newton_rt.rigid_contact_count.numpy()[0])
-        self.assertEqual(nc_rt, nc_kamino)
-
-        # Geometry: round-tripped body-local points map back to Kamino world.
+        # Every contact in this scene is dynamic-vs-ground, and Newton orders the ground
+        # as shape0, so K->N writes ``+f_world`` on the ground (body0 == -1, torque zero).
+        contact_f.zero_()
+        convert_contacts_kamino_to_newton(model, state, kamino_out, contacts, contact_f=contact_f)
         shape_body = model.shape_body.numpy()
-        body_q = state.body_q.numpy()
-        shape0 = newton_rt.rigid_contact_shape0.numpy()[:nc_rt]
-        shape1 = newton_rt.rigid_contact_shape1.numpy()[:nc_rt]
-        point0 = newton_rt.rigid_contact_point0.numpy()[:nc_rt]
-        point1 = newton_rt.rigid_contact_point1.numpy()[:nc_rt]
-        pos_A = kamino_out.position_A.numpy()[:nc_kamino]
-        pos_B = kamino_out.position_B.numpy()[:nc_kamino]
-        for i in range(nc_rt):
-            b0 = int(shape_body[int(shape0[i])])
-            b1 = int(shape_body[int(shape1[i])])
-            p0w = _transform_point(body_q[b0], point0[i]) if b0 >= 0 else point0[i]
-            p1w = _transform_point(body_q[b1], point1[i]) if b1 >= 0 else point1[i]
-            np.testing.assert_allclose(p0w, pos_A[i], atol=1e-4)
-            np.testing.assert_allclose(p1w, pos_B[i], atol=1e-4)
-
-        # Force sanity: every contact in this scene is dynamic-vs-ground, and
-        # Newton orders the ground as shape0, so the N->K kernel hits the
-        # no-swap branch and the active K->N round-trip writes ``+f_world``
-        # on the ground (body0 == -1, torque zero).
-        force_rt = newton_rt_f.numpy()[:nc_rt]
-        for i in range(nc_rt):
+        shape0 = contacts.rigid_contact_shape0.numpy()[:nc_orig]
+        force = contact_f.numpy()[:nc_orig]
+        for i in range(nc_orig):
             self.assertEqual(int(shape_body[int(shape0[i])]), -1, f"Contact {i}: shape0 must map to ground")
             np.testing.assert_allclose(
-                force_rt[i, :3].astype(np.float64),
-                f_world,
+                force[i].astype(np.float64),
+                np.concatenate((f_world, np.zeros(3))),
                 atol=1e-5,
-                err_msg=f"Contact {i}: linear force mismatch",
+                err_msg=f"Contact {i}: wrench mismatch",
             )
 
     ###
@@ -1408,9 +1175,7 @@ class TestGeometryContactConversions(NewtonTestCase):
 
         - N->K with ``convert_forces=False`` (the default) and no
           ``contact_f`` leaves Kamino's ``reaction`` at zero.
-        - K->N active with ``convert_forces=False`` updates geometry only
-          and does not require ``contact_f``.
-        - K->N existing with ``convert_forces=False`` is a no-op.
+        - K->N without ``contact_f`` is a no-op.
         """
         model, state, contacts_no_force = self._setup_newton_scene()
         nc = int(contacts_no_force.rigid_contact_count.numpy()[0])
@@ -1432,33 +1197,8 @@ class TestGeometryContactConversions(NewtonTestCase):
             err_msg="Reactions must be zero when no contact wrenches are given",
         )
 
-        # K->N active path: geometry updates, no force write.
-        newton_out_no_force = Contacts(
-            rigid_contact_max=kamino.model_max_contacts_host,
-            soft_contact_max=0,
-            device=self.default_device,
-        )
-        convert_contacts_kamino_to_newton(
-            model,
-            state,
-            kamino,
-            newton_out_no_force,
-            clear_output=True,
-            convert_forces=False,
-        )
-        self.assertEqual(int(newton_out_no_force.rigid_contact_count.numpy()[0]), nc_kamino)
-
-        # K->N existing path with no force is a no-op (returns without launch).
-        # We pre-populate Newton's contacts (geometry only) and check that
-        # this call doesn't raise and doesn't allocate force.
-        convert_contacts_kamino_to_newton(
-            model,
-            state,
-            kamino,
-            newton_out_no_force,
-            clear_output=False,
-            convert_forces=False,
-        )
+        # K->N without wrenches is a no-op and does not raise.
+        convert_contacts_kamino_to_newton(model, state, kamino, contacts_no_force)
 
     ###
     # Edge cases
@@ -1474,8 +1214,7 @@ class TestGeometryContactConversions(NewtonTestCase):
           contact count, the active count saturates at the capacity (no
           out-of-bounds writes), and the atomic-add bookkeeping keeps the
           model count consistent with the capacity.
-        - Missing ``remap`` array on the existing-contacts path raises a
-          clear ``ValueError`` when ``convert_forces=True``.
+        - Missing ``remap`` array raises a clear ``ValueError`` on K->N.
         - Contacts that a coupling filter disabled with negative shape
           indices are skipped.
         """
@@ -1524,7 +1263,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         for i in range(nc_small):
             self.assertGreaterEqual(int(bid_AB[i, 1]), 0)
 
-        # 3) Missing remap on the existing-contacts path raises.
+        # 3) Missing remap on K->N raises.
         kamino_no_remap = ContactsKamino(
             capacity=contacts.rigid_contact_max,
             device=self.default_device,
@@ -1543,8 +1282,6 @@ class TestGeometryContactConversions(NewtonTestCase):
                 state,
                 kamino_no_remap,
                 contacts_with_force,
-                clear_output=False,
-                convert_forces=True,
                 contact_f=contacts_with_force_f,
             )
 
@@ -1694,9 +1431,9 @@ class TestGeometryContactConversions(NewtonTestCase):
                 self.assertTrue(np.all(w <= 1e-6), f"Expected genuine contacts (w <= 0), got {w}")
 
     def test_12_culled_contacts_report_zero_force(self):
-        """Culled contacts report zero force through the K->N existing path.
+        """Culled contacts report zero force through K->N.
 
-        Regression: the existing-contacts write-back only touches surviving
+        Regression: the K->N write-back only touches surviving
         (remapped) contacts, so culled slots must be zeroed rather than left
         holding stale prior-frame force data.
         """
@@ -1736,10 +1473,8 @@ class TestGeometryContactConversions(NewtonTestCase):
         )
         self.assertEqual(int(kamino.model_active_contacts.numpy()[0]), 0, "All contacts should be culled")
 
-        # K->N existing path must not leave stale force on the culled contacts.
-        convert_contacts_kamino_to_newton(
-            model, state, kamino, contacts, clear_output=False, convert_forces=True, contact_f=contact_f
-        )
+        # K->N must not leave stale force on the culled contacts.
+        convert_contacts_kamino_to_newton(model, state, kamino, contacts, contact_f=contact_f)
 
         force_after = contact_f.numpy()[:nc]
         np.testing.assert_array_equal(

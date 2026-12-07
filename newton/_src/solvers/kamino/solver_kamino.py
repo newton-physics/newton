@@ -1493,7 +1493,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             state=state,
             contacts_in=self._contacts_kamino,
             contacts_out=contacts,
-            convert_forces=True,
             contact_f=contact_f,
         )
 
