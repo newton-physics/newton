@@ -1,15 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fixed pool of implicit-MPM particles that follows an anchor body in each world."""
+"""Pools of implicit-MPM particles that follow anchor bodies, with or without a memory of the sand left behind."""
 
 import math
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
 
 import newton
+
+from .particle_cache_kernels import refresh_cached_properties, update_patch_center
 
 
 @wp.func
@@ -150,10 +153,42 @@ def _pin_ring_particles(
 
 
 @wp.kernel(enable_backward=False)
+def _mark_arrived_material(
+    layers: wp.array[int],
+    next_layers: wp.array[int],
+    previous_material_flags: wp.array[int],
+    previous_density: wp.array[float],
+    arrived: wp.array[int],
+):
+    """Select the slots whose sand became simulated material in the cache update that just ran."""
+    i = wp.tid()
+    # Layer 1 is the dynamic window. A slot loaded by this update was planned as empty (layer 0).
+    loaded = next_layers[i] == 0
+    was_material = (previous_material_flags[i] & 1) != 0 and previous_density[i] > 0.0
+    arrived[i] = wp.where(layers[i] == 1 and (loaded or not was_material), 1, 0)
+
+
+@wp.kernel(enable_backward=False)
 def _refresh_density(mass: wp.array[float], volume: wp.array[float], density: wp.array[float]):
     """Update particle densities [kg/m^3] from masses [kg] and fixed reference volumes [m^3]."""
     i = wp.tid()
     density[i] = mass[i] / volume[i]
+
+
+@wp.kernel(enable_backward=False)
+def _set_world_dynamic_mass(
+    particle_world: wp.array[int],
+    selected: wp.array[wp.bool],
+    density: wp.array[float],
+    radius: wp.array[float],
+    dynamic_mass: wp.array[float],
+):
+    """Store the mass [kg] restored to dynamic particles of the selected worlds."""
+    i = wp.tid()
+    world = particle_world[i]
+    if selected[world]:
+        r = radius[i]
+        dynamic_mass[i] = density[world] * (8.0 * r * r * r)
 
 
 class ParticleStreaming:
@@ -190,9 +225,15 @@ class ParticleStreaming:
         surface_mesh: wp.Mesh,
         world_origins,
         spawn_heights,
+        model=None,
     ):
         self.solver = solver
-        model = self.model = solver.model
+        # In a coupled solver the pool writes the parent model and reads the anchors from the parent state,
+        # while the material history stays in the MPM entry's state.
+        self._material_state = None if model is None else state
+        model = self.model = solver.model if model is None else model
+        if solver.model.particle_count != model.particle_count:
+            raise ValueError("Particle streaming requires the MPM solver to own all particles in original order.")
         device = model.device
         world_count = model.world_count
         self.window_size = tuple(float(v) for v in size)
@@ -310,7 +351,8 @@ class ParticleStreaming:
         )
         self.mass_change_count.zero_()
         self.recycle_count.zero_()
-        material = state.mpm
+        material_state = state if self._material_state is None else self._material_state
+        material = material_state.mpm
         wp.launch(
             _recycle_particles,
             dim=model.particle_count,
@@ -350,7 +392,8 @@ class ParticleStreaming:
         wp.capture_if(self.mass_change_count, self._refresh_particle_mass)
         if self.solver._particle_activity is not None:
             wp.capture_if(
-                self.recycle_count, lambda: self.solver._particle_activity.reset_particles(state, self.recycled)
+                self.recycle_count,
+                lambda: self.solver._particle_activity.reset_particles(material_state, self.recycled),
             )
 
     def post_step(self, state: newton.State) -> None:
@@ -380,6 +423,23 @@ class ParticleStreaming:
                 device=self.model.device,
             )
 
+    def set_dynamic_particle_density(self, density: wp.array[float], world_mask: wp.array[wp.bool]) -> None:
+        """Update the mass restored to dynamic particles after a material density change.
+
+        This does not change which particles are dynamic and does not write solver material parameters.
+
+        Args:
+            density: Nominal material density [kg/m^3] per world.
+            world_mask: Boolean mask selecting the worlds whose stored masses are updated.
+        """
+        wp.launch(
+            _set_world_dynamic_mass,
+            dim=self.model.particle_count,
+            inputs=[self.particle_world, world_mask, density, self.model.particle_radius],
+            outputs=[self.dynamic_mass],
+            device=self.model.device,
+        )
+
     def check_status(self) -> None:
         """Raise if a recycled particle missed the surface mesh since the last check. Reads from the device."""
         if self.surface_miss_count.numpy()[0]:
@@ -394,12 +454,16 @@ class ParticleStreaming:
 
     def _refresh_particle_mass(self) -> None:
         """Synchronize changed masses and invalidate warm starts inside the GPU branch."""
+        solver_model = self.solver.model
+        for name in ("particle_mass", "particle_inv_mass"):
+            if getattr(solver_model, name) is not getattr(self.model, name):
+                wp.copy(getattr(solver_model, name), getattr(self.model, name))
         # Radius, volume, collider membership and constitutive parameters are unchanged.
         derived = self.solver._mpm_model
         wp.launch(
             _refresh_density,
             dim=self.model.particle_count,
-            inputs=[self.model.particle_mass, derived.particle_volume],
+            inputs=[solver_model.particle_mass, derived.particle_volume],
             outputs=[derived.particle_density],
             device=self.model.device,
         )
@@ -408,10 +472,289 @@ class ParticleStreaming:
             wp.launch(
                 _refresh_density,
                 dim=self.model.particle_count,
-                inputs=[self.model.particle_mass, derived.particle_volume],
+                inputs=[solver_model.particle_mass, derived.particle_volume],
                 outputs=[activity.base_density],
                 device=self.model.device,
             )
         # A full solver reset also clears sparse-grid error status and is forbidden during capture.
         # Recycling only invalidates warm starts and collider history.
         self.solver._clear_reset_warmstarts(None, (None, None))
+        if self._material_state is not None:
+            self.solver._last_step_data.save_collider_current_position(
+                self._material_state.body_q,
+                body_world=solver_model.body_world,
+                world_count=solver_model.world_count,
+            )
+
+
+class CachedParticleStreaming:
+    """Pool of particles that follows anchor bodies and remembers the sand it leaves behind.
+
+    The ground is divided into square tiles of ``tile_size``. Each anchor loads the tiles of its pool
+    footprint: the dynamic window plus a kinematic ring of width ``margin``. When a pool moves, the
+    tiles it leaves are saved to a per-world record store and their simulation slots are freed. Tiles
+    it enters are restored from that store, or generated from a tile template settled once at
+    construction if they were never visited. Spare simulation slots hold no sand until a tile needs them.
+    A world that holds no particles has no pool.
+    With particle sleeping enabled, sand entering the dynamic window arrives at rest and may sleep at once;
+    sand that stays keeps its sleep history.
+
+    Create with :meth:`SolverImplicitMPM.set_particle_streaming`. Call :meth:`update` before each step
+    with the state holding the anchor poses and particle kinematics, and :meth:`post_step` after it.
+    Both only launch kernels, so they can be recorded in a CUDA graph.
+
+    .. experimental::
+
+        Runtime-only pool management. The interface may change.
+    """
+
+    def __init__(
+        self,
+        solver,
+        state,
+        *,
+        body_indices,
+        size: Sequence[float],
+        margin: float,
+        tile_size: float,
+        depth: float,
+        surface_mesh: wp.Mesh,
+        world_origins,
+        tile_template,
+        tile_radius: float,
+        max_cached_particles: int,
+        max_visited_tiles: int,
+        settle_time: float,
+        settle_speed: float,
+        settle_dt: float,
+        world_bounds=None,
+        model=None,
+    ):
+        from .particle_cache import GpuParticleStateCache  # noqa: PLC0415
+
+        self.solver = solver
+        # In a coupled solver ``model`` is the parent model; the material history stays in the MPM entry's state.
+        self._material_state = None if model is None else state
+        model = self.model = solver.model if model is None else model
+        if solver.model.particle_count != model.particle_count:
+            raise ValueError("Particle streaming requires the MPM solver to own all particles in original order.")
+        device = model.device
+        world_count = model.world_count
+        self.window_size = tuple(float(v) for v in size)
+        self.margin = float(margin)
+        self.tile_size = float(tile_size)
+        if len(self.window_size) != 2 or min(self.window_size) <= 0.0 or self.margin <= 0.0 or self.tile_size <= 0.0:
+            raise ValueError("Streaming window size, margin and tile size must be positive.")
+        if self.tile_size > self.margin:
+            raise ValueError("Streaming tile size must not exceed the margin.")
+        self.pool_size = tuple(v + 2.0 * self.margin for v in self.window_size)
+
+        indices = np.asarray(body_indices, dtype=np.int32)
+        if indices.ndim == 1:
+            indices = indices[:, None]
+        if indices.ndim != 2 or indices.shape[0] != world_count or np.any(indices[:, 0] < 0):
+            raise ValueError("Particle streaming needs at least one anchor body index per world.")
+        self.body_counts = (indices >= 0).sum(axis=1).astype(np.int32)
+        self.bodies = wp.array(indices, dtype=int, device=device)
+
+        particle_world = model.particle_world.numpy()
+        if (
+            len(particle_world) == 0
+            or (world_count > 1 and np.any(particle_world < 0))
+            or np.any(particle_world >= world_count)
+        ):
+            raise ValueError("Streamed particles must belong to valid worlds.")
+        # A single standalone world can use the builder's unscoped world ID.
+        self.particle_world = (
+            model.particle_world
+            if np.all(particle_world >= 0)
+            else wp.zeros(len(particle_world), dtype=int, device=device)
+        )
+        particle_world = np.maximum(particle_world, 0)
+        # A world without particles has no pool: its anchors load no tiles.
+        self.body_counts[np.bincount(particle_world, minlength=world_count) == 0] = 0
+        origins = np.asarray(world_origins, dtype=np.float32)
+        if origins.shape != (world_count, 3):
+            raise ValueError("World origins must provide one entry per world.")
+        # The center-update kernel uses these origins to quantize pool movement.
+        self.origins = wp.array(origins, dtype=wp.vec3, device=device)
+        self.patch_centers = wp.array(
+            np.repeat(origins[:, None, :2], indices.shape[1], axis=1), dtype=wp.vec2, device=device
+        )
+        self.particle_reset_positions = wp.clone(model.particle_q)
+        self.particle_is_dynamic = wp.ones(model.particle_count, dtype=int, device=device)
+        self.particle_dynamic_mass = wp.clone(model.particle_mass)
+        if np.any(self.particle_dynamic_mass.numpy() <= 0.0):
+            raise ValueError("Initial particle masses must be positive; streaming assigns zero mass to the ring.")
+        self.initial_particle_plastic_volume_ratio = wp.clone(state.mpm.particle_Jp)
+        self.env_reset_requested = wp.ones(world_count, dtype=int, device=device)
+        self.terrain_query_miss_count = wp.zeros(1, dtype=int, device=device)
+        self._arrived = wp.zeros(model.particle_count, dtype=int, device=device)
+
+        points = surface_mesh.points.numpy()
+        bounds = np.stack((points.min(axis=0), points.max(axis=0)))
+        self.background_mesh = SimpleNamespace(
+            mesh=surface_mesh,
+            bounds=bounds,
+            height_query_start_z=float(bounds[1, 2] + 1.0),
+            height_query_max_distance=float(bounds[1, 2] - bounds[0, 2] + 2.0),
+        )
+        self.terrain = SimpleNamespace(
+            total_patch_size=self.pool_size,
+            simulated_terrain_size=self.window_size,
+            particle_depth=float(depth),
+            voxel_size=float(solver.voxel_size),
+            particle_cache=SimpleNamespace(
+                tile_size=self.tile_size,
+                max_cached_particles_per_env=int(max_cached_particles),
+                max_visited_tiles_per_env=int(max_visited_tiles),
+                settle_time_s=float(settle_time),
+                settle_speed=float(settle_speed),
+                settle_dt=float(settle_dt),
+            ),
+        )
+        # Rectangle that holds each world's pool: the whole surface mesh, or one rectangle per world when the
+        # worlds have separate grounds (``world_bounds`` as ``(world_count, 4)``: x min, y min, x max, y max [m]).
+        if world_bounds is None:
+            limits = np.tile(np.concatenate((bounds[0, :2], bounds[1, :2])), (world_count, 1))
+        else:
+            limits = np.asarray(world_bounds, dtype=np.float32)
+            if limits.shape != (world_count, 4) or np.any(limits[:, 2:] - limits[:, :2] < np.asarray(self.pool_size)):
+                raise ValueError("World bounds need one rectangle per world that is at least as large as the pool.")
+        self.bounds_center = wp.array(0.5 * (limits[:, :2] + limits[:, 2:]), dtype=wp.vec2, device=device)
+        self.bounds_size = wp.array(limits[:, 2:] - limits[:, :2], dtype=wp.vec2, device=device)
+        self.tile_template = np.asarray(tile_template, dtype=np.float32)
+        self.tile_radius = float(tile_radius)
+        self.cache = GpuParticleStateCache(self)
+
+    @property
+    def window_centers(self) -> wp.array:
+        """Snapped pool centers [m], shape ``(world_count, anchors)``."""
+        return self.patch_centers
+
+    def update(self, state: newton.State) -> None:
+        """Move the pools to their anchors and page tiles before one solver step.
+
+        Args:
+            state: State holding the anchor ``body_q`` and the particle kinematics to update.
+        """
+        wp.launch(
+            update_patch_center,
+            dim=self.bodies.shape,
+            inputs=[
+                state.body_q,
+                self.bodies,
+                self.origins,
+                self.bounds_center,
+                self.bounds_size,
+                wp.vec2(*self.pool_size),
+                self.tile_size,
+            ],
+            outputs=[self.patch_centers],
+            device=self.model.device,
+        )
+        material_state = state if self._material_state is None else self._material_state
+        # Everything stays on the device, so this is valid inside a CUDA graph.
+        self.cache.update(state, material_state)
+        wp.capture_if(self.cache.changed, lambda: self._refresh_particle_mass(material_state))
+        self.env_reset_requested.zero_()
+
+    def post_step(self, state: newton.State) -> None:
+        """Remove numerical drift of the kinematic ring after the solver advected it."""
+        wp.launch(
+            _pin_ring_particles,
+            dim=self.model.particle_count,
+            inputs=[self.particle_is_dynamic, self.particle_reset_positions, state.particle_q, state.particle_qd],
+            device=self.model.device,
+        )
+
+    def reset(self, world_mask: wp.array[wp.bool] | None = None) -> None:
+        """Request reinitialization of the selected worlds' pools and history at the next :meth:`update`.
+
+        Args:
+            world_mask: Boolean mask of length ``world_count + 1``. The last entry
+                selects global entities and is ignored by the pool. None selects all worlds.
+        """
+        world_mask = self.solver._normalize_reset_world_mask(world_mask)
+        if world_mask is None:
+            self.env_reset_requested.fill_(1)
+        else:
+            wp.launch(
+                _mark_resets,
+                dim=self.model.world_count,
+                inputs=[world_mask, self.env_reset_requested],
+                device=self.model.device,
+            )
+
+    def set_dynamic_particle_density(self, density: wp.array, world_mask: wp.array) -> None:
+        """Update the mass given to newly generated dynamic particles after a material density change.
+
+        Args:
+            density: Nominal material density [kg/m^3] per world.
+            world_mask: Boolean mask selecting the worlds whose stored masses are updated.
+        """
+        wp.launch(
+            _set_world_dynamic_mass,
+            dim=self.model.particle_count,
+            inputs=[self.particle_world, world_mask, density, self.model.particle_radius],
+            outputs=[self.particle_dynamic_mass],
+            device=self.model.device,
+        )
+
+    def check_status(self) -> None:
+        """Raise if a generated particle missed the surface or a capacity was exceeded. Reads from the device."""
+        if self.terrain_query_miss_count.numpy()[0]:
+            self.terrain_query_miss_count.zero_()
+            raise ValueError("Generated particles left the streaming surface mesh.")
+        self.cache.check_errors()
+
+    def _restore_mass(self) -> None:
+        """Leave the slots as last paged when streaming is disabled; spare slots hold no material to restore."""
+
+    def _refresh_particle_mass(self, material_state) -> None:
+        """Synchronize paged particle properties and invalidate solver warm starts inside the GPU branch."""
+        solver_model = self.solver.model
+        for name in ("particle_mass", "particle_inv_mass", "particle_radius", "particle_flags"):
+            if getattr(solver_model, name) is not getattr(self.model, name):
+                wp.copy(getattr(solver_model, name), getattr(self.model, name))
+        # The pool holds only ordinary material particles, with no particle-backed colliders.
+        derived = self.solver._mpm_model
+        wp.launch(
+            refresh_cached_properties,
+            dim=self.model.particle_count,
+            inputs=[self.model.particle_mass, self.model.particle_radius, self.model.particle_flags],
+            outputs=[
+                derived.particle_volume,
+                derived.particle_density,
+                derived.material_particle_volume,
+                derived.particle_flags,
+                derived.material_particle_flags,
+            ],
+            device=self.model.device,
+        )
+        activity = self.solver._particle_activity
+        if activity is not None:
+            # Sand entering the dynamic window is restored or template-settled, so it arrives at rest and may
+            # sleep at once. Sand that stayed keeps its sleep history.
+            wp.launch(
+                _mark_arrived_material,
+                dim=self.model.particle_count,
+                inputs=[
+                    self.cache.layers,
+                    self.cache.next_layers,
+                    activity.base_material_flags,
+                    activity.base_density,
+                ],
+                outputs=[self._arrived],
+                device=self.model.device,
+            )
+            activity.refresh_material(derived)
+            activity.settle_particles(material_state, self._arrived)
+        # A full solver reset also clears sparse-grid error status and is forbidden during capture.
+        # Paging only invalidates warm starts and collider history.
+        self.solver._clear_reset_warmstarts(None, (None, None))
+        self.solver._last_step_data.save_collider_current_position(
+            material_state.body_q,
+            body_world=solver_model.body_world,
+            world_count=solver_model.world_count,
+        )

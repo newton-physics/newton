@@ -712,6 +712,28 @@ def _reset_particle_history(
     activity[i] = wp.where((base_flags[i] & newton.ParticleFlags.ACTIVE) != 0, 2, 0)
 
 
+@wp.kernel(enable_backward=False)
+def _settle_particle_history(
+    selected: wp.array[int],
+    sleep_time: float,
+    base_flags: wp.array[int],
+    stress: wp.array[wp.mat33],
+    quiet_time: wp.array[float],
+    previous_stress: wp.array[wp.mat33],
+    stress_filter_valid: wp.array[int],
+    stress_elapsed: wp.array[float],
+    activity: wp.array[int],
+):
+    i = wp.tid()
+    if selected[i] == 0:
+        return
+    quiet_time[i] = sleep_time
+    previous_stress[i] = stress[i]
+    stress_filter_valid[i] = wp.where(wp.isfinite(wp.ddot(stress[i], stress[i])), 1, 0)
+    stress_elapsed[i] = 0.0
+    activity[i] = wp.where((base_flags[i] & newton.ParticleFlags.ACTIVE) != 0, 2, 0)
+
+
 class ParticleActivity:
     """Own solver-local sleep masks, sparse patch requests, and quiet timers."""
 
@@ -833,6 +855,18 @@ class ParticleActivity:
         self.stress_filter_valid.zero_()
         self._patch_hash_valid.zero_()
 
+    def refresh_material(self, mpm_model):
+        """Refresh material eligibility in place without waking unrelated worlds or replacing graph inputs.
+
+        The next activity update recomputes effective flags/density before grid assembly.
+        Geometry and collider changes still use the full refresh path.
+        """
+        self.mpm_model = mpm_model
+        self.base_flags.assign(mpm_model.particle_flags)
+        self.base_material_flags.assign(mpm_model.material_particle_flags)
+        self.base_density.assign(mpm_model.particle_density)
+        self.planning_countdown.zero_()
+
     def restore(self):
         """Restore the caller's eligible transfer and material properties."""
         self.mpm_model.particle_flags.assign(self.base_flags)
@@ -884,6 +918,35 @@ class ParticleActivity:
             dim=self.model.particle_count,
             inputs=[
                 selected,
+                self.base_flags,
+                state.mpm.particle_stress,
+                self.quiet_time,
+                self.previous_stress,
+                self.stress_filter_valid,
+                self.stress_elapsed,
+                self.activity,
+            ],
+            device=self.model.device,
+        )
+        self.planning_countdown.zero_()
+
+    def settle_particles(self, state, selected):
+        """Give the selected particles the history of sand that is already at rest.
+
+        Use after particles were given a position and material state known to be settled. They get no
+        quiet grace period: the next update lets them sleep unless motion, a stress change or a
+        collider keeps their patch awake.
+
+        Args:
+            state: State holding the particles' current stress.
+            selected: Per-particle selection; nonzero entries are settled.
+        """
+        wp.launch(
+            _settle_particle_history,
+            dim=self.model.particle_count,
+            inputs=[
+                selected,
+                self.sleep_time,
                 self.base_flags,
                 state.mpm.particle_stress,
                 self.quiet_time,

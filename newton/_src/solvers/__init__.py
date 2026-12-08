@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from . import mujoco, style3d
     from .featherstone import SolverFeatherstone
     from .implicit_mpm import SolverImplicitMPM
-    from .implicit_mpm.particle_streaming import ParticleStreaming
+    from .implicit_mpm.particle_streaming import CachedParticleStreaming, ParticleStreaming
     from .kamino import SolverKamino
     from .mujoco.solver_mujoco import SolverMuJoCo
     from .semi_implicit import SolverSemiImplicit
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from .xpbd import SolverXPBD
 
 __all__ = [
+    "CachedParticleStreaming",
     "ParticleStreaming",
     "SolverBase",
     "SolverFeatherstone",
@@ -39,6 +40,7 @@ __all__ = [
 # resolved on first attribute access (PEP 562) so that importing Newton does
 # not pay the import cost of every solver backend.
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "CachedParticleStreaming": (".implicit_mpm.particle_streaming", "CachedParticleStreaming"),
     "ParticleStreaming": (".implicit_mpm.particle_streaming", "ParticleStreaming"),
     "SolverBase": (".solver", "SolverBase"),
     "SolverFeatherstone": (".featherstone", "SolverFeatherstone"),

@@ -623,6 +623,87 @@ def test_streaming_recycles_only_leaving_sites(test, device):
             fixed.set_particle_streaming(state, **pool_args)
 
 
+def test_cached_streaming_restores_left_sand(test, device):
+    """Sand that a cached pool leaves comes back with its history; newly reached ground is generated."""
+    tile, depth, radius = 0.2, 0.1, 0.025
+    lattice = np.arange(radius, tile, 2.0 * radius)
+    template = np.array([(x, y, z) for x in lattice for y in lattice for z in (-0.075, -0.025)], dtype=np.float32)
+    tiles_per_pool, spare = 16, 1.5
+    builder = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(builder)
+    body = builder.add_body(is_kinematic=True)
+    for i in range(int(spare * tiles_per_pool * len(template))):
+        builder.add_particle(
+            pos=tuple(template[i % len(template)] + (0.0, 0.0, depth)), vel=(0.0, 0.0, 0.0), mass=1.0, radius=radius
+        )
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    solver = SolverImplicitMPM(model, SolverImplicitMPM.Config(grid_type="sparse", voxel_size=0.05))
+    state = model.state()
+    surface = wp.Mesh(
+        points=wp.array(
+            [(-2.0, -2.0, depth), (2.0, -2.0, depth), (2.0, 2.0, depth), (-2.0, 2.0, depth)],
+            dtype=wp.vec3,
+            device=device,
+        ),
+        indices=wp.array([0, 1, 2, 0, 2, 3], dtype=int, device=device),
+    )
+    pool = solver.set_particle_streaming(
+        state,
+        body_indices=[[body]],
+        size=(0.4, 0.4),
+        margin=0.2,
+        tile_size=tile,
+        surface_mesh=surface,
+        world_origins=[(0.0, 0.0, 0.0)],
+        cache={
+            "depth": depth,
+            "tile_template": template,
+            "tile_radius": radius,
+            "max_cached_particles": 4 * tiles_per_pool * len(template),
+            "max_visited_tiles": 64,
+            "settle_time": 0.05,
+            "settle_speed": 1.0,
+            "settle_dt": 0.005,
+        },
+    )
+    test.assertIsInstance(pool, newton.solvers.CachedParticleStreaming)
+
+    def loaded():
+        return (model.particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)) != 0
+
+    def move(x):
+        state.body_q.assign(np.array([[x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+        pool.update(state)
+        pool.post_step(state)
+        pool.check_status()
+
+    move(0.0)
+    test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
+    # only the window carries mass; the ring is kinematic
+    test.assertEqual(int((model.particle_mass.numpy() > 0.0).sum()), 4 * len(template))
+
+    def window():
+        return model.particle_mass.numpy() > 0.0
+
+    # mark the window's sand, move so that half of it leaves the pool, and come back
+    state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
+    move(2.0 * tile)
+    marked = np.isclose(state.mpm.particle_Jp.numpy(), 0.7)
+    test.assertEqual(int((marked & loaded()).sum()), 2 * len(template))
+    test.assertFalse((marked & window()).any())
+    move(0.0)
+    marked = np.isclose(state.mpm.particle_Jp.numpy(), 0.7)
+    np.testing.assert_array_equal(marked & loaded(), window())
+    test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
+
+    # a reset forgets the history
+    pool.reset()
+    move(0.0)
+    test.assertFalse(np.isclose(state.mpm.particle_Jp.numpy()[loaded()], 0.7).any())
+    test.assertEqual(int(window().sum()), 4 * len(template))
+
+
 class TestImplicitMPMActivity(unittest.TestCase):
     """Exercise graph replay through public sleeping, working-set, and reset APIs."""
 
@@ -640,6 +721,14 @@ add_function_test(
     "test_streaming_recycles_only_leaving_sites",
     test_streaming_recycles_only_leaving_sites,
     devices=["cpu", *get_selected_cuda_test_devices(mode="basic")],
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPMActivity,
+    "test_cached_streaming_restores_left_sand",
+    test_cached_streaming_restores_left_sand,
+    devices=get_selected_cuda_test_devices(mode="basic"),
     check_output=False,
 )
 

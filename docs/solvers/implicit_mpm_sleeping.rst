@@ -73,3 +73,21 @@ and a static surface mesh in world coordinates. Record the
 around the solver step. Check pool status before using the results. Pick the
 ring width and grid capacities for the expected motion and interaction
 distance, then compare forces against a full bed of the same resolution.
+
+Keeping the sand a pool leaves
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Passing ``cache`` to
+:meth:`~newton.solvers.SolverImplicitMPM.set_particle_streaming` returns a
+:class:`~newton.solvers.CachedParticleStreaming` pool. The ground is divided
+into tiles of ``tile_size``. Tiles that leave the pool are saved to a
+per-world store on the device, and are restored when a pool returns, so
+tracks persist. Tiles that were never visited are generated from one tile
+template that is settled once at configuration. The model must hold spare
+particle slots beyond one pool, since saved and restored tiles differ in
+their particle counts. Several anchors per world share the slots and the
+store. Capacity overruns are reported by the pool's ``check_status()``.
+
+In a coupled solver, pass the parent model as ``model`` and the MPM entry's
+state as ``state``, and call the pool's ``update`` with the parent state that
+holds the anchor poses.
