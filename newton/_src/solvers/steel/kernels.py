@@ -594,9 +594,6 @@ def mul_com_spatial_inertia(mass: float, com: wp.vec3, inertia_origin: wp.mat33,
     )
 
 
-# compute transform across a joint
-
-
 # computes joint space forces/torques in tau
 @wp.func
 def jcalc_tau(
