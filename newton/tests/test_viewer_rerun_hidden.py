@@ -4,7 +4,7 @@
 import inspect
 import unittest
 import warnings
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 import warp as wp
@@ -348,12 +348,14 @@ class TestViewerRerunHidden(unittest.TestCase):
         self.mock_rr.Clear.assert_called_once_with(recursive=False)
         self.mock_rr.log.assert_called_once_with("/layers/solverA/my_instance", self.mock_rr.Clear.return_value)
 
-    def test_remove_layer_clears_rerun_layer_subtree(self):
-        """Removing a layer should clear its entity subtree from the Rerun stream."""
+    def test_remove_layer_clears_rerun_layer_entities(self):
+        """Removing a layer should clear each of its entities from the Rerun stream."""
         viewer = self._create_viewer()
         viewer.activate("solverA")
         viewer._meshes["/layers/solverA/my_mesh"] = Mock()
         viewer._instances["/layers/solverA/my_instance"] = Mock()
+        with patch("newton._src.viewer.viewer_rerun.rr", self.mock_rr):
+            viewer.log_points("my_points", np.zeros((2, 3), dtype=np.float32))
         viewer.activate("solverB")
         viewer._meshes["/layers/solverB/my_mesh"] = Mock()
 
@@ -363,10 +365,14 @@ class TestViewerRerunHidden(unittest.TestCase):
 
             viewer.remove_layer("solverA")
 
-        self.mock_rr.Clear.assert_called_once_with(recursive=True)
-        self.mock_rr.log.assert_called_once_with("/layers/solverA", self.mock_rr.Clear.return_value)
+        self.assertEqual(self.mock_rr.Clear.call_args_list, [call(recursive=False)] * 3)
+        self.assertEqual(
+            [log_call.args[0] for log_call in self.mock_rr.log.call_args_list],
+            ["/layers/solverA/my_instance", "/layers/solverA/my_mesh", "/layers/solverA/my_points"],
+        )
         self.assertNotIn("/layers/solverA/my_mesh", viewer._meshes)
         self.assertNotIn("/layers/solverA/my_instance", viewer._instances)
+        self.assertNotIn("/layers/solverA/my_points", viewer._entity_paths)
         self.assertIn("/layers/solverB/my_mesh", viewer._meshes)
 
     def test_log_instances_hidden_noop_when_not_created(self):

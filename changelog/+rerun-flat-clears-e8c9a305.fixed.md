@@ -1,0 +1,1 @@
+Clear each `ViewerRerun` entity with a flat clear in `clear_model()` and `remove_layer()`, avoiding the `DeprecationWarning` that Rerun 0.45 emits for recursive clears. `clear_model()` on the default layer now also clears logged lines, points, and arrays.

@@ -176,6 +176,9 @@ class ViewerRerun(ViewerBase):
         # Store scalar data for logging
         self._scalars = {}
 
+        # Entity paths of logged lines, points, and arrays, so clear_model() can clear them
+        self._entity_paths = set()
+
         # Initialize rerun using a blueprint that only shows the 3D view and a collapsed time panel
         blueprint = self._get_blueprint()
         rr.init(self.app_id, recording_id=self.rec_id, default_blueprint=blueprint)
@@ -222,22 +225,20 @@ class ViewerRerun(ViewerBase):
 
     @override
     def clear_model(self):
-        """Clear the active layer's local caches and Rerun entity subtree."""
+        """Clear the active layer's local caches and Rerun entities."""
         owns = self._is_layer_owned_path
 
         if getattr(self, "_rerun_initialized", False):
-            prefix = self.layer.name_prefix
-            if prefix:
-                rr.log(prefix, rr.Clear(recursive=True))
-            else:
-                names = (
-                    set(getattr(self, "_meshes", {}))
-                    | set(getattr(self, "_instances", {}))
-                    | set(getattr(self, "_scalars", {}))
-                )
-                for name in names:
-                    if owns(name):
-                        rr.log(name, rr.Clear(recursive=True))
+            # Rerun 0.45 deprecates recursive clears, so clear each owned entity.
+            names = (
+                set(getattr(self, "_meshes", {}))
+                | set(getattr(self, "_instances", {}))
+                | set(getattr(self, "_scalars", {}))
+                | getattr(self, "_entity_paths", set())
+            )
+            for name in sorted(names):
+                if owns(name):
+                    rr.log(name, rr.Clear(recursive=False))
 
         if hasattr(self, "_meshes"):
             self._meshes = {name: value for name, value in self._meshes.items() if not owns(name)}
@@ -245,6 +246,8 @@ class ViewerRerun(ViewerBase):
             self._instances = {name: value for name, value in self._instances.items() if not owns(name)}
         if hasattr(self, "_scalars"):
             self._scalars = {name: value for name, value in self._scalars.items() if not owns(name)}
+        if hasattr(self, "_entity_paths"):
+            self._entity_paths = {name for name in self._entity_paths if not owns(name)}
 
         super().clear_model()
 
@@ -700,6 +703,7 @@ class ViewerRerun(ViewerBase):
             rr_kwargs["radii"] = width
 
         # Log to rerun
+        self._entity_paths.add(name)
         rr.log(name, rr.LineStrips3D(line_strips, **rr_kwargs), static=not self.keep_historical_data)
 
     @override
@@ -716,6 +720,7 @@ class ViewerRerun(ViewerBase):
         if array is None:
             return
         array_np = to_numpy(array)
+        self._entity_paths.add(name)
         rr.log(name, rr.Scalars(array_np), static=not self.keep_historical_data)
 
     @override
@@ -849,6 +854,7 @@ class ViewerRerun(ViewerBase):
             colors_val = np.full((n_points, 3), 1.0)
 
         # Log as points to rerun
+        self._entity_paths.add(name)
         rr.log(
             name,
             rr.Points3D(
