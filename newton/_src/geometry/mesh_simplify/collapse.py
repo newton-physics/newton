@@ -16,10 +16,16 @@ Every candidate collapse is validated before it is executed:
   attached to current faces; every leaf is covered by one new face, which by convexity bounds the
   distance on all of it, and for bounding meshes lies behind (outer) or in front of (inner) it; a
   leaf that straddles a crease of the new fan is split there into two leaves;
-* self-intersection: new faces may not intersect other faces (hashed grid of the current faces).
+* self-intersection: new faces may not intersect other faces (hashed grid of the current faces);
+* bounding meshes: the new vertex lies in front of (outer) or behind (inner) the planes of all faces
+  around the collapsed edge (Gaschler et al., Eq. 1). The removed and the added faces then bound a
+  union of tetrahedra on that side of the old surface, so the winding number of every point can
+  only grow (outer) or shrink (inner): the enclosed volume contains (is contained in) the input's.
+  Zero-thickness parts of the input, such as fins, enclose no volume and are kept within
+  ``max_distance`` only. The side checks of the distance proofs above add a local safety margin.
 
 Below pieces of max_distance / 8 the distance must hold by the Lipschitz bound alone, or the
-collapse is rejected; only the side of bounding meshes is then checked at corners, and the leaf is
+collapse is rejected; the side of bounding meshes is then checked at corners, and the leaf is
 attached to every face nearest to one of its corners. When the leaf pool reaches its cap, the leaves
 are rebuilt from the original triangles against the current mesh. New vertices are
 rounded to the float32 output before they are checked, and unmoved vertices are returned bit-exact.
@@ -1405,7 +1411,8 @@ def remesh_simplify(
         vertices: Vertex positions, shape (N, 3).
         faces: Triangle vertex indices, shape (M, 3) or (3*M,).
         max_distance: Maximum distance between the simplified and the original surface.
-        bound: ``"none"``, ``"outer"`` (result encloses the input), or ``"inner"`` (result is enclosed).
+        bound: ``"none"``, ``"outer"`` (the volume enclosed by the result contains the input's), or
+            ``"inner"`` (it is contained in the input's).
 
     Returns:
         (vertices, faces) as float32 (N', 3) and int32 (M', 3) arrays.

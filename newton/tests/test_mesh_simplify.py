@@ -93,6 +93,20 @@ def _is_closed_manifold(faces):
     return len(directed) == len(e) and all((b, a) in directed for a, b in directed)
 
 
+def _winding(pts, vertices, faces):
+    """Generalized winding numbers of pts with respect to a triangle mesh (van Oosterom-Strackee)."""
+    tri = np.asarray(vertices, dtype=np.float64)[faces]
+    out = np.empty(len(pts))
+    for i, p in enumerate(pts):
+        a, b, c = (tri[:, k] - p for k in range(3))
+        la, lb, lc = (np.linalg.norm(x, axis=1) for x in (a, b, c))
+        num = np.einsum("ij,ij->i", a, np.cross(b, c))
+        den = la * lb * lc + np.einsum("ij,ij->i", a, b) * lc + np.einsum("ij,ij->i", b, c) * la
+        den += np.einsum("ij,ij->i", c, a) * lb
+        out[i] = np.arctan2(num, den).sum() / (2.0 * np.pi)
+    return out
+
+
 def _euler(vertices, faces):
     e = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
     return len(np.unique(faces)) - len(np.unique(e, axis=0)) + len(faces)
@@ -485,6 +499,35 @@ class TestMeshSimplify(unittest.TestCase):
         v1, f1 = remesh(v, f, method="simplify", max_distance=0.02, bound="inner")
         dist, sign = _closest(_surface_samples(v1, f1), v, f)
         self.assertTrue(np.all((sign < 0) | (dist < tol)), "inner bounding mesh must lie inside the input")
+
+    def test_bounding_volume(self):
+        # a bumpy torus with valleys deeper than max_distance: the outer mesh must bridge them and the
+        # inner mesh cut the ridges. Exact winding numbers just inside (outside) the input surface
+        # must stay inside (outside) the result.
+        v, f = _torus(nu=96, nv=32)
+        u = np.arctan2(v[:, 1], v[:, 0])
+        ring = np.c_[np.cos(u), np.sin(u), np.zeros(len(v))]
+        tube = v - ring
+        bump = 0.04 * np.cos(8 * u) * np.cos(5 * np.arctan2(v[:, 2], np.einsum("ij,ij->i", tube, ring)))
+        v = v + bump[:, None] * tube / np.linalg.norm(tube, axis=1, keepdims=True)
+        rng = np.random.default_rng(3)
+        t = rng.integers(0, len(f), 1500)
+        w = rng.dirichlet(np.ones(3), 1500)
+        tri = v[f[t]]
+        pts = np.einsum("kc,kcd->kd", w, tri)
+        nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+        inside, outside = pts - 1.0e-4 * nrm, pts + 1.0e-4 * nrm
+        self.assertTrue(np.all(_winding(inside, v, f) > 0.5) and np.all(_winding(outside, v, f) < 0.5))
+        eps = 0.02
+        v1, f1 = remesh(v, f, method="simplify", max_distance=eps, bound="outer")
+        self.assertLess(len(f1), len(f) // 4)
+        self.assertTrue(np.all(_winding(inside, v1, f1) > 0.5), "outer mesh must enclose the input volume")
+        self.check_distance(v, f, v1, f1, eps)
+        v1, f1 = remesh(v, f, method="simplify", max_distance=eps, bound="inner")
+        self.assertLess(len(f1), len(f) // 4)
+        self.assertTrue(np.all(_winding(outside, v1, f1) < 0.5), "inner mesh must lie inside the input volume")
+        self.check_distance(v, f, v1, f1, eps)
 
     def test_flat_cube_collapses_to_corners(self):
         v, f = _cube()

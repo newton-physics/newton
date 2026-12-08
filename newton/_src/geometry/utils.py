@@ -1007,8 +1007,9 @@ def remesh_mesh(
             sampled: collapses that cannot be proved within it are rejected. Watertight,
             self-intersection-free input stays watertight, of the same genus, and free of self-intersections; boundary and
             non-manifold vertices are kept. Pass ``bound="outer"`` (or ``"inner"``) for a result
-            that encloses (or is enclosed by) the input, for example for conservative collision
-            geometry. Both require outward-facing triangles.
+            whose enclosed volume contains (or is contained in) the input's, for example for
+            conservative collision geometry. Both require closed input with outward-facing
+            triangles; zero-thickness parts such as fins are only kept within ``max_distance``.
         recompute_inertia: If True, recompute the mass, center of mass,
             and inertia tensor of the mesh after remeshing. Defaults to False.
         inplace: If True, modify the mesh in place. If False,
