@@ -21,6 +21,7 @@ from .kernels import (
     apply_body_deltas,
     apply_joint_forces,
     apply_particle_deltas,
+    apply_particle_deltas_and_reset,
     apply_particle_shape_restitution,
     bending_constraint,
     convert_contact_impulse_to_force,
@@ -250,6 +251,14 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         self._init_kinematic_state()
         self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
+        # Particle constraint deltas of the non-differentiable path. All zero between iterations and
+        # between steps, because the kernel that applies the deltas also clears them.
+        self._particle_deltas = (
+            wp.zeros(model.particle_count, dtype=wp.vec3, device=model.device) if model.particle_count else None
+        )
+        # True while an iteration has accumulated deltas that are not applied yet. It stays set only if a
+        # step is interrupted there by an exception, in which case the next step clears the buffer.
+        self._particle_deltas_pending = False
 
         # helper variables to track constraint resolution vars
         self._particle_delta_counter = 0
@@ -373,6 +382,24 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             new_particle_q = wp.empty_like(state_out.particle_q)
             new_particle_qd = wp.empty_like(state_out.particle_qd)
             self._particle_delta_counter += 1
+
+            wp.launch(
+                kernel=apply_particle_deltas,
+                dim=model.particle_count,
+                inputs=[
+                    self.particle_q_init,
+                    particle_q,
+                    model.particle_flags,
+                    particle_deltas,
+                    dt,
+                    model.particle_max_velocity,
+                ],
+                outputs=[new_particle_q, new_particle_qd],
+                device=model.device,
+            )
+
+            state_out.particle_q = new_particle_q
+            state_out.particle_qd = new_particle_qd
         else:
             if self._particle_delta_counter == 0:
                 particle_q = state_out.particle_q
@@ -384,24 +411,20 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 new_particle_qd = state_out.particle_qd
             self._particle_delta_counter = 1 - self._particle_delta_counter
 
-        wp.launch(
-            kernel=apply_particle_deltas,
-            dim=model.particle_count,
-            inputs=[
-                self.particle_q_init,
-                particle_q,
-                model.particle_flags,
-                particle_deltas,
-                dt,
-                model.particle_max_velocity,
-            ],
-            outputs=[new_particle_q, new_particle_qd],
-            device=model.device,
-        )
-
-        if state_in.requires_grad:
-            state_out.particle_q = new_particle_q
-            state_out.particle_qd = new_particle_qd
+            # Also clears the deltas, so that the next iteration accumulates into zeros.
+            wp.launch(
+                kernel=apply_particle_deltas_and_reset,
+                dim=model.particle_count,
+                inputs=[
+                    self.particle_q_init,
+                    particle_q,
+                    model.particle_flags,
+                    dt,
+                    model.particle_max_velocity,
+                ],
+                outputs=[particle_deltas, new_particle_q, new_particle_qd],
+                device=model.device,
+            )
 
         return new_particle_q, new_particle_qd
 
@@ -625,7 +648,15 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 particle_qd = state_out.particle_qd
 
                 self.particle_q_init = wp.clone(state_in.particle_q)
-                particle_deltas = wp.empty_like(state_out.particle_qd)
+                if requires_grad:
+                    particle_deltas = wp.empty_like(state_out.particle_qd)
+                else:
+                    # Already zero (see __init__): no allocation per step, no zero-fill per iteration.
+                    particle_deltas = self._particle_deltas
+                    if self._particle_deltas_pending:
+                        # A previous step was interrupted between a constraint kernel and the apply.
+                        particle_deltas.zero_()
+                        self._particle_deltas_pending = False
 
                 self.integrate_particles(model, state_in, state_out, dt, control=control)
                 particle_inv_mass = self._particle_inv_mass_effective(requires_grad)
@@ -719,10 +750,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             body_deltas.zero_()
 
                     if model.particle_count:
-                        if requires_grad and i > 0:
-                            particle_deltas = wp.zeros_like(particle_deltas)
+                        if requires_grad:
+                            if i > 0:
+                                particle_deltas = wp.zeros_like(particle_deltas)
+                            else:
+                                particle_deltas.zero_()
                         else:
-                            particle_deltas.zero_()
+                            self._particle_deltas_pending = True
 
                         # particle-rigid body contacts (besides ground plane)
                         if model.shape_count and contacts is not None:
@@ -860,6 +894,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         particle_q, particle_qd = self._apply_particle_deltas(
                             model, state_in, state_out, particle_deltas, dt
                         )
+                        self._particle_deltas_pending = False
 
                     # handle rigid bodies
                     # ----------------------------
