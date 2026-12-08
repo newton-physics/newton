@@ -24,7 +24,7 @@ from ...core.size import SizeKamino
 from ...dynamics.dual import DualProblem
 from ...geometry.contacts import ContactsKamino
 from ...kinematics.limits import LimitsKamino
-from ...linalg import IterativeSolver, RedundantRowShift
+from ...linalg import DirectSolver, IterativeSolver, RedundantRowShift
 from ...utils.tile import get_block_dim, get_tile_size
 from ..common import check_uniform_redundancy_config, has_kinematic_loops
 from .kernels import (
@@ -304,6 +304,9 @@ class PADMMSolver:
                 )
                 for c in self._config
             ]
+
+        # Direct solvers on the dense Delassus matrix can skip the worlds that converged
+        self._skip_converged_solves = not problem.sparse and isinstance(problem.delassus.solver, DirectSolver)
 
         # Cache high-level solver options shared across all worlds
         self._warmstart = warmstart
@@ -634,11 +637,13 @@ class PADMMSolver:
             kernel=self._initialize_solver_kernel,
             dim=self._size.num_worlds,
             inputs=[
+                self._problem.data.dim,
                 self._data.config,
                 self._data.status,
                 self._data.penalty,
                 self._data.state.sigma,
                 self._data.state.a_p,
+                self._data.state.active_dim,
                 self._data.linear_solver_atol,
             ],
             device=self.device,
@@ -1236,7 +1241,11 @@ class PADMMSolver:
         # TODO: We should do this in-place
         # wp.copy(self._data.state.x, self._data.state.v)
         # problem._delassus.solve_inplace(x=self._data.state.x)
-        problem._delassus.solve(v=self._data.state.v, x=self._data.state.x)
+        # A stopped world keeps its iterates, so a direct solver skips it
+        if self._skip_converged_solves:
+            problem._delassus.solve(v=self._data.state.v, x=self._data.state.x, active_dim=self._data.state.active_dim)
+        else:
+            problem._delassus.solve(v=self._data.state.v, x=self._data.state.x)
 
     def _update_projection_argument(self, problem: DualProblem, z: wp.array[wp.float32]):
         """
@@ -1258,6 +1267,7 @@ class PADMMSolver:
                 # Inputs:
                 problem.data.dim,
                 problem.data.vio,
+                self._data.config,
                 self._data.penalty,
                 self._data.status,
                 self._data.state.rho_scale,
@@ -1298,6 +1308,7 @@ class PADMMSolver:
                 problem.data.mu,
                 problem.data.bound_lower,
                 problem.data.bound_upper,
+                self._data.config,
                 self._data.status,
                 # Outputs:
                 self._data.state.y,
@@ -1399,6 +1410,7 @@ class PADMMSolver:
                 self._data.state.z,
                 self._data.state.Dx_p,
                 self._data.state.done,
+                self._data.state.active_dim,
                 self._data.state.a,
                 self._data.state.a_factor,
                 self._data.status,
@@ -1440,6 +1452,7 @@ class PADMMSolver:
                 self._data.residuals.r_dual,
                 # Outputs:
                 self._data.state.done,
+                self._data.state.active_dim,
                 self._data.status,
                 self._data.penalty,
                 self._data.linear_solver_atol,
