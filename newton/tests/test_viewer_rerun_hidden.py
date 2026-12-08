@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import inspect
+import os
+import tempfile
 import unittest
 import warnings
 from unittest.mock import Mock, call, patch
@@ -10,6 +13,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton.tests.unittest_utils import requires
 
 # ruff: noqa: PLC0415
 
@@ -375,29 +379,67 @@ class TestViewerRerunHidden(unittest.TestCase):
         self.assertNotIn("/layers/solverA/my_points", viewer._entity_paths)
         self.assertIn("/layers/solverB/my_mesh", viewer._meshes)
 
+    @staticmethod
+    def _is_visible(chunks, entity_path: str, component: str, time: float) -> bool:
+        """Return whether a latest-at query at ``time`` [s] finds ``component`` data that no clear hides."""
+        events = []  # (time [ns], row ID, is data instead of a clear)
+        for chunk in chunks:
+            if chunk.entity_path != entity_path or "time" not in chunk.timeline_names:
+                continue
+            batch = chunk.to_record_batch()
+            times = batch["time"].cast("int64").to_pylist()
+            row_ids = batch["rerun.controls.RowId"].to_pylist()
+            for column, is_data in ((component, True), ("Clear:is_recursive", False)):
+                if column in batch.schema.names:
+                    is_logged = batch[column].is_valid().to_pylist()
+                    events += [
+                        (event_time, row_id, is_data)
+                        for event_time, row_id, logged in zip(times, row_ids, is_logged, strict=True)
+                        if logged and event_time <= time * 1e9
+                    ]
+        return max(events, default=(0, b"", False))[2]
+
+    @requires("rerun.chunk")
     def test_remove_layer_clears_hidden_instances(self):
-        """Removing a layer should also clear instances that were hidden before."""
-        viewer = self._create_viewer()
-        viewer.activate("solverA")
-        viewer._meshes["/layers/solverA/my_mesh"] = {
-            "points": np.array([[0, 0, 0]], dtype=np.float32),
-            "indices": np.array([[0, 0, 0]], dtype=np.uint32),
-            "normals": np.array([[0, 0, 1]], dtype=np.float32),
-        }
-        xforms = self._make_mock_wp_array([[0, 0, 0, 0, 0, 0, 1]])
+        """Clear an instance that was hidden at a later time when removing its layer.
 
-        with patch("newton._src.viewer.viewer_rerun.rr", self.mock_rr):
-            viewer.log_instances("my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None)
-            viewer.log_instances(
-                "my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None, hidden=True
-            )
-            self.mock_rr.log.reset_mock()
+        Record with the real Rerun SDK. Hiding logs a clear at time 2, so only
+        the clear that the layer removal logs at time 1 hides the instance from
+        a query at time 1.5.
+        """
+        import rerun as rr
 
-            viewer.remove_layer("solverA")
+        from newton._src.viewer.viewer_rerun import ViewerRerun
 
-        self.assertIn(
-            call("/layers/solverA/my_instance", self.mock_rr.Clear.return_value), self.mock_rr.log.call_args_list
-        )
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3, device="cpu")
+        indices = wp.array([0, 1, 2], dtype=wp.int32, device="cpu")
+        normals = wp.array([[0, 0, 1]] * 3, dtype=wp.vec3, device="cpu")
+        xforms = wp.array([wp.transform_identity()], dtype=wp.transform, device="cpu")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rrd_path = os.path.join(tmp_dir, "recording.rrd")
+            # In a notebook, the viewer starts no server and spawns no viewer process.
+            with patch("newton._src.viewer.viewer_rerun.is_jupyter_notebook", return_value=True):
+                viewer = ViewerRerun(record_to_rrd=rrd_path, keep_historical_data=True)
+            with contextlib.closing(viewer):
+                viewer.activate("solverA")
+                viewer.begin_frame(0.0)
+                viewer.log_mesh("my_mesh", points, indices, normals=normals, hidden=True)
+                viewer.log_instances("my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None)
+                viewer.begin_frame(2.0)
+                viewer.log_instances(
+                    "my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None, hidden=True
+                )
+                viewer.begin_frame(1.0)
+                viewer.remove_layer("solverA")
+
+            chunks = rr.chunk.RrdReader(rrd_path).stream().to_chunks()
+            is_visible = [
+                self._is_visible(chunks, "/layers/solverA/my_instance", "Mesh3D:vertex_positions", time)
+                for time in (0.5, 1.5)
+            ]
+
+        self.assertEqual(is_visible, [True, False])
 
     def test_log_instances_hidden_noop_when_not_created(self):
         """log_instances(hidden=True) for a never-visible entity should not crash or log."""
