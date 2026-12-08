@@ -6524,7 +6524,9 @@ def Xform "World"
                 else:
                     self.assertEqual(deprecations, [])
                 builder = newton.ModelBuilder()
-                parse_usd(builder, stage)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", NewtonDeprecationWarning)
+                    parse_usd(builder, stage)
                 model = builder.finalize()
                 knee_and_ankle = next(a for a in model.actuators if a.num_actuators == 2)
                 np.testing.assert_allclose(knee_and_ankle.control.bias.numpy(), [expected, 0.0])
@@ -7544,7 +7546,7 @@ class TestNeuralActuatorUsdParsing(unittest.TestCase):
 
         act_prim = stage.DefinePrim("/World/Robot/NeuralActuator", "NewtonActuator")
         act_schemas = Sdf.TokenListOp()
-        act_schemas.prependedItems = ["NewtonNeuralControlAPI", "NewtonDCMotorClampingAPI"]
+        act_schemas.prependedItems = ["NewtonNeuralControlAPI", "NewtonEffortSpeedClampingAPI"]
         act_prim.SetMetadata("apiSchemas", act_schemas)
         act_prim.CreateRelationship("newton:targets").SetTargets([Sdf.Path("/World/Robot/Joint1")])
         act_prim.CreateAttribute("newton:modelPath", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(model_path))

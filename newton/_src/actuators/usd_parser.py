@@ -69,7 +69,7 @@ class _ComponentKindMeta(enum.EnumMeta):
         if replacement is not None:
             _warn_component_kind_deprecated(name, replacement)
             return cls[replacement]
-        return super().__getattr__(name)
+        raise AttributeError(f"type object {cls.__name__!r} has no attribute {name!r}")
 
     def __getitem__(cls, name: str):
         replacement = _COMPONENT_KIND_DEPRECATED_MEMBERS.get(name)
