@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import warp as wp
 
 import newton
 from newton.tests.unittest_utils import add_function_test, get_test_devices, requires
@@ -162,12 +163,16 @@ def _build_pair(device, a, pa, b, pb):
     builder = newton.ModelBuilder()
     builder.default_shape_cfg.gap = 0.0
     builder.default_shape_cfg.margin = 0.0
+    # Collision-only shapes: the explicit body mass properties below stand alone.
+    builder.default_shape_cfg.density = 0.0
     for v, pose in ((a, pa), (b, pb)):
         body = builder.add_body(
             xform=(
                 (float(pose[0]), float(pose[1]), float(pose[2])),
                 (float(pose[3]), float(pose[4]), float(pose[5]), float(pose[6])),
             ),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3, dtype=np.float32) * 1.0e-3),
             is_kinematic=True,
         )
         mesh = newton.Mesh(
