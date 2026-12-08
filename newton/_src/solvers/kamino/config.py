@@ -473,7 +473,8 @@ class ConstraintStabilizationConfig(ConfigBase):
     the two shape materials. Compliance is added only to the normal row as
     ``1 / (dt * (k * position_dt + c))``, where ``position_dt`` is ``dt`` for
     Euler and ``dt / 2`` for Moreau's remaining pose update. Moreau evaluates the
-    violation at the midpoint and requires the internal collision detector.
+    violation at the midpoint and requires the internal collision detector or a
+    solver-owned collision pipeline.
     Non-positive or infinite stiffness retains hard contact.
     Compliant contacts obtain their bounce from the spring-damper and ignore
     material restitution. Tangential rows retain the existing Coulomb law.
@@ -2186,7 +2187,7 @@ class ForwardKinematicsSolverConfig:
 @dataclass
 class MaterialManagerConfig(ConfigBase):
     """
-    A container to hold configurations for the internal material manager and material property mixing.
+    Configure contact material property mixing for Newton-generated contacts.
     """
 
     friction_mix_mode: Literal["average", "multiply", "max", "min", "geometric_average"] = "average"
@@ -2214,7 +2215,7 @@ class MaterialManagerConfig(ConfigBase):
         Args:
             builder: The model builder instance with which to register the custom attributes.
         """
-        pass  # TODO: Add custom attributes for the MaterialManager when supported by the Kamino USD scene API
+        pass
 
     @override
     @staticmethod
