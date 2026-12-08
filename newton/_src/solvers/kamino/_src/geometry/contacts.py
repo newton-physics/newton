@@ -33,6 +33,7 @@ from typing import Literal
 
 import warp as wp
 
+from .....geometry.materials import MaterialPairTable, material_pair_value, resolve_material_pair
 from .....math import safe_div
 from .....sim.contacts import Contacts, contact_surface_point, contact_surface_separation
 from .....sim.enums import FRICTION_ROLLING_BIT, FRICTION_SLIDING_BIT, FRICTION_TORSIONAL_BIT
@@ -64,6 +65,7 @@ __all__ = [
     "convert_contacts_newton_to_kamino",
     "make_contact_frame_xnorm",
     "make_contact_frame_znorm",
+    "rebase_contacts_newton",
 ]
 
 
@@ -1001,6 +1003,7 @@ def make_convert_contacts_newton_to_kamino(
     restitution_mix_mode: MaterialMixMode = MaterialMixMode.MIN,
     kinematic_only_immovable: bool = False,
     cull_unreachable: bool = False,
+    use_material_pairs: bool = False,
 ):
     """
     Generates a kernel to convert Newton contacts to the Kamino format.
@@ -1013,6 +1016,7 @@ def make_convert_contacts_newton_to_kamino(
             close within the step, given the approach velocity of their points.
         kinematic_only_immovable: Whether only KINEMATIC bodies are immovable,
             see :func:`is_immovable_for_kamino`.
+        use_material_pairs: Whether to use authored material pair overrides.
 
     Returns:
         A kernel function that converts Newton contacts to the Kamino format.
@@ -1042,6 +1046,8 @@ def make_convert_contacts_newton_to_kamino(
         shape_body: wp.array[wp.int32],
         shape_world: wp.array[wp.int32],
         shape_mu: wp.array[wp.float32],
+        material_pair_table: MaterialPairTable,
+        shape_material_id: wp.array[wp.int32],
         shape_restitution: wp.array[wp.float32],
         shape_mu_torsional: wp.array[wp.float32],
         shape_mu_rolling: wp.array[wp.float32],
@@ -1217,7 +1223,6 @@ def make_convert_contacts_newton_to_kamino(
                 return
 
         # Retrieve the material properties for this contact
-        # TODO: Integrate use of material manager to retrieve material properties
         mu_0 = shape_mu[sid_0]
         mu_1 = shape_mu[sid_1]
         epsilon_0 = shape_restitution[sid_0]
@@ -1252,15 +1257,20 @@ def make_convert_contacts_newton_to_kamino(
         kamino_position_B[mcid] = pos_B
         kamino_gapfunc[mcid] = gapfunc
         kamino_frame[mcid] = q_frame
-        kamino_material[mcid] = wp.vec2f(mu, epsilon)
-        kamino_angular_friction[mcid] = wp.vec2f(
-            wp.static(make_get_mixed_material_pair_property(friction_mix_mode))(
-                shape_mu_torsional[sid_0], shape_mu_torsional[sid_1]
-            ),
-            wp.static(make_get_mixed_material_pair_property(friction_mix_mode))(
-                shape_mu_rolling[sid_0], shape_mu_rolling[sid_1]
-            ),
+        torsional = wp.static(make_get_mixed_material_pair_property(friction_mix_mode))(
+            shape_mu_torsional[sid_0], shape_mu_torsional[sid_1]
         )
+        rolling = wp.static(make_get_mixed_material_pair_property(friction_mix_mode))(
+            shape_mu_rolling[sid_0], shape_mu_rolling[sid_1]
+        )
+        if wp.static(use_material_pairs):
+            pair = resolve_material_pair(material_pair_table, shape_material_id, sid_0, sid_1, wid)
+            mu = material_pair_value(pair.mu, mu)
+            epsilon = material_pair_value(pair.restitution, epsilon)
+            torsional = material_pair_value(pair.mu_torsional, torsional)
+            rolling = material_pair_value(pair.mu_rolling, rolling)
+        kamino_material[mcid] = wp.vec2f(mu, epsilon)
+        kamino_angular_friction[mcid] = wp.vec2f(torsional, rolling)
         kamino_stiffness[mcid] = 0.0
         kamino_damping[mcid] = 0.0
         if newton_stiffness:
@@ -1316,6 +1326,8 @@ def _convert_active_contacts_kamino_to_newton(
     newton_margin1: wp.array[wp.float32],
     newton_point0: wp.array[wp.vec3f],
     newton_point1: wp.array[wp.vec3f],
+    newton_offset0: wp.array[wp.vec3f],
+    newton_offset1: wp.array[wp.vec3f],
     newton_normal: wp.array[wp.vec3f],
     newton_force: wp.array[wp.spatial_vectorf],
 ):
@@ -1378,6 +1390,9 @@ def _convert_active_contacts_kamino_to_newton(
     newton_normal[cid_out] = wp.vec3f(gapfunc[0], gapfunc[1], gapfunc[2])
     newton_point0[cid_out] = wp.transform_point(X_inv_0, r_0)
     newton_point1[cid_out] = wp.transform_point(X_inv_1, r_1)
+    # NOTE: Kamino positions are already surface points, so offsets must not be added to them.
+    newton_offset0[cid_out] = wp.vec3f(0.0)
+    newton_offset1[cid_out] = wp.vec3f(0.0)
     newton_margin0[cid_out] = margin_0
     newton_margin1[cid_out] = margin_1
 
@@ -1414,6 +1429,9 @@ def _convert_existing_contacts_kamino_to_newton(
     kamino_remap: wp.array[wp.int32],
     newton_shape0: wp.array[wp.int32],
     newton_point0: wp.array[wp.vec3f],
+    newton_offset0: wp.array[wp.vec3f],
+    newton_margin0: wp.array[wp.float32],
+    shape_margin: wp.array[wp.float32],
     shape_body: wp.array[wp.int32],
     body_com: wp.array[wp.vec3f],
     body_q: wp.array[wp.transformf],
@@ -1440,7 +1458,8 @@ def _convert_existing_contacts_kamino_to_newton(
       so ``f_world_on_body0 = +quat_rotate(frame, reaction)``.
 
     The torque is the moment of the linear force about Newton's body0 CoM,
-    using the body-local ``newton_point0[cid_out]`` transformed to world space.
+    using the surface point reconstructed from the body-local ``newton_point0[cid_out]``
+    and its offset, as in :func:`convert_contacts_newton_to_kamino`.
     """
     # Ensure that the remap array is provided for this kernel
     assert kamino_remap, "`kamino_remap` is required for existing contacts to be remapped"
@@ -1483,10 +1502,12 @@ def _convert_existing_contacts_kamino_to_newton(
 
     # Torque about Newton's body0 CoM is the moment arm from CoM to the contact
     # point on body0 crossed with the linear force. Use Newton's preserved
-    # body-local ``point0`` to obtain the contact point on body0 in world space.
+    # body-local ``point0`` and offset to obtain the surface point on body0 in world space.
     if body_0_n >= 0:
         X_0 = body_q[body_0_n]
-        r_pt_world = wp.transform_point(X_0, newton_point0[cid_out])
+        margin_0 = newton_margin0[cid_out]
+        offset_scale0 = safe_div(margin_0 - shape_margin[shape_0_n], margin_0)
+        r_pt_world = contact_surface_point(X_0, newton_point0[cid_out], newton_offset0[cid_out] * offset_scale0)
         r_com_world = wp.transform_point(X_0, body_com[body_0_n])
         dr = r_pt_world - r_com_world
     else:
@@ -1495,6 +1516,39 @@ def _convert_existing_contacts_kamino_to_newton(
 
     # Store the converted contact data in the Newton format
     newton_force[cid_out] = wp.spatial_vector(f_0_world, tau_0_world)
+
+
+@wp.kernel
+def _rebase_newton_contacts(
+    # Inputs:
+    contact_count: wp.array[wp.int32],
+    shape0: wp.array[wp.int32],
+    shape1: wp.array[wp.int32],
+    shape_body: wp.array[wp.int32],
+    body_q_from: wp.array[wp.transformf],
+    body_q_to: wp.array[wp.transformf],
+    # Outputs:
+    point0: wp.array[wp.vec3f],
+    point1: wp.array[wp.vec3f],
+    offset0: wp.array[wp.vec3f],
+    offset1: wp.array[wp.vec3f],
+):
+    """Re-expresses body-local contact witnesses from the ``body_q_from`` body frames in the ``body_q_to`` frames."""
+    cid = wp.tid()
+    if cid >= contact_count[0]:
+        return
+
+    # Keep each witness's world position and offset direction fixed
+    body_0 = shape_body[shape0[cid]]
+    if body_0 >= 0:
+        X_0 = wp.transform_inverse(body_q_to[body_0]) * body_q_from[body_0]
+        point0[cid] = wp.transform_point(X_0, point0[cid])
+        offset0[cid] = wp.transform_vector(X_0, offset0[cid])
+    body_1 = shape_body[shape1[cid]]
+    if body_1 >= 0:
+        X_1 = wp.transform_inverse(body_q_to[body_1]) * body_q_from[body_1]
+        point1[cid] = wp.transform_point(X_1, point1[cid])
+        offset1[cid] = wp.transform_vector(X_1, offset1[cid])
 
 
 ###
@@ -1625,6 +1679,7 @@ def convert_contacts_newton_to_kamino(
         restitution_mix_mode=MaterialMixMode.from_string(restitution_mix_mode),
         kinematic_only_immovable=kinematic_only_immovable,
         cull_unreachable=cull_unreachable_contacts,
+        use_material_pairs=model._material_pair_table.keys is not None and model.shape_material_id is not None,
     )
 
     # Launch the conversion kernel to convert Newton contacts to Kamino's format.
@@ -1653,6 +1708,8 @@ def convert_contacts_newton_to_kamino(
             model.shape_body,
             model.shape_world,
             model.shape_material_mu,
+            model._material_pair_table,
+            model.shape_material_id,
             model.shape_material_restitution,
             model.shape_material_mu_torsional,
             model.shape_material_mu_rolling,
@@ -1864,6 +1921,8 @@ def convert_contacts_kamino_to_newton(
                 contacts_out.rigid_contact_margin1,
                 contacts_out.rigid_contact_point0,
                 contacts_out.rigid_contact_point1,
+                contacts_out.rigid_contact_offset0,
+                contacts_out.rigid_contact_offset1,
                 contacts_out.rigid_contact_normal,
                 contacts_out_force,
             ],
@@ -1907,6 +1966,9 @@ def convert_contacts_kamino_to_newton(
                 contacts_in.remap,
                 contacts_out.rigid_contact_shape0,
                 contacts_out.rigid_contact_point0,
+                contacts_out.rigid_contact_offset0,
+                contacts_out.rigid_contact_margin0,
+                model.shape_margin,
                 model.shape_body,
                 model.body_com,
                 state.body_q,
@@ -1914,3 +1976,45 @@ def convert_contacts_kamino_to_newton(
             outputs=[contacts_out_force],
             device=model.device,
         )
+
+
+def rebase_contacts_newton(
+    model: Model,
+    contacts: Contacts,
+    body_q_from: wp.array[wp.transformf],
+    body_q_to: wp.array[wp.transformf],
+) -> None:
+    """
+    Re-expresses the body-local witnesses of Newton contacts in other body frames.
+
+    Each contact keeps the world-space position of its witness points and the world-space
+    direction of its offsets, but expresses them in the ``body_q_to`` frames instead of
+    the ``body_q_from`` frames in which they were detected.
+
+    Args:
+        model: The model providing ``shape_body``.
+        contacts: The Newton contacts to update in place.
+        body_q_from: Body poses at which the contacts were detected.
+        body_q_to: Body poses in which to express the contacts.
+    """
+    if contacts.rigid_contact_max == 0:
+        return
+    wp.launch(
+        kernel=_rebase_newton_contacts,
+        dim=contacts.rigid_contact_max,
+        inputs=[
+            contacts.rigid_contact_count,
+            contacts.rigid_contact_shape0,
+            contacts.rigid_contact_shape1,
+            model.shape_body,
+            body_q_from,
+            body_q_to,
+        ],
+        outputs=[
+            contacts.rigid_contact_point0,
+            contacts.rigid_contact_point1,
+            contacts.rigid_contact_offset0,
+            contacts.rigid_contact_offset1,
+        ],
+        device=model.device,
+    )
