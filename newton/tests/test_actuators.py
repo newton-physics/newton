@@ -4204,7 +4204,7 @@ class TestActuatorStep(unittest.TestCase):
         self,
         device: wp.Device,
         *,
-        control: str = "pd",
+        control_kind: str = "pd",
         clamp: str | None = None,
         implicit: bool = True,
         dofs: int = 1,
@@ -4243,7 +4243,7 @@ class TestActuatorStep(unittest.TestCase):
 
         Args:
             device: Device to build the model and actuator on.
-            control: ``"pd"`` or ``"pid"``.
+            control_kind: ``"pd"`` or ``"pid"``.
             clamp: ``None``, ``"max_effort"``, ``"dc_motor"`` or ``"position"``.
                 Only the single-DOF model supports a clamp.
             implicit: Solve the control law against the predicted end-of-step state.
@@ -4304,12 +4304,12 @@ class TestActuatorStep(unittest.TestCase):
             """Per-actuator array: select the driven DOFs, then repeat per world."""
             return wp.array(_tiled(np.asarray(values)[act]), dtype=float, device=device)
 
-        if control == "pd":
+        if control_kind == "pd":
             control_law = ActuatorControlPD(kp=_arr(kp), kd=_arr(kd))
-        elif control == "pid":
+        elif control_kind == "pid":
             control_law = ActuatorControlPID(kp=_arr(kp), ki=_arr(ki), kd=_arr(kd), integral_max=_arr(integral_max))
         else:
-            raise ValueError(f"unknown control kind: {control}")
+            raise ValueError(f"unknown control kind: {control_kind}")
 
         response = JointSpaceResponse(model)
         actuator = Actuator(
@@ -4336,7 +4336,7 @@ class TestActuatorStep(unittest.TestCase):
             Returns one value per model DOF; undriven DOFs are zero, since the
             actuator never writes them.
             """
-            feedforward = np.asarray(ki * integral if control == "pid" else np.zeros(n), dtype=np.float64)
+            feedforward = np.asarray(ki * integral if control_kind == "pid" else np.zeros(n), dtype=np.float64)
             out = np.zeros(n, dtype=np.float64)
 
             if not implicit:
@@ -4438,7 +4438,7 @@ class TestActuatorStep(unittest.TestCase):
             """Step once from the live state and compare the effort to the reference."""
             q = state_in.joint_q.numpy().astype(np.float64)[:n]
             qd = state_in.joint_qd.numpy().astype(np.float64)[:n]
-            if control == "pid":
+            if control_kind == "pid":
                 integral[:] = np.clip(integral + (target - q) * dt, -integral_max, integral_max)
 
             actuate()
@@ -4455,7 +4455,7 @@ class TestActuatorStep(unittest.TestCase):
                     err_msg=f"{step_label}: q={q} qd={qd} integral={integral}",
                 )
                 _assert_worlds_match(self, model, control.joint_f)
-                if control == "pid":
+                if control_kind == "pid":
                     # act_b holds the integral this step just advanced to.
                     np.testing.assert_allclose(
                         act_b.control_state.integral.numpy(),
@@ -4515,37 +4515,37 @@ class TestActuatorStep(unittest.TestCase):
 
     def test_pipeline_pd_implicit(self):
         """Verify the implicit PD solve against the Stable-PD reference."""
-        self.run_test_actuator_pipeline(control="pd")
+        self.run_test_actuator_pipeline(control_kind="pd")
 
     def test_pipeline_pd_explicit(self):
         """Verify plain PD in explicit mode through the same pipeline."""
-        self.run_test_actuator_pipeline(control="pd", implicit=False)
+        self.run_test_actuator_pipeline(control_kind="pd", implicit=False)
 
     def test_pipeline_pd_max_effort_implicit(self):
         """Verify a max-effort clamp bounds the implicit effort exactly."""
-        self.run_test_actuator_pipeline(control="pd", clamp="max_effort")
+        self.run_test_actuator_pipeline(control_kind="pd", clamp="max_effort")
 
     def test_pipeline_pd_stacked_clamps_implicit(self):
         """Stacking an open clamp with a max-effort clamp gives the same bound in either order."""
         for order in ("max_effort_then_open", "open_then_max_effort"):
             with self.subTest(order=order):
-                self.run_test_actuator_pipeline(control="pd", clamp=order)
+                self.run_test_actuator_pipeline(control_kind="pd", clamp=order)
 
     def test_pipeline_pd_dc_motor_implicit(self):
         """Verify the DC-motor envelope binds at the predicted end-of-step velocity."""
-        self.run_test_actuator_pipeline(control="pd", clamp="dc_motor", kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0, worlds=2)
+        self.run_test_actuator_pipeline(control_kind="pd", clamp="dc_motor", kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0, worlds=2)
 
     def test_pipeline_pd_dc_motor_explicit(self):
         """Verify the DC-motor envelope binds at the current velocity in explicit mode."""
-        self.run_test_actuator_pipeline(control="pd", clamp="dc_motor", implicit=False, kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0)
+        self.run_test_actuator_pipeline(control_kind="pd", clamp="dc_motor", implicit=False, kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0)
 
     def test_pipeline_pd_position_implicit(self):
         """Verify the position-based limit is read at the predicted end-of-step position."""
-        self.run_test_actuator_pipeline(control="pd", clamp="position", kp=5.0e4, kd=0.0, q0=0.2, target=2.0)
+        self.run_test_actuator_pipeline(control_kind="pd", clamp="position", kp=5.0e4, kd=0.0, q0=0.2, target=2.0)
 
     def test_pipeline_pd_high_gain_implicit(self):
         """Verify an extreme stiffness stays finite and matches the reference."""
-        self.run_test_actuator_pipeline(control="pd", kp=1.0e8, kd=0.0, q0=0.0, target=0.5)
+        self.run_test_actuator_pipeline(control_kind="pd", kp=1.0e8, kd=0.0, q0=0.0, target=0.5)
 
     def test_pipeline_pid_antiwindup_implicit(self):
         """Verify a saturating integral bound feeds the implicit solve each step.
@@ -4554,7 +4554,7 @@ class TestActuatorStep(unittest.TestCase):
         per step and anti-windup binds on step 3 of 5.
         """
         self.run_test_actuator_pipeline(
-            control="pid",
+            control_kind="pid",
             kp=400.0,
             ki=50.0,
             kd=6.0,
@@ -4567,7 +4567,7 @@ class TestActuatorStep(unittest.TestCase):
     def test_pipeline_pd_coupled_implicit(self):
         """Verify the implicit solve couples both DOFs of a two-link chain through inv(H)."""
         self.run_test_actuator_pipeline(
-            control="pd",
+            control_kind="pd",
             dofs=2,
             kp=[4000.0, 3000.0],
             kd=[40.0, 30.0],
@@ -4641,7 +4641,7 @@ class TestActuatorStep(unittest.TestCase):
         for name, config in cases.items():
             with self.subTest(case=name):
                 self.run_test_actuator_pipeline(
-                    control="pd", q0=0.3, qd0=1.5, target=0.6, steps=3, bias_force=True, **config
+                    control_kind="pd", q0=0.3, qd0=1.5, target=0.6, steps=3, bias_force=True, **config
                 )
 
         device = wp.get_device()
@@ -4710,7 +4710,7 @@ class TestActuatorStep(unittest.TestCase):
     def test_pipeline_pd_partially_actuated_implicit(self):
         """Drive only the tip joint of the two-link chain."""
         self.run_test_actuator_pipeline(
-            control="pd",
+            control_kind="pd",
             dofs=2,
             actuated=[1],
             kp=[4000.0, 3000.0],
@@ -4722,7 +4722,7 @@ class TestActuatorStep(unittest.TestCase):
     def test_pipeline_pid_coupled_implicit(self):
         """Verify a stateful drive on the coupled chain over several steps."""
         self.run_test_actuator_pipeline(
-            control="pid",
+            control_kind="pid",
             dofs=2,
             kp=[400.0, 300.0],
             ki=[50.0, 30.0],
@@ -4735,18 +4735,18 @@ class TestActuatorStep(unittest.TestCase):
 
     def test_pipeline_pd_implicit_retune(self):
         """Verify gain and clamp writes reach the installed implicit solve."""
-        self.run_test_actuator_pipeline(control="pd", clamp="max_effort", retune=True, worlds=2)
+        self.run_test_actuator_pipeline(control_kind="pd", clamp="max_effort", retune=True, worlds=2)
 
     def test_pipeline_pd_stiff_implicit_converges(self):
         """Verify stiff gains converge to the target over a long implicit run."""
         self.run_test_actuator_pipeline(
-            control="pd", kp=5.0e4, kd=300.0, q0=0.0, steps=300, expect="converge", check_forces=False
+            control_kind="pd", kp=5.0e4, kd=300.0, q0=0.0, steps=300, expect="converge", check_forces=False
         )
 
     def test_pipeline_pd_stiff_explicit_diverges(self):
         """Verify explicit mode blows up where implicit mode stays bounded."""
         self.run_test_actuator_pipeline(
-            control="pd",
+            control_kind="pd",
             kp=5.0e4,
             kd=300.0,
             q0=0.0,

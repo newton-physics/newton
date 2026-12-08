@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the actuator drive API migration."""
+"""Tests for the actuator control API migration."""
 
 import types
 import typing
@@ -18,8 +18,8 @@ from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY
 from newton.tests.unittest_utils import requires
 
 
-class TestActuatorDriveAPI(unittest.TestCase):
-    """Verify the canonical actuator drive API."""
+class TestActuatorControlAPI(unittest.TestCase):
+    """Verify the canonical actuator control API."""
 
     def test_schema_discovery_tracks_component_registration(self):
         """Report registered component schemas by kind as sorted tuple snapshots."""
@@ -27,23 +27,23 @@ class TestActuatorDriveAPI(unittest.TestCase):
         base_schemas = {"NewtonActuatorControlBaseAPI", "NewtonActuatorClampingBaseAPI"}
         with patch.dict(_SCHEMA_REGISTRY):
             before = actuators.get_actuator_schemas()
-            actuators.register_actuator_component("TestDiscoveryDriveAPI", actuators.ActuatorControlPD, kinds.CONTROL)
+            actuators.register_actuator_component("TestDiscoveryControlAPI", actuators.ActuatorControlPD, kinds.CONTROL)
             after = actuators.get_actuator_schemas()
-            drives = actuators.get_actuator_schemas(kind=kinds.CONTROL)
-            for schemas in (before, after, drives):
+            controls = actuators.get_actuator_schemas(kind=kinds.CONTROL)
+            for schemas in (before, after, controls):
                 self.assertIsInstance(schemas, tuple)
                 self.assertEqual(list(schemas), sorted(schemas))
-            self.assertNotIn("TestDiscoveryDriveAPI", before)
-            self.assertIn("TestDiscoveryDriveAPI", after)
-            self.assertIn("TestDiscoveryDriveAPI", drives)
-            self.assertNotIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas(kind=kinds.CLAMPING))
+            self.assertNotIn("TestDiscoveryControlAPI", before)
+            self.assertIn("TestDiscoveryControlAPI", after)
+            self.assertIn("TestDiscoveryControlAPI", controls)
+            self.assertNotIn("TestDiscoveryControlAPI", actuators.get_actuator_schemas(kind=kinds.CLAMPING))
             # Base API schemas are not components: only the unfiltered query reports them.
             self.assertLessEqual(base_schemas, set(after))
             for kind in kinds:
                 self.assertFalse(base_schemas & set(actuators.get_actuator_schemas(kind=kind)))
             with self.assertRaises(TypeError):
-                actuators.get_actuator_schemas(kind="drive")
-        self.assertNotIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
+                actuators.get_actuator_schemas(kind="control")
+        self.assertNotIn("TestDiscoveryControlAPI", actuators.get_actuator_schemas())
 
     @requires("pxr.Usd")
     def test_discovered_schema_is_parsed_from_usd(self):
@@ -52,13 +52,13 @@ class TestActuatorDriveAPI(unittest.TestCase):
 
         with patch.dict(_SCHEMA_REGISTRY):
             actuators.register_actuator_component(
-                "TestDiscoveryDriveAPI", actuators.ActuatorControlPD, actuators.ComponentKind.CONTROL
+                "TestDiscoveryControlAPI", actuators.ActuatorControlPD, actuators.ComponentKind.CONTROL
             )
-            self.assertIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
+            self.assertIn("TestDiscoveryControlAPI", actuators.get_actuator_schemas())
             stage = Usd.Stage.CreateInMemory()
             stage.DefinePrim("/Joint", "PhysicsRevoluteJoint")
             prim = stage.DefinePrim("/Actuator", "NewtonActuator")
-            prim.AddAppliedSchema("TestDiscoveryDriveAPI")
+            prim.AddAppliedSchema("TestDiscoveryControlAPI")
             prim.CreateRelationship("newton:targets").SetTargets(["/Joint"])
             prim.CreateAttribute("newton:kp", Sdf.ValueTypeNames.Float).Set(2.0)
             parsed = actuators.parse_actuator_prim(prim)
@@ -339,6 +339,60 @@ class TestActuatorDriveAPI(unittest.TestCase):
         for legacy in (lambda: ComponentKind.DELAY, lambda: ComponentKind["DELAY"], lambda: ComponentKind("delay")):
             with deprecated:
                 self.assertIs(legacy(), ComponentKind.COMMAND_INTERFACE)
+
+    def test_deprecated_drive_aliases_warn_and_forward(self):
+        """Every deprecated drive alias warns with the 1.9 deprecation and reaches the actuator control."""
+        from newton.actuators import ComponentKind  # noqa: PLC0415
+
+        deprecated = self.assertWarnsRegex(NewtonDeprecationWarning, "1.9")
+        for old, new in (
+            ("DriveBase", actuators.ActuatorControlBase),
+            ("DrivePD", actuators.ActuatorControlPD),
+            ("DrivePID", actuators.ActuatorControlPID),
+            ("DriveNeuralMLP", actuators.ActuatorControlNeuralMLP),
+            ("DriveNeuralLSTM", actuators.ActuatorControlNeuralLSTM),
+            ("DriveNeuralGRU", actuators.ActuatorControlNeuralGRU),
+        ):
+            with deprecated:
+                self.assertIs(getattr(newton.actuators, old), new)
+
+        pid = actuators.ActuatorControlPID(
+            kp=wp.array([1.0], dtype=wp.float32), ki=wp.array([1.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32)
+        )
+        with deprecated:
+            actuator = actuators.Actuator(indices=wp.array([0], dtype=wp.uint32), drive=pid)
+        self.assertIs(actuator.control, pid)
+        with self.assertRaises(TypeError):
+            actuators.Actuator(indices=wp.array([0], dtype=wp.uint32), control=pid, drive=pid)
+        with deprecated:
+            self.assertIs(actuator.drive, pid)
+
+        state = actuator.state()
+        with deprecated:
+            self.assertIs(state.drive_state, state.control_state)
+        with deprecated:
+            legacy_state = actuators.Actuator.State(drive_state=state.control_state)
+        self.assertIs(legacy_state.control_state, state.control_state)
+
+        builder = newton.ModelBuilder()
+        link = builder.add_link()
+        joint = builder.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z)
+        builder.add_articulation([joint])
+        with deprecated:
+            builder.add_actuator(drive_class=actuators.ActuatorControlPD, index=0, kp=1.0)
+        with self.assertRaises(TypeError):
+            builder.add_actuator(actuators.ActuatorControlPD, drive_class=actuators.ActuatorControlPD, index=0)
+        self.assertIsInstance(builder.finalize().actuators[0].control, actuators.ActuatorControlPD)
+
+        with deprecated:
+            parsed = actuators.ActuatorParsed(drive_class=actuators.ActuatorControlPD, drive_kwargs={"kp": 1.0})
+        self.assertIs(parsed.control_class, actuators.ActuatorControlPD)
+        with deprecated:
+            self.assertEqual(parsed.drive_kwargs, {"kp": 1.0})
+
+        for legacy in (lambda: ComponentKind.DRIVE, lambda: ComponentKind["DRIVE"], lambda: ComponentKind("drive")):
+            with deprecated:
+                self.assertIs(legacy(), ComponentKind.CONTROL)
 
 
 if __name__ == "__main__":
