@@ -3776,7 +3776,8 @@ class NarrowPhase:
         # Stage 2: Launch GJK/MPR kernel for remaining convex pairs
         # These are pairs that couldn't be handled analytically (box, cylinder, cone, convex hull, etc.)
         # All routing has been done by the primitive kernel, so this kernel just does GJK/MPR.
-        if shape_interior_point is None:
+        # Interior points seed generic convex queries and mesh/heightfield triangle contacts.
+        if shape_interior_point is None and (self.has_generic_convex_pairs or self.has_meshes or self.has_heightfields):
             if self._shape_interior_point is None or self._shape_interior_point.shape[0] < shape_types.shape[0]:
                 self._shape_interior_point = wp.zeros(shape_types.shape[0], dtype=wp.vec3, device=device)
             wp.launch(

@@ -13,7 +13,9 @@ exactly as the convex-vs-triangle-mesh path already does.
 
 from __future__ import annotations
 
+import contextlib
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -136,7 +138,6 @@ B_POSE = np.array(
 )
 
 TRUE_GAP_M = 0.00506
-MAX_ALLOWED_PENETRATION_M = 0.001  # 1 mm
 
 
 def _quat_mat(q):
@@ -180,8 +181,7 @@ def _build_pair(device, a, pa, b, pb):
     return model, model.state()
 
 
-def _min_signed_gap(model, state):
-    pipeline = newton.CollisionPipeline(model, reduce_contacts=False)
+def _min_signed_gap(model, state, pipeline):
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
     reported = int(contacts.rigid_contact_count.numpy()[0])
@@ -221,37 +221,38 @@ def _principal(verts, pose):
     return verts @ r, np.r_[pose[:3], Rotation.from_matrix(_quat_mat(pose[3:]) @ r).as_quat()]
 
 
+def _force_split_gjk_mpr():
+    """Select the CUDA split GJK/MPR path regardless of the pair count."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0))
+    stack.enter_context(patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0))
+    return stack
+
+
 @requires("scipy")
 def test_separated_hulls_no_false_penetration(test, device):
-    """Separated (~5 mm) hulls must not report a deep contact, in either local frame."""
+    """Separated (~5 mm) hulls must report no contact, in either local frame and narrow-phase path."""
     a2, pa2 = _principal(A_VERTS, A_POSE)
     b2, pb2 = _principal(B_VERTS, B_POSE)
     frames = {
         "given": (A_VERTS, A_POSE, B_VERTS, B_POSE),
         "principal": (a2, pa2, b2, pb2),
     }
-    gaps = {}
-    for name, (a, pa, b, pb) in frames.items():
-        with test.subTest(device=str(device), frame=name):
-            model, state = _build_pair(device, a, pa, b, pb)
-            gap = _min_signed_gap(model, state)
-            gaps[name] = gap
-            if gap is not None:
-                test.assertGreater(
+    split_modes = (False, True) if device.is_cuda else (False,)
+    for split in split_modes:
+        for name, (a, pa, b, pb) in frames.items():
+            with test.subTest(device=str(device), frame=name, split=split):
+                model, state = _build_pair(device, a, pa, b, pb)
+                with _force_split_gjk_mpr() if split else contextlib.nullcontext():
+                    pipeline = newton.CollisionPipeline(model, reduce_contacts=False)
+                test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
+                gap = _min_signed_gap(model, state, pipeline)
+                # Gap and margin are zero, so any contact between these separated hulls is false.
+                test.assertIsNone(
                     gap,
-                    -MAX_ALLOWED_PENETRATION_M,
                     f"frame '{name}': separated hulls (true gap {TRUE_GAP_M * 1e3:.2f} mm) reported "
-                    f"signed gap {gap * 1e3:.2f} mm; MPR AABB-centre seed bug (#5803).",
+                    f"signed gap {gap if gap is None else round(gap * 1e3, 2)} mm (#5803).",
                 )
-    # Both frames describe the same world geometry, so they must agree on whether
-    # a contact exists (and on its depth when both report one).
-    test.assertEqual(
-        gaps["given"] is None,
-        gaps["principal"] is None,
-        "the given and principal frames must agree on contact/no-contact",
-    )
-    if gaps["given"] is not None and gaps["principal"] is not None:
-        test.assertAlmostEqual(gaps["given"], gaps["principal"], delta=1e-3)
 
 
 class TestConvexConvexOffOriginSeed(unittest.TestCase):
