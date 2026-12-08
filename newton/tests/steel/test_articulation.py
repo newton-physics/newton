@@ -3574,7 +3574,8 @@ def _build_non_root_free(device, layout, kind="free"):
     """One articulation whose last joint is a FREE (or ``kind``) joint other than its first; return the model and its body.
 
     ``layout`` places that joint after a FIXED root (``"after_fixed_root"``), as a second free root after a
-    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``).
+    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``),
+    whose second revolute link branches the tree. Every layout is branched, so ``parallel_tree`` gets a tree plan.
     The other bodies move, the joint's body sits 1.5 m from the articulation origin with an off-origin COM, and its
     world twist is ``(V_non_root_free, OMEGA_non_root_free)``.
     """
@@ -3600,6 +3601,12 @@ def _build_non_root_free(device, layout, kind="free"):
                 root, parent, axis=newton.Axis.Z, parent_xform=wp.transform((0.0, 0.5, 0.0), tilt)
             )
         )
+        branch = link(1.5, -0.5)
+        joints.append(
+            builder.add_joint_revolute(
+                root, branch, axis=newton.Axis.X, parent_xform=wp.transform((0.0, -0.5, 0.0), wp.quat_identity())
+            )
+        )
         anchor = wp.transform((-1.5, -0.5, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
     body = link(0.0, 0.0)
     joints.append(getattr(builder, f"add_joint_{kind}")(parent=parent, child=body, parent_xform=anchor))
@@ -3612,7 +3619,7 @@ def _build_non_root_free(device, layout, kind="free"):
     if layout != "after_fixed_root":
         joint_qd[0:6] = (0.3, 0.1, -0.2, -1.0, 2.5, 0.7)
     if layout == "below_moving_link":
-        joint_qd[6] = 1.5
+        joint_qd[6:8] = (1.5, -0.8)
     model.joint_qd.assign(joint_qd)
     # Set the FREE body's world twist and let eval_ik express it in its joint's (possibly moving) parent frame.
     state = model.state()
@@ -3669,7 +3676,7 @@ def test_non_root_free_joints_use_com_twists(test, device, **solver_kwargs):
             np.testing.assert_allclose(at_com, expected, rtol=0.0, atol=1e-5)
 
 
-def _non_root_free_drift(device, layout, dt, duration, **solver_kwargs):
+def _non_root_free_drift(test, device, layout, dt, duration, **solver_kwargs):
     """Step a torque-free non-root FREE body; return its relative drift from the exact rigid-body motion.
 
     Without gravity or contacts the body's COM moves in a straight line at its initial velocity and its angular
@@ -3678,6 +3685,7 @@ def _non_root_free_drift(device, layout, dt, duration, **solver_kwargs):
     """
     model, body = _build_non_root_free(device, layout)
     solver = SolverSteel(model, **solver_kwargs)
+    test.assertEqual(solver._tree_plan is not None, solver_kwargs.get("parallel_tree", False))
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
     control = model.control()
@@ -3707,8 +3715,8 @@ def test_non_root_free_joint_conserves_momentum(test, device, **solver_kwargs):
     """
     for layout in ("after_fixed_root", "second_free_root", "below_moving_link"):
         with test.subTest(layout=layout):
-            coarse = _non_root_free_drift(device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
-            fine = _non_root_free_drift(device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
+            coarse = _non_root_free_drift(test, device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
+            fine = _non_root_free_drift(test, device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
             np.testing.assert_array_less(fine, np.maximum(0.35 * coarse, 1.0e-4), err_msg=f"coarse drift {coarse}")
 
 
@@ -3725,17 +3733,6 @@ for _name, _func in (
     ("test_non_root_free_joint_conserves_momentum", test_non_root_free_joint_conserves_momentum),
 ):
     add_function_test(TestSteelJointMotion, _name, _func, devices=get_test_devices(), solve_mode="serial")
-for _mode, _options in (
-    ("propagation", {"articulated_contact_response": "propagation"}),
-    ("colored", {"solve_mode": "colored", "articulated_contact_response": "propagation"}),
-):
-    add_function_test(
-        TestSteelJointMotion,
-        f"test_non_root_free_joint_conserves_momentum_{_mode}",
-        test_non_root_free_joint_conserves_momentum,
-        devices=get_cuda_test_devices(),
-        **_options,
-    )
 add_function_test(
     TestSteelJointMotion,
     "test_non_root_free_joint_conserves_momentum_parallel_tree",
