@@ -35,12 +35,14 @@ from newton._src.solvers.kamino._src.solvers.scc import SCCSolver, sparse_factor
 from newton._src.solvers.kamino._src.solvers.scc.decoupling import SparseDecoupledRows
 from newton._src.solvers.kamino._src.solvers.scc.effort_limit_condensation import EffortLimitCondensation
 from newton._src.solvers.kamino._src.solvers.scc.kernels import (
+    BILATERAL_DIAGONAL_FLOOR,
     BILATERAL_FAILED_PIVOT_SHIFT,
     _find_bilateral_factor_row_start,
     _initialize_scc_status,
     _solve_bilateral_unilateral_response,
     _solve_bilateral_unilateral_response_cooperative,
     _solve_scc_inequalities_colored_pgs,
+    bilateral_diagonal_shift,
 )
 from newton._src.solvers.kamino._src.solvers.scc.projections import (
     contact_friction_normal_load as _contact_friction_normal_load,
@@ -77,7 +79,12 @@ from newton._src.solvers.kamino._src.solvers.scc.sparse_kernels import (
 from newton._src.solvers.kamino._src.solvers.scc.types import SCCConfigStruct, SCCState, convert_config_to_struct
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton.tests.kamino import expect_contact_capacity_warning, setup_test_output, setup_tests, test_context
-from newton.tests.kamino.test_kamino_solvers_padmm import TestSetup
+from newton.tests.kamino.test_kamino_solvers_padmm import (
+    TestSetup,
+    add_null_components,
+    delassus_null_bases,
+    make_redundant_fourbar,
+)
 from newton.tests.kamino.utils.extract import extract_delassus, extract_problem_vector, get_matrix_block
 from newton.tests.kamino.utils.make import (
     make_containers,
@@ -3278,7 +3285,6 @@ class TestSCCSolver(NewtonTestCase):
                 xform=wp.transformf((0.0, 0.0, 0.1), wp.quat_identity()),
                 mass=1.0,
             )
-            # Kamino names materials after shape labels, so they must differ between worlds.
             world.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.1, cfg=shape_cfg, label=f"box_mu_{friction}")
             joint = world.add_joint_free(parent=-1, child=body)
             world.add_articulation([joint])
@@ -3327,6 +3333,126 @@ class TestSCCSolver(NewtonTestCase):
                         self.assertGreater(int(active_contacts[world_index]), 0)
                         self.assertAlmostEqual(float(velocities[body, 0]), expected_speed, delta=1.0e-4)
                         self.assertAlmostEqual(float(positions[body, 0]), expected_distance, delta=1.0e-5)
+
+    def test_material_pair_friction_overrides_all_contact_paths(self):
+        """Apply material-pair friction to sliding contacts and restitution through every collision path."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        expected_friction = np.array([0.0, 0.125, 0.25, 0.75, 0.625], dtype=np.float32)
+        for case, (mu, self_pair, unassigned, copies) in enumerate(
+            (
+                (0.0, False, False, 2),
+                (0.25, True, False, 1),
+                (None, True, False, 1),
+                (0.0, False, True, 1),
+            )
+        ):
+            world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            box_material = world.add_material(f"box_{case}")
+            ground_material = box_material if self_pair else world.add_material(f"ground_{case}")
+            if mu is not None:
+                world.set_material_pair(box_material, ground_material, mu=0.125)
+                world.set_material_pair(
+                    ground_material, box_material, mu=mu, restitution=0.25, mu_torsional=0.125, mu_rolling=0.25
+                )
+
+            shape_cfg = world.ShapeConfig(mu=0.5, gap=0.0, margin=0.0, material_id=box_material)
+            body = world.add_link(xform=wp.transformf((0.0, 0.0, 0.1), wp.quat_identity()), mass=1.0)
+            world.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=shape_cfg)
+            joint = world.add_joint_free(parent=-1, child=body)
+            world.add_articulation([joint])
+            ground_cfg = shape_cfg.copy()
+            ground_cfg.material_id = None if unassigned else ground_material
+            ground_pose = wp.transformf((0.0, 0.0, -0.1), wp.quat_identity())
+            world.add_shape_box(-1, xform=ground_pose, hx=1.0, hy=1.0, hz=0.1, cfg=ground_cfg)
+            builder.replicate(world, copy_count=copies)
+
+        model = builder.finalize(device=self.device, material_pairs_per_world=True)
+        pair_column = model.get_material_pair_index(1, 0)
+        self.assertEqual(pair_column, 0)
+        self.assertEqual(model.shape_material_id.numpy()[model.body_shapes[0][0]], 0)
+        self.assertEqual(model.shape_material_id.numpy()[model.body_shapes[1][0]], 0)
+        dt = 2.0e-3
+        steps = 10
+        initial_speed = 3.0
+        baseline_pairs = model.material_pair_values.numpy().copy()
+        updated_pairs = baseline_pairs.copy()
+        updated_pairs["mu"][1, pair_column] = 0.125
+        for pipeline in (None, "primitive", "unified"):
+            with self.subTest(pipeline=pipeline):
+                model.material_pair_values.assign(baseline_pairs)
+                model.shape_material_mu.fill_(0.5)
+                model.shape_material_mu_static.fill_(0.5)
+                config = SolverKamino.Config(dynamics_solver="scc", use_collision_detector=pipeline is not None)
+                if pipeline is not None:
+                    config.collision_detector = kamino_config.CollisionDetectorConfig(
+                        pipeline=pipeline, max_contacts_per_world=16, max_contacts_per_pair=8
+                    )
+                solver = SolverKamino(model, config=config)
+                model.material_pair_values.assign(updated_pairs)
+                updated = np.full(model.shape_count, 0.625, dtype=np.float32)
+                # Shapes sharing a named material can still have distinct fallback values.
+                updated[model.body_shapes[3][0]] = 0.875
+                model.shape_material_mu.assign(updated)
+                model.shape_material_mu_static.assign(updated)
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+                state_in, state_out = model.state(), model.state()
+                qd = state_in.joint_qd.numpy().reshape(-1, 6)
+                qd[:, 0] = initial_speed
+                state_in.joint_qd.assign(qd.reshape(-1))
+                newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+                collision = newton.CollisionPipeline(model) if pipeline is None else None
+                contacts = collision.contacts() if collision is not None else None
+                for _ in range(steps):
+                    if collision is not None:
+                        collision.collide(state_in, contacts)
+                    solver.step(state_in, state_out, control=None, contacts=contacts, dt=dt)
+                    state_in, state_out = state_out, state_in
+
+                resolved = solver._contacts_kamino
+                self.assertTrue(np.all(resolved.world_active_contacts.numpy() > 0))
+                count = int(resolved.model_active_contacts.numpy()[0])
+                np.testing.assert_array_equal(
+                    resolved.material.numpy()[:count, 0], expected_friction[resolved.wid.numpy()[:count]]
+                )
+                worlds = resolved.wid.numpy()[:count]
+                overridden = worlds < 3
+                np.testing.assert_array_equal(resolved.material.numpy()[:count, 1][overridden], 0.25)
+                angular = resolved.angular_friction.numpy()[:count][overridden]
+                np.testing.assert_array_equal(angular, np.tile([0.125, 0.25], (len(angular), 1)))
+                expected_speed = initial_speed - expected_friction * 9.81 * dt * steps
+                np.testing.assert_allclose(state_in.body_qd.numpy()[:, 0], expected_speed, rtol=0.0, atol=1.5e-3)
+
+    def test_material_pair_without_assigned_shapes_uses_shape_friction(self):
+        """Fall back to shape friction when pairs are configured but no shape uses a material."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        material = builder.add_material("unused")
+        builder.set_material_pair(material, material, mu=0.0)
+        shape_cfg = builder.ShapeConfig(mu=0.5, gap=0.0, margin=0.0)
+        body = builder.add_link(xform=wp.transformf((0.0, 0.0, 0.1), wp.quat_identity()), mass=1.0)
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=shape_cfg)
+        joint = builder.add_joint_free(parent=-1, child=body)
+        builder.add_articulation([joint])
+        ground_pose = wp.transformf((0.0, 0.0, -0.1), wp.quat_identity())
+        builder.add_shape_box(-1, xform=ground_pose, hx=1.0, hy=1.0, hz=0.1, cfg=shape_cfg)
+        model = builder.finalize(device=self.device)
+
+        for pipeline in ("primitive", "unified"):
+            with self.subTest(pipeline=pipeline):
+                config = SolverKamino.Config(dynamics_solver="scc", use_collision_detector=True)
+                config.collision_detector = kamino_config.CollisionDetectorConfig(
+                    pipeline=pipeline, max_contacts_per_world=16, max_contacts_per_pair=8
+                )
+                solver = SolverKamino(model, config=config)
+                state_in, state_out = model.state(), model.state()
+                solver.step(state_in, state_out, control=None, contacts=None, dt=2.0e-3)
+
+                resolved = solver._contacts_kamino
+                count = int(resolved.model_active_contacts.numpy()[0])
+                self.assertGreater(count, 0)
+                np.testing.assert_array_equal(resolved.material.numpy()[:count, 0], 0.5)
 
     def test_08d3_scc_friction_propagates_through_fixed_joint(self):
         """Converge articulated contact friction at a 2 kHz step rate."""
@@ -5078,6 +5204,174 @@ class TestSCCSolver(NewtonTestCase):
                     atol=2.0e-6,
                     rtol=2.0e-6,
                 )
+
+
+@wp.kernel
+def _eval_bilateral_diagonal_shift(
+    kinematic_cts_offset: wp.array[wp.int32], shifts: wp.array2d[wp.float32], out: wp.array2d[wp.float32]
+):
+    wid, row = wp.tid()
+    out[wid, row] = bilateral_diagonal_shift(wid, row, kinematic_cts_offset, shifts)
+
+
+class TestSCCRedundantKinematics(NewtonTestCase):
+    def setUp(self):
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.device = wp.get_device(test_context.device)
+        setup_test_output(self)
+
+    def _make_solver(self, test: TestSetup, sparse: bool, **kwargs) -> SCCSolver:
+        """Create an SCC solver of the bilateral four-bar problem."""
+        config = kamino_config.SCCSolverConfig(
+            max_alternating_iterations=300, inequality_sweeps_per_iteration=1, tolerance=1e-5, **kwargs
+        )
+        return SCCSolver(
+            model=test.model,
+            data=test.data,
+            limits=test.limits,
+            contacts=test.contacts,
+            jacobians=test.jacobians if sparse else None,
+            problem=test.problem,
+            config=config,
+        )
+
+    def _solve(self, test: TestSetup, solver: SCCSolver):
+        test.build()
+        solver.coldstart()
+        solver.solve(test.problem)
+
+    def test_00_redundant_rows_bound_internal_stress(self):
+        """Check that dropping the redundant joint rows bounds the internal stress of a free velocity leaking into
+        the null space, and keeps the solution velocities."""
+        for sparse, solver_type in product((False, True), ("LLTB", "LLTBRCM", "LDL")):
+            with self.subTest(sparse=sparse, bilateral_solver_type=solver_type):
+                lambdas, v_plus = {}, {}
+                for detect, leak in product((False, True), (0.0, 1e-3)):
+                    test = make_redundant_fourbar(self.device, sparse)
+                    solver = self._make_solver(
+                        test, sparse, bilateral_solver_type=solver_type, detect_redundant_kinematics=detect
+                    )
+                    test.build()
+                    v_free = np.abs(test.problem.data.v_f.numpy()).max()
+                    bases = delassus_null_bases(test.problem)
+                    add_null_components(test.problem, test.problem.data.v_f, bases, leak)
+                    if detect:
+                        solver.detect_redundant_kinematics(test.problem)
+                    solver.coldstart()
+                    solver.solve(test.problem)
+                    _assert_solution_finite(self, solver)
+                    lambdas[detect, leak] = solver.data.solution.lambdas.numpy()
+                    v_plus[detect, leak] = solver.data.solution.v_plus.numpy()
+
+                # Check that exactly the redundant rows are shifted and carry no impulse
+                shifted = solver.data.state.redundant_shifts.numpy() > 0.0
+                vio = test.problem.data.vio.numpy()
+                offset = test.model.info.joint_kinematic_cts_group_offset.numpy()
+                scale = np.abs(lambdas[True, 0.0]).max()
+                for w, basis in enumerate(bases):
+                    rows = vio[w] + offset[w] + np.flatnonzero(shifted[w])
+                    self.assertEqual(len(rows), basis.shape[1])
+                    np.testing.assert_allclose(lambdas[True, 1e-3][rows], 0.0, atol=1e-3 * scale)
+
+                # Check that the leak changes the impulses much less with the shifts
+                stress = {
+                    detect: np.abs(lambdas[detect, 1e-3] - lambdas[detect, 0.0]).max() for detect in (False, True)
+                }
+                self.assertGreater(stress[False], 100.0 * stress[True])
+
+                # Check that the shifts keep the velocities, up to the diagonal floor that they replace
+                np.testing.assert_allclose(v_plus[True, 0.0], v_plus[False, 0.0], rtol=0.0, atol=1e-4 * v_free)
+
+    def test_01_redundant_kinematics_update(self):
+        """Check that the update modes keep the dropped rows of the detection, also across resets if detected once."""
+        for sparse in (False, True):
+            with self.subTest(sparse=sparse):
+                lambdas, shifted = {}, {}
+                for update in ("always", "checked", "once"):
+                    test = make_redundant_fourbar(self.device, sparse)
+                    solver = self._make_solver(
+                        test, sparse, detect_redundant_kinematics=True, redundant_kinematics_update=update
+                    )
+                    shifts = solver.data.state.redundant_shifts
+                    self.assertEqual(solver.detects_redundant_kinematics_once, update == "once")
+
+                    # Check that only the detection of the `"once"` mode releases its scratch memory
+                    self.assertEqual(solver._redundant_joints is None, update == "once")
+                    if update == "once":
+                        test.build()
+                        num_dropped = solver.detect_redundant_kinematics(test.problem)
+                        np.testing.assert_array_equal(num_dropped, (shifts.numpy() > 0.0).sum(axis=1))
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            solver.detect_redundant_kinematics(test.problem)
+                    for _ in range(2):
+                        self._solve(test, solver)
+                    shifted[update] = shifts.numpy() > 0.0
+                    lambdas[update] = solver.data.solution.lambdas.numpy().copy()
+
+                    # Check that a reset clears the dropped rows, unless they are detected once
+                    solver.reset()
+                    self.assertEqual(bool(np.any(shifts.numpy() > 0.0)), update == "once")
+                    self._solve(test, solver)
+                    np.testing.assert_array_equal(shifts.numpy() > 0.0, shifted[update])
+
+                # Check that all detect the same rows and give the same solution
+                self.assertGreater(int(shifted["always"].sum()), 0)
+                for update in ("checked", "once"):
+                    np.testing.assert_array_equal(shifted[update], shifted["always"])
+                    np.testing.assert_allclose(
+                        lambdas[update], lambdas["always"], rtol=0.0, atol=1e-4 * np.abs(lambdas["always"]).max()
+                    )
+
+    def test_01a_kinematic_rows_skip_floor_with_detection(self):
+        """Check that only the kinematic rows covered by the shifts skip the bilateral floor."""
+        floor = np.float32(BILATERAL_DIAGONAL_FLOOR)
+        offset = wp.array([1, 2], dtype=wp.int32, device=self.device)
+        for shifts, expected in (
+            (np.zeros((2, 0)), [[floor] * 4, [floor] * 4]),
+            (np.array([[0.0, 1.0], [1.0, 0.0]]), [[floor, 0.0, 1.0, floor], [floor, floor, 1.0, 0.0]]),
+        ):
+            with self.subTest(covered_rows=shifts.shape[1]):
+                out = wp.zeros((2, 4), dtype=wp.float32, device=self.device)
+                wp.launch(
+                    _eval_bilateral_diagonal_shift,
+                    dim=out.shape,
+                    inputs=[offset, wp.array(shifts, dtype=wp.float32, device=self.device), out],
+                    device=self.device,
+                )
+                np.testing.assert_array_equal(out.numpy(), np.array(expected, dtype=np.float32))
+
+    def test_02_public_solver_detects_once_at_creation(self):
+        """Check that the public solver detects the redundant rows of models with loops at creation, not in steps,
+        if enabled."""
+        self.assertFalse(kamino_config.SCCSolverConfig().detect_redundant_kinematics)
+        self.assertEqual(kamino_config.SCCSolverConfig().redundant_kinematics_update, "once")
+        for sparse in (False, True):
+            for name, builder_fn, detect, has_loops in (
+                ("fourbar", basics.build_boxes_fourbar, True, True),
+                ("fourbar_default", basics.build_boxes_fourbar, False, True),
+                ("nunchaku", basics.build_boxes_nunchaku, True, False),
+            ):
+                with self.subTest(sparse=sparse, model=name):
+                    model = builder_fn(ground=False).finalize(device=self.device)
+                    config = SolverKamino.Config(dynamics_solver="scc", sparse_dynamics=sparse, sparse_jacobian=sparse)
+                    config.scc.detect_redundant_kinematics = detect
+                    solver = SolverKamino(model, config=config)
+                    solver_fd = solver._solver_kamino.solver_fd
+                    self.assertEqual(solver_fd.detects_redundant_kinematics_once, detect and has_loops)
+                    shifts = solver_fd.data.state.redundant_shifts
+                    self.assertEqual(int(np.count_nonzero(shifts.numpy())) > 0, detect and has_loops)
+
+                    # Check that the shifts cover the kinematic rows, which then skip the floor, if enabled
+                    self.assertEqual(shifts.shape[1] > 0, detect)
+
+                    # Check that the steps do not detect the redundant rows
+                    state_in, state_out = model.state(), model.state()
+                    with mock.patch.object(solver_fd, "_detect_redundant_rows") as detect_rows:
+                        solver.step(state_in, state_out, control=None, contacts=None, dt=1e-3)
+                    detect_rows.assert_not_called()
+                    self.assertTrue(np.all(np.isfinite(state_out.body_q.numpy())))
 
 
 class TestSCCSparseDecoupledJointRows(NewtonTestCase):

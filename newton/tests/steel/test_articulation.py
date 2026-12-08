@@ -375,6 +375,38 @@ def test_world_parent_closure_holds_hanging_load(test, device):
         test.assertLess(gap, 3.0e-3)
 
 
+def test_world_parent_closure_holds_distance_root(test, device):
+    """Keep a world closure shut while a root DISTANCE joint pulls its anchor back from past its bound."""
+    cap, start = 0.005, 0.02
+    child_anchor = np.array([0.0, 0.0, -0.2])
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = b.add_link(mass=1.0, com=wp.vec3(0.05, 0.0, -0.1), inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    b.add_articulation([b.add_joint_distance(-1, body, max_distance=cap)])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+        closure = b.add_joint_ball(
+            -1,
+            body,
+            parent_xform=wp.transform(wp.vec3(*(child_anchor + np.array([0.0, start, 0.0]))), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(*child_anchor), wp.quat_identity()),
+        )
+    # The anchor starts past the bound with the closure shut.
+    b.joint_q[0:3] = [0.0, start, 0.0]
+    model = b.finalize(device=device)
+    solver = SolverSteel(model, enable_joint_limits=True)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    gaps = []
+    for _ in range(120):
+        solver.step(state_0, state_1, control, None, 1.0 / 480.0)
+        state_0, state_1 = state_1, state_0
+        gaps.extend(_anchor_gaps(model, state_0, [closure]))
+    test.assertTrue(np.isfinite(gaps).all())
+    test.assertLess(max(gaps), 3.0e-3)
+    test.assertAlmostEqual(float(np.linalg.norm(state_0.joint_q.numpy()[0:3])), cap, delta=1.0e-4)
+
+
 def test_model_edits_release_and_reanchor_closures(test, device):
     """Release closures through Model.joint_enabled, re-anchor them through joint_X_p and engage them again."""
     b, carrier, load, joints = _build_carried_load()
@@ -1132,6 +1164,7 @@ for _name in (
 for _name in (
     "test_kinematic_parent_closure_carries_load",
     "test_world_parent_closure_holds_hanging_load",
+    "test_world_parent_closure_holds_distance_root",
     "test_model_edits_release_and_reanchor_closures",
     "test_disabled_loop_joint_starts_released",
     "test_kinematic_parent_turning_dynamic_is_rejected",

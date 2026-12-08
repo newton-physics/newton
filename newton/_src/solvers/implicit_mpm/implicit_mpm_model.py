@@ -23,8 +23,6 @@ if TYPE_CHECKING:
 _INFINITY = wp.constant(1.0e12)
 """Value above which quantities are considered infinite"""
 
-_EPSILON = wp.constant(1.0 / _INFINITY)
-"""Value below which quantities are considered zero"""
 
 _DEFAULT_PROJECTION_THRESHOLD = 0.01
 """Default threshold for projection outside of collider, as a fraction of the voxel size"""
@@ -91,8 +89,10 @@ def _get_shape_mesh(
     """Get a shape mesh from a model. With ``closed_planes``, planes become slabs below their surface, as deep as
     they are wide, so that winding numbers classify the half-space below them as inside."""
 
-    if geo_type == newton.GeoType.MESH:
+    if geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH):
         src_mesh = model.shape_source[shape_id]
+        if geo_type == newton.GeoType.CONVEX_MESH:
+            src_mesh = src_mesh.compute_convex_hull()
         vertices = src_mesh.vertices * np.array(geo_scale)
         indices = src_mesh.indices
         return newton.Mesh(vertices, indices, compute_inertia=False)

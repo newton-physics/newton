@@ -33,8 +33,6 @@ from newton.utils import bourke_color_map
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DRONE_PATH = newton.examples.get_asset("crazyflie.usd")  # Path to input drone asset
-
 
 @wp.struct
 class Propeller:

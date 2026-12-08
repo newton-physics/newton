@@ -1594,7 +1594,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         frequency = model.AttributeFrequency
         orders = {}
         range_maps = {}
-        for family_frequency in (frequency.CURVE, frequency.SURFACE, frequency.VOLUME):
+        for family_frequency in (frequency.CURVE, frequency.SURFACE, frequency.VOLUME, frequency.POINT_SET):
             count = model._attribute_frequency_count(family_frequency)
             keep = np.ones(count, dtype=bool)
             if count:
@@ -1973,6 +1973,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         view.curve_count = len(compact.order(frequency.CURVE))
         view.surface_count = len(compact.order(frequency.SURFACE))
         view.volume_count = len(compact.order(frequency.VOLUME))
+        view.point_set_count = len(compact.order(frequency.POINT_SET))
 
         projections_by_frequency = self._compact_projections_by_frequency(compact, shape_order=shape_order)
         self._set_compact_custom_frequency_counts(view, projections_by_frequency)
@@ -3539,7 +3540,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
         substep_dt = dt / float(entry.substeps)
         if entry.state_tmp is None:
             raise RuntimeError(f"SolverCoupled.Entry {entry.name!r} is missing a substep scratch state")
+        # Solvers write only the rows they own, so both ping-pong states start from the step input.
         _copy_same_view_state(entry.state_0, entry.state_1)
+        _copy_same_view_state(entry.state_0, entry.state_tmp)
         state_in = entry.state_1
         state_out = entry.state_tmp
         for substep in range(entry.substeps):

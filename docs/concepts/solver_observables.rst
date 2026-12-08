@@ -142,6 +142,12 @@ Standard observables
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+   * - ``TENDON_SEGMENT_TENSION``, ``TENDON_SEGMENT_LENGTH``,
+       ``TENDON_SEGMENT_ELONGATION``, ``TENDON_SEGMENT_ACTIVE``
+     - Axial tension [N], straight length [m], signed elongation [m], or activity,
+       indexed by authored tendon segment. The fields use the lowercase kind names.
+     - :class:`~newton.solvers.SolverXPBD` and :class:`~newton.solvers.SolverVBD`
+       (with at least one VBD iteration and native rigid-body integration)
 
 :class:`~newton.solvers.SolverKamino` computes acceleration as the discrete
 step-average ``(body_qd_out - body_qd_in) / dt``. Across an impact, this includes
@@ -525,11 +531,16 @@ container, and pass it through the step:
    imu.update(state_out, observables=observables)
    contact_sensor.update(state_in, contacts, observables=observables)
 
-The viewer follows the same pattern:
+The viewer follows the same pattern—pass ``observables`` to
+:meth:`~newton.viewer.ViewerBase.log_contacts` for contact rendering and
+inspection, or to :meth:`~newton.viewer.ViewerBase.log_observables` to expose
+requested observables in the inspection workspace without logging contacts:
 
 .. code-block:: python
 
    viewer.log_contacts(contacts, state_in, observables=observables)
+   # Or, when not logging contacts:
+   viewer.log_observables(observables)
 
 Substep scheduling
 ------------------
@@ -626,8 +637,7 @@ final configuration of the step -- the forces the last iteration balanced -- not
 averages; records without penetration are zero.
 
 For soft contacts this is the penalty law at the contact's mixed material stiffness, damping
-on the normal gap rate (while the contact point approaches the surface and, with the default
-``soft_contact_damping_bidirectional=True``, while it separates), and regularized Coulomb
+on the normal gap rate while the contact point approaches the surface, and regularized Coulomb
 friction on the step's slip, bounded by the elastic normal load. Body-body contacts use the
 compliant ALM contact law with its multipliers. Both evaluations retain the step-start pose history used
 by the iterations.
@@ -723,9 +733,10 @@ Replace each removed API as follows:
      - ``solver.observables(kinds={...}, contacts=contacts)``
    * - Force export through ``solver.update_contacts()``
      - Pass contact observables to ``solver.step(..., observables=observables)``
-   * - ``SensorIMU(request_state_attributes=...)`` and
-       ``SensorContact(request_contact_attributes=...)``
-     - Omit the argument and pass ``observables=`` to the sensor's ``update()``
+   * - ``SensorIMU(request_state_attributes=True)`` and
+       ``SensorContact(request_contact_attributes=True)``
+     - Omit the argument and pass ``observables=`` to the sensor's ``update()``.
+       ``True`` raises ``ValueError``; ``False`` is deprecated and has no effect.
 
 MuJoCo and Kamino keep geometry-only ``update_contacts()`` for their native
 contact detection.

@@ -26,6 +26,8 @@ from .constants import (
     DEFAULT_LIMIT_SOLREF_TIMECONST,
     FLOAT64_EPS,
     HINGE_CONNECT_HALF_SPAN,
+    MJ_MAXIMP,
+    MJ_MINIMP,
     MJ_MINMU,
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
@@ -131,10 +133,8 @@ def write_contact(
 
 @wp.func
 def contact_params(
-    mj_minval: float,
     geom_condim: wp.array[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_friction: wp.array2d[wp.vec3],
@@ -163,12 +163,8 @@ def contact_params(
         condim = condim2
         resolved_friction = geom_friction[worldid, g2]
     else:
-        solmix1 = geom_solmix[worldid, g1]
-        solmix2 = geom_solmix[worldid, g2]
-        mix = safe_div(solmix1, solmix1 + solmix2)
-        mix = wp.where((solmix1 < mj_minval) and (solmix2 < mj_minval), 0.5, mix)
-        mix = wp.where((solmix1 < mj_minval) and (solmix2 >= mj_minval), 0.0, mix)
-        mix = wp.where((solmix1 >= mj_minval) and (solmix2 < mj_minval), 1.0, mix)
+        # MuJoCo 4.1 averages equal-priority parameters (option solmix="average").
+        mix = 0.5
         condim = wp.max(condim1, condim2)
         resolved_friction = wp.max(geom_friction[worldid, g1], geom_friction[worldid, g2])
 
@@ -184,10 +180,18 @@ def contact_params(
     margin = geom_margin[worldid, g1] + geom_margin[worldid, g2]
     gap = geom_gap[worldid, g1] + geom_gap[worldid, g2]
 
-    if geom_solref[worldid, g1].x > 0.0 and geom_solref[worldid, g2].x > 0.0:
-        solref = mix * geom_solref[worldid, g1] + (1.0 - mix) * geom_solref[worldid, g2]
+    solref1 = geom_solref[worldid, g1]
+    solref2 = geom_solref[worldid, g2]
+    if p1 > p2:
+        solref = solref1
+    elif p2 > p1:
+        solref = solref2
+    elif solref1.x > 0.0 and solref2.x > 0.0:
+        # Average standard (time constant, damping ratio) references.
+        solref = mix * solref1 + (1.0 - mix) * solref2
     else:
-        solref = wp.min(geom_solref[worldid, g1], geom_solref[worldid, g2])
+        # Take the stiffer reference if either uses the direct (-stiffness, -damping) format.
+        solref = wp.min(solref1, solref2)
 
     solreffriction = wp.vec2(0.0, 0.0)
 
@@ -492,6 +496,62 @@ def eval_mujoco_coupling_effective_mass_block_kernel(
     out_inertia[tid] = inertia
 
 
+@wp.struct
+class ConvertedContactSet:
+    """Contact set and timestep of the last contact conversion.
+
+    Tracked only while the hydroelastic patch response is enabled.
+    """
+
+    buffer_id: wp.int64
+    """Identity of the converted :class:`~newton.Contacts` buffer."""
+    generation: wp.int32
+    """Contact generation of that buffer."""
+    timestep: float
+    """Timestep [s] of the converted contact parameters."""
+
+
+@wp.func
+def _contact_conversion_mode(
+    generation: int,
+    last_generation: int,
+    contact_buffer_id: wp.int64,
+    converted_set: wp.array[ConvertedContactSet],
+    timestep: float,
+    recovery: MeshRecoveryData,
+    compact_stale: bool,
+):
+    """Return whether to convert every contact field and whether the contact set is new."""
+    # An expired recovery row must release its slot even when the detection
+    # generation is held. Actuators also consume the packed table directly.
+    full = generation != last_generation or (compact_stale and has_recovery_contacts(recovery, generation))
+    new_set = False
+    if converted_set:
+        last = converted_set[0]
+        new_set = last.buffer_id != contact_buffer_id or last.generation != generation
+        # Pressure contact parameters depend on the timestep.
+        full = full or new_set or last.timestep != timestep
+    return full, new_set
+
+
+@wp.func
+def _hydroelastic_solref(stiffness: float, damping: float, invweight: float, timestep: float, is_discrete: bool):
+    """Map an implicit spring-damper through native MuJoCo contact parameters."""
+    damping = wp.max(damping, 0.0)
+    imp = float(MJ_MINIMP)
+    # Discrete integration already makes the spring and damper implicit.
+    if not is_discrete:
+        damping += timestep * stiffness
+        scaled_weight = invweight * timestep * damping
+        # Reciprocal form avoids inf / inf for very stiff contacts.
+        imp = wp.clamp(1.0 / (1.0 + 1.0 / wp.max(scaled_weight, FLOAT64_EPS)), MJ_MINIMP, MJ_MAXIMP)
+    factor = invweight * (1.0 - imp)
+    if not is_discrete:
+        # Do not amplify the reference acceleration at the upper impedance bound.
+        factor = wp.min(factor, imp / (timestep * damping))
+    return wp.vec2(-stiffness * factor, -damping * factor), vec5(imp, imp, 0.001, 1.0, 0.5)
+
+
 @wp.func
 def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) -> wp.vec2:
     """Limit the positional recovery target independently of the contact distance."""
@@ -506,7 +566,6 @@ def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) ->
 # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
 @wp.kernel(module="unique", module_options={"fast_math": True})
 def convert_newton_contacts_to_mjwarp_kernel(
-    mj_minval: float,
     body_q: wp.array[wp.transform],
     shape_body: wp.array[int],
     body_flags: wp.array[int],
@@ -517,7 +576,6 @@ def convert_newton_contacts_to_mjwarp_kernel(
     body_invweight0: wp.array2d[wp.vec2],
     geom_condim: wp.array[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_friction: wp.array2d[wp.vec3],
@@ -571,6 +629,11 @@ def convert_newton_contacts_to_mjwarp_kernel(
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
     tid_to_cid: wp.array[wp.int32],
+    contact_buffer_id: wp.int64,
+    converted_set: wp.array[ConvertedContactSet],
+    hydroelastic_shape_enabled: wp.array[bool],
+    hydroelastic_pressure: wp.array[bool],
+    is_discrete: bool,
     recovery: MeshRecoveryData,
     world_timestep: wp.array[float],
     refsafe: bool,
@@ -580,7 +643,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     # reset by _sync_nacon_count after each pass.
     #
     # When the contact set hasn't changed since the last full pass
-    # (contact_generation == last_contact_generation), the kernel takes a
+    # (see _contact_conversion_mode), the kernel takes a
     # fast path that only recomputes the body-q-dependent fields (dist, pos)
     # and resets efc_address.  All other MJWarp contact fields (frame,
     # friction, solref, solimp, condim, geom, worldid, includemargin) are
@@ -593,13 +656,25 @@ def convert_newton_contacts_to_mjwarp_kernel(
         return
 
     gen = contact_generation[0]
-    last_gen = last_contact_generation[0]
-    # An expired recovery row must release its slot even when the detection
-    # generation is held. Actuators also consume the packed table directly.
-    if gen != last_gen or (compact_stale and has_recovery_contacts(recovery, gen)):
+    # step() sets one timestep for every world.
+    needs_full, new_contact_set = _contact_conversion_mode(
+        gen,
+        last_contact_generation[0],
+        contact_buffer_id,
+        converted_set,
+        world_timestep[0],
+        recovery,
+        compact_stale,
+    )
+
+    if needs_full:
         # ── FULL PATH ────────────────────────────────────────────────────
-        # Runs on the first substep after collision detection.  Identical to
-        # the original kernel plus recording the tid→cid mapping.
+        # Runs when _contact_conversion_mode asks for it, normally on the first
+        # substep after collision detection.  Records the tid→cid mapping.
+
+        if new_contact_set:
+            # A row that is skipped below stays an ordinary contact while this set is held.
+            hydroelastic_pressure[tid] = False
 
         if tid == 0 and not compact_stale and count > naconmax:
             wp.printf(
@@ -688,10 +763,8 @@ def convert_newton_contacts_to_mjwarp_kernel(
             worldid = body_b // bodies_per_world
 
         margin, _gap, condim, friction, solref, solreffriction, solimp, mix = contact_params(
-            mj_minval,
             geom_condim,
             geom_priority,
-            geom_solmix,
             geom_solref,
             geom_solimp,
             geom_friction,
@@ -700,6 +773,16 @@ def convert_newton_contacts_to_mjwarp_kernel(
             geoms,
             worldid,
         )
+
+        is_pressure = False
+        if hydroelastic_shape_enabled:
+            if new_contact_set:
+                # A speculative row carries an activation stiffness, not a pressure stiffness, and
+                # keeps it after it closes. Classify each row once, when its set is first converted.
+                hydroelastic_pressure[tid] = (
+                    hydroelastic_shape_enabled[shape_a] and hydroelastic_shape_enabled[shape_b] and dist < margin
+                )
+            is_pressure = hydroelastic_pressure[tid]
 
         # Only SLIDING_ROLLING shapes give condim 6 to a contact in which no shape enables torsional friction.
         if shape_material_friction_mode and condim == 6:
@@ -788,7 +871,17 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if rigid_contact_stiffness:
             contact_ke = rigid_contact_stiffness[tid]
             invweight = body_invweight0[worldid, mj_body_a][0] + body_invweight0[worldid, mj_body_b][0]
-            if contact_ke > 0.0 and invweight > 0.0 and solimp[1] < 1.0:
+            if is_pressure and contact_ke > 0.0 and invweight > 0.0:
+                h = world_timestep[worldid % world_timestep.shape[0]]
+                solref, solimp = _hydroelastic_solref(contact_ke, rigid_contact_damping[tid], invweight, h, is_discrete)
+                if condim > 1:
+                    # Match normal damping even when impedance reaches its lower bound.
+                    rate = -solref[1] / solimp[1]
+                    if is_discrete:
+                        # Compensate discrete's b / (1 + h*b), to the impedance-floor accuracy.
+                        rate = 1.0 / (h * MJ_MINIMP)
+                    solreffriction = wp.vec2(0.0, -rate * solimp[1])
+            elif contact_ke > 0.0 and invweight > 0.0 and solimp[1] < 1.0:
                 imp = solimp[1]
                 factor = _normal_contact_gain_factor(
                     invweight,
@@ -933,13 +1026,31 @@ def _sync_nacon_count(
     last_nacon_count: wp.array[wp.int32],
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
+    contact_buffer_id: wp.int64,
+    converted_set: wp.array[ConvertedContactSet],
+    world_timestep: wp.array[float],
     recovery: MeshRecoveryData,
     compact_stale: bool,
     naconmax: int,
 ):
     """Publish the compacted count and reset scratch storage for the next pass."""
     gen = contact_generation[0]
-    if gen != last_contact_generation[0] or (compact_stale and has_recovery_contacts(recovery, gen)):
+    needs_full, _new_contact_set = _contact_conversion_mode(
+        gen,
+        last_contact_generation[0],
+        contact_buffer_id,
+        converted_set,
+        world_timestep[0],
+        recovery,
+        compact_stale,
+    )
+    if converted_set:
+        converted = ConvertedContactSet()
+        converted.buffer_id = contact_buffer_id
+        converted.generation = gen
+        converted.timestep = world_timestep[0]
+        converted_set[0] = converted
+    if needs_full:
         last_nacon_count[0] = contact_count[0]
         last_contact_generation[0] = gen
         if compact_stale and contact_count[0] > naconmax:
@@ -1565,7 +1676,6 @@ def create_convert_mjw_contacts_to_newton_kernel():
         mj_geom_bodyid: wp.array[int],
         mj_xpos: wp.array2d[wp.vec3],
         mj_xquat: wp.array2d[wp.quatf],
-        njmax: int,
         newton_to_mjw: wp.array[wp.int32],
         mj_xipos: wp.array2d[wp.vec3],
         # outputs
@@ -1645,7 +1755,6 @@ def create_convert_mjw_contacts_to_newton_kernel():
                 mj_contact_efc_address,
                 mj_contact_adhesion,
                 mj_efc_force,
-                njmax,
                 mj_nacon,
                 world,
                 contact_idx,
@@ -2614,7 +2723,6 @@ def update_geom_properties_kernel(
     shape_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     shape_geom_solimp: wp.array[vec5],
-    shape_geom_solmix: wp.array[float],
     shape_mjc_solref: wp.array[wp.vec2f],
     shape_mjc_solref_mode: wp.array[wp.int32],
     shape_margin: wp.array[float],
@@ -2626,7 +2734,6 @@ def update_geom_properties_kernel(
     geom_pos: wp.array2d[wp.vec3f],
     geom_quat: wp.array2d[wp.quatf],
     geom_solimp: wp.array2d[vec5],
-    geom_solmix: wp.array2d[float],
     geom_gap: wp.array2d[float],
     geom_margin: wp.array2d[float],
     geom_aabb: wp.array3d[wp.vec3f],
@@ -2677,10 +2784,6 @@ def update_geom_properties_kernel(
     # update geom_solimp from custom attribute
     if shape_geom_solimp:
         geom_solimp[world, geom_idx] = shape_geom_solimp[shape_idx]
-
-    # update geom_solmix from custom attribute
-    if shape_geom_solmix:
-        geom_solmix[world, geom_idx] = shape_geom_solmix[shape_idx]
 
     geom_gap[world, geom_idx] = shape_gap[shape_idx]
     geom_margin[world, geom_idx] = shape_margin[shape_idx]
@@ -2783,7 +2886,7 @@ def sync_static_geom_xposes_kernel(
     body_xpos: wp.array2d[wp.vec3],
     body_xquat: wp.array2d[wp.quat],
     geom_xpos: wp.array2d[wp.vec3],
-    geom_xmat: wp.array2d[wp.mat33],
+    geom_xquat: wp.array2d[wp.quat],
 ):
     """Refresh per-world poses for geoms on bodies welded to the world."""
     world, geom = wp.tid()
@@ -2794,7 +2897,7 @@ def sync_static_geom_xposes_kernel(
     body_q = quat_wxyz_to_xyzw(body_xquat[world, body])
     geom_q = quat_wxyz_to_xyzw(geom_quat[world, geom])
     geom_xpos[world, geom] = body_xpos[world, body] + wp.quat_rotate(body_q, geom_pos[world, geom])
-    geom_xmat[world, geom] = wp.quat_to_matrix(body_q * geom_q)
+    geom_xquat[world, geom] = quat_xyzw_to_wxyz(body_q * geom_q)
 
 
 @wp.kernel
@@ -2805,7 +2908,7 @@ def sync_site_xposes_kernel(
     body_xpos: wp.array2d[wp.vec3],
     body_xquat: wp.array2d[wp.quat],
     site_xpos: wp.array2d[wp.vec3],
-    site_xmat: wp.array2d[wp.mat33],
+    site_xquat: wp.array2d[wp.quat],
 ):
     """Refresh derived site poses after per-world model updates."""
     world, site = wp.tid()
@@ -2813,7 +2916,7 @@ def sync_site_xposes_kernel(
     body_q = quat_wxyz_to_xyzw(body_xquat[world, body])
     site_q = quat_wxyz_to_xyzw(site_quat[world, site])
     site_xpos[world, site] = body_xpos[world, body] + wp.quat_rotate(body_q, site_pos[world, site])
-    site_xmat[world, site] = wp.quat_to_matrix(body_q * site_q)
+    site_xquat[world, site] = quat_xyzw_to_wxyz(body_q * site_q)
 
 
 @wp.kernel

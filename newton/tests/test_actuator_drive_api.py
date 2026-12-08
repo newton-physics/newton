@@ -6,6 +6,7 @@
 import types
 import typing
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -13,10 +14,56 @@ import warp as wp
 import newton
 import newton.actuators as actuators
 from newton import NewtonDeprecationWarning
+from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY
+from newton.tests.unittest_utils import requires
 
 
 class TestActuatorDriveAPI(unittest.TestCase):
     """Verify the canonical actuator drive API."""
+
+    def test_schema_discovery_tracks_component_registration(self):
+        """Report registered component schemas by kind as sorted tuple snapshots."""
+        kinds = actuators.ComponentKind
+        base_schemas = {"NewtonActuatorControlBaseAPI", "NewtonActuatorClampingBaseAPI"}
+        with patch.dict(_SCHEMA_REGISTRY):
+            before = actuators.get_actuator_schemas()
+            actuators.register_actuator_component("TestDiscoveryDriveAPI", actuators.DrivePD, kinds.DRIVE)
+            after = actuators.get_actuator_schemas()
+            drives = actuators.get_actuator_schemas(kind=kinds.DRIVE)
+            for schemas in (before, after, drives):
+                self.assertIsInstance(schemas, tuple)
+                self.assertEqual(list(schemas), sorted(schemas))
+            self.assertNotIn("TestDiscoveryDriveAPI", before)
+            self.assertIn("TestDiscoveryDriveAPI", after)
+            self.assertIn("TestDiscoveryDriveAPI", drives)
+            self.assertNotIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas(kind=kinds.CLAMPING))
+            # Base API schemas are not components: only the unfiltered query reports them.
+            self.assertLessEqual(base_schemas, set(after))
+            for kind in kinds:
+                self.assertFalse(base_schemas & set(actuators.get_actuator_schemas(kind=kind)))
+            with self.assertRaises(TypeError):
+                actuators.get_actuator_schemas(kind="drive")
+        self.assertNotIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
+
+    @requires("pxr.Usd")
+    def test_discovered_schema_is_parsed_from_usd(self):
+        """Parse a prim authored with a schema that discovery reports."""
+        from pxr import Sdf, Usd
+
+        with patch.dict(_SCHEMA_REGISTRY):
+            actuators.register_actuator_component(
+                "TestDiscoveryDriveAPI", actuators.DrivePD, actuators.ComponentKind.DRIVE
+            )
+            self.assertIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
+            stage = Usd.Stage.CreateInMemory()
+            stage.DefinePrim("/Joint", "PhysicsRevoluteJoint")
+            prim = stage.DefinePrim("/Actuator", "NewtonActuator")
+            prim.AddAppliedSchema("TestDiscoveryDriveAPI")
+            prim.CreateRelationship("newton:targets").SetTargets(["/Joint"])
+            prim.CreateAttribute("newton:kp", Sdf.ValueTypeNames.Float).Set(2.0)
+            parsed = actuators.parse_actuator_prim(prim)
+            self.assertIs(parsed.drive_class, actuators.DrivePD)
+            self.assertEqual(parsed.drive_kwargs["kp"], 2.0)
 
     def test_joint_space_response_public_method_type_hints(self):
         """Keep JointSpaceResponse's public methods fully annotated."""
@@ -165,14 +212,14 @@ class TestActuatorDriveAPI(unittest.TestCase):
             kd=wp.array([0.0], dtype=wp.float32),
         )
         drive.custom_inputs = ("drive_input",)
-        delay = actuators.InputProcessorDelay(delay_steps=wp.array([0], dtype=wp.int32), max_delay=1)
+        delay = actuators.CommandInterfaceDelay(delay_steps=wp.array([0], dtype=wp.int32), max_delay=1)
         delay.custom_inputs = ("delay_input",)
         clamping = actuators.ClampingMaxEffort(max_effort=wp.array([1.0], dtype=wp.float32))
         clamping.custom_inputs = ("clamping_input",)
         actuator = actuators.Actuator(
             indices=wp.array([0], dtype=wp.uint32),
             drive=drive,
-            input_processors=[delay],
+            command_interface=delay,
             clamping=[clamping],
         )
         builder = newton.ModelBuilder()
@@ -213,8 +260,8 @@ class TestActuatorDriveAPI(unittest.TestCase):
         self.assertTrue(hasattr(model.control(), "estimated_load"))
         self.assertFalse(hasattr(model.state(), "estimated_load"))
 
-    def test_deprecated_delay_arguments_match_input_processor(self):
-        """Deprecated delay arguments warn and delay targets exactly like the Delay input processor."""
+    def test_deprecated_delay_arguments_match_interface(self):
+        """Deprecated delay arguments warn and delay targets exactly like the delay command interface."""
 
         def build(**actuator_kwargs) -> newton.Model:
             builder = newton.ModelBuilder()
@@ -236,7 +283,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
                 efforts.append(float(control.joint_f.numpy()[0]))
             return efforts
 
-        model = build(input_processors=[(actuators.InputProcessorDelay, {"delay_steps": 2})])
+        model = build(command_interface=(actuators.CommandInterfaceDelay, {"delay_steps": 2}))
         expected = run(model.actuators[0], model)
         np.testing.assert_allclose(expected, [10.0, 10.0, 10.0, 20.0])
 
@@ -245,10 +292,10 @@ class TestActuatorDriveAPI(unittest.TestCase):
         np.testing.assert_allclose(run(legacy_model.actuators[0], legacy_model), expected)
 
         with self.assertWarnsRegex(NewtonDeprecationWarning, "1.9"):
-            self.assertIs(newton.actuators.Delay, actuators.InputProcessorDelay)
+            self.assertIs(newton.actuators.Delay, actuators.CommandInterfaceDelay)
 
         legacy_drive = actuators.DrivePD(kp=wp.array([10.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32))
-        legacy_delay = actuators.InputProcessorDelay(delay_steps=wp.array([2], dtype=wp.int32))
+        legacy_delay = actuators.CommandInterfaceDelay(delay_steps=wp.array([2], dtype=wp.int32))
         with self.assertWarnsRegex(NewtonDeprecationWarning, "1.9"):
             legacy_actuator = actuators.Actuator(
                 indices=wp.array([0], dtype=wp.uint32), drive=legacy_drive, delay=legacy_delay
@@ -256,49 +303,42 @@ class TestActuatorDriveAPI(unittest.TestCase):
         np.testing.assert_allclose(run(legacy_actuator, model), expected)
 
     def test_deprecated_delay_aliases_warn_and_forward(self):
-        """Every deprecated delay alias warns with the 1.9 deprecation and reaches the input processor."""
+        """Every deprecated delay alias warns with the 1.9 deprecation and reaches the command interface."""
         from newton.actuators import ComponentKind  # noqa: PLC0415
 
         drive = actuators.DrivePD(kp=wp.array([10.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32))
-        delay = actuators.InputProcessorDelay(delay_steps=wp.array([2], dtype=wp.int32))
-        actuator = actuators.Actuator(indices=wp.array([0], dtype=wp.uint32), drive=drive, input_processors=[delay])
+        delay = actuators.CommandInterfaceDelay(delay_steps=wp.array([2], dtype=wp.int32))
+        actuator = actuators.Actuator(indices=wp.array([0], dtype=wp.uint32), drive=drive, command_interface=delay)
         deprecated = self.assertWarnsRegex(NewtonDeprecationWarning, "1.9")
 
         with deprecated:
             self.assertIs(actuator.delay, delay)
-        replacement = actuators.InputProcessorDelay(delay_steps=wp.array([1], dtype=wp.int32))
+        replacement = actuators.CommandInterfaceDelay(delay_steps=wp.array([1], dtype=wp.int32))
         with deprecated:
             actuator.delay = replacement
-        self.assertEqual(actuator.input_processors, [replacement])
+        self.assertIs(actuator.command_interface, replacement)
 
         state = actuator.state()
         with deprecated:
-            self.assertIs(state.delay_state, state.input_processor_states[0])
+            self.assertIs(state.delay_state, state.command_interface_state)
         with deprecated:
-            legacy_state = actuators.Actuator.State(delay_state=state.input_processor_states[0])
-        self.assertIs(legacy_state.input_processor_states[0], state.input_processor_states[0])
+            legacy_state = actuators.Actuator.State(delay_state=state.command_interface_state)
+        self.assertIs(legacy_state.command_interface_state, state.command_interface_state)
 
         with deprecated:
             entry = newton.ModelBuilder.ActuatorEntry(
                 actuators.DrivePD, (), (), {}, [0], [0], [{"kp": 1.0, "kd": 0.0}], [{"delay_steps": 2}], [[]]
             )
-        self.assertEqual(entry.input_processor_classes, (actuators.InputProcessorDelay,))
+        self.assertIs(entry.command_interface_class, actuators.CommandInterfaceDelay)
         with deprecated:
             self.assertEqual(entry.delay_args, [{"delay_steps": 2}])
         with deprecated:
             entry.delay_args = [{"delay_steps": 3}]
-        self.assertEqual(entry.input_processor_args, [[{"delay_steps": 3}]])
+        self.assertEqual(entry.command_interface_args, [{"delay_steps": 3}])
 
         for legacy in (lambda: ComponentKind.DELAY, lambda: ComponentKind["DELAY"], lambda: ComponentKind("delay")):
             with deprecated:
-                self.assertIs(legacy(), ComponentKind.INPUT_PROCESSOR)
-
-        targets = wp.array([1.0], dtype=wp.float32)
-        indices = wp.array([0], dtype=wp.uint32)
-        delay_state, next_state = replacement.state(1, actuator.device), replacement.state(1, actuator.device)
-        with deprecated:
-            replacement.update_state(targets, targets, None, indices, indices, delay_state, next_state)
-        np.testing.assert_array_equal(next_state.num_pushes.numpy(), [1])
+                self.assertIs(legacy(), ComponentKind.COMMAND_INTERFACE)
 
 
 if __name__ == "__main__":

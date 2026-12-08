@@ -30,6 +30,7 @@ from newton._src.solvers.kamino._src.linalg import (
 )
 from newton._src.solvers.kamino._src.linalg.utils.matrix import SquareSymmetricMatrixProperties
 from newton._src.solvers.kamino._src.linalg.utils.range import in_range_via_gaussian_elimination
+from newton._src.solvers.kamino._src.solvers.common import check_uniform_redundancy_config
 from newton._src.solvers.kamino._src.solvers.padmm import PADMMSolver, PADMMWarmStartMode
 from newton._src.solvers.kamino._src.solvers.padmm.math import (
     project_to_coulomb_cone,
@@ -1089,7 +1090,7 @@ class TestPADMMSolver(NewtonTestCase):
         self.assertEqual(int(status["restart"]), 0)
         self.assertEqual(int(status["num_restarts"]), 0)
 
-    def test_11_apadmm_honors_per_world_iteration_budgets(self):
+    def test_11_padmm_honors_per_world_iteration_budgets(self):
         """Give each world exactly its own iteration budget when the budgets differ.
 
         A world that exhausts its budget must stop advancing rather than keep stepping on
@@ -1099,8 +1100,8 @@ class TestPADMMSolver(NewtonTestCase):
         budgets = [3, 8]
         modes = [False, True] if self.default_device.is_cuda else [False]
 
-        for use_graph_conditionals in modes:
-            with self.subTest(use_graph_conditionals=use_graph_conditionals):
+        for use_acceleration, use_graph_conditionals in itertools.product((False, True), modes):
+            with self.subTest(use_acceleration=use_acceleration, use_graph_conditionals=use_graph_conditionals):
 
                 def builder_fn():
                     builder = ModelBuilder()
@@ -1128,7 +1129,7 @@ class TestPADMMSolver(NewtonTestCase):
                     problem=test.problem,
                     config=configs,
                     warmstart=PADMMWarmStartMode.NONE,
-                    use_acceleration=True,
+                    use_acceleration=use_acceleration,
                     use_graph_conditionals=use_graph_conditionals,
                 )
                 solver.coldstart()
@@ -1136,6 +1137,47 @@ class TestPADMMSolver(NewtonTestCase):
 
                 status = solver.data.status.numpy()
                 self.assertEqual([int(status[w][1]) for w in range(len(budgets))], budgets)
+
+    def test_11b_padmm_stops_linear_solves_of_converged_worlds(self):
+        """Run the direct linear solves of a world until it converges, while the other worlds continue."""
+        budget = 40  # the unrolled loop runs past the convergence of both worlds
+
+        def builder_fn():
+            builder = ModelBuilder()
+            builder.replicate(basics.build_box_pendulum(ground=False), copy_count=2)
+            return builder
+
+        for use_acceleration in (False, True):
+            with self.subTest(use_acceleration=use_acceleration):
+                test = TestSetup(builder_fn=builder_fn, max_world_contacts=1, device=self.default_device)
+                test.build()
+                # The first world converges before the second one
+                options = {"max_iterations": budget, "unpenalized_bilateral_rows": False}
+                configs = [PADMMSolver.Config(primal_tolerance=t, dual_tolerance=t, **options) for t in (1e-3, 0.0)]
+                solver = PADMMSolver(
+                    model=test.model,
+                    problem=test.problem,
+                    config=configs,
+                    use_acceleration=use_acceleration,
+                    use_graph_conditionals=False,
+                )
+
+                # Count the linear solves that each world takes part in
+                linear_solver = test.problem.delassus.solver
+                solves = np.zeros(2, dtype=np.int64)
+
+                def counting_solve(b, x, active_dim, solve=linear_solver.solve, solves=solves):
+                    solves[:] += active_dim.numpy() > 0
+                    solve(b=b, x=x, active_dim=active_dim)
+
+                linear_solver.solve = counting_solve
+                solver.coldstart()
+                solver.solve(problem=test.problem)
+
+                iterations = solver.data.status.numpy()["iterations"].tolist()
+                self.assertLess(iterations[0], iterations[1])
+                self.assertLess(iterations[1], budget)
+                self.assertEqual(solves.tolist(), iterations)
 
     def assert_coulomb_cone_projection(self, cone: str, case: str, mu: float, x: list[float], expected: list[float]):
         """Assert one primal or dual Coulomb cone projection."""
@@ -1500,8 +1542,8 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                     lambdas[True], lambdas[False], rtol=0.0, atol=1e-3 * np.abs(lambdas[False]).max()
                 )
 
-    def test_05_reuse_redundant_kinematics_set(self):
-        """Check that reusing the dropped rows that pass the check gives the solution of the detection at every step."""
+    def test_05_redundant_kinematics_update(self):
+        """Check that reusing the dropped rows gives the solution of the detection at every step."""
         for sparse, linear_solver in (
             (False, LLTBlockedSolver),
             (False, LLTBlockedRCMSolver),
@@ -1515,46 +1557,71 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                 continue
             with self.subTest(sparse=sparse, linear_solver=linear_solver.__name__):
                 status, v_plus, lambdas, shifted = {}, {}, {}, {}
-                for reuse in (False, True):
+                for update in ("always", "checked", "once"):
                     test = make_redundant_fourbar(self.default_device, sparse, linear_solver=linear_solver)
                     config = PADMMSolver.Config(
-                        reuse_redundant_kinematics_set=reuse,
+                        redundant_kinematics_update=update,
                         max_iterations=500,
                         dual_tolerance=fourbar_dual_tolerance(sparse),
                     )
                     solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
+                    detection = solver._redundant_joints
 
-                    # The first solve detects the redundant rows, and the second one reuses them if enabled
+                    # Detect the redundant rows before or at the first solve, and reuse them at the second one
+                    if update == "once":
+                        test.build()
+                        D = test.problem.data.D.numpy().copy() if not sparse else None
+                        num_dropped = solver.detect_redundant_kinematics(test.problem)
+                        np.testing.assert_array_equal(num_dropped, detection.shifted.numpy().sum(axis=1))
+
+                        # Check that the detection leaves a dense Delassus matrix unshifted for the next solve
+                        if not sparse:
+                            np.testing.assert_array_equal(test.problem.data.D.numpy(), D)
                     for _ in range(2):
                         test.build()
                         solver.coldstart()
                         solver.solve(problem=test.problem)
-                    status[reuse] = solver.data.status.numpy()[0].copy()
-                    v_plus[reuse] = solver.data.solution.v_plus.numpy().copy()
-                    lambdas[reuse] = solver.data.solution.lambdas.numpy().copy()
-                    shifted[reuse] = solver._redundant_joints.shifted.numpy().copy()
-                    if reuse:
-                        self.assertEqual(int(solver._redundant_joints.pivot_rows.numpy().sum()), 0)
+                    status[update] = solver.data.status.numpy()[0].copy()
+                    v_plus[update] = solver.data.solution.v_plus.numpy().copy()
+                    lambdas[update] = solver.data.solution.lambdas.numpy().copy()
+                    shifted[update] = detection.shifted.numpy().copy()
+                    if update == "checked":
+                        self.assertEqual(int(detection.pivot_rows.numpy().sum()), 0)
 
-                        # Check that a reset detects the redundant rows again
+                    # Check that a reset detects the redundant rows again, unless they are detected once
+                    if update != "always":
+                        detection.pivot_rows.zero_()
                         solver.reset()
                         test.build()
                         solver.coldstart()
                         solver.solve(problem=test.problem)
-                        self.assertGreater(int(solver._redundant_joints.pivot_rows.numpy().sum()), 0)
-                        np.testing.assert_array_equal(solver._redundant_joints.shifted.numpy(), shifted[True])
+                        detected = int(detection.pivot_rows.numpy().sum()) > 0
+                        self.assertEqual(detected, update == "checked")
+                        np.testing.assert_array_equal(detection.shifted.numpy(), shifted[update])
 
-                # Check that both detect the same rows and converge to the same solution
-                self.assertTrue(bool(status[False]["converged"]))
-                self.assertTrue(bool(status[True]["converged"]))
-                self.assertGreater(int(shifted[True].sum()), 0)
-                np.testing.assert_array_equal(shifted[True], shifted[False])
-                np.testing.assert_allclose(
-                    v_plus[True], v_plus[False], rtol=0.0, atol=1e-4 * np.abs(v_plus[False]).max()
-                )
-                np.testing.assert_allclose(
-                    lambdas[True], lambdas[False], rtol=0.0, atol=1e-4 * np.abs(lambdas[False]).max()
-                )
+                # Check that all detect the same rows and converge to the same solution
+                self.assertGreater(int(shifted["always"].sum()), 0)
+                for update in ("always", "checked", "once"):
+                    self.assertTrue(bool(status[update]["converged"]))
+                    np.testing.assert_array_equal(shifted[update], shifted["always"])
+                    np.testing.assert_allclose(
+                        v_plus[update], v_plus["always"], rtol=0.0, atol=1e-4 * np.abs(v_plus["always"]).max()
+                    )
+                    np.testing.assert_allclose(
+                        lambdas[update], lambdas["always"], rtol=0.0, atol=1e-4 * np.abs(lambdas["always"]).max()
+                    )
+
+    def test_05a_redundant_kinematics_config_is_uniform(self):
+        """Check that the redundant kinematics settings must be the same in all worlds."""
+        uniform = [PADMMSolver.Config(), PADMMSolver.Config()]
+        check_uniform_redundancy_config(uniform, "PADMM")
+        for name, value in (
+            ("detect_redundant_kinematics", False),
+            ("redundant_kinematics_pivot_threshold", 1e-4),
+            ("redundant_kinematics_update", "once"),
+        ):
+            with self.subTest(option=name), self.assertRaises(ValueError):
+                check_uniform_redundancy_config([PADMMSolver.Config(), PADMMSolver.Config(**{name: value})], "PADMM")
 
     def test_06_redundant_kinematics_detection_requires_loops(self):
         """Check that the redundant kinematics detection is only allocated for models with closed loops."""

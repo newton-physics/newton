@@ -93,6 +93,11 @@ from .support_function import (
     support_map_accelerated,
 )
 from .types import GeoType
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # Fixed beta threshold for contact reduction - small positive value to avoid flickering
 # from numerical noise while effectively selecting only near-penetrating contacts for
@@ -118,8 +123,6 @@ CLEAR_ACTIVE_ENTRY_PARALLEL_THRESHOLD = 1024
 # scan the whole table.
 HASHTABLE_WARN_LOAD_PERCENT = 80
 
-# Vector type for tracking exported contact IDs (used in export kernels)
-exported_ids_vec_type = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.int32)
 replaced_values_vec_type = wp.types.vector(length=VALUES_PER_KEY + 1, dtype=wp.uint64)
 
 
@@ -2740,7 +2743,10 @@ def _group_contact_won(
 def create_export_group_contacts_kernel(writer_func: Any):
     """Create the kernel that writes every staged contact that won a slot of its group."""
 
-    @wp.kernel(enable_backward=False, module=f"export_group_contacts_{writer_func.__name__}")
+    kernel_module = f"export_group_contacts_{writer_func.__name__}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def export_group_contacts_kernel(
         reducer_data: GlobalContactReducerData,
         group_data: GroupReductionData,
@@ -2914,6 +2920,8 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
         contact_data.sort_sub_key = contact_fingerprints[contact_id]
         writer_func(contact_data, writer_data, -1)
 
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
+
     @wp.kernel(enable_backward=False, module=_module)
     def export_reduced_contacts_kernel(
         ht_keys: wp.array[wp.uint64],
@@ -3027,7 +3035,10 @@ def create_export_reduced_contacts_kernel(writer_func: Any):
 def create_export_marked_contacts_kernel(writer_func: Any):
     """Create the kernel that writes every contact the deterministic reduced export marked."""
 
-    @wp.kernel(enable_backward=False, module=f"export_marked_contacts_{writer_func.__name__}")
+    kernel_module = f"export_marked_contacts_{writer_func.__name__}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def export_marked_contacts_kernel(
         reducer_data: GlobalContactReducerData,
         shape_types: wp.array[int],
@@ -3047,7 +3058,7 @@ def create_export_marked_contacts_kernel(writer_func: Any):
     return export_marked_contacts_kernel
 
 
-@wp.kernel(enable_backward=False, module="unique")
+@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
 def mesh_triangle_contacts_to_reducer_kernel(
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],

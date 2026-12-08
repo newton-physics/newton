@@ -396,7 +396,8 @@ repository examples spend tuning effort, not a shared solver API.
        estimate (depending on the topology and the world count they can be
        faster or markedly slower); warm-started contacts
        (``contact_warmstart=True``), a finite ``contact_friction_gap_max``,
-       ``nesterov_momentum`` and shapes with a positive restitution coefficient
+       ``nesterov_momentum``, shapes with a positive restitution coefficient
+       and a world count whose sparse rows would pass 2**31 - 1 elements
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
        worth measuring on broad trees such as hands. The opt-in
@@ -419,7 +420,7 @@ repository examples spend tuning effort, not a shared solver API.
        joint) stay awake at any speed, even when the spring is unloaded. With
        the default contact order the residual motion of a resting stack can
        keep it awake; a deterministic contact order
-       (``CollisionPipeline(deterministic=True)``) may reduce that motion, and
+       (``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)``) may reduce that motion, and
        when angular motion is the limiting condition a larger
        ``sleep_angular_threshold``, such as 0.3 rad/s, lets islands sleep with
        more residual motion. It also puts to sleep bodies that genuinely turn
