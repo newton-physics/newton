@@ -675,8 +675,9 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
         }
 
     try:
+        resolved_control = control_class.resolve_arguments(control_kwargs)
         _validate_spaces(
-            control_kwargs.get("output_space", getattr(control_class, "output_space", OutputSpace.EFFORT)),
+            resolved_control.get("output_space", getattr(control_class, "output_space", OutputSpace.EFFORT)),
             (getattr(cls, "input_space", OutputSpace.EFFORT) for cls in clamping_classes),
             motor_class is not None,
         )

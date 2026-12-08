@@ -4046,6 +4046,8 @@ class ModelBuilder:
         # --- Resolve control kwargs and separate shared from per-DOF ---
         resolved_control = control_class.resolve_arguments(kwargs)
         unrecognized = set(kwargs) - set(resolved_control)
+        if "bias" in resolved_control:
+            unrecognized.discard("const_effort")
         if unrecognized:
             warnings.warn(
                 f"add_actuator: {control_class.__name__} ignoring "

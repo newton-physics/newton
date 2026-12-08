@@ -15,7 +15,7 @@ from .base import (
     _const_effort_alias,
     _deprecated_const_effort,
     _masked_zero_1d,
-    _pop_deprecated_const_effort,
+    _resolve_deprecated_const_effort,
 )
 
 
@@ -178,7 +178,7 @@ class ActuatorControlPID(ActuatorControlBase):
             "ki": ki,
             "kd": kd,
             "integral_max": integral_max,
-            "bias": _pop_deprecated_const_effort("ActuatorControlPID.resolve_arguments()", args),
+            "bias": _resolve_deprecated_const_effort("ActuatorControlPID.resolve_arguments()", args),
         }
 
     def __init__(

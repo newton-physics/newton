@@ -70,11 +70,11 @@ def _deprecated_const_effort(owner: str, bias: Any, const_effort: Any) -> Any:
     return const_effort
 
 
-def _pop_deprecated_const_effort(owner: str, args: dict[str, Any]) -> Any:
-    """Remove the deprecated ``const_effort`` key from *args* and return the bias it resolves to."""
+def _resolve_deprecated_const_effort(owner: str, args: dict[str, Any]) -> Any:
+    """Return the bias in *args*, also accepting its deprecated name ``const_effort``."""
     if "const_effort" not in args:
         return args.get("bias", 0.0)
-    return _deprecated_const_effort(owner, args.get("bias"), args.pop("const_effort"))
+    return _deprecated_const_effort(owner, args.get("bias"), args["const_effort"])
 
 
 _CONST_EFFORT_ATTRIBUTE_DEPRECATION_MSG = "const_effort is deprecated in Newton 1.9; use bias instead."

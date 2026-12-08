@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 import warp as wp
 
 from ..space import OutputSpace
-from .base import ActuatorControlBase, _const_effort_alias, _deprecated_const_effort, _pop_deprecated_const_effort
+from .base import ActuatorControlBase, _const_effort_alias, _deprecated_const_effort, _resolve_deprecated_const_effort
 
 
 @wp.func
@@ -87,7 +87,7 @@ class ActuatorControlPD(ActuatorControlBase):
         return {
             "kp": kp,
             "kd": kd,
-            "bias": _pop_deprecated_const_effort("ActuatorControlPD.resolve_arguments()", args),
+            "bias": _resolve_deprecated_const_effort("ActuatorControlPD.resolve_arguments()", args),
             "output_space": OutputSpace(args.get("output_space", OutputSpace.EFFORT)),
         }
 
