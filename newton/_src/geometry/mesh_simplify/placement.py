@@ -3,9 +3,10 @@
 
 """Vertex placement for an edge collapse: a quadric minimized subject to half-space constraints.
 
-Gaschler et al., "The Bounding Mesh Algorithm", Sec. 3.4: the minimizer is constrained by zero to
-three planes, so active sets of up to three planes are enumerated. The search stops at the first
-candidate that satisfies the KKT conditions, which is the global minimum of this convex problem.
+Gaschler et al., "The Bounding Mesh Algorithm", Sec. 3.4: active sets of up to three planes are
+enumerated. The objective is the quadric plus a small pull towards the edge midpoint, and the
+search returns the first candidate that satisfies all planes within a tolerance. That point is
+feasible, which is all the guarantees need, but not necessarily the constrained minimum.
 """
 
 import warp as wp
