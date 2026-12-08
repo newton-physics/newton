@@ -234,7 +234,7 @@ Additional optional dependency sets are defined in ``pyproject.toml``:
    * - ``importers``
      - Asset import and mesh processing dependencies
    * - ``remesh``
-     - Remeshing dependencies (Open3D, pyfqmr) for :func:`newton.utils.remesh_mesh`
+     - Remeshing dependencies (Open3D, pyfqmr) for :func:`newton.utils.remesh_mesh`; its ``"simplify"`` method needs none
    * - ``onnx``
      - Warp-NN ONNX runtime dependencies for neural actuators and RL policy examples
    * - ``examples``

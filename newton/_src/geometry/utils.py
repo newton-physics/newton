@@ -1000,16 +1000,19 @@ def remesh_mesh(
             One of "ftetwild", "quadratic", "convex_hull", "alphashape", "poisson", or "simplify".
             Defaults to "quadratic".
 
-            "simplify" is a dependency-free, distance-bounded simplification based on Gaschler et
-            al., "The Bounding Mesh Algorithm" (2015). Its only required argument is
-            ``max_distance``: edges are collapsed until no further collapse keeps the surface within
-            that distance of the input. The two-sided (Hausdorff) distance is proved, not
-            sampled: collapses that cannot be proved within it are rejected. Watertight,
-            self-intersection-free input stays watertight, of the same genus, and free of self-intersections; boundary and
-            non-manifold vertices are kept. Pass ``bound="outer"`` (or ``"inner"``) for a result
-            whose enclosed volume contains (or is contained in) the input's, for example for
-            conservative collision geometry. Both require closed input with outward-facing
-            triangles; zero-thickness parts such as fins are only kept within ``max_distance``.
+            "simplify" reduces detailed meshes, such as robot visual meshes used for collision,
+            with a guaranteed error instead of a target triangle count, and needs no optional
+            dependencies. Its only required argument is ``max_distance``: edges are collapsed until
+            no further collapse keeps the surface within that distance of the input. The
+            two-sided (Hausdorff) distance is proved, not sampled: collapses that cannot be proved
+            within it are rejected. Watertight, self-intersection-free input stays watertight, of
+            the same genus, and free of self-intersections; boundary and non-manifold vertices are
+            kept. Pass ``bound="outer"`` (or ``"inner"``) for a result whose enclosed volume
+            contains (or is contained in) the input's, for example for conservative collision
+            geometry. Both require closed input with outward-facing triangles; zero-thickness parts
+            such as fins are only kept within ``max_distance``. Based on Gaschler et al., "The
+            Bounding Mesh Algorithm" (2015). Runtime is seconds for meshes of 100k triangles, so
+            apply it once when preparing assets.
         recompute_inertia: If True, recompute the mass, center of mass,
             and inertia tensor of the mesh after remeshing. Defaults to False.
         inplace: If True, modify the mesh in place. If False,

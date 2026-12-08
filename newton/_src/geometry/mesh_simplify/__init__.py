@@ -4,7 +4,15 @@
 """Distance-bounded triangle mesh simplification by constrained edge collapse.
 
 Implements Gaschler, Fischer, and Knoll, "The Bounding Mesh Algorithm" (TUM technical report,
-2015), extended with validity checks so that clean meshes stay clean. Modules:
+2015), extended with validity checks so that clean meshes stay clean.
+
+Why in Newton: collision geometry needs a known bound on how far it deviates from the input, and
+for conservative contact a result that encloses it. Pip-installable simplifiers (quadric
+decimation in Open3D, pyfqmr, MeshLib, meshoptimizer) stop at a triangle count or an estimated
+error; CGAL's envelope filter proves one direction only and is C++ only. This package proves the
+two-sided distance and the enclosed volume with NumPy and Warp alone.
+
+Modules:
 
 * :mod:`.predicates`: point-triangle distance and triangle intersection tests;
 * :mod:`.placement`: quadric minimization under half-space constraints;
