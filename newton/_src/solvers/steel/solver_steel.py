@@ -1502,7 +1502,9 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     Supported features:
 
-    - Joints: PRISMATIC, REVOLUTE, BALL, FIXED, D6 and root FREE / DISTANCE joints.
+    - Joints: PRISMATIC, REVOLUTE, BALL, FIXED, D6, FREE and DISTANCE joints. A FREE or DISTANCE
+      joint can root its articulation, be a second root of it or sit below one of its bodies; only a
+      DISTANCE joint that roots its articulation enforces its distance limits (see joint limits).
     - Joint drives: :attr:`~newton.Model.joint_target_ke` and
       :attr:`~newton.Model.joint_target_kd` on PRISMATIC, REVOLUTE and D6 DOFs. By
       default (``drive_mode="augmented"``) they are integrated implicitly by folding
@@ -4639,8 +4641,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             return
         joint_articulation = model.joint_articulation.numpy()
         joints = np.flatnonzero((model.joint_type.numpy() == int(JointType.DISTANCE)) & (joint_articulation >= 0))
-        # A descendant FREE or DISTANCE joint integrates its coordinates about the child COM but takes its
-        # dynamics about the articulation origin, so no anchor-distance row is consistent with both.
+        # The anchor-distance rows act on the DOFs of a world-parented first joint only.
         root = (joints == model.articulation_start.numpy()[joint_articulation[joints]]) & (
             model.joint_parent.numpy()[joints] < 0
         )
