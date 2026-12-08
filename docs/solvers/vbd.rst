@@ -295,12 +295,12 @@ Key Constructor Parameters
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The constructor has three groups. Common: ``iterations``, ``friction_epsilon``,
-``soft_contact_damping_bidirectional``, ``dat_conservative_bound_relaxation``,
+``dat_conservative_bound_relaxation``,
 ``integrate_with_external_rigid_solver``, and ``collision_pipeline`` with
 ``collision_frequency_type`` and ``collision_frequency``. ``particle_*``:
 self-contact on or off, margin and gap, the candidate buffer sizes, the
 topological and rest-shape filters, and the tile solve. ``rigid_*``: body-body
-contact history and two-sided damping (``rigid_contact_damping_bidirectional``),
+contact history,
 the per-body contact list capacities, the rigid-soft barrier law and DAT, and
 the structural joint stiffness and damping. Defaults and exact
 semantics are in :class:`~newton.solvers.SolverVBD`; recommended values for
@@ -700,10 +700,8 @@ stability. Damping (``damp_collision``) acts on the gap rate :math:`\dot d =
 :math:`d_{\text{prev}}` is the distance at the substep-start positions from its own
 closest point, so a rigid motion of the pair gives :math:`\dot d = 0`. The force is
 :math:`\mathbf{f}_d = -\mathtt{soft\_contact\_kd}\;\dot d\,\mathbf{n}` with the
-Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. By default
-it acts only while the gap closes (:math:`\dot d < -10^{-6}` m/s).
-Set ``soft_contact_damping_bidirectional=True`` to also damp an opening gap
-(:math:`\dot d > 10^{-6}` m/s).
+Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. Damping
+acts only while the gap closes (:math:`\dot d < -10^{-6}` m/s).
 
 *Rigid-soft contact* acts between a soft contact point and one shape of a
 rigid or static body. The point is a particle, or, with full-surface mesh
@@ -725,8 +723,7 @@ barrier law. Damping and friction have the same form as for self-contact,
 written in world space (``compute_projected_isotropic_friction``): the damping force
 :math:`-k_d\,\dot d\,\mathbf{n}`, with :math:`\dot d =
 \mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}/h` the normal rate of the point
-relative to the shape, acts only while the point approaches the shape by default.
-Set ``soft_contact_damping_bidirectional=True`` to damp separation as well.
+relative to the shape, acts only while the point approaches the shape.
 The friction force is :math:`-\mu\, f_n\,
 f_1(\lVert\mathbf{u}_t\rVert)\,\hat{\mathbf{u}}_t`, with :math:`\mathbf{u}_t`
 the tangential slip of the point relative to the shape surface over the step.
@@ -804,8 +801,7 @@ mean of the two shapes' values, so a zero on either shape removes that
 resistance for the pair. Each bound only acts on contacts whose
 :class:`~newton.ShapeFrictionMode` enables it. Damping is
 :math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}` while the row
-carries load, only while the bodies approach by default and in both directions
-of the normal relative velocity with ``rigid_contact_damping_bidirectional=True``.
+carries load and the bodies approach.
 The multipliers start from zero in
 every step unless ``rigid_contact_history=True`` warm-starts them from the
 matched contacts of the previous step.

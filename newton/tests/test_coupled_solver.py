@@ -3521,7 +3521,7 @@ def _harvest_comoving_proxy_contact(
 
     Without gravity, the particle slightly penetrates the box top and moves up at
     ``particle_speed``, which defaults to ``speed`` (no relative motion). The VBD entry uses
-    closing-only contact damping by default, so the penalty can push the particle out freely. With ``proxy="body"``
+    closing-only contact damping, so the penalty can push the particle out freely. With ``proxy="body"``
     the box is the proxy and the VBD destination entry simulates the particle; the harvested
     proxy-body force is returned. With ``proxy="particle"`` the roles are swapped and the
     harvested proxy-particle force is returned.

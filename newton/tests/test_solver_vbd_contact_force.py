@@ -331,7 +331,7 @@ def test_vbd_soft_contact_force_static_equilibrium(test, device):
 
 
 def test_vbd_soft_contact_damping_on_release(test, device):
-    """The default and explicit closing-only mode let a compressed particle rebound freely."""
+    """A compressed particle rebounds under the elastic force alone."""
     model = _build_particle_on_ground(device, pos=(0.0, 0.0, 0.04), radius=0.05, gravity=False)
     model.soft_contact_ke = 1.0e4
     model.shape_material_ke.fill_(1.0e4)
@@ -341,24 +341,18 @@ def test_vbd_soft_contact_damping_on_release(test, device):
     contacts = pipeline.contacts()
     dt = 0.01
 
-    # For 1 kg and 1 cm compression, the elastic response gives 50 N at the
-    # end of the step. Damping the rebound as well reduces this to 100/3 N.
-    for options, force in (
-        ({}, 50.0),
-        ({"soft_contact_damping_bidirectional": False}, 50.0),
-        ({"soft_contact_damping_bidirectional": True}, 100.0 / 3.0),
-    ):
-        with test.subTest(options=options):
-            solver = newton.solvers.SolverVBD(model, **options)
-            state_in, state_out = model.state(), model.state()
-            observables = solver.observables(contacts=contacts, kinds={SolverBase.ObservableKind.CONTACT_F})
-            pipeline.collide(state_in, contacts)
-            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+    # For 1 kg and 1 cm compression the elastic response gives 50 N at the end of the step.
+    force = 50.0
+    solver = newton.solvers.SolverVBD(model)
+    state_in, state_out = model.state(), model.state()
+    observables = solver.observables(contacts=contacts, kinds={SolverBase.ObservableKind.CONTACT_F})
+    pipeline.collide(state_in, contacts)
+    solver.step(state_in, state_out, None, contacts, dt, observables=observables)
 
-            count, rows = _active_soft_rows(contacts, observables)
-            test.assertEqual(count, 1)
-            np.testing.assert_allclose(state_out.particle_qd.numpy()[0, 2], force * dt, rtol=1.0e-5)
-            np.testing.assert_allclose(rows[0, 2], -force, rtol=1.0e-5)
+    count, rows = _active_soft_rows(contacts, observables)
+    test.assertEqual(count, 1)
+    np.testing.assert_allclose(state_out.particle_qd.numpy()[0, 2], force * dt, rtol=1.0e-5)
+    np.testing.assert_allclose(rows[0, 2], -force, rtol=1.0e-5)
 
 
 def test_vbd_soft_contact_force_zero_when_separated(test, device):

@@ -887,9 +887,7 @@ Work through these steps in order and stop at the first one that fixes it.
 2. If not fixed, tune the self-contact damping, :attr:`~newton.Model.soft_contact_kd`,
    which acts on the rate at which the contact distance decreases. If thin layers
    keep bouncing, as in ``example_cloth_poker_cards``, increasing the damping
-   coefficient can make the bouncing worse. Set ``soft_contact_damping_bidirectional=True``
-   to damp the rebound as well. A large damping coefficient relative to the contact
-   stiffness can then delay release.
+   coefficient can make the bouncing worse.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.
