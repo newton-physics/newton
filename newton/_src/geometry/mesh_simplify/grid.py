@@ -226,6 +226,85 @@ def grid_any_closer(
 
 
 @wp.func
+def grid_cover(
+    g: TriangleGrid,
+    a: wp.vec3d,
+    b: wp.vec3d,
+    c: wp.vec3d,
+    r_sq: wp.float64,
+    pos: wp.array[wp.vec3d],
+    tri: wp.array[wp.vec3i],
+    tri_alive: wp.array[wp.int32],
+    tested: wp.array[wp.int32],
+    test_stamp: int,
+):
+    """Some registered alive triangle with a, b, and c all within sqrt(r_sq) of it, or -1."""
+    r = wp.sqrt(r_sq)
+    lo = wp.min(wp.min(a, b), c)
+    hi = wp.max(wp.max(a, b), c)
+    for ci in range(_cell_coord(g, lo[0] - r, 0), _cell_coord(g, hi[0] + r, 0) + 1):
+        for cj in range(_cell_coord(g, lo[1] - r, 1), _cell_coord(g, hi[1] + r, 1) + 1):
+            for ck in range(_cell_coord(g, lo[2] - r, 2), _cell_coord(g, hi[2] + r, 2) + 1):
+                slot = _cell_slot(g, _cell_key(ci, cj, ck), False)
+                if slot < 0:
+                    continue
+                e = g.head[slot]
+                while e >= 0:
+                    t = g.entry_tri[e]
+                    e = g.entry_next[e]
+                    if tri_alive[t] == 0 or tested[t] == test_stamp:
+                        continue
+                    tested[t] = test_stamp
+                    o = tri[t]
+                    q0 = pos[o[0]]
+                    q1 = pos[o[1]]
+                    q2 = pos[o[2]]
+                    if (
+                        dist_sq_point_tri(a, q0, q1, q2) <= r_sq
+                        and dist_sq_point_tri(b, q0, q1, q2) <= r_sq
+                        and dist_sq_point_tri(c, q0, q1, q2) <= r_sq
+                    ):
+                        return t
+    return -1
+
+
+@wp.func
+def grid_closest(
+    g: TriangleGrid,
+    p: wp.vec3d,
+    r_sq: wp.float64,
+    pos: wp.array[wp.vec3d],
+    tri: wp.array[wp.vec3i],
+    tri_alive: wp.array[wp.int32],
+    tested: wp.array[wp.int32],
+    test_stamp: int,
+):
+    """The registered alive triangle closest to p within sqrt(r_sq): (triangle or -1, squared distance)."""
+    r = wp.sqrt(r_sq)
+    best = r_sq
+    best_t = int(-1)
+    for ci in range(_cell_coord(g, p[0] - r, 0), _cell_coord(g, p[0] + r, 0) + 1):
+        for cj in range(_cell_coord(g, p[1] - r, 1), _cell_coord(g, p[1] + r, 1) + 1):
+            for ck in range(_cell_coord(g, p[2] - r, 2), _cell_coord(g, p[2] + r, 2) + 1):
+                slot = _cell_slot(g, _cell_key(ci, cj, ck), False)
+                if slot < 0:
+                    continue
+                e = g.head[slot]
+                while e >= 0:
+                    t = g.entry_tri[e]
+                    e = g.entry_next[e]
+                    if tri_alive[t] == 0 or tested[t] == test_stamp:
+                        continue
+                    tested[t] = test_stamp
+                    o = tri[t]
+                    dist = dist_sq_point_tri(p, pos[o[0]], pos[o[1]], pos[o[2]])
+                    if dist <= best:
+                        best = dist
+                        best_t = t
+    return best_t, best
+
+
+@wp.func
 def grid_has_room(g: TriangleGrid, registrations: int):
     """The pool and the hash table can take another ``registrations`` cell entries."""
     return g.used[3] + registrations <= g.entry_tri.shape[0] and 2 * (g.used[1] + registrations) <= g.keys.shape[0]

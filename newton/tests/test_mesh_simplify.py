@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton._src.geometry.mesh_simplify import preprocess
+from newton._src.geometry.mesh_simplify.collapse import _split_within
 from newton._src.geometry.mesh_simplify.grid import (
     GRID_INSERT,
     GRID_QUERY,
@@ -60,6 +61,24 @@ def _cube(n=12):
             pos.append(p.reshape(-1, 3))
     pos, inverse = np.unique(np.concatenate(pos), axis=0, return_inverse=True)
     return pos, inverse.reshape(-1)[np.concatenate(faces)]
+
+
+def _cylinder(n=64, height=1.0, radius=0.1):
+    """Closed cylinder whose sides are long thin triangles, with fans for the caps."""
+    a = 2.0 * np.pi * np.arange(n) / n
+    ring = radius * np.stack([np.cos(a), np.sin(a)], 1)
+    pos = np.vstack([np.c_[ring, np.zeros(n)], np.c_[ring, np.full(n, height)], [[0, 0, 0], [0, 0, height]]])
+    i = np.arange(n)
+    j = (i + 1) % n
+    faces = np.vstack(
+        [
+            np.c_[i, j, n + j],
+            np.c_[i, n + j, n + i],
+            np.c_[np.full(n, 2 * n), j, i],
+            np.c_[np.full(n, 2 * n + 1), n + i, n + j],
+        ]
+    )
+    return pos, faces
 
 
 def _sphere(radius=1.0, offset=(0.0, 0.0, 0.0), n=16):
@@ -180,6 +199,28 @@ def _intersect_kernel(idx: wp.array[wp.vec3i], p: wp.array[wp.vec3d], out: wp.ar
 
 
 @wp.kernel
+def _split_kernel(v: wp.array[wp.vec3d], r_sq: wp.array[wp.float64], out: wp.array[wp.int32]):
+    # per case: triangle, plane point and normal, triangles f and g
+    i = wp.tid()
+    o = 11 * (i // r_sq.shape[0])
+    ok = _split_within(
+        v[o],
+        v[o + 1],
+        v[o + 2],
+        v[o + 3],
+        v[o + 4],
+        v[o + 5],
+        v[o + 6],
+        v[o + 7],
+        v[o + 8],
+        v[o + 9],
+        v[o + 10],
+        r_sq[i % r_sq.shape[0]],
+    )
+    out[i] = wp.where(ok, 1, 0)
+
+
+@wp.kernel
 def _place_kernel(
     a: wp.array[wp.mat33d],
     b: wp.array[wp.vec3d],
@@ -260,6 +301,48 @@ class TestMeshSimplifyParts(unittest.TestCase):
         got = np.sqrt(out.numpy())
         self.assertTrue(np.all(got <= ref + 1.0e-12))
         self.assertTrue(np.all(got >= ref - 0.02))  # dense sampling resolution
+
+    def test_split_cover(self):
+        # whenever the split certificate holds, every point of the triangle is within the radius of
+        # the face on its side of the plane (dense sampling)
+        rng = np.random.default_rng(1)
+        cases = rng.normal(size=(200, 11, 3))
+        radii = np.array([0.5, 1.0, 1.5, 2.0, 3.0])
+        out = wp.zeros(len(cases) * len(radii), dtype=wp.int32, device="cpu")
+        wp.launch(
+            _split_kernel,
+            len(out),
+            inputs=[
+                wp.array(cases.reshape(-1, 3), dtype=wp.vec3d, device="cpu"),
+                wp.array(radii**2, dtype=wp.float64, device="cpu"),
+                out,
+            ],
+            device="cpu",
+        )
+        ok = out.numpy().reshape(len(cases), len(radii))
+        self.assertGreater(ok.sum(), 50)
+        n = 60
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1))
+        sel = i + j <= n
+        w = np.stack([i[sel], j[sel], n - i[sel] - j[sel]], 1) / n
+        for c, r in zip(*np.nonzero(ok), strict=True):
+            t, p, m, f, g = cases[c, :3], cases[c, 3], cases[c, 4], cases[c, 5:8], cases[c, 8:]
+            pts = w @ t
+            pos_side = (pts - p) @ m >= 0.0
+            q = np.vstack([pts[pos_side], pts[~pos_side]])
+            tri = np.vstack([np.repeat(f[None], pos_side.sum(), 0), np.repeat(g[None], (~pos_side).sum(), 0)])
+            d = wp.zeros(len(q), dtype=wp.float64, device="cpu")
+            wp.launch(
+                _dist_kernel,
+                len(q),
+                inputs=[
+                    wp.array(q, dtype=wp.vec3d, device="cpu"),
+                    wp.array(tri.reshape(-1, 3), dtype=wp.vec3d, device="cpu"),
+                    d,
+                ],
+                device="cpu",
+            )
+            self.assertLessEqual(np.sqrt(d.numpy().max()), radii[r] + 1.0e-9)
 
     def test_triangle_intersection(self):
         z = np.zeros(3)
@@ -417,6 +500,20 @@ class TestMeshSimplify(unittest.TestCase):
         self.assertLess(len(f1), len(f))
         self.assertTrue(_is_closed_manifold(f1))
         self.check_distance(v, f, v1, f1, eps)
+
+    def test_long_thin_creases(self):
+        # cylinder sides of triangles 30 times longer than wide, meeting at shallow creases
+        v, f = _cylinder(n=64, height=1.0, radius=0.1)
+        eps = 3.0e-4
+        for bound in ("none", "outer", "inner"):
+            with self.subTest(bound=bound):
+                v1, f1 = remesh(v, f, method="simplify", max_distance=eps, bound=bound)
+                self.assertTrue(_is_closed_manifold(f1))
+                self.assertEqual(_euler(v1, f1), 2)
+                self.assertEqual(_self_intersections(v1.astype(np.float64), f1), 0)
+                self.check_distance(v, f, v1, f1, eps)
+                if bound == "none":
+                    self.assertLess(len(f1), 0.6 * len(f))  # 32 sections would exceed eps
 
     def test_close_surfaces_do_not_intersect(self):
         # two spheres 0.002 apart, simplified with a much larger tolerance
