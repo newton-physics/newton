@@ -5,7 +5,10 @@
 
 import contextlib
 import gc
+import hashlib
+import inspect
 import itertools
+import re
 import unittest
 import unittest.mock
 import weakref
@@ -1484,7 +1487,7 @@ def test_free_body_rows_past_16_bit_parent_index(test, device):
     with test.assertRaisesRegex(ValueError, "free_body_constraint_max must be at most 8388608 on CUDA"):
         SolverSteel(model, free_body_constraint_max=(1 << 23) + 1)
     # 43 worlds of 2**23 rows hold more than 2**31 floats in the six-wide free-body arrays.
-    with test.assertRaisesRegex(ValueError, "exceeds 357913941 free-body rows in total on CUDA"):
+    with test.assertRaisesRegex(ValueError, "free-body row Jacobians.*at most 42 worlds fit.*free_body_constraint_max"):
         SolverSteel(_box_on_ground(device, worlds=43), free_body_constraint_max=1 << 23)
 
 
@@ -1548,6 +1551,219 @@ class TestSteelSweepSharedMemory(unittest.TestCase):
     pass
 
 
+def test_dense_row_offsets_do_not_wrap_at_large_world_counts(test, device):
+    """The sweep's dense row bases stay exact past 2**31 elements, where the old 32-bit products wrapped.
+
+    ``jy_world_base`` and every integer declaration derived from it, directly or through another one, are taken
+    from the generated sweep, including the pair cache, the velocity-limit passes, bisection friction and the
+    Nesterov response update. Every dense J/Y read must index through one of them. They are evaluated at the first
+    world counts that overflowed int32: the Hoberman flower at resolution 2 (921 rows x 360 DOFs, 6,477 worlds) and
+    the SMPL-X humanoid (320 rows x 159 DOFs, 42,207 worlds). Each must have a 64-bit type.
+    """
+    from newton._src.solvers.steel.solver_steel import _get_pgs_solve_mf_gs_kernel  # noqa: PLC0415
+
+    sweeps = (
+        {"friction_mode": "fixed_normal", "pair_cache": True, "fuse_vel_limits": True, "has_drive_rows": True},
+        {"friction_mode": "bisection"},
+    )
+    declaration = re.compile(
+        r"^\s*((?:const )?(?:unsigned )?(?:long long|long|int|auto|size_t|u?int(?:32|64)_t)) (\w+) = ([^;]*);",
+        re.MULTILINE,
+    )
+    for rows, dofs, world in ((921, 360, 6477), (320, 159, 42207)):
+        base, declarations = None, []
+        for options in sweeps:
+            sweep = _get_pgs_solve_mf_gs_kernel(
+                rows,
+                512,
+                dofs,
+                wp.get_device(device).arch,
+                has_dense_velocity_limit_rows=True,
+                shared_metadata=True,
+                nesterov_momentum=True,
+                **options,
+            )
+            source = inspect.getclosurevars(sweep.func).nonlocals["pgs_solve_mf_gs_native"].native_snippet
+            match = re.search(r"^\s*((?:const )?\w[\w ]*) jy_world_base = ([^;]*);", source, re.MULTILINE)
+            test.assertIsNotNone(match)
+            test.assertIn(base, (None, match.groups()))
+            base = match.groups()
+            # Follow the derived names to a fixed point; a value loaded from an array does not derive from its index.
+            names, found = {"jy_world_base"}, []
+            while True:
+                new = [
+                    d
+                    for d in dict.fromkeys(declaration.findall(source))
+                    if d not in found and set(re.findall(r"\w+", re.sub(r"\w+\.data\[[^\]]*\]", "", d[2]))) & names
+                ]
+                if not new:
+                    break
+                found += new
+                names |= {name for _, name, _ in new}
+            reads = re.findall(r"\b[JY]_world\.data\[([^\]]*)\]", source)
+            test.assertTrue(reads)
+            for index in reads:
+                test.assertTrue(set(re.findall(r"\w+", index)) & names, index)
+            declarations += [d for d in found if d not in declarations]
+
+        row = rows - 3
+        rows_by_name = {"i": row, "sib": row + 1, "parent_idx": row, "i_t1": row + 1, "i_t2": row + 2}
+        lines = [
+            "const int i = row, sib = row + 1, parent_idx = row, i_t1 = row + 1, i_t2 = row + 2;",
+            f"{base[0]} jy_world_base = {base[1]};",
+            'static_assert(sizeof(jy_world_base) == sizeof(long long), "jy_world_base formed in 32 bits");',
+            "out.data[0] = jy_world_base;",
+        ]
+        # Nested scopes keep earlier declarations visible to the ones derived from them.
+        for k, (declared_type, name, expression) in enumerate(declarations, 1):
+            lines.append(
+                f"{{ {declared_type} {name} = {expression}; "
+                f'static_assert(sizeof({name}) == sizeof(long long), "{name} formed in 32 bits"); '
+                f"out.data[{k}] = {name};"
+            )
+        lines.append("}" * len(declarations))
+        values = _evaluate_native_snippet("\n".join(lines), world, row, len(declarations) + 1, device)
+
+        jy_world_base = world * rows * dofs
+        test.assertGreater(jy_world_base, 2**31 - 1)
+        expected = [jy_world_base]
+        for _, _, expression in declarations:
+            terms = re.fullmatch(rf"jy_world_base \+ \(?(\w+)(?: \+ (\d+)\))? \* {dofs}", expression)
+            test.assertIsNotNone(terms, expression)
+            expected.append(jy_world_base + (rows_by_name[terms.group(1)] + int(terms.group(2) or 0)) * dofs)
+        test.assertEqual(values, expected)
+
+
+def _evaluate_native_snippet(snippet, world, row, count, device):
+    """Run a native snippet that writes ``count`` int64 values to ``out`` given ``world`` and ``row``."""
+
+    @wp.func_native(snippet)
+    def snippet_native(world: int, row: int, out: wp.array[wp.int64]): ...
+
+    def snippet_kernel(world: int, row: int, out: wp.array[wp.int64]):
+        snippet_native(world, row, out)
+
+    snippet_kernel.__name__ = f"native_snippet_{hashlib.sha1(snippet.encode()).hexdigest()[:12]}"
+    snippet_kernel.__qualname__ = snippet_kernel.__name__
+    kernel = wp.kernel(enable_backward=False, module="unique")(snippet_kernel)
+    out = wp.zeros(count, dtype=wp.int64, device=device)
+    wp.launch(kernel, dim=1, inputs=[world, row, out], device=device)
+    return [int(value) for value in out.numpy()]
+
+
+def _evaluate_native_index(expression, variable, value, device):
+    """Evaluate a generated kernel's index expression with ``variable`` set to ``value`` in native code.
+
+    The expression must have a 64-bit type: a wrapping ``int`` product is undefined, so its value alone proves nothing.
+    """
+    snippet = f"""
+    const int {variable} = value;
+    static_assert(sizeof({expression}) == sizeof(long long), "index formed in 32 bits");
+    const long long index = {expression};
+    out.data[0] = index;
+    """
+
+    @wp.func_native(snippet)
+    def index_native(value: int, out: wp.array[wp.int64]): ...
+
+    def index_kernel(value: int, out: wp.array[wp.int64]):
+        index_native(value, out)
+
+    index_kernel.__name__ = f"native_index_{hashlib.sha1(snippet.encode()).hexdigest()[:12]}"
+    index_kernel.__qualname__ = index_kernel.__name__
+    kernel = wp.kernel(enable_backward=False, module="unique")(index_kernel)
+    out = wp.zeros(1, dtype=wp.int64, device=device)
+    wp.launch(kernel, dim=1, inputs=[value, out], device=device)
+    return int(out.numpy()[0])
+
+
+def test_generated_block_offsets_do_not_wrap(test, device):
+    """Per-block bases that the generated kernels form outside ``offset64`` stay exact past 2**31 elements.
+
+    Each base is taken from the generated kernel source and evaluated at the first block index whose 32-bit
+    product wraps: the free-body L^-1 base of the sparse contact projection (6 x 6 per articulation group)
+    and the Nesterov momentum history of the matrix-free sweep (2 x (dense + free-body rows) per world).
+    CUDA only: both bases index CUDA kernels, and the CPU compiler may widen the overflowing product.
+    """
+    from newton._src.solvers.steel.solver_steel import _get_pgs_solve_mf_gs_kernel  # noqa: PLC0415
+    from newton._src.solvers.steel.sparse_contact import _get_sparse_contact_response_kernel  # noqa: PLC0415
+
+    contact = _get_sparse_contact_response_kernel(8)
+    source = inspect.getclosurevars(contact.func).nonlocals["project_native"].native_snippet
+    match = re.search(r"factor_base = ([^;]*\b36\b[^;]*);", source)
+    test.assertIsNotNone(match)
+    group = 2**31 // 36 + 1
+    test.assertEqual(_evaluate_native_index(match.group(1), "group", group, device), group * 36)
+
+    dense_rows, free_body_rows = 128, 512
+    sweep = _get_pgs_solve_mf_gs_kernel(
+        dense_rows,
+        free_body_rows,
+        12,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=False,
+        shared_metadata=True,
+        nesterov_momentum=True,
+    )
+    source = inspect.getclosurevars(sweep.func).nonlocals["pgs_solve_mf_gs_native"].native_snippet
+    match = re.search(r"&momentum_scratch\.data\[(.*)\];", source)
+    test.assertIsNotNone(match)
+    stride = 2 * (dense_rows + free_body_rows)
+    world = 2**31 // stride + 1
+    test.assertEqual(_evaluate_native_index(match.group(1), "world", world, device), world * stride)
+
+
+def test_capacity_past_the_32_bit_index_range_fails_at_construction(test, device):
+    """A capacity whose 32-bit indexed rows pass 2**31 elements raises before any row buffer is allocated."""
+    model = _box_on_ground(device)
+    rows = 2**31 // 6 + 1  # 6-wide rows of one world past 2**31 - 1 elements
+    with test.assertRaisesRegex(
+        ValueError, r"propagation row Jacobians.*not even one world.*propagation_constraint_max"
+    ):
+        SolverSteel(model, articulated_contact_response="propagation", propagation_constraint_max=rows)
+    SolverSteel(model)
+    # The CUDA sweep takes at most 2**23 free-body rows per world, so the free-body rows pass 2**31 across worlds.
+    free_rows = 1 << 23
+    worlds = 2**31 // (6 * free_rows) + 1
+    model = _box_on_ground(device, worlds=worlds)
+    with test.assertRaisesRegex(
+        ValueError, rf"free-body row Jacobians.*at most {worlds - 1} worlds fit.*free_body_constraint_max"
+    ):
+        SolverSteel(model, free_body_constraint_max=free_rows)
+
+
+class TestSteelIndexRange(unittest.TestCase):
+    def test_int32_index_guard_bounds_worlds_by_capacity(self):
+        """The guard admits the last world count whose 32-bit indexed buffers fit and rejects the next one.
+
+        The bounds follow from the per-world widths of the buffers: the DOF map of the largest world, 6-wide
+        free-body and propagation rows and 12-int colored unit records. The 64-bit dense J/Y blocks of large scenes are not bounded by it.
+        """
+        from newton._src.solvers.steel.solver_steel import _check_int32_index_range  # noqa: PLC0415
+
+        limit = 2**31 - 1
+        cases = (
+            ("per-world DOF maps", "the DOFs per world", 4096, {"world_dofs": 4096}),
+            ("free-body row Jacobians", "free_body_constraint_max", 512 * 6, {"free_body_rows": 512}),
+            ("propagation row Jacobians", "propagation_constraint_max", 544 * 6, {"propagation_rows": 544}),
+            (
+                "colored-sweep unit records",
+                "propagation_constraint_max",
+                544 * 12,
+                {"propagation_rows": 544, "colored": True},
+            ),
+        )
+        for buffer, option, per_world, case_sizes in cases:
+            fit = limit // per_world
+            sizes = {"dense_rows": 32, "world_dofs": 6, **case_sizes}
+            _check_int32_index_range(worlds=fit, **sizes)
+            with self.assertRaisesRegex(ValueError, rf"{buffer}.*at most {fit:,} worlds fit.*{option}"):
+                _check_int32_index_range(worlds=fit + 1, **sizes)
+        # SMPL-X (320 rows x 159 DOFs) at 65,536 worlds and the resolution-2 flower (921 x 360) at 8,192 worlds.
+        for worlds, rows, dofs in ((65536, 320, 159), (8192, 921, 360)):
+            _check_int32_index_range(worlds=worlds, dense_rows=rows, world_dofs=dofs, dense_group_articulations=worlds)
+
+
 add_function_test(
     TestSteelSweepSharedMemory,
     "test_free_body_capacity_past_sweep_shared_memory",
@@ -1577,6 +1793,24 @@ add_function_test(
     "test_cpu_free_body_capacity_past_the_cuda_index_limit",
     test_cpu_free_body_capacity_past_the_cuda_index_limit,
     devices=["cpu"],
+)
+add_function_test(
+    TestSteelIndexRange,
+    "test_dense_row_offsets_do_not_wrap_at_large_world_counts",
+    test_dense_row_offsets_do_not_wrap_at_large_world_counts,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelIndexRange,
+    "test_generated_block_offsets_do_not_wrap",
+    test_generated_block_offsets_do_not_wrap,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelIndexRange,
+    "test_capacity_past_the_32_bit_index_range_fails_at_construction",
+    test_capacity_past_the_32_bit_index_range_fails_at_construction,
+    devices=get_cuda_test_devices(),
 )
 
 

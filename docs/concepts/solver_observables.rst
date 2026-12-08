@@ -636,8 +636,7 @@ the force on the soft contact point, and distribute it to the record's particles
 configuration, rather than averaging over the step; records without penetration are zero.
 
 For soft contacts this is the penalty law at the contact's mixed material stiffness, damping
-on the normal gap rate (while the contact point approaches the surface and, with the default
-``soft_contact_damping_bidirectional=True``, while it separates), and regularized Coulomb
+on the normal gap rate while the contact point approaches the surface, and regularized Coulomb
 friction on the step's slip, bounded by the elastic normal load. Body-body normal and sliding
 forces reevaluate the compliant ALM law with the final multipliers; angular friction reports
 the stored solved couple. At finite iterations, that couple can exceed a limit recomputed
@@ -734,9 +733,10 @@ Replace each removed API as follows:
      - ``solver.observables(kinds={...}, contacts=contacts)``
    * - Force export through ``solver.update_contacts()``
      - Pass contact observables to ``solver.step(..., observables=observables)``
-   * - ``SensorIMU(request_state_attributes=...)`` and
-       ``SensorContact(request_contact_attributes=...)``
-     - Omit the argument and pass ``observables=`` to the sensor's ``update()``
+   * - ``SensorIMU(request_state_attributes=True)`` and
+       ``SensorContact(request_contact_attributes=True)``
+     - Omit the argument and pass ``observables=`` to the sensor's ``update()``.
+       ``True`` raises ``ValueError``; ``False`` is deprecated and has no effect.
 
 MuJoCo and Kamino keep geometry-only ``update_contacts()`` for their native
 contact detection.

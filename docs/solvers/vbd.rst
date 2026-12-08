@@ -295,12 +295,12 @@ Key Constructor Parameters
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The constructor has three groups. Common: ``iterations``, ``friction_epsilon``,
-``soft_contact_damping_bidirectional``, ``dat_conservative_bound_relaxation``,
+``dat_conservative_bound_relaxation``,
 ``integrate_with_external_rigid_solver``, and ``collision_pipeline`` with
 ``collision_frequency_type`` and ``collision_frequency``. ``particle_*``:
 self-contact on or off, margin and gap, the candidate buffer sizes, the
 topological and rest-shape filters, and the tile solve. ``rigid_*``: body-body
-contact history and two-sided damping (``rigid_contact_damping_bidirectional``),
+contact history,
 the per-body contact list capacities, the rigid-soft barrier law and DAT, and
 the structural joint stiffness and damping. Defaults and exact
 semantics are in :class:`~newton.solvers.SolverVBD`; recommended values for
@@ -700,10 +700,8 @@ stability. Damping (``damp_collision``) acts on the gap rate :math:`\dot d =
 :math:`d_{\text{prev}}` is the distance at the substep-start positions from its own
 closest point, so a rigid motion of the pair gives :math:`\dot d = 0`. The force is
 :math:`\mathbf{f}_d = -\mathtt{soft\_contact\_kd}\;\dot d\,\mathbf{n}` with the
-Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. By default
-(``soft_contact_damping_bidirectional=True``) it acts while the gap closes and
-while it opens. ``soft_contact_damping_bidirectional=False`` keeps
-closing-only damping, which leaves a separating pair undamped.
+Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. Damping
+acts only while the gap closes (:math:`\dot d < -10^{-6}` m/s).
 
 *Rigid-soft contact* acts between a soft contact point and one shape of a
 rigid or static body. The point is a particle, or, with full-surface mesh
@@ -725,9 +723,8 @@ barrier law. Damping and friction have the same form as for self-contact,
 written in world space (``compute_projected_isotropic_friction``): the damping force
 :math:`-k_d\,\dot d\,\mathbf{n}`, with :math:`\dot d =
 \mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}/h` the normal rate of the point
-relative to the shape, acts in both directions by default, or only while the
-point approaches the shape with
-``soft_contact_damping_bidirectional=False``, and the friction force is :math:`-\mu\, f_n\,
+relative to the shape, acts only while the point approaches the shape.
+The friction force is :math:`-\mu\, f_n\,
 f_1(\lVert\mathbf{u}_t\rVert)\,\hat{\mathbf{u}}_t`, with :math:`\mathbf{u}_t`
 the tangential slip of the point relative to the shape surface over the step.
 The force is distributed to the particles by their barycentric weights, and
@@ -799,9 +796,7 @@ For a verified thin-wall mesh recovery contact, VBD temporarily treats positive
 normal stiffness as infinite. The hard constraint carries the load while
 limiting outward correction per step. Its normal force comes from the hard
 constraint solve, so the finite-stiffness relation :math:`f_n = k\,C` does
-not apply during recovery. A recovery row takes no closing damper; ``kd`` acts
-on it only with ``rigid_contact_damping_bidirectional=True``. The pair-averaged
-material stiffness applies again
+not apply during recovery. Hard recovery rows omit damping. The pair-averaged material stiffness applies again
 when collision detection returns the ordinary SDF manifold.
 
 Friction is a Coulomb bound, not a smooth law: the tangential
@@ -822,7 +817,7 @@ mean of the two shapes' values, so a zero on either shape removes that
 resistance for the pair. Each bound only acts on contacts whose
 :class:`~newton.ShapeFrictionMode` enables it.
 
-By default, normal damping resists only compression gained after contact:
+Normal damping resists only compression gained after contact:
 with :math:`\Delta C` the step's increase of penetration along :math:`\mathbf{n}`,
 the closing increment is :math:`\Delta C_+ = \max\!\big(\min(\Delta C,\, C),\ 0\big)`
 (bounded by both the raw and stabilized penetrations when stabilized) and the
@@ -836,11 +831,7 @@ compressive reaction, including the closing damper. At finite iterations, the
 loading branch is selected by the eliminated auxiliary deformation, which need
 not yet match the geometric
 penetration; the closing-only material law holds at convergence.
-(With ``rigid_contact_damping_bidirectional=True``,
-damping is instead :math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}`
-in both directions of the normal relative velocity while the row carries load,
-assembled separately from the spring; its friction bounds continue to use
-only the spring reaction.)
+
 Freshly initialized contact multipliers default to zero. With
 ``rigid_contact_history=True``, matched contacts can reuse the previous step's
 multipliers. For a closing-damped row, the solver divides any retained normal
