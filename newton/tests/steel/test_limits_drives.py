@@ -910,6 +910,14 @@ def test_rigid_velocity_limit_edits_follow_body_notifications(test, device):
     with test.assertRaisesRegex(ValueError, "velocity limits"):
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
 
+    # An infinite activation fraction turns the limits off, so a later finite limit is accepted and not enforced.
+    unbounded = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(unbounded, velocity_limit_activation_fraction=float("inf"))
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    _, qd = _step_free_boxes(unbounded, solver, 10)
+    np.testing.assert_allclose(qd[0, 0], 5.0, rtol=1.0e-5)
+
 
 class TestSteelVelocityLimitActivationFraction(unittest.TestCase):
     pass

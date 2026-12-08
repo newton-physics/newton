@@ -2159,11 +2159,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                 scaling articulation velocities that already exceed a limit. The free-body limits of
                 :meth:`register_custom_attributes` are independent of this option. Their rows exist
                 only when a free body has a finite positive limit at construction; such a solver
-                applies later in-place edits of any free body's limits on the next step. An eager
+                applies later in-place edits of any free body's limits on the next step in which the
+                body is awake (a body asleep under ``enable_sleeping`` is frozen at rest). An eager
                 step reads a replaced array; a captured graph keeps the array it was captured with,
                 so recapture after replacing it. On a solver constructed without one, notifying
                 ``BODY_PROPERTIES`` after adding such a limit raises :class:`ValueError`; construct
-                a new solver to enforce it.
+                a new solver to enforce it. With ``velocity_limit_activation_fraction=inf`` the
+                limits are off and the notification does not raise.
             velocity_limit_activation_fraction: Create the velocity-limit rows of a DOF only
                 when ``|qd| >= velocity_limit_activation_fraction * limit``. ``0`` creates
                 them for every limited DOF each step; ``inf`` never creates them. The gate
@@ -3603,6 +3605,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if (
             flags & ModelFlags.BODY_PROPERTIES
             and not self._has_rigid_body_velocity_limits
+            and not np.isinf(self._velocity_limit_activation_fraction)
             and self._free_rigid_bodies_have_velocity_limits()
         ):
             raise ValueError("Finite rigid-body velocity limits need a solver constructed with one; reconstruct it")
