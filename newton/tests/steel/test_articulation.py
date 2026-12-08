@@ -3622,8 +3622,8 @@ def test_jointless_parent_is_a_world_fixed_frame(test, device, capture=False, **
 
     No articulation joint places the jointless link, so the solver must not read uninitialized memory for its
     velocity or acceleration: the solver allocates its buffers while ``wp.empty`` returns NaN-filled arrays.
-    The trajectories match exactly (bodies to roundoff on the parallel tree), and the jointless link keeps its pose
-    and zero velocity.
+    The jointless link is given a nonzero input velocity, which no child may inherit. The trajectories match
+    exactly (bodies to roundoff on the parallel tree), and the jointless link keeps its pose and input velocity.
     """
     steps = 50
     results = []
@@ -3634,6 +3634,12 @@ def test_jointless_parent_is_a_world_fixed_frame(test, device, capture=False, **
         test.assertTrue(solver._connect_count)
         state_0, state_1 = model.state(), model.state()
         newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        if not world_parent:
+            link_qd = np.array([1.0, 0.0, 0.5, 0.3, -0.2, 0.4], dtype=np.float32)
+            body_qd = state_0.body_qd.numpy().reshape(2, -1, 6)
+            body_qd[:, 1] = link_qd
+            for state in (state_0, state_1):
+                state.body_qd.assign(body_qd.reshape(-1, 6))
         control = model.control()
 
         def step(solver=solver, state_0=state_0, state_1=state_1, control=control):
@@ -3655,7 +3661,7 @@ def test_jointless_parent_is_a_world_fixed_frame(test, device, capture=False, **
         if not world_parent:
             initial = model.body_q.numpy().reshape(2, -1, 7)
             np.testing.assert_array_equal(body_q[:, 1], initial[:, 1])
-            np.testing.assert_array_equal(body_qd[:, 1], 0.0)
+            np.testing.assert_array_equal(body_qd[:, 1], np.broadcast_to(link_qd, body_qd[:, 1].shape))
             # Drop the jointless link, so both models list the same moving bodies.
             body_q, body_qd = np.delete(body_q, 1, axis=1), np.delete(body_qd, 1, axis=1)
         results.append((state_0.joint_q.numpy(), state_0.joint_qd.numpy(), body_q, body_qd))
@@ -3697,6 +3703,13 @@ add_function_test(
     test_jointless_parent_is_a_world_fixed_frame,
     devices=get_cuda_test_devices(),
     capture=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_reuse_kinematics",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    reuse_kinematics=True,
 )
 add_function_test(
     TestSteelJointMotion,
