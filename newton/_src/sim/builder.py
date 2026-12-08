@@ -11481,6 +11481,9 @@ class ModelBuilder:
         +------------------------+-------------------------------------------------------------------------------+
         | ``"convex_hull"``      | Approximate the mesh with a convex hull (default)                             |
         +------------------------+-------------------------------------------------------------------------------+
+        | ``"simplify"``         | Distance-bounded simplification; pass ``max_distance`` in world units (the    |
+        |                        | shape scale is accounted for) and optionally ``bound="outer"``                |
+        +------------------------+-------------------------------------------------------------------------------+
         | ``<remeshing_method>`` | Any remeshing method supported by :func:`newton.utils.remesh_mesh`            |
         +------------------------+-------------------------------------------------------------------------------+
 
@@ -11820,15 +11823,24 @@ class ModelBuilder:
         if method in RemeshingMethod.__args__:
             # remeshing of the individual meshes
             remeshed = {}
-            # Shapes sharing one source mesh, e.g. USD instances, share its remeshed replacement.
-            replacements: dict[int, tuple[Mesh, Mesh]] = {}
+            # Shapes sharing one source mesh, e.g. USD instances, share its remeshed replacement
+            # (per world-unit tolerance for "simplify", which depends on the shape scale).
+            replacements: dict[tuple[int, float | None], tuple[Mesh, Mesh]] = {}
             remesh_failed = False
             for shape in shape_indices:
                 if shape in remeshed_shapes:
                     # already remeshed with coacd or vhacd
                     continue
                 mesh: Mesh = self.shape_source[shape]
-                cached_replacement = replacements.get(id(mesh))
+                shape_kwargs = remeshing_kwargs
+                variant = None
+                if method == "simplify" and "max_distance" in remeshing_kwargs:
+                    # max_distance is in world units; the mesh is simplified before its scale applies
+                    max_scale = float(np.max(np.abs(self.shape_scale[shape])))
+                    if max_scale > 0.0:
+                        variant = float(remeshing_kwargs["max_distance"]) / max_scale
+                        shape_kwargs = {**remeshing_kwargs, "max_distance": variant}
+                cached_replacement = replacements.get((id(mesh), variant))
                 if cached_replacement is not None:
                     self.shape_source[shape] = cached_replacement[1]
                     if method == "convex_hull":
@@ -11836,11 +11848,11 @@ class ModelBuilder:
                     remeshed_shapes.add(shape)
                     continue
                 # Mesh.__hash__ does not include the hull-vertex limit.
-                hash_m = (hash(mesh), mesh.maxhullvert)
+                hash_m = (hash(mesh), mesh.maxhullvert, variant)
                 rmesh = remeshed.get(hash_m, None)
                 if rmesh is None:
                     try:
-                        rmesh = remesh_mesh(mesh, method=method, inplace=False, **remeshing_kwargs)
+                        rmesh = remesh_mesh(mesh, method=method, inplace=False, **shape_kwargs)
                         remeshed[hash_m] = rmesh
                     except Exception as e:
                         if raise_on_failure:
@@ -11856,7 +11868,7 @@ class ModelBuilder:
                 # note we need to copy the mesh to avoid modifying the original mesh
                 replacement = mesh.copy(vertices=rmesh.vertices, indices=rmesh.indices)
                 # Keep the source alive so its id cannot be reused by a new mesh.
-                replacements[id(mesh)] = (mesh, replacement)
+                replacements[(id(mesh), variant)] = (mesh, replacement)
                 self.shape_source[shape] = replacement
                 # mark convex_hull result as convex mesh type for efficient collision detection
                 if method == "convex_hull":

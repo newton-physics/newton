@@ -1021,6 +1021,18 @@ def remesh_mesh(
 
     Returns:
         Mesh: The remeshed mesh. If `inplace` is True, returns the modified input mesh.
+
+    Example:
+        Preprocess a collision mesh once and store it, here in mesh units of meters:
+
+        .. code-block:: python
+
+            mesh = newton.Mesh.create_from_file("link.stl")
+            collider = newton.utils.remesh_mesh(mesh, method="simplify", max_distance=1.0e-3, bound="outer")
+            trimesh.Trimesh(collider.vertices, collider.indices.reshape(-1, 3)).export("link_collision.ply")
+
+        Within a :class:`~newton.ModelBuilder`, use :meth:`~newton.ModelBuilder.approximate_meshes`
+        with ``method="simplify"`` instead, which applies ``max_distance`` in world units.
     """
     if method == "convex_hull":
         remeshing_kwargs["maxhullvert"] = mesh.maxhullvert

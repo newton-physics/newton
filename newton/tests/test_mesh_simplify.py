@@ -529,6 +529,21 @@ class TestMeshSimplify(unittest.TestCase):
         self.assertTrue(np.all(_winding(outside, v1, f1) < 0.5), "inner mesh must lie inside the input volume")
         self.check_distance(v, f, v1, f1, eps)
 
+    def test_builder_approximate_meshes(self):
+        # max_distance is in world units: a shape scaled 10x is simplified 10x more finely in mesh
+        # units, while two shapes with the same scale share one result
+        v, f = _sphere(radius=0.1, n=24)
+        mesh = newton.Mesh(v.astype(np.float32), f.ravel())
+        builder = newton.ModelBuilder()
+        shapes = [builder.add_shape_mesh(body=-1, mesh=mesh, scale=(s, s, s)) for s in (1.0, 10.0, 10.0)]
+        eps = 0.004
+        builder.approximate_meshes(method="simplify", shape_indices=shapes, max_distance=eps, bound="outer")
+        coarse, fine, fine2 = (builder.shape_source[s] for s in shapes)
+        self.assertIs(fine, fine2)
+        self.assertLess(len(coarse.indices), len(fine.indices))
+        for s, m in ((1.0, coarse), (10.0, fine)):
+            self.check_distance(s * v, f, s * m.vertices.astype(np.float64), m.indices.reshape(-1, 3), eps)
+
     def test_flat_cube_collapses_to_corners(self):
         v, f = _cube()
         v1, f1 = remesh(v, f, method="simplify", max_distance=1.0e-3)
