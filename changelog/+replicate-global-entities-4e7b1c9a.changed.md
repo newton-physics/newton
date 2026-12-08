@@ -1,0 +1,1 @@
+Add global entities before `ModelBuilder.replicate()` in the examples, which speeds up their model building. Add global entities, such as the ground plane, before `replicate()` and set attribute values shared by all copies on the source builder; adding entities or accessing per-entity attributes afterward converts the touched attributes to Python lists. No migration is required.

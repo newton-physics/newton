@@ -20,6 +20,8 @@ from .clamping import (
     ClampingMaxEffort,
     ClampingPositionBased,
 )
+from .command_interfaces import CommandInterfaceBase
+from .command_interfaces.command_interface_delay import CommandInterfaceDelay
 from .drives import (
     DriveBase,
     DriveNeuralGRU,
@@ -28,12 +30,11 @@ from .drives import (
     DrivePD,
     DrivePID,
 )
-from .input_processors import InputProcessorBase
-from .input_processors.input_processor_delay import InputProcessorDelay
+from .sensors import ActuatorSensorBase
 from .utils import _ALLOW_UNSAFE_TORCH_CHECKPOINTS_DEPRECATION_MSG, _looks_like_torch_checkpoint, load_metadata
 
 _COMPONENT_KIND_DELAY_DEPRECATION_MSG = (
-    "ComponentKind.DELAY is deprecated in Newton 1.9; use ComponentKind.INPUT_PROCESSOR instead."
+    "ComponentKind.DELAY is deprecated in Newton 1.9; use ComponentKind.COMMAND_INTERFACE instead."
 )
 
 
@@ -43,13 +44,13 @@ class _ComponentKindMeta(enum.EnumMeta):
     def __getattr__(cls, name: str):
         if name == "DELAY":
             warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.INPUT_PROCESSOR
+            return cls.COMMAND_INTERFACE
         return super().__getattr__(name)
 
     def __getitem__(cls, name: str):
         if name == "DELAY":
             warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.INPUT_PROCESSOR
+            return cls.COMMAND_INTERFACE
         return super().__getitem__(name)
 
 
@@ -58,13 +59,14 @@ class ComponentKind(enum.Enum, metaclass=_ComponentKindMeta):
 
     DRIVE = "drive"
     CLAMPING = "clamping"
-    INPUT_PROCESSOR = "input_processor"
+    COMMAND_INTERFACE = "command_interface"
+    SENSOR = "sensor"
 
     @classmethod
     def _missing_(cls, value: object):
         if value == "delay":
             warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.INPUT_PROCESSOR
+            return cls.COMMAND_INTERFACE
         return None
 
 
@@ -74,12 +76,14 @@ class ActuatorParsed:
 
     Each detected API schema produces a (class, kwargs) entry.
     The drive is separated out; everything else goes into
-    component_specs (input processors, clamping, etc.).
+    component_specs (sensor, command interface, clamping, etc.).
     """
 
     drive_class: type[DriveBase]
     drive_kwargs: dict[str, Any] = field(default_factory=dict)
-    component_specs: list[tuple[type[ClampingBase | InputProcessorBase], dict[str, Any]]] = field(default_factory=list)
+    component_specs: list[tuple[type[ClampingBase | ActuatorSensorBase | CommandInterfaceBase], dict[str, Any]]] = (
+        field(default_factory=list)
+    )
     target_path: str = ""
     """Joint target path (USD prim path of the driven joint)."""
 
@@ -215,13 +219,37 @@ _SCHEMA_REGISTRY: dict[str, _SchemaEntry] = {
     SchemaNames.MAX_EFFORT_CLAMPING: _SchemaEntry(ClampingMaxEffort, ComponentKind.CLAMPING),
     SchemaNames.DC_MOTOR_CLAMPING: _SchemaEntry(ClampingDCMotor, ComponentKind.CLAMPING),
     SchemaNames.POSITION_BASED_CLAMPING: _SchemaEntry(ClampingPositionBased, ComponentKind.CLAMPING),
-    SchemaNames.DELAY: _SchemaEntry(InputProcessorDelay, ComponentKind.INPUT_PROCESSOR),
+    SchemaNames.DELAY: _SchemaEntry(CommandInterfaceDelay, ComponentKind.COMMAND_INTERFACE),
 }
 
 _BASE_SCHEMAS = {
     "NewtonActuatorControlBaseAPI",
     "NewtonActuatorClampingBaseAPI",
 }
+
+
+def get_actuator_schemas(*, kind: ComponentKind | None = None) -> tuple[str, ...]:
+    """Return the USD API schema tokens understood by the actuator parser.
+
+    The sorted tuple is a snapshot: subsequent calls include components added or replaced
+    through :func:`register_actuator_component`. Query this registry rather than maintaining
+    an application's own list of supported actuator schemas.
+
+    Args:
+        kind: Restrict results to components registered with this kind. When None, include
+            all registered components and the base API schemas recognized by the parser.
+
+    Returns:
+        Known schema tokens, sorted by name. Base APIs are omitted when filtering by kind.
+
+    Raises:
+        TypeError: If kind is neither a ComponentKind nor None.
+    """
+    if kind is not None and not isinstance(kind, ComponentKind):
+        raise TypeError("kind must be a ComponentKind or None.")
+    if kind is None:
+        return tuple(sorted(_SCHEMA_REGISTRY.keys() | _BASE_SCHEMAS))
+    return tuple(sorted(schema for schema, entry in _SCHEMA_REGISTRY.items() if entry.kind is kind))
 
 
 def register_actuator_component(
@@ -238,7 +266,7 @@ def register_actuator_component(
             the parsed kwargs dict and returns the concrete class.
             A callable may also validate kwargs and raise
             :class:`ValueError`.
-        kind: Whether this schema is a drive, clamping, input processor, etc.
+        kind: Whether this schema is a drive, clamping, command interface, sensor, etc.
 
     If *schema_name* is already registered, a warning is emitted and the
     existing entry is overwritten.
@@ -259,8 +287,8 @@ def parse_actuator_prim(prim, *, allow_unsafe_torch_checkpoints: bool = False) -
     """Parse a USD Actuator prim into a composed actuator specification.
 
     Each detected schema directly maps to a component class with its
-    extracted params. A joint parameter of an input processor (see
-    :attr:`~newton.actuators.InputProcessorBase.JOINT_PARAMS`) is read from
+    extracted params. A joint parameter of a sensor (see
+    :attr:`~newton.actuators.ActuatorSensorBase.JOINT_PARAMS`) is read from
     the relationship of the same name, e.g. ``newton:outputJoint`` for
     ``output_joint``. Returns ``None`` if the prim is not a ``NewtonActuator``.
 
@@ -279,7 +307,9 @@ def parse_actuator_prim(prim, *, allow_unsafe_torch_checkpoints: bool = False) -
             - has no authored ``newton:targets`` relationship,
             - the target prim does not exist or is not a
               ``PhysicsRevoluteJoint`` / ``PhysicsPrismaticJoint``,
-            - has multiple drive schemas applied,
+            - has multiple drive or sensor schemas applied,
+            - has several targets in a joint relationship of a component,
+              e.g. ``newton:outputJoint``,
             - has no drive schema, or
             - has a ``NewtonNeuralControlAPI`` with an unsupported model or an
               unapproved Torch checkpoint.
@@ -328,6 +358,7 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
     drive_kwargs: dict[str, Any] = {}
     drive_schema_registered = True
     component_specs: list[tuple[type, dict[str, Any]]] = []
+    sensor_class: type | None = None
     detected: list[str] = []
 
     for schema_name in get_applied_api_schemas(prim):
@@ -364,7 +395,12 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
 
         for name in getattr(cls, "JOINT_PARAMS", ()):
             head, *rest = name.split("_")
-            targets = _get_relationship_targets(prim, "newton:" + head + "".join(part.title() for part in rest))
+            relationship = "newton:" + head + "".join(part.title() for part in rest)
+            targets = _get_relationship_targets(prim, relationship)
+            if len(targets) > 1:
+                raise ValueError(
+                    f"Actuator prim '{prim.GetPath()}': '{relationship}' must have one target, got {len(targets)}"
+                )
             if targets:
                 kwargs[name] = targets[0]
 
@@ -377,6 +413,13 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
             drive_kwargs = kwargs
             drive_schema_registered = _is_registered_schema(schema_name)
         else:
+            if entry.kind is ComponentKind.SENSOR:
+                if sensor_class is not None:
+                    raise ValueError(
+                        f"Actuator prim '{prim.GetPath()}' has multiple sensors: "
+                        f"{sensor_class.__name__} and {cls.__name__}"
+                    )
+                sensor_class = cls
             component_specs.append((cls, kwargs))
 
     if drive_class is None:
@@ -389,7 +432,13 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
                 claimed.update(cls.resolve_arguments(kwargs))
             except ValueError as exc:
                 raise ValueError(f"Actuator prim '{prim.GetPath()}': {exc}") from None
-        drive_kwargs = {name: value for name, value in drive_kwargs.items() if name not in claimed}
+        try:
+            drive_params = set(drive_class.resolve_arguments({}))
+        except (ValueError, KeyError, TypeError):
+            drive_params = set()
+        drive_kwargs = {
+            name: value for name, value in drive_kwargs.items() if name not in claimed or name in drive_params
+        }
 
     return ActuatorParsed(
         drive_class=drive_class,

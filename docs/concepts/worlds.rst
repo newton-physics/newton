@@ -241,6 +241,11 @@ While :meth:`~newton.ModelBuilder.begin_world` and :meth:`~newton.ModelBuilder.e
    offsets (e.g. ``viewer.set_world_offsets()``) while keeping ``spacing=(0, 0, 0)`` so that all
    worlds remain at the origin in the physics simulation.
 
+Add global entities, such as the ground plane below, before calling :meth:`~newton.ModelBuilder.replicate`, and set
+attribute values shared by all copies on the source builder (``arm``). Adding entities or accessing per-entity
+attributes afterward converts each attribute it touches to a Python list, which slows down model building. Values that
+differ between copies must still be set on ``scene`` after replication.
+
 .. testcode::
 
    import newton
@@ -396,7 +401,7 @@ places all its entities in one world, so the source's explicit values must agree
 different values raise :class:`ValueError`. The destination entry takes the agreed
 value, or else the attribute default. Consumers without global entities may ignore the final
 entry; a single :class:`~newton.solvers.SolverMuJoCo` world reads world ``0``
-options when that world owns bodies and global options otherwise.
+options when that world owns bodies or flex particles and global options otherwise.
 
 .. _Per-world gravity:
 
@@ -517,7 +522,7 @@ select. Current limitations:
   ``SolverMuJoCo`` requires ``use_mujoco_contacts=False``, ``SolverKamino`` requires
   ``use_collision_detector=False``, and ``SolverImplicitMPM`` is unsupported. ``SolverMuJoCo``
   compiles one geom layout for all worlds, so construct it before selecting different variants per
-  world. It follows per-world ``solref``, ``solimp``, ``solmix``, and friction after a selection, but
+  world. It follows per-world ``solref``, ``solimp``, and friction after a selection, but
   ``condim`` and ``priority`` stay as compiled, all worlds use world 0's site sizes, spatial tendons
   cannot wrap around variant shapes, and MuJoCo's viewer does not follow selections.
 - Variant shapes cannot be planes, heightfields, Gaussians, or hydroelastic shapes.

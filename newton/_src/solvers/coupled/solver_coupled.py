@@ -1594,7 +1594,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         frequency = model.AttributeFrequency
         orders = {}
         range_maps = {}
-        for family_frequency in (frequency.CURVE, frequency.SURFACE, frequency.VOLUME):
+        for family_frequency in (frequency.CURVE, frequency.SURFACE, frequency.VOLUME, frequency.POINT_SET):
             count = model._attribute_frequency_count(family_frequency)
             keep = np.ones(count, dtype=bool)
             if count:
@@ -1973,6 +1973,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         view.curve_count = len(compact.order(frequency.CURVE))
         view.surface_count = len(compact.order(frequency.SURFACE))
         view.volume_count = len(compact.order(frequency.VOLUME))
+        view.point_set_count = len(compact.order(frequency.POINT_SET))
 
         projections_by_frequency = self._compact_projections_by_frequency(compact, shape_order=shape_order)
         self._set_compact_custom_frequency_counts(view, projections_by_frequency)
@@ -2879,7 +2880,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
     ) -> None:
         """Apply particle mass to the destination model view."""
         entry.view.set_particle_mass(particle_indices, particle_mass)
-        entry.solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+        entry.solver.notify_model_changed(ModelFlags.PARTICLE_PROPERTIES)
 
     # ------------------------------------------------------------------
     # Sub-solver access
@@ -3539,7 +3540,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
         substep_dt = dt / float(entry.substeps)
         if entry.state_tmp is None:
             raise RuntimeError(f"SolverCoupled.Entry {entry.name!r} is missing a substep scratch state")
+        # Solvers write only the rows they own, so both ping-pong states start from the step input.
         _copy_same_view_state(entry.state_0, entry.state_1)
+        _copy_same_view_state(entry.state_0, entry.state_tmp)
         state_in = entry.state_1
         state_out = entry.state_tmp
         for substep in range(entry.substeps):
@@ -3843,6 +3846,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
             ):
                 entry.view.disable_joints(entry.joint_dynamics_disabled_local_indices)
 
+            if flags & int(ModelFlags.PARTICLE_PROPERTIES):
+                self._refresh_particle_view_overrides(entry)
+
             if flags & int(ModelFlags.SHAPE_PROPERTIES):
                 cfg = self._entry_configs_by_name[entry.name]
                 self._apply_entry_shape_visibility(
@@ -3858,7 +3864,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
     def _attribute_matches_model_flags(self, attribute: _AttributeProjection, flags: int) -> bool:
         """Return whether a projected model attribute is covered by change flags.
 
-        An attribute matches the flags it declares (see :meth:`Model.get_attribute_update_flags`).
+        An attribute matches the flags it declares (see :meth:`Model.get_attribute_notify_flags`).
         Entry views hold copies, so attributes that declare no flag, including those solvers read at
         every step, match the flags of their entity frequency.
         """
@@ -3869,8 +3875,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES
             )
         spec = self.model._attribute_spec(attribute.name)
-        if spec is not None and spec.update_flags:
-            return bool(flags & int(spec.update_flags))
+        if spec is not None and spec.notify_flags:
+            return bool(flags & int(spec.notify_flags))
         model_frequency = self.model.AttributeFrequency
         frequency_flags = {
             model_frequency.BODY: ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES,
@@ -3878,6 +3884,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             model_frequency.JOINT_COORD: ModelFlags.JOINT_PROPERTIES | ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES,
             model_frequency.JOINT_DOF: ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
             model_frequency.SHAPE: ModelFlags.SHAPE_PROPERTIES,
+            model_frequency.PARTICLE: ModelFlags.PARTICLE_PROPERTIES,
             model_frequency.ONCE: ModelFlags.MODEL_PROPERTIES,
             model_frequency.WORLD: ModelFlags.MODEL_PROPERTIES,
             model_frequency.ATTACHMENT_PARTICLE_BODY: ModelFlags.CONSTRAINT_PROPERTIES,
@@ -3894,6 +3901,28 @@ class SolverCoupled(SolverBase, CouplingInterface):
             entry.view._refresh_body_inertial_properties(entry.body_local_to_global)
         if entry.body_dynamics_disabled_local_indices.shape[0] > 0:
             entry.view.disable_body_dynamics(entry.body_dynamics_disabled_local_indices)
+
+    def _refresh_particle_view_overrides(self, entry: SolverEntry) -> None:
+        """Re-apply the entry's particle overrides after the parent particle attributes were projected.
+
+        Zeroes the masses of particles the entry does not own, gathers the
+        parent flags into the view-local ``particle_flags`` copy, then
+        re-applies the entry's disabled and proxy particle marks.
+        """
+        entry.view.zero_particle_mass(entry.particle_dynamics_disabled_local_indices)
+        view_flags = object.__getattribute__(entry.view, "_overrides").get("particle_flags")
+        if view_flags is None or view_flags.shape[0] == 0:
+            # Views without an override read the parent flags directly.
+            return
+        wp.launch(
+            _gather_particle_flags_kernel,
+            dim=view_flags.shape[0],
+            inputs=[entry.particle_local_to_global, self.model.particle_flags],
+            outputs=[view_flags],
+            device=self.model.device,
+        )
+        entry.view.disable_particles(entry.particle_dynamics_disabled_local_indices)
+        entry.view.mark_proxy_particles(entry.proxy_particle_local_indices)
 
     def notify_model_changed(self, flags: int) -> None:
         """Forward model change notifications to all sub-solvers."""
@@ -3916,7 +3945,8 @@ def _entry_has_kinematic_particles(entry: SolverEntry) -> bool:
     flags = view.particle_flags.numpy()
     owned = np.ones(flags.shape[0], dtype=bool)
     owned[entry.particle_dynamics_disabled_local_indices.numpy()] = False
-    return bool(np.any(flags[owned] & int(ParticleFlags.KINEMATIC)))
+    kinematic = int(ParticleFlags.ACTIVE | ParticleFlags.KINEMATIC)
+    return bool(np.any((flags[owned] & kinematic) == kinematic))
 
 
 def _entry_control(view: ModelView) -> Control:
@@ -4465,6 +4495,20 @@ def _add_mapped_body_forces_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def _gather_particle_flags_kernel(
+    particle_local_to_global: wp.array[int],
+    src_flags: wp.array[wp.int32],
+    dst_flags: wp.array[wp.int32],
+):
+    local_id = wp.tid()
+    global_id = particle_local_to_global[local_id]
+    if global_id < 0:
+        return
+
+    dst_flags[local_id] = src_flags[global_id]
+
+
+@wp.kernel(enable_backward=False)
 def _add_mapped_particle_forces_kernel(
     particle_local_to_global: wp.array[int],
     src_f: wp.array[wp.vec3],
@@ -4528,6 +4572,9 @@ def _prepare_filtered_contact_update_kernel(
         # entry lost contacts, so every filtered buffer mirrors the source flag, refreshed or cached.
         if counter_count > 2:
             dst_counters[2] = src_counters[2]
+        # Slot 4 flags a body-pair reduction fallback, also a whole-pass property.
+        if counter_count > 4:
+            dst_counters[4] = src_counters[4]
         # Packing truncates the source count to its stored prefix. Preserve overflow
         # provenance (including an upstream coupled copy) for the force consumer.
         if soft_update != 0 and counter_count > 3:

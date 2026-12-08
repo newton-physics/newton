@@ -358,6 +358,22 @@ class _StepCountingCopySolver(SolverBase, CouplingInterface):
             wp.copy(state_out.particle_qd, state_in.particle_qd)
 
 
+class _ProxyHeightRecordingSolver(SolverBase, CouplingInterface):
+    """Test destination that records the proxy body height each step sees and writes no proxy rows."""
+
+    instances: ClassVar[dict[str, "_ProxyHeightRecordingSolver"]] = {}
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.proxy_row = int(np.flatnonzero(model.body_flags.numpy() & int(newton.BodyFlags.PROXY))[0])
+        self.heights = []
+        self.instances[model.name] = self
+
+    def step(self, state_in, state_out, control, contacts, dt):
+        del state_out, control, contacts, dt
+        self.heights.append(float(state_in.body_q.numpy()[self.proxy_row][2]))
+
+
 class _EffectiveMassCountingSolver(_StepCountingCopySolver):
     """Copy solver that counts effective-mass evaluations and keeps the default refresh flags."""
 
@@ -2844,6 +2860,50 @@ class TestSolverCoupledBasic(unittest.TestCase):
         np.testing.assert_allclose(solver.dt_values, [0.1, 0.1, 0.1])
         np.testing.assert_allclose(state.particle_qd.numpy()[0], np.array([0.0, 6.0, 0.0]))
 
+    def test_entry_scratch_substeps_see_synchronized_proxy_pose(self):
+        """Every substep of a non-in-place entry sees the proxy pose synchronized for the coupled step."""
+        _ProxyHeightRecordingSolver.instances.clear()
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        source_body = builder.add_body(mass=1.0)
+        recorder_body = builder.add_body(mass=1.0)
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupledProxy(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="source", solver=SolverSemiImplicit, bodies=[source_body]),
+                SolverCoupled.Entry(
+                    name="recorder",
+                    solver=_ProxyHeightRecordingSolver,
+                    bodies=[recorder_body],
+                    substeps=2,
+                    in_place=False,
+                ),
+            ],
+            coupling=SolverCoupledProxy.Config(
+                proxies=[
+                    SolverCoupledProxy.Proxy(
+                        source="source",
+                        destination="recorder",
+                        bodies=[source_body],
+                        mode="staggered",
+                        collision_pipeline=lambda _view: None,
+                    )
+                ]
+            ),
+        )
+
+        state_0, state_1 = model.state(), model.state()
+        synced_heights = []
+        for _ in range(2):
+            coupled.step(state_0, state_1, control=None, contacts=None, dt=0.1)
+            # Staggered proxies see the source's end-of-step pose.
+            synced_heights.append(float(state_1.body_q.numpy()[source_body][2]))
+            state_0, state_1 = state_1, state_0
+
+        heights = _ProxyHeightRecordingSolver.instances["recorder"].heights
+        np.testing.assert_allclose(heights, np.repeat(synced_heights, 2), atol=1.0e-6)
+
     def test_particle_views_deactivate_non_owned_particles(self):
         """Each particle owner view should expose only its owned particles as active."""
         builder = newton.ModelBuilder()
@@ -4372,6 +4432,22 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         np.testing.assert_allclose(dst_view.particle_inv_mass.numpy(), [1.0, 0.5])
         np.testing.assert_allclose(self.model.particle_mass.numpy(), [2.0, 2.0])
 
+    def test_particle_properties_keep_view_particle_masses(self):
+        """Particle property updates keep scaled proxy masses and zero masses of particles another entry owns."""
+        _ParticleForceRecordingSolver.instances.clear()
+        coupled = self._make_coupled()
+        src_view = coupled.view("src")
+        dst_view = coupled.view("dst")
+
+        self.model.particle_mass.assign([4.0, 2.0])
+        self.model.particle_inv_mass.assign([0.25, 0.5])
+        coupled.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+
+        np.testing.assert_allclose(src_view.particle_mass.numpy(), [4.0, 0.0])
+        np.testing.assert_allclose(src_view.particle_inv_mass.numpy(), [0.25, 0.0])
+        np.testing.assert_allclose(dst_view.particle_mass.numpy(), [2.0, 2.0])
+        np.testing.assert_allclose(dst_view.particle_inv_mass.numpy(), [0.5, 0.5])
+
     def test_particle_proxy_feedback_is_applied_on_next_step(self):
         _ParticleForceRecordingSolver.instances.clear()
         coupled = self._make_coupled()
@@ -4535,6 +4611,42 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         self.assertEqual(src_view.particle_flags.numpy()[0] & proxy_flag, 0)
         self.assertNotEqual(dst_view.particle_flags.numpy()[0] & proxy_flag, 0)
         self.assertEqual(self.model.particle_flags.numpy()[0] & proxy_flag, 0)
+
+    def test_particle_flags_notify_refreshes_view_flags_in_place(self):
+        """PARTICLE_PROPERTIES re-derives view-local particle flags while keeping disabled and proxy marks."""
+        coupled = self._make_coupled()
+        active = int(newton.ParticleFlags.ACTIVE)
+        proxy = int(newton.ParticleFlags.PROXY)
+        views = {name: coupled.view(name) for name in ("src", "dst")}
+        pointers = {name: view.particle_flags.ptr for name, view in views.items()}
+
+        def view_flags(name):
+            local_to_global = coupled._entries[name].particle_local_to_global.numpy()
+            return dict(zip(local_to_global.tolist(), views[name].particle_flags.numpy().tolist(), strict=True))
+
+        def check(parent_flags):
+            src, dst = view_flags("src"), view_flags("dst")
+            # src owns particle 0; particle 1 belongs to dst and stays disabled in the src view.
+            self.assertEqual(src[0], parent_flags[0])
+            self.assertEqual(src.get(1, 0) & active, 0)
+            # dst owns particle 1 and keeps particle 0 as a proxy.
+            self.assertEqual(dst[1], parent_flags[1])
+            self.assertEqual(dst[0], parent_flags[0] | proxy)
+            for name, view in views.items():
+                self.assertEqual(view.particle_flags.ptr, pointers[name])
+
+        flags = self.model.particle_flags.numpy()
+        check(flags)
+
+        flags[:] &= ~active
+        self.model.particle_flags.assign(flags)
+        coupled.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        check(flags)
+
+        flags[:] |= active
+        self.model.particle_flags.assign(flags)
+        coupled.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        check(flags)
 
     def test_xpbd_ignores_proxy_proxy_particle_contacts(self):
         flags = int(newton.ParticleFlags.ACTIVE) | int(newton.ParticleFlags.PROXY)
@@ -5211,7 +5323,7 @@ class TestSolverCoupledKinematicParticles(unittest.TestCase):
             SolverCoupled(model, [SolverCoupled.Entry("a", _NoKinematicSolver, particles=[0, 1, 2])])
 
     def test_substepped_entry_rejects_kinematic_particles(self):
-        """Refuse substeps > 1 for an entry owning KINEMATIC particles, since targets are not interpolated."""
+        """Refuse substeps > 1 for an entry owning active KINEMATIC particles, since targets are not interpolated."""
         model = self._model()
         with self.assertRaises(NotImplementedError):
             SolverCoupled(
@@ -5226,6 +5338,17 @@ class TestSolverCoupledKinematicParticles(unittest.TestCase):
             [
                 SolverCoupled.Entry("a", _StepCountingCopySolver, particles=[0, 1], substeps=2),
                 SolverCoupled.Entry("b", _StepCountingCopySolver, particles=[2]),
+            ],
+        )
+        # A KINEMATIC particle without ACTIVE is inactive and does not block substepping.
+        flags = model.particle_flags.numpy()
+        flags[2] = int(ParticleFlags.KINEMATIC)
+        model.particle_flags.assign(flags)
+        SolverCoupled(
+            model,
+            [
+                SolverCoupled.Entry("a", _StepCountingCopySolver, particles=[0, 1]),
+                SolverCoupled.Entry("b", _StepCountingCopySolver, particles=[2], substeps=2),
             ],
         )
 
