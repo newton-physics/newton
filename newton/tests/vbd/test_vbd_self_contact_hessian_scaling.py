@@ -32,9 +32,10 @@ _REST_JITTER_LIMIT = 2.0e-6
 
 The limit is the geometric mean of the largest jitter with the scaling and the smallest
 jitter without it, so it has a factor of more than five to each side. The two values come
-from 222 runs of the stack on a CPU and on a CUDA device. To stand in for the rounding
-differences between platforms and for the nondeterministic CUDA summation order, most runs
-moved each start position by a random offset of up to 1 um or 0.1 mm:
+from 309 runs of the stack on a CPU and on a CUDA device, with bidirectional contact damping
+on and off. To stand in for the rounding differences between platforms and for the
+nondeterministic CUDA summation order, most runs moved each start position by a random
+offset of up to 1 um or 0.1 mm:
 
 - with the scaling the jitter was 0.014 um to 0.37 um (the lower value is float32 rounding);
 - without the scaling the jitter was 13 um to 29 um.
@@ -275,7 +276,7 @@ def _resting_cloth_stack():
     return builder, sheets
 
 
-def _simulate_resting_cloth_stack(builder, device, hessian_scaling):
+def _simulate_resting_cloth_stack(builder, device, hessian_scaling, damping_bidirectional=True):
     """Let the cloth stack settle, then return the particle positions of every rest step [m]."""
     model = builder.finalize(device=device)
     # m / dt^2 = 461 N/m is far below the contact stiffness, so each contact couples its vertices.
@@ -287,6 +288,7 @@ def _simulate_resting_cloth_stack(builder, device, hessian_scaling):
         iterations=10,
         particle_enable_self_contact=True,
         particle_self_contact_hessian_scaling=hessian_scaling,
+        soft_contact_damping_bidirectional=damping_bidirectional,
         particle_self_contact_margin=_STACK_CONTACT_MARGIN,
         particle_self_contact_gap=_STACK_CONTACT_MARGIN,
     )
@@ -316,21 +318,25 @@ def _rest_jitter(positions, stride):
 
 
 def test_hessian_scaling_keeps_resting_cloth_stack_quiet(test, device):
-    """A resting cloth stack does not jitter with the scaling."""
-    builder, sheets = _resting_cloth_stack()
-    positions = _simulate_resting_cloth_stack(builder, device, hessian_scaling=True)
-    test.assertTrue(np.isfinite(positions).all())
+    """A resting cloth stack does not jitter with the scaling, with contact damping in one or both directions."""
+    for damping_bidirectional in (False, True):
+        with test.subTest(soft_contact_damping_bidirectional=damping_bidirectional):
+            builder, sheets = _resting_cloth_stack()
+            positions = _simulate_resting_cloth_stack(
+                builder, device, hessian_scaling=True, damping_bidirectional=damping_bidirectional
+            )
+            test.assertTrue(np.isfinite(positions).all())
 
-    # The stack rests in contact: the lowest sheet is on the ground, and each sheet is one
-    # contact margin above the sheet below it.
-    heights = [float(positions[-1, begin:end, 2].mean()) for begin, end in sheets]
-    test.assertGreater(heights[0], _STACK_PARTICLE_RADIUS - 0.3e-3)
-    test.assertLess(heights[0], _STACK_PARTICLE_RADIUS + 0.05e-3)
-    for lower, upper in itertools.pairwise(heights):
-        test.assertGreater(upper - lower, _STACK_CONTACT_MARGIN - 0.2e-3)
-        test.assertLess(upper - lower, _STACK_CONTACT_MARGIN + 0.05e-3)
+            # The stack rests in contact: the lowest sheet is on the ground, and each sheet is one
+            # contact margin above the sheet below it.
+            heights = [float(positions[-1, begin:end, 2].mean()) for begin, end in sheets]
+            test.assertGreater(heights[0], _STACK_PARTICLE_RADIUS - 0.3e-3)
+            test.assertLess(heights[0], _STACK_PARTICLE_RADIUS + 0.05e-3)
+            for lower, upper in itertools.pairwise(heights):
+                test.assertGreater(upper - lower, _STACK_CONTACT_MARGIN - 0.2e-3)
+                test.assertLess(upper - lower, _STACK_CONTACT_MARGIN + 0.05e-3)
 
-    test.assertLess(_rest_jitter(positions, _JITTER_STRIDE), _REST_JITTER_LIMIT)
+            test.assertLess(_rest_jitter(positions, _JITTER_STRIDE), _REST_JITTER_LIMIT)
 
 
 class TestVBDSelfContactHessianScaling(NewtonTestCase):
