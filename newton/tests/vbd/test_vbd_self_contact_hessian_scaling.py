@@ -39,6 +39,17 @@ random offset of up to 1 um or 0.1 mm:
 - with the scaling the jitter was 0.014 um to 0.37 um (the lower value is float32 rounding);
 - without the scaling the jitter was 13 um to 29 um.
 """
+_STEP_JITTER_LIMIT = 1.0e-6
+"""Largest accepted step-to-step rest jitter of the cloth stack [m].
+
+The jitter with a stride of one step catches a vertex that alternates between two positions
+from step to step, which the stride of 1/30 s cannot see. The limit has a factor of more
+than five to each side. It comes from 60 runs of the stack on a CPU and on a CUDA device,
+with each start position moved by a random offset of up to 1 um or 0.1 mm:
+
+- with the scaling the jitter was 0.015 um to 0.18 um;
+- without the scaling the jitter was 5.8 um to 6.4 um.
+"""
 
 
 @wp.kernel
@@ -322,6 +333,7 @@ def test_hessian_scaling_keeps_resting_cloth_stack_quiet(test, device):
         test.assertLess(upper - lower, _STACK_CONTACT_MARGIN + 0.05e-3)
 
     test.assertLess(_rest_jitter(positions, _JITTER_STRIDE), _REST_JITTER_LIMIT)
+    test.assertLess(_rest_jitter(positions, 1), _STEP_JITTER_LIMIT)
 
 
 class TestVBDSelfContactHessianScaling(NewtonTestCase):

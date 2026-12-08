@@ -940,9 +940,11 @@ def evaluate_edge_edge_contact_2_vertices(
         collision_force_1 += damping_force + bs[1] * friction_force
         collision_hessian_1 += damping_hessian + bs[1] * bs[1] * friction_hessian
 
-        hessian_scales = same_color_contact_hessian_scales(bs, same_color)
-        collision_hessian_0 = hessian_scales[0] * collision_hessian_0
-        collision_hessian_1 = hessian_scales[1] * collision_hessian_1
+        # One or no marked vertex leaves every factor at one, so skip the scaling.
+        if wp.dot(same_color, wp.vec4(1.0)) > 1.0:
+            hessian_scales = same_color_contact_hessian_scales(bs, same_color)
+            collision_hessian_0 = hessian_scales[0] * collision_hessian_0
+            collision_hessian_1 = hessian_scales[1] * collision_hessian_1
 
         return True, collision_force_0, collision_force_1, collision_hessian_0, collision_hessian_1
     else:
@@ -1060,11 +1062,13 @@ def evaluate_vertex_triangle_collision_force_hessian_4_vertices(
         collision_force_3 += damping_force + bs[3] * friction_force
         collision_hessian_3 += damping_hessian + bs[3] * bs[3] * friction_hessian
 
-        hessian_scales = same_color_contact_hessian_scales(bs, same_color)
-        collision_hessian_0 = hessian_scales[0] * collision_hessian_0
-        collision_hessian_1 = hessian_scales[1] * collision_hessian_1
-        collision_hessian_2 = hessian_scales[2] * collision_hessian_2
-        collision_hessian_3 = hessian_scales[3] * collision_hessian_3
+        # One or no marked vertex leaves every factor at one, so skip the scaling.
+        if wp.dot(same_color, wp.vec4(1.0)) > 1.0:
+            hessian_scales = same_color_contact_hessian_scales(bs, same_color)
+            collision_hessian_0 = hessian_scales[0] * collision_hessian_0
+            collision_hessian_1 = hessian_scales[1] * collision_hessian_1
+            collision_hessian_2 = hessian_scales[2] * collision_hessian_2
+            collision_hessian_3 = hessian_scales[3] * collision_hessian_3
         return (
             True,
             collision_force_0,
