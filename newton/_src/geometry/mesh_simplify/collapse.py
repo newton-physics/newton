@@ -1536,8 +1536,8 @@ def remesh_simplify(
                 size = min(2 * size, max_leaves)
 
         def grow_leaves():
-            # Drop the dead leaves; double the pool if it is still more than half full, or if the last
-            # growth made no room for a single collapse. At the cap, rebuild the leaves from the
+            # Drop the dead leaves; double the pool (up to the cap) if it is still more than half full, or
+            # if the last growth made no room for a single collapse. At the cap, rebuild the leaves from the
             # current mesh instead, which also drops the splits left by faces it no longer has.
             n = int(state[_ST_LEAVES])
             live = np.flatnonzero(d.leaf_face.numpy()[:n] >= 0)
@@ -1546,8 +1546,8 @@ def remesh_simplify(
             stalled = last_grow[0] == int(state[_ST_COLLAPSES])
             last_grow[0] = int(state[_ST_COLLAPSES])
             if 2 * len(live) > capacity or stalled:
-                if 2 * capacity <= max_leaves:
-                    capacity *= 2
+                if capacity < max_leaves:
+                    capacity = min(2 * capacity, max_leaves)
                 else:
                     t_rebuild = time.perf_counter()
                     rebuilt = rebuild_leaves()
