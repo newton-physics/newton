@@ -200,7 +200,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
         self.assertEqual(len(np.unique(duplicate_mesh.vertices, axis=0)), 10)
 
     def test_nightly_collision_benchmarks_cover_distinct_pipeline_paths(self):
-        """Keep broad-phase and complex-contact coverage in separate nightly results."""
+        """Keep broad-phase, complex-contact, and MuJoCo Warp scene coverage in separate nightly results."""
         self.assertEqual(
             tuple(bench_contacts.BroadPhaseCollision.params[0]),
             (("sap", 10_000), ("nxn", 1_000), ("explicit", 10_000)),
@@ -212,6 +212,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
         benchmark_names = (
             "simulation.bench_contacts.BroadPhaseCollision.time_collide",
             "simulation.bench_contacts.ComplexContactCollision.time_collide",
+            "simulation.bench_robot_collision.MuJoCoWarpSceneCollision.time_collide",
         )
         inventory = {entry["name"] for entry in self._discover_benchmarks(pr_gate=False)}
         patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
