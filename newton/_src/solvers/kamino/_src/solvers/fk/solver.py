@@ -624,6 +624,10 @@ class ForwardKinematicsSolver:
                 self.source_actuated_dofs_offset = to_warp_int32_array(actuated_dofs_offset_prev)
 
             # Joints — FK joints model
+            self.has_actuated_d6_or_gimbal = any(
+                count > 0 and dof_type in (FKJointDoFType.D6, FKJointDoFType.GIMBAL, FKJointDoFType.GIMBAL_LEFT_HANDED)
+                for count, dof_type in zip(joints_num_actuated_coords, joint_dof_type, strict=True)
+            )
             self.data.joints.dof_type = to_warp_int32_array(joint_dof_type)
             self.data.joints.act_type = to_warp_int32_array(joint_act_type)
             self.data.joints.bid_B = to_warp_int32_array(joint_bid_B)
@@ -2366,7 +2370,7 @@ class ForwardKinematicsSolver:
             world_mask: Per-world boolean flags selecting which worlds to process, shape ``(num_worlds,)``.
                 Defaults to all worlds.
             actuator_q_ref: Reference coordinates in the main model's FK actuator order, used to select
-                the angular branch for D6 joint rates. If omitted, use the principal branch.
+                the angular chart for D6 and gimbal joint rates. If omitted, use the principal chart.
 
         Raises:
             ValueError: If ``batch_size`` was not requested beforehand, if any input array is not on this
@@ -2407,7 +2411,7 @@ class ForwardKinematicsSolver:
         world_mask = self.data.dimensions.all_worlds_mask if world_mask is None else world_mask
 
         fk_q_ref = None
-        if actuator_q_ref is not None and self.data.joints.d6_axes.size:
+        if actuator_q_ref is not None:
             expected_shape = (self.model.size.sum_of_num_fk_actuated_joint_coords,)
             if actuator_q_ref.shape != expected_shape:
                 raise ValueError(f"actuator_q_ref must have shape {expected_shape}")
@@ -2550,7 +2554,7 @@ class ForwardKinematicsSolver:
                 body_q,
                 body_u.reshape((1, body_u.shape[0])),
                 self.data.gauss_newton.success,
-                actuator_q_ref=self.data.problem.actuator_q_next if self.data.joints.d6_axes.size else None,
+                actuator_q_ref=self.data.problem.actuator_q_next if self.has_actuated_d6_or_gimbal else None,
             )
 
     def solve_fk(

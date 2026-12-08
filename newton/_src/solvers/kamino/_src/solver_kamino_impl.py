@@ -640,19 +640,19 @@ class SolverKaminoImpl(SolverBase):
             actuator_q = config.body_poses.actuator_q
         if isinstance(config.body_velocities, SolverKamino.ResetConfig.FromActuatorU):
             actuator_u = config.body_velocities.actuator_u
-        use_d6_q_ref = (
+        use_actuator_q_ref = (
             self._solver_fk is not None
-            and self._model.joints.d6_axes.size > 0
+            and self._solver_fk.has_actuated_d6_or_gimbal
             and joint_q is None
             and actuator_q is None
             and (joint_u is not None or actuator_u is not None)
         )
-        if joint_q is not None or joint_u is not None or use_d6_q_ref:
+        if joint_q is not None or joint_u is not None or use_actuator_q_ref:
             if self._solver_fk is None:
                 quantity = "coordinates" if joint_q is not None else "velocities"
                 raise RuntimeError(f"The FK solver must be enabled to use resets from joint {quantity}.")
             source_q = joint_q if joint_q is not None else state.q_j
-            if use_d6_q_ref and isinstance(config.body_poses, SolverKamino.ResetConfig.ToDefault):
+            if use_actuator_q_ref and isinstance(config.body_poses, SolverKamino.ResetConfig.ToDefault):
                 source_q = self._model.joints.q_j_0
             # Extract joint state into pre-allocated actuator state buffers
             extract_actuators_state_from_joints(
@@ -767,7 +767,7 @@ class SolverKaminoImpl(SolverBase):
                 base_u=base_u,
                 target_rel_transforms=None,
                 world_mask=world_mask,
-                actuator_q_ref=self._actuators_q if use_d6_q_ref else None,
+                actuator_q_ref=self._actuators_q if use_actuator_q_ref else None,
             )
         elif isinstance(config.body_velocities, SolverKamino.ResetConfig.ToDefault):
             reset_body_velocities(self._model, state, world_mask)
@@ -787,8 +787,15 @@ class SolverKaminoImpl(SolverBase):
             )
 
         # Fill/reset remaining state components based on body poses and velocities
+        angular_q_ref = joint_q
+        if isinstance(config.body_poses, SolverKamino.ResetConfig.Preserve):
+            angular_q_ref = state.q_j
         reset_joints_state_from_bodies_state(
-            self._model, state, world_mask, rotation_correction=self._rotation_correction
+            self._model,
+            state,
+            world_mask,
+            rotation_correction=self._rotation_correction,
+            angular_q_ref=angular_q_ref,
         )
         reset_body_wrenches(self._model, state, world_mask)
 

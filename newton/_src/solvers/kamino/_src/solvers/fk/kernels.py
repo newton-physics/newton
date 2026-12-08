@@ -26,6 +26,7 @@ from ...kinematics.joints import (
     d6_angular_coordinates,
     get_joint_coords_mapping_function,
     gimbal_transported_axes,
+    select_gimbal_coords,
     universal_intermediary_axes,
 )
 from ...linalg.sparse_matrix import BlockDType
@@ -669,6 +670,12 @@ def _eval_actuator_coords(
         angles, _ = d6_angular_coordinates(axes, q_rel, reference, use_reference)
         for i in range(axes.angular_count):
             actuator_q[ang_offset + i] = angles[i]
+    elif actuator_q_ref and (dof_type == FKJointDoFType.GIMBAL or dof_type == FKJointDoFType.GIMBAL_LEFT_HANDED):
+        third_axis_sign = -1.0 if dof_type == FKJointDoFType.GIMBAL_LEFT_HANDED else 1.0
+        reference = wp.vec3f(actuator_q_ref[coord_id], actuator_q_ref[coord_id + 1], actuator_q_ref[coord_id + 2])
+        angles = select_gimbal_coords(q_rel, reference, third_axis_sign)
+        for i in range(3):
+            actuator_q[coord_id + i] = angles[i]
     else:
         _joint_transform_to_coords(dof_type, pos_rel, q_rel, coord_id, actuator_q)
 

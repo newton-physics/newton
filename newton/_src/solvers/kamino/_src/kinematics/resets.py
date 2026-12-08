@@ -11,6 +11,7 @@ from ..core.joints import D6JointAxes, JointCorrectionMode, JointDoFType
 from ..core.model import ModelKamino
 from ..core.state import StateKamino
 from ..kinematics.joints import (
+    align_locked_gimbal_coords_to_velocity,
     compute_joint_pose_and_relative_motion,
     correct_joint_coords_in_place,
     get_joint_coords_mapping_function,
@@ -161,11 +162,12 @@ def _compute_and_write_joint_coords_and_vel(
             wp.vec3f(joint_q_ref[coords_offset], joint_q_ref[coords_offset + 1], joint_q_ref[coords_offset + 2]),
             third_axis_sign,
         )
+        omega = wp.spatial_bottom(u_j)
+        coords = align_locked_gimbal_coords_to_velocity(coords, omega, third_axis_sign)
+        rates = map_gimbal_angular_velocity_to_rates(coords, omega, third_axis_sign)
         for i in range(3):
             joint_q[coords_offset + i] = coords[i]
-            joint_u[dofs_offset + i] = map_gimbal_angular_velocity_to_rates(
-                coords, wp.spatial_bottom(u_j), third_axis_sign
-            )[i]
+            joint_u[dofs_offset + i] = rates[i]
 
     elif dof_type == JointDoFType.PRISMATIC:
         wp.static(make_compute_and_write_joint_coords(JointDoFType.PRISMATIC))(
@@ -306,6 +308,7 @@ def _reset_joints_state_from_bodies_state(
     joint_X_Bj: wp.array[wp.mat33f],
     joint_X_Fj: wp.array[wp.mat33f],
     joint_q_0: wp.array[wp.float32],
+    angular_q_ref: wp.array[wp.float32],
     body_q: wp.array[wp.transformf],
     body_u: wp.array[wp.spatial_vectorf],
     world_mask: wp.array[wp.bool],  # None also supported
@@ -356,6 +359,13 @@ def _reset_joints_state_from_bodies_state(
         u_j = rod_joint_relative_twist(T_B, T_F, u_B, u_F, wp.transform_get_rotation(p_j))
 
     # Evaluate joint coordinates/velocity from relative motion
+    reference_q = joint_q_0
+    if angular_q_ref and (
+        dof_type == JointDoFType.GIMBAL
+        or dof_type == JointDoFType.GIMBAL_LEFT_HANDED
+        or (dof_type == JointDoFType.D6 and joint_d6_axes[jid].angular_count == 3)
+    ):
+        reference_q = angular_q_ref
     if dof_type == JointDoFType.D6:
         write_d6_joint_motion(
             joint_d6_axes[jid],
@@ -365,13 +375,14 @@ def _reset_joints_state_from_bodies_state(
             r_j,
             q_j,
             u_j,
-            joint_q_0,
+            reference_q,
             joint_q,
             joint_u,
+            True,
         )
     else:
         _compute_and_write_joint_coords_and_vel(
-            dof_type, r_j, q_j, u_j, coords_offset, dofs_offset, joint_q_0, joint_q, joint_u
+            dof_type, r_j, q_j, u_j, coords_offset, dofs_offset, reference_q, joint_q, joint_u
         )
     for i in range(num_coords):
         joint_q_prev[coords_offset + i] = joint_q[coords_offset + i]
@@ -778,6 +789,7 @@ def reset_joints_state_from_bodies_state(
     world_mask: wp.array[wp.bool] | None = None,
     *,
     rotation_correction: int = JointCorrectionMode.CONTINUOUS,
+    angular_q_ref: wp.array[wp.float32] | None = None,
 ):
     """
     Reset joint-based components of the state given body poses and velocities, inferring consistent
@@ -788,6 +800,7 @@ def reset_joints_state_from_bodies_state(
         state: Kamino state.
         world_mask: Per-world boolean mask. If provided, indicates in which worlds to perform the operation.
         rotation_correction: Angular coordinate correction mode for general D6 joints.
+        angular_q_ref: Joint coordinates used to select three-angle charts. Defaults to the model coordinates.
     """
     wp.launch(
         _reset_joints_state_from_bodies_state,
@@ -807,6 +820,7 @@ def reset_joints_state_from_bodies_state(
             model.joints.X_Bj,
             model.joints.X_Fj,
             model.joints.q_j_0,
+            angular_q_ref,
             state.q_i,
             state.u_i,
             world_mask,

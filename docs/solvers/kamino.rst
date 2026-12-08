@@ -527,8 +527,9 @@ actuated joint coordinates and rates to ``state.joint_q`` and ``state.joint_qd``
 and call ``solver.reset(state, config=SolverKamino.ResetConfig.from_joints())``.
 Supply all enabled coordinates and rates for each actuated D6 joint. A
 velocity-only reset keeps the body poses and uses ``state.joint_q`` to choose
-among the D6 angle sets that describe the same pose, so keep it consistent with
-``state.body_q``.
+among equivalent D6 and gimbal angle sets, so keep it consistent with
+``state.body_q``. When reconstructing joint state at gimbal lock, Kamino
+adjusts the outer-angle split if needed to represent the body angular velocity.
 Newton's :func:`newton.eval_fk` can also initialize articulated D6 body states.
 
 .. _kamino-rod-joints:

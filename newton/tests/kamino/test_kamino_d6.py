@@ -125,6 +125,19 @@ class TestKaminoD6(unittest.TestCase):
                 np.testing.assert_allclose(np.abs(alignment), 1.0, atol=2.0e-6, rtol=0.0)
                 np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0)
 
+                # Recover joint motion from the locked body pose with a different chart reference.
+                state.joint_q.zero_()
+                solver.reset(
+                    state,
+                    config=SolverKamino.ResetConfig(
+                        body_poses=SolverKamino.ResetConfig.Preserve(),
+                        body_velocities=SolverKamino.ResetConfig.Preserve(),
+                    ),
+                )
+                round_trip = model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, round_trip)
+                np.testing.assert_allclose(round_trip.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0)
+
                 for velocity_source in (SolverKamino.ResetConfig.FromJointU, SolverKamino.ResetConfig.FromActuatorU):
                     with self.subTest(velocity_source=velocity_source.__name__):
                         state.joint_q.assign(q)
@@ -140,6 +153,8 @@ class TestKaminoD6(unittest.TestCase):
                         np.testing.assert_allclose(
                             state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0
                         )
+                        np.testing.assert_allclose(state.joint_q.numpy()[-3:], q.numpy()[-3:], atol=2.0e-5, rtol=0.0)
+                        np.testing.assert_allclose(state.joint_qd.numpy()[-3:], qd.numpy()[-3:], atol=2.0e-5, rtol=0.0)
 
                 if sparse:
                     axes = model.joint_axis.numpy()
