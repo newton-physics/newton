@@ -190,7 +190,7 @@ def _add_franka(builder: newton.ModelBuilder, xform: wp.transform) -> None:
 # and the counter run beside the robot, with its drawers, upper cabinet and window. The island,
 # the side walls, the floor (the ground plane replaces it) and the stovetop end are left out.
 _KITCHEN_PARTS = (
-    "wall_room_main",
+    "wall_room_",
     "counter_corner_main_group",
     "counter_1_main_group",
     "stack_1_main_group",
@@ -219,8 +219,6 @@ def _build_franka_cabinet() -> newton.ModelBuilder:
     )
     # Most kitchen parts hang off fixed joints; merging them leaves only the moving bodies.
     builder.collapse_fixed_joints()
-    # The task drives the drawer along with the arm, so nothing needs to collide.
-    _disable_collision_handling(builder)
     # The kitchen's doors and drawers carry no inertia; give them some so they can be simulated,
     # and hold them in place, except the drawer the task moves.
     for body, mass in enumerate(builder.body_mass):
@@ -516,7 +514,7 @@ def _simulate_cloth(world: newton.ModelBuilder) -> tuple[np.ndarray | None, np.n
     dt = 1.0 / (MOTION_FPS * substeps)
     frames = []
     for _ in range(MOTION_FRAME_COUNT):
-        frames.append(state_0.particle_q.numpy())
+        frames.append(state_0.particle_q.numpy().copy())
         for _ in range(substeps):
             state_0.clear_forces()
             pipeline.collide(state_0, contacts)
@@ -545,7 +543,7 @@ def _simulate_granular(world: newton.ModelBuilder) -> tuple[np.ndarray | None, n
     dt = 1.0 / MOTION_FPS
     frames = []
     for _ in range(MOTION_FRAME_COUNT):
-        frames.append(state_0.particle_q.numpy())
+        frames.append(state_0.particle_q.numpy().copy())
         solver.step(state_0, state_1, None, None, dt)
         solver.project_outside(state_1, state_1, dt)
         state_0, state_1 = state_1, state_0
@@ -703,7 +701,7 @@ class Simulate(SceneMotion):
         targets: The task's joint position targets; ``None`` for scenes without actuation.
         substeps: Solver steps per frame.
         collide: Whether to run Newton's collision pipeline before each step, for solvers
-            without their own collision detection.
+            without their own collision detection. Otherwise the world's collision flags are stripped.
     """
 
     def __init__(
@@ -716,6 +714,8 @@ class Simulate(SceneMotion):
         self.solver_factory, self.targets, self.substeps, self.collide = solver, targets, substeps, collide
 
     def prepare(self, world: newton.ModelBuilder) -> None:
+        if not self.collide:
+            _disable_collision_handling(world)
         self.coords_per_world = len(world.joint_q)
         self.driven = []
         if self.targets is not None:
@@ -736,7 +736,11 @@ class Simulate(SceneMotion):
         self.solver = self.solver_factory(model)
         self.state_1, self.control = model.state(), model.control()
         newton.eval_fk(model, model.joint_q, model.joint_qd, rig.state)
-        self.pipeline = newton.CollisionPipeline(model) if self.collide else None
+        self.pipeline = (
+            newton.CollisionPipeline(model, broad_phase="sap", shape_pairs_max=4 * 1024 * 1024)
+            if self.collide
+            else None
+        )
         self.contacts = self.pipeline.contacts() if self.collide else None
         if self.driven:
             wp.copy(self.control.joint_target_q, model.joint_q)
@@ -1044,8 +1048,7 @@ class SceneBenchmark(ABC):
 
     def setup(self, resolution: int, world_count: int, iterations: int):
         self.rig = SceneRig(SCENES[self.scene], world_count, resolution, self.render_order, backend=self.backend)
-        # Compile and warm the motion, the refit and the render.
-        self.rig.advance(0)
+        # Warm the refit and the render; run() times only those, so the motion needs no warmup.
         self.rig.refit()
         self.rig.render()
         wp.synchronize()
@@ -1103,6 +1106,9 @@ class SensorCameraGaussians(SceneBenchmark):
     params = ([64], [4096], [MOTION_FRAME_COUNT])
 
 
+OPTIX_SCENES = ("franka_cabinet", "quadruped", "shapes_256")
+"""Scenes the OptiX backend can render; it does not support particles, deformables or Gaussians yet."""
+
 PREVIEW_WORLD_COUNTS = (1, 16)
 
 
@@ -1157,7 +1163,9 @@ def write_preview_images(
                 rgb = surface * alpha + sky * (1.0 - alpha)
                 images.append(Image.fromarray(rgb.round().astype(np.uint8)))
             path = output_dir / f"{name}_{world_count}_world{'s' if world_count > 1 else ''}.gif"
-            images[0].save(path, save_all=True, append_images=images[1:], duration=66, loop=0)
+            # Every second frame at MOTION_FPS, in the GIF's 10 ms units, so the loop plays in real time.
+            ticks = np.round(np.arange(len(images) + 1) * 200.0 / MOTION_FPS)
+            images[0].save(path, save_all=True, append_images=images[1:], duration=list(np.diff(ticks) * 10), loop=0)
             written.append(path)
     return written
 
@@ -1226,20 +1234,16 @@ if __name__ == "__main__":
     )
     args = parser.parse_known_args()[0]
 
+    scenes = OPTIX_SCENES if args.backend == "optix" else SCENES
     if args.preview:
         for path in write_preview_images(
-            sorted(SCENES), args.preview_dir, image_size=args.preview_size, backend=args.backend
+            sorted(scenes), args.preview_dir, image_size=args.preview_size, backend=args.backend
         ):
             print(f"Wrote {path}")
     else:
         for key in args.bench or benchmark_list.keys():
-            benchmark_list[key].backend = args.backend
-            try:
-                result = run_benchmark(benchmark_list[key])
-            except RuntimeError as error:
-                # OptiX rejects content it cannot trace yet (particles, deformables, Gaussians).
-                if args.backend != "optix":
-                    raise
-                print(f"Skipping {key} on OptiX: {error}")
+            if benchmark_list[key].scene not in scenes:
+                print(f"Skipping {key}: OptiX does not support its {benchmark_list[key].scene} scene")
                 continue
-            print_fps_results(result)
+            benchmark_list[key].backend = args.backend
+            print_fps_results(run_benchmark(benchmark_list[key]))

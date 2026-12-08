@@ -47,6 +47,7 @@ try:
         bench_mujoco,
         bench_quadruped_xpbd,
         bench_selection,
+        bench_sensor_camera,
     )
 
     _DEFERRED_WORKLOAD_MODULES_AFTER_METRIC_IMPORT = {name: name in sys.modules for name in _DEFERRED_WORKLOAD_MODULES}
@@ -776,6 +777,21 @@ class TestSimulationBenchmarks(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "base height"):
             bench_anymal._validate_workload(self._make_anymal_workload(root_y=0.719, root_z=0.200))
+
+    def test_camera_recordings_keep_every_frame(self):
+        """Recorded camera scenes keep a distinct snapshot of each frame on CPU, where ``numpy()`` returns a view."""
+        recorders = (
+            (bench_sensor_camera._build_cloth, bench_sensor_camera._simulate_cloth),
+            (bench_sensor_camera._build_particles, bench_sensor_camera._simulate_granular),
+        )
+        for build, record in recorders:
+            with (
+                self.subTest(record.__name__),
+                wp.ScopedDevice("cpu"),
+                patch.object(bench_sensor_camera, "MOTION_FRAME_COUNT", 3),
+            ):
+                _, frames = record(build())
+                self.assertEqual(len({frame.tobytes() for frame in frames}), 3)
 
 
 if __name__ == "__main__":
