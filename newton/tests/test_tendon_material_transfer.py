@@ -180,6 +180,8 @@ def test_rigidity_direct_friction_and_damping(test, device, strain=False):
     f = _MaterialFixture(device, [anchor, pin, roller, pin, roller, anchor])
     law = f.law
     law.ea = 110.0
+    # Straddle the compliance floor within the same sliding block.
+    law.floor = 0.007 if strain else 0.0
     law.length = f.solver.tendon_segment_length
     rest = np.array([0.62, 0.96, 0.42, 1.3, 0.76])
     total = np.array([20.0, 10.0, 15.0, 30.0, 20.0])
@@ -187,7 +189,7 @@ def test_rigidity_direct_friction_and_damping(test, device, strain=False):
     low = np.array([-1.0, -3.0, -3.0, -4.0, -1.0])
     high = np.array([2.0, 3.0, 5.0, 2.0, 3.0])
     raw_damping = np.array([4.0, -1.0, 3.0, -6.0, 1.0])
-    extension = rest * (total - np.clip(raw_damping, low, high)) / law.ea
+    extension = np.maximum(rest / law.ea, law.floor) * (total - np.clip(raw_damping, low, high))
     length = rest + extension
     if strain:
         slope.fill(100.0)
@@ -209,7 +211,7 @@ def test_rigidity_direct_friction_and_damping(test, device, strain=False):
         np.testing.assert_allclose(f.transfer.numpy(), flux, atol=2e-7)
         np.testing.assert_allclose(actual, extension, atol=2e-7)
         np.testing.assert_allclose(
-            law.ea * actual / (length - actual)
+            actual / np.maximum((length - actual) / law.ea, law.floor)
             + np.clip(slope * ((actual / (length - actual) if strain else actual) - start), low, high),
             total,
             atol=2e-5,

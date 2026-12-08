@@ -54,9 +54,13 @@ def _extension(law: RigidityLaw, seg: int, tension: wp.float64):
     y = tension + slope * wp.float64(d[0])
     if law.strain_damping:
         # Elastic and viscous forces share strain until the elastic compliance reaches its floor.
-        x = wp.max(_rational_root(y, length, ea + slope, zero), _rational_root(y, length, slope, wp.float64(1.0) / c))
-        x = wp.max(x, y / (wp.float64(1.0) / c + slope / wp.float64(1.0e-6)))
-        v = slope * (x / wp.max(length - x, wp.float64(1.0e-6)) - wp.float64(d[0]))
+        strain = wp.max(y / (ea + slope), zero)
+        x = length * (strain / (wp.float64(1.0) + strain))
+        if length - x < wp.max(ea * c, wp.float64(1.0e-6)):
+            x = wp.max(x, _rational_root(y, length, slope, wp.float64(1.0) / c))
+            x = wp.max(x, y / (wp.float64(1.0) / c + slope / wp.float64(1.0e-6)))
+            strain = x / wp.max(length - x, wp.float64(1.0e-6))
+        v = slope * (strain - wp.float64(d[0]))
     else:
         x = _inverse_branch(y, length, ea, c, slope)
         v = slope * (x - wp.float64(d[0]))
@@ -79,15 +83,40 @@ def _force(law: RigidityLaw, seg: int, x: wp.float64):
 
 
 @wp.func
+def _tension_slope(law: RigidityLaw, seg: int, x: wp.float64):
+    """Tension derivative with respect to extension on this material branch."""
+    ea = wp.float64(law.ea)
+    length = wp.float64(law.length[seg])
+    rest = length - x
+    min_rest = wp.float64(1.0e-6)
+    inv_rest = wp.float64(1.0) / wp.max(rest, min_rest)
+    strain_slope = length * inv_rest * inv_rest if rest > min_rest else inv_rest
+    floor = wp.max(wp.float64(law.floor), min_rest / ea)
+    tangent = ea * strain_slope if rest > ea * floor else wp.float64(1.0) / floor
+    d = law.damping[seg]
+    if d[2] < d[3]:
+        visc = wp.float64(d[1]) * ((x * inv_rest if law.strain_damping else x) - wp.float64(d[0]))
+        if wp.float64(d[2]) < visc and visc < wp.float64(d[3]):
+            tangent += wp.float64(d[1]) * (strain_slope if law.strain_damping else wp.float64(1.0))
+    return tangent
+
+
+@wp.func
 def _balance(
     w: Any, law: RigidityLaw, row: int, first: int, end: int, t: wp.float64, minima: wp.array[wp.float64], warm: bool
 ):
-    """Extension surplus of a sliding block at prescribed end tension."""
+    """Return extension surplus and its derivative with respect to log end tension."""
     value = wp.float64(0.0)
+    log_slope = wp.float64(0.0)
+    scale = wp.float64(0.0)
     for j in range(end - first + 1):
         i = end - j
         seg = w.ids[row + i]
-        value += _extension(law, seg, t) - wp.float64(w.trial[seg])
+        x = _extension(law, seg, t)
+        trial = wp.float64(w.trial[seg])
+        value += x - trial
+        scale += wp.abs(x) + wp.abs(trial)
+        log_slope += t / _tension_slope(law, seg, x)
         if i > first:
             k = wp.float64(w.cap[row + i - 1])
             if warm:
@@ -99,7 +128,7 @@ def _balance(
             else:
                 # The preceding prefix can attain its own minimum without sliding.
                 break
-    return value
+    return value, log_slope, scale
 
 
 @wp.func
@@ -115,19 +144,37 @@ def _balance_root(
 ):
     low = wp.float64(0.0)
     high = upper
-    for _ in range(68):
-        mid = (low + high) * wp.float64(0.5)
-        if low < high * wp.float64(0.05):
-            mid = wp.sqrt(wp.max(low, wp.float64(1e-300))) * wp.sqrt(high)
-        r = _balance(w, law, row, first, end, mid, minima, warm)
+    t = high
+    if warm:
+        # No material crosses the block end. Reuse the previous incoming
+        # transfer to predict the terminal tension for this trial.
+        seg = w.ids[row + end]
+        trial = wp.float64(w.trial[seg]) + w.transfer[row + end - 1]
+        predicted = _force(law, seg, trial)
+        if predicted > low and predicted < high:
+            t = predicted
+    # Newton on a smooth branch; keep the bracket and full bisection budget at kinks.
+    for i in range(1 + 8 + 68):
+        r, slope, scale = _balance(w, law, row, first, end, t, minima, warm)
         if r == wp.float64(0.0):
-            return mid
+            return t
         if r > wp.float64(0.0):
-            high = mid
+            high = t
         else:
-            low = mid
+            low = t
         if high - low <= wp.float64(4e-15) * high:
             break
+        if i < 8 and slope > wp.float64(0.0) and wp.isfinite(slope):
+            delta = r / slope
+            if wp.abs(delta) <= wp.float64(2e-15) and wp.abs(r) <= wp.float64(4e-15) * scale:
+                return t
+            candidate = t - t * delta
+            if candidate > low and candidate < high:
+                t = candidate
+                continue
+        t = (low + high) * wp.float64(0.5)
+        if low < high * wp.float64(0.05):
+            t = wp.sqrt(wp.max(low, wp.float64(1e-300))) * wp.sqrt(high)
     return (low + high) * wp.float64(0.5)
 
 
