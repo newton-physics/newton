@@ -1545,6 +1545,19 @@ class TestModelBuilderReplicate(unittest.TestCase):
         self.assertIsNone(name_attr.values)
         self.assertEqual(scene.finalize(device="cpu").test.name, [""] * 7)
 
+    def test_custom_attribute_assign_then_delete_discards_deferred_rows(self):
+        """Deleting assigned values does not bring back rows deferred before the assignment."""
+        source, scene = self._make_custom_value_builders()
+        scene.replicate(source, 2)
+        name_attr = scene.custom_attributes["test:name"]
+        self.assertIn("_deferred_values", name_attr.__dict__)
+
+        name_attr.values = {2: "only"}
+        del name_attr.values
+
+        self.assertIsNone(name_attr.values)
+        self.assertEqual(scene.finalize(device="cpu").test.name, [""] * 7)
+
 
 @wp.kernel
 def count_mesh_aabb_hits_kernel(mesh_ids: wp.array[wp.uint64], hits: wp.array[wp.int32]):
