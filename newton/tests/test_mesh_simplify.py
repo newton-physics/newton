@@ -370,6 +370,16 @@ class TestMeshSimplifyParts(unittest.TestCase):
             ((0, 1, 2), (0, 3, 4), [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 0, 0), (0.5, 0.2, -1), (0.2, 0.5, 1)], 1),
             # sharing a vertex, apart otherwise
             ((0, 1, 2), (0, 3, 4), [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 0, 0), (-1, 0, 0.5), (0, -1, 0.5)], 0),
+            # coplanar: one inside the other, crossing, and apart
+            ((0, 1, 2), (3, 4, 5), [(0, 0, 0), (4, 0, 0), (0, 4, 0)], [(1, 1, 0), (2, 1, 0), (1, 2, 0)], 1),
+            ((0, 1, 2), (3, 4, 5), [(0, 0, 0), (2, 0, 0), (0, 2, 0)], [(1, -1, 0), (1, 3, 0), (-1, 1, 0)], 1),
+            ((0, 1, 2), (3, 4, 5), [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(1, 1, 0), (2, 1, 0), (1, 2, 0)], 0),
+            # coplanar sharing a vertex: overlapping and side by side
+            ((0, 1, 2), (0, 3, 4), [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 0, 0), (1, 1, 0), (1, 2, 0)], 1),
+            ((0, 1, 2), (0, 3, 4), [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 0, 0), (-1, 0, 0), (0, -1, 0)], 0),
+            # coplanar sharing an edge: folded onto each other and unfolded
+            ((0, 1, 2), (1, 0, 3), [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(1, 0, 0), (0, 0, 0), (0.5, 0.5, 0)], 1),
+            ((0, 1, 2), (1, 0, 3), [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(1, 0, 0), (0, 0, 0), (0.5, -0.5, 0)], 0),
         ]
         idx = np.array([c[k] for c in cases for k in (0, 1)], dtype=np.int32)
         pts = np.array([np.asarray(c[k], float) + z for c in cases for k in (2, 3)]).reshape(-1, 3)
@@ -490,16 +500,6 @@ class TestMeshSimplify(unittest.TestCase):
                     self.assertEqual(_self_intersections(v1.astype(np.float64), f1), 0)
                     self.check_distance(v, f, v1, f1, eps)
 
-    def test_bounding_sides(self):
-        v, f = _torus()
-        tol = 1.0e-5
-        v1, f1 = remesh(v, f, method="simplify", max_distance=0.02, bound="outer")
-        dist, sign = _closest(_surface_samples(v, f), v1, f1)
-        self.assertTrue(np.all((sign < 0) | (dist < tol)), "input must lie inside the outer bounding mesh")
-        v1, f1 = remesh(v, f, method="simplify", max_distance=0.02, bound="inner")
-        dist, sign = _closest(_surface_samples(v1, f1), v, f)
-        self.assertTrue(np.all((sign < 0) | (dist < tol)), "inner bounding mesh must lie inside the input")
-
     def test_bounding_volume(self):
         # a bumpy torus with valleys deeper than max_distance: the outer mesh must bridge them and the
         # inner mesh cut the ridges. Exact winding numbers just inside (outside) the input surface
@@ -533,13 +533,14 @@ class TestMeshSimplify(unittest.TestCase):
         # max_distance is in world units: a shape scaled 10x is simplified 10x more finely in mesh
         # units, while two shapes with the same scale share one result
         v, f = _sphere(radius=0.1, n=24)
-        mesh = newton.Mesh(v.astype(np.float32), f.ravel())
+        mesh = newton.Mesh(v.astype(np.float32), f.ravel(), normals=v.astype(np.float32))
         builder = newton.ModelBuilder()
         shapes = [builder.add_shape_mesh(body=-1, mesh=mesh, scale=(s, s, s)) for s in (1.0, 10.0, 10.0)]
         eps = 0.004
         builder.approximate_meshes(method="simplify", shape_indices=shapes, max_distance=eps, bound="outer")
         coarse, fine, fine2 = (builder.shape_source[s] for s in shapes)
         self.assertIs(fine, fine2)
+        self.assertIsNone(fine.normals, "input normals do not match the new vertices")
         self.assertLess(len(coarse.indices), len(fine.indices))
         for s, m in ((1.0, coarse), (10.0, fine)):
             self.check_distance(s * v, f, s * m.vertices.astype(np.float64), m.indices.reshape(-1, 3), eps)
@@ -613,6 +614,35 @@ class TestMeshSimplify(unittest.TestCase):
         _v1, f1 = remesh(v, f, method="simplify", max_distance=1.0e-9)
         self.assertEqual(len(f1), len(f))
 
+    def test_collinear_face_fills_grid(self):
+        # a long face with collinear corners spans a whole box of grid cells; the grid must be
+        # sized for it instead of overflowing
+        v = [[0.0, 0.0, 0.0], [32.0, 32.0, 32.0], [64.0, 64.0, 64.0]]
+        f = [[0, 1, 2]]
+        for k in range(80):
+            x = 100.0 + 2.0 * k
+            f.append([len(v), len(v) + 1, len(v) + 2])
+            v += [[x, 0.0, 0.0], [x + 1.0 / 128.0, 0.0, 0.0], [x, 1.0 / 128.0, 0.0]]
+        v1, f1 = remesh(np.array(v), np.array(f), method="simplify", max_distance=0.1)
+        self.assertEqual(len(f1), len(f))
+        self.assertEqual(len(v1), len(v))
+
+    def test_float64_input_rounding(self):
+        # a plane at x = 1000 with sparse bumps of one float32 ulp, offset in float64 by 0.4 ulp
+        # away from the rounded values: the bound must hold for the input as given, not only for
+        # its float32 rounding
+        n = 12
+        ulp = float(np.spacing(np.float32(1000.0)))
+        y, z = np.meshgrid(np.linspace(0.0, 1.0, n), np.linspace(0.0, 1.0, n))
+        bump = (np.random.default_rng(0).random(n * n) < 0.15).astype(float)
+        v = np.c_[1000.0 + ulp * (1.4 * bump - 0.4 * (1.0 - bump)), y.ravel(), z.ravel()]
+        a = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)).ravel()
+        f = np.r_[np.c_[a, a + 1, a + n + 1], np.c_[a, a + n + 1, a + n]]
+        eps = 1.2 * ulp
+        v1, f1 = remesh(v, f, method="simplify", max_distance=eps)
+        self.assertLess(len(f1), len(f))
+        self.check_distance(v, f, v1.astype(np.float64), f1, eps)
+
     def test_invalid_arguments(self):
         v, f = _torus(nu=24, nv=8)
         with self.assertRaises(ValueError):
@@ -622,9 +652,22 @@ class TestMeshSimplify(unittest.TestCase):
 
     def test_remesh_mesh(self):
         v, f = _sphere()
-        mesh = newton.Mesh(v.astype(np.float32), f.reshape(-1).astype(np.int32), compute_inertia=False)
+        mesh = newton.Mesh(
+            v.astype(np.float32),
+            f.reshape(-1).astype(np.int32),
+            normals=v.astype(np.float32),
+            uvs=np.zeros((len(v), 2), np.float32),
+            compute_inertia=False,
+        )
         out = newton.utils.remesh_mesh(mesh, method="simplify", max_distance=0.01)
         self.assertLess(len(out.indices), len(mesh.indices) // 3)
+        # normals and uvs of the input do not match the new vertices
+        self.assertIsNone(out.normals)
+        self.assertIsNone(out.uvs)
+        newton.utils.remesh_mesh(mesh, method="simplify", max_distance=0.01, inplace=True)
+        self.assertEqual(len(mesh.vertices), len(out.vertices))
+        self.assertIsNone(mesh.normals)
+        self.assertIsNone(mesh.uvs)
 
 
 if __name__ == "__main__":

@@ -818,9 +818,21 @@ def _evaluate(d: _Data, a: int, b: int):
         ok, xo = place(qa, qb, wp.float64(0.5) * (d.pos[a] + d.pos[b]), d.plane_n, d.plane_d, k, d.tol)
         if not ok:
             return False, keep, zero, wp.float64(0.0), 0, stamp
-        # validate the float32 position that will be returned
+        # validate the float32 position that will be returned; rounding can cross a plane, so push
+        # the point inward along violated planes and round again
         x32 = wp.vec3(xo + d.center)
         x = wp.vec3d(x32) - d.center
+        tries = int(0)
+        while not feasible(d.plane_n, d.plane_d, k, d.tol, x):
+            if tries == 4:
+                return False, keep, zero, wp.float64(0.0), 0, stamp
+            tries += 1
+            for i in range(k):
+                gap = wp.dot(d.plane_n[i], x) + d.plane_d[i]
+                if gap < wp.float64(0.0):
+                    xo = xo - d.plane_n[i] * (wp.float64(1 << tries) * gap)
+            x32 = wp.vec3(xo + d.center)
+            x = wp.vec3d(x32) - d.center
     d.out[d.out.shape[0] - 1] = x32
     cost = wp.max(quadric_eval(qa, qb, qc, x), wp.float64(0.0))
     return True, keep, x, cost, count, stamp
@@ -1410,7 +1422,8 @@ def remesh_simplify(
     Args:
         vertices: Vertex positions, shape (N, 3).
         faces: Triangle vertex indices, shape (M, 3) or (3*M,).
-        max_distance: Maximum distance between the simplified and the original surface.
+        max_distance: Maximum distance between the simplified and the original surface. Rounding
+            the input to float32 counts against it; no collapse is made if nothing is left.
         bound: ``"none"``, ``"outer"`` (the volume enclosed by the result contains the input's), or
             ``"inner"`` (it is contained in the input's).
 
@@ -1433,10 +1446,15 @@ def remesh_simplify(
     if not np.isfinite(vertices[faces]).all():
         raise ValueError("vertices referenced by faces must be finite")
 
-    # work on the float32 positions that will be returned, so that no check is undone by rounding
-    pos, faces = preprocess.weld(vertices.astype(np.float32).astype(np.float64), faces)
+    # work on the float32 positions that will be returned, so that no check is undone by rounding.
+    # Rounding moves every surface point by at most the largest vertex shift, which is counted
+    # against the budget so that the bound holds for the input as given.
+    rounded = vertices.astype(np.float32).astype(np.float64)
+    used = np.unique(faces)
+    budget = float(max_distance) - float(np.linalg.norm(rounded[used] - vertices[used], axis=1).max())
+    pos, faces = preprocess.weld(rounded, faces)
     pos32 = pos.astype(np.float32)
-    if len(faces) == 0:
+    if len(faces) == 0 or budget <= 0.0:
         return pos32, faces.astype(np.int32)
     center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
     pos = pos - center  # better float32 precision in the BVH
@@ -1484,7 +1502,7 @@ def remesh_simplify(
         d.stack_face = wp.zeros(_MAX_STACK, dtype=wp.vec3i)
         d.state = wp.zeros(_STATE_SIZE, dtype=wp.int32)
         d.center = wp.vec3d(*center)
-        d.max_dist = float(max_distance)
+        d.max_dist = budget
         d.tol = 1.0e-9 * scale
         d.tol_surface = 1.0e-6 * scale
         d.bound = _BOUND_SIGN[bound]
@@ -1496,7 +1514,7 @@ def remesh_simplify(
         tri_alive = d.tri_alive.numpy()
         tri_np = d.tri.numpy()
         pos_np = d.pos.numpy()
-        grid_origin = pos.min(axis=0) - max_distance
+        grid_origin = pos.min(axis=0) - budget
 
         def set_leaves(a, b, c, face, capacity):
             # each original triangle starts as one leaf, attached to itself
@@ -1568,11 +1586,11 @@ def remesh_simplify(
         max_leaves = 32 * m + (1 << 20)
         set_leaves(pos[faces[:, 0]], pos[faces[:, 1]], pos[faces[:, 2]], np.arange(m), 4 * m + 1024)
 
-        def build_grid():
+        def build_grid(slack=4):
             alive = tri_np[tri_alive != 0]
             edges = np.linalg.norm(pos_np[alive] - pos_np[alive[:, [1, 2, 0]]], axis=2)
             cell = max(float(edges.mean()), float(edges.max()) / 64.0, 1.0e-12 * scale)
-            d.grid = grid_create(d.pos, d.tri, d.tri_alive, grid_origin, cell)
+            d.grid = grid_create(d.pos, d.tri, d.tri_alive, grid_origin, cell, slack)
             # rebuild with a coarser cell once an eighth of the triangles are gone
             state[_ST_REBUILD_AT] = int(state[_ST_COLLAPSES]) + max(len(alive) // 8, 64)
 
@@ -1587,11 +1605,19 @@ def remesh_simplify(
             wp.launch(_seed_kernel, dim=1, inputs=[d, only_dirty])
             only_dirty = 1
             rebuilds = 0
+            slack = 4
+            rebuilt_at = -1
             while True:
                 wp.launch(_collapse_kernel, dim=1, inputs=[d])
                 if state[_ST_STATUS] == _STATUS_REBUILD_GRID:
                     rebuilds += 1
-                    build_grid()
+                    # a fresh grid without room for the next candidate: grow it until it fits
+                    stuck = rebuilt_at == int(state[_ST_COLLAPSES])
+                    slack = 2 * slack if stuck else 4
+                    if slack > 1 << 12:
+                        raise RuntimeError("remesh_simplify: a collapse needs more grid cells than can be allocated")
+                    rebuilt_at = int(state[_ST_COLLAPSES])
+                    build_grid(slack)
                 elif state[_ST_STATUS] == _STATUS_GROW_LEAVES:
                     grow_leaves()
                 else:

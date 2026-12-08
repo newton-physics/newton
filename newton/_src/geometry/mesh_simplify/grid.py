@@ -341,11 +341,16 @@ def grid_create(
     t = tri.numpy()[tri_alive.numpy() != 0]
     corners = p[t]
     nrm = np.abs(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]))
-    ext = (corners.max(axis=1) - corners.min(axis=1)) / cell_size + 2.0
+    # cells per axis of each bounding box, computed as in _cell_coord
+    o = np.asarray(origin, dtype=np.float64)
+    span = np.floor((corners.max(axis=1) - o) / cell_size) - np.floor((corners.min(axis=1) - o) / cell_size) + 1.0
     ax = np.argmax(nrm, axis=1)
     rows = np.arange(len(t))
-    # columns over the two in-plane axes, at most a few cells deep each
-    need = int(np.sum(ext[rows, (ax + 1) % 3] * ext[rows, (ax + 2) % 3] * 4.0)) + 1024
+    # grid_visit registers columns over the two in-plane axes. Across one column the plane rises by
+    # at most two cells (ax is the dominant normal axis), so at most four cells deep; faces with a
+    # zero normal (collinear corners) fill their whole box.
+    depth = np.where(nrm[rows, ax] > 1.0e-300, np.minimum(span[rows, ax], 4.0), span[rows, ax])
+    need = int(np.sum(span[rows, (ax + 1) % 3] * span[rows, (ax + 2) % 3] * depth)) + 1024
     bits = max(12, int(np.ceil(np.log2(slack * need))))
     g = TriangleGrid()
     g.keys = wp.zeros(1 << bits, dtype=wp.uint64, device=pos.device)

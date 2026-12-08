@@ -1037,13 +1037,21 @@ def remesh_mesh(
     if method == "convex_hull":
         remeshing_kwargs["maxhullvert"] = mesh.maxhullvert
     vertices, indices = remesh(mesh.vertices, mesh.indices.reshape(-1, 3), method=method, **remeshing_kwargs)
-    if inplace:
-        mesh.vertices = vertices
-        mesh.indices = indices.flatten()
+    if not inplace:
+        mesh = mesh.copy(vertices=vertices, indices=indices, recompute_inertia=recompute_inertia)
+    else:
+        # the setters validate against each other: shrink the indices first, grow the vertices first
+        if len(vertices) < len(mesh.vertices):
+            mesh.indices = indices.flatten()
+            mesh.vertices = vertices
+        else:
+            mesh.vertices = vertices
+            mesh.indices = indices.flatten()
         if recompute_inertia:
             mesh.mass, mesh.com, mesh.inertia, _ = compute_inertia_mesh(1.0, vertices, indices, is_solid=mesh.is_solid)
-    else:
-        return mesh.copy(vertices=vertices, indices=indices, recompute_inertia=recompute_inertia)
+    # per-vertex attributes of the input do not map to the new vertices
+    mesh._normals = None
+    mesh._uvs = None
     return mesh
 
 

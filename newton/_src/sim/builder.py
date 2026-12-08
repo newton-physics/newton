@@ -11867,6 +11867,9 @@ class ModelBuilder:
                             continue
                 # note we need to copy the mesh to avoid modifying the original mesh
                 replacement = mesh.copy(vertices=rmesh.vertices, indices=rmesh.indices)
+                # Remeshing outputs do not provide attributes remapped to the new vertices.
+                replacement._normals = None
+                replacement._uvs = None
                 # Keep the source alive so its id cannot be reused by a new mesh.
                 replacements[(id(mesh), variant)] = (mesh, replacement)
                 self.shape_source[shape] = replacement

@@ -76,10 +76,13 @@ def place(
     k: int,
     tol: wp.float64,
 ):
-    """Minimize the quadric (a, b) subject to the first k planes. Returns (ok, x).
+    """Place a vertex by the quadric (a, b) subject to the first k planes. Returns (ok, x).
 
-    A small pull towards ``mid`` regularizes flat and ridge configurations, where the quadric alone
-    has no unique minimizer.
+    The objective adds a small pull ``w |x - mid|^2`` towards ``mid``, which regularizes flat and
+    ridge configurations where the quadric alone has no unique minimizer. Candidates are tried in
+    order: the unconstrained minimizer, then with one, two, and three planes active; the first that
+    satisfies all k planes within ``tol`` is returned. It is feasible but not necessarily the
+    constrained optimum, which only affects collapse order, not the guarantees.
     """
     w = wp.float64(1.0e-6) * (a[0, 0] + a[1, 1] + a[2, 2]) + wp.float64(1.0e-12)
     ainv = wp.inverse(a + wp.identity(3, dtype=wp.float64) * w)
