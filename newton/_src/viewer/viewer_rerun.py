@@ -176,7 +176,8 @@ class ViewerRerun(ViewerBase):
         # Store scalar data for logging
         self._scalars = {}
 
-        # Entity paths of logged lines, points, and arrays, so clear_model() can clear them
+        # Entity paths of logged instances, lines, points, and arrays, kept after hiding,
+        # so clear_model() can clear them
         self._entity_paths = set()
 
         # Initialize rerun using a blueprint that only shows the 3D view and a collapsed time panel
@@ -528,6 +529,7 @@ class ViewerRerun(ViewerBase):
                 mesh_kwargs["albedo_texture"] = mesh_data["texture_image"]
 
             mesh_3d = self._call_rr_constructor(rr.Mesh3D, **mesh_kwargs)
+            self._entity_paths.add(name)
             rr.log(name, mesh_3d)
 
             self._instances[name] = {

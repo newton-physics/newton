@@ -375,6 +375,30 @@ class TestViewerRerunHidden(unittest.TestCase):
         self.assertNotIn("/layers/solverA/my_points", viewer._entity_paths)
         self.assertIn("/layers/solverB/my_mesh", viewer._meshes)
 
+    def test_remove_layer_clears_hidden_instances(self):
+        """Removing a layer should also clear instances that were hidden before."""
+        viewer = self._create_viewer()
+        viewer.activate("solverA")
+        viewer._meshes["/layers/solverA/my_mesh"] = {
+            "points": np.array([[0, 0, 0]], dtype=np.float32),
+            "indices": np.array([[0, 0, 0]], dtype=np.uint32),
+            "normals": np.array([[0, 0, 1]], dtype=np.float32),
+        }
+        xforms = self._make_mock_wp_array([[0, 0, 0, 0, 0, 0, 1]])
+
+        with patch("newton._src.viewer.viewer_rerun.rr", self.mock_rr):
+            viewer.log_instances("my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None)
+            viewer.log_instances(
+                "my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None, hidden=True
+            )
+            self.mock_rr.log.reset_mock()
+
+            viewer.remove_layer("solverA")
+
+        self.assertIn(
+            call("/layers/solverA/my_instance", self.mock_rr.Clear.return_value), self.mock_rr.log.call_args_list
+        )
+
     def test_log_instances_hidden_noop_when_not_created(self):
         """log_instances(hidden=True) for a never-visible entity should not crash or log."""
         viewer = self._create_viewer()
