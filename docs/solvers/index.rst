@@ -110,7 +110,7 @@ Supported Features
      - ❌
      - ❌
      - ❌
-     - ❌
+     - 🟨 PADMM only
    * - :class:`~newton.solvers.SolverMuJoCo`
      - Explicit, Semi-implicit, Implicit-in-velocity
      - ✅ :sup:`1`

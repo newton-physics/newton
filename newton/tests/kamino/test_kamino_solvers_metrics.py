@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.dynamics.dual import DualProblem
 from newton._src.solvers.kamino._src.integrators.euler import integrate_euler_semi_implicit
 from newton._src.solvers.kamino._src.kinematics.jacobians import SparseSystemJacobians
@@ -24,6 +25,7 @@ from newton.tests.kamino.utils.extract import (
     extract_info_vectors,
     extract_problem_vector,
 )
+from newton.tests.kamino.utils.make import make_containers, update_containers
 from newton.tests.unittest_utils import NewtonTestCase
 from newton.tests.utils.basics import build_box_on_plane, build_boxes_hinged
 from newton.tests.utils.testing import build_free_joint_test, build_unary_revolute_joint_test
@@ -261,43 +263,43 @@ class TestSolverMetrics(NewtonTestCase):
 
         self.seed = 42
 
-    def _evaluate_contact_residuals(self, contacts: list[tuple[int, int, float]]) -> tuple[np.ndarray, np.ndarray]:
+    def _evaluate_contact_residuals(
+        self, contacts: list[tuple[int, int, float]], max_world_contacts: int = 4
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate contact residuals from explicitly supplied signed distances."""
 
         def build_two_boxes_on_planes():
             builder = build_box_on_plane()
             return build_box_on_plane(builder=builder)
 
-        test = TestSetup(
-            builder_fn=build_two_boxes_on_planes,
-            max_world_contacts=4,
-            gravity=False,
-            perturb=False,
-            device=self.default_device,
-        )
+        # The metric reads no dual problem, which would allocate dense matrices for every contact slot.
+        model = ModelKamino.from_newton(build_two_boxes_on_planes().finalize(device=self.default_device))
+        model, data, state, limits, detector, _ = make_containers(model, max_world_contacts=max_world_contacts)
+        update_containers(model, data, state, limits, detector)
+        test_contacts = detector.contacts
 
         num_contacts = len(contacts)
-        wid = test.contacts.wid.numpy()
-        cid = test.contacts.cid.numpy()
-        gapfunc = test.contacts.gapfunc.numpy()
+        wid = test_contacts.wid.numpy()
+        cid = test_contacts.cid.numpy()
+        gapfunc = test_contacts.gapfunc.numpy()
         wid[:num_contacts] = [contact[0] for contact in contacts]
         cid[:num_contacts] = [contact[1] for contact in contacts]
         gapfunc[:num_contacts] = [(0.0, 0.0, 1.0, contact[2]) for contact in contacts]
 
-        test.contacts.model_active_contacts.assign(np.array([num_contacts], dtype=np.int32))
-        test.contacts.world_active_contacts.assign(
+        test_contacts.model_active_contacts.assign(np.array([num_contacts], dtype=np.int32))
+        test_contacts.world_active_contacts.assign(
             np.bincount([contact[0] for contact in contacts], minlength=2).astype(np.int32)
         )
-        test.contacts.wid.assign(wid)
-        test.contacts.cid.assign(cid)
-        test.contacts.gapfunc.assign(gapfunc)
+        test_contacts.wid.assign(wid)
+        test_contacts.cid.assign(cid)
+        test_contacts.gapfunc.assign(gapfunc)
 
-        metrics = SolutionMetrics(model=test.model)
+        metrics = SolutionMetrics(model=model)
         metrics.reset()
         metrics._evaluate_constraint_violations_perf(
-            model=test.model,
-            data=test.data,
-            contacts=test.contacts,
+            model=model,
+            data=data,
+            contacts=test_contacts,
         )
         wp.synchronize()
         return metrics.data.r_cts_contacts.numpy(), metrics.data.r_cts_contacts_argmax.numpy()
@@ -936,6 +938,17 @@ class TestSolverMetrics(NewtonTestCase):
         self.assertTrue(np.isnan(residual[0]))
         self.assertAlmostEqual(residual[1], 0.2)
         np.testing.assert_array_equal(argmax, [-1, 0])
+
+    def test_09b_contact_residual_argmax_is_thread_order_independent(self):
+        """Report the largest index among equal largest penetrations, and the index that matches the maximum."""
+        count = 4096
+        tied = [(0, cid, -0.1) for cid in range(count)]
+        # The largest penetration sits first, where a late write of a smaller one could replace its index.
+        single = [(1, cid, -0.5 if cid == 0 else -0.1) for cid in range(count)]
+        for _ in range(5):
+            residual, argmax = self._evaluate_contact_residuals(tied + single, max_world_contacts=count)
+            np.testing.assert_allclose(residual, [0.1, 0.5])
+            np.testing.assert_array_equal(argmax, [count - 1, 0])
 
     def test_10_joint_residual_nan(self):
         """Propagate a NaN joint residual into the joint constraint metric."""
