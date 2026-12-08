@@ -31,7 +31,7 @@ from ._src.actuators import (
     ActuatorSensorEncoder,
     ClampingBase,
     ClampingCurrentDuty,
-    ClampingDCMotor,
+    ClampingEffortSpeed,
     ClampingMaxEffort,
     ClampingPositionBased,
     CommandInterfaceBase,
@@ -66,7 +66,7 @@ __all__ = [
     "ActuatorSensorEncoder",
     "ClampingBase",
     "ClampingCurrentDuty",
-    "ClampingDCMotor",
+    "ClampingEffortSpeed",
     "ClampingMaxEffort",
     "ClampingPositionBased",
     "CommandInterfaceBase",
@@ -88,6 +88,7 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
+    ClampingDCMotor = ClampingEffortSpeed
     Delay = CommandInterfaceDelay
     DriveBase = ActuatorControlBase
     DriveNeuralGRU = ActuatorControlNeuralGRU
@@ -97,6 +98,7 @@ if TYPE_CHECKING:
     DrivePID = ActuatorControlPID
 
 _DEPRECATED_SYMBOLS = {
+    "ClampingDCMotor": ClampingEffortSpeed,
     "Delay": CommandInterfaceDelay,
     "DriveBase": ActuatorControlBase,
     "DriveNeuralGRU": ActuatorControlNeuralGRU,

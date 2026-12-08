@@ -14,39 +14,42 @@ import warp as wp
 from ...core.types import Devicelike
 from .base import PowerSupplyBase
 
-_TABLE_KEYS = ("ocv_state_of_charge", "ocv_voltage")
+_TABLE_KEYS = ("state_of_charge_breakpoints", "open_circuit_voltage")
 _PAIR_KEYS = ("polarization_resistance", "polarization_time_constant")
 
 
 @wp.func
-def _ocv_segment(ocv_state_of_charge: wp.array2d[float], b: int, s: float) -> int:
+def _breakpoint_segment(state_of_charge_breakpoints: wp.array2d[float], b: int, s: float) -> int:
     # Padding repeats the last point, at a state of charge of 1, so it is never selected.
     segment = int(0)
-    for j in range(1, ocv_state_of_charge.shape[1] - 1):
-        if s > ocv_state_of_charge[b, j]:
+    for j in range(1, state_of_charge_breakpoints.shape[1] - 1):
+        if s > state_of_charge_breakpoints[b, j]:
             segment = j
     return segment
 
 
 @wp.func
 def _open_circuit_voltage(
-    ocv_state_of_charge: wp.array2d[float], ocv_voltage: wp.array2d[float], b: int, state_of_charge: float
+    state_of_charge_breakpoints: wp.array2d[float],
+    open_circuit_voltage: wp.array2d[float],
+    b: int,
+    state_of_charge: float,
 ) -> float:
     s = wp.clamp(state_of_charge, 0.0, 1.0)
     # The search is a function of its own: Warp differentiates neither a return from inside
     # a loop of runtime length nor an index assigned in one.
-    j = _ocv_segment(ocv_state_of_charge, b, s)
-    lower = ocv_state_of_charge[b, j]
-    return ocv_voltage[b, j] + (ocv_voltage[b, j + 1] - ocv_voltage[b, j]) * (s - lower) / (
-        ocv_state_of_charge[b, j + 1] - lower
+    j = _breakpoint_segment(state_of_charge_breakpoints, b, s)
+    lower = state_of_charge_breakpoints[b, j]
+    return open_circuit_voltage[b, j] + (open_circuit_voltage[b, j + 1] - open_circuit_voltage[b, j]) * (s - lower) / (
+        state_of_charge_breakpoints[b, j + 1] - lower
     )
 
 
 @wp.kernel
 def _battery_initial(
     initial_state_of_charge: wp.array[float],
-    ocv_state_of_charge: wp.array2d[float],
-    ocv_voltage: wp.array2d[float],
+    state_of_charge_breakpoints: wp.array2d[float],
+    open_circuit_voltage: wp.array2d[float],
     state_of_charge: wp.array[wp.float64],
     polarization_voltage: wp.array2d[float],
     voltage: wp.array[float],
@@ -56,7 +59,7 @@ def _battery_initial(
     state_of_charge[b] = wp.float64(s)
     for k in range(polarization_voltage.shape[1]):
         polarization_voltage[b, k] = 0.0
-    voltage[b] = _open_circuit_voltage(ocv_state_of_charge, ocv_voltage, b, s)
+    voltage[b] = _open_circuit_voltage(state_of_charge_breakpoints, open_circuit_voltage, b, s)
 
 
 @wp.kernel
@@ -67,8 +70,8 @@ def _battery_advance(
     min_voltage: wp.array[float],
     max_voltage: wp.array[float],
     max_charge_current: wp.array[float],
-    ocv_state_of_charge: wp.array2d[float],
-    ocv_voltage: wp.array2d[float],
+    state_of_charge_breakpoints: wp.array2d[float],
+    open_circuit_voltage: wp.array2d[float],
     polarization_resistance: wp.array2d[float],
     polarization_time_constant: wp.array2d[float],
     dt: float,
@@ -122,7 +125,7 @@ def _battery_advance(
     s_new = wp.clamp(s - used, wp.float64(0.0), wp.float64(1.0))
     state_of_charge_out[b] = s_new
 
-    open_circuit = _open_circuit_voltage(ocv_state_of_charge, ocv_voltage, b, wp.float32(s_new))
+    open_circuit = _open_circuit_voltage(state_of_charge_breakpoints, open_circuit_voltage, b, wp.float32(s_new))
     settled = open_circuit - resistance[b] * cell_current - drop
     # Solve with the linearized loads while the pack carries their full current.
     # The charge and the pairs keep the current the loads drew.
@@ -214,8 +217,8 @@ class PowerSupplyBattery(PowerSupplyBase):
             args: User-provided arguments:
 
                 * ``capacity`` [A·s] or ``capacity_ah`` [A·h], required;
-                * ``ocv_voltage`` [V], required, at least two values that do
-                  not decrease, at the breakpoints ``ocv_state_of_charge``,
+                * ``open_circuit_voltage`` [V], required, at least two values that do
+                  not decrease, at the breakpoints ``state_of_charge_breakpoints``,
                   which ascend strictly from 0 to 1 and are evenly spaced by default;
                 * ``resistance`` [Ω], default 0;
                 * ``polarization_resistance`` [Ω] and
@@ -238,8 +241,8 @@ class PowerSupplyBattery(PowerSupplyBase):
             known=(
                 "capacity",
                 "capacity_ah",
-                "ocv_state_of_charge",
-                "ocv_voltage",
+                "state_of_charge_breakpoints",
+                "open_circuit_voltage",
                 "resistance",
                 "polarization_resistance",
                 "polarization_time_constant",
@@ -251,7 +254,7 @@ class PowerSupplyBattery(PowerSupplyBase):
                 "initial_state_of_charge",
                 "series_cells",
             ),
-            required=("ocv_voltage",),
+            required=("open_circuit_voltage",),
         )
         for first, second in (("capacity", "capacity_ah"), ("polarization_time_constant", "polarization_capacitance")):
             if first in args and second in args:
@@ -265,18 +268,18 @@ class PowerSupplyBattery(PowerSupplyBase):
         if not (series >= 1.0 and series.is_integer()):
             raise ValueError(f"series_cells must be a whole number of at least 1, got {series!r}")
 
-        values = tuple(float(v) for v in args["ocv_voltage"])
+        values = tuple(float(v) for v in args["open_circuit_voltage"])
         count = len(values)
         if count < 2:
-            raise ValueError(f"ocv_voltage must have at least two values, got {count}")
+            raise ValueError(f"open_circuit_voltage must have at least two values, got {count}")
         default_breakpoints = tuple(i / (count - 1) for i in range(count))
-        breakpoints = tuple(float(v) for v in args.get("ocv_state_of_charge", default_breakpoints))
+        breakpoints = tuple(float(v) for v in args.get("state_of_charge_breakpoints", default_breakpoints))
         if len(breakpoints) != count:
-            raise ValueError(f"ocv_state_of_charge has {len(breakpoints)} breakpoints for {count} values")
+            raise ValueError(f"state_of_charge_breakpoints has {len(breakpoints)} breakpoints for {count} values")
         if not (breakpoints[0] == 0.0 and breakpoints[-1] == 1.0 and all(a < b for a, b in pairwise(breakpoints))):
-            raise ValueError(f"ocv_state_of_charge must ascend strictly from 0 to 1, got {breakpoints}")
+            raise ValueError(f"state_of_charge_breakpoints must ascend strictly from 0 to 1, got {breakpoints}")
         if not (values[0] >= 0.0 and math.isfinite(values[-1]) and all(a <= b for a, b in pairwise(values))):
-            raise ValueError(f"ocv_voltage must be finite, non-negative and not decrease, got {values}")
+            raise ValueError(f"open_circuit_voltage must be finite, non-negative and not decrease, got {values}")
 
         pair_resistance = tuple(cls._non_negative("polarization_resistance", r) for r in args.get(_PAIR_KEYS[0], ()))
         key = "polarization_capacitance" if "polarization_capacitance" in args else "polarization_time_constant"
@@ -303,8 +306,8 @@ class PowerSupplyBattery(PowerSupplyBase):
                 "max_charge_current", args.get("max_charge_current", math.inf), allow_inf=True
             ),
             "initial_state_of_charge": initial,
-            "ocv_state_of_charge": breakpoints,
-            "ocv_voltage": tuple(v * series for v in values),
+            "state_of_charge_breakpoints": breakpoints,
+            "open_circuit_voltage": tuple(v * series for v in values),
             "polarization_resistance": tuple(r * series for r in pair_resistance),
             "polarization_time_constant": pair_time_constant,
         }
@@ -318,7 +321,7 @@ class PowerSupplyBattery(PowerSupplyBase):
         A shorter table repeats its last point up to the longest table, and a
         pack with fewer pairs is padded with pairs of zero resistance.
         """
-        table_width = max(len(r["ocv_voltage"]) for r in resolved)
+        table_width = max(len(r["open_circuit_voltage"]) for r in resolved)
         pair_count = max(1, *(len(r["polarization_resistance"]) for r in resolved))
         arrays = {}
         for key in resolved[0]:
@@ -340,8 +343,8 @@ class PowerSupplyBattery(PowerSupplyBase):
         max_voltage: wp.array[float],
         max_charge_current: wp.array[float],
         initial_state_of_charge: wp.array[float],
-        ocv_state_of_charge: wp.array2d[float],
-        ocv_voltage: wp.array2d[float],
+        state_of_charge_breakpoints: wp.array2d[float],
+        open_circuit_voltage: wp.array2d[float],
         polarization_resistance: wp.array2d[float],
         polarization_time_constant: wp.array2d[float],
         load_start: wp.array[wp.int32],
@@ -360,8 +363,8 @@ class PowerSupplyBattery(PowerSupplyBase):
             max_voltage: Voltage above which the pack disconnects [V]. Shape ``(B,)``.
             max_charge_current: Largest current the pack accepts while charging [A]. Shape ``(B,)``.
             initial_state_of_charge: State of charge after :meth:`reset`, from 0 to 1. Shape ``(B,)``.
-            ocv_state_of_charge: Breakpoints of the open-circuit voltage table. Shape ``(B, M)``.
-            ocv_voltage: Open-circuit voltage at each breakpoint [V]. Shape ``(B, M)``.
+            state_of_charge_breakpoints: Breakpoints of the open-circuit voltage table. Shape ``(B, M)``.
+            open_circuit_voltage: Open-circuit voltage at each breakpoint [V]. Shape ``(B, M)``.
             polarization_resistance: Resistance :math:`R_k` of each pair [Ω],
                 0 for no pair. Shape ``(B, N)``.
             polarization_time_constant: Time constant :math:`\\tau_k` of each pair [s]. Shape ``(B, N)``.
@@ -381,9 +384,9 @@ class PowerSupplyBattery(PowerSupplyBase):
         """Largest current the pack accepts while charging [A], shape (B,)."""
         self.initial_state_of_charge = initial_state_of_charge
         """State of charge after :meth:`reset`, shape (B,)."""
-        self.ocv_state_of_charge = ocv_state_of_charge
+        self.state_of_charge_breakpoints = state_of_charge_breakpoints
         """Breakpoints of the open-circuit voltage table, shape (B, M)."""
-        self.ocv_voltage = ocv_voltage
+        self.open_circuit_voltage = open_circuit_voltage
         """Open-circuit voltage at each breakpoint [V], shape (B, M)."""
         self.polarization_resistance = polarization_resistance
         """Resistance of each polarization pair [Ω], shape (B, N)."""
@@ -399,7 +402,7 @@ class PowerSupplyBattery(PowerSupplyBase):
             "initial_state_of_charge",
         )
         self._check_shapes(*scalars)
-        self._check_shapes(*_TABLE_KEYS, width=ocv_state_of_charge.shape[-1])
+        self._check_shapes(*_TABLE_KEYS, width=state_of_charge_breakpoints.shape[-1])
         self._check_shapes(*_PAIR_KEYS, width=polarization_resistance.shape[-1])
         self.requires_grad = any(getattr(self, name).requires_grad for name in (*scalars, *_TABLE_KEYS, *_PAIR_KEYS))
 
@@ -416,7 +419,7 @@ class PowerSupplyBattery(PowerSupplyBase):
         wp.launch(
             _battery_initial,
             dim=self.num_power_supplies,
-            inputs=[self.initial_state_of_charge, self.ocv_state_of_charge, self.ocv_voltage],
+            inputs=[self.initial_state_of_charge, self.state_of_charge_breakpoints, self.open_circuit_voltage],
             outputs=[state.state_of_charge, state.polarization_voltage, state.voltage],
             device=self.device,
         )
@@ -441,8 +444,8 @@ class PowerSupplyBattery(PowerSupplyBase):
                 self.min_voltage,
                 self.max_voltage,
                 self.max_charge_current,
-                self.ocv_state_of_charge,
-                self.ocv_voltage,
+                self.state_of_charge_breakpoints,
+                self.open_circuit_voltage,
                 self.polarization_resistance,
                 self.polarization_time_constant,
                 dt,

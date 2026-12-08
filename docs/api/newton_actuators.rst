@@ -38,7 +38,7 @@ construction.
    ActuatorSensorEncoder
    ClampingBase
    ClampingCurrentDuty
-   ClampingDCMotor
+   ClampingEffortSpeed
    ClampingMaxEffort
    ClampingPositionBased
    CommandInterfaceBase
@@ -72,6 +72,8 @@ construction.
 
    * - Name
      - Guidance
+   * - ``ClampingDCMotor``
+     - Deprecated in 1.9; use ClampingEffortSpeed instead.
    * - ``Delay``
      - Deprecated in 1.9; use CommandInterfaceDelay instead.
    * - ``DriveBase``

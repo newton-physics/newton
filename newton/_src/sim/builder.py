@@ -18276,7 +18276,9 @@ class ModelBuilder:
                     pos_indices_arg = self._build_joint_index_array(entry.pos_indices, device)
 
                 # Build control from stacked per-DOF arrays + shared kwargs
-                control_arrays = self._stack_args_to_arrays(entry.drive_args, device=device, requires_grad=requires_grad)
+                control_arrays = self._stack_args_to_arrays(
+                    entry.drive_args, device=device, requires_grad=requires_grad
+                )
                 control = entry.drive_class(**control_arrays, **entry.drive_shared_kwargs)
 
                 # Build the command interface from per-DOF arrays + shared kwargs

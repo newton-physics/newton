@@ -64,7 +64,7 @@ class ClampingBase:
     ``params[i, base:]`` holds this clamp's parameters; see :meth:`bind_params`.
 
     Clamps apply in list order, innermost first. Order matters only when a
-    clamp's feasible interval excludes zero, which :class:`ClampingDCMotor` can
+    clamp's feasible interval excludes zero, which :class:`ClampingEffortSpeed` can
     do above its velocity limit.
     """
 

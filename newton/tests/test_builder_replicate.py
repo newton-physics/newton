@@ -12,7 +12,7 @@ import warp as wp
 from newton import Axis, Mesh, Model, ModelBuilder, NewtonDeprecationWarning, NewtonWarning, Rod
 from newton._src.geometry.contact_reduction import NUM_VOXEL_DEPTH_SLOTS, compute_voxel_resolution_from_aabb
 from newton._src.sim.builder import _ARRAY_BACKED_ATTRIBUTE_DTYPES, _materialize_array_backed_list
-from newton.actuators import OutputSpace, ActuatorControlPD, MotorDC, PowerSupplyDCSource
+from newton.actuators import ActuatorControlPD, MotorDC, OutputSpace, PowerSupplyDCSource
 from newton.tests.unittest_utils import HOST_TRANSFORMS_BIT_EXACT, add_function_test, get_test_devices
 from newton.utils import compute_world_offsets
 

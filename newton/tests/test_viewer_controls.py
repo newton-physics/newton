@@ -496,7 +496,7 @@ class TestViewerUI(unittest.TestCase):
 
     def test_workspace_panels_draw_across_selection_kinds(self) -> None:
         """Render PropertyInspector, ViewportControls, CollisionInspector, and Environment in ImGui without errors."""
-        from newton.actuators import OutputSpace, ActuatorControlPD, MotorDC, PowerSupplyDCSource  # noqa: PLC0415
+        from newton.actuators import ActuatorControlPD, MotorDC, OutputSpace, PowerSupplyDCSource  # noqa: PLC0415
 
         ui = self.ui.imgui
         builder = newton.ModelBuilder()

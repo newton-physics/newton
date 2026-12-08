@@ -294,7 +294,9 @@ class TestActuatorControlAPI(unittest.TestCase):
         with self.assertWarnsRegex(NewtonDeprecationWarning, "1.9"):
             self.assertIs(newton.actuators.Delay, actuators.CommandInterfaceDelay)
 
-        legacy_drive = actuators.ActuatorControlPD(kp=wp.array([10.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32))
+        legacy_drive = actuators.ActuatorControlPD(
+            kp=wp.array([10.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32)
+        )
         legacy_delay = actuators.CommandInterfaceDelay(delay_steps=wp.array([2], dtype=wp.int32))
         with self.assertWarnsRegex(NewtonDeprecationWarning, "1.9"):
             legacy_actuator = actuators.Actuator(
@@ -356,9 +358,8 @@ class TestActuatorControlAPI(unittest.TestCase):
             with deprecated:
                 self.assertIs(getattr(newton.actuators, old), new)
 
-        pid = actuators.ActuatorControlPID(
-            kp=wp.array([1.0], dtype=wp.float32), ki=wp.array([1.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32)
-        )
+        gains = {name: wp.array([1.0], dtype=wp.float32) for name in ("kp", "ki", "kd", "integral_max")}
+        pid = actuators.ActuatorControlPID(**gains)
         with deprecated:
             actuator = actuators.Actuator(indices=wp.array([0], dtype=wp.uint32), drive=pid)
         self.assertIs(actuator.control, pid)
@@ -393,6 +394,41 @@ class TestActuatorControlAPI(unittest.TestCase):
         for legacy in (lambda: ComponentKind.DRIVE, lambda: ComponentKind["DRIVE"], lambda: ComponentKind("drive")):
             with deprecated:
                 self.assertIs(legacy(), ComponentKind.CONTROL)
+
+    def test_deprecated_const_effort_and_clamping_names_warn_and_forward(self):
+        """The deprecated const_effort argument and attribute and ClampingDCMotor forward to bias and ClampingEffortSpeed."""
+        deprecated = self.assertWarnsRegex(NewtonDeprecationWarning, "1.9")
+        with deprecated:
+            self.assertIs(newton.actuators.ClampingDCMotor, actuators.ClampingEffortSpeed)
+
+        def array(value: float) -> wp.array:
+            return wp.array([value], dtype=wp.float32)
+
+        for control_class, gains in (
+            (actuators.ActuatorControlPD, {"kp": 1.0, "kd": 0.0}),
+            (actuators.ActuatorControlPID, {"kp": 1.0, "ki": 0.0, "kd": 0.0, "integral_max": 1.0}),
+        ):
+            with self.subTest(control=control_class.__name__):
+                arrays = {name: array(value) for name, value in gains.items()}
+                with deprecated:
+                    control = control_class(**arrays, const_effort=array(2.0))
+                self.assertEqual(control.bias.numpy()[0], 2.0)
+                with self.assertRaises(TypeError):
+                    control_class(**arrays, bias=array(1.0), const_effort=array(2.0))
+                with deprecated:
+                    self.assertIs(control.const_effort, control.bias)
+                with deprecated:
+                    resolved = control_class.resolve_arguments({**gains, "const_effort": 3.0})
+                self.assertEqual(resolved["bias"], 3.0)
+                self.assertNotIn("const_effort", resolved)
+
+        builder = newton.ModelBuilder()
+        link = builder.add_link()
+        joint = builder.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z)
+        builder.add_articulation([joint])
+        with deprecated:
+            builder.add_actuator(actuators.ActuatorControlPD, index=0, kp=1.0, const_effort=4.0)
+        np.testing.assert_allclose(builder.finalize().actuators[0].control.bias.numpy(), [4.0])
 
 
 if __name__ == "__main__":

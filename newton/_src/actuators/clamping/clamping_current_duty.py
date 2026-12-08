@@ -19,7 +19,7 @@ def _current_duty_clamp_kernel(
     voltage_estimate: wp.array[float],
     max_current: wp.array[float],
     max_duty: wp.array[float],
-    min_voltage: wp.array[float],
+    min_voltage_estimate: wp.array[float],
     kt_estimate: wp.array[float],
     resistance_estimate: wp.array[float],
     motor_kt: wp.array[float],
@@ -30,7 +30,7 @@ def _current_duty_clamp_kernel(
     i = wp.tid()
     duty = src[i]
     voltage = voltage_estimate[i]
-    if max_current[i] > 0.0 and voltage > min_voltage[i]:
+    if max_current[i] > 0.0 and voltage > min_voltage_estimate[i]:
         kt = kt_estimate[i]
         if kt == 0.0:
             kt = motor_kt[i]
@@ -47,7 +47,7 @@ class ClampingCurrentDuty(ClampingBase):
     r"""Limit signed duty using a DC-motor current estimate, then ``max_duty``.
 
     Input and output are dimensionless duty commands. For a voltage
-    estimate ``V > min_voltage``, the current-derived duty window is::
+    estimate ``V > min_voltage_estimate``, the current-derived duty window is::
 
         lower = (kt_estimate * velocity - resistance_estimate * max_current) / V
         upper = (kt_estimate * velocity + resistance_estimate * max_current) / V
@@ -55,7 +55,7 @@ class ClampingCurrentDuty(ClampingBase):
         duty = clamp(duty, -max_duty, max_duty)
 
     ``voltage_source`` explicitly selects the estimate: ``INPUT`` reads the
-    supplied voltage; ``NOMINAL`` uses ``nominal_voltage``. The actuator
+    supplied voltage; ``NOMINAL`` uses ``voltage_estimate``. The actuator
     separately uses actual supply voltage to convert the resulting duty into
     motor voltage. This clamp never performs that conversion.
 
@@ -65,7 +65,7 @@ class ClampingCurrentDuty(ClampingBase):
     from the physical motor. A zero entry uses the motor's value for that slot.
 
     A zero ``max_current`` disables the current window. An estimated voltage at or below
-    ``min_voltage`` also skips it, avoiding division by a near-zero voltage. This
+    ``min_voltage_estimate`` also skips it, avoiding division by a near-zero voltage. This
     threshold does not change the actual voltage delivered to the motor.
     The duty bound ``[-max_duty, max_duty]`` always applies and takes precedence
     over the current window. Overspeed or an inaccurate voltage estimate can therefore
@@ -79,7 +79,7 @@ class ClampingCurrentDuty(ClampingBase):
         INPUT = "input"
         """Read the supplied voltage array."""
         NOMINAL = "nominal"
-        """Use the configured nominal voltage, independently of the live supply."""
+        """Use the configured ``voltage_estimate``, independently of the live supply."""
 
     input_space = OutputSpace.DUTY
 
@@ -91,22 +91,22 @@ class ClampingCurrentDuty(ClampingBase):
         resolved = {
             "max_current": args.get("max_current", 0.0),
             "max_duty": args.get("max_duty", 1.0),
-            "min_voltage": args.get("min_voltage", 1.0e-6),
+            "min_voltage_estimate": args.get("min_voltage_estimate", 1.0e-6),
             "voltage_source": source,
         }
         if source is cls.VoltageSource.NOMINAL:
-            nominal = args.get("nominal_voltage")
+            nominal = args.get("voltage_estimate")
             if nominal is None or not 0.0 < nominal < float("inf"):
-                raise ValueError("NOMINAL voltage_source requires a finite, positive nominal_voltage")
-            resolved["nominal_voltage"] = nominal
-        elif "nominal_voltage" in args:
-            raise ValueError("nominal_voltage requires voltage_source=NOMINAL; INPUT uses the supplied voltage")
+                raise ValueError("NOMINAL voltage_source requires a finite, positive voltage_estimate")
+            resolved["voltage_estimate"] = nominal
+        elif "voltage_estimate" in args:
+            raise ValueError("voltage_estimate requires voltage_source=NOMINAL; INPUT uses the supplied voltage")
         if resolved["max_current"] < 0.0:
             raise ValueError(f"max_current must be non-negative, got {resolved['max_current']}")
         if not 0.0 <= resolved["max_duty"] <= 1.0:
             raise ValueError(f"max_duty must be in [0, 1], got {resolved['max_duty']}")
-        if not 0.0 < resolved["min_voltage"] < float("inf"):
-            raise ValueError("min_voltage must be finite and positive")
+        if not 0.0 < resolved["min_voltage_estimate"] < float("inf"):
+            raise ValueError("min_voltage_estimate must be finite and positive")
         for name in ("kt_estimate", "resistance_estimate"):
             value = args.get(name)
             if value is None:
@@ -124,8 +124,8 @@ class ClampingCurrentDuty(ClampingBase):
         resistance_estimate: wp.array[float] | None = None,
         max_duty: wp.array[float] | None = None,
         voltage_source: VoltageSource = VoltageSource.INPUT,
-        nominal_voltage: wp.array[float] | None = None,
-        min_voltage: wp.array[float] | None = None,
+        voltage_estimate: wp.array[float] | None = None,
+        min_voltage_estimate: wp.array[float] | None = None,
     ):
         """Initialize current estimation and duty limits.
 
@@ -138,36 +138,36 @@ class ClampingCurrentDuty(ClampingBase):
             max_duty: Largest duty magnitude in [0, 1], shape (N,). Defaults to 1 per slot.
             voltage_source: Select supplied or nominal voltage for the current
                 estimate. Shared by all slots in this component.
-            nominal_voltage: Positive firmware voltage estimate [V], shape (N,).
+            voltage_estimate: Positive firmware voltage estimate [V], shape (N,).
                 Required in NOMINAL mode and rejected in INPUT mode. As with
                 other batched parameters, scalar values are validated by
                 resolve_arguments before construction; this constructor checks shapes.
-            min_voltage: Positive voltage threshold [V], shape (N,). Defaults to
+            min_voltage_estimate: Positive voltage threshold [V], shape (N,). Defaults to
                 1e-6 V per slot. Skip the current window when the selected
                 voltage estimate is at or below this threshold; still bound duty.
 
         Raises:
-            ValueError: Invalid source, missing or unused nominal voltage,
+            ValueError: Invalid source, missing or unused voltage estimate,
                 or inconsistent array shapes.
         """
         self.voltage_source = self.VoltageSource(voltage_source)
         """Source of the firmware's voltage estimate."""
-        if self.voltage_source is self.VoltageSource.NOMINAL and nominal_voltage is None:
-            raise ValueError("NOMINAL voltage_source requires nominal_voltage")
-        if self.voltage_source is self.VoltageSource.INPUT and nominal_voltage is not None:
-            raise ValueError("nominal_voltage requires voltage_source=NOMINAL")
-        self.nominal_voltage = nominal_voltage
-        """Nominal voltage estimate [V], shape (N,), or None in INPUT mode."""
+        if self.voltage_source is self.VoltageSource.NOMINAL and voltage_estimate is None:
+            raise ValueError("NOMINAL voltage_source requires voltage_estimate")
+        if self.voltage_source is self.VoltageSource.INPUT and voltage_estimate is not None:
+            raise ValueError("voltage_estimate requires voltage_source=NOMINAL")
+        self.voltage_estimate = voltage_estimate
+        """Firmware voltage estimate [V], shape (N,), or None in INPUT mode."""
         self.max_current = max_current
         """Current limit [A], shape (N,); zero disables current limiting."""
         self.max_duty = (
             wp.full(max_current.shape, 1.0, dtype=float, device=max_current.device) if max_duty is None else max_duty
         )
         """Largest duty magnitude, shape (N,)."""
-        self.min_voltage = (
+        self.min_voltage_estimate = (
             wp.full(max_current.shape, 1.0e-6, dtype=float, device=max_current.device)
-            if min_voltage is None
-            else min_voltage
+            if min_voltage_estimate is None
+            else min_voltage_estimate
         )
         """Minimum voltage estimate for applying the current window [V], shape (N,)."""
         self.kt_estimate = kt_estimate
@@ -175,7 +175,7 @@ class ClampingCurrentDuty(ClampingBase):
         self.resistance_estimate = resistance_estimate
         """Firmware estimate of the motor winding resistance [Ω], shape (N,); the motor's ``resistance`` by default."""
         self._motor = None
-        for name in ("kt_estimate", "resistance_estimate", "max_duty", "nominal_voltage", "min_voltage"):
+        for name in ("kt_estimate", "resistance_estimate", "max_duty", "voltage_estimate", "min_voltage_estimate"):
             value = getattr(self, name)
             if value is not None and value.shape != max_current.shape:
                 raise ValueError(f"{name} shape {value.shape} must match max_current shape {max_current.shape}")
@@ -220,11 +220,11 @@ class ClampingCurrentDuty(ClampingBase):
 
         Raises:
             ValueError: INPUT mode has no voltage array, or its shape does not
-                match the actuator slots. There is no fallback to nominal voltage.
+                match the actuator slots. There is no fallback to voltage_estimate.
                 Also raised when an estimate is unset outside an actuator with a motor.
         """
         if self.voltage_source is self.VoltageSource.NOMINAL:
-            estimate = self.nominal_voltage
+            estimate = self.voltage_estimate
         else:
             estimate = supply_voltage
             if estimate is None:
@@ -245,7 +245,7 @@ class ClampingCurrentDuty(ClampingBase):
                 estimate,
                 self.max_current,
                 self.max_duty,
-                self.min_voltage,
+                self.min_voltage_estimate,
                 self.kt_estimate,
                 self.resistance_estimate,
                 motor.kt if motor else self.kt_estimate,

@@ -29,23 +29,23 @@ from newton._src.actuators.utils import load_metadata
 from newton._src.utils.import_usd import parse_usd
 from newton.actuators import (
     Actuator,
-    ActuatorParsed,
-    ActuatorSensorEncoder,
-    ClampingBase,
-    ClampingCurrentDuty,
-    ClampingDCMotor,
-    ClampingMaxEffort,
-    ClampingPositionBased,
-    CommandInterfaceDelay,
     ActuatorControlBase,
     ActuatorControlNeuralGRU,
     ActuatorControlNeuralLSTM,
     ActuatorControlNeuralMLP,
-    OutputSpace,
     ActuatorControlPD,
     ActuatorControlPID,
+    ActuatorParsed,
+    ActuatorSensorEncoder,
+    ClampingBase,
+    ClampingCurrentDuty,
+    ClampingEffortSpeed,
+    ClampingMaxEffort,
+    ClampingPositionBased,
+    CommandInterfaceDelay,
     JointSpaceResponse,
     MotorDC,
+    OutputSpace,
     PowerSupplyBattery,
     PowerSupplyDCSource,
     TransmissionFixed,
@@ -596,7 +596,7 @@ class TestActuatorControlPD(unittest.TestCase):
             return wp.array(vals, dtype=wp.float32)
 
         indices = wp.array(list(range(n)), dtype=wp.uint32)
-        ctrl = ActuatorControlPD(kp=_f(kp_vals), kd=_f(kd_vals), const_effort=_f(const_vals))
+        ctrl = ActuatorControlPD(kp=_f(kp_vals), kd=_f(kd_vals), bias=_f(const_vals))
         forces = wp.zeros(n, dtype=wp.float32)
 
         ctrl.compute(
@@ -642,7 +642,7 @@ class TestActuatorControlPID(unittest.TestCase):
             ki=_f([ki]),
             kd=_f([kd]),
             integral_max=_f([math.inf]),
-            const_effort=_f([const]),
+            bias=_f([const]),
         )
         ctrl.finalize(device, 1)
 
@@ -686,7 +686,9 @@ class TestActuatorControlPID(unittest.TestCase):
         """
         device = wp.get_device()
         gains = [wp.full(1, v, dtype=float, device=device) for v in (2.0, 3.0, 0.0, math.inf)]
-        actuator = Actuator(wp.array([0], dtype=wp.uint32, device=device), control=ActuatorControlPID(*gains), requires_grad=True)
+        actuator = Actuator(
+            wp.array([0], dtype=wp.uint32, device=device), control=ActuatorControlPID(*gains), requires_grad=True
+        )
         sim_state = {
             "joint_q": wp.zeros(1, dtype=float, device=device),
             "joint_qd": wp.zeros(1, dtype=float, device=device),
@@ -2893,7 +2895,9 @@ class TestMotorDC(unittest.TestCase):
                         np.testing.assert_allclose(control.raw_effort.numpy(), [3.0 * expected_duty])
                         np.testing.assert_allclose(control.actuator_supply_current.numpy(), [6.0 * expected_duty**2])
                         tape.backward(grads={control.joint_f: wp.ones_like(control.joint_f)})
-                        np.testing.assert_allclose(actuator.control.kp.grad.numpy(), [0.75 if requested == 0.25 else 0.0])
+                        np.testing.assert_allclose(
+                            actuator.control.kp.grad.numpy(), [0.75 if requested == 0.25 else 0.0]
+                        )
                         tape.zero()
 
     def test_dc_source_feedback_gradient_over_three_steps(self):
@@ -3240,7 +3244,7 @@ class TestPowerSupply(unittest.TestCase):
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
-                cells = {"ocv_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 1.0}
+                cells = {"open_circuit_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 1.0}
                 pair = {"polarization_resistance": (0.004,), "polarization_time_constant": (20.0,)}
                 charging = {"resistance": 0.025, "coulombic_efficiency": 0.9, "max_charge_current": 4.0}
                 sagging = {"resistance": 0.5 / 6.0, "min_voltage": 3.0}
@@ -3250,7 +3254,12 @@ class TestPowerSupply(unittest.TestCase):
                     {**cells, **charging, "initial_state_of_charge": 0.5},
                     {**cells, **sagging, "initial_state_of_charge": 0.05},
                     {**cells, "resistance": 0.1, "max_voltage": 4.2, "initial_state_of_charge": 0.5},
-                    {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity": 1e-3, "initial_state_of_charge": 0.001},
+                    {
+                        "open_circuit_voltage": (3.0, 4.2),
+                        "series_cells": 6,
+                        "capacity": 1e-3,
+                        "initial_state_of_charge": 0.001,
+                    },
                     world_count=5,
                 )
                 states = [packs.state(), packs.state()]
@@ -3277,9 +3286,9 @@ class TestPowerSupply(unittest.TestCase):
                 states[1].assign(states[0])
                 np.testing.assert_array_equal(states[1].cutoff.numpy(), [0, 0, 1, 0, 3])
 
-                large = {"ocv_voltage": (3.0, 3.9, 4.2), "capacity_ah": 10.0, "initial_state_of_charge": 0.25}
+                large = {"open_circuit_voltage": (3.0, 3.9, 4.2), "capacity_ah": 10.0, "initial_state_of_charge": 0.25}
                 large = _supplies(PowerSupplyBattery, large)
-                large.ocv_voltage.requires_grad = True
+                large.open_circuit_voltage.requires_grad = True
                 states = [large.state(requires_grad=True), large.state(requires_grad=True)]
                 voltage = wp.zeros(1, dtype=float, requires_grad=True)
                 control = {"actuator_supply_current": wp.ones(1, dtype=float), "actuator_supply_voltage": voltage}
@@ -3288,11 +3297,16 @@ class TestPowerSupply(unittest.TestCase):
                 tape.backward(grads={voltage: wp.ones(1, dtype=float)})
                 np.testing.assert_allclose(0.25 - states[1].state_of_charge.numpy(), [1e-3 / 36000.0], rtol=1e-6)
                 np.testing.assert_allclose(states[0].state_of_charge.grad.numpy(), [1.8], rtol=1e-6)
-                np.testing.assert_allclose(large.ocv_voltage.grad.numpy(), [[0.5, 0.5, 0.0]], rtol=1e-6)
+                np.testing.assert_allclose(large.open_circuit_voltage.grad.numpy(), [[0.5, 0.5, 0.0]], rtol=1e-6)
 
                 # Loads that read 12 V and draw I = 6 V - 5 from a 12 V pack with R = 0.2: an explicit
                 # step would settle below 0 V and trip the cutoff; the solve gives the equilibrium.
-                stiff = {"ocv_voltage": (12.0, 12.0), "capacity_ah": 10.0, "resistance": 0.2, "min_voltage": 3.0}
+                stiff = {
+                    "open_circuit_voltage": (12.0, 12.0),
+                    "capacity_ah": 10.0,
+                    "resistance": 0.2,
+                    "min_voltage": 3.0,
+                }
                 stiff = _supplies(PowerSupplyBattery, stiff)
                 states = [stiff.state(), stiff.state()]
                 voltage = wp.full(1, 12.0, dtype=float)
@@ -3318,12 +3332,12 @@ class TestPowerSupply(unittest.TestCase):
                 builder.add_actuator(ActuatorControlPD, index=index, kp=1.0, output_space=OutputSpace.DUTY, motor=motor)
             )
         pairs = {"polarization_resistance": (0.01, 0.005), "polarization_capacitance": (1000.0, 20000.0)}
-        cells = {"ocv_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 0.01, "resistance": 0.02}
+        cells = {"open_circuit_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 0.01, "resistance": 0.02}
         builder.add_power_supply(PowerSupplyBattery, servos[:1], **cells, **pairs, initial_state_of_charge=0.9)
-        builder.add_power_supply(PowerSupplyBattery, servos[1:], ocv_voltage=(20.0, 25.0), capacity=36.0)
+        builder.add_power_supply(PowerSupplyBattery, servos[1:], open_circuit_voltage=(20.0, 25.0), capacity=36.0)
         model = builder.finalize()
         (battery,) = model.power_supplies
-        np.testing.assert_allclose(battery.ocv_voltage.numpy()[1], [20.0] + [25.0] * 4)
+        np.testing.assert_allclose(battery.open_circuit_voltage.numpy()[1], [20.0] + [25.0] * 4)
         np.testing.assert_allclose(battery.polarization_resistance.numpy(), [[0.06, 0.03], [0.0, 0.0]], rtol=1e-6)
         np.testing.assert_allclose(battery.polarization_time_constant.numpy()[0], [10.0, 100.0], rtol=1e-6)
         state, control = model.state(), model.control()
@@ -3454,10 +3468,14 @@ class TestAddActuatorChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "DOF index 0 belongs to world 0"):
             builder.add_actuator(ActuatorControlPD, index=0, kp=1.0)
         with self.assertRaisesRegex(ValueError, "joint index 0 belongs to world 0"):
-            builder.add_actuator(ActuatorControlPD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 0}))
+            builder.add_actuator(
+                ActuatorControlPD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 0})
+            )
         slider = builder.add_joint_prismatic(parent=-1, child=builder.add_link(), axis=newton.Axis.Z)
         with self.assertRaisesRegex(ValueError, "must have the type of the actuated joint"):
-            builder.add_actuator(ActuatorControlPD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": slider}))
+            builder.add_actuator(
+                ActuatorControlPD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": slider})
+            )
         with self.assertRaisesRegex(ValueError, "add a transmission"):
             builder.add_actuator(ActuatorControlPD, index=[1, builder.joint_qd_start[slider]], kp=1.0)
         with self.assertRaisesRegex(ValueError, "position index 0 belongs to world 0"):
@@ -3581,7 +3599,7 @@ class TestSensors(unittest.TestCase):
         np.testing.assert_allclose(tau[0], 2.8, rtol=1e-5)
         np.testing.assert_allclose(control.joint_f.numpy(), expected.ravel(), rtol=1e-5, atol=1e-6)
 
-        # A ClampingDCMotor reads the simulated velocity, not the measured one: with gear 2, the motor joint
+        # A ClampingEffortSpeed reads the simulated velocity, not the measured one: with gear 2, the motor joint
         # at 1 rad/s and the backlash joint at 3 rad/s, the clamp sees 2 rad/s, not 8, and allows
         # 10 · (1 - 2 / 10) = 8 N·m, i.e. 16 N·m at the motor joint (4 N·m with the measured velocity).
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -3595,7 +3613,9 @@ class TestSensors(unittest.TestCase):
             ActuatorControlPD,
             index=builder.joint_qd_start[j_motor],
             kp=100.0,
-            clamping=[(ClampingDCMotor, {"saturation_effort": 10.0, "velocity_limit": 10.0, "max_motor_effort": 10.0})],
+            clamping=[
+                (ClampingEffortSpeed, {"saturation_effort": 10.0, "velocity_limit": 10.0, "max_motor_effort": 10.0})
+            ],
             sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
             transmission=(TransmissionFixed, {"gear": 2.0}),
         )
@@ -3779,7 +3799,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
                     clamp = ClampingCurrentDuty(
                         max_current=array([1.0] * 5),
                         voltage_source=mode,
-                        nominal_voltage=array([10.0, 5.0, 20.0, 10.0, 10.0]) if mode is source.NOMINAL else None,
+                        voltage_estimate=array([10.0, 5.0, 20.0, 10.0, 10.0]) if mode is source.NOMINAL else None,
                     )
                     drive = ActuatorControlPD(output_space=OutputSpace.DUTY, kp=array([0.6] * 5), kd=array([0.0] * 5))
                     actuator = Actuator(
@@ -3824,13 +3844,13 @@ class TestClampingCurrentDuty(unittest.TestCase):
         """Require the selected voltage source without silently using another source."""
         source = ClampingCurrentDuty.VoltageSource
         for invalid in (None, 0.0, -1.0, float("nan"), float("inf")):
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "nominal_voltage"):
-                ClampingCurrentDuty.resolve_arguments({"voltage_source": source.NOMINAL, "nominal_voltage": invalid})
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "voltage_estimate"):
+                ClampingCurrentDuty.resolve_arguments({"voltage_source": source.NOMINAL, "voltage_estimate": invalid})
         for invalid in (0.0, -1.0, float("nan"), float("inf")):
-            with self.subTest(min_voltage=invalid), self.assertRaisesRegex(ValueError, "min_voltage"):
-                ClampingCurrentDuty.resolve_arguments({"min_voltage": invalid})
-        with self.assertRaisesRegex(ValueError, "nominal_voltage"):
-            ClampingCurrentDuty.resolve_arguments({"voltage_source": source.INPUT, "nominal_voltage": 12.0})
+            with self.subTest(min_voltage_estimate=invalid), self.assertRaisesRegex(ValueError, "min_voltage_estimate"):
+                ClampingCurrentDuty.resolve_arguments({"min_voltage_estimate": invalid})
+        with self.assertRaisesRegex(ValueError, "voltage_estimate"):
+            ClampingCurrentDuty.resolve_arguments({"voltage_source": source.INPUT, "voltage_estimate": 12.0})
         with self.assertRaises(ValueError):
             ClampingCurrentDuty.resolve_arguments({"voltage_source": "unknown"})
 
@@ -3841,7 +3861,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
         indices = wp.array([0], dtype=wp.uint32)
         positions = array([0.0])
         command, result = array([0.8]), array([0.0])
-        nominal = ClampingCurrentDuty(**params, voltage_source=source.NOMINAL, nominal_voltage=array([10.0]))
+        nominal = ClampingCurrentDuty(**params, voltage_source=source.NOMINAL, voltage_estimate=array([10.0]))
         nominal.modify_forces(command, result, positions, positions, indices, indices)
         np.testing.assert_allclose(result.numpy(), [0.2])
         # Even a different supplied voltage must not override NOMINAL mode.
@@ -3856,7 +3876,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
         np.testing.assert_allclose(result.numpy(), [0.8])
         # Use back EMF to make the current window change duty even at low voltage.
         # At and below the threshold, only the fixed duty bound should apply.
-        threshold = ClampingCurrentDuty(**params, min_voltage=array([0.5]))
+        threshold = ClampingCurrentDuty(**params, min_voltage_estimate=array([0.5]))
         command.assign([-2.0])
         velocity = array([6.0])
         for voltage, expected in ((0.0, -1.0), (0.25, -1.0), (0.5, -1.0), (0.75, 1.0)):
@@ -3866,12 +3886,12 @@ class TestClampingCurrentDuty(unittest.TestCase):
                 )
                 np.testing.assert_allclose(result.numpy(), [expected])
         nominal_threshold = ClampingCurrentDuty(
-            **params, voltage_source=source.NOMINAL, nominal_voltage=array([0.25]), min_voltage=array([0.5])
+            **params, voltage_source=source.NOMINAL, voltage_estimate=array([0.25]), min_voltage_estimate=array([0.5])
         )
         nominal_threshold.modify_forces(command, result, positions, velocity, indices, indices)
         np.testing.assert_allclose(result.numpy(), [-1.0])
         with self.assertRaisesRegex(ValueError, "shape"):
-            ClampingCurrentDuty(**params, min_voltage=array([0.5, 0.5]))
+            ClampingCurrentDuty(**params, min_voltage_estimate=array([0.5, 0.5]))
         with self.assertRaisesRegex(ValueError, "shape"):
             live.modify_forces(
                 command, result, positions, positions, indices, indices, supply_voltage=array([5.0, 5.0])
@@ -3879,7 +3899,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NOMINAL"):
             ClampingCurrentDuty(**params, voltage_source=source.NOMINAL)
         with self.assertRaisesRegex(ValueError, "NOMINAL"):
-            ClampingCurrentDuty(**params, nominal_voltage=array([10.0]))
+            ClampingCurrentDuty(**params, voltage_estimate=array([10.0]))
 
     def test_firmware_estimates(self):
         """Use firmware estimates that differ from the motor when computing limits and physical motor effort."""
@@ -3899,8 +3919,8 @@ class TestClampingCurrentDuty(unittest.TestCase):
                     "kt_estimate": 1.0,
                     "resistance_estimate": 4.0,
                     "voltage_source": ClampingCurrentDuty.VoltageSource.NOMINAL,
-                    "nominal_voltage": 12.0,
-                    "min_voltage": 0.5,
+                    "voltage_estimate": 12.0,
+                    "min_voltage_estimate": 0.5,
                 },
             )
         ]
@@ -3927,8 +3947,8 @@ class TestClampingCurrentDuty(unittest.TestCase):
         np.testing.assert_array_equal(clamp.resistance_estimate.numpy(), [4.0])
         np.testing.assert_array_equal(actuator.motor.kt.numpy(), [0.5])
         np.testing.assert_array_equal(actuator.motor.resistance.numpy(), [2.0])
-        np.testing.assert_array_equal(clamp.nominal_voltage.numpy(), [12.0])
-        np.testing.assert_array_equal(clamp.min_voltage.numpy(), [0.5])
+        np.testing.assert_array_equal(clamp.voltage_estimate.numpy(), [12.0])
+        np.testing.assert_array_equal(clamp.min_voltage_estimate.numpy(), [0.5])
         state, control = model.state(), model.control()
         control.joint_target_q.fill_(1.0)
         state.joint_qd.fill_(2.0)
@@ -3965,13 +3985,13 @@ class TestClampingMaxEffort(unittest.TestCase):
             self.assertAlmostEqual(result[i], expected, places=5, msg=f"DOF {i}")
 
 
-class TestClampingDCMotor(unittest.TestCase):
+class TestClampingEffortSpeed(unittest.TestCase):
     """DC motor torque-speed curve: clamp = saturation * (1 - v/v_limit)."""
 
     def test_modify_forces(self):
         """Construct clamping directly and call modify_forces() at several velocity points."""
         sat, v_lim, max_f = 100.0, 10.0, 200.0
-        clamp = ClampingDCMotor(
+        clamp = ClampingEffortSpeed(
             saturation_effort=wp.array([sat], dtype=wp.float32),
             velocity_limit=wp.array([v_lim], dtype=wp.float32),
             max_motor_effort=wp.array([max_f], dtype=wp.float32),
@@ -4012,7 +4032,7 @@ class TestClampingDCMotor(unittest.TestCase):
             state.joint_qd.assign(np.array([qd0], dtype=np.float32))
             control = model.control()
             control.joint_target_q.assign(np.array([1.0], dtype=np.float32))
-            clamp = ClampingDCMotor(
+            clamp = ClampingEffortSpeed(
                 saturation_effort=wp.array([sat], dtype=float, device=device),
                 velocity_limit=wp.array([vel_lim], dtype=float, device=device),
                 max_motor_effort=wp.array([20.0], dtype=float, device=device),
@@ -4053,7 +4073,7 @@ class TestClampingDCMotor(unittest.TestCase):
 
 
 def _dc_bounds(sat: float, vel_lim: float, max_e: float, qd: float) -> tuple[float, float]:
-    """DC-motor effort interval at velocity *qd*, mirroring ClampingDCMotor."""
+    """DC-motor effort interval at velocity *qd*, mirroring ClampingEffortSpeed."""
     corner = vel_lim * (1.0 + max_e / sat) if sat > 0.0 else vel_lim
     vel = float(np.clip(qd, -corner, corner))
     return (
@@ -4121,7 +4141,7 @@ def _pipeline_clamping(
 
     if clamp == "dc_motor":
         clamping = [
-            ClampingDCMotor(
+            ClampingEffortSpeed(
                 saturation_effort=_full(_DC_SATURATION),
                 velocity_limit=_full(_DC_VELOCITY_LIMIT),
                 max_motor_effort=_full(_DC_MAX_EFFORT),
@@ -4153,7 +4173,7 @@ def _pipeline_clamping(
         # A DC-motor clamp with bounds far outside anything the solve produces is
         # a no-op, so stacking it either side of the max-effort clamp must leave
         # the result unchanged.
-        open_clamp = ClampingDCMotor(
+        open_clamp = ClampingEffortSpeed(
             saturation_effort=_full(1.0e9),
             velocity_limit=_full(1.0e9),
             max_motor_effort=_full(1.0e9),
@@ -4533,11 +4553,15 @@ class TestActuatorStep(unittest.TestCase):
 
     def test_pipeline_pd_dc_motor_implicit(self):
         """Verify the DC-motor envelope binds at the predicted end-of-step velocity."""
-        self.run_test_actuator_pipeline(control_kind="pd", clamp="dc_motor", kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0, worlds=2)
+        self.run_test_actuator_pipeline(
+            control_kind="pd", clamp="dc_motor", kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0, worlds=2
+        )
 
     def test_pipeline_pd_dc_motor_explicit(self):
         """Verify the DC-motor envelope binds at the current velocity in explicit mode."""
-        self.run_test_actuator_pipeline(control_kind="pd", clamp="dc_motor", implicit=False, kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0)
+        self.run_test_actuator_pipeline(
+            control_kind="pd", clamp="dc_motor", implicit=False, kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0
+        )
 
     def test_pipeline_pd_position_implicit(self):
         """Verify the position-based limit is read at the predicted end-of-step position."""
@@ -4786,7 +4810,7 @@ class TestActuatorStep(unittest.TestCase):
             kp=kp,
             kd=kd,
             command_interface=(CommandInterfaceDelay, {"delay_steps": delay_a}),
-            clamping=[(ClampingDCMotor, dc_args)],
+            clamping=[(ClampingEffortSpeed, dc_args)],
         )
         template.add_actuator(
             ActuatorControlPD,
@@ -4794,7 +4818,7 @@ class TestActuatorStep(unittest.TestCase):
             kp=kp,
             kd=kd,
             command_interface=(CommandInterfaceDelay, {"delay_steps": delay_b}),
-            clamping=[(ClampingDCMotor, dc_args)],
+            clamping=[(ClampingEffortSpeed, dc_args)],
         )
 
         builder = newton.ModelBuilder()
@@ -4937,12 +4961,12 @@ class TestActuatorStep(unittest.TestCase):
             ),
         )
         for device in get_test_devices():
-            for (drive_class, kwargs), efforts, target_grads, q_grad in cases:
+            for (control_class, kwargs), efforts, target_grads, q_grad in cases:
                 with self.subTest(device=device, case=efforts), wp.ScopedDevice(device):
                     builder = newton.ModelBuilder()
                     joint = builder.add_joint_revolute(-1, builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
                     builder.add_articulation([joint])
-                    builder.add_actuator(drive_class, index=0, kp=2.0, **kwargs)
+                    builder.add_actuator(control_class, index=0, kp=2.0, **kwargs)
                     model = builder.finalize(device=device, requires_grad=True)
                     actuator, state = model.actuators[0], model.state()
                     controls = tuple(model.control() for _ in range(5))
@@ -4995,7 +5019,7 @@ class TestActuatorImplicit(unittest.TestCase):
                     kd=wp.full(n, 10.0, dtype=float, device=device),
                 ),
                 clamping=[
-                    ClampingDCMotor(
+                    ClampingEffortSpeed(
                         saturation_effort=wp.full(n, 40.0, dtype=float, device=device),
                         velocity_limit=wp.full(n, 3.0, dtype=float, device=device),
                         max_motor_effort=wp.full(n, 30.0, dtype=float, device=device),
@@ -5021,7 +5045,7 @@ class TestActuatorImplicit(unittest.TestCase):
         """A drive without evaluate_force is rejected at construction."""
         device = wp.get_device()
 
-        class _NoForceDriveBase(ActuatorControlBase):
+        class _NoForceControlBase(ActuatorControlBase):
             def is_stateful(self):
                 return False
 
@@ -5032,7 +5056,7 @@ class TestActuatorImplicit(unittest.TestCase):
         indices = wp.array(np.arange(model.joint_dof_count, dtype=np.uint32), device=device)
         actuator = Actuator(
             indices=indices,
-            control=_NoForceDriveBase(),
+            control=_NoForceControlBase(),
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
         )
@@ -5276,7 +5300,7 @@ class TestActuatorImplicit(unittest.TestCase):
                     kd=wp.zeros(2, dtype=float, device=device),
                 ),
                 clamping=[
-                    ClampingDCMotor(
+                    ClampingEffortSpeed(
                         saturation_effort=wp.array([sat, sat], dtype=float, device=device),
                         velocity_limit=wp.array([vel_lim, vel_lim], dtype=float, device=device),
                         max_motor_effort=wp.array([max_e, max_e], dtype=float, device=device),
@@ -5336,7 +5360,7 @@ class TestActuatorImplicit(unittest.TestCase):
                     kd=wp.full(2, kd, dtype=float, device=device),
                 ),
                 clamping=[
-                    ClampingDCMotor(
+                    ClampingEffortSpeed(
                         saturation_effort=wp.full(2, sat, dtype=float, device=device),
                         velocity_limit=wp.full(2, vel_lim, dtype=float, device=device),
                         max_motor_effort=wp.full(2, max_e, dtype=float, device=device),
@@ -5872,7 +5896,7 @@ class TestActuatorBuilder(unittest.TestCase):
                 {
                     "motor": motor,
                     "output_space": OutputSpace.DUTY,
-                    "clamping": [(ClampingDCMotor, {"saturation_effort": 1.0, "velocity_limit": 10.0})],
+                    "clamping": [(ClampingEffortSpeed, {"saturation_effort": 1.0, "velocity_limit": 10.0})],
                 },
                 "EFFORT clamps",
             ),
@@ -5880,7 +5904,9 @@ class TestActuatorBuilder(unittest.TestCase):
         for kwargs, message in invalid:
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, message):
                 builder.add_actuator(ActuatorControlPD, index=index, kp=1.0, **kwargs)
-        builder.add_actuator(ActuatorControlPD, index=index, kp=1.0, clamping=[(ClampingMaxEffort, {"max_effort": 0.1})])
+        builder.add_actuator(
+            ActuatorControlPD, index=index, kp=1.0, clamping=[(ClampingMaxEffort, {"max_effort": 0.1})]
+        )
         builder.add_actuator(ActuatorControlPD, index=index, kp=1.0, output_space=OutputSpace.DUTY, motor=motor)
         model = builder.finalize()
         self.assertEqual(len(model.actuators), 2)
@@ -6046,7 +6072,7 @@ class TestActuatorBuilder(unittest.TestCase):
         builder.add_articulation(joints)
         dofs = [builder.joint_qd_start[j] for j in joints]
 
-        builder.add_actuator(ActuatorControlPD, index=dofs[0], kp=50.0, kd=5.0, const_effort=1.0)
+        builder.add_actuator(ActuatorControlPD, index=dofs[0], kp=50.0, kd=5.0, bias=1.0)
         builder.add_actuator(
             ActuatorControlPID,
             index=dofs[1],
@@ -6054,7 +6080,7 @@ class TestActuatorBuilder(unittest.TestCase):
             ki=10.0,
             kd=20.0,
             clamping=[
-                (ClampingDCMotor, {"saturation_effort": 80.0, "velocity_limit": 15.0, "max_motor_effort": 200.0})
+                (ClampingEffortSpeed, {"saturation_effort": 80.0, "velocity_limit": 15.0, "max_motor_effort": 200.0})
             ],
         )
         builder.add_actuator(
@@ -6066,19 +6092,21 @@ class TestActuatorBuilder(unittest.TestCase):
 
         pd_plain = next(a for a in model.actuators if isinstance(a.control, ActuatorControlPD) and _delay_of(a) is None)
         pid_act = next(a for a in model.actuators if isinstance(a.control, ActuatorControlPID))
-        pd_delay = next(a for a in model.actuators if isinstance(a.control, ActuatorControlPD) and _delay_of(a) is not None)
+        pd_delay = next(
+            a for a in model.actuators if isinstance(a.control, ActuatorControlPD) and _delay_of(a) is not None
+        )
 
         self.assertEqual(pd_plain.num_actuators, 1)
         np.testing.assert_array_almost_equal(pd_plain.control.kp.numpy(), [50.0])
         np.testing.assert_array_almost_equal(pd_plain.control.kd.numpy(), [5.0])
-        np.testing.assert_array_almost_equal(pd_plain.control.const_effort.numpy(), [1.0])
+        np.testing.assert_array_almost_equal(pd_plain.control.bias.numpy(), [1.0])
         self.assertIsNone(pd_plain.state())
 
         self.assertEqual(pid_act.num_actuators, 1)
         np.testing.assert_array_almost_equal(pid_act.control.kp.numpy(), [100.0])
         np.testing.assert_array_almost_equal(pid_act.control.ki.numpy(), [10.0])
         np.testing.assert_array_almost_equal(pid_act.control.kd.numpy(), [20.0])
-        self.assertIsInstance(pid_act.clamping[0], ClampingDCMotor)
+        self.assertIsInstance(pid_act.clamping[0], ClampingEffortSpeed)
         self.assertAlmostEqual(pid_act.clamping[0].saturation_effort.numpy()[0], 80.0, places=3)
         self.assertAlmostEqual(pid_act.clamping[0].max_motor_effort.numpy()[0], 200.0, places=3)
         pid_state = pid_act.state()
@@ -6180,18 +6208,18 @@ class TestActuatorBuilder(unittest.TestCase):
         builder.add_power_supply(PowerSupplyDCSource, [1], nominal_voltage=12.0, resistance=0.5)
 
         valid = {"nominal_voltage": 12.0, "resistance": 0.5, "capacitance": 1e-3}
-        battery = {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity_ah": 2.0}
+        battery = {"open_circuit_voltage": (3.0, 4.2), "series_cells": 6, "capacity_ah": 2.0}
         cases = {
             "at least one": (PowerSupplyDCSource, [], valid),
             "requires 'nominal_voltage'": (PowerSupplyDCSource, [2], {"resistance": 0.5}),
             "resistance must be non-negative": (PowerSupplyDCSource, [2], {**valid, "resistance": -0.5}),
             "capacitance must be non-negative": (PowerSupplyDCSource, [2], {**valid, "capacitance": -1.0}),
             r"unknown argument\(s\) \['min_voltage'\]": (PowerSupplyDCSource, [2], {**valid, "min_voltage": 9.0}),
-            "requires 'capacity'": (PowerSupplyBattery, [2], {"ocv_voltage": (3.0, 4.2)}),
-            "ocv_voltage must be finite, non-negative and not decrease": (
+            "requires 'capacity'": (PowerSupplyBattery, [2], {"open_circuit_voltage": (3.0, 4.2)}),
+            "open_circuit_voltage must be finite, non-negative and not decrease": (
                 PowerSupplyBattery,
                 [2],
-                {**battery, "ocv_voltage": (4.2, 3.0)},
+                {**battery, "open_circuit_voltage": (4.2, 3.0)},
             ),
             "already draws": (PowerSupplyDCSource, [1], valid),
             "does not draw from a power supply": (PowerSupplyDCSource, [2], valid),
@@ -6719,7 +6747,7 @@ class TestStateReset(unittest.TestCase):
             ki=_f([10.0] * n),
             kd=_f([5.0] * n),
             integral_max=_f([math.inf] * n),
-            const_effort=_f([0.0] * n),
+            bias=_f([0.0] * n),
         )
         ctrl.finalize(device, n)
 
@@ -6790,7 +6818,12 @@ class TestStateReset(unittest.TestCase):
         template.add_articulation([joint])
         dof = template.joint_qd_start[joint]
         template.add_actuator(
-            ActuatorControlPID, index=dof, kp=50.0, ki=10.0, kd=5.0, command_interface=(CommandInterfaceDelay, {"delay_steps": 2})
+            ActuatorControlPID,
+            index=dof,
+            kp=50.0,
+            ki=10.0,
+            kd=5.0,
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 2}),
         )
 
         builder = newton.ModelBuilder()
@@ -6986,7 +7019,7 @@ class TestActuatorStateAssign(unittest.TestCase):
                 np.testing.assert_array_equal(getattr(_delay_state_of(current), name).numpy(), value)
         np.testing.assert_array_equal(current.control_state.integral.numpy(), 6.0)
 
-    def test_assign_delegates_to_custom_drive_state(self):
+    def test_assign_delegates_to_custom_control_state(self):
         """Delegate nested and slotted storage to the custom drive state."""
 
         class _CustomState(ActuatorControlBase.State):
@@ -7060,7 +7093,7 @@ class TestActuatorStateAssign(unittest.TestCase):
                 self.assertIs(getattr(current, name), destination)
                 np.testing.assert_array_equal(destination.numpy(), 1.0)
 
-    def test_assign_rejects_undecorated_custom_drive_state(self):
+    def test_assign_rejects_undecorated_custom_control_state(self):
         """Reject an undeclared custom state rather than silently skipping it."""
 
         class _CustomState(ActuatorControlBase.State):
@@ -7312,7 +7345,7 @@ class TestNeuralActuatorUsdParsing(unittest.TestCase):
 
         self.assertEqual(len(parsed.component_specs), 1)
         cls, kwargs = parsed.component_specs[0]
-        self.assertEqual(cls, ClampingDCMotor)
+        self.assertEqual(cls, ClampingEffortSpeed)
         self.assertAlmostEqual(kwargs["saturation_effort"], 100.0)
 
     @requires("onnx")
@@ -7394,7 +7427,7 @@ class TestTargetPosIndicesSeparation(unittest.TestCase):
         pos_indices = _a([3], dtype=wp.uint32)  # coord index 3 (joint_q layout)
         target_pos_indices = _a([1], dtype=wp.uint32)  # index 1 in a custom target buffer
 
-        ctrl = ActuatorControlPD(kp=_a([kp]), kd=_a([0.0]), const_effort=_a([0.0]))
+        ctrl = ActuatorControlPD(kp=_a([kp]), kd=_a([0.0]), bias=_a([0.0]))
         actuator = Actuator(
             indices=indices,
             control=ctrl,

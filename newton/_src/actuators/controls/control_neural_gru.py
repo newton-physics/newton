@@ -169,7 +169,9 @@ def _parse_input_feature_keys(metadata: dict[str, Any], model_path: str) -> tupl
             f"got {input_columns!r}"
         )
     if len(set(input_columns)) != len(input_columns):
-        raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' input_columns must not contain duplicates")
+        raise ValueError(
+            f"ActuatorControlNeuralGRU checkpoint '{model_path}' input_columns must not contain duplicates"
+        )
     custom = _parse_custom_input_names(metadata, model_path)
     unselected_custom = sorted(set(custom).difference(input_columns))
     if unselected_custom:
@@ -202,7 +204,9 @@ def _parse_custom_input_names(metadata: dict[str, Any], model_path: str) -> tupl
             f"identifiers; got {names!r}"
         )
     if len(names) > 1:
-        raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' supports at most one custom input; got {names!r}")
+        raise ValueError(
+            f"ActuatorControlNeuralGRU checkpoint '{model_path}' supports at most one custom input; got {names!r}"
+        )
     clashing = sorted(set(names).intersection(_INPUT_FEATURE_CODES))
     if clashing:
         raise ValueError(
@@ -252,11 +256,15 @@ def _validate_onnx_data_path(
                 "supported shape-only operations"
             )
         if not node.input or not node.input[0]:
-            raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' {path_name} has an invalid {node.op_type}")
+            raise ValueError(
+                f"ActuatorControlNeuralGRU checkpoint '{model_path}' {path_name} has an invalid {node.op_type}"
+            )
 
         if node.op_type == "Identity":
             if len(node.input) != 1:
-                raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' {path_name} has an invalid Identity")
+                raise ValueError(
+                    f"ActuatorControlNeuralGRU checkpoint '{model_path}' {path_name} has an invalid Identity"
+                )
         elif node.op_type == "Reshape":
             if len(node.input) != 2 or node.input[1] not in constants:
                 raise ValueError(
@@ -264,7 +272,9 @@ def _validate_onnx_data_path(
                 )
         elif node.op_type == "Squeeze":
             if len(node.input) > 2 or (len(node.input) == 2 and node.input[1] not in constants):
-                raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' {path_name} requires constant Squeeze axes")
+                raise ValueError(
+                    f"ActuatorControlNeuralGRU checkpoint '{model_path}' {path_name} requires constant Squeeze axes"
+                )
         else:
             attributes = _node_attributes(onnx, node)
             permutation = attributes.get("perm")
@@ -332,7 +342,9 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
         if len(node.input) > 4 and node.input[4]:
             raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' does not support GRU sequence_lens")
         if "clip" in attributes:
-            raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' does not support the GRU clip attribute")
+            raise ValueError(
+                f"ActuatorControlNeuralGRU checkpoint '{model_path}' does not support the GRU clip attribute"
+            )
         if "activation_alpha" in attributes:
             raise ValueError(
                 f"ActuatorControlNeuralGRU checkpoint '{model_path}' does not support the GRU activation_alpha attribute"
@@ -363,14 +375,20 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
         if weight_ih_onnx.shape != (1, 3 * layer_hidden_size, input_size):
             raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' GRU input weights have invalid shape")
         if weight_hh_onnx.shape != (1, 3 * layer_hidden_size, layer_hidden_size):
-            raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' GRU hidden weights have invalid shape")
+            raise ValueError(
+                f"ActuatorControlNeuralGRU checkpoint '{model_path}' GRU hidden weights have invalid shape"
+            )
         if hidden_size is not None and (layer_hidden_size != hidden_size or input_size != hidden_size):
-            raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' stacked GRU layers must share one hidden size")
+            raise ValueError(
+                f"ActuatorControlNeuralGRU checkpoint '{model_path}' stacked GRU layers must share one hidden size"
+            )
         hidden_size = layer_hidden_size
 
         initial_hidden_name = node.input[5] if len(node.input) > 5 else ""
         if not initial_hidden_name:
-            raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' requires an external initial_h for every GRU")
+            raise ValueError(
+                f"ActuatorControlNeuralGRU checkpoint '{model_path}' requires an external initial_h for every GRU"
+            )
         if initial_hidden_name in initial_hidden_names:
             raise ValueError(
                 f"ActuatorControlNeuralGRU checkpoint '{model_path}' requires a distinct external initial_h for every GRU"
@@ -423,7 +441,9 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
 
     for layer_index, (previous, current) in enumerate(pairwise(gru_nodes), start=1):
         if not previous.output or not previous.output[0] or not current.input or not current.input[0]:
-            raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' GRU layer {layer_index} has no data path")
+            raise ValueError(
+                f"ActuatorControlNeuralGRU checkpoint '{model_path}' GRU layer {layer_index} has no data path"
+            )
         _validate_onnx_data_path(
             onnx,
             previous.output[0],
@@ -477,7 +497,9 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
     while value_name in consumers:
         next_nodes = consumers[value_name]
         if len(next_nodes) != 1:
-            raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' output head must have one linear path")
+            raise ValueError(
+                f"ActuatorControlNeuralGRU checkpoint '{model_path}' output head must have one linear path"
+            )
         node = next_nodes[0]
         if len(node.output) != 1 or not node.output[0]:
             raise ValueError(
@@ -514,7 +536,9 @@ def _load_network_description(model_path: str) -> _GRUNetworkDescription:
 
     graph_outputs = {output.name for output in model.graph.output}
     if value_name not in graph_outputs:
-        raise ValueError(f"ActuatorControlNeuralGRU checkpoint '{model_path}' output head does not reach a graph output")
+        raise ValueError(
+            f"ActuatorControlNeuralGRU checkpoint '{model_path}' output head does not reach a graph output"
+        )
 
     return _GRUNetworkDescription(
         layers=tuple(layers),
@@ -1100,7 +1124,9 @@ class ActuatorControlNeuralGRU(ActuatorControlBase):
             next_state: State receiving the next hidden values.
         """
         if self._next_hidden is None:
-            raise RuntimeError("ActuatorControlNeuralGRU has no next hidden state; compute must run before update_state")
+            raise RuntimeError(
+                "ActuatorControlNeuralGRU has no next hidden state; compute must run before update_state"
+            )
         if next_state is None or next_state.hidden is None:
             raise ValueError("ActuatorControlNeuralGRU requires a next control state")
         for layer_index, layer_hidden in enumerate(self._next_hidden):

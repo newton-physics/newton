@@ -3218,7 +3218,9 @@ def parse_usd(
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
-        control_kwargs = {name: value for name, value in parsed.control_kwargs.items() if name not in add_actuator_params}
+        control_kwargs = {
+            name: value for name, value in parsed.control_kwargs.items() if name not in add_actuator_params
+        }
         builder.add_actuator(
             parsed.control_class,
             index=dof_index,

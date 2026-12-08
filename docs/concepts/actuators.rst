@@ -65,7 +65,7 @@ An actuator is composed of six building blocks, applied in this order:
    ├── Clamping[]  (optional: bounds the control output in its declared space)
    │   ├── ClampingMaxEffort       (±max_effort symmetric clamp; EFFORT only)
    │   ├── ClampingCurrentDuty     (current estimate and duty limits; DUTY only)
-   │   ├── ClampingDCMotor         (velocity-dependent saturation; EFFORT only)
+   │   ├── ClampingEffortSpeed     (effort-speed characteristic; EFFORT only)
    │   └── ClampingPositionBased   (position-dependent lookup table; EFFORT only)
    ├── Motor       (optional: converts motor voltage into actuator effort)
    │   └── MotorDC                 (DC motor, optionally on a power supply)
@@ -210,6 +210,12 @@ pluggable: implement the :class:`ActuatorControlBase`, :class:`ClampingBase`,
    in favor of ``control``, :attr:`Actuator.State.control_state`,
    ``control_class``, :attr:`ActuatorParsed.control_class`,
    :attr:`ActuatorParsed.control_kwargs` and ``ComponentKind.CONTROL``.
+
+.. deprecated:: 1.9
+
+   ``ClampingDCMotor`` is renamed :class:`ClampingEffortSpeed`, and the
+   ``const_effort`` argument and attribute of :class:`ActuatorControlPD` and
+   :class:`ActuatorControlPID` are renamed ``bias``.
 
 .. note::
 
@@ -931,8 +937,8 @@ Clamping
 ^^^^^^^^
 
 * :class:`ClampingMaxEffort` — symmetric clamp to ±max_effort per actuator.
-* :class:`ClampingDCMotor` — velocity-dependent effort saturation using the DC
-  motor effort-speed characteristic.
+* :class:`ClampingEffortSpeed` — four-quadrant effort clamp from the
+  effort-speed characteristic, e.g. of a DC motor.
 * :class:`ClampingPositionBased` — position-dependent effort limits via
   interpolated lookup table (e.g. for linkage-driven joints).
 * :class:`ClampingCurrentDuty` — attempts current limiting, then bounds duty
@@ -943,7 +949,7 @@ Multiple clamping objects can be stacked on a single actuator; each must match
 its control's output space.
 
 ``ClampingCurrentDuty.voltage_source`` selects ``VoltageSource.INPUT`` (the
-supplied voltage, by default) or ``NOMINAL`` (requiring ``nominal_voltage``).
+supplied voltage, by default) or ``NOMINAL`` (requiring ``voltage_estimate``).
 The nominal estimate is independent of actual motor voltage, including when
 using a power supply. See :class:`ClampingCurrentDuty` for the limiting equations
 and voltage threshold.
@@ -969,7 +975,7 @@ Motors
   ``duty * V``, as in `BAM (Better Actuator Models)
   <https://github.com/Rhoban/bam>`__: models the back-EMF, optionally on a
   power supply.  It models the back-EMF itself, so it cannot be combined with
-  :class:`ClampingDCMotor`.
+  :class:`ClampingEffortSpeed`.
 
 A voltage-controlled servo identified with BAM maps onto these components:
 
@@ -1130,7 +1136,7 @@ DC source:
    builder.add_power_supply(
        PowerSupplyBattery,
        actuators[:2],
-       ocv_voltage=(3.0, 3.6, 3.75, 3.93, 4.2),  # of one cell, from empty to full
+       open_circuit_voltage=(3.0, 3.6, 3.75, 3.93, 4.2),  # of one cell, from empty to full
        series_cells=6,
        capacity_ah=5.0,
        resistance=0.008,
@@ -1190,7 +1196,7 @@ Each applied API schema becomes one component:
      - :class:`ActuatorControlPD`, :class:`ActuatorControlPID`, a neural control
    * - ``NewtonMaxEffortClampingAPI``, ``NewtonDCMotorClampingAPI``,
        ``NewtonPositionBasedClampingAPI``
-     - :class:`ClampingMaxEffort`, :class:`ClampingDCMotor`,
+     - :class:`ClampingMaxEffort`, :class:`ClampingEffortSpeed`,
        :class:`ClampingPositionBased`
    * - ``NewtonActuatorDelayAPI``
      - :class:`CommandInterfaceDelay`

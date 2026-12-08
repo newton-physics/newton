@@ -5,7 +5,7 @@ from .actuator import Actuator
 from .clamping import (
     ClampingBase,
     ClampingCurrentDuty,
-    ClampingDCMotor,
+    ClampingEffortSpeed,
     ClampingMaxEffort,
     ClampingPositionBased,
 )
@@ -49,7 +49,7 @@ __all__ = [
     "ActuatorSensorEncoder",
     "ClampingBase",
     "ClampingCurrentDuty",
-    "ClampingDCMotor",
+    "ClampingEffortSpeed",
     "ClampingMaxEffort",
     "ClampingPositionBased",
     "CommandInterfaceBase",

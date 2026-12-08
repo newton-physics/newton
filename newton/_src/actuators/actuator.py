@@ -884,7 +884,9 @@ class Actuator:
 
     def is_stateful(self) -> bool:
         """Return True if the command interface or the control maintains internal state."""
-        return (self.command_interface is not None and self.command_interface.is_stateful()) or self.control.is_stateful()
+        return (
+            self.command_interface is not None and self.command_interface.is_stateful()
+        ) or self.control.is_stateful()
 
     def is_graphable(self) -> bool:
         """Return True if all components can be captured in a CUDA graph.

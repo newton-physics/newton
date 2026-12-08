@@ -77,7 +77,7 @@ class MotorDC:
     .. note::
 
         This motor models the back-EMF itself, so it cannot be combined with
-        a :class:`~newton.actuators.ClampingDCMotor`, which would apply the
+        a :class:`~newton.actuators.ClampingEffortSpeed`, which would apply the
         effort-speed limit a second time.
     """
 

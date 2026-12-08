@@ -299,7 +299,9 @@ class TestSelectionCacheLifetime(unittest.TestCase):
         count = model.joint_dof_count
         return Actuator(
             indices=wp.array(np.arange(count), dtype=wp.uint32, device=model.device),
-            control=ActuatorControlPD(kp=wp.full(count, value, device=model.device), kd=wp.zeros(count, device=model.device)),
+            control=ActuatorControlPD(
+                kp=wp.full(count, value, device=model.device), kd=wp.zeros(count, device=model.device)
+            ),
         )
 
 

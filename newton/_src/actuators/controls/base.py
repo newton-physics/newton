@@ -35,6 +35,47 @@ def _rename_compute_output(compute: Any, legacy: bool) -> Any:
     return wrapper
 
 
+def _deprecated_const_effort(owner: str, bias: Any, const_effort: Any) -> Any:
+    """Return *bias*, or the value given through its deprecated name ``const_effort``."""
+    if const_effort is None:
+        return bias
+    if bias is not None:
+        raise TypeError(f"{owner} got values for both 'bias' and its deprecated name 'const_effort'")
+    warn_deprecation(f"The const_effort argument of {owner} is deprecated in Newton 1.9; use bias instead.")
+    return const_effort
+
+
+def _pop_deprecated_const_effort(owner: str, args: dict[str, Any]) -> Any:
+    """Remove the deprecated ``const_effort`` key from *args* and return the bias it resolves to."""
+    if "const_effort" not in args:
+        return args.get("bias", 0.0)
+    return _deprecated_const_effort(owner, args.get("bias"), args.pop("const_effort"))
+
+
+_CONST_EFFORT_ATTRIBUTE_DEPRECATION_MSG = "const_effort is deprecated in Newton 1.9; use bias instead."
+
+
+def _get_const_effort(self: Any) -> Any:
+    warn_deprecation(f"{type(self).__name__}.{_CONST_EFFORT_ATTRIBUTE_DEPRECATION_MSG}")
+    return self.bias
+
+
+def _set_const_effort(self: Any, value: Any) -> None:
+    warn_deprecation(f"{type(self).__name__}.{_CONST_EFFORT_ATTRIBUTE_DEPRECATION_MSG}")
+    self.bias = value
+
+
+_const_effort_alias = property(
+    _get_const_effort,
+    _set_const_effort,
+    doc="""Deprecated alias for ``bias``.
+
+    .. deprecated:: 1.9
+        Use ``bias`` instead.
+    """,
+)
+
+
 @wp.kernel
 def _masked_zero_1d(data: wp.array[float], mask: wp.array[wp.bool]):
     i = wp.tid()
