@@ -5,8 +5,8 @@
 
 Every launch rebuilds a complete binary tree over the colliding shapes: node
 ``1`` is the root, node ``i`` has children ``2 i`` and ``2 i + 1``, and leaf
-slot ``s`` is node ``leaf_base + s``. A build is a radix sort of the shapes'
-Morton codes plus two launches, and traversal needs no child pointers.
+slot ``s`` is node ``leaf_base + s``. Building sorts Morton codes and reduces
+leaf bounds up the tree. Traversal needs no child pointers.
 
 Leaves are sorted by world first, so each world owns a contiguous run of leaf
 slots and global shapes (world ``-1``) the run starting at slot 0. A node's
@@ -21,8 +21,9 @@ import numpy as np
 import warp as wp
 
 from ..core.types import Devicelike
-from .broad_phase_common import precompute_world_map, test_group_pair
+from .broad_phase_common import test_group_pair
 from .broad_phase_sap import _process_single_sap_pair
+from .flags import ShapeFlags
 from .utils import WARP_DETERMINISM_OFF
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -146,6 +147,7 @@ def _center(shape: int, lower: wp.array[wp.vec3], upper: wp.array[wp.vec3], disp
 @wp.kernel
 def _center_bounds(
     shape_index: wp.array[wp.int32],
+    active_count: int,
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     displacement: wp.array[wp.vec3],
@@ -155,7 +157,10 @@ def _center_bounds(
     low = wp.vec3(1.0e30)
     neg_high = wp.vec3(1.0e30)
     for i in range(wp.tid(), shape_index.shape[0], _BOUNDS_THREADS):
-        center = _center(shape_index[i], lower, upper, displacement)
+        shape = shape_index[i]
+        if shape >= active_count:
+            continue
+        center = _center(shape, lower, upper, displacement)
         # Unbounded shapes such as planes have no meaningful center.
         if wp.max(wp.abs(center)) < 1.0e18:
             low = wp.min(low, center)
@@ -173,7 +178,8 @@ def _quantize(x: float, low: float, scale: float) -> wp.uint64:
 @wp.kernel
 def _morton_keys(
     shape_index: wp.array[wp.int32],
-    shape_world: wp.array[int],
+    shape_run: wp.array[wp.int32],
+    active_count: int,
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     displacement: wp.array[wp.vec3],
@@ -183,17 +189,19 @@ def _morton_keys(
 ):
     i = wp.tid()
     shape = shape_index[i]
-    center = _center(shape, lower, upper, displacement)
-    low = bounds[0]
-    extent = wp.max(-bounds[1] - low)
-    scale = float(1 << _AXIS_BITS) / wp.max(extent, 1.0e-6)
-    code = (
-        (_spread_bits(_quantize(center[0], low[0], scale)) << wp.uint64(2))
-        | (_spread_bits(_quantize(center[1], low[1], scale)) << wp.uint64(1))
-        | _spread_bits(_quantize(center[2], low[2], scale))
-    )
-    # The world in the high bits groups each world's leaves; global shapes (world -1) come first.
-    keys[i] = (wp.uint64(shape_world[shape] + 1) << wp.uint64(3 * _AXIS_BITS)) | code
+    code = wp.uint64(0)
+    if shape < active_count:
+        center = _center(shape, lower, upper, displacement)
+        low = bounds[0]
+        extent = wp.max(-bounds[1] - low)
+        scale = float(1 << _AXIS_BITS) / wp.max(extent, 1.0e-6)
+        code = (
+            (_spread_bits(_quantize(center[0], low[0], scale)) << wp.uint64(2))
+            | (_spread_bits(_quantize(center[1], low[1], scale)) << wp.uint64(1))
+            | _spread_bits(_quantize(center[2], low[2], scale))
+        )
+    # Inactive shapes retain their slots in the world run without reading an AABB.
+    keys[i] = (wp.uint64(shape_run[shape]) << wp.uint64(3 * _AXIS_BITS)) | code
     values[i] = i
 
 
@@ -230,6 +238,7 @@ def _write_leaves(
     gap: wp.array[float],
     displacement: wp.array[wp.vec3],
     leaf_count: int,
+    active_count: int,
     nodes: wp.array[_TreeNode],
     leaf_shape: wp.array[wp.int32],
 ):
@@ -244,6 +253,9 @@ def _write_leaves(
     shape = wp.int32(-1)
     if slot < leaf_count:
         shape = shape_index[sorted_values[slot]]
+    if shape >= active_count:
+        shape = -1
+    if shape >= 0:
         low, high = _leaf_bounds(shape, lower, upper, gap, displacement)
         record.lower = low
         record.upper = high
@@ -295,7 +307,7 @@ def _query(
     shape_gap: wp.array[float],
     shape_displacement: wp.array[wp.vec3],
     collision_group: wp.array[int],
-    shape_world: wp.array[int],
+    shape_run: wp.array[wp.int32],
     filter_pairs: wp.array[wp.vec2i],
     num_filter_pairs: int,
     shape_body: wp.array[int],
@@ -319,7 +331,9 @@ def _query(
         level = work // leaf_count
         leaf = work - level * leaf_count
         shape1 = leaf_shape[leaf]
-        run = shape_world[shape1] + 1
+        if shape1 < 0:
+            continue
+        run = shape_run[shape1]
         own_begin = world_start[run]
         own_end = world_start[run + 1]
         # World leaves also visit the global run [0, global_end); global leaves only their own.
@@ -342,8 +356,10 @@ def _query(
                 query_lower, query_upper, query_span, _last = _node_load(nodes, leaf_base + leaf)
                 loaded = True
             lower, upper, max_span, last_leaf = _node_load(nodes, node)
-            if _disjoint(lower, upper, query_lower, query_upper) or (
-                not in_global and (max_span < query_span or (max_span == query_span and last_leaf <= leaf))
+            if (
+                last_leaf < 0
+                or _disjoint(lower, upper, query_lower, query_upper)
+                or (not in_global and (max_span < query_span or (max_span == query_span and last_leaf <= leaf)))
             ):
                 node = _next_subtree(node)
             elif height > 0:
@@ -405,30 +421,41 @@ class BroadPhaseImplicitTree:
             world_np = np.asarray(shape_world)
             if device is None:
                 device = "cpu"
-        flags_np = shape_flags.numpy() if isinstance(shape_flags, wp.array) else shape_flags
-        # The map lists each colliding shape once, besides copies of the global shapes that the tree does not need.
-        index_map, _ = precompute_world_map(world_np, flags_np)
-        shapes = np.unique(index_map).astype(np.int32)
-        run = world_np[shapes] + 1
-        run_count = int(run.max()) + 1 if len(shapes) else 1
+        if np.any(world_np < -1):
+            raise ValueError("shape_world IDs must be -1 or non-negative")
+        if shape_flags is None:
+            shapes = np.arange(len(world_np), dtype=np.int32)
+        else:
+            flags_np = shape_flags.numpy() if isinstance(shape_flags, wp.array) else np.asarray(shape_flags)
+            if len(flags_np) != len(world_np):
+                raise ValueError("shape_flags and shape_world must have the same length")
+            shapes = np.flatnonzero(flags_np & ShapeFlags.COLLIDE_SHAPES).astype(np.int32)
+
+        # Reserve run zero for global shapes, even when there are none.
+        worlds, runs, counts = np.unique(world_np[shapes], return_inverse=True, return_counts=True)
+        if len(worlds) == 0 or worlds[0] != -1:
+            runs += 1
+            counts = np.insert(counts, 0, 0)
+        shape_run = np.zeros(len(world_np), dtype=np.int32)
+        shape_run[shapes] = runs
+        world_start = np.zeros(len(counts) + 1, dtype=np.int32)
+        np.cumsum(counts, out=world_start[1:])
         self.world_index_map = wp.array(shapes, dtype=wp.int32, device=device)
-        """Colliding shapes, in the order the Morton keys refer to."""
-        self.shape_count = len(shapes)
-        # Leaf slots where world w starts ([0] for global shapes); the sort places each world there.
-        world_start = np.zeros(run_count + 1, dtype=np.int32)
-        np.cumsum(np.bincount(run, minlength=run_count), out=world_start[1:])
-        self.world_start = wp.array(world_start, dtype=wp.int32, device=device)
-        self._key_bits = 3 * _AXIS_BITS + (run_count - 1).bit_length()
+        """Indices of colliding shapes in the topology selected at construction."""
+        self._shape_run = wp.array(shape_run, dtype=wp.int32, device=device)
+        self._world_start = wp.array(world_start, dtype=wp.int32, device=device)
+        self._key_bits = 3 * _AXIS_BITS + (len(counts) - 1).bit_length()
+        self._leaf_count = len(shapes)
         # All leaves on one level, so the subtree of a node of height h spans 2**h slots.
-        self.leaf_base = max(2, 1 << (self.shape_count - 1).bit_length())
-        self._depth = self.leaf_base.bit_length() - 1
-        self._query_threads = max(1, min(self.shape_count * self._depth, _QUERY_MAX_THREADS))
-        self.nodes = wp.empty(2 * self.leaf_base, dtype=_TreeNode, device=device)
-        self.leaf_shape = wp.empty(self.leaf_base, dtype=wp.int32, device=device)
-        self._arrived = wp.zeros(self.leaf_base, dtype=wp.int32, device=device)
+        self._leaf_base = max(2, 1 << (self._leaf_count - 1).bit_length())
+        self._depth = self._leaf_base.bit_length() - 1
+        self._query_threads = max(1, min(self._leaf_count * self._depth, _QUERY_MAX_THREADS))
+        self._nodes = wp.empty(2 * self._leaf_base, dtype=_TreeNode, device=device)
+        self._leaf_shape = wp.empty(self._leaf_base, dtype=wp.int32, device=device)
+        self._arrived = wp.zeros(self._leaf_base, dtype=wp.int32, device=device)
         self._bounds = wp.empty(2, dtype=wp.vec3, device=device)
-        self._keys = wp.empty(2 * self.shape_count, dtype=wp.uint64, device=device)
-        self._values = wp.empty(2 * self.shape_count, dtype=wp.int32, device=device)
+        self._keys = wp.empty(2 * self._leaf_count, dtype=wp.uint64, device=device)
+        self._values = wp.empty(2 * self._leaf_count, dtype=wp.int32, device=device)
 
     def launch(
         self,
@@ -452,16 +479,16 @@ class BroadPhaseImplicitTree:
     ) -> None:
         """Rebuild the tree and write the candidate pairs.
 
-        The arguments match those of :meth:`BroadPhaseSAP.launch`. ``shape_world``
-        must equal the worlds the broad phase was constructed with.
+        The arguments follow :meth:`BroadPhaseSAP.launch`. World IDs and shape
+        flags are fixed at construction. Recreate the tree if either changes.
 
         Args:
             shape_lower: Lower bound of each shape's AABB [m].
             shape_upper: Upper bound of each shape's AABB [m].
             shape_gap: Optional per-shape gap added to the AABBs [m]; ``None`` for pre-expanded AABBs.
             shape_collision_group: Collision group of each shape.
-            shape_world: World index of each shape.
-            shape_count: Number of shapes; fewer than two skips the launch.
+            shape_world: World index of each shape, matching the constructor input.
+            shape_count: Number of active shapes, starting at index zero. Fewer than two skips the launch.
             candidate_pair: Output shape pairs, each ``(lower index, higher index)``.
             candidate_pair_count: Single-element output with the number of pairs found, which may
                 exceed the capacity of ``candidate_pair``.
@@ -479,7 +506,10 @@ class BroadPhaseImplicitTree:
             device = shape_lower.device
         if not skip_count_zero:
             candidate_pair_count.zero_()
-        if shape_count < 2 or self.shape_count < 2:
+        active_limit = min(self._shape_run.shape[0], shape_lower.shape[0], shape_upper.shape[0])
+        if not 0 <= shape_count <= active_limit:
+            raise ValueError(f"shape_count must be in [0, {active_limit}], got {shape_count}")
+        if shape_count < 2 or self._leaf_count < 2:
             return
         if shape_displacement is not None and shape_displacement.shape[0] != shape_lower.shape[0]:
             raise ValueError(
@@ -495,15 +525,16 @@ class BroadPhaseImplicitTree:
         wp.launch(
             _center_bounds,
             dim=_BOUNDS_THREADS,
-            inputs=[self.world_index_map, shape_lower, shape_upper, shape_displacement, self._bounds],
+            inputs=[self.world_index_map, shape_count, shape_lower, shape_upper, shape_displacement, self._bounds],
             **launch,
         )
         wp.launch(
             _morton_keys,
-            dim=self.shape_count,
+            dim=self._leaf_count,
             inputs=[
                 self.world_index_map,
-                shape_world,
+                self._shape_run,
+                shape_count,
                 shape_lower,
                 shape_upper,
                 shape_displacement,
@@ -513,10 +544,10 @@ class BroadPhaseImplicitTree:
             ],
             **launch,
         )
-        wp.utils.radix_sort_pairs(self._keys, self._values, self.shape_count, end_bit=self._key_bits)
+        wp.utils.radix_sort_pairs(self._keys, self._values, self._leaf_count, end_bit=self._key_bits)
         wp.launch(
             _write_leaves,
-            dim=self.leaf_base,
+            dim=self._leaf_base,
             inputs=[
                 self.world_index_map,
                 self._values,
@@ -524,29 +555,30 @@ class BroadPhaseImplicitTree:
                 shape_upper,
                 shape_gap,
                 shape_displacement,
-                self.shape_count,
-                self.nodes,
-                self.leaf_shape,
+                self._leaf_count,
+                shape_count,
+                self._nodes,
+                self._leaf_shape,
             ],
             **launch,
         )
-        wp.launch(_update_internal, dim=self.leaf_base, inputs=[self.nodes, self._arrived], **launch)
+        wp.launch(_update_internal, dim=self._leaf_base, inputs=[self._nodes, self._arrived], **launch)
         wp.launch(
             _query,
             dim=self._query_threads,
             inputs=[
-                self.nodes,
-                self.leaf_shape,
-                self.shape_count,
+                self._nodes,
+                self._leaf_shape,
+                self._leaf_count,
                 self._depth,
-                self.world_start,
+                self._world_start,
                 self._query_threads,
                 shape_lower,
                 shape_upper,
                 shape_gap,
                 shape_displacement,
                 shape_collision_group,
-                shape_world,
+                self._shape_run,
                 filter_pairs,
                 num_filter_pairs,
                 shape_body,

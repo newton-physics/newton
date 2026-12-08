@@ -352,6 +352,42 @@ class TestBroadPhase(unittest.TestCase):
         self._test_sap_broadphase_with_shape_flags_impl("tree")
         self._test_sap_edge_cases_impl("tree")
 
+    def test_tree_respects_active_shape_prefix(self):
+        """Exclude inactive shapes when reusing the tree for a shorter prefix."""
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                worlds = wp.array([0, -1, 0, 1, 1], dtype=wp.int32, device=device)
+                lower = wp.zeros(5, dtype=wp.vec3, device=device)
+                upper = wp.full(5, wp.vec3(1.0), dtype=wp.vec3, device=device)
+                groups = wp.ones(5, dtype=wp.int32, device=device)
+                pairs = wp.empty(10, dtype=wp.vec2i, device=device)
+                count = wp.zeros(1, dtype=wp.int32, device=device)
+                tree = BroadPhaseImplicitTree(worlds)
+                for active, expected in (
+                    (2, {(0, 1)}),
+                    (5, {(0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (3, 4)}),
+                    (0, set()),
+                    (2, {(0, 1)}),
+                ):
+                    tree.launch(lower[:active], upper[:active], None, groups[:active], worlds, active, pairs, count)
+                    actual = pairs.numpy()[: int(count.numpy()[0])]
+                    self.assertEqual(len(actual), len(expected))
+                    self.assertEqual({tuple(pair) for pair in actual}, expected)
+
+    def test_tree_accepts_sparse_world_ids(self):
+        """Keep sparse worlds isolated and pair each one with global shapes."""
+        device = wp.get_device()
+        worlds = wp.array([0, 2147483647, -1, 2147483647], dtype=wp.int32, device=device)
+        lower = wp.zeros(4, dtype=wp.vec3, device=device)
+        upper = wp.full(4, wp.vec3(1.0), dtype=wp.vec3, device=device)
+        groups = wp.ones(4, dtype=wp.int32, device=device)
+        pairs = wp.empty(6, dtype=wp.vec2i, device=device)
+        count = wp.zeros(1, dtype=wp.int32, device=device)
+        BroadPhaseImplicitTree(worlds).launch(lower, upper, None, groups, worlds, 4, pairs, count)
+        actual = pairs.numpy()[: int(count.numpy()[0])]
+        self.assertEqual(len(actual), 4)
+        self.assertEqual({tuple(pair) for pair in actual}, {(0, 2), (1, 2), (1, 3), (2, 3)})
+
     def test_tree_matches_sap_on_coincident_worlds(self):
         """Match SAP pairs for many overlapping worlds with global shapes and all pair filters.
 

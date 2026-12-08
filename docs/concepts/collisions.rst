@@ -799,10 +799,11 @@ capture to initialize its storage.
 
 Explicit construction uses bounded temporary buffers and reuses equivalent
 worlds. Its final storage still scales with the number of compatible pairs,
-which can be quadratic in shapes per world. For large scenes, SAP avoids that
-array; its runtime candidate buffer is controlled separately by
-``CollisionPipeline(shape_pairs_max=...)``. Choose that capacity to accommodate
-the scene's overlapping candidates.
+which can be quadratic in shapes per world. SAP and the implicit tree avoid
+that array. Their separate runtime candidate buffer defaults to the worst-case
+pair count, with eight bytes per candidate. For large scenes, pass a
+workload-specific ``shape_pairs_max`` to ``CollisionPipeline`` and choose a capacity
+that covers the largest expected number of overlapping candidates.
 
 Explicit broad-phase setup warns when the configured list contains more than
 100 million pairs and the busiest world contributes at least 20,000 pairs,
@@ -834,7 +835,7 @@ consider SAP for large worlds.
     # SAP for larger scenes
     pipeline = CollisionPipeline(model, broad_phase="sap")
 
-    # Tree for worlds of thousands of shapes
+    # Tree for large worlds. This tiny example uses the default pair capacity.
     pipeline = CollisionPipeline(model, broad_phase="tree")
 
     contacts = pipeline.contacts()
