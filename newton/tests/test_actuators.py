@@ -6365,14 +6365,14 @@ class TestActuatorUsdMotor(unittest.TestCase):
 
     _ASSET = os.path.join(os.path.dirname(__file__), "assets", "actuator_bam_test.usda")
 
-    def _stage(self) -> Usd.Stage:
+    def _stage(self) -> "Usd.Stage":
         """Open the BAM asset with the session layer as edit target."""
         stage = Usd.Stage.Open(self._ASSET)
         stage.SetEditTarget(stage.GetSessionLayer())
         return stage
 
     @staticmethod
-    def _inline_stage(schemas: Sequence[str], attributes: str = "") -> Usd.Stage:
+    def _inline_stage(schemas: Sequence[str], attributes: str = "") -> "Usd.Stage":
         """Return a stage with one revolute joint driven by an actuator with *schemas* and *attributes*."""
         stage = Usd.Stage.CreateInMemory()
         stage.GetRootLayer().ImportFromString(
