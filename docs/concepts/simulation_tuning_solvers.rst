@@ -396,7 +396,8 @@ repository examples spend tuning effort, not a shared solver API.
        estimate (depending on the topology and the world count they can be
        faster or markedly slower); warm-started contacts
        (``contact_warmstart=True``), a finite ``contact_friction_gap_max``,
-       ``nesterov_momentum`` and shapes with a positive restitution coefficient
+       ``nesterov_momentum``, shapes with a positive restitution coefficient
+       and a world count whose sparse rows would pass 2**31 - 1 elements
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
        worth measuring on broad trees such as hands. The opt-in
