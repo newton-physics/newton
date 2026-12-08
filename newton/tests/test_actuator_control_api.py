@@ -27,9 +27,9 @@ class TestActuatorDriveAPI(unittest.TestCase):
         base_schemas = {"NewtonActuatorControlBaseAPI", "NewtonActuatorClampingBaseAPI"}
         with patch.dict(_SCHEMA_REGISTRY):
             before = actuators.get_actuator_schemas()
-            actuators.register_actuator_component("TestDiscoveryDriveAPI", actuators.DrivePD, kinds.DRIVE)
+            actuators.register_actuator_component("TestDiscoveryDriveAPI", actuators.ActuatorControlPD, kinds.CONTROL)
             after = actuators.get_actuator_schemas()
-            drives = actuators.get_actuator_schemas(kind=kinds.DRIVE)
+            drives = actuators.get_actuator_schemas(kind=kinds.CONTROL)
             for schemas in (before, after, drives):
                 self.assertIsInstance(schemas, tuple)
                 self.assertEqual(list(schemas), sorted(schemas))
@@ -52,7 +52,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
 
         with patch.dict(_SCHEMA_REGISTRY):
             actuators.register_actuator_component(
-                "TestDiscoveryDriveAPI", actuators.DrivePD, actuators.ComponentKind.DRIVE
+                "TestDiscoveryDriveAPI", actuators.ActuatorControlPD, actuators.ComponentKind.CONTROL
             )
             self.assertIn("TestDiscoveryDriveAPI", actuators.get_actuator_schemas())
             stage = Usd.Stage.CreateInMemory()
@@ -62,8 +62,8 @@ class TestActuatorDriveAPI(unittest.TestCase):
             prim.CreateRelationship("newton:targets").SetTargets(["/Joint"])
             prim.CreateAttribute("newton:kp", Sdf.ValueTypeNames.Float).Set(2.0)
             parsed = actuators.parse_actuator_prim(prim)
-            self.assertIs(parsed.drive_class, actuators.DrivePD)
-            self.assertEqual(parsed.drive_kwargs["kp"], 2.0)
+            self.assertIs(parsed.control_class, actuators.ActuatorControlPD)
+            self.assertEqual(parsed.control_kwargs["kp"], 2.0)
 
     def test_joint_space_response_public_method_type_hints(self):
         """Keep JointSpaceResponse's public methods fully annotated."""
@@ -79,7 +79,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
     def test_actuator_passes_declared_inputs_without_validation(self):
         """Let drives validate or provide fallbacks for declared inputs."""
 
-        class _RecordingDrive(actuators.DrivePD):
+        class _RecordingDrive(actuators.ActuatorControlPD):
             custom_inputs = ("custom_control_input", "missing_control_input")
 
             def compute(self, *args, custom_inputs=None, **kwargs):
@@ -91,7 +91,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
             kp=wp.array([0.0], dtype=wp.float32),
             kd=wp.array([0.0], dtype=wp.float32),
         )
-        actuator = actuators.Actuator(indices=indices, drive=drive)
+        actuator = actuators.Actuator(indices=indices, control=drive)
 
         state = types.SimpleNamespace(
             joint_q=wp.zeros(1, dtype=wp.float32),
@@ -115,13 +115,13 @@ class TestActuatorDriveAPI(unittest.TestCase):
     def test_explicit_drive_without_custom_inputs_keyword_remains_compatible(self):
         """Keep drives using the previous compute signature working."""
 
-        class _LegacyDrive(actuators.DrivePD):
+        class _LegacyDrive(actuators.ActuatorControlPD):
             def compute(self, *args, device=None):
                 return super().compute(*args, device=device)
 
         actuator = actuators.Actuator(
             indices=wp.array([0], dtype=wp.uint32),
-            drive=_LegacyDrive(
+            control=_LegacyDrive(
                 kp=wp.array([1.0], dtype=wp.float32),
                 kd=wp.array([0.0], dtype=wp.float32),
             ),
@@ -151,7 +151,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
 
         with self.assertWarnsRegex(NewtonDeprecationWarning, r"rename it to 'output'"):
 
-            class _LegacyDrive(actuators.DrivePD):
+            class _LegacyDrive(actuators.ActuatorControlPD):
                 def compute(
                     self,
                     positions,
@@ -186,8 +186,8 @@ class TestActuatorDriveAPI(unittest.TestCase):
                         **kwargs,
                     )
 
-        for drive_class in (actuators.DrivePD, _LegacyDrive):
-            with self.subTest(drive=drive_class.__name__):
+        for drive_class in (actuators.ActuatorControlPD, _LegacyDrive):
+            with self.subTest(control=drive_class.__name__):
                 drive = drive_class(kp=kp, kd=kd)
                 output = wp.zeros(1, dtype=wp.float32)
                 drive.compute(*args, output, None, 0.01)
@@ -207,7 +207,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
 
     def test_actuator_registers_drive_inputs_only(self):
         """Ignore undeclared input conventions on delay and clamping components."""
-        drive = actuators.DrivePD(
+        drive = actuators.ActuatorControlPD(
             kp=wp.array([0.0], dtype=wp.float32),
             kd=wp.array([0.0], dtype=wp.float32),
         )
@@ -218,7 +218,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
         clamping.custom_inputs = ("clamping_input",)
         actuator = actuators.Actuator(
             indices=wp.array([0], dtype=wp.uint32),
-            drive=drive,
+            control=drive,
             command_interface=delay,
             clamping=[clamping],
         )
@@ -242,7 +242,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
     def test_builder_registers_declared_inputs_on_control(self):
         """Register actuator inputs on Control during model finalization."""
 
-        class _CustomDrive(actuators.DrivePD):
+        class _CustomDrive(actuators.ActuatorControlPD):
             custom_inputs = ("estimated_load",)
 
         builder = newton.ModelBuilder()
@@ -250,7 +250,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
         joint = builder.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z)
         builder.add_articulation([joint])
         builder.add_actuator(
-            drive_class=_CustomDrive,
+            control_class=_CustomDrive,
             index=builder.joint_qd_start[joint],
             kp=1.0,
         )
@@ -268,7 +268,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
             link = builder.add_link()
             joint = builder.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z)
             builder.add_articulation([joint])
-            builder.add_actuator(actuators.DrivePD, index=0, kp=10.0, **actuator_kwargs)
+            builder.add_actuator(actuators.ActuatorControlPD, index=0, kp=10.0, **actuator_kwargs)
             return builder.finalize()
 
         def run(actuator: actuators.Actuator, model: newton.Model) -> list[float]:
@@ -294,11 +294,11 @@ class TestActuatorDriveAPI(unittest.TestCase):
         with self.assertWarnsRegex(NewtonDeprecationWarning, "1.9"):
             self.assertIs(newton.actuators.Delay, actuators.CommandInterfaceDelay)
 
-        legacy_drive = actuators.DrivePD(kp=wp.array([10.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32))
+        legacy_drive = actuators.ActuatorControlPD(kp=wp.array([10.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32))
         legacy_delay = actuators.CommandInterfaceDelay(delay_steps=wp.array([2], dtype=wp.int32))
         with self.assertWarnsRegex(NewtonDeprecationWarning, "1.9"):
             legacy_actuator = actuators.Actuator(
-                indices=wp.array([0], dtype=wp.uint32), drive=legacy_drive, delay=legacy_delay
+                indices=wp.array([0], dtype=wp.uint32), control=legacy_drive, delay=legacy_delay
             )
         np.testing.assert_allclose(run(legacy_actuator, model), expected)
 
@@ -306,9 +306,9 @@ class TestActuatorDriveAPI(unittest.TestCase):
         """Every deprecated delay alias warns with the 1.9 deprecation and reaches the command interface."""
         from newton.actuators import ComponentKind  # noqa: PLC0415
 
-        drive = actuators.DrivePD(kp=wp.array([10.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32))
+        drive = actuators.ActuatorControlPD(kp=wp.array([10.0], dtype=wp.float32), kd=wp.array([0.0], dtype=wp.float32))
         delay = actuators.CommandInterfaceDelay(delay_steps=wp.array([2], dtype=wp.int32))
-        actuator = actuators.Actuator(indices=wp.array([0], dtype=wp.uint32), drive=drive, command_interface=delay)
+        actuator = actuators.Actuator(indices=wp.array([0], dtype=wp.uint32), control=drive, command_interface=delay)
         deprecated = self.assertWarnsRegex(NewtonDeprecationWarning, "1.9")
 
         with deprecated:
@@ -327,7 +327,7 @@ class TestActuatorDriveAPI(unittest.TestCase):
 
         with deprecated:
             entry = newton.ModelBuilder.ActuatorEntry(
-                actuators.DrivePD, (), (), {}, [0], [0], [{"kp": 1.0, "kd": 0.0}], [{"delay_steps": 2}], [[]]
+                actuators.ActuatorControlPD, (), (), {}, [0], [0], [{"kp": 1.0, "kd": 0.0}], [{"delay_steps": 2}], [[]]
             )
         self.assertIs(entry.command_interface_class, actuators.CommandInterfaceDelay)
         with deprecated:

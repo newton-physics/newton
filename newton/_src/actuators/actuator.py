@@ -19,7 +19,7 @@ from .clamping.base import ClampingBase
 from .clamping.clamping_current_duty import ClampingCurrentDuty
 from .command_interfaces.base import CommandInterfaceBase
 from .command_interfaces.command_interface_delay import CommandInterfaceDelay
-from .drives.base import DriveBase
+from .controls.base import ActuatorControlBase
 from .effort_mode_explicit import _EffortModeExplicit
 from .effort_mode_implicit import ImplicitOptions, JointSpaceResponse, _EffortModeImplicit
 from .motor_dc import MotorDC
@@ -39,6 +39,9 @@ _DELAY_ATTRIBUTE_DEPRECATION_MSG = "Actuator.delay is deprecated in Newton 1.9; 
 _DELAY_STATE_DEPRECATION_MSG = (
     "Actuator.State.delay_state is deprecated in Newton 1.9; use command_interface_state instead."
 )
+_DRIVE_KEYWORD_DEPRECATION_MSG = "Actuator(drive=...) is deprecated in Newton 1.9; use Actuator(control=...) instead."
+_DRIVE_ATTRIBUTE_DEPRECATION_MSG = "Actuator.drive is deprecated in Newton 1.9; use Actuator.control instead."
+_DRIVE_STATE_DEPRECATION_MSG = "Actuator.State.drive_state is deprecated in Newton 1.9; use control_state instead."
 
 
 _ACTUATOR_CONTROL_ATTRS = {
@@ -212,14 +215,14 @@ def _input_container_class(name: str, frequencies: tuple[tuple[str, Model.Attrib
 
 
 class Actuator:
-    """Composed actuator: sensor → transmission → command interface → drive → clamping → motor → transmission.
+    """Composed actuator: sensor → transmission → command interface → control → clamping → motor → transmission.
 
     An actuator reads from simulation state/control arrays, optionally
     measures its joint positions and velocities through a sensor (e.g.
     behind a backlash joint), maps its joints onto one actuator coordinate through a
     transmission (the joint itself by default), transforms the commands with
     a command interface (e.g. a command delay),
-    computes effort via a drive, applies clamping (effort limits, saturation,
+    computes effort via a control, applies clamping (effort limits, saturation,
     etc.), optionally turns it into the effort of a motor, and
     **accumulates** the result into the output array (scatter-add) through
     the transmission.  The caller must zero the output array before stepping
@@ -229,7 +232,7 @@ class Actuator:
 
         actuator = Actuator(
             indices=indices,
-            drive=DrivePD(kp=kp, kd=kd),
+            control=ActuatorControlPD(kp=kp, kd=kd),
             command_interface=CommandInterfaceDelay(delay_steps=wp.array([5, 5], dtype=wp.int32), max_delay=5),
             clamping=[ClampingMaxEffort(max_effort=max_effort)],
         )
@@ -245,37 +248,44 @@ class Actuator:
     class State:
         """Composed state for an :class:`Actuator`.
 
-        Holds the command interface state and the drive state.
+        Holds the command interface state and the control state.
         Clamping objects are stateless.
         """
 
         command_interface_state: CommandInterfaceBase.State | None = None
         """Command interface state, or ``None`` if there is no command interface or it is stateless."""
-        drive_state: DriveBase.State | None = None
-        """Drive-specific state, or ``None`` if stateless."""
+        control_state: ActuatorControlBase.State | None = None
+        """Control-specific state, or ``None`` if stateless."""
 
         def __init__(
             self,
             delay_state: CommandInterfaceDelay.State | None = None,
-            drive_state: DriveBase.State | None = None,
+            drive_state: ActuatorControlBase.State | None = None,
             *,
             command_interface_state: CommandInterfaceBase.State | None = None,
+            control_state: ActuatorControlBase.State | None = None,
         ) -> None:
             """Initialize composed actuator state.
 
             Args:
                 delay_state: Deprecated in Newton 1.9; use ``command_interface_state``.
-                drive_state: Drive-specific state, or ``None`` if stateless.
+                drive_state: Deprecated in Newton 1.9; use ``control_state``.
                 command_interface_state: Command interface state, or ``None``.
+                control_state: Control-specific state, or ``None`` if stateless.
             """
             if delay_state is not None:
                 if command_interface_state is not None:
                     raise TypeError("Specify only one of 'command_interface_state' and deprecated 'delay_state'.")
                 warnings.warn(_DELAY_STATE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
                 command_interface_state = delay_state
+            if drive_state is not None:
+                if control_state is not None:
+                    raise TypeError("Specify only one of 'control_state' and deprecated 'drive_state'.")
+                warnings.warn(_DRIVE_STATE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+                control_state = drive_state
 
             self.command_interface_state = command_interface_state
-            self.drive_state = drive_state
+            self.control_state = control_state
 
         @property
         def delay_state(self) -> CommandInterfaceDelay.State | None:
@@ -304,6 +314,21 @@ class Actuator:
                 )
             self.command_interface_state = value
 
+        @property
+        def drive_state(self) -> ActuatorControlBase.State | None:
+            """Deprecated alias for :attr:`control_state`.
+
+            .. deprecated:: 1.9
+                Use :attr:`control_state` instead.
+            """
+            warnings.warn(_DRIVE_STATE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            return self.control_state
+
+        @drive_state.setter
+        def drive_state(self, value: ActuatorControlBase.State | None) -> None:
+            warnings.warn(_DRIVE_STATE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            self.control_state = value
+
         def reset(self, mask: wp.array[wp.bool] | None = None) -> None:
             """Reset composed state.
 
@@ -313,8 +338,8 @@ class Actuator:
             """
             if self.command_interface_state is not None:
                 self.command_interface_state.reset(mask)
-            if self.drive_state is not None:
-                self.drive_state.reset(mask)
+            if self.control_state is not None:
+                self.control_state.reset(mask)
 
         def assign(self, other: Actuator.State) -> None:
             """Copy the state held by *other* into this one.
@@ -343,12 +368,12 @@ class Actuator:
             _assign_component_state(
                 self.command_interface_state, other.command_interface_state, "command_interface_state"
             )
-            _assign_component_state(self.drive_state, other.drive_state, "drive_state")
+            _assign_component_state(self.control_state, other.control_state, "control_state")
 
     def __init__(
         self,
         indices: wp.array[wp.uint32] | wp.array2d[wp.uint32],
-        drive: DriveBase | None = None,
+        control: ActuatorControlBase | None = None,
         delay: CommandInterfaceDelay | None = None,
         clamping: list[ClampingBase] | None = None,
         pos_indices: wp.array[wp.uint32] | wp.array2d[wp.uint32] | None = None,
@@ -364,6 +389,7 @@ class Actuator:
         requires_grad: bool = False,
         *,
         command_interface: CommandInterfaceBase | None = None,
+        drive: ActuatorControlBase | None = None,
         motor: MotorDC | None = None,
         sensor: ActuatorSensorBase | None = None,
         transmission: TransmissionBase | None = None,
@@ -383,11 +409,11 @@ class Actuator:
                 a *transmission* other than
                 :class:`~newton.actuators.TransmissionDirect` must map them
                 onto one actuator coordinate.
-            drive: Drive that computes effort without a motor, or duty with a motor.
+            control: Control that computes effort without a motor, or duty with a motor.
             delay: Deprecated in Newton 1.9; pass the delay as
                 ``command_interface`` instead.
             clamping: Clamps applied in list order. Their input_space must match
-                the drive output: EFFORT without a motor, DUTY with one.
+                the control output: EFFORT without a motor, DUTY with one.
             pos_indices: Indices of the same joints into coordinate-shaped
                 arrays (positions = ``state.joint_q``), same shape as *indices*.
                 Defaults to *indices*. Differs from *indices* when position
@@ -425,19 +451,21 @@ class Actuator:
             requires_grad: Allocate intermediate arrays with gradient support
                 for differentiable simulation.
             command_interface: Optional command interface that transforms the commands
-                (targets and feedforward) before the drive (e.g.
+                (targets and feedforward) before the control (e.g.
                 :class:`CommandInterfaceDelay`).
+            drive: Deprecated in Newton 1.9; pass the control as
+                ``control`` instead.
             motor: Optional motor, applied after the clamping (e.g.
-                :class:`~newton.actuators.MotorDC`). With a motor, the drive
+                :class:`~newton.actuators.MotorDC`). With a motor, the control
                 computes signed duty. The actuator converts duty to motor
                 voltage using the actual supply voltage.
             sensor: Optional sensor that measures the joint positions and
-                velocities the *transmission* maps for the drive, e.g. behind
+                velocities the *transmission* maps for the control, e.g. behind
                 a backlash joint (:class:`~newton.actuators.ActuatorSensorEncoder`).
                 ``None`` reads the joint positions and velocities directly.
             transmission: Optional transmission that maps the joints in
                 *indices* onto one actuator position and velocity, which the
-                drive, clamps and motor read, and maps the
+                control, clamps and motor read, and maps the
                 actuator effort onto the DOFs in *effort_indices* (e.g.
                 :class:`~newton.actuators.TransmissionFixed`). ``None`` uses
                 :class:`~newton.actuators.TransmissionDirect`, which reads a
@@ -454,8 +482,13 @@ class Actuator:
             control_supply_conductance_attr: Attribute on sim_control for the
                 per-actuator slope of that current over the supply voltage.
         """
-        if drive is None:
-            raise TypeError("Actuator() missing required argument: 'drive'")
+        if drive is not None:
+            if control is not None:
+                raise TypeError("Specify only one of 'control' and deprecated 'drive'.")
+            warnings.warn(_DRIVE_KEYWORD_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            control = drive
+        if control is None:
+            raise TypeError("Actuator() missing required argument: 'control'")
         if delay is not None:
             if command_interface is not None:
                 raise TypeError("Specify only one of 'command_interface' and deprecated 'delay'.")
@@ -469,7 +502,7 @@ class Actuator:
         """Sensor measuring the joint positions and velocities before the transmission, or ``None``."""
         self.transmission = transmission if transmission is not None else TransmissionDirect()
         """Transmission mapping the joints in :attr:`indices` onto the actuator coordinate."""
-        # With a transmission other than TransmissionDirect, the drive compares
+        # With a transmission other than TransmissionDirect, the control compares
         # an actuator coordinate (e.g. the mean finger position 0.5 qL + 0.5 qR
         # of a gripper, or a motor angle behind a gear), so its target and
         # feedforward are per actuator too, read through actuator_indices.
@@ -503,21 +536,22 @@ class Actuator:
                 f"indices has {self._indices.shape[0]} joints per actuator; add a transmission that maps them "
                 "onto one actuator coordinate, e.g. TransmissionFixed"
             )
-        if self._actuator_space_targets and drive.custom_inputs:
+        if self._actuator_space_targets and control.custom_inputs:
             raise NotImplementedError(
-                f"{type(drive).__name__} declares custom inputs, which are indexed by DOF; "
+                f"{type(control).__name__} declares custom inputs, which are indexed by DOF; "
                 "a transmission works in actuator space, so they cannot be combined"
             )
-        if sensor is not None and drive.custom_inputs:
+        if sensor is not None and control.custom_inputs:
             raise NotImplementedError(
-                f"{type(drive).__name__} declares custom inputs, which are indexed by DOF; "
-                f"{type(sensor).__name__} gives the drive a measured buffer, so they cannot be combined"
+                f"{type(control).__name__} declares custom inputs, which are indexed by DOF; "
+                f"{type(sensor).__name__} gives the control a measured buffer, so they cannot be combined"
             )
-        self.drive = drive
+        self.control = control
+        """Control computing the actuator output from the commands and the measured state."""
         self.command_interface = command_interface
-        """Command interface transforming the commands before the drive, or ``None``."""
+        """Command interface transforming the commands before the control, or ``None``."""
         self.clamping = clamping or []
-        _validate_spaces(drive.output_space, (c.input_space for c in self.clamping), motor is not None)
+        _validate_spaces(control.output_space, (c.input_space for c in self.clamping), motor is not None)
         self.num_actuators = num_actuators
 
         self.state_pos_attr = state_pos_attr
@@ -561,9 +595,9 @@ class Actuator:
         self._applied_forces = wp.zeros(
             self.num_actuators, dtype=wp.float32, device=self.device, requires_grad=requires_grad
         )
-        self._drive_output = self._supply_voltage = self._motor_voltage = None
+        self._control_output = self._supply_voltage = self._motor_voltage = None
         if motor is not None:
-            self._drive_output = wp.zeros(
+            self._control_output = wp.zeros(
                 self.num_actuators, dtype=wp.float32, device=self.device, requires_grad=requires_grad
             )
             self._supply_voltage = wp.zeros(
@@ -573,11 +607,11 @@ class Actuator:
                 self.num_actuators, dtype=wp.float32, device=self.device, requires_grad=requires_grad
             )
 
-        finalize_params = inspect.signature(drive.finalize).parameters.values()
+        finalize_params = inspect.signature(control.finalize).parameters.values()
         if any(p.name == "requires_grad" or p.kind is inspect.Parameter.VAR_KEYWORD for p in finalize_params):
-            drive.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
+            control.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
         else:
-            drive.finalize(self.device, self.num_actuators)
+            control.finalize(self.device, self.num_actuators)
         self._sequential_indices = wp.array(np.arange(self.num_actuators, dtype=np.uint32), device=self.device)
         if command_interface is not None:
             command_interface.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
@@ -676,10 +710,10 @@ class Actuator:
         return _input_container_class("sim_control", tuple(frequencies.items()))()
 
     def register_custom_attributes(self, builder: ModelBuilder) -> None:
-        """Register drive inputs, per-actuator targets and power supply arrays as custom Newton Control attributes.
+        """Register control inputs, per-actuator targets and power supply arrays as custom Newton Control attributes.
 
         :class:`~newton.ModelBuilder` calls this method automatically while
-        finalizing its actuators. Every input declared by the drive is
+        finalizing its actuators. Every input declared by the control is
         registered as a ``wp.float32`` joint-DOF array on
         :class:`~newton.Control`. With a transmission other than
         :class:`TransmissionDirect`, the target and feedforward attributes
@@ -701,7 +735,7 @@ class Actuator:
         """
         from ..sim.model import Model  # noqa: PLC0415
 
-        frequencies = dict.fromkeys(self.drive.custom_inputs, Model.AttributeFrequency.JOINT_DOF)
+        frequencies = dict.fromkeys(self.control.custom_inputs, Model.AttributeFrequency.JOINT_DOF)
         if self._actuator_space_targets:
             for name in (self.control_target_pos_attr, self.control_target_vel_attr, self.control_feedforward_attr):
                 if name is not None:
@@ -744,6 +778,21 @@ class Actuator:
             value.finalize(self.device, self.num_actuators, requires_grad=self.requires_grad)
         self.command_interface = value
 
+    @property
+    def drive(self) -> ActuatorControlBase:
+        """Deprecated alias for :attr:`control`.
+
+        .. deprecated:: 1.9
+            Use :attr:`control` instead.
+        """
+        warnings.warn(_DRIVE_ATTRIBUTE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        return self.control
+
+    @drive.setter
+    def drive(self, value: ActuatorControlBase) -> None:
+        warnings.warn(_DRIVE_ATTRIBUTE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        self.control = value
+
     # To achieve public API Actuator.ImplicitOptions.
     # Defining ImplicitOptions inside Actuator would create a circular import issue.
     ImplicitOptions = ImplicitOptions
@@ -774,7 +823,7 @@ class Actuator:
                 that differ from :attr:`indices`.
 
         Warns:
-            NewtonWarning: The actuator has a :attr:`sensor`. The drive
+            NewtonWarning: The actuator has a :attr:`sensor`. The control
                 reads the measured state, while the solve uses the response
                 of the actuated joint only, so the result is approximate.
                 Unlike in explicit mode, the clamps read the measured
@@ -784,7 +833,7 @@ class Actuator:
         if self.requires_grad:
             raise NotImplementedError(
                 "Implicit actuation is not differentiable: the Newton solve has no adjoint, "
-                "and the neural drives open their own wp.Tape, which cannot nest inside "
+                "and the neural controls open their own wp.Tape, which cannot nest inside "
                 "an outer tape. Build the Actuator with requires_grad=False."
             )
         if self.motor is not None:
@@ -798,9 +847,9 @@ class Actuator:
                 "Implicit actuation requires effort_indices equal to indices: the solve predicts the "
                 "velocity of the DOF the effort acts on."
             )
-        if self.drive.custom_inputs and type(self.drive).prepare_implicit is DriveBase.prepare_implicit:
+        if self.control.custom_inputs and type(self.control).prepare_implicit is ActuatorControlBase.prepare_implicit:
             raise NotImplementedError(
-                f"{type(self.drive).__name__} declares custom inputs but does not override prepare_implicit, "
+                f"{type(self.control).__name__} declares custom inputs but does not override prepare_implicit, "
                 "so the implicit solve would ignore them."
             )
         if self.sensor is not None:
@@ -812,7 +861,7 @@ class Actuator:
                 stacklevel=2,
             )
         self._effort_mode = _EffortModeImplicit(
-            self.drive,
+            self.control,
             self.clamping,
             response,
             options,
@@ -824,18 +873,18 @@ class Actuator:
     def set_effort_mode_explicit(self) -> None:
         """Switch effort computation back to the default explicit mode."""
         self._effort_mode = _EffortModeExplicit(
-            self.drive,
+            self.control,
             self.motor,
             self.clamping,
             self.device,
-            self._drive_output,
+            self._control_output,
             self._motor_voltage,
             self.requires_grad,
         )
 
     def is_stateful(self) -> bool:
-        """Return True if the command interface or the drive maintains internal state."""
-        return (self.command_interface is not None and self.command_interface.is_stateful()) or self.drive.is_stateful()
+        """Return True if the command interface or the control maintains internal state."""
+        return (self.command_interface is not None and self.command_interface.is_stateful()) or self.control.is_stateful()
 
     def is_graphable(self) -> bool:
         """Return True if all components can be captured in a CUDA graph.
@@ -861,14 +910,14 @@ class Actuator:
                 if self.command_interface is not None and self.command_interface.is_stateful()
                 else None
             ),
-            drive_state=(self.drive.state(self.num_actuators, self.device) if self.drive.is_stateful() else None),
+            control_state=(self.control.state(self.num_actuators, self.device) if self.control.is_stateful() else None),
         )
 
     @property
     def _required_attributes(self) -> dict[str, dict[str, Model.AttributeFrequency | str]]:
         """Attributes this actuator reads with their frequencies, keyed by ``sim_state`` or ``sim_control``.
 
-        Covers the standard arrays, the drive's custom inputs and the power supply arrays of the motor.
+        Covers the standard arrays, the control's custom inputs and the power supply arrays of the motor.
         """
         from ..sim.model import Model  # noqa: PLC0415
 
@@ -894,7 +943,7 @@ class Actuator:
             (self.control_feedforward_attr, target_frequencies[2]),
             (self.control_output_attr, frequency.JOINT_DOF),
             (self.control_computed_output_attr, frequency.JOINT_DOF),
-            *((name, frequency.JOINT_DOF) for name in self.drive.custom_inputs),
+            *((name, frequency.JOINT_DOF) for name in self.control.custom_inputs),
             *power_supply_attrs,
         ]
         required = {"sim_state": state_attrs, "sim_control": [(a, f) for a, f in control_attrs if a is not None]}
@@ -915,17 +964,17 @@ class Actuator:
         0. **Sensor and transmission state** — the optional sensor
            measures the joint positions and velocities, and the
            transmission maps them onto the actuator position and velocity,
-           which the drive reads. In explicit mode, the clamps and motor
+           which the control reads. In explicit mode, the clamps and motor
            read the actuator velocity of the simulated joints.
         1. **Command interface** — transforms the targets and feedforward, e.g.
            reads delayed targets from ``current_state``.
         2. **Supply voltage** — the motor selects fixed or power-supply voltage
            for duty clamping and conversion to motor voltage.
-        3. **Drive** — raw effort into ``_computed_forces`` (explicit control
-           law, or the implicit end-of-step solve). With a motor, the drive
-           writes signed duty into ``_drive_output``.
+        3. **Control** — raw effort into ``_computed_forces`` (explicit control
+           law, or the implicit end-of-step solve). With a motor, the control
+           writes signed duty into ``_control_output``.
         4. **Clamping** — bounded effort into ``_applied_forces``. Explicit
-           clamps after the drive law; implicit enforces them inside the
+           clamps after the control law; implicit enforces them inside the
            solve.
         5. **Motor** — convert duty to motor voltage, then compute effort. A motor that
            draws from a power supply writes the current it draws.
@@ -933,7 +982,7 @@ class Actuator:
            actuator effort onto the DOFs in :attr:`effort_indices` and
            *accumulate* it into the output arrays.  The caller must zero the output
            (e.g. ``control.joint_f.zero_()``) before looping over actuators.
-        7. **State updates** — write the drive's ``next_state``, then the
+        7. **State updates** — write the control's ``next_state``, then the
            command interface's (e.g. push the current targets into the delay
            buffer).
 
@@ -942,7 +991,7 @@ class Actuator:
                 :attr:`state_pos_attr` and :attr:`state_vel_attr`. Build one
                 with :meth:`sim_state`.
             sim_control: Object or mapping carrying the target and output
-                arrays, plus the drive's custom inputs and the power supply arrays
+                arrays, plus the control's custom inputs and the power supply arrays
                 of the motor. Build one
                 with :meth:`sim_control`.
             current_act_state: Current composed state (None if stateless).
@@ -988,12 +1037,12 @@ class Actuator:
                 supply_voltage = wp.empty_like(supply_voltage)
 
         # --- 0. Sensor and transmission state: actuator position and velocity ---
-        # Two velocities exist. The drive models the firmware, so it reads the
+        # Two velocities exist. The control models the firmware, so it reads the
         # measured velocity: the sensor's, mapped by the transmission. The
         # clamps and the motor model physics (e.g. back-EMF), so they read the
         # velocity of the simulated joints, mapped by the transmission. Without
         # a sensor both are the same; with one, the transmission maps the
-        # measured state for the drive and the simulated state for the motor.
+        # measured state for the control and the simulated state for the motor.
         if self.sensor is None:
             actuator_positions, actuator_pos_indices, actuator_velocities, actuator_vel_indices = (
                 self.transmission.compute_state(
@@ -1044,9 +1093,9 @@ class Actuator:
                 power_supply_voltage, self.actuator_indices, supply_voltage, device=self.device
             )
 
-        # --- 3-5. Effort mode: drive, clamps, optional motor ---
-        drive_state = current_act_state.drive_state if current_act_state else None
-        custom_inputs = _collect_custom_inputs(sim_control, self.drive.custom_inputs)
+        # --- 3-5. Effort mode: control, clamps, optional motor ---
+        control_state = current_act_state.control_state if current_act_state else None
+        custom_inputs = _collect_custom_inputs(sim_control, self.control.custom_inputs)
         output_forces = self._effort_mode.compute_force(
             sim_state,
             actuator_positions,
@@ -1060,7 +1109,7 @@ class Actuator:
             target_vel_indices,
             computed_forces,
             applied_forces,
-            drive_state,
+            control_state,
             dt,
             custom_inputs,
             bias_force,
@@ -1094,10 +1143,10 @@ class Actuator:
         )
 
         # --- 7. State updates (write to next_state) ---
-        if self.drive.is_stateful():
-            self.drive.update_state(
-                current_act_state.drive_state,
-                next_act_state.drive_state,
+        if self.control.is_stateful():
+            self.control.update_state(
+                current_act_state.control_state,
+                next_act_state.control_state,
             )
         if self.command_interface is not None:
             self.command_interface.update_state(

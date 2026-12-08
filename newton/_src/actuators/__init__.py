@@ -13,19 +13,19 @@ from .command_interfaces import (
     CommandInterfaceBase,
     CommandInterfaceDelay,
 )
-from .drives import (
-    DriveBase,
-    DriveNeuralGRU,
-    DriveNeuralLSTM,
-    DriveNeuralMLP,
-    DrivePD,
-    DrivePID,
+from .controls import (
+    ActuatorControlBase,
+    ActuatorControlNeuralGRU,
+    ActuatorControlNeuralLSTM,
+    ActuatorControlNeuralMLP,
+    ActuatorControlPD,
+    ActuatorControlPID,
 )
 from .joint_space_response import JointSpaceResponse
 from .motor_dc import MotorDC
 from .power_supplies import PowerSupplyBase, PowerSupplyBattery, PowerSupplyDCSource
 from .sensors import ActuatorSensorBase, ActuatorSensorEncoder
-from .space import DriveOutputSpace
+from .space import OutputSpace
 from .transmissions import TransmissionBase, TransmissionDirect, TransmissionFixed
 from .usd_parser import (
     ActuatorParsed,
@@ -38,6 +38,12 @@ from .usd_parser import (
 
 __all__ = [
     "Actuator",
+    "ActuatorControlBase",
+    "ActuatorControlNeuralGRU",
+    "ActuatorControlNeuralLSTM",
+    "ActuatorControlNeuralMLP",
+    "ActuatorControlPD",
+    "ActuatorControlPID",
     "ActuatorParsed",
     "ActuatorSensorBase",
     "ActuatorSensorEncoder",
@@ -49,15 +55,9 @@ __all__ = [
     "CommandInterfaceBase",
     "CommandInterfaceDelay",
     "ComponentKind",
-    "DriveBase",
-    "DriveNeuralGRU",
-    "DriveNeuralLSTM",
-    "DriveNeuralMLP",
-    "DriveOutputSpace",
-    "DrivePD",
-    "DrivePID",
     "JointSpaceResponse",
     "MotorDC",
+    "OutputSpace",
     "PowerSupplyBase",
     "PowerSupplyBattery",
     "PowerSupplyDCSource",

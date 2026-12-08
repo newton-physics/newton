@@ -7,8 +7,8 @@ from typing import Any, ClassVar
 
 import warp as wp
 
-from ..space import DriveOutputSpace
-from .base import DriveBase
+from ..space import OutputSpace
+from .base import ActuatorControlBase
 
 
 @wp.func
@@ -66,8 +66,8 @@ def _pd_effort_kernel(
     efforts[i] = effort
 
 
-class DrivePD(DriveBase):
-    """Stateless proportional-derivative actuator drive.
+class ActuatorControlPD(ActuatorControlBase):
+    """Stateless proportional-derivative actuator control.
 
     Effort law::
 
@@ -88,7 +88,7 @@ class DrivePD(DriveBase):
             "kp": kp,
             "kd": kd,
             "const_effort": args.get("const_effort", 0.0),
-            "output_space": DriveOutputSpace(args.get("output_space", DriveOutputSpace.EFFORT)),
+            "output_space": OutputSpace(args.get("output_space", OutputSpace.EFFORT)),
         }
 
     def __init__(
@@ -97,9 +97,9 @@ class DrivePD(DriveBase):
         kd: wp.array[float],
         const_effort: wp.array[float] | None = None,
         *,
-        output_space: DriveOutputSpace = DriveOutputSpace.EFFORT,
+        output_space: OutputSpace = OutputSpace.EFFORT,
     ):
-        """Initialize the PD drive.
+        """Initialize the PD control.
 
         Args:
             kp: Proportional gains [N/m or N·m/rad]. Shape ``(N,)``.
@@ -112,7 +112,7 @@ class DrivePD(DriveBase):
             raise ValueError(f"kp shape {kp.shape} must match kd shape {kd.shape}")
         if const_effort is not None and const_effort.shape != kp.shape:
             raise ValueError(f"const_effort shape {const_effort.shape} must match kp shape {kp.shape}")
-        self.output_space = DriveOutputSpace(output_space)
+        self.output_space = OutputSpace(output_space)
         self.kp = kp
         self.kd = kd
         self.const_effort = const_effort
@@ -158,7 +158,7 @@ class DrivePD(DriveBase):
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
         output: wp.array[float],
-        state: DriveBase.State | None,
+        state: ActuatorControlBase.State | None,
         dt: float,
         device: wp.Device | None = None,
         *,

@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 
 import warp as wp
 
-from ..space import DriveOutputSpace
+from ..space import OutputSpace
 from .base import ClampingBase
 
 
@@ -81,7 +81,7 @@ class ClampingCurrentDuty(ClampingBase):
         NOMINAL = "nominal"
         """Use the configured nominal voltage, independently of the live supply."""
 
-    input_space = DriveOutputSpace.DUTY
+    input_space = OutputSpace.DUTY
 
     SHARED_PARAMS: ClassVar[set[str]] = {"voltage_source"}
 

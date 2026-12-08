@@ -61,8 +61,8 @@ An actuator is composed of six building blocks, applied in this order:
    │   └── TransmissionFixed       (constant gear ratio and efficiency per joint)
    ├── CommandInterface  (optional: transforms the targets and feedforward)
    │   └── CommandInterfaceDelay   (delays the commands by N actuator timesteps)
-   ├── Drive      (control law that computes raw effort, or the motor command)
-   ├── Clamping[]  (optional: bounds the drive output in its declared space)
+   ├── Control    (control law that computes raw effort, or the motor command)
+   ├── Clamping[]  (optional: bounds the control output in its declared space)
    │   ├── ClampingMaxEffort       (±max_effort symmetric clamp; EFFORT only)
    │   ├── ClampingCurrentDuty     (current estimate and duty limits; DUTY only)
    │   ├── ClampingDCMotor         (velocity-dependent saturation; EFFORT only)
@@ -75,7 +75,7 @@ An actuator is composed of six building blocks, applied in this order:
    Measures the joint positions and velocities before the transmission maps
    them, e.g. an encoder behind a passive backlash joint.  It works in joint
    space, so the transmission turns the measurement into actuator units.  The
-   drive reads the measurement; the clamps and the motor read the actuator
+   control reads the measurement; the clamps and the motor read the actuator
    velocity of the simulated joints.  At most one sensor per actuator.
 
 **Transmission**
@@ -92,26 +92,26 @@ An actuator is composed of six building blocks, applied in this order:
 
 **Command interface**
    Models how the commands reach the actuator: it transforms the control
-   targets (positions, velocities, feedforward effort) before the drive,
+   targets (positions, velocities, feedforward effort) before the control,
    e.g. a command delay.  It does not see the actuator position and
    velocity; those come from the sensor and the transmission.  At most one
    command interface per actuator.
 
-**Drive**
+**Control**
    Computes raw actuator effort [N or N·m] or dimensionless duty from the
    simulation state and control targets.  This is the actuator's control law.  Examples include PD,
-   PID and neural-network-based control.  See the individual drive class
+   PID and neural-network-based control.  See the individual control class
    documentation for the control-law equations.
 
-   Drives select ``output_space=DriveOutputSpace.EFFORT`` (the default) or
-   ``DUTY``. A motor (e.g. :class:`MotorDC`) requires DUTY; EFFORT drives require
+   Controls select ``output_space=OutputSpace.EFFORT`` (the default) or
+   ``DUTY``. A motor (e.g. :class:`MotorDC`) requires DUTY; EFFORT controls require
    no motor. Gains, bias and feedforward must use the selected units; the flag
    does not convert them.
 
 **Clamping**
-   Clamps the drive output. The actuator applies its clamps in list order, but
+   Clamps the control output. The actuator applies its clamps in list order, but
    a USD import does not preserve their order, so a model should not depend on
-   it. Each clamp's ``input_space`` must match the drive's ``output_space``.
+   it. Each clamp's ``input_space`` must match the control's ``output_space``.
    Effort clamps cannot be combined with a motor. There are no post-motor
    effort clamps. Current limiting uses firmware estimates of the motor
    parameters, by default the motor's own.
@@ -130,15 +130,15 @@ An actuator drives one or more joints (:attr:`Actuator.indices`, shape
 ``(N,)`` with one joint per actuator, ``(joints, N)`` otherwise) and works
 with one **actuator coordinate** ``s`` per actuator.  With :class:`TransmissionFixed`, ``s = Σ gear·q`` and joint ``j``
 receives ``efficiency_j · gear_j · τ``, with ``efficiency`` 1 by default; the
-efficiency scales only the effort.  The drive, its targets and gains, the clamps and the
+efficiency scales only the effort.  The control, its targets and gains, the clamps and the
 motor all work in actuator units, as in MuJoCo.  For example, with
-``gear=3``, a joint at 0.1 rad is an actuator at 0.3; a PD drive with
+``gear=3``, a joint at 0.1 rad is an actuator at 0.3; a PD control with
 ``kp=10`` and target 0.6 computes ``10 · (0.6 - 0.3) = 3`` at rest and the joint
 receives 9 N·m; a ``ClampingMaxEffort`` limit of 2 N·m allows 6 N·m at the
 joint.  With the default :class:`TransmissionDirect`, actuator units are joint
 units.
 
-The drive reads the actuator position and velocity, measured by the sensor if
+The control reads the actuator position and velocity, measured by the sensor if
 the actuator has one.  The clamps read the same position, and the clamps and
 the motor read the actuator velocity of the simulated joints, unchanged by
 the sensor, e.g. the motor velocity for back-EMF.  With a transmission
@@ -154,14 +154,14 @@ copies world by world: with ``K`` actuators per copy, actuator ``k`` of world
 ``control.actuator_target_pos.reshape((world_count, K))`` holds one row per
 world.  With the
 default :class:`TransmissionDirect`, the actuator reads ``joint_target_q``,
-``joint_target_qd`` and ``joint_act`` at the joint it drives.  Drives with custom inputs
+``joint_target_qd`` and ``joint_act`` at the joint it drives.  Controls with custom inputs
 require :class:`TransmissionDirect` and no sensor.
 
 Typical transmissions:
 
-* Gearbox or belt: one joint with a gear ratio; the drive works with the
+* Gearbox or belt: one joint with a gear ratio; the control works with the
   motor angle.
-* Gripper: ``gear=[0.5, 0.5]`` over both fingers; the drive works with the
+* Gripper: ``gear=[0.5, 0.5]`` over both fingers; the control works with the
   mean finger position ``0.5 qL + 0.5 qR``, half the opening, e.g. a target
   of 0.02, and each finger receives half the effort.
 * Differential (e.g. a differential wrist, where two motors drive pitch and
@@ -172,17 +172,17 @@ Backlash is not a transmission: the actuator drives the actuated joint, and
 a :class:`ActuatorSensorEncoder` adds the passive backlash joint to the
 measured position and velocity, ``q_actuated + q_backlash`` and
 ``q̇_actuated + q̇_backlash``.  The sensor runs before the transmission, so
-with a gear the drive reads ``gear · (q_actuated + q_backlash)``, in actuator
+with a gear the control reads ``gear · (q_actuated + q_backlash)``, in actuator
 units.  The motor still reads ``gear · q̇_actuated``.
 
 The per-step pipeline is:
 
 .. code-block:: text
 
-   Sensor (optional) → Transmission state → Command interface (optional) → Supply voltage → Drive → Clamping (optional) → Motor (optional) → Transmission effort → State updates
+   Sensor (optional) → Transmission state → Command interface (optional) → Supply voltage → Control → Clamping (optional) → Motor (optional) → Transmission effort → State updates
 
-Drives, clamping objects, command interfaces, sensors and transmissions are
-pluggable: implement the :class:`DriveBase`, :class:`ClampingBase`,
+Controls, clamping objects, command interfaces, sensors and transmissions are
+pluggable: implement the :class:`ActuatorControlBase`, :class:`ClampingBase`,
 :class:`CommandInterfaceBase`, :class:`ActuatorSensorBase` or
 :class:`TransmissionBase` class to add new models.
 
@@ -195,6 +195,21 @@ pluggable: implement the :class:`DriveBase`, :class:`ClampingBase`,
    and ``ComponentKind.DELAY`` are deprecated.  Pass the delay as
    ``command_interface`` and read its state from
    :attr:`Actuator.State.command_interface_state`.
+
+.. deprecated:: 1.9
+
+   The drive classes are renamed: ``DriveBase``, ``DrivePD``, ``DrivePID``,
+   ``DriveNeuralMLP``, ``DriveNeuralLSTM`` and ``DriveNeuralGRU`` are now
+   :class:`ActuatorControlBase`, :class:`ActuatorControlPD`,
+   :class:`ActuatorControlPID`, :class:`ActuatorControlNeuralMLP`,
+   :class:`ActuatorControlNeuralLSTM` and :class:`ActuatorControlNeuralGRU`.
+   The ``drive`` argument and attribute of :class:`Actuator`,
+   ``Actuator.State.drive_state``, the ``drive_class`` argument of
+   :meth:`~newton.ModelBuilder.add_actuator`, ``ActuatorParsed.drive_class``,
+   ``ActuatorParsed.drive_kwargs`` and ``ComponentKind.DRIVE`` are deprecated
+   in favor of ``control``, :attr:`Actuator.State.control_state`,
+   ``control_class``, :attr:`ActuatorParsed.control_class`,
+   :attr:`ActuatorParsed.control_kwargs` and ``ComponentKind.CONTROL``.
 
 .. note::
 
@@ -215,7 +230,7 @@ when the model is finalized:
    import warp as wp
    import newton
    from newton.actuators import (
-       Actuator, ClampingMaxEffort, DrivePD, CommandInterfaceDelay,
+       Actuator, ClampingMaxEffort, ActuatorControlPD, CommandInterfaceDelay,
    )
 
    builder = newton.ModelBuilder()
@@ -227,7 +242,7 @@ when the model is finalized:
 .. testcode:: actuator-usage
 
    builder.add_actuator(
-       DrivePD,
+       ActuatorControlPD,
        index=dof_index,
        kp=100.0,
        kd=10.0,
@@ -294,7 +309,7 @@ components directly:
 
    actuator = Actuator(
        indices,
-       drive=DrivePD(kp=kp, kd=kd),
+       control=ActuatorControlPD(kp=kp, kd=kd),
        clamping=[ClampingMaxEffort(max_effort=max_e)],
        control_target_pos_attr="joint_target_q",
        control_target_vel_attr="joint_target_qd",
@@ -318,7 +333,7 @@ simulator or test harness:
 
    actuator = Actuator(
        indices,
-       drive=DrivePD(kp=kp, kd=kd),
+       control=ActuatorControlPD(kp=kp, kd=kd),
        clamping=[ClampingMaxEffort(max_effort=max_e)],
        state_pos_attr="q",
        state_vel_attr="qd",
@@ -347,10 +362,10 @@ simulator or test harness:
 Stateful Actuators
 ------------------
 
-An actuator whose drive or command interface keeps internal state requires
-explicit double-buffered state management.  Stateful drives are, e.g.,
-:class:`DrivePID` with an integral accumulator, :class:`DriveNeuralGRU` with
-hidden state, and :class:`DriveNeuralLSTM` with hidden/cell state; a stateful
+An actuator whose control or command interface keeps internal state requires
+explicit double-buffered state management.  Stateful controls are, e.g.,
+:class:`ActuatorControlPID` with an integral accumulator, :class:`ActuatorControlNeuralGRU` with
+hidden state, and :class:`ActuatorControlNeuralLSTM` with hidden/cell state; a stateful
 command interface is, e.g., :class:`CommandInterfaceDelay`.  Create two state
 objects with :meth:`Actuator.state` and swap them after each step:
 
@@ -414,29 +429,29 @@ This avoids the boundary copy and keeps at most two graphs.
        graph, (state_0, state_1) = graphs[key]
        wp.capture_launch(graph)
 
-Stateless actuators (e.g. a plain PD drive without delay) do not require
+Stateless actuators (e.g. a plain PD control without delay) do not require
 state objects — simply omit them:
 
 .. testcode:: actuator-usage
 
-   # Build a stateless actuator (no delay, stateless drive)
+   # Build a stateless actuator (no delay, stateless control)
    b2 = newton.ModelBuilder()
    lk = b2.add_link()
    jt = b2.add_joint_revolute(parent=-1, child=lk, axis=newton.Axis.Z)
    b2.add_articulation([jt])
-   b2.add_actuator(DrivePD, index=b2.joint_qd_start[jt], kp=50.0)
+   b2.add_actuator(ActuatorControlPD, index=b2.joint_qd_start[jt], kp=50.0)
    m2 = b2.finalize()
 
    m2.actuators[0].step(m2.state(), m2.control())
 
-.. _custom-drive-inputs:
+.. _custom-control-inputs:
 
-Custom Drive Inputs
+Custom Control Inputs
 -------------------
 
-A drive can read extra arrays from ``sim_control`` beyond the positions,
+A control can read extra arrays from ``sim_control`` beyond the positions,
 velocities and targets the actuator already reads, e.g. an estimated load.  It lists
-the array names in :attr:`DriveBase.custom_inputs`; each array has one entry
+the array names in :attr:`ActuatorControlBase.custom_inputs`; each array has one entry
 per DOF.
 
 For actuators created by :class:`~newton.ModelBuilder`, the declared arrays are
@@ -459,7 +474,7 @@ all declared custom inputs, ready to be filled with the engine's arrays.
 
 See :ref:`custom_attributes` for custom attributes in general.
 
-In the loop below the drive declares one array named ``extra_input``:
+In the loop below the control declares one array named ``extra_input``:
 
 .. code-block:: python
 
@@ -485,27 +500,27 @@ In the loop below the drive declares one array named ``extra_input``:
 Neural-Network Checkpoints
 --------------------------
 
-Neural-network drives load `ONNX <https://onnx.ai/>`__ (``.onnx``)
+Neural-network controls load `ONNX <https://onnx.ai/>`__ (``.onnx``)
 checkpoints, which Warp-NN runs with its own Warp kernels.
-:class:`DriveNeuralMLP` and :class:`DriveNeuralLSTM` also load Torch
+:class:`ActuatorControlNeuralMLP` and :class:`ActuatorControlNeuralLSTM` also load Torch
 checkpoints, which are deprecated (see :ref:`torch-checkpoints`).
-:class:`DriveNeuralGRU` loads ONNX only.
+:class:`ActuatorControlNeuralGRU` loads ONNX only.
 
 ONNX checkpoints
 ^^^^^^^^^^^^^^^^
 
 An ONNX checkpoint stores the Newton metadata as one JSON string in the
 ``metadata`` property of the ONNX model. Set ``model_type`` to ``"mlp"``,
-``"lstm"``, or ``"gru"`` so that USD import can choose the drive. The drives
+``"lstm"``, or ``"gru"`` so that USD import can choose the control. The controls
 read these keys:
 
-* :class:`DriveNeuralMLP`: optional ``input_order``, ``input_idx``,
+* :class:`ActuatorControlNeuralMLP`: optional ``input_order``, ``input_idx``,
   ``pos_scale``, ``vel_scale``, and ``effort_scale``. Missing keys fall back to
   their defaults without an error.
-* :class:`DriveNeuralLSTM`: ``num_layers``, ``hidden_size``, and the graph
+* :class:`ActuatorControlNeuralLSTM`: ``num_layers``, ``hidden_size``, and the graph
   input and output names ``input_name``, ``hidden_in_name``, ``cell_in_name``,
   ``output_name``, ``hidden_out_name``, and ``cell_out_name``.
-* :class:`DriveNeuralGRU`: ``input_columns``, ``normalization``, and
+* :class:`ActuatorControlNeuralGRU`: ``input_columns``, ``normalization``, and
   ``sample_dt_s``, plus an optional ``custom_inputs`` that marks one column of
   ``input_columns`` as an array the application supplies each step.
 
@@ -637,7 +652,7 @@ or ``.pth``) by default, because :meth:`~newton.ModelBuilder.finalize` would
 load them with ``torch.export.load``, which can execute code from an untrusted
 checkpoint. For a trusted USD asset and checkpoint, pass
 ``allow_unsafe_torch_checkpoints=True`` to :meth:`newton.ModelBuilder.add_usd`.
-Constructing a neural drive from a checkpoint path in code is the caller's
+Constructing a neural control from a checkpoint path in code is the caller's
 own trust decision.
 
 .. _effort-modes:
@@ -678,7 +693,7 @@ is refreshed once per step at the current pose:
 
 By default the predicted state accounts only for the actuator's own impulse.
 Gravity, Coriolis forces and every other force the step applies are absent
-from it. The drive still pushes back once those forces have moved the joint,
+from it. The control still pushes back once those forces have moved the joint,
 but it cannot anticipate them. For a single joint under a constant load ``g``
 with ``kd = kp dt``, this leaves a steady error of ``g / kp + 2 dt^2 A g``: the
 first part shrinks as the gain grows, the second part does not. Pass the forces
@@ -792,29 +807,29 @@ response update can be captured in one CUDA graph.
 explicit mode. :class:`~newton.actuators.Actuator.ImplicitOptions` sets the
 solve's iteration count, line-search length and convergence tolerances.
 
-The following built-in drives support the implicit mode:
-:class:`~newton.actuators.DrivePD`,
-:class:`~newton.actuators.DrivePID`,
-:class:`~newton.actuators.DriveNeuralMLP`,
-:class:`~newton.actuators.DriveNeuralLSTM` and
-:class:`~newton.actuators.DriveNeuralGRU`.
+The following built-in controls support the implicit mode:
+:class:`~newton.actuators.ActuatorControlPD`,
+:class:`~newton.actuators.ActuatorControlPID`,
+:class:`~newton.actuators.ActuatorControlNeuralMLP`,
+:class:`~newton.actuators.ActuatorControlNeuralLSTM` and
+:class:`~newton.actuators.ActuatorControlNeuralGRU`.
 
-The neural drives enter the solve as a per-step linearization of the
+The neural controls enter the solve as a per-step linearization of the
 network, whose slopes come from a Warp autodiff pass over the loaded network.
 
 Limitations of the implicit mode.  In the cases marked *error*,
 :meth:`~newton.actuators.Actuator.set_effort_mode_implicit` raises
 ``NotImplementedError`` instead of falling back silently:
 
-* **Other drives** (error):
-  they define no :attr:`~newton.actuators.DriveBase.evaluate_force` law for
+* **Other controls** (error):
+  they define no :attr:`~newton.actuators.ActuatorControlBase.evaluate_force` law for
   the solve.
 * **Motors** (error): the solve does not model the motor stage, e.g.
   :class:`~newton.actuators.MotorDC`.
 * **Torch neural checkpoints** (error): the linearization needs Warp autodiff
   over the network, which only the ONNX backend provides (see
   :ref:`neural-network-checkpoints`).
-  :class:`~newton.actuators.DriveNeuralMLP` also needs a single-step input
+  :class:`~newton.actuators.ActuatorControlNeuralMLP` also needs a single-step input
   history (``input_idx == [0]``).
 * **Differentiable actuators** (error): an actuator built with
   ``requires_grad=True`` cannot be solved implicitly, because the solve has no
@@ -825,16 +840,16 @@ Limitations of the implicit mode.  In the cases marked *error*,
   does not model the gear.
 * **Effort on other DOFs** (error): ``effort_indices`` that differ from
   ``indices``; the solve predicts the velocity of the DOF the effort acts on.
-* **Custom inputs without** :meth:`~newton.actuators.DriveBase.prepare_implicit`
-  (error): a drive that declares
-  :attr:`~newton.actuators.DriveBase.custom_inputs` must pass them to the
+* **Custom inputs without** :meth:`~newton.actuators.ActuatorControlBase.prepare_implicit`
+  (error): a control that declares
+  :attr:`~newton.actuators.ActuatorControlBase.custom_inputs` must pass them to the
   solve, or the solve would ignore them.
 * **Sensors** (warning): an actuator with a sensor is accepted with a
   :class:`~newton.NewtonWarning`, because the result is only approximate: the
-  drive reads the measured position and velocity, while the solve predicts
+  control reads the measured position and velocity, while the solve predicts
   the end-of-step state from the response of the actuated joint alone.
   Unlike in explicit mode, the clamps also read the measured velocity.  With
-  :class:`~newton.actuators.ActuatorSensorEncoder`, the drive reads the encoder
+  :class:`~newton.actuators.ActuatorSensorEncoder`, the control reads the encoder
   behind the output joint.  While the output joint is not at its limit, the
   motor's effort does not reach the link, yet the solve assumes it does, so it
   applies less effort than needed to bring the output joint to its limit.
@@ -844,7 +859,7 @@ Differentiability and Graph Capture
 
 Whether an actuator supports differentiability and CUDA graph capture depends on
 its components.  All built-in sensors, command interfaces, clamps, motors,
-transmissions and drives are graphable, except neural-network drives with a Torch checkpoint, due to
+transmissions and controls are graphable, except neural-network controls with a Torch checkpoint, due to
 framework interop overhead; with an ONNX checkpoint they are graphable.
 Implicit mode is not differentiable.  :meth:`Actuator.is_graphable` returns
 ``True`` when all components can be captured in a CUDA graph.
@@ -856,7 +871,7 @@ with ``requires_grad=True`` and, as the differentiable-simulation examples do
 for ``State``, give each step its own ``Control`` and actuator state instead of
 swapping two.  Actuators write ``joint_f`` into ``Control`` on every step, so
 reusing one would overwrite values that earlier steps need in the backward
-pass.  Neural-network drives support one step per tape.
+pass.  Neural-network controls support one step per tape.
 
 .. code-block:: python
 
@@ -879,7 +894,7 @@ a CUDA graph needs Warp's memory pool; :meth:`Actuator.is_graphable` returns
 :meth:`Actuator.is_graphable` describes the components, not the captured region.
 A stateful actuator also needs the region's state exchange to be graph-safe.  See
 :ref:`stateful-actuators` for the two patterns that keep an odd-length region
-correct. Torch-backed neural drives are not graphable and cannot be used in a
+correct. Torch-backed neural controls are not graphable and cannot be used in a
 captured region.
 
 Available Components
@@ -897,20 +912,20 @@ Command interfaces
 
 * :class:`CommandInterfaceDelay` — circular-buffer delay for control targets (stateful).
 
-Drives
+Controls
 ^^^^^^
 
-* :class:`DrivePD` — proportional-derivative control law (stateless).
-* :class:`DrivePID` — proportional-integral-derivative control law
+* :class:`ActuatorControlPD` — proportional-derivative control law (stateless).
+* :class:`ActuatorControlPID` — proportional-integral-derivative control law
   (stateful: integral accumulator with anti-windup clamp).
-* :class:`DriveNeuralGRU` — GRU neural-network drive
+* :class:`ActuatorControlNeuralGRU` — GRU neural-network control
   (stateful: hidden state; explicit Warp-NN inference).
-* :class:`DriveNeuralMLP` — MLP neural-network drive
+* :class:`ActuatorControlNeuralMLP` — MLP neural-network control
   (stateful: position/velocity history buffers).
-* :class:`DriveNeuralLSTM` — LSTM neural-network drive
+* :class:`ActuatorControlNeuralLSTM` — LSTM neural-network control
   (stateful: hidden/cell state).
 
-See the API documentation for each drive's control-law equations.
+See the API documentation of each control for its control-law equations.
 
 Clamping
 ^^^^^^^^
@@ -925,7 +940,7 @@ Clamping
   not guaranteed to remain within the limit.
 
 Multiple clamping objects can be stacked on a single actuator; each must match
-its drive's output space.
+its control's output space.
 
 ``ClampingCurrentDuty.voltage_source`` selects ``VoltageSource.INPUT`` (the
 supplied voltage, by default) or ``NOMINAL`` (requiring ``nominal_voltage``).
@@ -941,7 +956,7 @@ Transmissions
   joint, without scaling.
 * :class:`TransmissionFixed` — constant gear ratio and efficiency per joint,
   e.g.
-  ``add_actuator(DrivePD, index=[left, right], transmission=(TransmissionFixed, {"gear": [0.5, 0.5]}))``
+  ``add_actuator(ActuatorControlPD, index=[left, right], transmission=(TransmissionFixed, {"gear": [0.5, 0.5]}))``
   for a gripper, or ``{"gear": 3.0, "efficiency": 0.8}`` for a gearbox that
   loses 20 % of the power.  The efficiency is constant and does not depend
   on the direction of the power flow: when the joint back-drives the
@@ -958,7 +973,7 @@ Motors
 
 A voltage-controlled servo identified with BAM maps onto these components:
 
-* :class:`DrivePD` with ``output_space=DriveOutputSpace.DUTY``, ``kp`` set to
+* :class:`ActuatorControlPD` with ``output_space=OutputSpace.DUTY``, ``kp`` set to
   the firmware gain times the error gain of the servo, and ``kd = 0``;
 * :class:`ClampingCurrentDuty` with the firmware ``max_current`` and
   ``max_duty`` of the servo;
@@ -1089,8 +1104,8 @@ DC source:
    import newton
    from newton.actuators import (
        ClampingCurrentDuty,
-       DriveOutputSpace,
-       DrivePD,
+       OutputSpace,
+       ActuatorControlPD,
        MotorDC,
        PowerSupplyBattery,
        PowerSupplyDCSource,
@@ -1104,8 +1119,8 @@ DC source:
        joint = builder.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z, label=name)
        builder.add_articulation([joint])
        actuator = builder.add_actuator(
-           DrivePD,
-           output_space=DriveOutputSpace.DUTY,
+           ActuatorControlPD,
+           output_space=OutputSpace.DUTY,
            index=builder.joint_qd_start[joint],
            kp=0.5,
            clamping=[(ClampingCurrentDuty, {"max_current": 2.0})],
@@ -1172,7 +1187,7 @@ Each applied API schema becomes one component:
    * - USD
      - Newton
    * - ``NewtonPDControlAPI``, ``NewtonPIDControlAPI``, ``NewtonNeuralControlAPI``
-     - :class:`DrivePD`, :class:`DrivePID`, a neural drive
+     - :class:`ActuatorControlPD`, :class:`ActuatorControlPID`, a neural control
    * - ``NewtonMaxEffortClampingAPI``, ``NewtonDCMotorClampingAPI``,
        ``NewtonPositionBasedClampingAPI``
      - :class:`ClampingMaxEffort`, :class:`ClampingDCMotor`,
@@ -1180,7 +1195,7 @@ Each applied API schema becomes one component:
    * - ``NewtonActuatorDelayAPI``
      - :class:`CommandInterfaceDelay`
 
-Motors, power supplies, duty drives and clamps, and encoders have no USD schema
+Motors, power supplies, duty controls and clamps, and encoders have no USD schema
 yet; add them with :meth:`~newton.ModelBuilder.add_actuator` and
 :meth:`~newton.ModelBuilder.add_power_supply`.
 
@@ -1190,14 +1205,14 @@ with :func:`register_actuator_component`.
 
 Consumers that validate or author actuator USD can query :func:`get_actuator_schemas`
 instead of maintaining a separate schema list. The result includes external registrations;
-filter by :class:`ComponentKind` to distinguish drive schemas from other components:
+filter by :class:`ComponentKind` to distinguish control schemas from other components:
 
 .. code-block:: python
 
    from newton.actuators import ComponentKind, get_actuator_schemas
 
    known_schemas = get_actuator_schemas()
-   drive_schemas = get_actuator_schemas(kind=ComponentKind.DRIVE)
+   control_schemas = get_actuator_schemas(kind=ComponentKind.CONTROL)
 
 Each call returns a sorted tuple snapshot. Unfiltered results also include the base API
 schemas recognized by the parser; filtered results contain registered components only.
@@ -1206,24 +1221,24 @@ Customization
 -------------
 
 Any actuator can be assembled from the existing building blocks — mix and
-match drives, clamping stages, command interfaces, motors, sensors and
+match controls, clamping stages, command interfaces, motors, sensors and
 transmissions to fit a specific use case.  When the built-in components are
-not sufficient, implement new ones by subclassing :class:`DriveBase`,
+not sufficient, implement new ones by subclassing :class:`ActuatorControlBase`,
 :class:`ClampingBase`, :class:`CommandInterfaceBase`, :class:`ActuatorSensorBase` or
 :class:`TransmissionBase`.
 
-For example, a custom drive needs to implement
-:meth:`~DriveBase.compute`, :meth:`~DriveBase.resolve_arguments`,
-:meth:`~DriveBase.is_stateful`, and :meth:`~DriveBase.is_graphable`:
+For example, a custom control needs to implement
+:meth:`~ActuatorControlBase.compute`, :meth:`~ActuatorControlBase.resolve_arguments`,
+:meth:`~ActuatorControlBase.is_stateful`, and :meth:`~ActuatorControlBase.is_graphable`:
 
 .. code-block:: python
    :caption: Skeleton — the ``compute`` body is omitted; see existing
-             drives for complete examples.
+             controls for complete examples.
 
    import warp as wp
-   from newton.actuators import DriveBase
+   from newton.actuators import ActuatorControlBase
 
-   class MyDrive(DriveBase):
+   class MyControl(ActuatorControlBase):
        @classmethod
        def resolve_arguments(cls, args):
            return {"gain": args.get("gain", 1.0)}
@@ -1248,35 +1263,35 @@ For example, a custom drive needs to implement
 :meth:`~newton.ModelBuilder.add_actuator` or USD schemas) to constructor
 parameters, filling in defaults where needed.
 
-A stateful custom drive also defines a dataclass subclass of
-:class:`DriveBase.State` and implements :meth:`~DriveBase.State.reset`. The
+A stateful custom control also defines a dataclass subclass of
+:class:`ActuatorControlBase.State` and implements :meth:`~ActuatorControlBase.State.reset`. The
 default :meth:`Actuator.State.assign` behavior copies direct Warp array and
 Torch tensor fields without replacing their storage. States with other field
 types or nested storage implement ``assign()`` to define that copy.
 
-A drive that needs additional per-step arrays declares them through
-:attr:`DriveBase.custom_inputs`. They arrive in the ``custom_inputs`` argument
-to :meth:`~DriveBase.compute` after being read from ``sim_control``; see
-:ref:`custom-drive-inputs`.
+A control that needs additional per-step arrays declares them through
+:attr:`ActuatorControlBase.custom_inputs`. They arrive in the ``custom_inputs`` argument
+to :meth:`~ActuatorControlBase.compute` after being read from ``sim_control``; see
+:ref:`custom-control-inputs`.
 
-A custom drive works in the explicit mode with the methods above. To also
+A custom control works in the explicit mode with the methods above. To also
 support the implicit mode it provides three more things, because the solve
 evaluates the control law inside its own kernel rather than calling
-:meth:`~DriveBase.compute`:
+:meth:`~ActuatorControlBase.compute`:
 
-* :attr:`~DriveBase.evaluate_force` — a ``@wp.func`` holding the control law.
+* :attr:`~ActuatorControlBase.evaluate_force` — a ``@wp.func`` holding the control law.
   The solve calls it at the predicted state, so it must read every parameter it
-  needs from one packed row rather than from the drive's own arrays.
-* :meth:`~DriveBase.bind_params` — packs those parameters into an
-  ``(num_actuators, P)`` array and re-points the drive's public arrays at
+  needs from one packed row rather than from the control's own arrays.
+* :meth:`~ActuatorControlBase.bind_params` — packs those parameters into an
+  ``(num_actuators, P)`` array and re-points the control's public arrays at
   its columns, so later writes stay visible to the solve.
-* :meth:`~DriveBase.prepare_implicit` — optional, called once per step before
+* :meth:`~ActuatorControlBase.prepare_implicit` — optional, called once per step before
   the solve. Use it for parameters that depend on the current state, such as a
-  PID integral term or a network linearization. Drives with fixed
+  PID integral term or a network linearization. Controls with fixed
   parameters do not override it.
 
 .. code-block:: python
-   :caption: Adding implicit support to ``MyDrive``.
+   :caption: Adding implicit support to ``MyControl``.
 
    @wp.func
    def _my_force(q: wp.float64, qd: wp.float64, target_q: wp.float64,
@@ -1284,7 +1299,7 @@ evaluates the control law inside its own kernel rather than calling
                  params: wp.array2d[float], i: wp.int32) -> wp.float64:
        return wp.float64(params[i, 0]) * (target_q - q)
 
-   class MyDrive(DriveBase):
+   class MyControl(ActuatorControlBase):
        evaluate_force = _my_force
 
        def bind_params(self):
@@ -1293,17 +1308,17 @@ evaluates the control law inside its own kernel rather than calling
            self.gain = pack[:, 0]   # writes to self.gain now reach the solve
            return pack
 
-Returning ``None`` from :meth:`~DriveBase.bind_params` declares that this
+Returning ``None`` from :meth:`~ActuatorControlBase.bind_params` declares that this
 configuration cannot be solved implicitly.
 :meth:`~newton.actuators.Actuator.set_effort_mode_implicit` then raises
 ``NotImplementedError`` rather than falling back silently, as it does for a
 Torch-backed neural checkpoint. Leaving
-:attr:`~DriveBase.evaluate_force` as ``None`` raises the same error.
+:attr:`~ActuatorControlBase.evaluate_force` as ``None`` raises the same error.
 
 Similarly, a custom clamping stage subclasses :class:`ClampingBase` and
 implements :meth:`~ClampingBase.modify_forces` (which reads effort from a source
 buffer and writes bounded effort to a destination buffer). A duty clamp uses
-the same base and declares ``input_space = DriveOutputSpace.DUTY``; its
+the same base and declares ``input_space = OutputSpace.DUTY``; its
 :meth:`~ClampingBase.modify_forces` also receives the supply voltage.
 
 See Also

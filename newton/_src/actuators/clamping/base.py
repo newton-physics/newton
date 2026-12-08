@@ -7,19 +7,19 @@ from typing import Any, ClassVar
 
 import warp as wp
 
-from ..space import DriveOutputSpace
+from ..space import OutputSpace
 
 
 class ClampingBase:
     """Base class for actuator output effort clamping.
 
-    Clamping stages are stacked on top of a drive to constrain
+    Clamping stages are stacked on top of a control to constrain
     actuator output effort — symmetric limits, velocity-dependent
     saturation, position-dependent curves, etc.  They read from a
     source effort buffer and write bounded values to a destination buffer.
     Each clamp declares its input space. DUTY clamps run before an explicit
     motor model; EFFORT clamps model limits without a motor. An actuator
-    rejects clamps whose space differs from the drive output.
+    rejects clamps whose space differs from the control output.
 
     **Validation contract:**  :meth:`resolve_arguments` validates scalar
     parameter values before they are batched into Warp arrays.
@@ -28,7 +28,7 @@ class ClampingBase:
     copy on every construction.
     """
 
-    input_space: DriveOutputSpace = DriveOutputSpace.EFFORT
+    input_space: OutputSpace = OutputSpace.EFFORT
     """Space accepted by this clamp. Physical effort clamps keep the default."""
 
     SHARED_PARAMS: ClassVar[set[str]] = set()
@@ -98,7 +98,7 @@ class ClampingBase:
 
         When src and dst are the same array, this is an in-place update.
         The Actuator uses different arrays for the first clamping
-        (to preserve the raw drive output) and the same array
+        (to preserve the raw control output) and the same array
         for subsequent clampings.
 
         Args:

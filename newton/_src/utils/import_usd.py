@@ -3218,15 +3218,15 @@ def parse_usd(
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
-        drive_kwargs = {name: value for name, value in parsed.drive_kwargs.items() if name not in add_actuator_params}
+        control_kwargs = {name: value for name, value in parsed.control_kwargs.items() if name not in add_actuator_params}
         builder.add_actuator(
-            parsed.drive_class,
+            parsed.control_class,
             index=dof_index,
             clamping=clamping_specs if clamping_specs else None,
             pos_index=pos_index,
             command_interface=command_interface_spec,
             sensor=sensor_spec,
-            **drive_kwargs,
+            **control_kwargs,
         )
         actuator_count += 1
     if verbose and actuator_count > 0:

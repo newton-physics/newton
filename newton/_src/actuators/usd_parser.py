@@ -22,74 +22,159 @@ from .clamping import (
 )
 from .command_interfaces import CommandInterfaceBase
 from .command_interfaces.command_interface_delay import CommandInterfaceDelay
-from .drives import (
-    DriveBase,
-    DriveNeuralGRU,
-    DriveNeuralLSTM,
-    DriveNeuralMLP,
-    DrivePD,
-    DrivePID,
+from .controls import (
+    ActuatorControlBase,
+    ActuatorControlNeuralGRU,
+    ActuatorControlNeuralLSTM,
+    ActuatorControlNeuralMLP,
+    ActuatorControlPD,
+    ActuatorControlPID,
 )
 from .sensors import ActuatorSensorBase
 from .utils import _ALLOW_UNSAFE_TORCH_CHECKPOINTS_DEPRECATION_MSG, _looks_like_torch_checkpoint, load_metadata
 
-_COMPONENT_KIND_DELAY_DEPRECATION_MSG = (
-    "ComponentKind.DELAY is deprecated in Newton 1.9; use ComponentKind.COMMAND_INTERFACE instead."
+_COMPONENT_KIND_DEPRECATED_MEMBERS = {
+    "DELAY": "COMMAND_INTERFACE",
+    "DRIVE": "CONTROL",
+}
+_COMPONENT_KIND_DEPRECATED_VALUES = {
+    "delay": "COMMAND_INTERFACE",
+    "drive": "CONTROL",
+}
+_DRIVE_CLASS_DEPRECATION_MSG = (
+    "ActuatorParsed.drive_class is deprecated in Newton 1.9; use ActuatorParsed.control_class instead."
+)
+_DRIVE_KWARGS_DEPRECATION_MSG = (
+    "ActuatorParsed.drive_kwargs is deprecated in Newton 1.9; use ActuatorParsed.control_kwargs instead."
 )
 
 
+def _warn_component_kind_deprecated(name: str, replacement: str) -> None:
+    warnings.warn(
+        f"ComponentKind.{name} is deprecated in Newton 1.9; use ComponentKind.{replacement} instead.",
+        NewtonDeprecationWarning,
+        stacklevel=3,
+    )
+
+
 class _ComponentKindMeta(enum.EnumMeta):
-    """Provide warning-producing compatibility member for ``DELAY``."""
+    """Provide warning-producing compatibility members for ``DELAY`` and ``DRIVE``."""
 
     def __getattr__(cls, name: str):
-        if name == "DELAY":
-            warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.COMMAND_INTERFACE
+        replacement = _COMPONENT_KIND_DEPRECATED_MEMBERS.get(name)
+        if replacement is not None:
+            _warn_component_kind_deprecated(name, replacement)
+            return cls[replacement]
         return super().__getattr__(name)
 
     def __getitem__(cls, name: str):
-        if name == "DELAY":
-            warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.COMMAND_INTERFACE
+        replacement = _COMPONENT_KIND_DEPRECATED_MEMBERS.get(name)
+        if replacement is not None:
+            _warn_component_kind_deprecated(name, replacement)
+            return super().__getitem__(replacement)
         return super().__getitem__(name)
 
 
 class ComponentKind(enum.Enum, metaclass=_ComponentKindMeta):
     """Classification of actuator component schemas."""
 
-    DRIVE = "drive"
+    CONTROL = "control"
     CLAMPING = "clamping"
     COMMAND_INTERFACE = "command_interface"
     SENSOR = "sensor"
 
     @classmethod
     def _missing_(cls, value: object):
-        if value == "delay":
-            warnings.warn(_COMPONENT_KIND_DELAY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-            return cls.COMMAND_INTERFACE
+        replacement = _COMPONENT_KIND_DEPRECATED_VALUES.get(value) if isinstance(value, str) else None
+        if replacement is not None:
+            _warn_component_kind_deprecated(value.upper(), replacement)
+            return cls[replacement]
         return None
 
 
-@dataclass
+@dataclass(init=False)
 class ActuatorParsed:
     """Result of parsing a USD actuator prim.
 
     Each detected API schema produces a (class, kwargs) entry.
-    The drive is separated out; everything else goes into
+    The control is separated out; everything else goes into
     component_specs (sensor, command interface, clamping, etc.).
     """
 
-    drive_class: type[DriveBase]
-    drive_kwargs: dict[str, Any] = field(default_factory=dict)
+    control_class: type[ActuatorControlBase]
+    control_kwargs: dict[str, Any] = field(default_factory=dict)
     component_specs: list[tuple[type[ClampingBase | ActuatorSensorBase | CommandInterfaceBase], dict[str, Any]]] = (
         field(default_factory=list)
     )
     target_path: str = ""
     """Joint target path (USD prim path of the driven joint)."""
 
-    def __post_init__(self) -> None:
-        if self.component_specs is None:
-            self.component_specs = []
+    def __init__(
+        self,
+        control_class: type[ActuatorControlBase] | None = None,
+        control_kwargs: dict[str, Any] | None = None,
+        component_specs: list[tuple[type, dict[str, Any]]] | None = None,
+        target_path: str = "",
+        *,
+        drive_class: type[ActuatorControlBase] | None = None,
+        drive_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        """Initialize a parsed actuator specification.
+
+        Args:
+            control_class: Control class of the actuator.
+            control_kwargs: Keyword arguments for *control_class*.
+            component_specs: ``(class, kwargs)`` entries of the other components.
+            target_path: Joint target path (USD prim path of the driven joint).
+            drive_class: Deprecated in Newton 1.9; use *control_class*.
+            drive_kwargs: Deprecated in Newton 1.9; use *control_kwargs*.
+        """
+        if drive_class is not None:
+            if control_class is not None:
+                raise TypeError("Specify only one of 'control_class' and deprecated 'drive_class'.")
+            warnings.warn(_DRIVE_CLASS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            control_class = drive_class
+        if drive_kwargs is not None:
+            if control_kwargs is not None:
+                raise TypeError("Specify only one of 'control_kwargs' and deprecated 'drive_kwargs'.")
+            warnings.warn(_DRIVE_KWARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            control_kwargs = drive_kwargs
+        if control_class is None:
+            raise TypeError("ActuatorParsed() missing required argument: 'control_class'")
+        self.control_class = control_class
+        self.control_kwargs = control_kwargs if control_kwargs is not None else {}
+        self.component_specs = component_specs if component_specs is not None else []
+        self.target_path = target_path
+
+    @property
+    def drive_class(self) -> type[ActuatorControlBase]:
+        """Deprecated alias for :attr:`control_class`.
+
+        .. deprecated:: 1.9
+            Use :attr:`control_class` instead.
+        """
+        warnings.warn(_DRIVE_CLASS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        return self.control_class
+
+    @drive_class.setter
+    def drive_class(self, value: type[ActuatorControlBase]) -> None:
+        warnings.warn(_DRIVE_CLASS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        self.control_class = value
+
+    @property
+    def drive_kwargs(self) -> dict[str, Any]:
+        """Deprecated alias for :attr:`control_kwargs`.
+
+        .. deprecated:: 1.9
+            Use :attr:`control_kwargs` instead.
+        """
+        warnings.warn(_DRIVE_KWARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        return self.control_kwargs
+
+    @drive_kwargs.setter
+    def drive_kwargs(self, value: dict[str, Any]) -> None:
+        warnings.warn(_DRIVE_KWARGS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        self.control_kwargs = value
 
 
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])([A-Z])")
@@ -142,26 +227,26 @@ class _SchemaEntry:
 
     component_class: type | Callable[[dict[str, Any]], type]
     """Concrete class, or a callable that receives the parsed kwargs and
-    returns the concrete class (e.g. for neural drives that pick
+    returns the concrete class (e.g. for neural controls that pick
     MLP, LSTM, or GRU at parse time).  The callable may also validate kwargs
     and raise :class:`ValueError`.
     """
     kind: ComponentKind
 
 
-_NEURAL_DRIVE_TYPES: dict[str, type[DriveBase]] = {
-    "gru": DriveNeuralGRU,
-    "mlp": DriveNeuralMLP,
-    "lstm": DriveNeuralLSTM,
+_NEURAL_CONTROL_TYPES: dict[str, type[ActuatorControlBase]] = {
+    "gru": ActuatorControlNeuralGRU,
+    "mlp": ActuatorControlNeuralMLP,
+    "lstm": ActuatorControlNeuralLSTM,
 }
 
 
-def _resolve_neural_drive(kwargs: dict[str, Any]) -> type[DriveBase]:
-    """Validate neural-control kwargs and return the concrete drive class.
+def _resolve_neural_control(kwargs: dict[str, Any]) -> type[ActuatorControlBase]:
+    """Validate neural-control kwargs and return the concrete control class.
 
     Inspects the checkpoint's ``model_type`` metadata to choose between
-    :class:`DriveNeuralGRU`, :class:`DriveNeuralMLP`, or
-    :class:`DriveNeuralLSTM`.
+    :class:`ActuatorControlNeuralGRU`, :class:`ActuatorControlNeuralMLP`, or
+    :class:`ActuatorControlNeuralLSTM`.
 
     Raises:
         ValueError: If ``model_path`` is empty or the checkpoint's
@@ -177,13 +262,13 @@ def _resolve_neural_drive(kwargs: dict[str, Any]) -> type[DriveBase]:
     if model_type is None:
         raise ValueError(
             f"Checkpoint at '{model_path}' is missing 'model_type' in metadata; "
-            f"expected one of {sorted(_NEURAL_DRIVE_TYPES)}"
+            f"expected one of {sorted(_NEURAL_CONTROL_TYPES)}"
         )
-    resolved_cls = _NEURAL_DRIVE_TYPES.get(model_type)
+    resolved_cls = _NEURAL_CONTROL_TYPES.get(model_type)
     if resolved_cls is None:
         raise ValueError(
             f"Unsupported model_type '{model_type}' in checkpoint metadata "
-            f"at '{model_path}'; expected one of {sorted(_NEURAL_DRIVE_TYPES)}"
+            f"at '{model_path}'; expected one of {sorted(_NEURAL_CONTROL_TYPES)}"
         )
     return resolved_cls
 
@@ -213,9 +298,9 @@ class SchemaNames:
 
 
 _SCHEMA_REGISTRY: dict[str, _SchemaEntry] = {
-    SchemaNames.PD_CONTROL: _SchemaEntry(DrivePD, ComponentKind.DRIVE),
-    SchemaNames.PID_CONTROL: _SchemaEntry(DrivePID, ComponentKind.DRIVE),
-    SchemaNames.NEURAL_CONTROL: _SchemaEntry(_resolve_neural_drive, ComponentKind.DRIVE),
+    SchemaNames.PD_CONTROL: _SchemaEntry(ActuatorControlPD, ComponentKind.CONTROL),
+    SchemaNames.PID_CONTROL: _SchemaEntry(ActuatorControlPID, ComponentKind.CONTROL),
+    SchemaNames.NEURAL_CONTROL: _SchemaEntry(_resolve_neural_control, ComponentKind.CONTROL),
     SchemaNames.MAX_EFFORT_CLAMPING: _SchemaEntry(ClampingMaxEffort, ComponentKind.CLAMPING),
     SchemaNames.DC_MOTOR_CLAMPING: _SchemaEntry(ClampingDCMotor, ComponentKind.CLAMPING),
     SchemaNames.POSITION_BASED_CLAMPING: _SchemaEntry(ClampingPositionBased, ComponentKind.CLAMPING),
@@ -266,7 +351,7 @@ def register_actuator_component(
             the parsed kwargs dict and returns the concrete class.
             A callable may also validate kwargs and raise
             :class:`ValueError`.
-        kind: Whether this schema is a drive, clamping, command interface, sensor, etc.
+        kind: Whether this schema is a control, clamping, command interface, sensor, etc.
 
     If *schema_name* is already registered, a warning is emitted and the
     existing entry is overwritten.
@@ -307,10 +392,10 @@ def parse_actuator_prim(prim, *, allow_unsafe_torch_checkpoints: bool = False) -
             - has no authored ``newton:targets`` relationship,
             - the target prim does not exist or is not a
               ``PhysicsRevoluteJoint`` / ``PhysicsPrismaticJoint``,
-            - has multiple drive or sensor schemas applied,
+            - has multiple control or sensor schemas applied,
             - has several targets in a joint relationship of a component,
               e.g. ``newton:outputJoint``,
-            - has no drive schema, or
+            - has no control schema, or
             - has a ``NewtonNeuralControlAPI`` with an unsupported model or an
               unapproved Torch checkpoint.
     """
@@ -354,9 +439,9 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
             f"are supported"
         )
 
-    drive_class = None
-    drive_kwargs: dict[str, Any] = {}
-    drive_schema_registered = True
+    control_class = None
+    control_kwargs: dict[str, Any] = {}
+    control_schema_registered = True
     component_specs: list[tuple[type, dict[str, Any]]] = []
     sensor_class: type | None = None
     detected: list[str] = []
@@ -404,14 +489,14 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
             if targets:
                 kwargs[name] = targets[0]
 
-        if entry.kind is ComponentKind.DRIVE:
-            if drive_class is not None:
+        if entry.kind is ComponentKind.CONTROL:
+            if control_class is not None:
                 raise ValueError(
-                    f"Actuator prim '{prim.GetPath()}' has multiple drives: {drive_class.__name__} and {cls.__name__}"
+                    f"Actuator prim '{prim.GetPath()}' has multiple controls: {control_class.__name__} and {cls.__name__}"
                 )
-            drive_class = cls
-            drive_kwargs = kwargs
-            drive_schema_registered = _is_registered_schema(schema_name)
+            control_class = cls
+            control_kwargs = kwargs
+            control_schema_registered = _is_registered_schema(schema_name)
         else:
             if entry.kind is ComponentKind.SENSOR:
                 if sensor_class is not None:
@@ -422,10 +507,10 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
                 sensor_class = cls
             component_specs.append((cls, kwargs))
 
-    if drive_class is None:
-        raise ValueError(f"Actuator prim '{prim.GetPath()}' has no drive schema (detected schemas: {detected})")
+    if control_class is None:
+        raise ValueError(f"Actuator prim '{prim.GetPath()}' has no control schema (detected schemas: {detected})")
 
-    if not drive_schema_registered:
+    if not control_schema_registered:
         claimed: set[str] = set()
         for cls, kwargs in component_specs:
             try:
@@ -433,16 +518,16 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
             except ValueError as exc:
                 raise ValueError(f"Actuator prim '{prim.GetPath()}': {exc}") from None
         try:
-            drive_params = set(drive_class.resolve_arguments({}))
+            control_params = set(control_class.resolve_arguments({}))
         except (ValueError, KeyError, TypeError):
-            drive_params = set()
-        drive_kwargs = {
-            name: value for name, value in drive_kwargs.items() if name not in claimed or name in drive_params
+            control_params = set()
+        control_kwargs = {
+            name: value for name, value in control_kwargs.items() if name not in claimed or name in control_params
         }
 
     return ActuatorParsed(
-        drive_class=drive_class,
-        drive_kwargs=drive_kwargs,
+        control_class=control_class,
+        control_kwargs=control_kwargs,
         component_specs=component_specs,
         target_path=target_paths[0],
     )

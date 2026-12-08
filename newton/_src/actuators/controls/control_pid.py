@@ -9,8 +9,8 @@ from typing import Any, ClassVar
 
 import warp as wp
 
-from ..space import DriveOutputSpace
-from .base import DriveBase, _masked_zero_1d
+from ..space import OutputSpace
+from .base import ActuatorControlBase, _masked_zero_1d
 
 
 @wp.func
@@ -25,7 +25,7 @@ def _pid_evaluate_force(
 ) -> wp.float64:
     """PD force law over ``params[i] = [kp, kd, const_eff]``, where
     ``const_eff = const_effort + ki * integral`` is folded in per step by
-    :meth:`DrivePID.prepare_implicit`.
+    :meth:`ActuatorControlPID.prepare_implicit`.
     """
     kp = wp.float64(params[i, 0])
     kd = wp.float64(params[i, 1])
@@ -108,8 +108,8 @@ def _pid_effort_kernel(
     next_integral[i] = integral
 
 
-class DrivePID(DriveBase):
-    """Stateful proportional-integral-derivative actuator drive.
+class ActuatorControlPID(ActuatorControlBase):
+    """Stateful proportional-integral-derivative actuator control.
 
     Effort law::
 
@@ -119,12 +119,12 @@ class DrivePID(DriveBase):
     Maintains an integral term with anti-windup clamping.
 
     Implicit actuation folds the integral term into a per-step constant (see
-    :meth:`prepare_implicit`); the rest solves as :class:`DrivePD`.
+    :meth:`prepare_implicit`); the rest solves as :class:`ActuatorControlPD`.
     """
 
     @dataclass
-    class State(DriveBase.State):
-        """Integral state for the PID drive."""
+    class State(ActuatorControlBase.State):
+        """Integral state for the PID control."""
 
         integral: wp.array[float] | None = None
         """Accumulated integral of position error [m·s or rad·s], shape ``(N,)``."""
@@ -167,7 +167,7 @@ class DrivePID(DriveBase):
         if integral_max < 0:
             raise ValueError(f"integral_max must be non-negative, got {integral_max}")
         return {
-            "output_space": DriveOutputSpace(args.get("output_space", DriveOutputSpace.EFFORT)),
+            "output_space": OutputSpace(args.get("output_space", OutputSpace.EFFORT)),
             "kp": kp,
             "ki": ki,
             "kd": kd,
@@ -183,9 +183,9 @@ class DrivePID(DriveBase):
         integral_max: wp.array[float],
         const_effort: wp.array[float] | None = None,
         *,
-        output_space: DriveOutputSpace = DriveOutputSpace.EFFORT,
+        output_space: OutputSpace = OutputSpace.EFFORT,
     ):
-        """Initialize the PID drive.
+        """Initialize the PID control.
 
         Args:
             kp: Proportional gains [N/m or N·m/rad]. Shape ``(N,)``.
@@ -204,7 +204,7 @@ class DrivePID(DriveBase):
             raise ValueError(f"kp shape {kp.shape} must match integral_max shape {integral_max.shape}")
         if const_effort is not None and const_effort.shape != kp.shape:
             raise ValueError(f"const_effort shape {const_effort.shape} must match kp shape {kp.shape}")
-        self.output_space = DriveOutputSpace(output_space)
+        self.output_space = OutputSpace(output_space)
         self.kp = kp
         self.ki = ki
         self.kd = kd
@@ -253,7 +253,7 @@ class DrivePID(DriveBase):
         vel_indices: wp.array[wp.uint32],
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
-        drive_state: DrivePID.State | None,
+        control_state: ActuatorControlPID.State | None,
         dt: float,
         inv_mass: wp.array[float] | None = None,
         device: wp.Device | None = None,
@@ -265,8 +265,8 @@ class DrivePID(DriveBase):
         Advances the integral with the current-step error and anti-windup
         clamping. The implicit solve then holds that contribution constant.
         """
-        if drive_state is None:
-            raise RuntimeError("Implicit DrivePID requires drive state (integral)")
+        if control_state is None:
+            raise RuntimeError("Implicit ActuatorControlPID requires control state (integral)")
         wp.launch(
             _pid_prepare_kernel,
             dim=len(self._next_integral),
@@ -278,15 +278,15 @@ class DrivePID(DriveBase):
                 self.ki,
                 self.integral_max,
                 self.const_effort,
-                drive_state.integral,
+                control_state.integral,
                 float(dt),
             ],
             outputs=[self._param_pack, self._next_integral],
             device=device or self.kp.device,
         )
 
-    def state(self, num_actuators: int, device: wp.Device) -> DrivePID.State:
-        return DrivePID.State(
+    def state(self, num_actuators: int, device: wp.Device) -> ActuatorControlPID.State:
+        return ActuatorControlPID.State(
             integral=wp.zeros(num_actuators, dtype=wp.float32, device=device, requires_grad=self._requires_grad),
         )
 
@@ -302,7 +302,7 @@ class DrivePID(DriveBase):
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
         output: wp.array[float],
-        state: DrivePID.State,
+        state: ActuatorControlPID.State,
         dt: float,
         device: wp.Device | None = None,
         *,
@@ -335,7 +335,7 @@ class DrivePID(DriveBase):
 
     def update_state(
         self,
-        current_state: DrivePID.State,
-        next_state: DrivePID.State,
+        current_state: ActuatorControlPID.State,
+        next_state: ActuatorControlPID.State,
     ) -> None:
         wp.copy(next_state.integral, self._next_integral)
