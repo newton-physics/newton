@@ -184,6 +184,38 @@ def test_semi_implicit_reset_reanchors_hinge(test, device):
     test.assertAlmostEqual(float(state.joint_q.numpy()[0]), 7.0 - 2.0 * math.pi, delta=1.0e-5)
 
 
+def _prime_hinge_state(model, angle):
+    state = model.state()
+    state.joint_q.fill_(angle)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    return state
+
+
+def test_semi_implicit_reset_respects_world_mask(test, device):
+    """An excluded hinge keeps its winding; selecting its world re-anchors it."""
+    model = _build_hinge_model(device, revolute=True, target_ke=0.0, target_kd=0.0)
+    solver = newton.solvers.SolverSemiImplicit(model)
+    state = _prime_hinge_state(model, 7.0)
+
+    solver.reset(state, wp.zeros(model.world_count + 1, dtype=bool, device=device))
+    test.assertAlmostEqual(float(state.joint_q.numpy()[0]), 7.0, delta=1.0e-5)
+
+    joint_world = int(model.joint_world.numpy()[0])
+    selected = np.zeros(model.world_count + 1, dtype=bool)
+    selected[-1 if joint_world < 0 else joint_world] = True
+    solver.reset(state, wp.array(selected, dtype=bool, device=device))
+    test.assertAlmostEqual(float(state.joint_q.numpy()[0]), 7.0 - 2.0 * math.pi, delta=1.0e-5)
+
+
+def test_semi_implicit_reset_ignores_flags(test, device):
+    """Flags do not gate the unconditional hinge re-anchor."""
+    model = _build_hinge_model(device, revolute=True, target_ke=0.0, target_kd=0.0)
+    solver = newton.solvers.SolverSemiImplicit(model)
+    state = _prime_hinge_state(model, 7.0)
+    solver.reset(state, flags=newton.StateFlags.JOINT_QD)
+    test.assertAlmostEqual(float(state.joint_q.numpy()[0]), 7.0 - 2.0 * math.pi, delta=1.0e-5)
+
+
 class TestSemiImplicitJointDrive(unittest.TestCase):
     """Test SemiImplicit joint drives independently of optional backends."""
 
@@ -216,6 +248,22 @@ add_function_test(
     TestSemiImplicitJointDrive,
     "test_semi_implicit_reset_reanchors_hinge",
     test_semi_implicit_reset_reanchors_hinge,
+    devices=get_test_devices(),
+)
+
+
+add_function_test(
+    TestSemiImplicitJointDrive,
+    "test_semi_implicit_reset_respects_world_mask",
+    test_semi_implicit_reset_respects_world_mask,
+    devices=get_test_devices(),
+)
+
+
+add_function_test(
+    TestSemiImplicitJointDrive,
+    "test_semi_implicit_reset_ignores_flags",
+    test_semi_implicit_reset_ignores_flags,
     devices=get_test_devices(),
 )
 

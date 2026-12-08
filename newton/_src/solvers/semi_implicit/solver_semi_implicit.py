@@ -50,16 +50,20 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
         - :attr:`~newton.Model.joint_enabled`, :attr:`~newton.Model.joint_limit_ke`/:attr:`~newton.Model.joint_limit_kd`,
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and :attr:`~newton.Control.joint_f`
           are supported.
-        - REVOLUTE coordinates in :attr:`~newton.State.joint_q` are inputs to ``step`` and retain
-          their winding across steps. Only REVOLUTE entries of the output ``joint_q`` and
-          ``joint_qd`` are updated; other generalized coordinates are not refreshed.
-          Initialize or reset these coordinates consistently with body poses (for example, using
-          :func:`newton.eval_fk`). Resetting or copying ``body_q`` alone retains the old winding
-          and can produce unintended multi-turn drive and limit errors. Relative rotation must stay below half a turn per step.
-          Writing :func:`newton.eval_ik` output into these coordinates replaces winding with
-          wrapped angles. It only updates articulation joints; standalone and loop-closing
-          REVOLUTE coordinates must be reset directly alongside their body poses.
-          REVOLUTE velocities use the parent-axis projection, as in ``eval_ik`` and
+        - REVOLUTE coordinates and the angular coordinate of D6 joints with exactly one
+          angular DOF in :attr:`~newton.State.joint_q` are inputs to ``step`` and retain
+          their winding across steps. Only those entries of the output ``joint_q`` and
+          ``joint_qd`` are updated; other generalized coordinates, including D6 linear
+          entries, are not refreshed. Initialize or reset them consistently with body
+          poses (for example, using :func:`newton.eval_fk`). Resetting or copying
+          ``body_q`` alone retains the old winding and can produce unintended multi-turn
+          drive and limit errors; call :meth:`reset` after a body-only reset, then assign
+          the intended ``joint_q`` and call :func:`newton.eval_fk` for a multi-turn
+          coordinate. Relative rotation must stay below half a turn per step.
+          Writing :func:`newton.eval_ik` output into these coordinates replaces winding
+          with wrapped angles. It only updates articulation joints; standalone and
+          loop-closing hinge coordinates must be reset directly alongside their body poses.
+          Hinge velocities use the parent-axis projection, as in ``eval_ik`` and
           joint force evaluation; under transient swing they can differ from the twist-angle derivative.
         - Joint limits and targets are not enforced for BALL joints.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
@@ -183,6 +187,10 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
         A body-only reset (or ``eval_ik`` write) cannot carry an independently
         intended multi-turn coordinate, so selected worlds snap each hinge back
         to the pose-equivalent angle nearest its authored rest coordinate.
+        ``flags`` is ignored, as in :meth:`SolverXPBD.reset`: the hinge entries of
+        ``state.joint_q`` are overwritten regardless. To reset to a multi-turn
+        coordinate, call this method first and then assign ``joint_q`` and call
+        :func:`newton.eval_fk`.
         """
         super().reset(state, world_mask, flags)
         if not self._has_winding_joints:
@@ -202,6 +210,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
                 model.joint_X_c,
                 model.joint_axis,
                 model.joint_world,
+                model.world_count,
                 model.joint_q_start,
                 model.joint_qd_start,
                 model.joint_q,

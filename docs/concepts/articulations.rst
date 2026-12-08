@@ -43,27 +43,32 @@ For example, :class:`~newton.solvers.SolverMuJoCo` and :class:`~newton.solvers.S
 use generalized coordinates, while :class:`~newton.solvers.SolverXPBD`,
 :class:`~newton.solvers.SolverSemiImplicit`, and :class:`~newton.solvers.SolverVBD`
 use maximal coordinates.
-For :class:`~newton.solvers.SolverSemiImplicit`, REVOLUTE joints additionally use
+For :class:`~newton.solvers.SolverSemiImplicit`, REVOLUTE joints and the angular
+coordinate of D6 joints with exactly one angular DOF additionally use
 :attr:`~newton.State.joint_q` as persistent winding state. ``step`` reads those
-entries to select the continuous angle and updates only the REVOLUTE entries
-of ``state_out.joint_q`` and ``state_out.joint_qd``. Entries for other joint types
-are not refreshed; these arrays are not a complete generalized-state output.
+entries to select the continuous angle and updates only those entries of
+``state_out.joint_q`` and ``state_out.joint_qd``. Entries for other joint types,
+including D6 linear entries, are not refreshed; these arrays are not a complete
+generalized-state output.
 
 When migrating code that initializes, resets, or copies only ``body_q``, also
-initialize, reset, or copy the corresponding REVOLUTE ``joint_q`` entries.
+initialize, reset, or copy the corresponding hinge ``joint_q`` entries.
 Otherwise the old winding remains and can introduce whole turns into drive
 and limit errors. For joints included in articulation metadata, reset from
 generalized coordinates by assigning the intended ``joint_q`` and ``joint_qd``
 to the state, then call
 ``newton.eval_fk(model, state.joint_q, state.joint_qd, state)``.
-For a reset from body poses that intentionally discards winding, call
-``newton.eval_ik(model, state, state.joint_q, state.joint_qd)`` afterward.
+For a reset from body poses, call ``solver.reset(state, world_mask)`` after
+writing the poses; for a multi-turn coordinate, assign ``joint_q`` and call
+``newton.eval_fk`` after ``solver.reset``. ``newton.eval_ik`` is a read-out
+helper and replaces winding with wrapped angles.
 Neither helper updates standalone or loop-closing joints outside articulation
-metadata. Reset their body poses and assign the corresponding REVOLUTE
-``joint_q`` entries directly.
+metadata. Reset their body poses and assign the corresponding hinge ``joint_q``
+entries directly.
 During normal multi-turn stepping, do not write ``eval_ik`` output back into
-state coordinates: it replaces the continuous REVOLUTE angle with a wrapped angle. Relative rotation must remain
-below half a turn per step for winding reconstruction to be unambiguous.
+state coordinates: it replaces the continuous hinge angle with a wrapped angle.
+Relative rotation must remain below half a turn per step for winding
+reconstruction to be unambiguous.
 
 Note that collision detection via :meth:`newton.CollisionPipeline.collide` requires the maximal coordinates to be current in the state.
 

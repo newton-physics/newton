@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import warp as wp
 
+from ...core.reset import reset_world_selected
 from ...sim import (
     Control,
     JointType,
@@ -233,6 +234,7 @@ def reset_hinge_coordinates(
     joint_X_c: wp.array[wp.transform],
     joint_axis: wp.array[wp.vec3],
     joint_world: wp.array[int],
+    world_count: int,
     joint_q_start: wp.array[int],
     joint_qd_start: wp.array[int],
     rest_q: wp.array[float],
@@ -242,7 +244,7 @@ def reset_hinge_coordinates(
     """Re-anchor hinge winding from body poses for the selected worlds."""
     joint = wp.tid()
     world = joint_world[joint]
-    if world >= 0 and not world_mask[world]:
+    if not reset_world_selected(world, world_mask, world_count):
         return
     joint_type_value = joint_type[joint]
     qd_offset = 0
