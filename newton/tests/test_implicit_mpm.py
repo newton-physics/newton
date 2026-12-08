@@ -3597,6 +3597,8 @@ def test_inactive_viscous_particles(test, device):
 
     solver.step(state, state, None, None, 1.0 / 240.0)
     assert_finite()
+    binned = solver._scratchpad.density_pic.cell_particle_indices.numpy()
+    np.testing.assert_array_equal(np.sort(binned[binned >= 0]), np.arange(8))
     np.testing.assert_array_equal(state.particle_q.numpy()[-2:], initial[-2:])
     np.testing.assert_array_equal(state.particle_qd.numpy()[-2:], 0.0)
 
