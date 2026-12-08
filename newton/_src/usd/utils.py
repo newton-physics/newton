@@ -234,36 +234,6 @@ def get_quat(prim: Usd.Prim, name: str, default: wp.quat | None = None) -> wp.qu
     return default
 
 
-@overload
-def get_vector(prim: Usd.Prim, name: str, default: np.ndarray) -> np.ndarray: ...
-
-
-@overload
-def get_vector(prim: Usd.Prim, name: str, default: None = None) -> np.ndarray | None: ...
-
-
-def get_vector(prim: Usd.Prim, name: str, default: np.ndarray | None = None) -> np.ndarray | None:
-    """
-    Get a vector attribute value from a USD prim, validating that all components are finite.
-
-    Args:
-        prim: The USD prim to query.
-        name: The name of the vector attribute to retrieve.
-        default: The default value to return if the attribute is not found or has non-finite values.
-
-    Returns:
-        The vector attribute value as a numpy array with dtype float32 if it exists and
-        all components are finite, otherwise the default value.
-    """
-    attr = prim.GetAttribute(name)
-    if not attr or not attr.HasAuthoredValue():
-        return default
-    val = attr.Get()
-    if np.isfinite(val).all():
-        return np.array(val, dtype=np.float32)
-    return default
-
-
 def _get_xform_matrix(
     prim: Usd.Prim,
     local: bool = True,

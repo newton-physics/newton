@@ -61,6 +61,7 @@ construction.
    :toctree: _generated
    :signatures: long
 
+   get_actuator_schemas
    parse_actuator_prim
    register_actuator_component
 
