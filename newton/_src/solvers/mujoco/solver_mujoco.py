@@ -5849,6 +5849,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             map_size: Capacity of the contact map, in input contact rows.
         """
         solref_mode = getattr(getattr(self.model, "mujoco", None), "solref_mode", None)
+        if solref_mode is None:
+            return
+        required_flags = ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES
+        enabled = ((self.model.shape_flags.numpy() & required_flags) == required_flags) & (
+            solref_mode.numpy() == SOLREF_MODE_FORCE_SPACE
+        )
+        if np.count_nonzero(enabled) < 2:
+            return
         opt = self.mjw_model.opt
         integrator = self._mujoco.mjtIntegrator
         supported = (
@@ -5857,13 +5865,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             integrator.mjINT_IMPLICITFAST,
             integrator.mjINT_DISCRETE,
         )
-        if solref_mode is None or opt.cone != self._mujoco.mjtCone.mjCONE_ELLIPTIC or opt.integrator not in supported:
-            return
-        required_flags = ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES
-        enabled = ((self.model.shape_flags.numpy() & required_flags) == required_flags) & (
-            solref_mode.numpy() == SOLREF_MODE_FORCE_SPACE
-        )
-        if np.count_nonzero(enabled) < 2:
+        if opt.cone != self._mujoco.mjtCone.mjCONE_ELLIPTIC or opt.integrator not in supported:
+            warnings.warn(
+                "Hydroelastic shapes select force-space mode, but the hydroelastic patch response requires "
+                "cone='elliptic' and Euler, implicit, implicitfast, or discrete integration. "
+                "Using the existing contact response.",
+                NewtonWarning,
+                stacklevel=3,
+            )
             return
         self._hydroelastic_shape_enabled = wp.array(enabled, dtype=bool, device=self.device)
         # Whether each input row of the converted contact set is a pressure contact.

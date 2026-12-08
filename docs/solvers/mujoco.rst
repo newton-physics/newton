@@ -561,7 +561,9 @@ Use MuJoCo-Warp with Newton contacts (``use_mujoco_contacts=False``),
 
 Recreate the solver and CUDA graphs after changing which shapes select this
 mode, the cone, or the integrator. Default, raw, and mixed pairs keep the existing
-solver mapping; so do other solver settings. Existing force-space hydroelastic scenes may need retuning.
+solver mapping. If at least two collision-enabled hydroelastic shapes select
+force-space mode, an unsupported cone or integrator emits a :class:`NewtonWarning`
+and keeps the existing mapping. Existing force-space hydroelastic scenes may need retuning.
 
 Speculative rows keep their activation mapping until collision detection replaces them.
 Classification is retained for the currently bound contact buffer and generation.

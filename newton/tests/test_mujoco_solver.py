@@ -15269,6 +15269,12 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 "iterations": 30,
                 "deterministic": wp.DeterministicMode.RUN_TO_RUN,
             }
+            for settings in ({"cone": None}, {"integrator": "rk4"}):
+                with (
+                    self.subTest(**settings),
+                    self.assertWarnsRegex(NewtonWarning, "hydroelastic patch response requires"),
+                ):
+                    SolverMuJoCo(model, **(options | settings))
             solver = SolverMuJoCo(model, **options)
             discrete = SolverMuJoCo(model, integrator="discrete", **options)
             state, output = model.state(), model.state()
@@ -15723,8 +15729,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
-        messages = [str(w.message) for w in caught if "SOLREF_MODE_FORCE_SPACE" in str(w.message)]
-        self.assertEqual(len(messages), 0, f"unexpected FORCE_SPACE warning(s): {messages}")
+        messages = [str(w.message) for w in caught if issubclass(w.category, NewtonWarning)]
+        self.assertEqual(len(messages), 0, f"unexpected Newton warning(s): {messages}")
 
     def test_force_space_contact_solref_heterogeneous_mix(self):
         """Heterogeneous ke/kd: the override must blend per-shape values via ``contact_params`` ``mix``.
