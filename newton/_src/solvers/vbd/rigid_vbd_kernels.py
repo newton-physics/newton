@@ -150,7 +150,10 @@ def _alm_relaxed_ascent(lam: Any, R: Any, material_k: float, rho: float) -> Any:
 
 @wp.func
 def _alm_relaxed_ascent_and_stiffness(lam: float, R: float, material_k: float, rho: float):
-    """Return ``(lam_new, k_eff)``: :func:`_alm_relaxed_ascent` and the row's primal stiffness, from one coefficient set."""
+    """Return ``(lam_new, k_eff)``: :func:`_alm_relaxed_ascent` and the row's primal stiffness.
+
+    Both come from one coefficient set.
+    """
     s, k_eff, a = _compliant_alm_coefficients(material_k, rho)
     if material_k >= rho:
         return lam + (k_eff * R - a * lam), k_eff
@@ -794,8 +797,8 @@ def _contact_damped_normal_response(
 ):
     """Eliminate a unilateral spring and closing damper (``material_kd > 0``), using an elastic normal multiplier.
 
-    ``activation_penetration`` is the fixed pre-step compression threshold after physical and
-    stabilized activation. The damper acts only on compression gained above that threshold.
+    ``activation_penetration`` is the row's step-start compression less its normal stabilization
+    bias, clipped at zero. The damper acts only on compression gained above that threshold.
     Return ``(total_force, elastic_force, primal_k)``: ``total_force`` is the row's
     reaction and the Coulomb normal load, ``elastic_force`` the stored multiplier.
     """
@@ -892,22 +895,6 @@ def _invert_identity_plus_mat33(a: wp.mat33):
 
 
 @wp.func
-def _contact_holding_stiffness(material_k: float, penetration: float, w_other: float, inv_dt_sq: float):
-    """Return the stiffness with which an active contact holds one of its bodies along the normal.
-
-    ``material_k`` in series with the inertial stiffness ``inv_dt_sq / w_other`` of the contact's
-    other body, whose Delassus term along the normal is ``w_other``: a body is held no more
-    firmly than its neighbor's mass can answer within the step. ``w_other = 0`` (world, static,
-    or kinematic shape) leaves ``material_k``. Open contacts and nonpositive or infinite
-    ``material_k`` contribute nothing. The scan uses cached finite material stiffness
-    for valid hard recovery rows.
-    """
-    if penetration <= 0.0 or material_k <= 0.0 or wp.isinf(material_k):
-        return 0.0
-    return material_k / (1.0 + material_k * w_other / inv_dt_sq)
-
-
-@wp.func
 def _contact_opposing_support(
     body_id: int,
     own_contact: int,
@@ -936,9 +923,15 @@ def _contact_opposing_support(
 
     ``push`` is the direction in which the row ``own_contact`` pushes the body. This translational
     approximation selects penetrating contacts whose normals push against it; support arising
-    only through lever-arm coupling is omitted. Each holder is a spring of
-    :func:`_contact_holding_stiffness` along its normal at its lever from the COM,
-    in the layout of the joint blocks.
+    only through lever-arm coupling is omitted. Each holder is a spring along its normal at its
+    lever from the COM, in the layout of the joint blocks.
+
+    A holder's stiffness is its material stiffness in series with the inertial stiffness
+    ``inv_dt_sq / w_other`` of its other body, whose Delassus term along the normal is
+    ``w_other``: a body is held no more firmly than its neighbor's mass can answer within the
+    step. ``w_other = 0`` (world, static, or kinematic shape) leaves the material stiffness. Open
+    contacts and nonpositive or infinite material stiffness contribute nothing. The scan uses
+    cached finite material stiffness for valid hard recovery rows.
     """
     h_ll = wp.mat33(0.0)
     h_al = wp.mat33(0.0)
@@ -955,29 +948,34 @@ def _contact_opposing_support(
         b1 = shape_body[s1] if s1 >= 0 else -1
         # The normal points from shape 0 to shape 1: the contact pushes body 1 along it and body 0 against it.
         n = rigid_contact_normal[j]
-        point = rigid_contact_point1[j]
+        p0 = rigid_contact_point0[j]
+        p1 = rigid_contact_point1[j]
+        point = p1
         other = b0
-        other_point = rigid_contact_point0[j]
+        other_point = p0
         push_j = n
         if b0 == body_id:
-            point = rigid_contact_point0[j]
+            point = p0
             other = b1
-            other_point = rigid_contact_point1[j]
+            other_point = p1
             push_j = -n
         if wp.dot(push, push_j) >= 0.0:
             continue
         # A recovery row rejected by the solve cannot hold another contact.
         if _recovery_slot(recovery, contact_generation, s0, s1, b0, b1, body_q, n) < -1:
             continue
-        p0 = rigid_contact_point0[j]
-        p1 = rigid_contact_point1[j]
+        material_k = contact_material_ke[j]
+        if material_k <= 0.0 or wp.isinf(material_k):
+            continue
         cp0 = wp.transform_point(body_q[b0], p0) if b0 >= 0 else p0
         cp1 = wp.transform_point(body_q[b1], p1) if b1 >= 0 else p1
         penetration = -contact_surface_separation(cp0, cp1, n, rigid_contact_margin0[j], rigid_contact_margin1[j])
+        if penetration <= 0.0:
+            continue
         w_other = float(0.0)
         if other >= 0:
             w_other = _contact_delassus_w(other, other_point, n, body_q, body_com, body_inv_mass, body_inv_inertia)
-        k = _contact_holding_stiffness(contact_material_ke[j], penetration, w_other, inv_dt_sq)
+        k = material_k / (1.0 + material_k * w_other / inv_dt_sq)
         if k > 0.0:
             # A normal contact at arm r contributes k J J^T for J = (n, r x n).
             angular = wp.cross(wp.quat_rotate(rotation, point - body_com[body_id]), n)
@@ -1067,29 +1065,29 @@ def _contact_body_conditioning_scale(
         contact_generation,
         inv_dt_sq,
     )
-    joint_ll = joint_ll + support_ll
-    joint_aa = joint_aa + support_aa
     # H contains joint stiffness and the selected contact support.
+    h_ll = joint_ll + support_ll
+    h_al = body_joint_h_al[body_id] + support_al
+    h_aa = joint_aa + support_aa
     # Rewrite (M/dt^2 + H)^-1 as (I_6 + W_0 H)^-1 W_0, with W_0 = dt^2 M^-1,
     # so body_inv_inertia is used directly and never inverted (it is singular when rotational
     # axes are locked and can overflow float32 on tiny bodies).
     dt_sq = 1.0 / inv_dt_sq
     inv_m = body_inv_mass[body_id]
     w_m = inv_m * dt_sq
-    c_ll = w_m * _invert_identity_plus_mat33(w_m * joint_ll)
+    c_ll = w_m * _invert_identity_plus_mat33(w_m * h_ll)
     q = wp.transform_get_rotation(body_q[body_id])
     rotation = wp.quat_to_matrix(q)
     w_ang = dt_sq * (rotation * body_inv_inertia[body_id] * wp.transpose(rotation))
     lever_normal = wp.cross(wp.quat_rotate(q, point_local - body_com[body_id]), n)
-    h_al = body_joint_h_al[body_id] + support_al
     ll_inv_n = c_ll * n
     residual = lever_normal - h_al * ll_inv_n
-    schur_aa = joint_aa - h_al * c_ll * wp.transpose(h_al)
+    schur_aa = h_aa - h_al * c_ll * wp.transpose(h_al)
     theta = _invert_identity_plus_mat33(w_ang * schur_aa) * (w_ang * residual)
     compliance = wp.dot(n, ll_inv_n) + wp.dot(residual, theta)
     # Pure translation (v = n, omega = 0) gives the upper bound m / dt^2 + n^T H_ll n
     # (w_b > 0 implies inv_m > 0); clamp 1 / compliance into [inertial, upper bound].
-    scale = inv_dt_sq / inv_m + wp.max(wp.dot(n, joint_ll * n), 0.0)
+    scale = inv_dt_sq / inv_m + wp.max(wp.dot(n, h_ll * n), 0.0)
     if compliance > 0.0:
         scale = wp.min(1.0 / compliance, scale)
     return wp.max(scale, inertial)
@@ -4071,6 +4069,7 @@ def refresh_body_joint_hessian(
     joint_limit_lambda: wp.array[float],
     inv_dt: float,
     body_q: wp.array[wp.transform],
+    body_q_rest: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
     body_joint_h_ll: wp.array[wp.mat33],
     body_joint_h_al: wp.array[wp.mat33],
@@ -4101,7 +4100,6 @@ def refresh_body_joint_hessian(
         if not joint_enabled[joint_id]:
             continue
         c_dim = joint_constraint_dim[joint_id]
-
         c_start = joint_constraint_start[joint_id]
         parent_id = joint_parent[joint_id]
         X_wp = joint_X_p[joint_id]
@@ -4160,14 +4158,13 @@ def refresh_body_joint_hessian(
                 )
             if joint_material_k[c_start] > 0.0:
                 k_lin = joint_material_k[c_start] * P_lin
-            if c_dim > 1 and joint_material_k[c_start + 1] > 0.0:
-                # P_ang lives in the joint's parent frame.
-                frame = wp.quat_to_matrix(q_wp)
-                k_ang = joint_material_k[c_start + 1] * (frame * P_ang * wp.transpose(frame))
+            if c_dim > 1 and angular_count < 3 and joint_material_k[c_start + 1] > 0.0:
                 if jt == JointType.D6 and angular_count == 2:
                     # The third D6 coordinate is the locked rotation.
                     locked = angular_covectors[2]
                     k_ang = joint_material_k[c_start + 1] * wp.outer(locked, locked)
+                else:
+                    k_ang = joint_material_k[c_start + 1] * P_ang
             for free_axis in range(linear_count + angular_count):
                 dof = qd_start + free_axis
                 k_drive = wp.max(joint_target_ke[dof], 0.0) + wp.max(joint_target_kd[dof], 0.0) * inv_dt
@@ -4175,14 +4172,29 @@ def refresh_body_joint_hessian(
                 if joint_limit_lambda[dof] != 0.0:
                     k_drive = k_drive + wp.max(joint_limit_ke[dof], 0.0)
                 if k_drive > 0.0:
-                    axis_world = wp.normalize(wp.quat_rotate(q_wp, joint_axis[dof]))
                     if free_axis < linear_count:
+                        axis_world = wp.normalize(wp.quat_rotate(q_wp, joint_axis[dof]))
                         k_lin = k_lin + k_drive * wp.outer(axis_world, axis_world)
                     else:
-                        if jt == JointType.D6 and angular_count >= 2:
-                            # Coordinate covectors include their posed direction and magnitude.
-                            axis_world = angular_covectors[free_axis - linear_count]
-                        k_ang = k_ang + k_drive * wp.outer(axis_world, axis_world)
+                        if angular_count == 1:
+                            axis = wp.normalize(joint_axis[dof])
+                        else:
+                            axis = angular_covectors[free_axis - linear_count]
+                        k_ang = k_ang + k_drive * wp.outer(axis, axis)
+            if angular_count < 2 and wp.trace(k_ang) > 0.0:
+                # These angular rows act on the rest-relative rotation vector.
+                child_id = joint_child[joint_id]
+                X_cj = joint_X_c[joint_id]
+                X_wp_rest = joint_X_p[joint_id]
+                if parent_id >= 0:
+                    X_wp_rest = body_q_rest[parent_id] * X_wp_rest
+                _, J_world = compute_kappa_and_jacobian(
+                    q_wp,
+                    wp.transform_get_rotation(body_q[child_id] * X_cj),
+                    wp.transform_get_rotation(X_wp_rest),
+                    wp.transform_get_rotation(body_q_rest[child_id] * X_cj),
+                )
+                k_ang = J_world * (k_ang * wp.transpose(J_world))
 
         # The joint's anchor on this body: the parent's side of the joint frame, or the child's.
         anchor = wp.transform_get_translation(X_wp)
@@ -5334,8 +5346,8 @@ def step_body_body_contact_C0_lambda(
         )
         lam_n_kept = wp.dot(lam_new, n)
         if not rescale_damped_seed:
-            # Init transported these components without the obsolete elastic-only clamp.
-            # Reconstruct the load with the same geometry, material and normal law as the body solve.
+            # The history restore left this row's friction unprojected (``defer_friction_projection``).
+            # Project it with the load of the same geometry, material and normal law as the body solve.
             normal_load = wp.max(lam_n_kept, 0.0)
             if slot < 0 and ke > 0.0:
                 _active, normal_load, _metric, _kd, _lam_eff, _lam_n_eff = _evaluate_contact_normal_row(
@@ -5707,7 +5719,6 @@ def create_accumulate_body_body_contacts_per_body():
         h_ll_acc = wp.mat33(0.0)
         h_al_acc = wp.mat33(0.0)
         h_aa_acc = wp.mat33(0.0)
-        com_own = body_com[body_id]
 
         i = thread_id_within_body
         while i < num_contacts:
@@ -5790,7 +5801,7 @@ def create_accumulate_body_body_contacts_per_body():
                 b0,
                 b1,
                 body_q_prev,
-                com_own,
+                body_com[body_id],
                 cp0_local,
                 cp1_local,
                 surface_velocity,

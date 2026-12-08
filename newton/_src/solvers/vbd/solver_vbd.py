@@ -646,9 +646,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             rigid_contact_damping_bidirectional: Whether body-body contact damping, whose coefficient is the
                 mean of the two shapes' ``kd``, also acts while the bodies separate. The default ``False``
                 damps closing motion only, on the compression gained after touch, and solves that damper
-                with the contact spring in the normal row. ``True`` instead applies the velocity damper in
-                both directions while the row carries load, beside the spring; it also damps the rebound,
-                so rigid contacts return less of the approach speed.
+                with the contact spring in the normal row; friction limits then use the row's whole
+                reaction. ``True`` instead applies the velocity damper beside the spring in both
+                directions while the row carries load, so rigid contacts return less of the approach
+                speed; friction limits then use the spring's reaction alone.
             rigid_body_contact_buffer_size: Max body-body contacts per rigid body for per-body contact lists.
             rigid_body_particle_contact_buffer_size: Capacity of the per-body soft-contact adjacency
                 list, including currently ineligible mesh candidates. If a body's list overflows, force
@@ -3920,6 +3921,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.joint_limit_lambda,
                     1.0 / dt,
                     body_q,
+                    model.body_q,
                     model.body_com,
                 ],
                 outputs=[self.body_joint_h_ll, self.body_joint_h_al, self.body_joint_h_aa],
@@ -4229,7 +4231,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     device=self.device,
                 )
 
-            # The forward step and any enabled rod update have consumed the mask.
+            # Every reader of this step has consumed the mask.
             self._rigid_pose_rebaseline_mask.zero_()
 
         self._refresh_body_particle_contact_state(contacts, refresh)

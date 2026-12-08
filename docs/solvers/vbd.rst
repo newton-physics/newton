@@ -841,12 +841,11 @@ damping is instead :math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathb
 in both directions of the normal relative velocity while the row carries load,
 assembled separately from the spring; its friction bounds continue to use
 only the spring reaction.)
-The multipliers start from zero in
-every step unless ``rigid_contact_history=True`` warm-starts them from the
-matched contacts of the previous step; on a row that solves a closing damper,
-the part of a retained normal multiplier above the row's transition force,
-computed from its pose history and clipped compression increment, is divided
-by :math:`1 + k_d/(h\,k)` before the step so the row's rebuild does not amplify it.
+Freshly initialized contact multipliers default to zero. With
+``rigid_contact_history=True``, matched contacts can reuse the previous step's
+multipliers. For a closing-damped row, the solver divides any retained normal
+multiplier in excess of the spring force at the stabilized step-start
+compression by :math:`1 + k_d/(h\,k)` before the solve.
 On these finite-stiffness closing-damped rows, an in-step contact
 refresh projects restored friction against the current total normal reaction
 before the next body solve. Ordinary next-step history uses the retained elastic bound.
