@@ -2734,6 +2734,30 @@ def test_lifted_contacts_on_same_witness_plane_hold_no_anchors(test, device):
         np.testing.assert_allclose(solver._friction_patches.view.weight.numpy()[:3], [0.5, 1.0, 0.5])
 
 
+def test_band_boundary_contacts_group_alike_on_every_device(test, device):
+    """Split two contacts a rounding step from the coplanarity band edge alike on every device and flood path."""
+    f = np.float32
+    n = np.array([0.6, 0, 0.8], dtype=f)
+    m0 = np.zeros(3, dtype=f)
+    m1 = np.nextafter(f(0.014), f(np.inf)) * n - f(0.05) * np.array([0.8, 0, -0.6], dtype=f)
+    pa = np.stack([m0 + f(0.005) * n, m1 + f(0.015) * n])
+    pb = np.stack([m0 - f(0.005) * n, m1 - f(0.015) * n])
+    # Far, mutually separate fillers push the pair past the warp flood's contact threshold.
+    for fillers in (0, 31):
+        far = np.array([[10.0 + i, 0, 0] for i in range(fillers)], dtype=f).reshape(-1, 3)
+        points0 = np.concatenate([pa, far + f(0.001) * n])
+        points1 = np.concatenate([pb, far - f(0.001) * n])
+        normals = np.tile(-n, (len(points1), 1))
+        model, state, contacts, patches = _patch_fixture(points1, normals=normals, device=device)
+        contacts.rigid_contact_point0.assign(points0)
+        for device_flood in (True, False):
+            with test.subTest(fillers=fillers, device_flood=device_flood):
+                patches.device_flood = device_flood
+                patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
+                np.testing.assert_array_equal(patches.current.owner.numpy()[:2], [0, 1])
+                np.testing.assert_array_equal(patches.view.weight.numpy()[:2], [1, 1])
+
+
 def test_separated_contacts_without_touch_keep_nearest_anchors(test, device):
     """Keep friction on the nearest contacts of a region that is only speculatively in contact."""
     with wp.ScopedDevice(device):
@@ -2806,6 +2830,7 @@ class TestSteelFrictionAnchorGaps(unittest.TestCase):
 for _fn in (
     test_separated_contacts_of_a_touching_pair_hold_no_anchors,
     test_lifted_contacts_on_same_witness_plane_hold_no_anchors,
+    test_band_boundary_contacts_group_alike_on_every_device,
     test_separated_contacts_without_touch_keep_nearest_anchors,
     test_separated_region_leaves_touching_anchor_history,
 ):
