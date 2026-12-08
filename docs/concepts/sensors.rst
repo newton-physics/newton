@@ -144,6 +144,47 @@ link filters are matched against the final path component of each label.
    # list of indices: explicit selection
    SensorFrameTransform(model, shapes=[0, 3, 7], reference_sites=[1])
 
+.. _shape-filtering:
+
+Shape Groups and Filters
+------------------------
+
+Ray casts and cameras often need only some shapes: a height scanner hits only the terrain, and a camera skips
+collision proxies.
+
+- A **shape group** is a named set of shapes. Assign groups with
+  :attr:`ModelBuilder.ShapeConfig.groups <newton.ModelBuilder.ShapeConfig.groups>` or by label with
+  :meth:`ModelBuilder.add_shape_group() <newton.ModelBuilder.add_shape_group>`; a model holds at most 32. In USD, a
+  ``token[] newton:shapeGroups`` attribute applies to a prim and its descendants; in MJCF,
+  ``add_mjcf(..., geom_groups_as_shape_groups=True)`` maps geom ``group`` ``g`` to ``"mujoco_group_<g>"``.
+- A :class:`~newton.ShapeFilter` selects shapes by :class:`~newton.ShapeFlags`, groups, and
+  :ref:`labels <label-matching>`, with exclusions; a shape must match every criterion that is set.
+
+Register filters before finalizing; :func:`~newton.intersect_ray` and :class:`~newton.sensors.SensorCamera` take the
+returned id:
+
+.. code-block:: python
+
+   builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(groups=("terrain",)))
+   builder.replicate(env, world_count)
+   builder.add_shape_group("robot", shapes="*/Robot/*")
+
+   height_scan = builder.add_shape_filter(newton.ShapeFilter(groups=["terrain"]))
+   lidar = builder.add_shape_filter(
+       newton.ShapeFilter(flags=newton.ShapeFlags.COLLIDE_SHAPES, exclude_groups=["robot"])
+   )
+   model = builder.finalize()
+
+   newton.intersect_ray(model, ray_origins=..., ray_directions=..., ray_worlds=..., shape_filter=height_scan)
+   camera = SensorCamera(model)  # default filter: the visible shapes
+
+``finalize()`` partitions the shape BVH so that each query traverses only its filter's shapes, with one BVH build and
+refit for all. A filter with at most one shape per world, such as a terrain, skips the BVH in ray casts. Filtered
+queries allocate nothing and can be captured in CUDA graphs. Omitting the filter selects the shapes with any of
+:attr:`ModelBuilder.BvhConfig.shape_flags <newton.ModelBuilder.BvhConfig.shape_flags>`. Shape filters require the
+Warp backend. On the host, :meth:`ShapeFilter.select() <newton.ShapeFilter.select>` returns the selected indices, and
+:class:`~newton.sensors.SensorContact` accepts a filter for ``sensing_shapes`` and ``counterpart_shapes``.
+
 Camera Images
 -------------
 

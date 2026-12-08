@@ -49,6 +49,7 @@ newton
    ParticleFlags
    Rod
    SDF
+   ShapeFilter
    ShapeFlags
    ShapeFrictionMode
    State

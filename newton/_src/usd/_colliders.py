@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from ._resolution_policy import _PhysicsMaterial
     from ._visuals import _UsdVisuals
     from .schema_resolver import SchemaResolverManager
+    from .utils import ShapeGroupResolver
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ def _parse_colliders(
     ret_dict: dict[Any, Any],
     R: SchemaResolverManager,
     visuals: _UsdVisuals,
+    shape_groups: ShapeGroupResolver,
     mass_properties: _UsdMassProperties,
     material_specs: dict[str, _PhysicsMaterial],
     default_shape_density: float,
@@ -366,6 +368,7 @@ def _parse_colliders(
                         is_hydroelastic=is_hydroelastic,
                         kh=kh,
                         is_solid=shape_is_solid,
+                        groups=shape_groups(prim),
                     ),
                     "label": path,
                     "custom_attributes": shape_custom_attrs,
