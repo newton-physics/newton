@@ -27,18 +27,19 @@ _STACK_SETTLE_STEPS = 120
 _STACK_REST_STEPS = 120
 _JITTER_STRIDE = 16
 """Steps between the three positions of one jitter sample: 1/30 s."""
-_REST_JITTER_LIMIT = 2.0e-6
-"""Largest accepted rest jitter of the cloth stack [m].
+_REST_JITTER_LIMITS = {False: 1.5e-6, True: 2.0e-6}
+"""Largest accepted rest jitter of the cloth stack [m], by ``soft_contact_damping_bidirectional``.
 
-The limit is the geometric mean of the largest jitter with the scaling and the smallest
-jitter without it, so it has a factor of more than five to each side. The two values come
-from 309 runs of the stack on a CPU and on a CUDA device, with bidirectional contact damping
-on and off. To stand in for the rounding differences between platforms and for the
-nondeterministic CUDA summation order, most runs moved each start position by a random
-offset of up to 1 um or 0.1 mm:
+Each limit is the geometric mean of the largest jitter with the scaling and the smallest
+jitter without it, so it has a factor of more than five to each side. The values come from
+222 runs of the stack per damping setting, on a CPU and on a CUDA device. To stand in for
+the rounding differences between platforms and for the nondeterministic CUDA summation
+order, most runs moved each start position by a random offset of up to 1 um or 0.1 mm:
 
-- with the scaling the jitter was 0.014 um to 0.37 um (the lower value is float32 rounding);
-- without the scaling the jitter was 13 um to 29 um.
+- damping in one direction: 0.014 um to 0.14 um with the scaling, 16 um to 26 um without it;
+- damping in both directions: 0.014 um to 0.37 um with the scaling, 13 um to 29 um without it.
+
+The lower value with the scaling is float32 rounding.
 """
 
 
@@ -336,7 +337,7 @@ def test_hessian_scaling_keeps_resting_cloth_stack_quiet(test, device):
                 test.assertGreater(upper - lower, _STACK_CONTACT_MARGIN - 0.2e-3)
                 test.assertLess(upper - lower, _STACK_CONTACT_MARGIN + 0.05e-3)
 
-            test.assertLess(_rest_jitter(positions, _JITTER_STRIDE), _REST_JITTER_LIMIT)
+            test.assertLess(_rest_jitter(positions, _JITTER_STRIDE), _REST_JITTER_LIMITS[damping_bidirectional])
 
 
 class TestVBDSelfContactHessianScaling(NewtonTestCase):
