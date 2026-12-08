@@ -95,7 +95,8 @@ class MotorDC:
 
         Raises:
             ValueError: ``kt`` or ``resistance`` is missing or not positive,
-                or ``supply_voltage`` is without ``use_power_supply``.
+                or ``supply_voltage`` is missing or not positive without
+                ``use_power_supply``.
         """
         use_power_supply = bool(args.get("use_power_supply", False))
         required = {"kt", "resistance"} if use_power_supply else {"kt", "resistance", "supply_voltage"}

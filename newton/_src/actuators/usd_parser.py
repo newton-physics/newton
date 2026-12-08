@@ -553,6 +553,8 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
                     "newton-usd-schemas 0.9.0; author newton:bias instead."
                 )
                 kwargs["bias"] = const_effort
+        if schema_name == SchemaNames.DELAY:
+            kwargs.setdefault("delay_steps", 1)
         if schema_name == SchemaNames.DC_MOTOR_CLAMPING:
             warn_deprecation(
                 f"Actuator prim '{prim.GetPath()}' applies {SchemaNames.DC_MOTOR_CLAMPING}, which is deprecated in "
@@ -636,6 +638,11 @@ def _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints: bool) -> Actuator
             )
         power_supply_path = power_supply_paths[0]
         power_supply_prim = stage.GetPrimAtPath(power_supply_path)
+        if power_supply_prim.IsValid() and not power_supply_prim.IsActive():
+            raise ValueError(
+                f"Actuator prim '{prim.GetPath()}' targets '{power_supply_path}' in 'newton:powerSupply', "
+                "which is inactive"
+            )
         try:
             power_supply = _parse_power_supply_prim(power_supply_prim) if power_supply_prim.IsValid() else None
         except ValueError as exc:

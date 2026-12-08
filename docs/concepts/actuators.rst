@@ -921,7 +921,7 @@ Command interfaces
 * :class:`CommandInterfaceDelay` — circular-buffer delay for control targets (stateful).
 
 Controls
-^^^^^^
+^^^^^^^^
 
 * :class:`ActuatorControlPD` — proportional-derivative control law (stateless).
 * :class:`ActuatorControlPID` — proportional-integral-derivative control law
