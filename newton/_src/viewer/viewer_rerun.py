@@ -176,8 +176,9 @@ class ViewerRerun(ViewerBase):
         # Store scalar data for logging
         self._scalars = {}
 
-        # Entity paths of logged instances, lines, points, and arrays, kept after hiding,
-        # so clear_model() can clear them
+        # Entity paths that clear_model() clears, in addition to the caches above.
+        # They are kept after hiding and clearing: when the time is set back,
+        # a later clear must reach them again.
         self._entity_paths = set()
 
         # Initialize rerun using a blueprint that only shows the 3D view and a collapsed time panel
@@ -231,15 +232,9 @@ class ViewerRerun(ViewerBase):
 
         if getattr(self, "_rerun_initialized", False):
             # Rerun 0.45 deprecates recursive clears, so clear each owned entity.
-            names = (
-                set(getattr(self, "_meshes", {}))
-                | set(getattr(self, "_instances", {}))
-                | set(getattr(self, "_scalars", {}))
-                | getattr(self, "_entity_paths", set())
-            )
-            for name in sorted(names):
-                if owns(name):
-                    rr.log(name, rr.Clear(recursive=False))
+            self._entity_paths.update(self._meshes, self._instances, self._scalars)
+            for name in sorted(filter(owns, self._entity_paths)):
+                rr.log(name, rr.Clear(recursive=False))
 
         if hasattr(self, "_meshes"):
             self._meshes = {name: value for name, value in self._meshes.items() if not owns(name)}
@@ -247,8 +242,6 @@ class ViewerRerun(ViewerBase):
             self._instances = {name: value for name, value in self._instances.items() if not owns(name)}
         if hasattr(self, "_scalars"):
             self._scalars = {name: value for name, value in self._scalars.items() if not owns(name)}
-        if hasattr(self, "_entity_paths"):
-            self._entity_paths = {name for name in self._entity_paths if not owns(name)}
 
         super().clear_model()
 

@@ -376,7 +376,6 @@ class TestViewerRerunHidden(unittest.TestCase):
         )
         self.assertNotIn("/layers/solverA/my_mesh", viewer._meshes)
         self.assertNotIn("/layers/solverA/my_instance", viewer._instances)
-        self.assertNotIn("/layers/solverA/my_points", viewer._entity_paths)
         self.assertIn("/layers/solverB/my_mesh", viewer._meshes)
 
     @staticmethod
@@ -404,12 +403,13 @@ class TestViewerRerunHidden(unittest.TestCase):
         return max(events, default=(0, b"", False))[2]
 
     @requires("rerun.chunk")
-    def test_remove_layer_clears_hidden_instances(self):
-        """Clear an instance that was hidden at a later time when removing its layer.
+    def test_remove_layer_clears_entities_dropped_from_caches(self):
+        """Clear entities that were hidden or cleared at a later time when removing their layer.
 
-        Record with the real Rerun SDK. Hiding logs a clear at time 2, so only
-        the clear that the layer removal logs at time 1 hides the instance from
-        a query at time 1.5.
+        Record with the real Rerun SDK. Hiding and ``clear_model()`` log their
+        clears at time 2 and drop the entities from the viewer's caches, so
+        only the clears that the layer removals log at time 1 hide the entities
+        from a query at time 1.5.
         """
         import rerun as rr
 
@@ -426,24 +426,38 @@ class TestViewerRerunHidden(unittest.TestCase):
             with patch("newton._src.viewer.viewer_rerun.is_jupyter_notebook", return_value=True):
                 viewer = ViewerRerun(record_to_rrd=rrd_path, keep_historical_data=True)
             with contextlib.closing(viewer):
-                viewer.activate("solverA")
                 viewer.begin_frame(0.0)
+                viewer.activate("solverA")
                 viewer.log_mesh("my_mesh", points, indices, normals=normals, hidden=True)
                 viewer.log_instances("my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None)
+                viewer.activate("solverB")
+                viewer.log_points("my_points", points)
+
                 viewer.begin_frame(2.0)
+                viewer.activate("solverA")
                 viewer.log_instances(
                     "my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None, hidden=True
                 )
+                viewer.activate("solverB")
+                viewer.clear_model()
+
                 viewer.begin_frame(1.0)
                 viewer.remove_layer("solverA")
+                viewer.remove_layer("solverB")
 
             chunks = rr.chunk.RrdReader(rrd_path).stream().to_chunks()
-            is_visible = [
-                self._is_visible(chunks, "/layers/solverA/my_instance", "Mesh3D:vertex_positions", time)
-                for time in (0.5, 1.5)
-            ]
+            is_visible = {
+                entity_path: [self._is_visible(chunks, entity_path, component, time) for time in (0.5, 1.5)]
+                for entity_path, component in (
+                    ("/layers/solverA/my_instance", "Mesh3D:vertex_positions"),
+                    ("/layers/solverB/my_points", "Points3D:positions"),
+                )
+            }
 
-        self.assertEqual(is_visible, [True, False])
+        self.assertEqual(
+            is_visible,
+            {"/layers/solverA/my_instance": [True, False], "/layers/solverB/my_points": [True, False]},
+        )
 
     def test_log_instances_hidden_noop_when_not_created(self):
         """log_instances(hidden=True) for a never-visible entity should not crash or log."""
