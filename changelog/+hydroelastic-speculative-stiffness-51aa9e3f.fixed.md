@@ -1,1 +1,1 @@
-Use the retained triangle’s geometric area to set the activation stiffness of speculative hydroelastic contacts.
+Use the retained triangle’s geometric area to set the activation stiffness of speculative hydroelastic contacts. Apply the selected MuJoCo hydroelastic patch response to speculative contacts when they enter penetration.

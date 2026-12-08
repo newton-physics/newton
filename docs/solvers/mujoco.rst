@@ -565,8 +565,9 @@ solver mapping. If at least two collision-enabled hydroelastic shapes select
 force-space mode, an unsupported cone or integrator emits a :class:`NewtonWarning`
 and keeps the existing mapping. Existing force-space hydroelastic scenes may need retuning.
 
-Speculative rows keep their activation mapping until collision detection replaces them.
-Classification is retained for the currently bound contact buffer and generation.
+Speculative contacts use the same mapping with their triangle-based activation
+stiffness when they enter penetration. Held contacts keep their stiffness and
+damping until collision detection runs again.
 Refresh collision detection when switching back to an older buffer after body
 motion or after buffers grow. Run an eager solver step before recapturing CUDA graphs.
 
