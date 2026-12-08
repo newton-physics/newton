@@ -5,7 +5,11 @@
 
 from .delassus import DelassusOperator
 from .dual import DualProblem, DualProblemData
-from .wrenches import compute_constraint_body_wrenches, compute_joint_dof_body_wrenches
+from .wrenches import (
+    compute_constraint_body_wrenches,
+    compute_joint_dof_body_wrenches,
+    compute_joint_parent_wrenches,
+)
 
 ###
 # Module interface
@@ -17,4 +21,5 @@ __all__ = [
     "DualProblemData",
     "compute_constraint_body_wrenches",
     "compute_joint_dof_body_wrenches",
+    "compute_joint_parent_wrenches",
 ]
