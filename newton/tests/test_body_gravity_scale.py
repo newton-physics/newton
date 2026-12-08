@@ -64,12 +64,12 @@ class TestBodyGravityScale(unittest.TestCase):
         view.set_attribute("body_gravity_scale", model, np.full(scales.shape, 2.0, dtype=np.float32))
         np.testing.assert_array_equal(model.body_gravity_scale.numpy(), [-1.0, *([2.0] * 8)])
 
-    def test_update_flags(self):
+    def test_notify_flags(self):
         """Report MODEL_PROPERTIES, the gravity flag, as the flag for scale edits."""
         builder = newton.ModelBuilder()
         builder.add_body(mass=1.0, inertia=INERTIA)
         model = builder.finalize(device="cpu")
-        self.assertEqual(model.get_attribute_update_flags("body_gravity_scale"), newton.ModelFlags.MODEL_PROPERTIES)
+        self.assertEqual(model.get_attribute_notify_flags("body_gravity_scale"), newton.ModelFlags.MODEL_PROPERTIES)
 
     def test_collapse_keeps_joints_between_different_scales(self):
         """Merge fixed joints between equal scales and keep them between different ones."""
