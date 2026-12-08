@@ -81,6 +81,7 @@ from ..geometry.inertia import (
     validate_and_correct_inertia_kernel,
     verify_and_correct_inertia,
 )
+from ..geometry.materials import MaterialPairProperties, material_pair_key
 from ..geometry.rest_shape import _dihedral_angles, _tet_rest_geometry, _triangle_rest_geometry
 from ..geometry.sdf_utils import _resolve_paired_samples_flag
 from ..geometry.support_function import _CONVEX_HULL_VALID
@@ -165,6 +166,16 @@ def _convex_hull_interior_point(vertices: np.ndarray, indices: np.ndarray | None
     if not np.isfinite(total) or total <= 0.0:
         return mean
     return mean + (volumes[:, None] * tris.sum(axis=1)).sum(axis=0) / (4.0 * total)
+
+
+def _as_vec3(value: Vec3) -> wp.vec3:
+    """Return ``value`` as a ``wp.vec3``, skipping the conversion if it already is one."""
+    return value if isinstance(value, wp.vec3) else wp.vec3(*value)
+
+
+def _as_quat(value: Quat) -> wp.quat:
+    """Return ``value`` as a ``wp.quat``, skipping the conversion if it already is one."""
+    return value if isinstance(value, wp.quat) else wp.quat(*value)
 
 
 def _group_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1342,7 +1353,8 @@ class ModelBuilder:
         """The coefficient of static friction [dimensionless], the break-away threshold for sticking
         contacts. ``None`` uses :attr:`mu` (no static/dynamic distinction); a set value must not be
         below :attr:`mu`, so code that overrides :attr:`mu` alone has to resolve this field as well.
-        No built-in solver models stick-slip friction yet; the value is stored for solvers that do."""
+        Built-in solvers use :attr:`mu` for per-shape friction. XPBD supports a separate
+        static coefficient through :ref:`Material pair friction`."""
         restitution: float = 0.0
         """The coefficient of restitution.
 
@@ -1437,6 +1449,9 @@ class ModelBuilder:
         ``None``. Hydroelastic padding must cover ``margin + gap``. Rejected
         on ``MESH`` / ``CONVEX_MESH`` shapes — pass ``margin`` to
         :meth:`~newton.Mesh.build_sdf` instead."""
+
+        material_id: int | None = field(default=None, kw_only=True)
+        """Optional ID returned by :meth:`ModelBuilder.add_material` for contact pair overrides."""
 
         def configure_sdf(
             self,
@@ -1988,12 +2003,6 @@ class ModelBuilder:
             """Create appropriate empty container based on frequency type."""
             return [] if self.is_custom_frequency else {}
 
-        def _get_values_count(self) -> int:
-            """Get current count of values in this attribute."""
-            if self.values is None:
-                return 0
-            return len(self.values)
-
         def _values_with_defaults(self, count: int) -> dict[int, Any] | list[Any]:
             """Return explicit values for existing rows without changing this declaration."""
             if self.is_custom_frequency:
@@ -2470,6 +2479,10 @@ class ModelBuilder:
         """Contact friction gains [N·s/m] accumulated for :attr:`Model.shape_material_kf`."""
         self.shape_material_ka: list[float] = []
         """Adhesion distances [m] accumulated for :attr:`Model.shape_material_ka`."""
+        self._material_names: dict[int, str] = {}
+        self._material_ids: dict[str, int] = {}
+        self._material_pairs: dict[int, dict[str, float]] = {}
+        self._shape_material_id: list[int] | None = None
         self.shape_material_mu: list[float] = []
         """Friction coefficients accumulated for :attr:`Model.shape_material_mu`."""
         self.shape_material_restitution: list[float] = []
@@ -3134,9 +3147,43 @@ class ModelBuilder:
             return joint_type == JointType.FIXED
         return True
 
-    def _shape_filters_parent(self, shape: int) -> bool:
-        """Whether a shape takes part in parent-child filtering: it collides and its config did not opt out."""
-        return bool(self.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES) and self.shape_collision_filter_parent[shape]
+    def _shape_filters_parent(self, shape: int, world: int = -1) -> bool:
+        """Whether a colliding shape participates in parent filtering in the given world."""
+        return (
+            bool(self.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES)
+            and self.shape_collision_filter_parent[shape]
+            and (world < 0 or self.shape_world[shape] in (-1, world))
+        )
+
+    def _world_filter_shapes(self, world: int, *, static: bool) -> list[int]:
+        """Return participating static or world-joint child shapes visible to an incoming copy.
+
+        A shape is visible if its world matches the copy's world or either world is global (``-1``).
+        """
+        roots = self.joint_children.get(-1, ())
+        candidates = self.body_shapes[-1] if static else roots
+        if not candidates:
+            return []
+        shape_world = self.shape_world
+        if world >= 0 and len(shape_world) and 0 <= shape_world[-1] < world:
+            # Fresh world, no global tail: only the global prefix can pair. Avoid walking
+            # roots/static shapes from every previous add_world() to find that small prefix.
+            if shape_world[0] >= 0:
+                return []
+            stop = bisect_left(shape_world, 0)
+            if stop < len(candidates):
+                result = []
+                for shape in range(stop):
+                    body = self.shape_body[shape]
+                    if (body == -1) != static or not self._shape_filters_parent(shape):
+                        continue
+                    if static or any(
+                        p == -1 and self.joint_collision_filter_parent[j] for p, j in self.joint_parents.get(body, ())
+                    ):
+                        result.append(shape)
+                return result
+        bodies = (-1,) if static else (b for b, j in roots if self.joint_collision_filter_parent[j])
+        return [s for b in bodies for s in self.body_shapes[b] if self._shape_filters_parent(s, world)]
 
     @staticmethod
     def _custom_attribute_specs_match(existing: CustomAttribute, incoming: CustomAttribute) -> bool:
@@ -4587,6 +4634,12 @@ class ModelBuilder:
             approximating afterwards produces the same shared result but processes
             every replicated shape.
 
+        .. tip::
+            Add global entities (world ``-1``), such as a ground plane, before calling this method, and set attribute
+            values shared by all copies on ``builder``. Adding entities or accessing per-entity attributes afterward
+            converts each attribute it touches to a Python list, which slows down model building. Values that differ
+            between copies must still be set on this builder after replication.
+
         Args:
             builder: The builder to replicate. All entities from this builder will be copied.
             copy_count: The number of copies to add.
@@ -4667,6 +4720,61 @@ class ModelBuilder:
             if gc_was_enabled:
                 gc.enable()
 
+    def _copy_shape_filters(self, builder: ModelBuilder, worlds: np.ndarray, starts: np.ndarray) -> None:
+        """Copy source exclusions and filter static shapes against world-joint child shapes across the merge."""
+        template = builder._materialized_filter_template() if builder._shape_collision_filter_pairs else ()
+        shared = len(worlds) > 1 and worlds[0] == worlds[-1]
+        within_batch = shared or builder.world_count > 1
+        with self._raw_array_access(), builder._raw_array_access():
+            src_static = (
+                builder._world_filter_shapes(-1, static=True) if within_batch or self.joint_children.get(-1) else []
+            )
+            src_children = (
+                builder._world_filter_shapes(-1, static=False) if within_batch or self.body_shapes[-1] else []
+            )
+            world = int(worlds[0])
+            static = self._world_filter_shapes(world, static=True) if src_children else []
+            children = self._world_filter_shapes(world, static=False) if src_static else []
+            extra = set()
+            if builder.world_count > 1 and src_static and src_children:
+                shape_world = builder.shape_world
+                # Flattening source worlds makes previously disjoint shapes neighbors. Leave
+                # previously compatible pairs alone: the caller may have removed them.
+                extra = {
+                    (min(a, b), max(a, b))
+                    for a in src_static
+                    if shape_world[a] >= 0
+                    for b in src_children
+                    if shape_world[b] not in (-1, shape_world[a])
+                }
+                if extra:
+                    extra.difference_update((min(a, b), max(a, b)) for a, b in template)
+
+        # Replay the flattening delta as a second block. The original template keeps its
+        # identity across merges; every copy in this batch shares the same delta tuple.
+        templates = tuple(t for t in (template, tuple(sorted(extra))) if t)
+        shared = shared and bool(src_static and src_children)
+        if not (templates or static or children or shared):
+            return
+        pairs = self._shape_collision_filter_pairs
+        for world, start in zip(worlds.tolist(), starts.tolist(), strict=True):
+            for local in templates:
+                if isinstance(pairs, _BuilderShapeCollisionFilterPairs):
+                    pairs.extend_offset(
+                        local, start, world=world if world >= 0 else None, shape_count=builder.shape_count
+                    )
+                else:
+                    pairs.extend((a + start, b + start) for a, b in local)
+            for a in static:
+                for b in src_children:
+                    pairs.append((a, start + b))
+            for a in children:
+                for b in src_static:
+                    pairs.append((a, start + b))
+            if shared:
+                static.extend(start + s for s in src_static)
+                children.extend(start + s for s in src_children)
+
     def _merge_builder_copies(
         self,
         builder: ModelBuilder,
@@ -4736,6 +4844,9 @@ class ModelBuilder:
                 self._check_merged_world_values(full_key, attr.values)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
+        copy_range = np.arange(copy_count, dtype=np.int64)
+        start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
+        self._copy_shape_filters(builder, worlds, start_arrays["shape"])
 
         array_starts = {}
         if array_backed:
@@ -4773,8 +4884,6 @@ class ModelBuilder:
                 self._set_array_backed_attribute(attr, values, descriptor)
                 array_starts[attr] = len(prefix)
 
-        copy_range = np.arange(copy_count, dtype=np.int64)
-        start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
         muscle_point_base = array_starts.get("muscle_bodies", len(self.muscle_bodies))
         start_arrays["muscle_point"] = muscle_point_base + copy_range * len(builder.muscle_bodies)
 
@@ -4867,6 +4976,21 @@ class ModelBuilder:
         shape_starts = starts("shape")
         body_starts = starts("body")
 
+        material_ids = self._merge_material_registry(builder) if copy_count else ()
+        if (
+            counts["shape"]
+            and copy_count
+            and (builder._shape_material_id is not None or self._shape_material_id is not None)
+        ):
+            shape_material_ids = builder._shape_material_id
+            if shape_material_ids is None:
+                shape_material_ids = [-1] * counts["shape"]
+            elif material_ids:
+                shape_material_ids = [
+                    material_ids[material] if material >= 0 else -1 for material in shape_material_ids
+                ]
+            self.shape_material_id.extend(shape_material_ids * copy_count)
+
         attribute_specs.pop("shape_transform")
         shape_transform_start = array_starts.get("shape_transform", int(bases["shape"]))
         if "shape_transform" not in array_starts:
@@ -4923,7 +5047,10 @@ class ModelBuilder:
                     self.body_shapes[body + int(body_start)] = translated_shapes
             # Copies share the variant sets by identity.
             for body, body_variants in builder._body_variants.items():
-                self._body_variants[body + int(body_start)] = body_variants.shifted(int(shape_start))
+                shifted = body_variants.shifted(int(shape_start))
+                if material_ids:
+                    shifted = replace(shifted, material_ids=tuple(material_ids[i] for i in shifted.material_ids))
+                self._body_variants[body + int(body_start)] = shifted
 
         joint_starts = starts("joint")
         joint_coord_starts = starts("joint_coord")
@@ -5034,22 +5161,6 @@ class ModelBuilder:
                 self.body_qd[array_starts["body_qd"] :] = body_qd
             else:
                 self.body_qd.extend(wp.spatial_vector.from_buffer_copy(row) for row in body_qd)
-
-        source_filter_pairs = builder._shape_collision_filter_pairs
-        if source_filter_pairs:
-            template_pairs = builder._materialized_filter_template()
-            for world, shape_start in zip(worlds.tolist(), shape_starts.tolist(), strict=True):
-                if isinstance(self._shape_collision_filter_pairs, _BuilderShapeCollisionFilterPairs):
-                    self._shape_collision_filter_pairs.extend_offset(
-                        template_pairs,
-                        shape_start,
-                        world=world if world >= 0 else None,
-                        shape_count=builder.shape_count,
-                    )
-                else:
-                    self._shape_collision_filter_pairs.extend(
-                        (shape_a + shape_start, shape_b + shape_start) for shape_a, shape_b in template_pairs
-                    )
 
         for attr, spec in attribute_specs.items():
             if spec.compaction_policy in {"world_start", "passthrough"}:
@@ -7200,6 +7311,129 @@ class ModelBuilder:
                     sensor_args[f"{name}_pos_indices"] += joint_coord_offset
                 entry.sensor_args.append(sensor_args)
 
+    @property
+    def shape_material_id(self) -> list[int]:
+        """Contact material IDs per shape, with -1 for unassigned shapes."""
+        if self._shape_material_id is None:
+            self._shape_material_id = [-1] * self.shape_count
+        return self._shape_material_id
+
+    @shape_material_id.setter
+    def shape_material_id(self, values: list[int]) -> None:
+        self._shape_material_id = values
+
+    def _append_shape_material_id(self, shape: int, material_id: int) -> None:
+        if self._shape_material_id is None:
+            if material_id < 0:
+                return
+            self._shape_material_id = [-1] * shape
+        self._shape_material_id.append(material_id)
+
+    def add_material(self, name: str) -> int:
+        """Register a contact material identity for use in shape and pair configuration.
+
+        Args:
+            name: Material identity shared by name across builders and merges.
+
+        Returns:
+            Builder-local material ID, usable as :attr:`ShapeConfig.material_id`.
+
+        See Also:
+            :meth:`set_material_pair` for pair properties and solver support.
+        """
+        if name in self._material_ids:
+            return self._material_ids[name]
+        material_id = len(self._material_names)
+        if material_id > np.iinfo(np.int32).max:
+            raise ValueError("Contact material IDs must fit in a signed 32-bit integer.")
+        self._material_names[material_id] = name
+        self._material_ids[name] = material_id
+        return material_id
+
+    def _validate_material_id(self, material_id: int) -> None:
+        if not self._is_integer_scalar(material_id) or int(material_id) not in self._material_names:
+            raise ValueError(f"Invalid contact material ID {material_id!r}. Use an ID returned by add_material().")
+
+    def _merge_material_registry(self, source: ModelBuilder) -> tuple[int, ...]:
+        """Merge identities by name; the incoming builder replaces configured pairs.
+
+        Warn when a named pair arrives with different coefficients, which usually means
+        that unrelated materials share a name.
+        """
+        materials = tuple(self.add_material(name) for name in tuple(source._material_names.values()))
+        for key, properties in tuple(source._material_pairs.items()):
+            target_key = material_pair_key(materials[key >> 32], materials[key & 0xFFFFFFFF])
+            existing = self._material_pairs.get(target_key)
+            if existing is not None and existing != properties:
+                name_a = self._material_names[target_key >> 32]
+                name_b = self._material_names[target_key & 0xFFFFFFFF]
+                warnings.warn(
+                    f"Merged material pair ({name_a!r}, {name_b!r}) replaces {existing} with {properties}. "
+                    "Use distinct material names for unrelated materials.",
+                    NewtonWarning,
+                    stacklevel=_external_warning_stacklevel(),
+                )
+            self._material_pairs[target_key] = properties.copy()
+        return materials
+
+    def set_material_pair(
+        self,
+        material_a: int | str,
+        material_b: int | str,
+        *,
+        mu: float | None = None,
+        mu_static: float | None = None,
+        mu_torsional: float | None = None,
+        mu_rolling: float | None = None,
+        restitution: float | None = None,
+    ) -> None:
+        """Set overrides for an unordered pair of rigid contact materials.
+
+        This experimental API supplies defaults for all worlds. Each call replaces
+        the pair's properties. For any omitted property the solver uses its usual
+        contact behavior. See :attr:`Model.material_pair_values` for runtime updates.
+
+        Args:
+            material_a: Registered material name or ID returned by :meth:`add_material`
+                on this builder. Use names across builder merges.
+            material_b: Second material name or ID, which may equal the first.
+            mu: Coulomb friction coefficient [dimensionless].
+            mu_static: Static friction coefficient [dimensionless]. Used by XPBD.
+                If ``mu`` is supplied, this coefficient must be at least ``mu``.
+            mu_torsional: Torsional friction coefficient [m].
+            mu_rolling: Rolling friction coefficient [m].
+            restitution: Restitution coefficient [dimensionless].
+
+        Raises:
+            ValueError: If an ID is invalid, no coefficients are supplied, or a
+                coefficient is negative or cannot be stored as a finite float32,
+                or both friction coefficients are supplied and ``mu_static < mu``.
+        """
+        material_a = self._material_ids.get(material_a, -1) if isinstance(material_a, str) else material_a
+        material_b = self._material_ids.get(material_b, -1) if isinstance(material_b, str) else material_b
+        self._validate_material_id(material_a)
+        self._validate_material_id(material_b)
+        properties = {}
+        for name, value in (
+            ("mu", mu),
+            ("mu_static", mu_static),
+            ("mu_torsional", mu_torsional),
+            ("mu_rolling", mu_rolling),
+            ("restitution", restitution),
+        ):
+            if value is None:
+                continue
+            if not 0.0 <= value <= np.finfo(np.float32).max:
+                raise ValueError(
+                    f"Invalid contact material pair {name} {value!r}. Expected a finite nonnegative float32."
+                )
+            properties[name] = float(value)
+        if not properties:
+            raise ValueError("Supply at least one contact material pair coefficient.")
+        if mu is not None and mu_static is not None and mu_static < mu:
+            raise ValueError("Material pair mu_static must be at least mu.")
+        self._material_pairs[material_pair_key(int(material_a), int(material_b))] = properties
+
     def add_builder(
         self,
         builder: ModelBuilder,
@@ -7222,6 +7456,10 @@ class ModelBuilder:
         To add many copies of the same builder to the current world, call
         :meth:`replicate` with ``separate_worlds=False`` instead of calling this method in
         a loop; it merges all copies in one batched pass.
+
+        Material names identify the same material across builders. Incoming pair
+        settings replace existing settings for the same named pair and emit a
+        :class:`~newton.NewtonWarning` when the coefficients differ.
 
         The source builder acts as a template: merged entries may share objects
         with it (and across copies when replicating). Mutating such entries in
@@ -7549,11 +7787,26 @@ class ModelBuilder:
         for declaration in declarations.values():
             self.add_custom_attribute(declaration)
 
+        variant_materials = {}
+        for variant, snapshot in zip(variants, variant_set.variants, strict=True):
+            material_ids = self._merge_material_registry(variant)
+            for shape in snapshot.shapes:
+                material_id = shape.values.get("shape_material_id", -1)
+                if material_id >= 0:
+                    material_id = material_ids[material_id]
+                    shape.values["shape_material_id"] = variant_materials.setdefault(
+                        material_id, len(variant_materials)
+                    )
+
         # A row's builder flags are the union over the shapes it can hold, which all have the row's
         # role, so contact pairs and joint filters include every one of them.
+        material_ids = tuple(variant_materials)
         row_start = self.shape_count
         for row in rows:
             shape = self._append_shape_row(row.seed, body, world, row.label)
+            material_id = row.seed.values.get("shape_material_id", -1)
+            if material_id >= 0:
+                self.shape_material_id[shape] = material_ids[material_id]
             flags = 0
             for candidate in row.candidates:
                 flags |= int(candidate.values["shape_flags"])
@@ -7562,7 +7815,7 @@ class ModelBuilder:
             self.body_shapes[body].append(shape)
             if flags & ShapeFlags.COLLIDE_SHAPES:
                 self._add_joint_collision_filter_pairs(shape, body)
-        self._body_variants[body] = _BodyVariants(variant_set, row_start, initial)
+        self._body_variants[body] = _BodyVariants(variant_set, row_start, initial, material_ids)
 
     def _shape_row_attributes(self) -> list[str]:
         """Builder SHAPE attributes copied verbatim between shapes."""
@@ -7575,8 +7828,10 @@ class ModelBuilder:
     def _append_shape_row(self, row: _VariantShape, body: int, world: int, label: str) -> int:
         """Append a shape with the attributes of ``row``, attached to ``body`` in ``world``."""
         shape = self.shape_count
+        self._append_shape_material_id(shape, row.values.get("shape_material_id", -1))
         for name, value in row.values.items():
-            getattr(self, name).append(value)
+            if name != "shape_material_id":
+                getattr(self, name).append(value)
         self.shape_body[shape] = body
         self.shape_world[shape] = world
         self.shape_label[shape] = label
@@ -7878,8 +8133,9 @@ class ModelBuilder:
             for child_shape in self.body_shapes[child]:
                 if not self._shape_filters_parent(child_shape):
                     continue
+                world = self.shape_world[child_shape] if parent == -1 else -1
                 for parent_shape in self.body_shapes[parent]:
-                    if not self._shape_filters_parent(parent_shape):
+                    if not self._shape_filters_parent(parent_shape, world):
                         continue
                     self.add_shape_collision_filter_pair(parent_shape, child_shape)
 
@@ -8622,7 +8878,7 @@ class ModelBuilder:
             loops or change the guide order during simulation.
 
         Args:
-            route: At least two ordered route guides.
+            route: At least two ordered guides. The first and last must be anchors.
             label: Tendon name; defaults to ``tendon_{index}``.
             custom_attributes: Values of declared ``TENDON``-frequency attributes.
                 Guide and incoming-span attributes are supplied on each :class:`TendonGuide`.
@@ -8633,8 +8889,8 @@ class ModelBuilder:
 
         Raises:
             TypeError: If a route entry is not a :class:`~newton.TendonGuide`.
-            ValueError: If geometry, material parameters, body references, or
-                dynamic-routing topology are invalid.
+            ValueError: If the route has fewer than two guides, either endpoint is not an anchor,
+                or its geometry, material parameters, body references, or dynamic-routing topology are invalid.
         """
         route = tuple(route)
         if len(route) < 2:
@@ -8689,6 +8945,9 @@ class ModelBuilder:
                 guide_type = TendonGuideType(guide.guide_type)
             except (TypeError, ValueError) as error:
                 raise ValueError(f"Invalid tendon guide type: {guide.guide_type}") from error
+            if guide_type != TendonGuideType.ANCHOR and index in (0, len(route) - 1):
+                end = "first" if index == 0 else "last"
+                raise ValueError(f"The {end} guide of an open tendon must be an ANCHOR, got {guide_type.name}")
             if guide.orientation not in (-1, 1):
                 raise ValueError("Tendon guide orientation must be -1 or 1")
 
@@ -8731,8 +8990,6 @@ class ModelBuilder:
 
             if guide.dynamic and guide_type != TendonGuideType.ROLLER:
                 raise ValueError("dynamic routing is only supported for ROLLER tendon guides")
-            if guide.dynamic and index in (0, len(route) - 1):
-                raise ValueError("A dynamic ROLLER tendon guide must have guides on both sides")
             if guide.dynamic and previous_dynamic:
                 raise ValueError("Consecutive dynamic ROLLER tendon guides are not supported")
             previous_dynamic = guide.dynamic
@@ -9305,6 +9562,7 @@ class ModelBuilder:
                 "mimic_joint": self.joint_mimic_joint[i],
                 "mimic_coeffs": self.joint_mimic_coeffs[i],
                 "parent": parent,
+                "original_parent": parent,
                 "child": child,
                 "original_id": i,
             }
@@ -9881,9 +10139,14 @@ class ModelBuilder:
         self.joint_mimic_joint.clear()
         self.joint_mimic_coeffs.clear()
         for joint in retained_joints:
+            parent = body_remap[joint["parent"]]
+            filter_parent = joint["collision_filter_parent"]
+            if parent == -1 and joint["original_parent"] != -1:
+                # Bodies merged into the world filter nothing (see below), so neither may later static shapes.
+                filter_parent = False
             self.joint_label.append(joint["label"])
             self.joint_type.append(joint["type"])
-            self.joint_parent.append(body_remap[joint["parent"]])
+            self.joint_parent.append(parent)
             self.joint_child.append(body_remap[joint["child"]])
             self.joint_q_start.append(len(self.joint_q))
             self.joint_qd_start.append(len(self.joint_qd))
@@ -9897,7 +10160,7 @@ class ModelBuilder:
             self.joint_cts.extend(joint["cts"])
             self.joint_armature.extend(joint["armature"])
             self.joint_enabled.append(joint["enabled"])
-            self.joint_collision_filter_parent.append(joint["collision_filter_parent"])
+            self.joint_collision_filter_parent.append(filter_parent)
             self.joint_X_p.append(joint["parent_xform"])
             self.joint_X_c.append(joint["child_xform"])
             self.joint_dof_dim.append(joint["axis_dim"])
@@ -10373,6 +10636,9 @@ class ModelBuilder:
         if cfg.is_site:
             cfg._validate_site(label or f"shape_{self.shape_count}")
 
+        if cfg.material_id is not None:
+            self._validate_material_id(cfg.material_id)
+
         resolved_opacity = opacity
         if resolved_opacity is None and src is not None:
             resolved_opacity = getattr(src, "opacity", None)
@@ -10416,6 +10682,8 @@ class ModelBuilder:
         self.shape_material_kd.append(cfg.kd)
         self.shape_material_kf.append(cfg.kf)
         self.shape_material_ka.append(cfg.ka)
+        if cfg.material_id is not None or self._shape_material_id is not None:
+            self._append_shape_material_id(shape, int(cfg.material_id) if cfg.material_id is not None else -1)
         self.shape_material_mu.append(cfg.mu)
         self.shape_material_mu_static.append(cfg.mu_static)
         self.shape_material_restitution.append(cfg.restitution)
@@ -10464,15 +10732,17 @@ class ModelBuilder:
         for parent_body, joint_idx in self.joint_parents.get(body, ()):
             if not self.joint_collision_filter_parent[joint_idx]:
                 continue
+            world = self.shape_world[shape] if parent_body == -1 else -1
             for parent_shape in self.body_shapes[parent_body]:
-                if not self._shape_filters_parent(parent_shape):
+                if not self._shape_filters_parent(parent_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(parent_shape, shape)
         for child_body, joint_idx in self.joint_children.get(body, ()):
             if not self.joint_collision_filter_parent[joint_idx]:
                 continue
+            world = self.shape_world[shape] if body == -1 else -1
             for child_shape in self.body_shapes[child_body]:
-                if not self._shape_filters_parent(child_shape):
+                if not self._shape_filters_parent(child_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(shape, child_shape)
 
@@ -11651,6 +11921,11 @@ class ModelBuilder:
                             kf=self.shape_material_kf[shape],
                             ka=self.shape_material_ka[shape],
                             mu=self.shape_material_mu[shape],
+                            material_id=(
+                                self._shape_material_id[shape]
+                                if self._shape_material_id is not None and self._shape_material_id[shape] >= 0
+                                else None
+                            ),
                             mu_static=self.shape_material_mu_static[shape],
                             restitution=self.shape_material_restitution[shape],
                             mu_torsional=self.shape_material_mu_torsional[shape],
@@ -13125,9 +13400,9 @@ class ModelBuilder:
         resolved_opacity = _validate_opacity(1.0 if opacity is None else opacity, "Triangle opacity")
 
         # compute basis for 2D rest pose
-        p = self.particle_q[i]
-        q = self.particle_q[j]
-        r = self.particle_q[k]
+        p = _as_vec3(self.particle_q[i])
+        q = _as_vec3(self.particle_q[j])
+        r = _as_vec3(self.particle_q[k])
 
         qp = q - p
         rp = r - p
@@ -13393,13 +13668,13 @@ class ModelBuilder:
         edge_kd = edge_kd if edge_kd is not None else self.default_edge_kd
 
         # compute rest angle
-        x3 = self.particle_q[k]
-        x4 = self.particle_q[l]
+        x3 = _as_vec3(self.particle_q[k])
+        x4 = _as_vec3(self.particle_q[l])
         if rest is None:
             rest = 0.0
             if i != -1 and j != -1:
-                x1 = self.particle_q[i]
-                x2 = self.particle_q[j]
+                x1 = _as_vec3(self.particle_q[i])
+                x2 = _as_vec3(self.particle_q[j])
 
                 n1 = wp.normalize(wp.cross(x3 - x1, x4 - x1))
                 n2 = wp.normalize(wp.cross(x4 - x2, x3 - x2))
@@ -13791,7 +14066,7 @@ class ModelBuilder:
         #     p = wp.quat_rotate(rot, v * scale) + pos
         #     self.add_particle(p, vel, 0.0, radius=particle_radius)
         vertices_np = np.array(vertices) * scale
-        rot_mat_np = np.array(wp.quat_to_matrix(rot), dtype=np.float32).reshape(3, 3)
+        rot_mat_np = np.array(wp.quat_to_matrix(_as_quat(rot)), dtype=np.float32).reshape(3, 3)
         verts_3d_np = np.dot(vertices_np, rot_mat_np.T) + pos
         self.add_particles(
             verts_3d_np.tolist(),
@@ -13919,7 +14194,7 @@ class ModelBuilder:
         points = np.stack(np.meshgrid(px, py, pz)).reshape(3, -1).T
 
         # apply transform to points
-        rot_mat = wp.quat_to_matrix(rot)
+        rot_mat = wp.quat_to_matrix(_as_quat(rot))
         points = points @ np.array(rot_mat).reshape(3, 3).T + np.array(pos)
         velocity = np.broadcast_to(np.array(vel).reshape(1, 3), points.shape)
 
@@ -14058,6 +14333,8 @@ class ModelBuilder:
         start_tet = self.tet_count
 
         mass = cell_x * cell_y * cell_z * density
+        pos = _as_vec3(pos)
+        rot = _as_quat(rot)
 
         for z in range(dim_z + 1):
             for y in range(dim_y + 1):
@@ -14319,7 +14596,8 @@ class ModelBuilder:
         start_vertex = len(self.particle_q)
         start_tet = self.tet_count
 
-        pos = wp.vec3(pos[0], pos[1], pos[2])
+        pos = _as_vec3(pos)
+        rot = _as_quat(rot)
         # add particles
         for vi, v in enumerate(vertices):
             p = wp.quat_rotate(rot, wp.vec3(v[0], v[1], v[2]) * scale) + pos
@@ -16423,6 +16701,7 @@ class ModelBuilder:
         device: Devicelike | None = None,
         *,
         requires_grad: bool = False,
+        material_pairs_per_world: bool = False,
         skip_all_validations: bool = False,
         skip_validation_worlds: bool = False,
         skip_validation_joints: bool = False,
@@ -16441,6 +16720,8 @@ class ModelBuilder:
         Args:
             device: The simulation device to use (e.g., 'cpu', 'cuda'). If None, uses the current Warp device.
             requires_grad: If True, enables gradient computation for the model (for differentiable simulation).
+            material_pairs_per_world: Experimental option to allocate independent material pair values per world.
+                The default stores one shared row. See :attr:`Model.material_pair_values`.
             skip_all_validations: If True, skips all validation checks. Use for maximum performance when
                 you are confident the model is valid. Also skips mass/inertia correction, including bounds
                 and balancing. Use individual skip flags to retain these corrections. Default is False.
@@ -16519,7 +16800,10 @@ class ModelBuilder:
 
                 with self._raw_array_access():
                     return self._finalize_impl(
-                        device=device, requires_grad=requires_grad, validate_inertia=validate_inertia
+                        device=device,
+                        requires_grad=requires_grad,
+                        validate_inertia=validate_inertia,
+                        material_pairs_per_world=material_pairs_per_world,
                     )
             finally:
                 self._variant_shape_rows.remove(self)
@@ -16534,6 +16818,7 @@ class ModelBuilder:
         *,
         requires_grad: bool = False,
         validate_inertia: bool = True,
+        material_pairs_per_world: bool = False,
     ) -> Model:
         # construct world starts by ensuring they are cumulative and appending
         # tail-end global counts and sum total counts over the entire model.
@@ -16898,6 +17183,20 @@ class ModelBuilder:
             m.shape_material_kd = wp.array(self.shape_material_kd, dtype=wp.float32, requires_grad=requires_grad)
             m.shape_material_kf = wp.array(self.shape_material_kf, dtype=wp.float32, requires_grad=requires_grad)
             m.shape_material_ka = wp.array(self.shape_material_ka, dtype=wp.float32, requires_grad=requires_grad)
+            m.material_names = tuple(self._material_names.values())
+            # Configured pairs always come with shape IDs, so pair lookups never read a missing array.
+            if self._material_names and (self._shape_material_id is not None or self._material_pairs):
+                shape_material_id = self._shape_material_id
+                if shape_material_id is None:
+                    shape_material_id = [-1] * self.shape_count
+                m.shape_material_id = wp.array(shape_material_id, dtype=wp.int32)
+            if self._material_pairs:
+                pair_keys = sorted(self._material_pairs)
+                row_count = m.world_count if material_pairs_per_world else 1
+                values = np.empty((row_count, len(pair_keys)), dtype=MaterialPairProperties.numpy_dtype())
+                for name in values.dtype.names:
+                    values[name][:] = [self._material_pairs[key].get(name, -1.0) for key in pair_keys]
+                m._set_material_pair_table(pair_keys, values)
             m.shape_material_mu = wp.array(self.shape_material_mu, dtype=wp.float32, requires_grad=requires_grad)
             m.shape_material_restitution = wp.array(
                 self.shape_material_restitution, dtype=wp.float32, requires_grad=requires_grad
@@ -17538,6 +17837,8 @@ class ModelBuilder:
 
                 tendon_start = [*self.tendon_start, guide_count]
                 m.tendon_start = wp.array(tendon_start, dtype=wp.int32)
+                # Each preceding open tendon has one fewer segment than guides.
+                m.tendon_segment_start = wp.array([g - t for t, g in enumerate(tendon_start)], dtype=wp.int32)
                 m.tendon_guide_body = wp.array(self.tendon_guide_body, dtype=wp.int32)
                 m.tendon_guide_type = wp.array(self.tendon_guide_type, dtype=wp.int32)
                 m.tendon_guide_radius = wp.array(

@@ -389,7 +389,6 @@ class ImGuiBackend:
         style.grab_rounding = 0.0
         style.tab_rounding = 0.0
         style.tab_border_size = 0.0
-        # style.tab_min_width_for_close_button = 0.0  # Not available in imgui_bundle
         style.color_button_position = self.imgui.Dir_.right
         style.button_text_align = (0.5, 0.5)
         style.selectable_text_align = (0.0, 0.0)
@@ -461,6 +460,11 @@ class ImGuiBackend:
         self._frame_time = now
 
         self.imgui.set_current_context(self._context)
+        fonts = self.io.fonts
+        if not fonts.fonts:
+            # add_font_default() makes the same choice, but asserts when the DPI changes it within the first frames.
+            use_vector = self.imgui.internal.im_font_atlas_heuristic_should_use_default_vector_font(fonts)
+            (fonts.add_font_default_vector if use_vector else fonts.add_font_default_bitmap)()
         self.imgui.new_frame()
         self._frame_recovery_state = self.imgui.internal.ErrorRecoveryState()
         self.imgui.internal.error_recovery_store_state(self._frame_recovery_state)

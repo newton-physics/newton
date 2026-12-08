@@ -3011,7 +3011,7 @@ def parse_usd(
     # that couples a follower joint to a leader (reference) joint with a gearing ratio.
     # PhysX convention: jointPos + gearing * refJointPos + offset = 0
     # Newton/URDF convention: joint0 = coef0 + coef1 * joint1
-    # Therefore: coef1 = -gearing, coef0 = -offset
+    # Therefore: coef1 = -gearing, coef0 = -offset, with PhysX degrees converted to radians.
     for joint_path, joint_idx in path_joint_map.items():
         joint_prim = stage.GetPrimAtPath(joint_path)
         if not joint_prim or not joint_prim.IsValid():
@@ -3072,7 +3072,15 @@ def parse_usd(
             offset_attr = joint_prim.GetAttribute(f"physxMimicJoint:{axis_instance}:offset")
             offset = float(offset_attr.Get()) if offset_attr and offset_attr.HasValue() else 0.0
 
-            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(-offset, -gearing))
+            # PhysX authors angular coordinates in degrees. Only prismatic joints are linear:
+            # PhysX accepts a generic joint in a mimic only with all translations locked.
+            # Scale the equation into Newton coordinates: gearing * follower_scale / leader_scale.
+            follower_scale = 1.0 if joint_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            leader_prim = stage.GetPrimAtPath(leader_path)
+            leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
+
+            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
 
             if verbose:
                 logger.info(

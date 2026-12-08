@@ -383,7 +383,7 @@ def run_vbd_model(test, model, num_frames=80, substeps=12, fps=60, **solver_kwar
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
@@ -811,7 +811,10 @@ def test_vbd_tendon_diagnostics_match_final_pose(test, device):
         state_1 = model.state()
 
         dt = 1.0 / 60.0
-        solver.step(state_0, state_1, model.control(), None, dt)
+        obs = solver.observables(
+            {solver.ObservableKind.TENDON_SEGMENT_TENSION, solver.ObservableKind.TENDON_SEGMENT_LENGTH}
+        )
+        solver.step(state_0, state_1, model.control(), None, dt, observables=obs)
 
         body_q = state_1.body_q.numpy()
         final_length = float(np.linalg.norm(body_q[body_r][:3] - body_q[body_l][:3]))
@@ -821,6 +824,8 @@ def test_vbd_tendon_diagnostics_match_final_pose(test, device):
         length_rate = (final_length - initial_length) / dt
         material_tension = max((final_length - rest_length) / compliance, 0.0)
         total_tension = max(material_tension + damping * length_rate, 0.0)
+        test.assertAlmostEqual(float(obs.tendon_segment_length.numpy()[0]), final_length, delta=1.0e-6)
+        test.assertAlmostEqual(float(obs.tendon_segment_tension.numpy()[0]), total_tension, delta=1.0e-3)
         reported_material_tension = float(solver.tendon_segment_material_tension.numpy()[0])
         reported_lambda = float(solver.tendon_segment_lambda.numpy()[0])
         routing_damping_tension = float(solver.tendon_segment_damping_tension.numpy()[0])
@@ -1155,7 +1160,7 @@ def test_vbd_slack_pinhole_does_not_redistribute(test, device):
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
+        collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = collision_pipeline.contacts()
 
         initial = solver.tendon_segment_rest_length.numpy().copy()

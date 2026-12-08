@@ -101,6 +101,18 @@ _WARP_SDF_CONSTANT_CONVERSION_WARNING_RE = (
     r")+"
     r"^\d+ warnings? generated\.\n?"
 )
+# Warp types the literal in mujoco-warp's `wp.uint32(0x80000000)` as int32, so the CPU compiler warns
+# whenever an example compiles the sensor module on a cold kernel cache. Remove once
+# https://github.com/NVIDIA/warp/issues/2499 is fixed.
+_MUJOCO_WARP_SENSOR_CONSTANT_CONVERSION_WARNING_RE = (
+    r"(?m)"
+    r"(?:^.*wp_mujoco_warp\._src\.sensor_[^\n]*\.cpp:\d+:\d+: warning: "
+    r"implicit conversion from 'long' to 'const wp::int32'.*\n"
+    r"^.*\n"
+    r"^.*\n"
+    r")+"
+    r"^\d+ warnings? generated\.\n?"
+)
 _KAMINO_NON_FLOATING_ROOT_WARNING_RE = (
     r"(?m)^.*Model has articulations whose root is not a free joint attached to the world, "
     r"disabling floating base resets for those worlds\..*\n?"
@@ -344,6 +356,7 @@ def _register_example_allow_output_regexes(output, *, is_cuda: bool) -> None:
     _register_output_regexes(output, _EXAMPLE_ALLOW_OUTPUT_REGEXES, required=False)
     if not is_cuda:
         output.add_pattern(_WARP_CUDA_UNAVAILABLE_OUTPUT_RE, stream="stderr", required=False)
+        output.add_pattern(_MUJOCO_WARP_SENSOR_CONSTANT_CONVERSION_WARNING_RE, stream="stderr", required=False)
 
 
 def add_example_batch(cls: type, name: str, variants: list[dict[str, Any]]):
@@ -416,6 +429,24 @@ class TestExampleOutputRegexes(unittest.TestCase):
 
         self.assertTrue(result.wasSuccessful(), result.failures)
         self.assertEqual(output.getvalue(), stderr)
+
+    def test_mujoco_warp_sensor_compile_warning_is_allowed_on_cpu(self):
+        """Allow the CPU compiler's warning about mujoco-warp's sensor constant, and only on CPU."""
+        source = "/cache/1.19.0/wp_mujoco_warp._src.sensor_018a8d0_p1_t2/wp_mujoco_warp._src.sensor_018a8d0.cpp"
+        stderr = "".join(
+            f"{source}:{line}:29: warning: implicit conversion from 'long' to 'const wp::int32' "
+            "(aka 'const int') changes value from 2147483648 to -2147483648 [-Wconstant-conversion]\n"
+            f" {line} |     const wp::int32 var_0 = 2147483648;\n"
+            "       |                     ~~~~~   ^~~~~~~~~~\n"
+            for line in (9985, 9992)
+        )
+        stderr += "2 warnings generated.\n"
+        for is_cuda, allowed in ((False, True), (True, False)):
+            with self.subTest(is_cuda=is_cuda):
+                output = newton.tests.unittest_utils._OutputCapture()
+                _register_example_allow_output_regexes(output, is_cuda=is_cuda)
+                output.record("stderr", stderr)
+                self.assertEqual(output._check_output() is None, allowed)
 
     def test_allowlisted_deprecation_does_not_hide_other_example_stderr(self):
         """Reject unrelated stderr following an acknowledged deprecation."""
@@ -827,6 +858,13 @@ class TestTendonExamples(unittest.TestCase):
     """Exercise the experimental massless tendon examples."""
 
 
+add_example_test(
+    TestTendonExamples,
+    name="tendon.example_tendon_arm",
+    devices=test_devices,
+    use_viewer=True,
+    test_options={"num-frames": 360},  # Reach the firm press after the light press at 4.5 s.
+)
 add_example_test(
     TestTendonExamples,
     name="tendon.example_tendon_pulley",
@@ -2123,6 +2161,16 @@ add_example_test(
                 "dynamics-solver": "scc",
                 "use-kamino-contacts": True,
                 "ldl": True,
+            },
+        },
+        {
+            "test_suffix": "scc_moreau_newton_contacts",
+            "test_options": {
+                "requires": ("git", "pxr.Usd"),
+                "num-frames": 120,
+                "dynamics-solver": "scc",
+                "use-kamino-contacts": False,
+                "integrator": "moreau",
             },
         },
     ],
