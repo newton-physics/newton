@@ -5,6 +5,7 @@
 
 import itertools
 import unittest
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -30,14 +31,13 @@ _JITTER_STRIDE = 16
 _REST_JITTER_LIMIT = 1.5e-6
 """Largest accepted rest jitter of the cloth stack [m].
 
-The limit is the geometric mean of the largest jitter with the scaling and the smallest
-jitter without it, so it has a factor of ten to each side. The two values come from 222
-runs of the stack on a CPU and on a CUDA device. To stand in for the rounding differences
-between platforms and for the nondeterministic CUDA summation order, most runs moved each
-start position by a random offset of up to 1 um or 0.1 mm:
+The limit has a factor of at least four to each side. It comes from 444 runs of the stack
+on a CPU and on a CUDA device. To stand in for the rounding differences between platforms
+and for the nondeterministic CUDA summation order, most runs moved each start position by a
+random offset of up to 1 um or 0.1 mm:
 
-- with the scaling the jitter was 0.014 um to 0.14 um (the lower value is float32 rounding);
-- without the scaling the jitter was 16 um to 26 um.
+- with the scaling the jitter was 0.014 um to 0.37 um (the lower value is float32 rounding);
+- without the scaling the jitter was 13 um to 29 um.
 """
 
 
@@ -148,56 +148,47 @@ def test_hessian_scales_bound_coupled_contact_blocks(test, device):
     np.testing.assert_array_equal(disabled.numpy(), 1.0)
 
 
+def _first_self_contact_response(solver, state_in, state_out, dt):
+    """Step the solver once and return what its first self-contact launch adds.
+
+    Returns:
+        The particle forces [N] and the particle Hessian blocks [N/m] that the first launch of
+        the self-contact kernel adds to the solver's accumulators.
+    """
+    responses = []
+    launch = wp.launch
+
+    def record(*args, **kwargs):
+        if kwargs.get("kernel") is not accumulate_self_contact_force_and_hessian or responses:
+            return launch(*args, **kwargs)
+        before = [output.numpy().copy() for output in kwargs["outputs"]]
+        result = launch(*args, **kwargs)
+        responses.append([output.numpy() - start for output, start in zip(kwargs["outputs"], before, strict=True)])
+        return result
+
+    with mock.patch.object(wp, "launch", record):
+        solver.step(state_in, state_out, None, None, dt)
+    return responses[0]
+
+
 def test_hessian_scaling_in_self_contact_kernel(test, device):
     """The self-contact kernel doubles the blocks of two same-color vertices and keeps every force."""
     dt = 1.0 / 600.0
-    model = _pressed_pair(device, mass=1.0)
-    solver = _solver(model, hessian_scaling=False, iterations=1)
-    state_in, state_out = model.state(), model.state()
-    solver.step(state_in, state_out, None, None, dt)
-    info = solver.trimesh_collision_info
-    test.assertEqual(int(info.vertex_colliding_triangles_count.numpy().sum()), _ROW_COUNT)
-
     responses = []
     for hessian_scaling in (False, True):
-        forces = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
-        hessians = wp.zeros(model.particle_count, dtype=wp.mat33, device=device)
-        wp.launch(
-            accumulate_self_contact_force_and_hessian,
-            dim=solver.particle_self_contact_evaluation_kernel_launch_size,
-            inputs=[
-                dt,
-                0,
-                solver.particle_q_prev,
-                state_out.particle_q,
-                model.particle_colors,
-                model.tri_indices,
-                model.edge_indices,
-                info,
-                solver.particle_self_contact_margin,
-                model.soft_contact_ke,
-                model.soft_contact_kd,
-                model.soft_contact_mu,
-                solver.friction_epsilon,
-                solver.soft_contact_damping_bidirectional,
-                solver._self_contact_edge_edge_parallel_epsilon,
-                hessian_scaling,
-                model.particle_flags,
-                model.particle_mass,
-            ],
-            outputs=[forces, hessians],
-            device=device,
-        )
-        responses.append((forces.numpy(), hessians.numpy()))
+        model = _pressed_pair(device, mass=1.0)
+        solver = _solver(model, hessian_scaling, iterations=1)
+        responses.append(_first_self_contact_response(solver, model.state(), model.state(), dt))
+        info = solver.trimesh_collision_info
+        test.assertEqual(int(info.vertex_colliding_triangles_count.numpy().sum()), _ROW_COUNT)
     (forces_unscaled, hessians_unscaled), (forces_scaled, hessians_scaled) = responses
 
-    # Each of the four rows pushes the two free vertices apart with ke times the penetration.
-    q = state_out.particle_q.numpy()
-    push = _ROW_COUNT * _CONTACT_KE * (_CONTACT_MARGIN - float(q[1, 2] - q[0, 2]))
-    test.assertGreater(push, 15.0)
+    # The first launch sees the start state: the free vertices are 15 mm apart. Each of the four
+    # rows pushes them apart with ke times the penetration.
+    push = _ROW_COUNT * _CONTACT_KE * (_CONTACT_MARGIN - 0.015)
     np.testing.assert_allclose(forces_unscaled[:2, 2], [-push, push], rtol=1.0e-3)
     np.testing.assert_allclose(hessians_unscaled[:2, 2, 2], _ROW_COUNT * _CONTACT_KE, rtol=1.0e-3)
-    np.testing.assert_array_equal(forces_scaled, forces_unscaled)
+    np.testing.assert_allclose(forces_scaled, forces_unscaled, rtol=1.0e-6, atol=1.0e-6)
     # The free vertices have the weights +1 and -1 in every row: S = 2 doubles their blocks.
     np.testing.assert_allclose(hessians_scaled[:2], 2.0 * hessians_unscaled[:2], rtol=1.0e-4, atol=1.0e-2)
 
@@ -287,8 +278,6 @@ def _simulate_resting_cloth_stack(builder, device, hessian_scaling):
         iterations=10,
         particle_enable_self_contact=True,
         particle_self_contact_hessian_scaling=hessian_scaling,
-        # The limit was selected for contact damping that acts only while a contact closes.
-        soft_contact_damping_bidirectional=False,
         particle_self_contact_margin=_STACK_CONTACT_MARGIN,
         particle_self_contact_gap=_STACK_CONTACT_MARGIN,
     )
