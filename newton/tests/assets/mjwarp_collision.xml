@@ -1,0 +1,1349 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Adapted from MuJoCo Warp at revision d3c196cf5ca7d3a6c0eb7549b8c733319f982c5a.
+     https://github.com/nvtw/mujoco_warp/tree/d3c196cf5ca7d3a6c0eb7549b8c733319f982c5a/mujoco_warp/_src
+     Case-level source attributes override the test named on the suite. GJK case names omit the test_ prefix.
+     GJK scenes include the posed geometry used by the original queries.
+     For GJK tests with two static geoms, the second geom is attached to a free body.
+     A count is specified where the Newton manifold size is part of the assertion.
+     A hull attribute selects Newton convex-mesh dispatch. A depth check allows different witness normals. -->
+<collision_cases>
+  <suite name="driver" source="collision_driver_test.py::CollisionTest.test_collision">
+    <case name="box_plane" count="2" check="manifold">
+      <mujoco>
+        <worldbody>
+          <geom size="40 40 40" type="plane" />
+          <body pos="0 0 0.3" euler="45 0 0">
+            <freejoint />
+            <geom size="0.5 0.5 0.5" type="box" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_vf" count="1">
+      <mujoco>
+        <worldbody>
+          <body pos="0 -0.2 1.2" euler="44 46 0">
+            <freejoint />
+            <geom size="0.6 0.4 0.7" type="box" />
+          </body>
+          <body pos="0 0 0" euler="0 0 0">
+            <geom size="0.5 0.5 0.5" type="box" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_ee" count="1">
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 0" euler="0 45 0">
+            <geom size="0.5 0.5 0.5" type="box" />
+          </body>
+          <body pos="0 0 1.6" euler="44 0 90">
+            <freejoint />
+            <geom size="0.6 0.4 0.7" type="box" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_sphere" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <geom size="40 40 40" type="plane" />
+          <body pos="0 0 0.2" euler="45 0 0">
+            <freejoint />
+            <geom size="0.5" type="sphere" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_ellipsoid" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 10 .001" />
+          <body pos="0 0 .299">
+            <geom type="ellipsoid" size=".1 .2 .3" />
+            <freejoint />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_capsule" count="2" check="manifold">
+      <mujoco>
+        <worldbody>
+          <geom size="40 40 40" type="plane" />
+          <body pos="0 0 0.0" euler="30 30 0">
+            <freejoint />
+            <geom size="0.05 0.05" type="capsule" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_capsule_vertical" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <geom size="40 40 40" type="plane" />
+          <body pos="0 0 0.02">
+            <freejoint />
+            <geom size="0.05 0.05" type="capsule" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="convex_convex" count="1" hull="true">
+      <mujoco>
+        <asset>
+          <mesh name="poly" vertex="0.3 0 0 0 0.5 0 -0.3 0 0 0 -0.5 0 0 -1 1 0 1 1" face="0 1 5 0 5 4 0 4 3 3 4 2 2 4 5 1 2 5 0 2 1 0 3 2" />
+        </asset>
+        <worldbody>
+          <body pos="0.0 2.0 0.35" euler="0 0 90">
+            <freejoint />
+            <geom size="0.2 0.2 0.2" type="mesh" mesh="poly" />
+          </body>
+          <body pos="0.0 2.0 2.281" euler="180 0 0">
+            <freejoint />
+            <geom size="0.2 0.2 0.2" type="mesh" mesh="poly" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_capsule" count="1">
+      <mujoco model="two_capsules">
+        <worldbody>
+          <body>
+            <joint type="free" />
+            <geom fromto="0.62235904 0.58846647 0.651046 1.5330081 0.33564585 0.977849" size="0.05" type="capsule" />
+          </body>
+          <body>
+            <joint type="free" />
+            <geom fromto="0.5505271 0.60345304 0.476661 1.3900293 0.30709633 0.932082" size="0.05" type="capsule" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_capsule_parallel_axes" count="2" check="manifold">
+      <mujoco>
+        <worldbody>
+          <body pos="-0.09 0 0">
+            <joint type="free" />
+            <geom size="0.1 1" type="capsule" />
+          </body>
+          <body pos="0.09 0 0">
+            <joint type="free" />
+            <geom size="0.1 1" type="capsule" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_sphere" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="free" />
+            <geom pos="0 0 0" size="0.2" type="sphere" />
+          </body>
+          <body>
+            <joint type="free" />
+            <geom pos="0 0.3 0" size="0.11" type="sphere" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_capsule" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="free" />
+            <geom pos="0 0 0" size="0.25" type="sphere" />
+          </body>
+          <body>
+            <joint type="free" />
+            <geom fromto="0.3 0 0 0.7 0 0" size="0.1" type="capsule" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_cylinder_corner" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0" />
+            <joint type="slide" axis="0 1 0" />
+            <joint type="slide" axis="0 0 1" />
+            <geom size="0.1" type="sphere" pos=".33 0 0" />
+          </body>
+          <body>
+            <geom size="0.15 0.2" type="cylinder" euler="30 45 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_cylinder_cap" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0" />
+            <joint type="slide" axis="0 1 0" />
+            <joint type="slide" axis="0 0 1" />
+            <geom size="0.1" type="sphere" pos=".26 -.14 .1" />
+          </body>
+          <body>
+            <geom size="0.15 0.2" type="cylinder" euler="30 45 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_cylinder_side" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0" />
+            <joint type="slide" axis="0 1 0" />
+            <joint type="slide" axis="0 0 1" />
+            <geom size="0.1" type="sphere" pos="0 -.26 0" />
+          </body>
+          <body>
+            <geom size="0.15 0.2" type="cylinder" euler="30 45 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_cylinder_1" count="1">
+      <mujoco>
+        <worldbody>
+          <geom size="40 40 40" type="plane" euler="3 0 0" />
+          <body pos="0 0 0.1" euler="30 30 0">
+            <freejoint />
+            <geom size="0.05 0.1" type="cylinder" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_cylinder_2" count="2">
+      <mujoco>
+        <worldbody>
+          <geom size="40 40 40" type="plane" euler="3 0 0" />
+          <body pos="0.2 0 0.04" euler="90 0 0">
+            <freejoint />
+            <geom size="0.05 0.1" type="cylinder" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_cylinder_3" count="3">
+      <mujoco>
+        <worldbody>
+          <geom size="40 40 40" type="plane" euler="3 0 0" />
+          <body pos="0.5 0 0.1" euler="3 0 0">
+            <freejoint />
+            <geom size="0.05 0.1" type="cylinder" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_plane_simple" count="2">
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="1 1 1 1 1 -1 1 -1 1 1 -1 -1 -1 1 1 -1 1 -1 -1 -1 1 -1 -1 -1" />
+        </asset>
+        <worldbody>
+          <geom size="40 40 40" type="plane" />
+          <body pos="0 0 1" euler="45 0 0">
+            <freejoint />
+            <geom type="mesh" mesh="cube" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_plane_complex">
+      <mujoco>
+        <asset>
+          <mesh name="poly" vertex="0.5 0.0 0.0 0.4 0.3 0.0 0.2 0.45 0.0 0.0 0.5 0.0 -0.2 0.45 0.0 -0.4 0.3 0.0 -0.5 0.0 0.0 -0.4 -0.3 0.0 -0.2 -0.45 0.0 0.0 -0.5 0.0 0.2 -0.45 0.0 0.4 -0.3 0.0 0.0 0.0 1.0" face="0 1 12 1 2 12 2 3 12 3 4 12 4 5 12 5 6 12 6 7 12 7 8 12 8 9 12 9 10 12 10 11 12 11 0 12 0 1 2 0 2 3 0 3 4 0 4 5 0 5 6 0 6 7 0 7 8 0 8 9 0 9 10 0 10 11 0 11 1" />
+        </asset>
+        <worldbody>
+          <geom size="40 40 40" type="plane" />
+          <body pos="0.0 2.0 0.0" euler="89 88 0">
+            <freejoint />
+            <geom size="0.2 0.2 0.2" type="mesh" mesh="poly" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_plane_rim_above_plane" count="4" check="manifold">
+      <mujoco>
+        <asset>
+          <mesh name="plate" vertex="-0.01 -0.01 -0.0002 0.01 -0.01 -0.0002 0.01 0.01 -0.0002 -0.01 0.01 -0.0002 -0.05 -0.05 0.0003 0.05 -0.05 0.0003 0.05 0.05 0.0003 -0.05 0.05 0.0003" />
+        </asset>
+        <worldbody>
+          <geom size="40 40 40" type="plane" />
+          <body>
+            <freejoint />
+            <geom type="mesh" mesh="plate" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_plane_tilted_plate" count="4">
+      <mujoco>
+        <asset>
+          <mesh name="plate" vertex="-0.05 -0.05 -0.005 0.05 -0.05 -0.005 0.05 0.05 -0.005 -0.05 0.05 -0.005 -0.05 -0.05 0.005 0.05 -0.05 0.005 0.05 0.05 0.005 -0.05 0.05 0.005" />
+        </asset>
+        <worldbody>
+          <geom size="40 40 40" type="plane" />
+          <body pos="0 0 0.0014" euler="3 0 0">
+            <freejoint />
+            <geom type="mesh" mesh="plate" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_box_shallow" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <geom type="box" pos="0 0 0" size=".5 .5 .5" />
+          <body pos="-0.6 -0.6 0.7">
+            <geom type="sphere" size="0.5" />
+            <freejoint />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_box_edge" count="1">
+      <mujoco>
+        <worldbody>
+          <geom type="box" pos="0 0 0" size=".5 .4 .9" />
+          <body pos="0.4 0.2 0.8" euler="0 -40 0">
+            <geom type="capsule" size="0.5 0.8" />
+            <freejoint />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_box_corner" count="2">
+      <mujoco>
+        <worldbody>
+          <geom type="box" pos="0 0 0" size=".5 .55 .6" />
+          <body pos="0.55 0.6 0.65" euler="0 0 0">
+            <geom type="capsule" size="0.4 0.6" />
+            <freejoint />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_box_face_tip" count="1">
+      <mujoco>
+        <worldbody>
+          <geom type="box" pos="0 0 0" size=".5 .4 .9" />
+          <body pos="0 0 1.5">
+            <geom type="capsule" size="0.5 0.8" />
+            <freejoint />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_box_face_flat" count="2">
+      <mujoco>
+        <worldbody>
+          <geom type="box" pos="0 0 0" size=".5 .7 .9" />
+          <body pos="0.5 0.2 0.0" euler="0 0 0">
+            <geom type="capsule" size="0.2 0.4" />
+            <freejoint />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_box_skewer_face" count="2">
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="0.4 0.3 0.2" />
+          <body pos="0 0.01 0.05">
+            <geom type="capsule" size="0.1 0.5" />
+            <freejoint />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_box_skewer_edge" count="1">
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="1 0.1 0.1" />
+          <body pos="0 0.01 0">
+            <geom type="capsule" size="0.05 1" euler="45 0 0" />
+            <freejoint />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_sphere_coincident" count="1" check="depth" source="test_coincident_sphere_contacts">
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom size="0.1" euler="90 0 0" />
+          </body>
+          <body>
+            <freejoint />
+            <geom size="0.1" euler="0 90 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_sphere_coincident_parallel_axes" count="1" check="depth" source="test_coincident_sphere_contacts">
+      <mujoco>
+        <worldbody>
+          <body euler="30 45 60">
+            <joint type="slide" />
+            <geom size="0.1" />
+          </body>
+          <body euler="30 0 0">
+            <body euler="0 45 60">
+              <joint type="slide" />
+              <geom size="0.1" />
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_capsule_on_axis" count="1" check="depth" source="test_coincident_sphere_contacts">
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom size="0.05" pos="0 0.1 0" euler="0 90 0" />
+          </body>
+          <body>
+            <freejoint />
+            <geom size="0.05 0.3" type="capsule" euler="90 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_capsule_crossing_axes" count="1" check="depth" source="test_coincident_sphere_contacts">
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom size="0.05 0.3" type="capsule" euler="0 90 0" />
+          </body>
+          <body>
+            <freejoint />
+            <geom size="0.05 0.3" type="capsule" euler="90 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="sphere_cylinder_side_on_axis" count="1" check="depth" source="test_coincident_sphere_contacts">
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom size="0.05" euler="90 0 0" />
+          </body>
+          <body>
+            <geom size="0.1 0.3" type="cylinder" euler="0 90 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="hfield_mesh" check="depth" source="test_hfield_collision">
+      <mujoco>
+        <asset>
+          <hfield name="terrain" nrow="3" ncol="3" size="1 1 0.1 0.1" />
+          <mesh name="box" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="terrain" pos="0 0 0" />
+          <body pos=".0 .0 .15">
+            <freejoint />
+            <geom type="mesh" mesh="box" size=".1 .1 .1" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_capsule_aligned_frame" count="2" source="test_plane_capsule_aligned_frame">
+      <mujoco>
+        <default>
+          <geom margin="1" />
+        </default>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" zaxis="1 1 1" />
+          <body>
+            <freejoint />
+            <geom type="capsule" size=".08 .2" zaxis="1 1 1" mass="1" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_mesh_gjk_tuned_direction" count="3" source="test_box_mesh_gjk_tuned_direction">
+      <mujoco>
+        <asset>
+          <mesh name="chip" vertex="-.03 -.02 -.006 .03 -.02 -.006 -.03 .02 -.006 .03 .02 -.006 -.03 -.02 .006 .03 -.02 .006 -.03 .02 .006 .03 .02 .006" />
+        </asset>
+        <worldbody>
+          <geom type="box" size=".61 .37 .1" />
+          <body pos=".43669 .13521 .11072" quat="-.71431 -.088377 .081303 .68945">
+            <freejoint />
+            <geom type="mesh" mesh="chip" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="tilted_box_mesh_margin_multiccd" count="2" source="test_tilted_box_mesh_margin_multiccd">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <asset>
+          <mesh name="floor" vertex="-1 -1 -0.1 1 -1 -0.1 1 1 -0.1 -1 1 -0.1 -1 -1 0.0 1 -1 0.0 1 1 0.0 -1 1 0.0" />
+        </asset>
+        <worldbody>
+          <geom name="floor" type="mesh" mesh="floor" margin="0.05" />
+          <body pos="0 0 0.13" euler="5 0 0">
+            <freejoint />
+            <geom name="box" type="box" size="0.1 0.1 0.1" margin="0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="ccd_margin_dist" count="1" check="manifold" source="test_ccd_margin_dist">
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 0">
+            <freejoint />
+            <geom type="ellipsoid" size="0.15 0.15 0.25" margin="0.01" gap="0.2" />
+          </body>
+          <body pos="0 0 0.35">
+            <freejoint />
+            <geom type="ellipsoid" size="0.1 0.1 0.05" margin="0.01" gap="0.2" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_margin_0.195" count="4" source="test_box_box_margin">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom name="box1" type="box" size=".1 .1 .1" margin="0.01" />
+          </body>
+          <body pos="0.02 0.01 0.195" euler="0 0 10">
+            <freejoint />
+            <geom name="box2" type="box" size=".1 .1 .1" margin="0.01" />
+          </body>
+        </worldbody>
+        <contact>
+
+        </contact>
+      </mujoco>
+    </case>
+    <case name="box_box_margin_0.205" count="4" source="test_box_box_margin">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom name="box1" type="box" size=".1 .1 .1" margin="0.01" />
+          </body>
+          <body pos="0.02 0.01 0.205" euler="0 0 10">
+            <freejoint />
+            <geom name="box2" type="box" size=".1 .1 .1" margin="0.01" />
+          </body>
+        </worldbody>
+        <contact>
+
+        </contact>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_multiccd_margin_2.05" count="4" source="test_mesh_mesh_multiccd_margin" hull="true" check="manifold">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <asset>
+          <mesh name="box" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom name="m1" type="mesh" mesh="box" margin="0.05" />
+          </body>
+          <body pos="0 0 2.05">
+            <freejoint />
+            <geom name="m2" type="mesh" mesh="box" margin="0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_multiccd_margin_1.95" count="4" source="test_mesh_mesh_multiccd_margin" hull="true" check="manifold">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <asset>
+          <mesh name="box" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint />
+            <geom name="m1" type="mesh" mesh="box" margin="0.05" />
+          </body>
+          <body pos="0 0 1.95">
+            <freejoint />
+            <geom name="m2" type="mesh" mesh="box" margin="0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_box_side_edge_margin_multiccd_0.17" count="2" source="test_cylinder_box_side_edge_margin_multiccd" check="manifold">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <worldbody>
+          <geom name="floor" type="box" size="1 1 0.1" margin="0.05" />
+          <body pos="0 0 0.17">
+            <freejoint />
+            <geom name="cyl" type="cylinder" zaxis="1 0 0" size="0.05 0.2" margin="0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_box_side_edge_margin_multiccd_0.08" count="2" source="test_cylinder_box_side_edge_margin_multiccd" check="manifold">
+      <mujoco>
+        <option>
+          <flag multiccd="enable" />
+        </option>
+        <worldbody>
+          <geom name="floor" type="box" size="1 1 0.1" margin="0.05" />
+          <body pos="0 0 0.08">
+            <freejoint />
+            <geom name="cyl" type="cylinder" zaxis="1 0 0" size="0.05 0.2" margin="0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_gjk_tuned_direction_overlap" count="3" source="test_mesh_mesh_gjk_tuned_direction" hull="true" check="manifold">
+      <mujoco>
+        <asset>
+          <mesh name="board" vertex="-.007 -.0946 -.153 .007 -.0946 -.153 -.007 .0946 -.153 .007 .0946 -.153 -.007 -.0946 .153 .007 -.0946 .153 -.007 .0946 .153 .007 .0946 .153" />
+          <mesh name="object" vertex="-.0007394 .002954 -.05126 .00003213 .002986 -.04854 -.0004383 .003374 .04446 -.00002483 .003162 .04452 -.0005316 .003203 .04785 .001198 .001637 .04815" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="board" />
+          <body pos=".0096252 -.0027355 -.021315" quat=".51669 .01087 -.015833 .85596">
+            <freejoint />
+            <inertial pos="0 0 0" mass="1" diaginertia=".01 .01 .01" />
+            <geom type="mesh" mesh="object" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_mesh_polygon_contacts_overlap" source="test_plane_mesh_polygon_contacts">
+      <mujoco>
+        <asset>
+          <mesh name="dummy" vertex="0 0 0 0.01 0 0 0 0.01 0 0 0 0.01" />
+          <mesh name="prism" vertex="-0.07 -0.04 -0.02 0.03 -0.05 -0.02 0.08 -0.01 -0.02 0.06 0.04 -0.02 -0.01 0.065 -0.02 -0.065 0.025 -0.02 -0.07 -0.04 0.02 0.03 -0.05 0.02 0.08 -0.01 0.02 0.06 0.04 0.02 -0.01 0.065 0.02 -0.065 0.025 0.02" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="dummy" pos="0 0 2" contype="0" conaffinity="0" />
+          <geom type="plane" size="0 0 0.01" pos="0 0 0" />
+          <body pos="0 0 0.014" euler="1 1.5 0">
+            <freejoint />
+            <geom type="mesh" mesh="prism" margin="0" gap="0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_mesh_polygon_contacts_margin_gap" source="test_plane_mesh_polygon_contacts">
+      <mujoco>
+        <asset>
+          <mesh name="dummy" vertex="0 0 0 0.01 0 0 0 0.01 0 0 0 0.01" />
+          <mesh name="prism" vertex="-0.07 -0.04 -0.02 0.03 -0.05 -0.02 0.08 -0.01 -0.02 0.06 0.04 -0.02 -0.01 0.065 -0.02 -0.065 0.025 -0.02 -0.07 -0.04 0.02 0.03 -0.05 0.02 0.08 -0.01 0.02 0.06 0.04 0.02 -0.01 0.065 0.02 -0.065 0.025 0.02" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="dummy" pos="0 0 2" contype="0" conaffinity="0" />
+          <geom type="plane" size="0 0 0.01" pos="0 0 0" />
+          <body pos="0 0 0.024" euler="1 1.5 0">
+            <freejoint />
+            <geom type="mesh" mesh="prism" margin="0.003" gap="0.005" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="plane_mesh_polygon_contacts_far_origin" source="test_plane_mesh_polygon_contacts">
+      <mujoco>
+        <asset>
+          <mesh name="dummy" vertex="0 0 0 0.01 0 0 0 0.01 0 0 0 0.01" />
+          <mesh name="prism" vertex="-0.07 -0.04 -0.02 0.03 -0.05 -0.02 0.08 -0.01 -0.02 0.06 0.04 -0.02 -0.01 0.065 -0.02 -0.065 0.025 -0.02 -0.07 -0.04 0.02 0.03 -0.05 0.02 0.08 -0.01 0.02 0.06 0.04 0.02 -0.01 0.065 0.02 -0.065 0.025 0.02" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="dummy" pos="0 0 2" contype="0" conaffinity="0" />
+          <geom type="plane" size="0 0 0.01" pos="1000000.0 0 0" />
+          <body pos="0 0 0.014" euler="1 1.5 0">
+            <freejoint />
+            <geom type="mesh" mesh="prism" margin="0" gap="0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="convex_contact_frame_parity_cylinder_cylinder_0.18" count="4" source="test_convex_contact_frame_parity">
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 0">
+            <geom type="cylinder" size="0.1 0.1 0.1" gap="0.01" />
+          </body>
+          <body pos="0 0 0.18">
+            <freejoint />
+            <geom type="cylinder" size="0.1 0.1 0.1" gap="0.01" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="convex_contact_frame_parity_cylinder_cylinder_0.205" count="4" source="test_convex_contact_frame_parity">
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 0">
+            <geom type="cylinder" size="0.1 0.1 0.1" gap="0.01" />
+          </body>
+          <body pos="0 0 0.205">
+            <freejoint />
+            <geom type="cylinder" size="0.1 0.1 0.1" gap="0.01" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_multiccd_face" count="4" source="test_cylinder_multiccd">
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="1 1 1" pos="0 0 0" />
+          <body pos="0 0 1.99">
+            <freejoint />
+            <geom type="cylinder" size=".5 1" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_multiccd_side" count="2" source="test_cylinder_multiccd">
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="1 1 1" pos="0 0 0" />
+          <body pos="0 0 1.49">
+            <freejoint />
+            <geom type="cylinder" size=".5 1" euler="90 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_multiccd_deep" count="2" source="test_cylinder_multiccd">
+      <mujoco>
+        <worldbody>
+          <geom type="cylinder" size="2 1" pos="0 0 0" />
+          <body pos="0 0 0.9">
+            <freejoint />
+            <geom type="capsule" size=".5 .5" euler="90 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_mesh_multiccd_shallow" count="2" source="test_capsule_mesh_multiccd" hull="true" check="manifold">
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="cube" />
+          <body pos="0 0 1.4">
+            <freejoint />
+            <geom type="capsule" size=".5 .5" euler="90 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_mesh_multiccd_deep" count="2" source="test_capsule_mesh_multiccd" hull="true" check="manifold">
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="cube" />
+          <body pos="0 0 0.9">
+            <freejoint />
+            <geom type="capsule" size=".5 .5" euler="90 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_mesh_multiccd_clipped" count="2" source="test_capsule_mesh_multiccd" hull="true" check="manifold">
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="cube" />
+          <body pos="0 0 1.4">
+            <freejoint />
+            <geom type="capsule" size=".5 2" euler="90 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_mesh_multiccd_tilted" count="1" source="test_capsule_mesh_multiccd" hull="true" check="manifold">
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="cube" />
+          <body pos="0 0 1.4">
+            <freejoint />
+            <geom type="capsule" size=".5 .5" euler="70 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+  </suite>
+  <suite name="gjk" source="collision_gjk_test.py::GJKTest">
+    <case name="spheres_touching" count="1" check="manifold">
+      <mujoco>
+        <worldbody>
+          <geom type="sphere" pos="-1 0 0" size="1" />
+          <body>
+            <freejoint />
+            <geom type="sphere" pos="1 0 0" size="1" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_contact">
+      <mujoco>
+        <asset>
+          <mesh name="box" scale=".5 .5 .1" vertex="-1 -1 -1 1 -1 -1 1 1 -1 1 1 1 1 -1 1 -1 1 -1 -1 1 1 -1 -1 1" />
+          <mesh name="smallbox" scale=".1 .1 .1" vertex="-1 -1 -1 1 -1 -1 1 1 -1 1 1 1 1 -1 1 -1 1 -1 -1 1 1 -1 -1 1" />
+        </asset>
+        <worldbody>
+          <geom pos="0 0 .09" type="mesh" mesh="smallbox" />
+          <body>
+            <freejoint />
+            <geom pos="0 0 -.1" type="mesh" mesh="box" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_contact2" count="1" hull="true">
+      <mujoco>
+        <asset>
+          <mesh name="mesh" vertex="-0.0611590669 -0.13801524 -0.158372656 0.0620514415 0.135089189 -0.159879193 -0.105518319 -0.100999095 -0.188289702 -0.107238553 -0.102976903 0.1569262 -0.0851279497 -0.122304708 0.156887323 -0.0590926372 -0.104567274 -0.242715642" />
+        </asset>
+        <worldbody>
+          <geom name="geom1" type="mesh" mesh="mesh" pos="-0.141666584 0 0" quat="0.5425650813 0.0029009761 0.0001424328 0.8400087479" />
+          <body>
+            <freejoint />
+            <geom name="geom2" type="mesh" mesh="mesh" pos="0.141666584 0 0" quat="0.5425650813 0.0029009761 0.0001424328 0.8400087479" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_initial_guess" check="depth">
+      <mujoco>
+        <asset>
+          <mesh name="octahedron" vertex=".125 0 0 -.125 0 0 0 .25 0 0 -.25 0 0 0 .375 0 0 -.375" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="octahedron" />
+          <body>
+            <freejoint />
+            <geom type="mesh" mesh="octahedron" pos=".125 0 0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_cylinder_contact" count="2">
+      <mujoco>
+        <worldbody>
+          <geom pos="0 0 0" type="cylinder" size="1 .5" />
+          <body>
+            <freejoint />
+            <geom pos="1.999 0 0" type="cylinder" size="1 .5" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="capsule_cylinder_ccd" count="2">
+      <mujoco>
+        <worldbody>
+          <geom name="cyl" type="cylinder" size="2 1" />
+          <body>
+            <freejoint />
+            <geom name="cap" type="capsule" pos="0 0 1.4" euler="90 0 0" size="0.5 0.5" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="mesh_mesh_ccd">
+      <mujoco>
+        <asset>
+          <mesh name="smallbox" vertex="-1 -1 -1 1 -1 -1 1 1 -1 1 1 1 1 -1 1 -1 1 -1 -1 1 1 -1 -1 1" />
+        </asset>
+        <worldbody>
+          <geom pos="0 0 2" type="mesh" name="box1" mesh="smallbox" />
+          <body>
+            <freejoint />
+            <geom pos="0 1 3.99" euler="0 0 40" type="mesh" name="box2" mesh="smallbox" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_early" count="4" atol="2e-6">
+      <mujoco>
+        <worldbody>
+          <geom size=".025 .025 .025" type="box" pos="0.07524700462818146 -0.1352470070123672 0.1249107792973518" quat="1 -1.2760153822455e-08 4.0247477573e-10 -3.4187173925e-11" />
+          <body>
+            <freejoint />
+            <geom size=".025 .025 .025" type="box" pos="0.07524700462818146 -0.1352470070123672 0.1709463000297546" quat="1 -2.087399408879e-08 -9.000451773e-11 -3.4187173925e-11" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_early2" count="1" atol="2e-6">
+      <mujoco>
+        <worldbody>
+          <geom size=".025 .025 .025" type="box" pos="0.07122065126895905 -0.1912663877010345 0.2912926971912384" quat="0.9999987360212205 0.0005557377492860172 0.0007425620460068455 -0.001291399675993066" />
+          <body>
+            <freejoint />
+            <geom size=".025 .025 .025" type="box" pos="0.07183132320642471 -0.1326057612895966 0.3098715841770172" quat="0.9630473509986494 0.2677281089423779 0.02893814651898301 -0.004903375640156422" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_box" count="4">
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="1 1 0.1" />
+          <body>
+            <freejoint />
+            <geom type="cylinder" size=".1 .2 .3" pos="0.0001522879174444824 -0.0007498112972825766 0.2983919978141785" quat="0.9999924280438455 0.000166317571608907 -0.0002165225320191386 -0.003881921100862469" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="cylinder_box_side_witness" count="2">
+      <mujoco>
+        <worldbody>
+          <geom type="cylinder" size=".05 .12" />
+          <body>
+            <freejoint />
+            <geom type="box" size=".5 .5 .5" pos="-0.5415780544281006 -0.02145402319729328 0.49598589539527893" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_float" count="4" atol="5e-7">
+      <mujoco>
+        <worldbody>
+          <geom size=".025 .025 .025" type="box" pos="-0.1762450039386749 -0.1237549930810928 0.1249977797269821" quat="0.999999999999984 -1.24641914567288e-07 -1.291668638714329e-07 9.219431884599852e-10" />
+          <body>
+            <freejoint />
+            <geom size=".025 .025 .025" type="box" pos="-0.1762450039386749 -0.1237549930810928 0.1749955713748932" quat="0.9999999999999953 7.301272830772965e-08 6.49029843202697e-08 9.214673468724957e-10" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_horizon" count="3" atol="5e-7">
+      <mujoco>
+        <worldbody>
+          <geom size=".025 .025 .025" type="box" pos="0.06511845439672501 -0.125125020742416 0.1249635592103" quat="0.9990889742555173 -0.0002752222612483713 -0.0004834505090415833 -0.04267214606005128" />
+          <body>
+            <freejoint />
+            <geom size=".025 .025 .025" type="box" pos="0.065104484558105 -0.124979749321938 0.174992129206657" quat="0.9991337037023986 -0.003185525586555391 -9.442506681877903e-05 0.0414931998834974" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_rotation" count="4" atol="5e-7">
+      <mujoco>
+        <worldbody>
+          <geom size=".025 .025 .025" type="box" pos="0.015344001352787 -0.195344015955925 0.174637570977211" quat="0.9999999999899207 -4.005420123459628e-06 2.028651806479553e-06 -2.307624999976741e-11" />
+          <body>
+            <freejoint />
+            <geom size=".025 .025 .025" type="box" pos="0.015344001352787 -0.195344015955925 0.224056228995323" quat="0.9999999999903055 4.071079729460533e-06 -1.677910745483733e-06 -2.167699999978985e-11" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_diagonal" count="4" atol="2e-6">
+      <mujoco>
+        <worldbody>
+          <geom size="0.50 0.50 0.10" type="box" />
+          <body>
+            <freejoint />
+            <geom size=".025 .025 .025" type="box" pos="0.135535001754761 -0.195535004138947 0.124984227120876" quat="0.9999999999999964 5.168712399999981e-08 -6.776230049999976e-08 -2.428499999999991e-11" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_max" count="1" atol="2e-6">
+      <mujoco>
+        <worldbody>
+          <geom name="geom1" type="box" size=".018 .018 .01" pos="6.0405082703 21.473400116 0.036854844" quat="0.5281380178863824 -0.8000000193152037 -0.2660262998129503 0.1014899550031799" />
+          <body>
+            <freejoint />
+            <geom name="geom2" type="box" size=".020 .020 .04" pos="6.0641078949 21.4842395782 0.0212156791" quat="0.1278122523179742 -0.4033031592438431 -0.1905944727039958 0.8858241004149908" />
+            <inertial pos="0 0 0" mass="1" diaginertia=".001 .001 .001" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_box_max2" count="3" atol="5e-7">
+      <mujoco>
+        <worldbody>
+          <geom name="geom1" type="box" size=".5 .5 .1" />
+          <body>
+            <freejoint />
+            <geom name="geom2" type="box" size=".025 .025 .025" pos="0.088566646 0.09117459510000001 0.1250119805" quat="0.9999993216633566 0.001140971364194039 -8.754373171641435e-05 -0.000217240115742006" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_edge_flipped" count="2">
+      <mujoco>
+        <worldbody>
+          <geom name="geom1" pos="1.10164554 -0.11389316 0.74" quat="-0.348312918 0 0 0.937378318" type="box" size="0.65 0.48 0.04" />
+          <body>
+            <freejoint />
+            <geom name="geom2" type="box" size="0.1 1.2 1.4" pos="1.4 0 1.425" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="tilted_box_box_multiccd" count="2">
+      <mujoco>
+        <worldbody>
+          <geom type="box" pos="0 0 0.08" euler="5 0 0" size="0.1 0.1 0.1" />
+          <body>
+            <freejoint />
+            <geom type="box" pos="0 0 -0.05" size="1 1 0.05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="box_edge_margin_multiccd" count="2">
+      <mujoco>
+        <worldbody>
+          <geom name="geom1" pos="1.10164554 -0.11389316 0.74" quat="-0.348312918 0 0 0.937378318" type="box" size="0.65 0.48 0.04" />
+          <body>
+            <freejoint />
+            <geom name="geom2" type="box" size="0.1 1.2 1.4" pos="1.45 0 1.425" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="concentric_contact_mesh" count="4" source="test_concentric_contact" hull="true" check="depth">
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-.1 -.1 -.1 .1 -.1 -.1 -.1 .1 -.1 .1 .1 -.1 -.1 -.1 .1 .1 -.1 .1 -.1 .1 .1 .1 .1 .1" />
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="cube" />
+          <body pos="0 0 0">
+            <joint type="hinge" axis="0 0 1" />
+            <geom type="mesh" mesh="cube" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="concentric_contact_tiny_ellipsoid" count="1" source="test_concentric_contact">
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-.1 -.1 -.1 .1 -.1 -.1 -.1 .1 -.1 .1 .1 -.1 -.1 -.1 .1 .1 -.1 .1 -.1 .1 .1 .1 .1 .1" />
+        </asset>
+        <worldbody>
+          <geom type="box" size=".2 .2 .2" />
+          <body pos="1e-13 0 0">
+            <joint type="hinge" axis="0 0 1" />
+            <geom type="ellipsoid" size=".1 .15 .05" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+  </suite>
+  <suite name="box_box" source="collision_driver_test.py::BoxBoxTest.test_box_box">
+    <case name="repro_resting_stack" count="4">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0.5 0 0.04460844" quat="0.99999999999996 0 -2.83999999999989e-07 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.05 0.05 0.05" margin="0.001" />
+          </body>
+          <body name="box2" pos="0.5 0 0.141257583" quat="1 0 -1.5e-09 0">
+            <freejoint />
+            <geom name="box2" type="box" size="0.05 0.05 0.05" margin="0.001" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="stack_aligned" count="4" check="manifold">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0.1" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.1 0.1 0.1" margin="0.0" />
+          </body>
+          <body name="box2" pos="0 0 0.299" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box2" type="box" size="0.1 0.1 0.1" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="unequal_small_on_big" count="4">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.3 0.3 0.1" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.05 0.02 0.129" quat="0.984807753012208 0 0 0.17364817766693">
+            <freejoint />
+            <geom name="box2" type="box" size="0.05 0.08 0.03" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="unequal_overhang" count="4">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.2 0.1 0.05" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.05 0.03 0.099" quat="0.999048221581858 0 0 0.043619387365336">
+            <freejoint />
+            <geom name="box2" type="box" size="0.1 0.2 0.05" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="octagon" count="4">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.1 0.1 0.1" margin="0.0" />
+          </body>
+          <body name="box2" pos="0 0 0.199" quat="0.923879532511287 0 0 0.38268343236509">
+            <freejoint />
+            <geom name="box2" type="box" size="0.1 0.1 0.1" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="face_vertex" count="1">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.5 0.5 0.5" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.1 -0.05 0.836410161513775" quat="0.880476239217149 0.364705199631001 0.279848142333121 0.115916895959295">
+            <freejoint />
+            <geom name="box2" type="box" size="0.2 0.2 0.2" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="tilted_edge_on_face" count="2" check="manifold">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.5 0.5 0.5" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.05 0.1 0.610845593067914" quat="0.996194698091746 0.0871557427476582 0 0">
+            <freejoint />
+            <geom name="box2" type="box" size="0.1 0.1 0.1" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="edge_edge" count="1">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="0.923879532511287 0.38268343236509 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.2 0.2 0.2" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.01 0.02 0.555685424949238" quat="0.923879532511287 0 0.38268343236509 0">
+            <freejoint />
+            <geom name="box2" type="box" size="0.2 0.2 0.2" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="edge_edge_skew" count="1">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="0.923879532511287 0.38268343236509 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.2 0.3 0.2" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.03 -0.02 0.486974746830583" quat="0.892399100832523 -0.0990457605412876 0.369643810614386 0.239117618394335">
+            <freejoint />
+            <geom name="box2" type="box" size="0.1 0.2 0.15" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="edge_near_parallel_1e-4" count="4">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="0.923879532511287 0.38268343236509 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.2 0.2 0.2" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.05 0 0.555685424949238" quat="0.923879531356437 0.382683431886735 1.91341716102819e-05 4.61939766063168e-05">
+            <freejoint />
+            <geom name="box2" type="box" size="0.2 0.2 0.2" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="deep" count="2">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.2 0.2 0.2" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.03 0.02 0.25" quat="0.990501225551977 0.0432462174596361 0.00569347253976874 0.130401960207294">
+            <freejoint />
+            <geom name="box2" type="box" size="0.2 0.2 0.2" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="nested" count="4">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.3 0.3 0.3" margin="0.0" />
+          </body>
+          <body name="box2" pos="0.01 0 0" quat="0.996194698091746 0 0 0.0871557427476582">
+            <freejoint />
+            <geom name="box2" type="box" size="0.25 0.25 0.25" margin="0.0" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="margin_within" count="4" check="manifold">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.1 0.1 0.1" margin="0.001" />
+          </body>
+          <body name="box2" pos="0 0 0.2005" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box2" type="box" size="0.1 0.1 0.1" margin="0.001" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="margin_beyond" count="0">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.1 0.1 0.1" margin="0.001" />
+          </body>
+          <body name="box2" pos="0 0 0.203" quat="1 0 0 0">
+            <freejoint />
+            <geom name="box2" type="box" size="0.1 0.1 0.1" margin="0.001" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="edge_margin_within" count="1">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="0.923879532511287 0.38268343236509 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.2 0.2 0.2" margin="0.001" />
+          </body>
+          <body name="box2" pos="0.01 0.02 0.566185424949238" quat="0.923879532511287 0 0.38268343236509 0">
+            <freejoint />
+            <geom name="box2" type="box" size="0.2 0.2 0.2" margin="0.001" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+    <case name="edge_margin_beyond" count="0">
+      <mujoco>
+        <option>
+          <flag nativeccd="disable" multiccd="disable" />
+        </option>
+        <worldbody>
+          <body name="box1" pos="0 0 0" quat="0.923879532511287 0.38268343236509 0 0">
+            <freejoint />
+            <geom name="box1" type="box" size="0.2 0.2 0.2" margin="0.001" />
+          </body>
+          <body name="box2" pos="0.01 0.02 0.568685424949238" quat="0.923879532511287 0 0.38268343236509 0">
+            <freejoint />
+            <geom name="box2" type="box" size="0.2 0.2 0.2" margin="0.001" />
+          </body>
+        </worldbody>
+      </mujoco>
+    </case>
+  </suite>
+</collision_cases>
