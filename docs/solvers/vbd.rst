@@ -837,9 +837,9 @@ Freshly initialized contact multipliers default to zero. With
 multipliers. For a closing-damped row, the solver divides any retained normal
 multiplier in excess of the spring force at the stabilized step-start
 compression by :math:`1 + k_d/(h\,k)` before the solve.
-On these finite-stiffness closing-damped rows, an in-step contact
-refresh projects restored friction against the current total normal reaction
-before the next body solve. Ordinary next-step history uses the retained elastic bound.
+At step start, contact setup bounds retained friction by the retained normal multiplier
+before rescaling the damped seed. During an in-step refresh of a finite closing-damped row,
+it uses the current total normal reaction.
 
 **Particle-body attachments** are compliant augmented-Lagrangian rows of the
 same form as the joint rows (:ref:`vbd-rigid-joints`). With :math:`C =

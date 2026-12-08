@@ -3722,7 +3722,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             model.shape_material_mu_rolling,
                             model.shape_material_friction_mode,
                             restore_compliant_tangent_warmstart,
-                            restore_history,
                             contacts.rigid_contact_match_index,
                             contacts.rigid_contact_match_generation,
                             contacts.contact_generation,

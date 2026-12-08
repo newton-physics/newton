@@ -2678,7 +2678,6 @@ def _rigid_contact_history_restore_from_match_index(test, device):
                 shape_mu_rolling,
                 wp.array([int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)] * 2, dtype=wp.int32, device=device),
                 1,
-                False,
                 match_index,
                 *matched_gen[:3],
                 history,
@@ -2700,10 +2699,8 @@ def _rigid_contact_history_restore_from_match_index(test, device):
         )
 
         np.testing.assert_allclose(lam.numpy(), [[0.0, 0.0, 7.0], [0.0, 0.0, 0.0], [0.5, 0.0, 1.0], [0.0, 0.0, 0.0]])
-        # Matched angular history saturates each channel at its current normal-load bound.
-        expected_angular = np.array([7.0, 0.0, 1.0, 0.0])[:, None] * np.array(
-            [3.0e-4 / math.sqrt(5.0), 6.0e-4 / math.sqrt(5.0), 0.02]
-        )
+        # init_body_body_contacts_alm transports matched angular history; cone projection happens in C0/lambda setup.
+        expected_angular = np.array([[1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [0.0, 0.0, 0.0]])
         np.testing.assert_allclose(lam_angular.numpy(), expected_angular, rtol=1.0e-6, atol=0.0)
         np.testing.assert_allclose(material_ke.numpy(), [150.0] * 4)
         np.testing.assert_allclose(material_kd.numpy(), [2.0] * 4)
@@ -2757,7 +2754,6 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
                         [int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)] * 2, dtype=wp.int32, device=device
                     ),
                     latest,
-                    False,
                     match_index,
                     *matched_gen[:3],
                     history,
@@ -2774,6 +2770,68 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
                     material_kd,
                     material_mu,
                     material_ke,
+                ],
+                device=device,
+            )
+            # Frame transport precedes setup cone projection in step_body_body_contact_C0_lambda.
+            transported_lambda = [[0.0, 3.0, 0.0]] if latest == 0 else [[3.0, 5.0, 0.0]]
+            np.testing.assert_allclose(contact_lambda.numpy(), transported_lambda)
+            np.testing.assert_allclose(contact_lambda_angular.numpy(), [[3.0, 5.0, 0.0]])
+            body_inv_m = wp.array([1.0, 1.0], dtype=float, device=device)
+            body_inv_I = wp.array([wp.mat33(np.eye(3))] * 2, dtype=wp.mat33, device=device)
+            body_q = wp.array([wp.transform_identity()] * 2, dtype=wp.transform, device=device)
+            wp.launch(
+                step_body_body_contact_C0_lambda,
+                dim=1,
+                inputs=[
+                    contact_count,
+                    shape0,
+                    shape1,
+                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    normal,
+                    wp.zeros(1, dtype=float, device=device),
+                    wp.zeros(1, dtype=float, device=device),
+                    wp.array([0, 1], dtype=wp.int32, device=device),
+                    wp.zeros(2, dtype=wp.int32, device=device),
+                    body_inv_m,
+                    body_inv_I,
+                    wp.zeros(2, dtype=wp.vec3, device=device),
+                    wp.zeros(2, dtype=float, device=device),
+                    wp.zeros(0, dtype=wp.mat33, device=device),
+                    wp.zeros(0, dtype=wp.mat33, device=device),
+                    wp.zeros(0, dtype=wp.mat33, device=device),
+                    0,
+                    wp.zeros(2, dtype=wp.int32, device=device),
+                    wp.zeros(0, dtype=wp.int32, device=device),
+                    0,
+                    body_q,
+                    1.0,
+                    100.0,
+                    material_ke,
+                    0.0,
+                    MeshRecoveryData(),
+                    wp.zeros(1, dtype=wp.int32, device=device),
+                    body_q,
+                    None,
+                    material_mu,
+                    material_kd,
+                    True,
+                    None,
+                    wp.zeros(2, dtype=wp.int32, device=device),
+                    wp.zeros(1, dtype=wp.bool, device=device),
+                ],
+                outputs=[
+                    wp.zeros(1, dtype=float, device=device),
+                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    contact_lambda,
+                    wp.zeros(1, dtype=wp.mat22, device=device),
+                    wp.zeros(1, dtype=float, device=device),
+                    wp.zeros(1, dtype=wp.mat22, device=device),
+                    contact_lambda_angular,
+                    wp.zeros(1, dtype=float, device=device),
                 ],
                 device=device,
             )
@@ -2822,46 +2880,61 @@ def _rigid_contact_history_damped_refresh_preserves_friction(test, device):
         normal = contacts.rigid_contact_normal.numpy()[0]
         tangent = np.array([1.0, 0.0, 0.0], dtype=np.float32)
         test.assertAlmostEqual(float(np.dot(normal, tangent)), 0.0)
-        # C = delta = .001, k = kd/dt = rho = 1e5: elastic 100 N gives total 200 N.
-        # All three seeded friction channels fit the total cone but exceed the elastic cone.
+        # C = delta = .001, k = kd/dt = rho = 1e5. Each saved iterate is restored through each completed
+        # lifecycle, with no body solve: an in-step refresh, a step start with refreshed records and a step start
+        # with reused records. A step start bounds friction by the retained normal multiplier before it rescales
+        # the damped seed; an in-step refresh bounds it by the row's total reaction.
         linear = np.zeros((contacts.rigid_contact_max, 3), dtype=np.float32)
         angular = np.zeros_like(linear)
-        linear[0] = 100.0 * normal + 80.0 * tangent
-        angular[0] = 1.5 * normal + 1.5 * tangent
-        solver.body_body_contact_lambda.assign(linear)
-        solver.body_body_contact_lambda_angular.assign(angular)
-        solver._snapshot_rigid_contact_history(contacts)
+        # Saved normal, tangent and couple; then per lifecycle the expected normal seed, tangent, couple and
+        # exported normal force.
+        iterates = (
+            # 50 N above the 100 N spring force: the bound is 0.5 * 150 N, then the seed becomes 100 + 50 / 2.
+            (150.0, 90.0, 2.0, (150.0, 90.0, 2.0, 800.0 / 3.0), (125.0, 75.0, 1.5, 400.0 / 3.0)),
+            # At the spring force (total 200 N): the channels fit the total cone but exceed the elastic cone.
+            (100.0, 80.0, 1.5, (100.0, 80.0, 1.5, 200.0), (100.0, 50.0, 1.0, 100.0)),
+        )
+        for saved_normal, saved_tangent, saved_couple, in_step, step_start in iterates:
+            linear[0] = saved_normal * normal + saved_tangent * tangent
+            angular[0] = saved_couple * normal + saved_couple * tangent
+            solver.body_body_contact_lambda.assign(linear)
+            solver.body_body_contact_lambda_angular.assign(angular)
+            solver._snapshot_rigid_contact_history(contacts)
 
-        pipeline.collide(state, contacts)
-        test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
-        test.assertEqual(int(contacts.rigid_contact_match_index.numpy()[0]), 0)
-        np.testing.assert_array_equal(contacts.rigid_contact_normal.numpy()[0], normal)
-        # Restore the same saved iterate through each completed lifecycle, with no body solve.
-        for mid_step, expected_tangent, expected_angular, expected_normal_force in (
-            (True, 80.0, 1.5, 200.0),
-            (False, 50.0, 1.0, 100.0),
-        ):
-            with test.subTest(mid_step=mid_step):
-                solver.body_q_prev.assign(start_q if mid_step else initial_q)
-                solver._refresh_rigid_contact_state(contacts, True, restore_history=mid_step)
-                solver._step_body_body_contact_frame(contacts, state.body_q, dt, 1.0, mid_step=mid_step)
-                np.testing.assert_allclose(
-                    solver.body_body_contact_lambda.numpy()[0],
-                    100.0 * normal + expected_tangent * tangent,
-                    rtol=0.0,
-                    atol=1.0e-3,
-                )
-                np.testing.assert_allclose(
-                    solver.body_body_contact_lambda_angular.numpy()[0],
-                    expected_angular * (normal + tangent),
-                    rtol=0.0,
-                    atol=1.0e-5,
-                )
-                _, _, _, _, force, count = solver.collect_rigid_contact_forces(
-                    state.body_q, solver.body_q_prev, contacts, dt
-                )
-                test.assertEqual(int(count.numpy()[0]), 1)
-                test.assertAlmostEqual(float(np.dot(force.numpy()[0], normal)), expected_normal_force, delta=1.0e-3)
+            pipeline.collide(state, contacts)
+            test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
+            test.assertEqual(int(contacts.rigid_contact_match_index.numpy()[0]), 0)
+            np.testing.assert_array_equal(contacts.rigid_contact_normal.numpy()[0], normal)
+            for refresh, mid_step, expected in (
+                (True, True, in_step),
+                (True, False, step_start),
+                (False, False, step_start),
+            ):
+                expected_normal, expected_tangent, expected_angular, expected_normal_force = expected
+                with test.subTest(saved_normal=saved_normal, refresh=refresh, mid_step=mid_step):
+                    if not refresh:
+                        solver.body_body_contact_lambda.assign(linear)
+                        solver.body_body_contact_lambda_angular.assign(angular)
+                    solver.body_q_prev.assign(start_q if mid_step else initial_q)
+                    solver._refresh_rigid_contact_state(contacts, refresh, restore_history=mid_step)
+                    solver._step_body_body_contact_frame(contacts, state.body_q, dt, 1.0, mid_step=mid_step)
+                    np.testing.assert_allclose(
+                        solver.body_body_contact_lambda.numpy()[0],
+                        expected_normal * normal + expected_tangent * tangent,
+                        rtol=0.0,
+                        atol=1.0e-3,
+                    )
+                    np.testing.assert_allclose(
+                        solver.body_body_contact_lambda_angular.numpy()[0],
+                        expected_angular * (normal + tangent),
+                        rtol=0.0,
+                        atol=1.0e-5,
+                    )
+                    _, _, _, _, force, count = solver.collect_rigid_contact_forces(
+                        state.body_q, solver.body_q_prev, contacts, dt
+                    )
+                    test.assertEqual(int(count.numpy()[0]), 1)
+                    test.assertAlmostEqual(float(np.dot(force.numpy()[0], normal)), expected_normal_force, delta=1.0e-3)
         np.testing.assert_array_equal(state.body_q.numpy(), initial_q)
 
         # Zero sweeps isolate public step setup from body/dual convergence.
@@ -3169,7 +3242,6 @@ def _rigid_contact_reset_ownership(test, device):
                 wp.zeros(4, dtype=float, device=device),
                 None,
                 1,
-                False,
                 match_index,
                 *matched_gen[:3],
                 history,
@@ -4814,7 +4886,7 @@ def _mimic_joint_properties_notify_is_graph_capturable(test, device):
                 np.testing.assert_allclose(solver.body_joint_h_aa.numpy(), 2.0e4 * expected)
 
 
-def _contact_damping_leaves_ground_friction(test, device):
+def _ground_friction_during_damped_impact_and_sliding(test, device):
     """Verify Coulomb braking follows the total normal reaction during a damped impact and ``mu * g`` once settled."""
     ke, kd, mu, gravity, dt = 2.5e3, 100.0, 0.5, 9.81, 1.0 / 60.0
     vx_0, vz_0 = 3.0, -0.5
@@ -8105,7 +8177,6 @@ def _rigid_contact_history_restore_checks_provenance(test, device):
                     wp.zeros(2, dtype=float, device=device),
                     None,
                     1,
-                    False,
                     wp.array([1, 0], dtype=wp.int32, device=device),
                     wp.array([match_generation], dtype=wp.int32, device=device),
                     wp.array([contact_generation], dtype=wp.int32, device=device),
@@ -9013,8 +9084,8 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBD,
-    "test_contact_damping_leaves_ground_friction",
-    _contact_damping_leaves_ground_friction,
+    "test_ground_friction_during_damped_impact_and_sliding",
+    _ground_friction_during_damped_impact_and_sliding,
     devices=devices,
 )
 add_function_test(
