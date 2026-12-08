@@ -3643,7 +3643,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """
         if len(particles) == 0:
             return []
-        mujoco, mujoco_warp = self.import_mujoco()
+        mujoco, _ = self.import_mujoco()
         converted = flex._converted_elements(model)
 
         # Reserve a mask bit that no geom uses as contype. Flexes use it as both masks, so they
@@ -3778,21 +3778,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         mj_flex.young = mu * (3.0 * lam + 2.0 * mu) / (mu + lam)
                         mj_flex.poisson = lam / (2.0 * (mu + lam))
 
-        # TODO: Remove once Newton requires a MuJoCo Warp release with google-deepmind/mujoco_warp@2c15447.
-        if spec.flexes and not self.use_mujoco_cpu and _version_lt(_release(mujoco_warp.__version__), (4, 0, 2)):
-            planes = [
-                geom.name
-                for geom in spec.geoms
-                if geom.name in particle_geoms and geom.type == mujoco.mjtGeom.mjGEOM_PLANE and geom.gap > 0.0
-            ]
-            if planes:
-                warnings.warn(
-                    f"MuJoCo Warp {mujoco_warp.__version__} lets flexes sink into planes by the plane's gap. "
-                    f"Set the gap of planes {planes} to zero, for example with "
-                    "`builder.default_shape_cfg.gap = 0.0` before `add_ground_plane()`.",
-                    NewtonWarning,
-                    stacklevel=_external_warning_stacklevel(),
-                )
         return bodies
 
     def _init_pairs(
