@@ -604,10 +604,14 @@ class Example:
         seed=123,
         *,
         startup_phase_times: dict[str, float] | None = None,
+        rigid_gap: float | None = None,
+        add_ground_plane: bool = True,
     ) -> newton.ModelBuilder:
         rng = np.random.default_rng(seed)
 
         articulation_builder = newton.ModelBuilder()
+        if rigid_gap is not None:
+            articulation_builder.rigid_gap = rigid_gap
         articulation_builder.default_shape_cfg.ke = 1.0e3
         articulation_builder.default_shape_cfg.kd = 1.0e2
         newton.solvers.SolverMuJoCo.register_custom_attributes(articulation_builder)
@@ -636,7 +640,7 @@ class Example:
         builder.rigid_gap = articulation_builder.rigid_gap
         builder.default_shape_cfg.ke = 1.0e3
         builder.default_shape_cfg.kd = 1.0e2
-        if robot != "cartpole":
+        if add_ground_plane and robot != "cartpole":
             # Disable all collisions for the cartpole benchmark
             builder.add_ground_plane()
 
