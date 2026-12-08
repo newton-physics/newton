@@ -4046,7 +4046,10 @@ class ModelBuilder:
         # --- Resolve control kwargs and separate shared from per-DOF ---
         resolved_control = control_class.resolve_arguments(kwargs)
         unrecognized = set(kwargs) - set(resolved_control)
-        if "bias" in resolved_control:
+        from ..actuators.controls.control_pd import ActuatorControlPD  # noqa: PLC0415
+        from ..actuators.controls.control_pid import ActuatorControlPID  # noqa: PLC0415
+
+        if issubclass(control_class, (ActuatorControlPD, ActuatorControlPID)):
             unrecognized.discard("const_effort")
         if unrecognized:
             warnings.warn(

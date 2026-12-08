@@ -788,11 +788,6 @@ class Actuator:
         warnings.warn(_DRIVE_ATTRIBUTE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         return self.control
 
-    @drive.setter
-    def drive(self, value: ActuatorControlBase) -> None:
-        warnings.warn(_DRIVE_ATTRIBUTE_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        self.control = value
-
     # To achieve public API Actuator.ImplicitOptions.
     # Defining ImplicitOptions inside Actuator would create a circular import issue.
     ImplicitOptions = ImplicitOptions
