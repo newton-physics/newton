@@ -26,6 +26,11 @@ from newton._src.geometry.mesh_simplify.predicates import dist_sq_point_tri, tri
 from newton._src.geometry.utils import remesh
 
 
+def _f32(pos):
+    """Positions rounded to float32, so that the input is exact for the float32 simplifier."""
+    return np.asarray(pos, dtype=np.float32).astype(np.float64)
+
+
 def _torus(major=1.0, minor=0.3, nu=96, nv=32):
     u, v = np.meshgrid(np.linspace(0, 2 * np.pi, nu, endpoint=False), np.linspace(0, 2 * np.pi, nv, endpoint=False))
     pos = np.stack(
@@ -37,7 +42,7 @@ def _torus(major=1.0, minor=0.3, nu=96, nv=32):
     c = ((j + 1) % nv) * nu + (i + 1) % nu
     d = ((j + 1) % nv) * nu + i
     faces = np.concatenate([np.stack([a, b, c], -1).reshape(-1, 3), np.stack([a, c, d], -1).reshape(-1, 3)])
-    return pos, faces
+    return _f32(pos), faces
 
 
 def _cube(n=12):
@@ -60,7 +65,7 @@ def _cube(n=12):
             faces.append(np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]]))
             pos.append(p.reshape(-1, 3))
     pos, inverse = np.unique(np.concatenate(pos), axis=0, return_inverse=True)
-    return pos, inverse.reshape(-1)[np.concatenate(faces)]
+    return _f32(pos), inverse.reshape(-1)[np.concatenate(faces)]
 
 
 def _cylinder(n=64, height=1.0, radius=0.1):
@@ -78,13 +83,13 @@ def _cylinder(n=64, height=1.0, radius=0.1):
             np.c_[np.full(n, 2 * n + 1), n + i, n + j],
         ]
     )
-    return pos, faces
+    return _f32(pos), faces
 
 
 def _sphere(radius=1.0, offset=(0.0, 0.0, 0.0), n=16):
     """Closed sphere: a subdivided cube projected onto the sphere."""
     v, f = _cube(n)
-    return radius * v / np.linalg.norm(v, axis=1, keepdims=True) + offset, f
+    return _f32(radius * v / np.linalg.norm(v, axis=1, keepdims=True) + offset), f
 
 
 def _is_closed_manifold(faces):
@@ -454,6 +459,22 @@ class TestMeshSimplifyParts(unittest.TestCase):
             wp.launch(_grid_kernel, 1, inputs=[g, pos, tri, alive, query, mark, out])
             np.testing.assert_array_equal(out.numpy(), [1, 0, 1, 1, 0])
 
+    def test_grid_far_from_origin(self):
+        # with cells of 1e-4 a tilted triangle crosses the 2^20 cells that the keys can index; a
+        # triangle piercing it beyond that point must still be found, so the grid must coarsen its
+        # cells instead of clamping cell indices
+        v = np.array([[104.8, 0.0, 0.0], [105.0, 0.0, 0.1], [105.0, 0.02, 0.1]])
+        query = np.array([[104.95, 0.002, 0.05], [104.95, 0.002, 0.1], [104.951, 0.003, 0.1]])
+        with wp.ScopedDevice("cpu"):
+            pos = wp.array(v, dtype=wp.vec3d)
+            tri = wp.array([[0, 1, 2]], dtype=wp.vec3i)
+            alive = wp.ones(1, dtype=wp.int32)
+            g = grid_create(pos, tri, alive, np.zeros(3), 1.0e-4)
+            mark = wp.zeros(1, dtype=wp.int32)
+            out = wp.zeros(5, dtype=wp.int32)
+            wp.launch(_grid_kernel, 1, inputs=[g, pos, tri, alive, wp.array(query, dtype=wp.vec3d), mark, out])
+            self.assertEqual(out.numpy()[0], 1)
+
     def test_preprocess(self):
         # welding merges bit-identical vertices and drops faces that collapse
         v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0], [0, 0, 1]], float)
@@ -509,7 +530,7 @@ class TestMeshSimplify(unittest.TestCase):
         ring = np.c_[np.cos(u), np.sin(u), np.zeros(len(v))]
         tube = v - ring
         bump = 0.04 * np.cos(8 * u) * np.cos(5 * np.arctan2(v[:, 2], np.einsum("ij,ij->i", tube, ring)))
-        v = v + bump[:, None] * tube / np.linalg.norm(tube, axis=1, keepdims=True)
+        v = _f32(v + bump[:, None] * tube / np.linalg.norm(tube, axis=1, keepdims=True))
         rng = np.random.default_rng(3)
         t = rng.integers(0, len(f), 1500)
         w = rng.dirichlet(np.ones(3), 1500)
@@ -611,8 +632,27 @@ class TestMeshSimplify(unittest.TestCase):
 
     def test_tiny_tolerance_keeps_mesh(self):
         v, f = _torus(nu=24, nv=8)
-        _v1, f1 = remesh(v, f, method="simplify", max_distance=1.0e-9)
+        v = v.astype(np.float32)
+        v1, f1 = remesh(v, f, method="simplify", max_distance=1.0e-9)
         self.assertEqual(len(f1), len(f))
+        self.assertEqual({tuple(p) for p in v1}, {tuple(p) for p in v})
+
+    def test_float64_rounding_refused(self):
+        # cases where rounding float64 input to float32 cannot keep the guarantees
+        tri = np.array([[0, 1, 2]])
+        off = 1.0 + 2.0**-25  # rounds to 1
+        plane = np.array([[off, 0.0, 0.0], [off, 1.0, 0.0], [off, 0.0, 1.0]])
+        with self.assertRaisesRegex(ValueError, "does not exceed"):
+            remesh(plane, tri, method="simplify", max_distance=1.0e-9)
+        tet = np.array([[0.0, 0.0, 0.0], [off, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        tet_faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+        for bound in ("outer", "inner"):
+            with self.assertRaisesRegex(ValueError, "containment"):
+                remesh(tet, tet_faces, method="simplify", max_distance=1.0e-3, bound=bound)
+        remesh(tet.astype(np.float32), tet_faces, method="simplify", max_distance=1.0e-3, bound="outer")
+        tiny = np.array([[10.0, 0.0, 0.0], [10.0 + 2.0**-23, 0.0, 0.0], [10.0, 2.0**-23, 0.0]])
+        with self.assertRaisesRegex(ValueError, "merges corners"):
+            remesh(tiny, tri, method="simplify", max_distance=1.0e-6)
 
     def test_collinear_face_fills_grid(self):
         # a long face with collinear corners spans a whole box of grid cells; the grid must be

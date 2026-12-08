@@ -334,15 +334,27 @@ def _grid_fill_kernel(g: TriangleGrid, pos: wp.array[wp.vec3d], tri: wp.array[wp
 
 
 def grid_create(
-    pos: wp.array, tri: wp.array, tri_alive: wp.array, origin: np.ndarray, cell_size: float, slack: int = 4
+    pos: wp.array,
+    tri: wp.array,
+    tri_alive: wp.array,
+    origin: np.ndarray,
+    cell_size: float,
+    slack: int = 4,
+    extent: float = 0.0,
 ) -> TriangleGrid:
-    """Build a grid of all alive triangles, with room for ``slack`` times as many registrations."""
+    """Build a grid of all alive triangles, with room for ``slack`` times as many registrations.
+
+    The cell size is enlarged where needed so that the alive triangles and points up to ``extent``
+    beyond ``origin`` keep their cell indices within the key range, which _cell_coord clamps to.
+    """
     p = pos.numpy()
     t = tri.numpy()[tri_alive.numpy() != 0]
     corners = p[t]
+    o = np.asarray(origin, dtype=np.float64)
+    reach = max(float(extent), float(np.abs(corners - o).max()) if len(t) else 0.0)
+    cell_size = max(float(cell_size), reach / (1 << 19))
     nrm = np.abs(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]))
     # cells per axis of each bounding box, computed as in _cell_coord
-    o = np.asarray(origin, dtype=np.float64)
     span = np.floor((corners.max(axis=1) - o) / cell_size) - np.floor((corners.min(axis=1) - o) / cell_size) + 1.0
     ax = np.argmax(nrm, axis=1)
     rows = np.arange(len(t))

@@ -1423,12 +1423,17 @@ def remesh_simplify(
         vertices: Vertex positions, shape (N, 3).
         faces: Triangle vertex indices, shape (M, 3) or (3*M,).
         max_distance: Maximum distance between the simplified and the original surface. Rounding
-            the input to float32 counts against it; no collapse is made if nothing is left.
+            float64 input to float32 counts against it.
         bound: ``"none"``, ``"outer"`` (the volume enclosed by the result contains the input's), or
             ``"inner"`` (it is contained in the input's).
 
     Returns:
         (vertices, faces) as float32 (N', 3) and int32 (M', 3) arrays.
+
+    Raises:
+        ValueError: For invalid arguments, and for vertices that are not exact in float32 when
+            their rounding alone exceeds ``max_distance``, merges corners of a face, or is combined
+            with ``bound="outer"`` or ``"inner"``.
     """
     if bound not in _BOUND_SIGN:
         raise ValueError(f"bound must be one of {tuple(_BOUND_SIGN)}, got {bound!r}")
@@ -1448,13 +1453,30 @@ def remesh_simplify(
 
     # work on the float32 positions that will be returned, so that no check is undone by rounding.
     # Rounding moves every surface point by at most the largest vertex shift, which is counted
-    # against the budget so that the bound holds for the input as given.
+    # against the budget so that the distance bound holds for the input as given. Containment and
+    # faces that rounding makes degenerate cannot be accounted for this way, so those are refused.
     rounded = vertices.astype(np.float32).astype(np.float64)
     used = np.unique(faces)
-    budget = float(max_distance) - float(np.linalg.norm(rounded[used] - vertices[used], axis=1).max())
+    shift = float(np.linalg.norm(rounded[used] - vertices[used], axis=1).max())
+    if shift > 0.0:
+        hint = "; round the vertices to float32 first to simplify the rounded mesh instead"
+        if shift >= max_distance:
+            raise ValueError(
+                f"max_distance {max_distance} does not exceed the float32 rounding of the input ({shift:.3g})" + hint
+            )
+        if bound != "none":
+            raise ValueError(f"bound={bound!r} needs float32 vertices, since rounding can break containment" + hint)
+        exact = np.unique(vertices[used], axis=0, return_inverse=True)[1].reshape(-1)
+        near = np.unique(rounded[used], axis=0, return_inverse=True)[1].reshape(-1)
+        ids = np.searchsorted(used, faces)
+        if np.count_nonzero(exact[ids] != exact[ids[:, [1, 2, 0]]]) != np.count_nonzero(
+            near[ids] != near[ids[:, [1, 2, 0]]]
+        ):
+            raise ValueError("rounding the vertices to float32 merges corners of a face" + hint)
+    budget = float(max_distance) - shift
     pos, faces = preprocess.weld(rounded, faces)
     pos32 = pos.astype(np.float32)
-    if len(faces) == 0 or budget <= 0.0:
+    if len(faces) == 0:
         return pos32, faces.astype(np.int32)
     center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
     pos = pos - center  # better float32 precision in the BVH
@@ -1515,6 +1537,7 @@ def remesh_simplify(
         tri_np = d.tri.numpy()
         pos_np = d.pos.numpy()
         grid_origin = pos.min(axis=0) - budget
+        grid_extent = float((pos.max(axis=0) - pos.min(axis=0)).max()) + 2.0 * budget
 
         def set_leaves(a, b, c, face, capacity):
             # each original triangle starts as one leaf, attached to itself
@@ -1590,7 +1613,7 @@ def remesh_simplify(
             alive = tri_np[tri_alive != 0]
             edges = np.linalg.norm(pos_np[alive] - pos_np[alive[:, [1, 2, 0]]], axis=2)
             cell = max(float(edges.mean()), float(edges.max()) / 64.0, 1.0e-12 * scale)
-            d.grid = grid_create(d.pos, d.tri, d.tri_alive, grid_origin, cell, slack)
+            d.grid = grid_create(d.pos, d.tri, d.tri_alive, grid_origin, cell, slack, grid_extent)
             # rebuild with a coarser cell once an eighth of the triangles are gone
             state[_ST_REBUILD_AT] = int(state[_ST_COLLAPSES]) + max(len(alive) // 8, 64)
 
