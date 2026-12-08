@@ -570,7 +570,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
           body's center of mass, added to ``State.body_f`` in MuJoCo's ``xfrc_applied``, so ``BODY_PARENT_F``
           excludes the removed weight as in the other solvers. ``qfrc_bias`` keeps the unscaled gravity.
           ``mujoco:gravcomp`` compensates the scaled gravity: MuJoCo gets ``s * gravcomp``, and the body
-          accelerates at ``s * (1 - gravcomp) * g`` while that compensation is not clamped. A body with a scale
+          accelerates at ``s * (1 - gravcomp) * g`` while MuJoCo applies that compensation, that is, unless it is
+          clamped or the ``spring`` and ``damper`` flags are both disabled. A body with a scale
           other than ``1`` stays awake with MuJoCo sleeping, since its ``xfrc_applied`` is nonzero.
 
     Joint support:
@@ -5863,8 +5864,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Evaluate MuJoCo's internally applied gravity acceleration for coupling.
 
         A body's acceleration is ``s * (1 - gravcomp) * g`` with its
-        :attr:`~newton.Model.body_gravity_scale` ``s``. When actuator gravity compensation saturates
-        an actuator's force limit, this overstates the compensation MuJoCo applies.
+        :attr:`~newton.Model.body_gravity_scale` ``s``, or ``s * g`` when the ``spring`` and ``damper``
+        flags are both disabled, since MuJoCo then skips gravity compensation. It is zero when MuJoCo gravity is
+        disabled. When actuator gravity compensation saturates an actuator's force limit, this overstates the
+        compensation MuJoCo applies.
         """
         if out_particle_acceleration is not None:
             super().coupling_eval_gravity_acceleration(None, out_particle_acceleration)
@@ -5877,6 +5880,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             super().coupling_eval_gravity_acceleration(out_body_acceleration, None)
             return
 
+        disable = self._mujoco.mjtDisableBit
+        disableflags = self.mj_model.opt.disableflags if self.use_mujoco_cpu else self.mjw_model.opt.disableflags
+        # MuJoCo computes gravcomp in its passive pass, which it skips with springs and dampers both disabled.
+        passive_off = int(disable.mjDSBL_SPRING | disable.mjDSBL_DAMPER)
         wp.launch(
             eval_mujoco_coupling_gravity_acceleration_kernel,
             dim=out_body_acceleration.shape[0],
@@ -5887,6 +5894,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjc_body_to_newton,
                 body_gravcomp,
                 self._option_world,
+                int(not disableflags & disable.mjDSBL_GRAVITY),
+                int(disableflags & passive_off != passive_off),
             ],
             outputs=[out_body_acceleration],
             device=self.model.device,

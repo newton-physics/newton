@@ -3225,7 +3225,7 @@ class TestSolverMuJoCoCouplingHooks(unittest.TestCase):
                 wp.launch(
                     eval_mujoco_coupling_gravity_acceleration_kernel,
                     dim=3,
-                    inputs=[gravity, body_world, body_gravity_scale, mjc_body_to_newton, body_gravcomp, 0],
+                    inputs=[gravity, body_world, body_gravity_scale, mjc_body_to_newton, body_gravcomp, 0, 1, 1],
                     outputs=[acceleration],
                     device=device,
                 )

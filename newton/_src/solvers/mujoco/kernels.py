@@ -352,6 +352,8 @@ def eval_mujoco_coupling_gravity_acceleration_kernel(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_gravcomp: wp.array2d[float],
     option_world: int,
+    gravity_enabled: int,
+    gravcomp_enabled: int,
     out: wp.array[wp.vec3],
 ):
     body = wp.tid()
@@ -373,11 +375,11 @@ def eval_mujoco_coupling_gravity_acceleration_kernel(
 
     gravcomp = float(0.0)
     mjc_body = find_mujoco_body_from_newton_body(mujoco_world, body, mjc_body_to_newton)
-    if mjc_body >= 0 and mjc_body < body_gravcomp.shape[1]:
+    if gravcomp_enabled != 0 and mjc_body >= 0 and mjc_body < body_gravcomp.shape[1]:
         gravcomp = body_gravcomp[mujoco_world, mjc_body]
 
     # MuJoCo's gravcomp is already scaled, s * mujoco:gravcomp.
-    out[body] = (body_gravity_scale[body] - gravcomp) * g
+    out[body] = wp.where(gravity_enabled != 0, (body_gravity_scale[body] - gravcomp) * g, wp.vec3(0.0, 0.0, 0.0))
 
 
 @wp.kernel

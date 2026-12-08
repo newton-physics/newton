@@ -16831,33 +16831,61 @@ class TestMuJoCoBodyGravityScale(unittest.TestCase):
         np.testing.assert_allclose(state_1.body_qd.numpy()[:, 2], [-1.0 * self.DT, -2.5 * self.DT], atol=1.0e-5)
 
     def test_spring_and_damper_disabled(self):
-        """Apply the scale with MuJoCo's spring and damper flags disabled, which turn off its gravcomp."""
-        scales = (0.0, 0.5, 1.0, 2.0)
+        """Apply the scale with MuJoCo's spring and damper flags disabled, which turn off its gravcomp, and report the
+        resulting acceleration through the coupling hook."""
+        pairs = [(scale, gravcomp) for gravcomp in (0.0, 0.5, 1.0) for scale in (0.0, 0.5, 1.0, 2.0)]
+        disable = SolverMuJoCo._mujoco.mjtDisableBit
         for use_mujoco_cpu in (False, True):
-            for spring, damper in ((False, False), (True, True)):
-                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, spring=spring, damper=damper):
+            for passive in (False, True):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, passive=passive):
                     builder = self._builder((0.0, 0.0, -10.0))
-                    for i, scale in enumerate(scales):
-                        self._add_free_body(builder, scale, 0.0, x=2.0 * i)
+                    for i, (scale, gravcomp) in enumerate(pairs):
+                        self._add_free_body(builder, scale, gravcomp, x=2.0 * i)
                     model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
-                    model.mujoco.flag_spring.fill_(spring)
-                    model.mujoco.flag_damper.fill_(damper)
+                    model.mujoco.flag_spring.fill_(passive)
+                    model.mujoco.flag_damper.fill_(passive)
                     solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
-                    passive_off = SolverMuJoCo._mujoco.mjtDisableBit.mjDSBL_SPRING | (
-                        SolverMuJoCo._mujoco.mjtDisableBit.mjDSBL_DAMPER
-                    )
-                    self.assertEqual(solver.mj_model.opt.disableflags & passive_off != 0, not spring)
+                    passive_off = disable.mjDSBL_SPRING | disable.mjDSBL_DAMPER
+                    self.assertEqual(solver.mj_model.opt.disableflags & passive_off == passive_off, not passive)
+                    scale, gravcomp = (np.array(column) for column in zip(*pairs, strict=True))
+                    expected = -10.0 * scale * (1.0 - gravcomp) if passive else -10.0 * scale
+                    hook = wp.empty(model.body_count, dtype=wp.vec3, device=model.device)
+
                     states = [model.state(), model.state()]
                     solver.step(states[0], states[1], model.control(), None, self.DT)
-                    np.testing.assert_allclose(
-                        states[1].body_qd.numpy()[:, 2], -10.0 * np.array(scales) * self.DT, atol=1.0e-5
-                    )
+                    acceleration = states[1].body_qd.numpy()[:, 2] / self.DT
+                    np.testing.assert_allclose(acceleration, expected, atol=1.0e-3)
+                    solver.coupling_eval_gravity_acceleration(hook, None)
+                    np.testing.assert_allclose(hook.numpy()[:, 2], acceleration, atol=1.0e-3)
+
                     # A runtime change applies on the next step.
-                    model.body_gravity_scale.assign(scales[::-1])
+                    model.body_gravity_scale.assign(scale[::-1])
                     solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
                     solver.step(states[1], states[0], model.control(), None, self.DT)
-                    dv = states[0].body_qd.numpy()[:, 2] - states[1].body_qd.numpy()[:, 2]
-                    np.testing.assert_allclose(dv, -10.0 * np.array(scales[::-1]) * self.DT, atol=1.0e-5)
+                    acceleration = (states[0].body_qd.numpy()[:, 2] - states[1].body_qd.numpy()[:, 2]) / self.DT
+                    expected = -10.0 * scale[::-1] * ((1.0 - gravcomp) if passive else 1.0)
+                    np.testing.assert_allclose(acceleration, expected, atol=1.0e-3)
+                    solver.coupling_eval_gravity_acceleration(hook, None)
+                    np.testing.assert_allclose(hook.numpy()[:, 2], acceleration, atol=1.0e-3)
+
+    def test_gravity_disabled(self):
+        """Apply no gravity, scale correction or compensation with MuJoCo gravity disabled, and report none."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                builder = self._builder((0.0, 0.0, -10.0))
+                for i, (scale, gravcomp) in enumerate(((0.0, 0.0), (0.5, 0.5), (2.0, 0.0))):
+                    self._add_free_body(builder, scale, gravcomp, x=2.0 * i)
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                gravity_off = int(SolverMuJoCo._mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+                solver.mj_model.opt.disableflags |= gravity_off
+                solver.mjw_model.opt.disableflags |= gravity_off
+                state_0, state_1 = model.state(), model.state()
+                solver.step(state_0, state_1, model.control(), None, self.DT)
+                np.testing.assert_allclose(state_1.body_qd.numpy(), np.zeros((3, 6)), atol=1.0e-6)
+                hook = wp.empty(model.body_count, dtype=wp.vec3, device=model.device)
+                solver.coupling_eval_gravity_acceleration(hook, None)
+                np.testing.assert_allclose(hook.numpy(), np.zeros((3, 3)), atol=1.0e-6)
 
     def test_scale_changes_refresh_native_gravcomp(self):
         """Write s * gravcomp on scale changes without an inertial refresh."""
