@@ -19,6 +19,7 @@ import warp as wp
 import newton
 from newton import Axis, NewtonWarning, TendonGuideFlags, TendonGuideType
 from newton._src.solvers.tendon_kernels import (
+    TendonElasticity,
     _tendon_segment_attachment_points,
     signed_arc_length,
     tangent_point_circle,
@@ -166,9 +167,7 @@ def build_pinhole_atwood(mass_left=1.0, mass_right=3.0, mu=0.0, compliance=1.0e-
             mu=mu,
             offset=(0.0, 0.0, 0.0),
             axis=axis,
-            compliance=compliance,
-            damping=0.1,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     route.append(
@@ -177,12 +176,10 @@ def build_pinhole_atwood(mass_left=1.0, mass_right=3.0, mu=0.0, compliance=1.0e-
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.06),
             axis=axis,
-            compliance=compliance,
-            damping=0.1,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=compliance, damping=0.1)
 
     builder.add_ground_plane()
     return builder.finalize(), left, right
@@ -231,9 +228,7 @@ def build_stiff_pinhole_capstan(n_pinholes=9, mu=0.1, compliance=2.0e-8):
                 mu=mu,
                 offset=(r * math.cos(a), 0.0, r * math.sin(a)),
                 axis=axis,
-                compliance=compliance,
-                damping=0.0,
-                rest_length=-1.0,
+                material_length=-1.0,
             )
         )
     route.append(
@@ -242,12 +237,11 @@ def build_stiff_pinhole_capstan(n_pinholes=9, mu=0.1, compliance=2.0e-8):
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.0),
             axis=axis,
-            compliance=compliance,
-            damping=0.0,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    route_length = 2.0 * drop + (n_pinholes - 1) * 2.0 * r * math.sin(math.pi / (2 * (n_pinholes - 1)))
+    builder.add_tendon(route, compliance=compliance * (n_pinholes + 1) / route_length)
     return builder.finalize(), slider
 
 
@@ -273,8 +267,7 @@ def build_slack_pinhole_route():
             body=pin,
             guide_type=int(TendonGuideType.PINHOLE),
             offset=(0.0, 0.0, 0.0),
-            compliance=1.0e-6,
-            rest_length=3.0,
+            material_length=3.0,
         )
     )
     route.append(
@@ -282,11 +275,10 @@ def build_slack_pinhole_route():
             body=right,
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.0),
-            compliance=1.0e-6,
-            rest_length=3.0,
+            material_length=3.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=1.0e-6)
 
     return builder.finalize()
 
@@ -333,9 +325,7 @@ def build_frictionless_zero_span_route(compliance=1.0e-3, mu=0.0, points=None, r
                 mu=mu,
                 offset=(0.0, 0.0, 0.0),
                 axis=(0.0, 1.0, 0.0),
-                compliance=compliance,
-                damping=0.0,
-                rest_length=rest,
+                material_length=rest,
             )
         )
     route.append(
@@ -344,12 +334,10 @@ def build_frictionless_zero_span_route(compliance=1.0e-3, mu=0.0, points=None, r
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.0),
             axis=(0.0, 1.0, 0.0),
-            compliance=compliance,
-            damping=0.0,
-            rest_length=rest_lengths[-1],
+            material_length=rest_lengths[-1],
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=compliance)
 
     return builder.finalize(), np.asarray(rest_lengths, dtype=np.float32), compliance
 
@@ -361,6 +349,7 @@ def build_dynamic_pulley_atwood(
     pulley_mass=5.0,
     pulley_radius=0.15,
     compliance=1.0e-5,
+    damping=0.1,
 ):
     builder = newton.ModelBuilder(up_axis=Axis.Z, gravity=(0.0, 0.0, -9.81))
 
@@ -425,9 +414,7 @@ def build_dynamic_pulley_atwood(
             mu=mu,
             offset=(0.0, 0.0, 0.0),
             axis=axis,
-            compliance=compliance,
-            damping=0.1,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     route.append(
@@ -436,12 +423,10 @@ def build_dynamic_pulley_atwood(
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.06),
             axis=axis,
-            compliance=compliance,
-            damping=0.1,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=compliance, damping=damping)
 
     builder.add_ground_plane()
     return builder.finalize(), left, right, pulley
@@ -488,9 +473,7 @@ def build_kinematic_pulley_atwood(mu=0.0, mass_left=1.0, mass_right=3.0, pulley_
             mu=mu,
             offset=(0.0, 0.0, 0.0),
             axis=axis,
-            compliance=compliance,
-            damping=0.1,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     route.append(
@@ -499,12 +482,10 @@ def build_kinematic_pulley_atwood(mu=0.0, mass_left=1.0, mass_right=3.0, pulley_
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.06),
             axis=axis,
-            compliance=compliance,
-            damping=0.1,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=compliance, damping=0.1)
 
     builder.add_ground_plane()
     return builder.finalize(), left, right, pulley
@@ -553,9 +534,7 @@ def build_kinematic_capstan_hysteresis(mu=0.2, pulley_radius=0.2, compliance=1.0
             mu=mu,
             offset=(0.0, 0.0, 0.0),
             axis=axis,
-            compliance=compliance,
-            damping=0.0,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     route.append(
@@ -564,12 +543,11 @@ def build_kinematic_capstan_hysteresis(mu=0.2, pulley_radius=0.2, compliance=1.0
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.0),
             axis=axis,
-            compliance=compliance,
-            damping=0.0,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    straight_length = math.sqrt(2.0**2 + 0.21**2 - pulley_radius**2)
+    builder.add_tendon(route, compliance=compliance / straight_length)
 
     return builder.finalize(), left, pulley, right
 
@@ -618,7 +596,9 @@ def build_pinhole_capstan_force_mode(num_pinholes=5, mu=0.2, mass=20.0, pulley_r
     )
     builder.add_articulation([j_right])
 
-    seg_compliance = 2.0 * compliance / (num_pinholes + 1)
+    route_length = 2.0 * math.hypot(endpoint_x - pulley_radius, endpoint_z) + (
+        2.0 * pulley_radius * (num_pinholes - 1) * math.sin(math.pi / (2 * (num_pinholes - 1)))
+    )
     axis = (0.0, 1.0, 0.0)
     route = []
     route.append(
@@ -638,9 +618,7 @@ def build_pinhole_capstan_force_mode(num_pinholes=5, mu=0.2, mass=20.0, pulley_r
                 mu=mu,
                 offset=(pulley_radius * np.cos(alpha), 0.0, pulley_radius * np.sin(alpha)),
                 axis=axis,
-                compliance=seg_compliance,
-                damping=0.0,
-                rest_length=-1.0,
+                material_length=-1.0,
             )
         )
     route.append(
@@ -649,12 +627,12 @@ def build_pinhole_capstan_force_mode(num_pinholes=5, mu=0.2, mass=20.0, pulley_r
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.0),
             axis=axis,
-            compliance=seg_compliance,
-            damping=0.0,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    # Dampen the hanging weight so the force check measures static equilibrium.
+    viscosity = 2.0 * route_length * math.sqrt(mass / (2.0 * compliance))
+    builder.add_tendon(route, compliance=2.0 * compliance / route_length, damping=viscosity)
 
     return builder.finalize(), right, mass, endpoint_z
 
@@ -716,12 +694,10 @@ def build_simple_cable_gravity(mass=10.0, compliance=1.0e-3, initial_z=-0.1):
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.0),
             axis=(0.0, 1.0, 0.0),
-            compliance=compliance,
-            damping=0.0,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=compliance)
 
     return builder.finalize(), body, mass, compliance, initial_z
 
@@ -808,12 +784,10 @@ def build_motorized_pulley_drive(mu=0.0):
                 mu=mu,
                 offset=(0.0, 0.0, 0.0),
                 axis=(0.0, 0.0, 1.0),
-                compliance=1.0e-6 if route else 0.0,
-                damping=0.01 if route else 0.0,
-                rest_length=-1.0,
+                material_length=-1.0,
             )
         )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=1.0e-6, damping=0.01)
 
     return builder.finalize(), slider, pulley, j_pulley
 
@@ -846,9 +820,7 @@ def build_kinematic_rolling_transport(mu=10.0, *, pre_stretch=0.0):
             mu=mu,
             offset=(0.0, 0.0, 0.0),
             axis=(0.0, 0.0, 1.0),
-            compliance=1.0e-6,
-            damping=0.0,
-            rest_length=math.sqrt(0.4**2 - 0.1**2) - pre_stretch if pre_stretch else -1.0,
+            material_length=math.sqrt(0.4**2 - 0.1**2) - pre_stretch if pre_stretch else -1.0,
         )
     )
     route.append(
@@ -857,12 +829,10 @@ def build_kinematic_rolling_transport(mu=10.0, *, pre_stretch=0.0):
             guide_type=int(TendonGuideType.ANCHOR),
             offset=(0.0, 0.0, 0.0),
             axis=(0.0, 0.0, 1.0),
-            compliance=1.0e-6,
-            damping=0.0,
-            rest_length=math.sqrt(0.4**2 - 0.1**2) - pre_stretch if pre_stretch else -1.0,
+            material_length=math.sqrt(0.4**2 - 0.1**2) - pre_stretch if pre_stretch else -1.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=1.0e-6 / (math.sqrt(0.4**2 - 0.1**2) - pre_stretch))
 
     return builder.finalize(), pulley
 
@@ -936,8 +906,7 @@ def build_force_driven_dynamic_route(device):
             orientation=1,
             dynamic=True,
             axis=(0.0, 1.0, 0.0),
-            compliance=1.0e-2,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     route.append(
@@ -945,11 +914,10 @@ def build_force_driven_dynamic_route(device):
             body=upper,
             guide_type=int(TendonGuideType.ANCHOR),
             axis=(0.0, 1.0, 0.0),
-            compliance=1.0e-2,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=1.0e-2)
     return builder.finalize(device=device), candidate, candidate_guide
 
 
@@ -990,7 +958,7 @@ def build_oriented_dynamic_route(orientation, device):
             orientation=orientation,
             dynamic=True,
             axis=(0.0, 1.0, 0.0),
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     route.append(
@@ -998,7 +966,7 @@ def build_oriented_dynamic_route(orientation, device):
             body=upper,
             guide_type=int(TendonGuideType.ANCHOR),
             axis=(0.0, 1.0, 0.0),
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     builder.add_tendon(route)
@@ -1041,8 +1009,7 @@ def build_explicit_inactive_dynamic_route(device, rest_lengths=(0.4, 0.6)):
             orientation=1,
             dynamic=True,
             axis=(0.0, 1.0, 0.0),
-            compliance=1.0e-3,
-            rest_length=rest_lengths[0],
+            material_length=rest_lengths[0],
         )
     )
     route.append(
@@ -1050,11 +1017,10 @@ def build_explicit_inactive_dynamic_route(device, rest_lengths=(0.4, 0.6)):
             body=upper,
             guide_type=TendonGuideType.ANCHOR,
             axis=(0.0, 1.0, 0.0),
-            compliance=1.0e-3,
-            rest_length=rest_lengths[1],
+            material_length=rest_lengths[1],
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=1.0e-3)
     return builder.finalize(device=device), candidate_guide
 
 
@@ -1083,9 +1049,7 @@ def build_dynamic_route_neighbor_matrix_case(device, left_type, right_type, orie
                 mu=0.0,
                 offset=(x, 0.0, 0.0),
                 axis=axis,
-                compliance=5.0e-6 if route else 0.0,
-                damping=5.0 if route else 0.0,
-                rest_length=-1.0,
+                material_length=-1.0,
             )
         )
 
@@ -1103,16 +1067,14 @@ def build_dynamic_route_neighbor_matrix_case(device, left_type, right_type, orie
             mu=0.0,
             dynamic=True,
             axis=axis,
-            compliance=5.0e-6,
-            damping=5.0,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
 
     add_guide(right_type, 0.075, orientation)
     if right_type != TendonGuideType.ANCHOR:
         add_guide(TendonGuideType.ANCHOR, 0.10, orientation)
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=5e-6, damping=5.0)
 
     return builder.finalize(device=device), candidate, candidate_guide, inactive_position, active_position
 
@@ -1168,9 +1130,7 @@ def build_loaded_dynamic_route(dynamic: bool, device):
             mu=0.2,
             offset=(0.0, 0.0, 0.05),
             axis=(0.0, 1.0, 0.0),
-            compliance=1.0e-4,
-            damping=0.2,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     candidate = len(builder.tendon_guide_body) + len(route)
@@ -1184,9 +1144,7 @@ def build_loaded_dynamic_route(dynamic: bool, device):
             dynamic=dynamic,
             offset=(0.0, 0.0, 0.62),
             axis=(0.0, 1.0, 0.0),
-            compliance=1.0e-4,
-            damping=0.2,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
     route.append(
@@ -1194,12 +1152,10 @@ def build_loaded_dynamic_route(dynamic: bool, device):
             body=endpoint,
             guide_type=int(TendonGuideType.ANCHOR),
             axis=(0.0, 1.0, 0.0),
-            compliance=1.0e-4,
-            damping=0.2,
-            rest_length=-1.0,
+            material_length=-1.0,
         )
     )
-    builder.add_tendon(route)
+    builder.add_tendon(route, compliance=1.0e-4, damping=0.2)
     return builder.finalize(device=device), anchor, anchor_joint, candidate
 
 
@@ -1235,6 +1191,20 @@ class TestTendonCapstan(unittest.TestCase):
             builder.add_tendon([None, None])
         self.assertEqual(builder.tendon_start, [])
 
+    def test_invalid_tendon_material(self):
+        """Reject ambiguous or invalid tendon materials before adding a route."""
+        builder = newton.ModelBuilder()
+        anchor = newton.TendonGuide(body=-1)
+        for name in ("compliance", "damping"):
+            for invalid in (-1.0, float("nan"), float("inf")):
+                with self.subTest(name=name, value=invalid), self.assertRaisesRegex(ValueError, name):
+                    builder.add_tendon([anchor, anchor], **{name: invalid})
+        with self.assertRaisesRegex(ValueError, "damping requires.*compliance"):
+            builder.add_tendon([anchor, anchor], damping=2.0)
+        self.assertEqual(builder.tendon_count, 0)
+        builder.add_tendon([anchor, anchor], compliance=0.0)
+        self.assertEqual(builder.tendon_compliance, [0.0])
+
     def test_rejects_invalid_guide_parameters(self):
         """Reject invalid guide data before mutating builder arrays."""
         invalid_parameters = (
@@ -1245,9 +1215,7 @@ class TestTendonCapstan(unittest.TestCase):
             ({"radius": -1.0}, "radius"),
             ({"radius": float("nan")}, "radius"),
             ({"mu": -1.0}, "friction coefficient"),
-            ({"compliance": -1.0}, "compliance"),
-            ({"damping": float("inf")}, "damping"),
-            ({"rest_length": float("nan")}, "rest length"),
+            ({"material_length": float("nan")}, "material length"),
             ({"offset": (0.0, 0.0)}, "offset"),
             ({"offset": (0.0, float("inf"), 0.0)}, "offset"),
             ({"axis": (0.0, 1.0)}, "axis"),
@@ -1262,7 +1230,7 @@ class TestTendonCapstan(unittest.TestCase):
                     builder.add_tendon([newton.TendonGuide(body=body), newton.TendonGuide(**guide_parameters)])
                 self.assertEqual(builder.tendon_start, [])
                 self.assertEqual(builder.tendon_guide_body, [])
-                self.assertEqual(builder.tendon_segment_compliance, [])
+                self.assertEqual(builder.tendon_compliance, [])
 
     def test_normalizes_guide_axis(self):
         """Normalize the local guide axis when copying route data."""
@@ -1308,11 +1276,13 @@ class TestTendonCapstan(unittest.TestCase):
         """Copy tendon connectivity along with its attached bodies."""
         source = newton.ModelBuilder()
         bodies = [source.add_body(mass=0.0) for _ in range(2)]
-        source.add_tendon([newton.TendonGuide(body=body) for body in bodies])
+        source.add_tendon([newton.TendonGuide(body=body) for body in bodies], compliance=0.01, damping=2.0)
         destination = newton.ModelBuilder()
         destination.add_builder(source)
         self.assertEqual(destination.body_count, 2)
         self.assertEqual(destination.tendon_start, [0])
+        self.assertEqual(destination.tendon_compliance, [0.01])
+        self.assertEqual(destination.tendon_damping, [2.0])
         self.assertEqual(destination.tendon_guide_body, [0, 1])
 
     def test_collapse_fixed_joints_preserves_tendon_guides(self):
@@ -1519,7 +1489,7 @@ def _capstan_span_tensions(solver):
     att_l = solver.tendon_segment_attachment_l.numpy()
     att_r = solver.tendon_segment_attachment_r.numpy()
     rest = solver.tendon_segment_rest_length.numpy()
-    compliance = solver.model.tendon_segment_compliance.numpy()
+    compliance = rest * solver.model.tendon_compliance.numpy()[0]
     lengths = np.linalg.norm(att_r - att_l, axis=1)
     tensions = np.maximum(lengths - rest, 0.0) / np.maximum(compliance, 1.0e-8)
     return tensions, att_l, att_r
@@ -1618,7 +1588,9 @@ def _run_loaded_dynamic_route(dynamic, device):
     span_length = np.linalg.norm(
         solver.tendon_segment_attachment_r.numpy() - solver.tendon_segment_attachment_l.numpy(), axis=1
     )
-    tension = np.maximum(span_length - rest_length, 0.0) / model.tendon_segment_compliance.numpy()
+    tension = np.maximum(span_length - rest_length, 0.0) / (
+        np.maximum(rest_length, 1.0e-6) * model.tendon_compliance.numpy()[0]
+    )
     peak_tension = float(np.max(np.where(solver.tendon_segment_active.numpy(), tension, 0.0)))
     material_after_load = _loaded_route_material_length(solver, model)
     return model, solver, candidate, material_before_load, material_after_load, peak_tension
@@ -1815,10 +1787,10 @@ def _build_grazing_route(device, winding, *, dynamic=True):
                 orientation=winding,
                 dynamic=dynamic,
                 mu=0.3,
-                compliance=0.01,
             ),
-            newton.TendonGuide(body=-1, offset=(0.0, 0.0, 0.5), compliance=0.01),
-        ]
+            newton.TendonGuide(body=-1, offset=(0.0, 0.0, 0.5)),
+        ],
+        compliance=0.01,
     )
     builder.color()
     return builder.finalize(device=device), candidate
@@ -1990,10 +1962,10 @@ def _check_fixed_half_turn(test, device, world_attached, winding, radius, height
                 axis=axis,
                 radius=radius,
                 orientation=winding,
-                compliance=1.0e-5,
             ),
-            newton.TendonGuide(body=body, offset=points[2], compliance=1.0e-5),
-        ]
+            newton.TendonGuide(body=body, offset=points[2]),
+        ],
+        compliance=1.0e-5,
     )
     builder.color()
     model = builder.finalize(device=device)
@@ -2067,12 +2039,10 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
             newton.TendonGuide(
                 body=body_r,
                 guide_type=TendonGuideType.ANCHOR,
-                compliance=compliance,
-                damping=damping,
-                rest_length=rest_length,
+                material_length=rest_length,
             )
         )
-        builder.add_tendon(route)
+        builder.add_tendon(route, compliance=compliance / rest_length, damping=damping * rest_length)
         model = builder.finalize(device=device)
         solver = newton.solvers.SolverXPBD(model, iterations=1, joint_linear_relaxation=1.0)
         state_0 = model.state()
@@ -2122,16 +2092,16 @@ def test_xpbd_tendon_observables_after_rebound(test, device, *, direct=False):
         builder.add_ground_plane(cfg=cfg)
         ball = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.05)), mass=1.0)
         builder.add_shape_sphere(ball, radius=0.05, cfg=cfg)
-        material = {"compliance": 0.05, "rest_length": 0.48}
-        damping = (0.2, 0.8)
+        material = {"material_length": 0.48}
+        damping = 0.5
         builder.add_tendon(
             [
                 newton.TendonGuide(body=-1, offset=(0.0, 0.0, 1.05)),
-                newton.TendonGuide(
-                    body=-1, guide_type=TendonGuideType.PINHOLE, offset=(0.0, 0.0, 0.55), damping=damping[0], **material
-                ),
-                newton.TendonGuide(body=ball, damping=damping[1], **material),
-            ]
+                newton.TendonGuide(body=-1, guide_type=TendonGuideType.PINHOLE, offset=(0.0, 0.0, 0.55), **material),
+                newton.TendonGuide(body=ball, **material),
+            ],
+            compliance=0.05 / 0.48,
+            damping=damping * 0.48,
         )
         model = builder.finalize()
         pipeline = newton.CollisionPipeline(model)
@@ -2163,11 +2133,14 @@ def test_xpbd_tendon_observables_after_rebound(test, device, *, direct=False):
                 test.assertTrue(np.all(stretch > 0.01))
                 # Both segments start 0.5 m long. On rebound the ball shortens
                 # the route at rebound_speed; the other two guides are fixed.
-                initial_stretch = 0.5 - material["rest_length"]
-                damping_rate = np.clip((stretch - initial_stretch) / dt, -rebound_speed, 0.0)
+                initial_stretch = 0.5 - material["material_length"]
+                material_length = out.tendon_segment_rest_length.numpy()
+                strain = stretch / material_length
+                strain_rate = (strain - initial_stretch / material["material_length"]) / dt
+                damping_rate = np.clip(strain_rate, -rebound_speed / material["material_length"], 0.0)
                 tension = obs.tendon_segment_tension.numpy()
                 np.testing.assert_allclose(
-                    tension, stretch / material["compliance"] + damping * damping_rate, atol=1e-5
+                    tension, material["material_length"] * (strain / 0.05 + damping * damping_rate), atol=1e-5
                 )
                 test.assertAlmostEqual(float(tension[0]), float(tension[1]), delta=1e-5)
                 test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
@@ -2262,8 +2235,9 @@ def test_segment_observables(test, device):
         builder.add_tendon(
             [
                 anchor,
-                newton.TendonGuide(body=-1, offset=end, rest_length=1.1, compliance=0.001),
-            ]
+                newton.TendonGuide(body=-1, offset=end, material_length=1.1),
+            ],
+            compliance=0.001,
         )
         builder.add_tendon(
             [
@@ -2276,11 +2250,11 @@ def test_segment_observables(test, device):
                     radius=0.1,
                     orientation=1,
                     dynamic=True,
-                    rest_length=0.4,
-                    compliance=0.001,
+                    material_length=0.4,
                 ),
-                newton.TendonGuide(body=-1, offset=end, rest_length=0.5, compliance=0.001),
-            ]
+                newton.TendonGuide(body=-1, offset=end, material_length=0.5),
+            ],
+            compliance=0.001,
         )
         builder.color()
         model = builder.finalize(device=device)
@@ -2309,12 +2283,16 @@ def test_segment_observables(test, device):
                 np.testing.assert_array_equal(obs.tendon_segment_active.numpy(), [True, True, False])
                 np.testing.assert_allclose(obs.tendon_segment_length.numpy(), [1.0, 1.0, 0.0], atol=1e-6)
                 np.testing.assert_allclose(obs.tendon_segment_elongation.numpy(), [-0.1, 0.1, 0.0], atol=1e-6)
-                np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), [0.0, 50.0, 0.0], atol=1e-3)
+                np.testing.assert_allclose(
+                    obs.tendon_segment_tension.numpy(), [0.0, (1.0 / 0.9 - 1.0) / 0.001, 0.0], atol=1e-3
+                )
                 obs.tendon_segment_length.fill_(-1.0)
                 obs.tendon_segment_tension.fill_(-1.0)
                 solver.step(b, a, control, None, 1.0 / 60.0, observables=obs.select({k.TENDON_SEGMENT_TENSION}))
                 np.testing.assert_array_equal(obs.tendon_segment_length.numpy(), [-1.0] * 3)
-                np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), [0.0, 50.0, 0.0], atol=1e-3)
+                np.testing.assert_allclose(
+                    obs.tendon_segment_tension.numpy(), [0.0, (1.0 / 0.9 - 1.0) / 0.001, 0.0], atol=1e-3
+                )
                 if solver_type is newton.solvers.SolverVBD:
                     solver.iterations = 0
                     test.assertNotIn(k.TENDON_SEGMENT_TENSION, solver.supported_observables)
@@ -2533,11 +2511,10 @@ def _build_circle_neighbor_route(device, winding=1):
                 orientation=winding,
                 dynamic=i == 1,
                 mu=0.3,
-                compliance=0.01,
             )
         )
-    guides.append(newton.TendonGuide(body=-1, offset=(-0.3 * winding, 0.0, 1.0), compliance=0.01))
-    builder.add_tendon(guides)
+    guides.append(newton.TendonGuide(body=-1, offset=(-0.3 * winding, 0.0, 1.0)))
+    builder.add_tendon(guides, compliance=0.01)
     builder.color()
     return builder.finalize(device=device), bodies
 
@@ -2617,10 +2594,10 @@ def test_dynamic_route_accepts_short_spans_and_small_radii(test, device):
                             orientation=winding,
                             dynamic=True,
                             mu=0.3,
-                            compliance=0.01,
                         ),
-                        newton.TendonGuide(body=-1, offset=(0.0, 0.0, half_span), compliance=0.01),
-                    ]
+                        newton.TendonGuide(body=-1, offset=(0.0, 0.0, half_span)),
+                    ],
+                    compliance=0.01,
                 )
                 builder.color()
                 model = builder.finalize(device=device)
@@ -2673,10 +2650,9 @@ def test_dynamic_route_nonplanar_roundoff(test, device):
                         radius=0.0 if index in (0, 4) else (0.02 if index == 2 else 0.1),
                         dynamic=index == 2,
                         mu=0.0 if index in (0, 4) else 0.3,
-                        compliance=0.0 if index == 0 else 0.01,
                     )
                 )
-            builder.add_tendon(guides)
+            builder.add_tendon(guides, compliance=0.01)
             model = builder.finalize(device=device)
             solver = newton.solvers.SolverXPBD(model, iterations=1)
             poses = model.body_q.numpy()
@@ -2809,10 +2785,10 @@ def test_dynamic_route_recovers_from_zero_initial_bypass(test, device):
                     axis=(0.0, 1.0, 0.0),
                     dynamic=True,
                     mu=0.3,
-                    compliance=0.01,
                 ),
-                newton.TendonGuide(body=right, compliance=0.01),
-            ]
+                newton.TendonGuide(body=right),
+            ],
+            compliance=0.01,
         )
         builder.color()
         model = builder.finalize(device=device)
@@ -3386,7 +3362,7 @@ def test_simple_cable_gravity_balances_mass_load(test, device):
         tension = float(tensions[0])
         lambda_tension = float(-solver.tendon_segment_lambda.numpy()[0] / dt)
         load = mass * 9.81
-        expected_z = initial_z - load * compliance
+        expected_z = initial_z - load * compliance * abs(initial_z)
         z = float(body_q[body_idx][2])
 
         test.assertAlmostEqual(
@@ -3495,11 +3471,11 @@ def test_damping_after_slack_takeup(test, device):
                             newton.TendonGuide(
                                 body=body,
                                 guide_type=newton.TendonGuideType.ANCHOR,
-                                rest_length=rest,
-                                compliance=1.0 / stiffness,
-                                damping=damping,
+                                material_length=rest,
                             ),
-                        ]
+                        ],
+                        compliance=1.0 / (stiffness * rest),
+                        damping=damping * rest,
                     )
                     builder.color()
                     model = builder.finalize()
@@ -3544,13 +3520,15 @@ def test_pretension_during_pinhole_translation(test, device):
                         )
                         for x in (-1.0, 1.0)
                     ]
-                    material = {"rest_length": 1.0 - 0.01 * preload, "compliance": 0.01, "damping": damping}
+                    material = {"material_length": 1.0 - 0.01 * preload}
                     builder.add_tendon(
                         [
                             newton.TendonGuide(body=left, guide_type=TendonGuideType.ANCHOR),
                             newton.TendonGuide(body=-1, guide_type=TendonGuideType.PINHOLE, **material),
                             newton.TendonGuide(body=right, guide_type=TendonGuideType.ANCHOR, **material),
-                        ]
+                        ],
+                        compliance=0.01 / material["material_length"],
+                        damping=damping * material["material_length"],
                     )
                     builder.color()
                     model = builder.finalize()
@@ -3583,16 +3561,18 @@ def test_routed_damping_during_pull_and_slide(test, device, *, direct=False):
                         right = add_end(builder, points[-1])
                         guides = [newton.TendonGuide(body=left, offset=(0, 0, 0) if slide else points[0])]
                         material = {
-                            "compliance": compliance,
-                            "damping": damping,
-                            "rest_length": 1.0 - compliance * preload,
+                            "material_length": 1.0 - compliance * preload,
                         }
                         guides.extend(
                             newton.TendonGuide(body=-1, offset=p, guide_type=TendonGuideType.PINHOLE, **material)
                             for p in points[1:-1]
                         )
                         guides.append(newton.TendonGuide(body=right, **material))
-                        builder.add_tendon(guides)
+                        builder.add_tendon(
+                            guides,
+                            compliance=compliance / material["material_length"],
+                            damping=damping * material["material_length"],
+                        )
                         builder.color()
                         model = builder.finalize()
                         solver = solver_cls(
@@ -3645,7 +3625,7 @@ def _translating_roller_response(device, kinematic, movable_anchor):
         else -1
     )
     # Both segments start taut; the load can respond to the tendon throughout the test.
-    material = {"rest_length": 0.48, "compliance": 0.001, "damping": damping}
+    material = {"material_length": 0.48}
     builder.add_tendon(
         [
             newton.TendonGuide(body=-1, offset=(0, 0, -0.5)),
@@ -3659,7 +3639,9 @@ def _translating_roller_response(device, kinematic, movable_anchor):
                 **material,
             ),
             newton.TendonGuide(body=anchor, offset=(0, 0, 0) if movable_anchor else top, **material),
-        ]
+        ],
+        compliance=0.001 / 0.48,
+        damping=damping * 0.48,
     )
     model = builder.finalize(device=device)
     solver = newton.solvers.SolverXPBD(model, iterations=8)
@@ -3667,15 +3649,15 @@ def _translating_roller_response(device, kinematic, movable_anchor):
     velocities = state.body_qd.numpy()
     velocities[roller, 0] = 1.0
     state.body_qd.assign(velocities)
-    extensions = []
+    strains = []
     for step in range(40):
         if kinematic:
             _set_body_translation(state, roller, ((step + 1) * dt, 0.0, 0.0))
         solver.step(state, result, control, None, dt)
         state, result = result, state
         if step >= 38:
-            extensions.append(solver.tendon_segment_length.numpy() - solver.tendon_segment_rest_length.numpy())
-    expected = damping * (extensions[1] - extensions[0]) / dt
+            strains.append(solver.tendon_segment_length.numpy() / solver.tendon_segment_rest_length.numpy() - 1.0)
+    expected = model.tendon_damping.numpy()[0] * (strains[1] - strains[0]) / dt
     anchor_position = state.body_q.numpy()[anchor, :3] if movable_anchor else None
     return solver.tendon_segment_damping_tension.numpy(), expected, anchor_position
 
@@ -3732,21 +3714,17 @@ def test_frictionless_pinhole_equalizes_damped_tension(test, device):
                         newton.TendonGuide(
                             body=pin,
                             guide_type=int(TendonGuideType.PINHOLE),
-                            compliance=compliance,
-                            damping=damping,
-                            rest_length=rest_length,
+                            material_length=rest_length,
                         )
                     )
                     route.append(
                         newton.TendonGuide(
                             body=right,
                             guide_type=int(TendonGuideType.ANCHOR),
-                            compliance=compliance,
-                            damping=damping,
-                            rest_length=rest_length,
+                            material_length=rest_length,
                         )
                     )
-                    builder.add_tendon(route)
+                    builder.add_tendon(route, compliance=compliance / rest_length, damping=damping * rest_length)
 
                     model = builder.finalize()
                     solver = newton.solvers.SolverXPBD(
@@ -3769,9 +3747,17 @@ def test_frictionless_pinhole_equalizes_damped_tension(test, device):
                     # share the prescribed length rate, including the fixed-side segment.
                     k = 1.0 / compliance
                     expected_tension = initial_tension + 0.5 * damping * length_rate if initial_tension else 0.0
-                    # Rest lengths are stored in float32 at the one-metre scale.
+                    if initial_tension and damping:
+                        # The two 1 m segments balance total tension at different material
+                        # lengths. Their reciprocal material lengths differ by delta;
+                        # the sum of the material lengths remains 2 * rest_length.
+                        tangent = rest_length * (k + damping / dt)
+                        delta = damping * length_rate / tangent
+                        z = (rest_length * delta) ** 2
+                        expected_tension += tangent * z / (2 * rest_length * (1 + math.sqrt(1 + z)))
+                    # Material lengths are stored in float32 at the one-metre scale.
                     # In the unsaturated branch an ulp is amplified by k + b/dt.
-                    force_tol = max(1.0e-5, float(np.spacing(np.float32(rest_length))) * (k + damping / dt))
+                    force_tol = max(1.0e-5, 2 * float(np.spacing(np.float32(rest_length))) * (k + damping / dt))
                     test.assertAlmostEqual(
                         float(tension[0]),
                         float(tension[1]),
@@ -3803,12 +3789,10 @@ def test_tendon_damping_does_not_generate_compression(test, device):
             newton.TendonGuide(
                 body=right,
                 guide_type=int(TendonGuideType.ANCHOR),
-                compliance=0.1,
-                damping=2.0,
-                rest_length=1.9,
+                material_length=1.9,
             )
         )
-        builder.add_tendon(route)
+        builder.add_tendon(route, compliance=0.1 / 1.9, damping=2.0 * 1.9)
 
         model = builder.finalize()
         solver = newton.solvers.SolverXPBD(
@@ -3842,6 +3826,8 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
         ):
             with test.subTest(mu=mu, compliance=compliance, material=material):
                 lambdas = wp.zeros(2)
+                law = TendonElasticity()
+                law.fixed = wp.array(compliance, dtype=float)
                 tension = wp.array(material, dtype=float)
                 reaction = wp.zeros(3, dtype=wp.vec3)
                 deltas = wp.zeros(1, dtype=wp.spatial_vector)
@@ -3861,7 +3847,7 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
                     wp.array([[0.0, 1.0, 0.0]] * 3, dtype=wp.vec3),
                     wp.array([[-1.0, 0.0, -1.0], [1.0, 0.0, 0.0]], dtype=wp.vec3),
                     wp.array([[-1.0, 0.0, 0.0], [1.0, 0.0, -1.0]], dtype=wp.vec3),
-                    wp.array(compliance, dtype=float),
+                    law,
                     tension,
                     wp.zeros(2),
                     lambdas,
@@ -3898,7 +3884,7 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
         # transmit its finite load to a movable roller, without using d/c.
         for mu in (0.0, 0.1):
             with test.subTest(full_solver=True, mu=mu):
-                model, _, _, pulley = build_dynamic_pulley_atwood(mu=mu, compliance=0.0)
+                model, _, _, pulley = build_dynamic_pulley_atwood(mu=mu, compliance=0.0, damping=0.0)
                 solver = newton.solvers.SolverXPBD(
                     model, iterations=32, joint_linear_relaxation=1.0, joint_angular_relaxation=1.0
                 )
@@ -3952,6 +3938,8 @@ def test_tendon_slip_uses_active_route_segments(test, device):
         seg_attachment_l = wp.array([wp.vec3(-1.0, 0.0, -1.0), wp.vec3(0.0), wp.vec3(1.0, 0.0, 0.0)], dtype=wp.vec3)
         seg_attachment_r = wp.array([wp.vec3(-1.0, 0.0, 0.0), wp.vec3(0.0), wp.vec3(1.0, 0.0, -1.0)], dtype=wp.vec3)
         seg_compliance = wp.array([compliance_l, 1.0, compliance_r], dtype=float)
+        law = TendonElasticity()
+        law.fixed = seg_compliance
         seg_material_tension = wp.array(
             [(1.0 - rest_l) / compliance_l, 0.0, (1.0 - rest_r) / compliance_r], dtype=float
         )
@@ -3975,7 +3963,7 @@ def test_tendon_slip_uses_active_route_segments(test, device):
                 tendon_guide_axis,
                 seg_attachment_l,
                 seg_attachment_r,
-                seg_compliance,
+                law,
                 seg_material_tension,
                 seg_damping_tension,
                 seg_lambda,
@@ -4032,11 +4020,10 @@ def test_same_body_tendon_segment_reports_constitutive_tension(test, device):
                 body=body,
                 guide_type=int(TendonGuideType.ANCHOR),
                 offset=(0.5 * length, 0.0, 0.0),
-                compliance=compliance,
-                rest_length=rest_length,
+                material_length=rest_length,
             )
         )
-        builder.add_tendon(route)
+        builder.add_tendon(route, compliance=compliance / rest_length)
 
         model = builder.finalize()
         solver = newton.solvers.SolverXPBD(model, iterations=1, joint_linear_relaxation=1.0)
@@ -4090,8 +4077,7 @@ def test_same_body_rolling_route_matches_length_gradient(test, device):
                 orientation=-1,
                 mu=0.0,
                 offset=(*roller_center_local, 0.0),
-                compliance=1.0e-3,
-                rest_length=-1.0,
+                material_length=-1.0,
             )
         )
         route.append(
@@ -4099,11 +4085,10 @@ def test_same_body_rolling_route_matches_length_gradient(test, device):
                 body=body,
                 guide_type=int(TendonGuideType.ANCHOR),
                 offset=(*attachment_local, 0.0),
-                compliance=1.0e-3,
-                rest_length=-1.0,
+                material_length=-1.0,
             )
         )
-        builder.add_tendon(route)
+        builder.add_tendon(route, compliance=1.0e-3)
 
         model = builder.finalize()
         solver = newton.solvers.SolverXPBD(model, iterations=1, joint_linear_relaxation=1.0)
@@ -4152,7 +4137,7 @@ def test_same_body_rolling_route_matches_length_gradient(test, device):
         ) / (2.0 * finite_difference_step)
 
         span_lengths = np.linalg.norm(attachment_r - attachment_l, axis=1)
-        solver.tendon_segment_rest_length.assign(span_lengths - 0.01)
+        solver.tendon_segment_rest_length.assign(span_lengths / 1.01)
         solver.tendon_segment_lambda.zero_()
         solver.tendon_segment_delta_lambda.zero_()
         body_deltas = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
@@ -4177,7 +4162,7 @@ def test_same_body_rolling_route_matches_length_gradient(test, device):
                 solver.tendon_segment_length,
                 solver.tendon_segment_attachment_l,
                 solver.tendon_segment_attachment_r,
-                solver.tendon_segment_active_compliance,
+                solver._tendon_elasticity,
                 solver.tendon_segment_active_damping,
                 solver._tendon_extension_start,
                 solver._tendon_other_rates,
@@ -4199,7 +4184,7 @@ def test_same_body_rolling_route_matches_length_gradient(test, device):
             solver.tendon_segment_attachment_r.numpy() - solver.tendon_segment_attachment_l.numpy(), axis=1
         )
         expected_material_tension = np.maximum(solved_lengths - solver.tendon_segment_rest_length.numpy(), 0.0)
-        expected_material_tension /= solver.tendon_segment_active_compliance.numpy()
+        expected_material_tension /= solver.tendon_segment_rest_length.numpy() * model.tendon_compliance.numpy()[0]
         np.testing.assert_allclose(
             solver.tendon_segment_material_tension.numpy(),
             expected_material_tension,
@@ -4275,8 +4260,7 @@ def test_rolling_link_body_preserves_center_motion_jacobian(test, device):
                 orientation=-1,
                 mu=0.0,
                 offset=(2.5, 2.5, 0.0),
-                compliance=1.0e-3,
-                rest_length=-1.0,
+                material_length=-1.0,
             )
         )
         route.append(
@@ -4284,11 +4268,10 @@ def test_rolling_link_body_preserves_center_motion_jacobian(test, device):
                 body=link,
                 guide_type=int(TendonGuideType.ANCHOR),
                 offset=(1.5, -2.5, 0.0),
-                compliance=1.0e-3,
-                rest_length=-1.0,
+                material_length=-1.0,
             )
         )
-        builder.add_tendon(route)
+        builder.add_tendon(route, compliance=1.0e-3)
 
         model = builder.finalize()
         solver = newton.solvers.SolverXPBD(model, iterations=8, joint_linear_relaxation=1.0)
@@ -4397,7 +4380,7 @@ def test_motorized_pulley_updates_rest_in_first_step(test, device):
     """Check that a pre-tensioned cable grips during the first step of pulley rotation."""
     with wp.ScopedDevice(device):
         model, _, pulley_idx, drive_joint = build_motorized_pulley_drive(mu=10.0)
-        model.tendon_segment_compliance.fill_(1.0e-3)
+        model.tendon_compliance.fill_(1.0e-3)
         model.tendon_segment_rest_length.fill_(math.sqrt(0.4**2 - 0.1**2) - 0.01)
         solver = newton.solvers.SolverXPBD(model, iterations=12, joint_linear_relaxation=0.8)
         state_0 = model.state()
@@ -4707,7 +4690,7 @@ def test_stiff_pinhole_capstan_matches_euler_eytelwein(test, device):
         control = model.control()
         collision_pipeline = newton.CollisionPipeline(model)
         contacts = collision_pipeline.contacts()
-        comp = model.tendon_segment_compliance.numpy()
+        compliance = model.tendon_compliance.numpy()[0]
 
         frame_dt = 1.0 / fps
         sub_dt = frame_dt / substeps
@@ -4726,7 +4709,7 @@ def test_stiff_pinhole_capstan_matches_euler_eytelwein(test, device):
                 att_l = solver.tendon_segment_attachment_l.numpy()
                 att_r = solver.tendon_segment_attachment_r.numpy()
                 rest = solver.tendon_segment_rest_length.numpy()
-                tension = np.maximum(np.linalg.norm(att_r - att_l, axis=1) - rest, 0.0) / comp
+                tension = np.maximum(np.linalg.norm(att_r - att_l, axis=1) - rest, 0.0) / (rest * compliance)
                 ratios.append(tension[0] / max(tension[-1], 1.0e-9))  # T_anchor / T_slider
 
         ratio = float(np.mean(ratios))
@@ -4764,7 +4747,7 @@ def test_settle_tol_early_out_matches_full_sweeps(test, device):
             control = model.control()
             collision_pipeline = newton.CollisionPipeline(model)
             contacts = collision_pipeline.contacts()
-            comp = model.tendon_segment_compliance.numpy()
+            compliance = model.tendon_compliance.numpy()[0]
             sub_dt = (1.0 / fps) / substeps
             body_f = np.zeros((model.body_count, 6), dtype=np.float32)
             ratios = []
@@ -4780,7 +4763,7 @@ def test_settle_tol_early_out_matches_full_sweeps(test, device):
                     att_l = solver.tendon_segment_attachment_l.numpy()
                     att_r = solver.tendon_segment_attachment_r.numpy()
                     rest = solver.tendon_segment_rest_length.numpy()
-                    tension = np.maximum(np.linalg.norm(att_r - att_l, axis=1) - rest, 0.0) / comp
+                    tension = np.maximum(np.linalg.norm(att_r - att_l, axis=1) - rest, 0.0) / (rest * compliance)
                     ratios.append(tension[0] / max(tension[-1], 1.0e-9))  # T_anchor / T_slider
             return float(np.mean(ratios)), int(solver.tendon_cone_sweep_count.numpy()[0])
 

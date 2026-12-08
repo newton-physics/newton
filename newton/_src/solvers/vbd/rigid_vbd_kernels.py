@@ -51,6 +51,7 @@ from newton._src.solvers.vbd.interval_arithmetic import (
     rigid_point_plane_signed_distance_interval,
 )
 
+from ..tendon_kernels import TendonElasticity
 from .tendon_kernels import TendonForceElementAdjacencyInfo, evaluate_tendon_force_hessians
 
 wp.set_module_options({"enable_backward": False})
@@ -6301,7 +6302,7 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
         tendon_segment_rest_length: wp.array[float],
         tendon_segment_attachment_l_local: wp.array[wp.vec3],
         tendon_segment_attachment_r_local: wp.array[wp.vec3],
-        tendon_segment_active_compliance: wp.array[float],
+        tendon_elasticity: TendonElasticity,
         tendon_segment_active_damping: wp.array[float],
         tendon_extension_start: wp.array[float],
         tendon_other_rates: wp.array[wp.vec2],
@@ -6473,7 +6474,7 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
                 tendon_segment_rest_length,
                 tendon_segment_attachment_l_local,
                 tendon_segment_attachment_r_local,
-                tendon_segment_active_compliance,
+                tendon_elasticity,
                 tendon_segment_active_damping,
                 tendon_extension_start,
                 tendon_other_rates,

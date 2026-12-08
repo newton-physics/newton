@@ -55,18 +55,16 @@ class TestTendonState(unittest.TestCase):
                         radius=radius,
                         orientation=1,
                         mu=0.25,
-                        compliance=2.0e-5,
-                        damping=5.0,
-                        rest_length=rest,
+                        material_length=rest,
                     ),
                     newton.TendonGuide(
                         body=-1,
                         offset=center + wp.vec3(0.04, 0.02, 0.0),
-                        compliance=2.0e-5,
-                        damping=5.0,
-                        rest_length=rest,
+                        material_length=rest,
                     ),
-                ]
+                ],
+                compliance=2.0e-5,
+                damping=5.0,
             )
             builder.color()
             for device in wp.get_devices():
@@ -115,12 +113,12 @@ class TestTendonState(unittest.TestCase):
                     newton.TendonGuide(
                         body=-1,
                         guide_type=newton.TendonGuideType.PINHOLE,
-                        compliance=0.01,
-                        damping=0.3,
-                        rest_length=0.8,
+                        material_length=0.8,
                     ),
-                    newton.TendonGuide(body=-1, offset=(0.0, 1.0, 0.0), compliance=0.01, damping=0.3, rest_length=1.0),
-                ]
+                    newton.TendonGuide(body=-1, offset=(0.0, 1.0, 0.0), material_length=1.0),
+                ],
+                compliance=0.01,
+                damping=0.3,
             )
             builder.end_world()
             builder.color()
@@ -143,7 +141,9 @@ class TestTendonState(unittest.TestCase):
                         advance()
                         np.testing.assert_allclose(state.tendon_segment_rest_length.numpy(), [0.9, 0.9], atol=1e-6)
                         np.testing.assert_allclose(
-                            solver.tendon_segment_material_tension.numpy(), [10.0, 10.0], atol=1e-4
+                            solver.tendon_segment_material_tension.numpy(),
+                            np.full(2, (1.0 / 0.9 - 1.0) / 0.01),
+                            atol=1e-4,
                         )
                         np.testing.assert_allclose(solver.tendon_segment_damping_tension.numpy(), 0.0, atol=1e-6)
 
@@ -162,14 +162,18 @@ class TestTendonState(unittest.TestCase):
                         state.tendon_segment_rest_length.fill_(0.7)
                         advance()
                         np.testing.assert_allclose(
-                            solver.tendon_segment_material_tension.numpy(), [30.0, 30.0], atol=1e-4
+                            solver.tendon_segment_material_tension.numpy(),
+                            np.full(2, (1.0 / 0.7 - 1.0) / 0.01),
+                            atol=1e-4,
                         )
                         mask = wp.array([True, False], dtype=wp.bool, device=device)
                         solver.reset(state, world_mask=mask, flags=0)
                         np.testing.assert_allclose(state.tendon_segment_rest_length.numpy(), [0.8, 1.0], atol=1e-6)
                         advance()
                         np.testing.assert_allclose(
-                            solver.tendon_segment_material_tension.numpy(), [10.0, 10.0], atol=1e-4
+                            solver.tendon_segment_material_tension.numpy(),
+                            np.full(2, (1.0 / 0.9 - 1.0) / 0.01),
+                            atol=1e-4,
                         )
 
     def test_world_guides_match_stationary_bodies(self):
@@ -196,13 +200,11 @@ class TestTendonState(unittest.TestCase):
                         guide_type=kind,
                         radius=0.1 if kind == newton.TendonGuideType.ROLLER else 0.0,
                         mu=0.2,
-                        compliance=0.01 if guides else 0.0,
-                        damping=0.3 if guides else 0.0,
-                        rest_length=0.6 if guides else -1.0,
+                        material_length=0.6 if guides else -1.0,
                     )
                 )
-            guides.append(newton.TendonGuide(body=moving, compliance=0.02, damping=0.5, rest_length=0.6))
-            builder.add_tendon(guides)
+            guides.append(newton.TendonGuide(body=moving, material_length=0.6))
+            builder.add_tendon(guides, compliance=0.02, damping=0.5)
             builder.color()
             return builder.finalize(device=device)
 
@@ -251,10 +253,10 @@ class TestTendonState(unittest.TestCase):
                     radius=0.1,
                     dynamic=True,
                     mu=0.2,
-                    compliance=0.01,
                 ),
-                newton.TendonGuide(body=endpoints, offset=(0.0, 0.0, 0.5), axis=(0.0, 1.0, 0.0), compliance=0.01),
-            ]
+                newton.TendonGuide(body=endpoints, offset=(0.0, 0.0, 0.5), axis=(0.0, 1.0, 0.0)),
+            ],
+            compliance=0.01,
         )
         builder.color()
         for device in wp.get_devices():
@@ -339,8 +341,9 @@ class TestTendonState(unittest.TestCase):
                         builder.add_tendon(
                             [
                                 newton.TendonGuide(body=anchor),
-                                newton.TendonGuide(body=b, compliance=0.01, rest_length=0.9),
-                            ]
+                                newton.TendonGuide(body=b, material_length=0.9),
+                            ],
+                            compliance=0.01,
                         )
                         builder.color()
                         model = builder.finalize(device=device)
@@ -355,17 +358,21 @@ class TestTendonState(unittest.TestCase):
                         np.testing.assert_allclose(state.tendon_segment_rest_length.numpy(), [0.9], atol=1e-7)
                         saved.assign(state)
                         model.tendon_segment_rest_length.fill_(0.5)
-                        model.tendon_segment_compliance.fill_(0.02)
+                        model.tendon_compliance.fill_(0.02)
                         solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
                         solver.reset(state)
                         wp.capture_launch(capture.graph)
                         np.testing.assert_allclose(state.tendon_segment_rest_length.numpy(), [0.5], atol=1e-7)
-                        np.testing.assert_allclose(solver.tendon_segment_material_tension.numpy(), [25.0], atol=1e-5)
+                        np.testing.assert_allclose(
+                            solver.tendon_segment_material_tension.numpy(), [(1.0 / 0.5 - 1.0) / 0.02], atol=1e-5
+                        )
                         solver.reset(state, flags=0)
                         state.assign(saved)
                         wp.capture_launch(capture.graph)
                         np.testing.assert_allclose(state.tendon_segment_rest_length.numpy(), [0.9], atol=1e-7)
-                        np.testing.assert_allclose(solver.tendon_segment_material_tension.numpy(), [5.0], atol=1e-5)
+                        np.testing.assert_allclose(
+                            solver.tendon_segment_material_tension.numpy(), [(1.0 / 0.9 - 1.0) / 0.02], atol=1e-5
+                        )
 
     def test_damped_dynamic_body_replay(self):
         """Replay body motion and damped material transfer from one saved trajectory."""
@@ -385,12 +392,12 @@ class TestTendonState(unittest.TestCase):
                                 body=pin,
                                 guide_type=newton.TendonGuideType.PINHOLE,
                                 mu=0.2,
-                                compliance=0.01,
-                                damping=0.1,
-                                rest_length=0.9,
+                                material_length=0.9,
                             ),
-                            newton.TendonGuide(body=moving, compliance=0.02, damping=0.1, rest_length=0.8),
-                        ]
+                            newton.TendonGuide(body=moving, material_length=0.8),
+                        ],
+                        compliance=0.01,
+                        damping=0.1,
                     )
                     builder.color()
                     model = builder.finalize(device=device)
@@ -426,7 +433,7 @@ class TestTendonState(unittest.TestCase):
                     a = builder.add_body(mass=0.0)
                     b = builder.add_body(xform=wp.transform(p=(1.0, 0.0, 0.0)), mass=0.0)
                     builder.add_tendon(
-                        [newton.TendonGuide(body=a), newton.TendonGuide(body=b, compliance=0.01, rest_length=1.0)]
+                        [newton.TendonGuide(body=a), newton.TendonGuide(body=b, material_length=1.0)], compliance=0.01
                     )
                     builder.color()
                     model = builder.finalize(device=device)
@@ -435,12 +442,14 @@ class TestTendonState(unittest.TestCase):
                     solver.step(state, output, model.control(), None, 0.01)
                     state.assign(output)
                     state.tendon_segment_rest_length.fill_(0.8)
-                    model.tendon_segment_compliance.fill_(0.02)
-                    model.tendon_segment_damping.fill_(0.1)
+                    model.tendon_compliance.fill_(0.02)
+                    model.tendon_damping.fill_(0.1)
                     solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
                     solver.step(state, output, model.control(), None, 0.01)
                     np.testing.assert_allclose(output.tendon_segment_rest_length.numpy(), [0.8], atol=1e-7)
-                    np.testing.assert_allclose(solver.tendon_segment_material_tension.numpy(), [10.0], atol=1e-5)
+                    np.testing.assert_allclose(
+                        solver.tendon_segment_material_tension.numpy(), [(1.0 / 0.8 - 1.0) / 0.02], atol=1e-5
+                    )
                     model.tendon_segment_rest_length.fill_(0.5)
                     solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
                     solver.step(state, output, model.control(), None, 0.01)
@@ -450,10 +459,10 @@ class TestTendonState(unittest.TestCase):
                     solver.step(state, output, model.control(), None, 0.01)
                     np.testing.assert_allclose(output.tendon_segment_rest_length.numpy(), [0.5], atol=1e-7)
 
-                    model.tendon_segment_damping.fill_(-1.0)
+                    model.tendon_damping.fill_(-1.0)
                     with self.assertRaisesRegex(ValueError, "non-negative"):
                         solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
-                    model.tendon_segment_damping.fill_(0.1)
+                    model.tendon_damping.fill_(0.1)
                     model.tendon_guide_radius.fill_(0.1)
                     with self.assertRaisesRegex(ValueError, "reconstructing"):
                         solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)

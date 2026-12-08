@@ -12,6 +12,9 @@ import warp as wp
 
 from ...sim.tendon import TendonGuideType
 from ..tendon_kernels import (
+    TendonElasticity,
+    _material_damping,
+    _segment_compliance,
     tendon_body_pose,
     tendon_damping_bounds,
     tendon_damping_tangent,
@@ -33,7 +36,7 @@ def update_tendon_diagnostics(
     seg_rest_length: wp.array[float],
     seg_attachment_l: wp.array[wp.vec3],
     seg_attachment_r: wp.array[wp.vec3],
-    seg_compliance: wp.array[float],
+    elasticity: TendonElasticity,
     seg_damping: wp.array[float],
     seg_lambda: wp.array[float],
     extension_start: wp.array[float],
@@ -51,7 +54,8 @@ def update_tendon_diagnostics(
     seg_damping_tension[seg] = 0.0
     if seg_active[seg] == 0:
         return
-    if seg_compliance[seg] <= 0.0:
+    compliance = _segment_compliance(elasticity, seg, seg_rest_length[seg])
+    if compliance <= 0.0:
         # Hard segments transmit the constraint impulse without elastic extension.
         seg_material_tension[seg] = wp.max(-seg_lambda[seg] / dt, 0.0)
         return
@@ -61,7 +65,7 @@ def update_tendon_diagnostics(
     attachment_l = seg_attachment_l[seg]
     attachment_r = seg_attachment_r[seg]
     length = wp.length(attachment_r - attachment_l)
-    seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], seg_compliance[seg])
+    seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], compliance)
     length_rate = tendon_segment_length_rate(
         body_q,
         body_qd,
@@ -81,6 +85,8 @@ def update_tendon_diagnostics(
         extension_start[seg],
         tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
         damping / dt,
+        seg_rest_length[seg],
+        _material_damping(elasticity, seg) / dt,
     )
 
 
@@ -99,7 +105,7 @@ def solve_tendon_stretch(
     seg_length: wp.array[float],
     seg_attachment_l: wp.array[wp.vec3],
     seg_attachment_r: wp.array[wp.vec3],
-    seg_compliance: wp.array[float],
+    elasticity: TendonElasticity,
     seg_damping: wp.array[float],
     extension_start: wp.array[float],
     other_rates: wp.array[wp.vec2],
@@ -165,7 +171,7 @@ def solve_tendon_stretch(
     x_l = seg_attachment_l[seg]
     x_r = seg_attachment_r[seg]
     rest = seg_rest_length[seg]
-    compliance = seg_compliance[seg]
+    compliance = _segment_compliance(elasticity, seg, rest)
     damping = seg_damping[seg]
 
     diff = x_r - x_l
@@ -233,9 +239,17 @@ def solve_tendon_stretch(
 
     lambda_prev = seg_lambda[seg]
     alpha = compliance * compliance_lambda_scale
-    gamma = compliance * tendon_damping_tangent(err, extension_start[seg], derr, other_rates[seg], dt, damping)
+    viscosity = _material_damping(elasticity, seg)
+    gamma = compliance * tendon_damping_tangent(
+        err, extension_start[seg], derr, other_rates[seg], dt, damping, rest, viscosity
+    )
     viscous = tendon_damping_tension(
-        err, extension_start[seg], tendon_damping_bounds(damping * derr, damping, other_rates[seg]), damping / dt
+        err,
+        extension_start[seg],
+        tendon_damping_bounds(damping * derr, damping, other_rates[seg]),
+        damping / dt,
+        rest,
+        viscosity / dt,
     )
     d_lambda = -(err + alpha * lambda_prev + compliance * viscous)
     linear_denom = (dt + gamma) * denom + compliance / dt
@@ -284,7 +298,7 @@ def solve_tendon_slip(
     tendon_guide_axis: wp.array[wp.vec3],
     seg_attachment_l: wp.array[wp.vec3],
     seg_attachment_r: wp.array[wp.vec3],
-    seg_compliance: wp.array[float],
+    elasticity: TendonElasticity,
     seg_material_tension: wp.array[float],
     seg_damping_tension: wp.array[float],
     seg_lambda: wp.array[float],
@@ -337,17 +351,17 @@ def solve_tendon_slip(
     beta = (cap_ratio - 1.0) / (cap_ratio + 1.0)
 
     # Match the stretch row's constitutive tension and add its damping component.
-    compliance_l = seg_compliance[seg_left]
-    compliance_r = seg_compliance[seg_right]
-    damping_tension_l = seg_damping_tension[seg_left] if compliance_l > 0.0 else 0.0
-    damping_tension_r = seg_damping_tension[seg_right] if compliance_r > 0.0 else 0.0
+    hard_l = _segment_compliance(elasticity, seg_left, 1.0) == 0.0
+    hard_r = _segment_compliance(elasticity, seg_right, 1.0) == 0.0
+    damping_tension_l = 0.0 if hard_l else seg_damping_tension[seg_left]
+    damping_tension_r = 0.0 if hard_r else seg_damping_tension[seg_right]
     force_l = wp.max(seg_material_tension[seg_left] + damping_tension_l, 0.0)
     force_r = wp.max(seg_material_tension[seg_right] + damping_tension_r, 0.0)
     # An inextensible span carries tension in its constraint multiplier;
     # dividing residual stretch by near-zero compliance cannot recover it.
-    if compliance_l <= 0.0:
+    if hard_l:
         force_l = wp.max(-seg_lambda[seg_left] / dt, 0.0)
-    if compliance_r <= 0.0:
+    if hard_r:
         force_r = wp.max(-seg_lambda[seg_right] / dt, 0.0)
 
     force_sum = force_l + force_r

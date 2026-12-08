@@ -6,13 +6,14 @@
 import math
 import sys
 import unittest
+from itertools import product
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton._src.sim.tendon import TendonGuideType
-from newton._src.solvers.tendon_kernels import _material_sweep_contact_error, solve_tendon_material
+from newton._src.solvers.tendon_kernels import TendonElasticity, _material_sweep_contact_error, solve_tendon_material
 from newton.tests.test_tendon_capstan import build_explicit_inactive_dynamic_route, build_kinematic_rolling_transport
 from newton.tests.unittest_utils import StdOutCapture, add_function_test, get_test_devices
 
@@ -119,6 +120,7 @@ def solve_material_case(
         1,
         wp.zeros(count + 1, device=device),
     ]
+    inputs.extend([TendonElasticity(), 0.0])
     wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
     if capture and wp.get_device(device).is_cuda:
         eager_stretch, eager_rest = stretch.numpy(), rest_gpu.numpy()
@@ -161,7 +163,7 @@ def _run_material_exhaustion_cases(test, device, exhausted):
                 model, _ = build_kinematic_rolling_transport(mu=0.2)
                 moved_body = int(model.tendon_guide_body.numpy()[2])
         model.body_color_groups = [wp.array([i], dtype=int, device=device) for i in range(model.body_count)]
-        model.tendon_segment_compliance.fill_(0.1)
+        model.tendon_compliance.fill_(0.1)
         for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
             solver = solver_type(model, iterations=4)
             state, output, control = model.state(), model.state(), model.control()
@@ -325,9 +327,8 @@ def test_adaptive_sweeps_coincident_pinholes(test, device):
     friction = [0.0, 0.1, 0.2, 0.01, 0.0]
     rest = [0.91, 1.0e-6, 0.99, 0.91]
     rho = np.exp(0.01 * np.pi / 2.0)
-    # Only the last pinhole slips at equilibrium: its neighboring tensions
-    # sum to 10 N and have ratio rho. The coincident pair stays inside its cone.
-    expected = np.array([9.0, 0.0, 10.0 / (1.0 + rho), 10.0 * rho / (1.0 + rho)])
+    # The two slipping interfaces fix ratios to the middle taut segment.
+    ratios = np.array([np.exp(0.2 * np.pi), 0.0, 1.0, rho])
     for reverse in (False, True):
         positions = points[::-1] if reverse else points
         coefficients = friction[::-1] if reverse else friction
@@ -341,28 +342,28 @@ def test_adaptive_sweeps_coincident_pinholes(test, device):
                     offset=positions[i],
                     guide_type=newton.TendonGuideType.ANCHOR if i == 4 else newton.TendonGuideType.PINHOLE,
                     mu=coefficients[i],
-                    compliance=0.01,
-                    rest_length=rest_lengths[i - 1],
+                    material_length=rest_lengths[i - 1],
                 )
             )
-        builder.add_tendon(guides)
+        builder.add_tendon(guides, compliance=0.01)
         model = builder.finalize(device=device)
         for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
             with test.subTest(reverse=reverse, solver=solver_type.__name__):
                 solver = solver_type(model, iterations=1, tendon_settle_tol=1.0e-6)
                 state, output, control = model.state(), model.state(), model.control()
                 solver.step(state, output, control, None, 0.01)
-                tension = np.maximum(solver.tendon_segment_stretch.numpy() / 0.01, 0.0)
-                np.testing.assert_allclose(tension, expected[::-1] if reverse else expected, atol=2.0e-5, rtol=0)
+                tension = solver.tendon_segment_material_tension.numpy()
+                ordered = tension[::-1] if reverse else tension
+                test.assertGreater(ordered[2], 0.0)
+                np.testing.assert_allclose(ordered / ordered[2], ratios, atol=2e-5, rtol=0)
+                test.assertAlmostEqual(output.tendon_segment_rest_length.numpy().sum(), sum(rest), delta=1e-6)
                 test.assertLess(int(solver.tendon_cone_sweep_count.numpy()[0]), 256)
                 if device.is_cuda:
                     with wp.ScopedCapture(device=device) as captured:
                         solver.step(state, output, control, None, 0.01)
                     solver.tendon_segment_stretch.zero_()
                     wp.capture_launch(captured.graph)
-                    np.testing.assert_array_equal(
-                        np.maximum(solver.tendon_segment_stretch.numpy() / 0.01, 0.0), tension
-                    )
+                    np.testing.assert_array_equal(solver.tendon_segment_material_tension.numpy(), tension)
 
 
 def test_material_convergence_bound_directions(test, device):
@@ -502,9 +503,10 @@ def test_solver_entry_points_honor_sweep_budget(test, device):
     builder.add_tendon(
         [
             newton.TendonGuide(body=-1, offset=(-1.0, 0.0, 0.0)),
-            newton.TendonGuide(body=-1, guide_type=newton.TendonGuideType.PINHOLE, compliance=0.01),
-            newton.TendonGuide(body=-1, offset=(0.0, 1.0, 0.0), compliance=0.01),
-        ]
+            newton.TendonGuide(body=-1, guide_type=newton.TendonGuideType.PINHOLE),
+            newton.TendonGuide(body=-1, offset=(0.0, 1.0, 0.0)),
+        ],
+        compliance=0.01,
     )
     model = builder.finalize(device=device)
     for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
@@ -721,6 +723,120 @@ class TestTendonMaterialSweeps(unittest.TestCase):
 
 
 devices = get_test_devices()
+
+
+def test_short_segments_transmit_slip(test, device):
+    """A chain of short loaded segments must balance friction within the default sweep budget."""
+    lengths = np.array([0.15, *([0.0026] * 6), 0.15])
+    c, ratio = 0.001, 1.05
+    target = 12.0 * ratio ** np.arange(len(lengths))
+    initial = lengths / (1.0 + c * target)
+    initial[0] += 0.005
+    initial[-1] -= 0.005
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for reverse in (False, True):
+        builder.begin_world()
+        route = [newton.TendonGuide(body=-1)]
+        point = np.zeros(3)
+        order = slice(None, None, -1 if reverse else 1)
+        for i, (length, rest) in enumerate(zip(lengths[order], initial[order], strict=True)):
+            point[i % 2] += length
+            kind = newton.TendonGuideType.ANCHOR if i == len(lengths) - 1 else newton.TendonGuideType.PINHOLE
+            route.append(
+                newton.TendonGuide(
+                    body=-1, guide_type=kind, offset=tuple(point), material_length=rest, mu=np.log(ratio) / (np.pi / 2)
+                )
+            )
+        builder.add_tendon(route, compliance=c)
+        builder.end_world()
+    model = builder.finalize(device=device)
+    for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        with test.subTest(solver=solver_type.__name__):
+            solver = solver_type(model, iterations=1, tendon_settle_tol=1.0e-5)
+            solver.step(model.state(), model.state(), model.control(), None, 0.01)
+            tensions = solver.tendon_segment_material_tension.numpy().reshape(2, -1)
+            np.testing.assert_allclose(tensions, [target, target[::-1]], rtol=1.0e-4, atol=2.0e-4)
+            total = solver.tendon_segment_rest_length.numpy().reshape(2, -1).sum(axis=1)
+            np.testing.assert_allclose(total, initial.sum(), rtol=0.0, atol=1.0e-7)
+            test.assertTrue(np.all(solver.tendon_cone_sweep_count.numpy() < solver.tendon_max_sweeps))
+
+
+add_function_test(
+    TestTendonMaterialSweeps, "test_short_segments_transmit_slip", test_short_segments_transmit_slip, devices=devices
+)
+
+
+def test_tendon_axial_rigidity(test, device):
+    """Recover the analytical rest split and capstan tensions after material moves."""
+    with wp.ScopedDevice(device):
+        # Prescribe the equilibrium, then shift material across the pinhole so it must slide back.
+        for rest_l, rest_r, slip, compliance, tensions in (
+            (0.75, 1.25, 0.25, 0.01, (20.0, 20.0)),
+            (0.75, 1.25, 0.25, 0.01, (20.0, 10.0)),
+            (0.51, 1.00, 0.10, 0.002, (100.0, 50.0)),
+        ):
+            ratio = tensions[0] / tensions[1]
+            length_l = rest_l * (1.0 + compliance * tensions[0])
+            length_r = rest_r * (1.0 + compliance * tensions[1])
+            b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            end = b.add_body(xform=wp.transform(p=(length_l, length_r, 0.0)), mass=0.0, is_kinematic=True)
+            guides = [
+                newton.TendonGuide(body=-1),
+                newton.TendonGuide(
+                    body=-1,
+                    guide_type=TendonGuideType.PINHOLE,
+                    offset=(length_l, 0, 0),
+                    mu=math.log(ratio) / (math.pi / 2.0),
+                    material_length=rest_l - slip,
+                ),
+                newton.TendonGuide(body=end, material_length=rest_r + slip),
+            ]
+            b.add_tendon(guides, compliance=compliance)
+            b.color()
+            model = b.finalize(device=device)
+            for solver_type, direct in product((newton.solvers.SolverXPBD, newton.solvers.SolverVBD), (False, True)):
+                with test.subTest(solver=solver_type.__name__, tensions=tensions, direct=direct):
+                    # With relative settling disabled, an unnecessary retry costs the full sweep budget.
+                    options = {"tendon_material_direct": True, "tendon_settle_tol": 0.0} if direct else {}
+                    solver = solver_type(model, iterations=2, **options)
+                    a, z = model.state(), model.state()
+                    solver.step(a, z, model.control(), None, 1.0 / 60.0)
+                    if direct:
+                        solver.check_tendon_material(z)
+                        test.assertEqual(solver.tendon_cone_sweep_count.numpy()[0], 0)
+                    np.testing.assert_allclose(z.tendon_segment_rest_length.numpy(), [rest_l, rest_r], atol=2e-6)
+                    np.testing.assert_allclose(solver.tendon_segment_material_tension.numpy(), tensions, atol=5e-4)
+
+
+add_function_test(TestTendonMaterialSweeps, "test_tendon_axial_rigidity", test_tendon_axial_rigidity, devices=devices)
+
+
+def test_axial_rigidity_body_response(test, device):
+    """Check the first implicit step of two lengths of the same tendon material."""
+    with wp.ScopedDevice(device):
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        rests = np.array([0.9, 1.8])
+        for i, rest in enumerate(rests):
+            body = b.add_body(xform=wp.transform(p=(rest / 0.9, i, 0)), mass=1.0, inertia=wp.mat33(np.eye(3)))
+            b.add_tendon(
+                [newton.TendonGuide(body=-1, offset=(0, i, 0)), newton.TendonGuide(body=body, material_length=rest)],
+                compliance=1 / 90.0,
+            )
+        b.color()
+        model = b.finalize(device=device)
+        dt = 0.01
+        expected = -dt * 10.0 / (1.0 + dt * dt * 90.0 / rests)
+        for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+            with test.subTest(solver=solver_type.__name__):
+                solver = solver_type(model, iterations=12)
+                a, z = model.state(), model.state()
+                solver.step(a, z, model.control(), None, dt)
+                np.testing.assert_allclose(z.body_qd.numpy()[:, 0], expected, atol=3e-5)
+
+
+add_function_test(
+    TestTendonMaterialSweeps, "test_axial_rigidity_body_response", test_axial_rigidity_body_response, devices=devices
+)
 add_function_test(
     TestTendonMaterialSweeps,
     "test_solver_entry_points_honor_sweep_budget",

@@ -307,8 +307,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         See :ref:`Joint feature support` for the full comparison across solvers.
 
     Tendon limitations:
-        - Static routes and isolated dynamic ROLLER guides are supported. Zero
-          segment compliance is approximated as ``1.0e-8`` m/N.
+        - Static routes and isolated dynamic ROLLER guides are supported.
+          Every tendon segment has a minimum effective compliance of ``1.0e-8`` m/N.
         - Call :meth:`newton.ModelBuilder.color` after adding tendons so that
           segment endpoints receive different rigid-body colors.
 
@@ -4502,7 +4502,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.tendon_segment_attachment_l_local,
                 self.tendon_segment_attachment_r_local,
                 self.tendon_segment_rest_length,
-                self.tendon_segment_active_compliance,
+                self._tendon_elasticity,
                 self.tendon_segment_active_damping,
                 self._tendon_extension_start,
                 self._tendon_other_rates,
@@ -4780,7 +4780,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.tendon_segment_rest_length,
                     self.tendon_segment_attachment_l_local,
                     self.tendon_segment_attachment_r_local,
-                    self.tendon_segment_active_compliance,
+                    self._tendon_elasticity,
                     self.tendon_segment_active_damping,
                     self._tendon_extension_start,
                     self._tendon_other_rates,

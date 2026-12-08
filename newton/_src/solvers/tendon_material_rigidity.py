@@ -1,0 +1,259 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Coupled capstan projection for a homogeneous tendon with axial rigidity EA."""
+
+from typing import Any
+
+import warp as wp
+
+from .tendon_material import TendonMaterialStatus, _redistribute_slack, _scratch
+
+
+@wp.struct
+class RigidityLaw:
+    ea: float
+    floor: float
+    strain_damping: bool
+    length: wp.array[float]
+    # Step-start strain or elongation, matching damping slope, and signed force bounds [N].
+    damping: wp.array[wp.vec4]
+
+
+@wp.func
+def _rational_root(y: wp.float64, length: wp.float64, ea: wp.float64, slope: wp.float64):
+    """Solve EA*x/(length-x) + slope*x = y on the tensile branch."""
+    zero = wp.float64(0.0)
+    if y <= zero:
+        return zero
+    x = length * (y / (ea + y))
+    if slope > zero:
+        b = slope * length
+        # Smaller root of slope*x² - (EA + slope*L + y)*x + y*L = 0.
+        disc = wp.sqrt((ea + b - y) * (ea + b - y) + wp.float64(4.0) * ea * y)
+        x = wp.float64(2.0) * length * (y / (ea + b + y + disc))
+    return x
+
+
+@wp.func
+def _inverse_branch(y: wp.float64, length: wp.float64, ea: wp.float64, min_c: wp.float64, slope: wp.float64):
+    return wp.max(_rational_root(y, length, ea, slope), y / (wp.float64(1.0) / min_c + slope))
+
+
+@wp.func
+def _extension(law: RigidityLaw, seg: int, tension: wp.float64):
+    """Invert the complete unilateral law; at zero return the greatest zero-force extension."""
+    ea = wp.float64(law.ea)
+    length = wp.float64(law.length[seg])
+    c = wp.max(wp.float64(law.floor), wp.float64(1.0e-6) / ea)
+    d = law.damping[seg]
+    zero = wp.float64(0.0)
+    if d[2] == d[3]:
+        return _inverse_branch(tension - wp.float64(d[2]), length, ea, c, zero)
+    slope = wp.float64(d[1])
+    y = tension + slope * wp.float64(d[0])
+    if law.strain_damping:
+        # Elastic and viscous forces share strain until the elastic compliance reaches its floor.
+        x = wp.max(_rational_root(y, length, ea + slope, zero), _rational_root(y, length, slope, wp.float64(1.0) / c))
+        x = wp.max(x, y / (wp.float64(1.0) / c + slope / wp.float64(1.0e-6)))
+        v = slope * (x / wp.max(length - x, wp.float64(1.0e-6)) - wp.float64(d[0]))
+    else:
+        x = _inverse_branch(y, length, ea, c, slope)
+        v = slope * (x - wp.float64(d[0]))
+    if v < wp.float64(d[2]):
+        x = _inverse_branch(tension - wp.float64(d[2]), length, ea, c, zero)
+    elif v > wp.float64(d[3]):
+        x = _inverse_branch(tension - wp.float64(d[3]), length, ea, c, zero)
+    return x
+
+
+@wp.func
+def _force(law: RigidityLaw, seg: int, x: wp.float64):
+    if x <= wp.float64(0.0):
+        return wp.float64(0.0)
+    d = law.damping[seg]
+    c = wp.max(wp.float64(law.floor), wp.max(wp.float64(law.length[seg]) - x, wp.float64(1e-6)) / wp.float64(law.ea))
+    measure = x / wp.max(wp.float64(law.length[seg]) - x, wp.float64(1.0e-6)) if law.strain_damping else x
+    viscous = wp.clamp(wp.float64(d[1]) * (measure - wp.float64(d[0])), wp.float64(d[2]), wp.float64(d[3]))
+    return wp.max(x / c + viscous, wp.float64(0.0))
+
+
+@wp.func
+def _balance(
+    w: Any, law: RigidityLaw, row: int, first: int, end: int, t: wp.float64, minima: wp.array[wp.float64], warm: bool
+):
+    """Extension surplus of a sliding block at prescribed end tension."""
+    value = wp.float64(0.0)
+    for j in range(end - first + 1):
+        i = end - j
+        seg = w.ids[row + i]
+        value += _extension(law, seg, t) - wp.float64(w.trial[seg])
+        if i > first:
+            k = wp.float64(w.cap[row + i - 1])
+            if warm:
+                t = t * k if w.faces[row + i - 1] > 0 else t / k
+            elif minima[i - 1] > k * t:
+                t = k * t
+            elif minima[i - 1] < t / k:
+                t = t / k
+            else:
+                # The preceding prefix can attain its own minimum without sliding.
+                break
+    return value
+
+
+@wp.func
+def _balance_root(
+    w: Any,
+    law: RigidityLaw,
+    row: int,
+    first: int,
+    end: int,
+    upper: wp.float64,
+    minima: wp.array[wp.float64],
+    warm: bool,
+):
+    low = wp.float64(0.0)
+    high = upper
+    for _ in range(68):
+        mid = (low + high) * wp.float64(0.5)
+        if low < high * wp.float64(0.05):
+            mid = wp.sqrt(wp.max(low, wp.float64(1e-300))) * wp.sqrt(high)
+        r = _balance(w, law, row, first, end, mid, minima, warm)
+        if r == wp.float64(0.0):
+            return mid
+        if r > wp.float64(0.0):
+            high = mid
+        else:
+            low = mid
+        if high - low <= wp.float64(4e-15) * high:
+            break
+    return (low + high) * wp.float64(0.5)
+
+
+@wp.func
+def _publish(w: Any, law: RigidityLaw, row: int, n: int, tensions: wp.array[wp.float64], faces: wp.array[int]):
+    """Check the actual capstan faces, slip direction, material budget and rest bounds."""
+    flow = wp.float64(0.0)
+    scale = wp.float64(0.0)
+    for i in range(n):
+        seg = w.ids[row + i]
+        t = tensions[i]
+        x = _extension(law, seg, t)
+        if not wp.isfinite(x) or not wp.isfinite(t) or t <= wp.float64(0.0):
+            return int(TendonMaterialStatus.NUMERICAL_FAILURE)
+        if wp.float32(x) > law.length[seg] - 1.0e-6:
+            return int(TendonMaterialStatus.BOUND_INCOMPATIBLE)
+        trial = wp.float64(w.trial[seg])
+        flow += trial - x
+        scale += wp.abs(trial) + wp.abs(x)
+        tol = wp.float64(1e-12) * scale
+        face = faces[i]
+        if i < n - 1:
+            other = tensions[i + 1]
+            k = wp.float64(w.cap[row + i])
+            ftol = wp.float64(1e-12) * wp.max(t, other)
+            if t - k * other > ftol or other - k * t > ftol:
+                return int(TendonMaterialStatus.NUMERICAL_FAILURE)
+            if k != wp.float64(1.0) and wp.float64(face) * flow < -tol:
+                return int(TendonMaterialStatus.NUMERICAL_FAILURE)
+        if face == 0:
+            if wp.abs(flow) > tol:
+                return int(TendonMaterialStatus.NUMERICAL_FAILURE)
+            flow = wp.float64(0.0)
+        w.transfer[row + i] = flow
+    for i in range(n - 1):
+        w.faces[row + i] = faces[i]
+    w.valid[row] = 1
+    return int(TendonMaterialStatus.COLD)
+
+
+@wp.func
+def project_rigidity_component(w: Any, law: RigidityLaw, row: int, n: int):
+    zero = wp.float64(0.0)
+    total = wp.float64(0.0)
+    w.pieces[row] = 0
+    for i in range(n):
+        seg = w.ids[row + i]
+        d = law.damping[seg]
+        if (
+            not wp.isfinite(w.trial[seg])
+            or not wp.isfinite(law.length[seg])
+            or law.length[seg] < 0.0
+            or not wp.isfinite(d[0])
+            or not wp.isfinite(d[1])
+            or not wp.isfinite(d[2])
+            or not wp.isfinite(d[3])
+            or d[1] < 0.0
+            or d[2] > d[3]
+        ):
+            w.status[row] = int(TendonMaterialStatus.BAD_INPUT)
+            return
+        z = _extension(law, seg, zero)
+        w.initial[row + i] = float(wp.float64(w.trial[seg]) - z)
+        w.upper[row + i] = float(wp.float64(law.length[seg]) - wp.float64(1e-6) - z)
+        total += wp.float64(w.initial[row + i])
+    if total <= zero:
+        _redistribute_slack(
+            w.initial, w.upper, w.output, w.transfer, w.status, w.faces, w.valid, n, row, row, row, total
+        )
+        return
+
+    t = _scratch(shape=32, dtype=wp.float64)
+    m = _scratch(shape=32, dtype=wp.float64)
+    faces = _scratch(shape=32, dtype=int)
+    faces[n - 1] = 0
+    if w.valid[row] != 0:
+        first = int(0)
+        hi = wp.float64(0.0)
+        positive = wp.float64(0.0)
+        ok = bool(True)
+        for i in range(n):
+            seg = w.ids[row + i]
+            if i > first:
+                k = wp.float64(w.cap[row + i - 1])
+                hi = hi / k if faces[i - 1] > 0 else hi * k
+            hi = wp.max(hi, _force(law, seg, wp.float64(w.trial[seg])))
+            positive += wp.float64(w.initial[row + i])
+            if i < n - 1:
+                faces[i] = w.faces[row + i]
+            if faces[i] == 0:
+                if positive <= zero or not wp.isfinite(hi):
+                    ok = False
+                    break
+                t[i] = hi
+                if i != first:
+                    t[i] = _balance_root(w, law, row, first, i, hi, m, True)
+                for j in range(i - first):
+                    p = i - j - 1
+                    k = wp.float64(w.cap[row + p])
+                    t[p] = t[p + 1] * k if faces[p] > 0 else t[p + 1] / k
+                first = i + 1
+                hi = zero
+                positive = zero
+        if ok and _publish(w, law, row, n, t, faces) > 0:
+            w.status[row] = int(TendonMaterialStatus.WARM)
+            return
+
+    # Minimum end tension for each prefix. At fixed t the preceding prefix
+    # takes its own minimum clamped to [t/k, k*t]; only sliding spans enter the root.
+    positive = wp.float64(0.0)
+    for i in range(n):
+        seg = w.ids[row + i]
+        positive += wp.float64(w.initial[row + i])
+        m[i] = zero
+        if positive > zero:
+            single = _force(law, seg, wp.float64(w.trial[seg]))
+            m[i] = single
+            if i > 0:
+                k = wp.float64(w.cap[row + i - 1])
+                if m[i - 1] < single / k or m[i - 1] > single * k:
+                    m[i] = _balance_root(w, law, row, 0, i, wp.max(m[i - 1], single), m, False)
+    t[n - 1] = m[n - 1]
+    for j in range(n - 1):
+        i = n - j - 2
+        k = wp.float64(w.cap[row + i])
+        next_t = t[i + 1]
+        t[i] = wp.clamp(m[i], next_t / k, next_t * k)
+        faces[i] = 1 if m[i] > next_t * k else (-1 if m[i] < next_t / k else 0)
+    w.status[row] = _publish(w, law, row, n, t, faces)

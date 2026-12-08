@@ -20,6 +20,7 @@ from ..sim import Model, State
 from ..sim.tendon import TendonGuideFlags, TendonGuideType
 from .solver import SolverBase
 from .tendon_kernels import (
+    TendonElasticity,
     export_tendon_segment_observables,
     load_tendon_history,
     mark_tendon_initialized,
@@ -261,12 +262,13 @@ class TendonStateMixin:
                 [
                     self._tendon_guide_material_transfer,
                     self._tendon_material_workspace,
-                    model.tendon_segment_compliance,
                     self._tendon_material_failure,
                     int(accepted_pose),
                     self.tendon_max_sweeps,
                     self.tendon_settle_tol,
                     self.tendon_settle_atol,
+                    self._tendon_elasticity,
+                    self._tendon_compliance_floor,
                 ]
             )
         else:
@@ -279,6 +281,8 @@ class TendonStateMixin:
                     self.tendon_settle_atol,
                     int(accepted_pose),
                     self._tendon_guide_material_transfer,
+                    self._tendon_elasticity,
+                    self._tendon_compliance_floor,
                 ]
             )
         wp.launch(kernel, dim=model.tendon_count, inputs=inputs, device=model.device)
@@ -412,8 +416,6 @@ class TendonStateMixin:
             if not np.array_equal(getattr(model, name).numpy(), original):
                 raise ValueError(f"Changing {name} requires reconstructing the tendon model and solver")
         for name in (
-            "tendon_segment_compliance",
-            "tendon_segment_damping",
             "tendon_guide_mu",
             "tendon_segment_rest_length",
         ):
@@ -423,6 +425,7 @@ class TendonStateMixin:
                 raise ValueError(f"{name} must contain {count} finite values")
             if name != "tendon_segment_rest_length" and (value < 0).any():
                 raise ValueError(f"{name} must be non-negative")
+        self._bind_tendon_elasticity(model)
         rest = model.tendon_segment_rest_length.numpy()
         if np.array_equal(rest, self._tendon_authored_rest_length):
             return
@@ -441,6 +444,24 @@ class TendonStateMixin:
         wp.copy(self.tendon_guide_route_rest_length, initial.tendon_guide_route_rest_length)
         self._tendon_authored_rest_length = rest.copy()
 
+    def _bind_tendon_elasticity(self, model: Model) -> None:
+        for name in ("tendon_compliance", "tendon_damping"):
+            array = getattr(model, name)
+            if not isinstance(array, wp.array) or array.shape != (model.tendon_count,):
+                raise ValueError(f"{name} must have shape ({model.tendon_count},)")
+            if array.dtype != wp.float32 or array.device != model.device:
+                raise ValueError(f"{name} must be a float32 array on {model.device}")
+        c = model.tendon_compliance.numpy()
+        d = model.tendon_damping.numpy()
+        if not np.all(np.isfinite(c) & ((c == 0.0) | (c >= np.finfo(np.float32).tiny))):
+            raise ValueError("Tendon compliance must be zero or a finite positive float32 normal value [1/N]")
+        if not np.all(np.isfinite(d) & (d >= 0.0)):
+            raise ValueError("Tendon damping must be finite and non-negative [N·s]")
+        if np.any((c == 0.0) & (d > 0.0)):
+            raise ValueError("Positive tendon damping requires positive tendon compliance")
+        self._tendon_elasticity.compliance = model.tendon_compliance
+        self._tendon_elasticity.damping = model.tendon_damping
+
     def _init_tendon_state(self, model: Model) -> None:
         """Allocate mutable tendon state arrays and build segment/guide mappings."""
         if model.tendon_segment_count > 0 and model.requires_grad:
@@ -458,6 +479,9 @@ class TendonStateMixin:
         self._tendon_material_direct_enabled = self.tendon_material_direct
         self._tendon_material_workspace = None
         self._tendon_material_failure = None
+        self._tendon_elasticity = TendonElasticity()
+        if model.tendon_count:
+            self._bind_tendon_elasticity(model)
         if self.tendon_material_direct:
             self._tendon_material_workspace = _create_tendon_material_workspace(model)
         # Solver-level cable cone parameters (a solver may override before calling this).
@@ -545,12 +569,8 @@ class TendonStateMixin:
             self.tendon_segment_active = wp.ones(model.tendon_segment_count, dtype=wp.int32)
             self.tendon_segment_active_guide_l = wp.zeros(model.tendon_segment_count, dtype=wp.int32)
             self.tendon_segment_active_guide_r = wp.zeros(model.tendon_segment_count, dtype=wp.int32)
-            self.tendon_segment_active_compliance = wp.array(
-                model.tendon_segment_compliance.numpy().copy(), dtype=float, device=model.device
-            )
-            self.tendon_segment_active_damping = wp.array(
-                model.tendon_segment_damping.numpy().copy(), dtype=float, device=model.device
-            )
+            self.tendon_segment_active_compliance = wp.zeros(model.tendon_segment_count, dtype=float)
+            self.tendon_segment_active_damping = wp.zeros(model.tendon_segment_count, dtype=float)
             self.tendon_guide_active = wp.ones(model.tendon_guide_count, dtype=bool)
             self.tendon_guide_active_step = wp.ones(model.tendon_guide_count, dtype=bool)
             self.tendon_guide_route_rest_length = wp.zeros(model.tendon_guide_count, dtype=float)
@@ -584,6 +604,8 @@ class TendonStateMixin:
             )
             self.tendon_guide_seg_left = wp.array(guide_seg_left, dtype=wp.int32, device=model.device)
             self.tendon_guide_tendon = wp.array(guide_tendon, dtype=wp.int32, device=model.device)
+            self._tendon_elasticity.fixed = self.tendon_segment_active_compliance
+            self._tendon_elasticity.segment_tendon = wp.array(guide_tendon[seg_guide_l], dtype=int)
 
             rest_np = model.tendon_segment_rest_length.numpy().copy()
             auto_mask = rest_np < 0.0
@@ -673,6 +695,7 @@ class TendonStateMixin:
         initialize: bool = False,
     ) -> None:
         """Build the active route and merged segment properties for one solver step."""
+        self._tendon_compliance_floor = compliance_floor
         if model.tendon_segment_count == 0:
             return
 
@@ -691,8 +714,6 @@ class TendonStateMixin:
                 model.tendon_guide_axis,
                 model.tendon_segment_rest_length,
                 self.tendon_segment_rest_length_step,
-                model.tendon_segment_compliance,
-                model.tendon_segment_damping,
                 self.tendon_guide_active,
                 self.tendon_guide_active_step,
                 self.tendon_guide_route_rest_length,
@@ -792,6 +813,7 @@ class TendonStateMixin:
                 model.body_flags,
                 model.tendon_guide_flags,
                 self.tendon_segment_active_damping,
+                self._tendon_elasticity,
             ],
             outputs=[self._tendon_extension_start],
             device=model.device,
@@ -1027,6 +1049,8 @@ class TendonStateMixin:
                 self.tendon_settle_atol,
                 0,
                 self._tendon_guide_material_transfer,
+                self._tendon_elasticity,
+                self._tendon_compliance_floor,
             ],
             device=model.device,
         )

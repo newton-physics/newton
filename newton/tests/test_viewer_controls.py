@@ -553,7 +553,10 @@ class TestViewerUI(unittest.TestCase):
             [
                 newton.TendonGuide(body=body0, offset=wp.vec3(0.0, 0.0, 0.1), guide_type=newton.TendonGuideType.ANCHOR),
                 newton.TendonGuide(
-                    body=body1, offset=wp.vec3(0.0, 0.0, 0.1), guide_type=newton.TendonGuideType.ANCHOR, rest_length=0.5
+                    body=body1,
+                    offset=wp.vec3(0.0, 0.0, 0.1),
+                    guide_type=newton.TendonGuideType.ANCHOR,
+                    material_length=0.5,
                 ),
             ],
         )
@@ -3038,7 +3041,10 @@ class TestViewerProperties(unittest.TestCase):
             [
                 newton.TendonGuide(body=b0, offset=wp.vec3(0.0, 0.0, 0.1), guide_type=newton.TendonGuideType.ANCHOR),
                 newton.TendonGuide(
-                    body=b1, offset=wp.vec3(0.0, 0.0, 0.1), guide_type=newton.TendonGuideType.ANCHOR, rest_length=0.5
+                    body=b1,
+                    offset=wp.vec3(0.0, 0.0, 0.1),
+                    guide_type=newton.TendonGuideType.ANCHOR,
+                    material_length=0.5,
                 ),
             ],
             label="cable_tendon",

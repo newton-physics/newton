@@ -77,9 +77,11 @@ class TestTendonBuilder(unittest.TestCase):
         """Reject non-default incoming-span parameters on a guide with no incoming span."""
         builder = newton.ModelBuilder()
         body = builder.add_body(mass=0.0)
-        for kwargs in ({"compliance": 0.1}, {"damping": 1.0}, {"rest_length": 0.2}):
-            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "first.*incoming"):
-                builder.add_tendon([newton.TendonGuide(body=body, **kwargs), newton.TendonGuide(body=body)])
+        with self.assertRaisesRegex(ValueError, "no incoming segment"):
+            builder.add_tendon([newton.TendonGuide(body=body, material_length=0.2), newton.TendonGuide(body=body)])
+        for name in ("compliance", "damping", "rest_length"):
+            with self.subTest(name=name), self.assertRaises(TypeError):
+                newton.TendonGuide(body=body, **{name: 0.1})
         self.assertEqual(builder.tendon_count, 0)
 
     def test_tendon_attribute_domains(self):
@@ -121,7 +123,7 @@ class TestTendonBuilder(unittest.TestCase):
         for name, freq in (
             ("tendon_start", frequency.TENDON),
             ("tendon_guide_offset", frequency.TENDON_GUIDE),
-            ("tendon_segment_compliance", frequency.TENDON_SEGMENT),
+            ("tendon_compliance", frequency.TENDON),
         ):
             self.assertEqual(model.get_attribute_frequency(name), freq)
         self.assertEqual(model._attribute_frequency_count(frequency.TENDON_GUIDE), 4)
@@ -278,7 +280,7 @@ class TestTendonBuilder(unittest.TestCase):
         builder.add_attachment_particle_body(particle=child_particle, body=child, body_point=point)
         site = builder.add_site(child, xform=wp.transform(point))
         builder.add_tendon(
-            [newton.TendonGuide(body=tendon_anchor), newton.TendonGuide(body=endpoint, compliance=1.0e-3)]
+            [newton.TendonGuide(body=tendon_anchor), newton.TendonGuide(body=endpoint)], compliance=1.0e-3
         )
 
         result = builder.collapse_fixed_joints()
@@ -400,17 +402,16 @@ class TestTendonBuilder(unittest.TestCase):
                         radius=0.1,
                         mu=0.2,
                         axis=(0.0, 1.0, 0.0),
-                        compliance=1e-4,
-                        rest_length=0.4,
+                        material_length=0.4,
                     ),
                     newton.TendonGuide(
                         body=upper,
                         offset=(0.0, 0.0, 0.5) if world_attached else (0.0, 0.0, 0.0),
                         axis=(0.0, 1.0, 0.0),
-                        compliance=2e-4,
-                        rest_length=0.6,
+                        material_length=0.6,
                     ),
-                ]
+                ],
+                compliance=1e-4,
             )
             source.color()
             builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -484,10 +485,12 @@ class TestTendonBuilder(unittest.TestCase):
         source.add_tendon(
             [
                 element(body=a, offset=(0.1, 0.0, 0.0), axis=(0.0, 2.0, 0.0)),
-                element(body=b, compliance=1.0e-5, damping=0.2, rest_length=1.8),
-            ]
+                element(body=b, material_length=1.8),
+            ],
+            compliance=1.0e-5,
+            damping=0.2,
         )
-        source.add_tendon([element(body=b), element(body=a, compliance=2.0e-5)])
+        source.add_tendon([element(body=b), element(body=a)], compliance=2.0e-5)
         destination = newton.ModelBuilder()
         existing = destination.add_body(mass=0.0)
         destination.add_tendon([element(body=existing), element(body=existing, offset=(1.0, 0.0, 0.0))])
@@ -499,7 +502,7 @@ class TestTendonBuilder(unittest.TestCase):
         self.assertEqual(destination.tendon_guide_body, [0, 0, 1, 2, 2, 1, 3, 4, 4, 3])
         self.assertEqual(destination.tendon_guide_offset[2:6], source.tendon_guide_offset)
         self.assertEqual(destination.tendon_guide_axis[2:6], source.tendon_guide_axis)
-        self.assertEqual(destination.tendon_segment_compliance, [0.0, 1.0e-5, 2.0e-5, 1.0e-5, 2.0e-5])
+        self.assertEqual(destination.tendon_compliance, [0.0, 1.0e-5, 2.0e-5, 1.0e-5, 2.0e-5])
         np.testing.assert_allclose(destination.body_q[2], wp.transform_multiply(xform, source.body_q[b]), atol=1e-6)
         model = destination.finalize(device="cpu")
         self.assertEqual(model.tendon_count, 5)
@@ -511,7 +514,16 @@ class TestTendonBuilder(unittest.TestCase):
         source = newton.ModelBuilder()
         a = source.add_body(mass=0.0)
         b = source.add_body(xform=wp.transform(p=wp.vec3(1.0, 0.0, 0.0)), mass=0.0)
-        source.add_tendon([element(body=a), element(body=b, compliance=1e-5, damping=0.1)])
+        source.add_tendon(
+            [
+                element(body=a),
+                element(
+                    body=b,
+                ),
+            ],
+            compliance=1e-5,
+            damping=0.1,
+        )
         source.color()
         for replicate in (False, True):
             with self.subTest(replicate=replicate):
