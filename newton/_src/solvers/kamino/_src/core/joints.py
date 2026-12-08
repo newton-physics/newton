@@ -2068,62 +2068,6 @@ class JointsData:
     """
 
     ###
-    # Per-Body Wrenches
-    ###
-
-    j_w_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Total wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction follows the convention that
-    joints act on the follower by the base body.
-    This is the sum of :attr:`j_w_a_j`, :attr:`j_w_c_j`,
-    :attr:`j_w_f_j`, and :attr:`j_w_l_j`.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_a_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Actuation wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_c_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Bilateral constraint wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    This includes the dynamic and kinematic constraint reactions only.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_f_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Joint friction wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_l_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Joint-limit wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    ###
     # Operations
     ###
 
@@ -2200,23 +2144,11 @@ class JointsData:
         """
         self.tau_j.zero_()
 
-    def clear_wrenches(self):
-        """
-        Resets all joint wrenches to zero.
-        """
-        if self.j_w_j is not None:
-            self.j_w_j.zero_()
-            self.j_w_c_j.zero_()
-            self.j_w_f_j.zero_()
-            self.j_w_a_j.zero_()
-            self.j_w_l_j.zero_()
-
     def clear_all(self):
         """
         Resets all joint state variables, constraint reactions,
-        actuation forces, and wrenches to zero.
+        and actuation forces to zero.
         """
         self.clear_residuals()
         self.clear_constraint_reactions()
         self.clear_actuation_forces()
-        self.clear_wrenches()
