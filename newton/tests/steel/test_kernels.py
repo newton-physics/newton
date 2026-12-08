@@ -425,10 +425,9 @@ def test_unconverted_equality_constraints_raise(test, device):
     """Reject an enabled MuJoCo equality row instead of letting the body fall through it."""
     with test.assertRaisesRegex(NotImplementedError, r"equality_constraint rows \[0\]"):
         SolverSteel(_build_box_with_equality(device, enabled=True))
-    # A link to a projected entity that does not exist does not make the row enforced.
-    for target_kind in (1, 2):
-        with test.assertRaisesRegex(NotImplementedError, "equality"):
-            SolverSteel(_build_box_with_equality(device, enabled=True, target_kind=target_kind, target=7))
+    # A link to a projected joint that does not exist does not make the row enforced.
+    with test.assertRaisesRegex(NotImplementedError, "equality"):
+        SolverSteel(_build_box_with_equality(device, enabled=True, target_kind=1, target=7))
 
     # Imported equalities are converted to Newton loop joints by default; those rows are
     # enforced through the loop joint (see the loop-closure tests). Unconverted, they raise.
@@ -533,8 +532,8 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
             with test.assertRaisesRegex(NotImplementedError, "loop-closing"):
                 SolverSteel(build_pendulum_with_connect(eq_type, joint_kind, False, torquescale))
 
-    # A JOINT row linking a mimic between other joints is likewise unenforced; the importer's
-    # own projection is enforced through its mimic constraint.
+    # A JOINT row between two scalar joints of one articulation is enforced directly; one that
+    # omits joint2 is not.
     mjcf = """
     <mujoco>
       <worldbody>
@@ -544,32 +543,29 @@ def test_equality_link_must_name_the_projected_constraint(test, device):
           <body name="b" pos="0.3 0 0">
             <joint name="jb" type="hinge" axis="0 1 0"/>
             <geom type="box" size="0.1 0.1 0.1"/>
-            <body name="c" pos="0.3 0 0">
-              <joint name="jc" type="hinge" axis="0 1 0"/>
-              <geom type="box" size="0.1 0.1 0.1"/>
-            </body>
           </body>
         </body>
       </worldbody>
-      <equality><joint joint1="jb" joint2="ja"/></equality>
+      <equality><joint joint1="jb"{joint2}/></equality>
     </mujoco>
     """
-    for swap in (False, True):
-        with test.subTest(mimic_joints_swapped=swap):
+    for joint2, supported in ((' joint2="ja"', True), (' joint2="ja" polycoef="0 1 0.5"', True), ("", False)):
+        with test.subTest(joint2=joint2):
             builder = newton.ModelBuilder()
-            builder.add_mjcf(mjcf)
+            builder.add_mjcf(mjcf.format(joint2=joint2))
             model = builder.finalize(device=device)
-            test.assertEqual(int(model.mujoco.equality_constraint_target_kind.numpy()[0]), 2)
-            if swap:
-                joint0 = model.constraint_mimic_joint0.numpy()
-                joint1 = model.constraint_mimic_joint1.numpy()
-                model.constraint_mimic_joint0.assign(joint1)
-                model.constraint_mimic_joint1.assign(joint0)
-            if swap:
+            if "polycoef" in joint2:
+                with test.assertWarnsRegex(newton.NewtonWarning, "higher-order polycoef"):
+                    SolverSteel(model, solve_mode="serial")
+            elif supported:
+                test.assertEqual(SolverSteel(model, solve_mode="serial")._mimic_count, 1)
+                # A DoF selector that names another joint's DoF is not honored, so the row is rejected.
+                model.mujoco.equality_constraint_joint1_dof.fill_(0)
                 with test.assertRaisesRegex(NotImplementedError, "equality"):
                     SolverSteel(model, solve_mode="serial")
             else:
-                SolverSteel(model, solve_mode="serial")
+                with test.assertRaisesRegex(NotImplementedError, "equality"):
+                    SolverSteel(model, solve_mode="serial")
 
 
 def test_enabling_equality_constraint_at_runtime_raises(test, device):
@@ -968,7 +964,7 @@ def _legged_base(device, worlds=2):
 
 def _legged_trajectory(model, steps=90, **solver_kwargs):
     solver = SolverSteel(model, **solver_kwargs)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     qd = np.zeros(model.joint_dof_count, dtype=np.float32)
@@ -1061,7 +1057,7 @@ def _stream_trajectory(model, steps=60, capture=False, **solver_kwargs):
     solver = SolverSteel(
         model, enable_joint_limits=True, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs
     )
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -1149,7 +1145,7 @@ def _run_sequence(model, plan, *, delay_clear=False, **solver_kwargs):
     graph is first launched.
     """
     solver = SolverSteel(model, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
@@ -2056,7 +2052,7 @@ def _row_phase_rollout(model, *, reference=None, capture=False, **options):
 
     solver._launch_mf_gs_phase = record_phase
     # Ordered contacts and rows, so separate rollouts can be compared bit for bit.
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state, next_state, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)

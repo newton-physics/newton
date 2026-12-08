@@ -98,6 +98,9 @@ def requires(*modules: str):
 
 MODULE_LOAD_OUTPUT_RE = r"^Module .* load on device '[^']*' took [\d.]+ ms\s*\((?:compiled|cached)\)\n?"
 
+# Banner USD prints to stderr on import when the test runner limits its threads.
+PXR_WORK_THREAD_LIMIT_OUTPUT_RE = r"(?s)#+\n#  PXR_WORK_THREAD_LIMIT is overridden to '1'\.  Default is '0'\.  #\n#+\n?"
+
 # Optional rich console prefix of an INFO log record.
 INFO_LOG_PREFIX_RE = r"(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}\]\[[\w.-]+\.py:\d+\]\[INFO\]: )?"
 ASSET_CACHE_REFRESH_OUTPUT_RE = (
@@ -117,24 +120,6 @@ NEWTON_ASSET_DOWNLOAD_OUTPUT_RE = (
 # multiply-adds. That is verified on Linux x86-64; elsewhere, tests compare within
 # float32 round-off.
 HOST_TRANSFORMS_BIT_EXACT = platform.system() == "Linux" and platform.machine() == "x86_64"
-
-
-_PRE_RELEASE_RANK = {".dev": 0, "a": 1, "b": 2, "rc": 3, None: 4}
-
-
-def _version_key(version: str, *, exact: bool = False) -> tuple[int, ...]:
-    # Thresholds must match exactly: a dropped suffix such as a local label would change their ordering.
-    match = (re.fullmatch if exact else re.match)(r"(\d+)\.(\d+)\.(\d+)(?:(\.dev|a|b|rc)(\d+))?", version)
-    if match is None:
-        raise ValueError(f"Unsupported version: {version!r}")
-    major, minor, patch, pre, pre_number = match.groups()
-    # PEP 440 order: X.devN < XaN < XbN < XrcN < X.
-    return (int(major), int(minor), int(patch), _PRE_RELEASE_RANK[pre], int(pre_number or 0))
-
-
-def warp_version_at_least(version: str) -> bool:
-    """Compare ``wp.__version__`` with ``version`` without the undeclared ``packaging`` dependency."""
-    return _version_key(wp.__version__) >= _version_key(version, exact=True)
 
 
 # default test mode (see get_test_devices())
@@ -622,7 +607,7 @@ class _OutputCapture:
         return self._check_output()
 
     def _check_output(self) -> str | None:
-        output_by_stream = {stream: "".join(chunks) for stream, chunks in self.output.items()}
+        output_by_stream = {stream: "".join(chunks).replace("\r\n", "\n") for stream, chunks in self.output.items()}
         unmatched_by_stream = output_by_stream.copy()
         missing = []
         reported = []

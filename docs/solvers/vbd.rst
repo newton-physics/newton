@@ -295,13 +295,12 @@ Key Constructor Parameters
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The constructor has three groups. Common: ``iterations``, ``friction_epsilon``,
-``soft_contact_damping_bidirectional``, ``dat_conservative_bound_relaxation``,
+``dat_conservative_bound_relaxation``,
 ``integrate_with_external_rigid_solver``, and ``collision_pipeline`` with
 ``collision_frequency_type`` and ``collision_frequency``. ``particle_*``:
 self-contact on or off, margin and gap, the candidate buffer sizes, the
-topological and rest-shape filters, and the tile solve. ``rigid_*``: the
-ALM stabilization and retention factors, body-body
-contact history and two-sided damping (``rigid_contact_damping_bidirectional``),
+topological and rest-shape filters, and the tile solve. ``rigid_*``: body-body
+contact history,
 the per-body contact list capacities, the rigid-soft barrier law and DAT, and
 the structural joint stiffness and damping. Defaults and exact
 semantics are in :class:`~newton.solvers.SolverVBD`; recommended values for
@@ -399,7 +398,7 @@ The real call tree, with the control flow written out:
      _initialize_particles      -> forward_step                (predicted positions y)
      _initialize_particle_body_attachments -> step_particle_body_attachment_lambda_rho
                                 (attachment rho from the endpoints' support; retained
-                                 multipliers scaled by rigid_avbd_gamma)
+                                 multipliers scaled by 0.999 by default)
      collision detection (default: self-contact before and after this initialization;
                           rigid contacts before it only, or before and after it with rigid-soft DAT)
      for iteration in range(iterations):
@@ -477,8 +476,8 @@ as compliant augmented-Lagrangian (ALM) rows. A row has a residual :math:`C`,
 a material stiffness :math:`k`, an internal metric :math:`\rho` that the solver
 sets when it initialises the row (once per step for joints, at every rigid
 contact detection for body-body contacts), and a multiplier :math:`\lambda`.
-With ``rigid_avbd_alpha`` above zero the residual is stabilised to
-:math:`C - \alpha C_0`; the default under compliant ALM is zero, and the
+With the deprecated ``rigid_avbd_alpha`` above zero the residual is stabilised
+to :math:`C - \alpha C_0`; the default under compliant ALM is zero, and the
 formulas below use that default. Its force along the row and the dual update
 after every iteration are
 
@@ -496,7 +495,7 @@ and :math:`k_{\text{eff}}` enters the Hessian blocks through the row's
 Jacobian. A bilateral row keeps the full force. A unilateral row keeps only
 the admissible sign: for contact :math:`f_n = \max(f, 0)` and
 :math:`\lambda_n \leftarrow \max(\,\cdot\,, 0)`. Joint multipliers persist
-across steps, scaled by ``rigid_avbd_gamma`` (0.999); body-body contacts
+across steps, scaled by 0.999 per step by default; body-body contacts
 restart theirs at zero unless ``rigid_contact_history=True``.
 
 *Joints* (``evaluate_joint_force_hessian``). The structural rows of a joint
@@ -701,10 +700,8 @@ stability. Damping (``damp_collision``) acts on the gap rate :math:`\dot d =
 :math:`d_{\text{prev}}` is the distance at the substep-start positions from its own
 closest point, so a rigid motion of the pair gives :math:`\dot d = 0`. The force is
 :math:`\mathbf{f}_d = -\mathtt{soft\_contact\_kd}\;\dot d\,\mathbf{n}` with the
-Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. By default
-(``soft_contact_damping_bidirectional=True``) it acts while the gap closes and
-while it opens. ``soft_contact_damping_bidirectional=False`` keeps
-closing-only damping, which leaves a separating pair undamped.
+Hessian :math:`(\mathtt{soft\_contact\_kd}/h)\,\mathbf{n}\mathbf{n}^T`. Damping
+acts only while the gap closes (:math:`\dot d < -10^{-6}` m/s).
 
 *Rigid-soft contact* acts between a soft contact point and one shape of a
 rigid or static body. The point is a particle, or, with full-surface mesh
@@ -726,9 +723,8 @@ barrier law. Damping and friction have the same form as for self-contact,
 written in world space (``compute_projected_isotropic_friction``): the damping force
 :math:`-k_d\,\dot d\,\mathbf{n}`, with :math:`\dot d =
 \mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}/h` the normal rate of the point
-relative to the shape, acts in both directions by default, or only while the
-point approaches the shape with
-``soft_contact_damping_bidirectional=False``, and the friction force is :math:`-\mu\, f_n\,
+relative to the shape, acts only while the point approaches the shape.
+The friction force is :math:`-\mu\, f_n\,
 f_1(\lVert\mathbf{u}_t\rVert)\,\hat{\mathbf{u}}_t`, with :math:`\mathbf{u}_t`
 the tangential slip of the point relative to the shape surface over the step.
 The force is distributed to the particles by their barycentric weights, and
@@ -778,7 +774,16 @@ the fixed point :math:`\lambda_n = k\,C` and :math:`f_n = k\,C`: a converged
 resting contact carries its load like a penalty of the material stiffness
 :math:`k`, with the penetration :math:`f_n/k`, while each single iteration
 uses the smaller :math:`k_{\text{eff}}`, which keeps the 6x6 systems well
-conditioned. Friction is a Coulomb bound, not a smooth law: the tangential
+conditioned.
+
+For a verified thin-wall mesh recovery contact, VBD temporarily treats positive
+normal stiffness as infinite. The hard constraint carries the load while
+limiting outward correction per step. Its normal force comes from the hard
+constraint solve, so the finite-stiffness relation :math:`f_n = k\,C` does
+not apply during recovery. The pair-averaged material stiffness applies again
+when collision detection returns the ordinary SDF manifold.
+
+Friction is a Coulomb bound, not a smooth law: the tangential
 force :math:`\rho_t\,\mathbf{u}_t + \boldsymbol{\lambda}_t`, with
 :math:`\mathbf{u}_t` the tangential offset between the two anchored surface
 points and :math:`\rho_t` the tangent metric, a 2D response matrix in the
@@ -793,10 +798,10 @@ onto the disk of radius :math:`\mu_{\text{roll}} f_n`, with the pair's
 :attr:`~newton.ModelBuilder.ShapeConfig.mu_torsional` and
 :attr:`~newton.ModelBuilder.ShapeConfig.mu_rolling` [m], each the geometric
 mean of the two shapes' values, so a zero on either shape removes that
-resistance for the pair. Damping is
+resistance for the pair. Each bound only acts on contacts whose
+:class:`~newton.ShapeFrictionMode` enables it. Damping is
 :math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}` while the row
-carries load, only while the bodies approach by default and in both directions
-of the normal relative velocity with ``rigid_contact_damping_bidirectional=True``.
+carries load and the bodies approach.
 The multipliers start from zero in
 every step unless ``rigid_contact_history=True`` warm-starts them from the
 matched contacts of the previous step.
@@ -810,7 +815,7 @@ particle and the opposite force, with its torque, to the body;
 :math:`k` and the metric :math:`\rho` as above. The solver sets :math:`\rho`
 once per step to the row's support, the endpoints' reduced inverse mass over
 :math:`h^2` plus the particle's incident material Hessian, and at the same time
-scales the retained multiplier by ``rigid_avbd_gamma``
+scales the retained multiplier by 0.999 by default
 (``step_particle_body_attachment_lambda_rho``). The multiplier advances once
 per iteration after both primal blocks, :math:`\lambda \leftarrow s\,(\lambda +
 \rho\,C)` (``update_duals_particle_body_attachments``). Infinite stiffness is

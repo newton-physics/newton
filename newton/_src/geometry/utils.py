@@ -14,6 +14,7 @@ import warp as wp
 
 from ..core.types import Vec3
 from ..exceptions import NewtonWarning
+from ..utils.deprecation import external_stacklevel, warn_deprecation
 from .inertia import compute_inertia_mesh
 from .types import (
     GeoType,
@@ -318,6 +319,59 @@ def compute_inertia_obb(
     return wp.transform(*best_transform), wp.vec3(*best_extents)
 
 
+def _read_meshio(filename: str):
+    """Read a mesh file with meshio, which exits the process when no reader accepts the file."""
+    import meshio
+
+    try:
+        return meshio.read(filename)
+    except (Exception, SystemExit) as e:
+        raise ValueError(f"meshio could not read mesh file '{filename}'.") from e
+
+
+def _read_meshio_surface(filename: str) -> tuple[np.ndarray, np.ndarray]:
+    """Read the triangles of a mesh file with meshio, and only the vertices they use."""
+    mesh = _read_meshio(filename)
+    triangles = mesh.get_cells_type("triangle")
+    if len(triangles) == 0:
+        raise ValueError(f"Mesh file '{filename}' contains no triangles.")
+    if triangles.min() < 0 or triangles.max() >= len(mesh.points):
+        raise ValueError(f"Mesh file '{filename}' has triangles that reference missing vertices.")
+    used, triangles = np.unique(triangles, return_inverse=True)
+    return mesh.points[used], triangles.reshape(-1, 3)
+
+
+# trimesh reads these meshio formats itself, and keeps their materials and UVs.
+_TRIMESH_FORMATS = frozenset({".obj", ".off", ".ply", ".stl"})
+
+
+def _reads_with_meshio(filename: str) -> bool:
+    """Whether meshio, not trimesh, reads this format; trimesh 5 deprecates forwarding files to meshio."""
+    extension = os.path.splitext(filename)[1].lower()
+    if extension in _TRIMESH_FORMATS:
+        return False
+    try:
+        import meshio
+    except ImportError:
+        return False
+    return extension in meshio.extension_to_filetypes
+
+
+def _load_trimesh(filename: str, **kwargs):
+    """Call ``trimesh.load`` with the behavior trimesh 5 deprecated or turned off by default."""
+    import trimesh
+
+    if _reads_with_meshio(filename):
+        vertices, triangles = _read_meshio_surface(filename)
+        return trimesh.Trimesh(vertices=vertices, faces=triangles)
+    try:
+        # Let materials and textures sit outside the mesh directory.
+        resolver = trimesh.resolvers.FilePathResolver(filename, allow_anywhere=True)
+    except TypeError:  # trimesh 4 has no such restriction
+        resolver = None
+    return trimesh.load(filename, resolver=resolver, **kwargs)
+
+
 def load_mesh(filename: str, method: str | None = None):
     """
     Loads a 3D triangular surface mesh from a file.
@@ -335,11 +389,8 @@ def load_mesh(filename: str, method: str | None = None):
 
     def load_mesh_with_method(method):
         if method == "meshio":
-            import meshio
-
-            m = meshio.read(filename)
-            mesh_points = np.array(m.points)
-            mesh_indices = np.array(m.cells[0].data, dtype=np.int32)
+            mesh_points, mesh_indices = _read_meshio_surface(filename)
+            mesh_indices = mesh_indices.astype(np.int32)
         elif method == "openmesh":
             import openmesh
 
@@ -352,9 +403,7 @@ def load_mesh(filename: str, method: str | None = None):
             mesh_points, mesh_indices = pcu.load_mesh_vf(filename)
             mesh_indices = mesh_indices.flatten()
         else:
-            import trimesh
-
-            m = trimesh.load(filename)
+            m = _load_trimesh(filename)
             if hasattr(m, "geometry"):
                 # Combine scene parts with their node transforms applied;
                 # raw vertices are in node-local space.
@@ -1231,3 +1280,39 @@ def scan_with_total(
 
 
 __all__ = ["compute_shape_radius", "load_mesh", "visualize_meshes"]
+
+# Module options for collision kernels: they select their own deterministic mechanism through the collision
+# pipeline's ``deterministic`` argument, and Warp's deterministic lowering rejects some of them.
+WARP_DETERMINISM_OFF = {"deterministic": wp.DeterministicMode.NOT_GUARANTEED}
+
+
+def resolve_deterministic_mode(deterministic: wp.DeterministicMode | bool | None, owner: str) -> wp.DeterministicMode:
+    """Resolve a collision ``deterministic`` argument to ``RUN_TO_RUN`` or ``NOT_GUARANTEED``.
+
+    ``None`` inherits ``wp.config.deterministic``; a ``bool`` is deprecated. Collision
+    detection supports at most ``RUN_TO_RUN``: an explicit ``GPU_TO_GPU`` raises and an
+    inherited one warns and runs ``RUN_TO_RUN``.
+    """
+    # DeterministicMode is an IntEnum, so check bool first: RUN_TO_RUN == True.
+    if isinstance(deterministic, bool):
+        mode = wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+        warn_deprecation(
+            f"{owner}(deterministic={deterministic}) is deprecated in Newton 1.9; "
+            f"pass deterministic=wp.DeterministicMode.{mode.name} instead."
+        )
+        return mode
+    if deterministic is None:
+        inherited = wp.config.deterministic
+        if inherited == wp.DeterministicMode.GPU_TO_GPU:
+            warnings.warn(
+                f"wp.config.deterministic is GPU_TO_GPU; {owner} supports at most RUN_TO_RUN and runs that mode.",
+                NewtonWarning,
+                stacklevel=external_stacklevel(),
+            )
+            return wp.DeterministicMode.RUN_TO_RUN
+        return inherited
+    if not isinstance(deterministic, wp.DeterministicMode):
+        raise TypeError(f"deterministic must be a warp.DeterministicMode or None, got {deterministic!r}")
+    if deterministic == wp.DeterministicMode.GPU_TO_GPU:
+        raise ValueError(f"{owner} supports deterministic=RUN_TO_RUN or NOT_GUARANTEED, not GPU_TO_GPU")
+    return deterministic

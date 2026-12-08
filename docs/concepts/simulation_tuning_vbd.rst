@@ -209,9 +209,11 @@ deprecation warning, so always pass both.
 
 .. _vbd-rigid-compliance:
 
-Rigid constraints use compliant ALM. Initially keep ``rigid_avbd_alpha`` and
-``rigid_avbd_gamma`` at their defaults. Scenes tuned for the removed legacy
-AVBD path need revalidation; the same settings can produce different behavior.
+Rigid constraints use compliant ALM. The ``rigid_avbd_alpha``,
+``rigid_avbd_joint_alpha``, ``rigid_avbd_contact_alpha``, and
+``rigid_avbd_gamma`` arguments are deprecated; omit them. Scenes tuned for the
+removed legacy AVBD path need revalidation; the same settings can produce
+different behavior.
 
 Finite stiffness permits some stretch, joint displacement, or contact
 penetration even after convergence. If deformation is larger than expected,
@@ -677,13 +679,17 @@ frictionless. Unexpected slip can also come from missing contacts or an
 incomplete solve.
 
 **Torsional and rolling friction.** Body-body contacts resist spin about the
-contact normal and rolling in the contact plane.
+contact normal when the
+:attr:`~newton.ModelBuilder.ShapeConfig.friction_mode` of either shape is
+``SLIDING_TORSIONAL`` or ``SLIDING_TORSIONAL_ROLLING``, and rolling in the
+contact plane when it is ``SLIDING_ROLLING`` or ``SLIDING_TORSIONAL_ROLLING``;
+the default ``SLIDING`` mode applies neither.
 :attr:`~newton.ModelBuilder.ShapeConfig.mu_torsional` and
 :attr:`~newton.ModelBuilder.ShapeConfig.mu_rolling` are lengths [m]: each
-torque limit is the coefficient times the normal force. Both defaults are
-nonzero. Pair coefficients use the geometric mean, so zero on either shape
-disables that channel. For small parts and thin cables, reduce the
-coefficients or set them to zero if angular resistance is too strong.
+torque limit is the coefficient times the normal force. Both coefficients
+default to nonzero values. Pair coefficients use the geometric mean, so zero
+on either shape disables that channel. For small parts and thin cables, reduce
+the coefficients or set them to zero if angular resistance is too strong.
 
 **Body coloring.** VBD updates bodies in the same color group in parallel.
 Automatic coloring uses joint and tendon connections, but does not include
@@ -879,19 +885,9 @@ Work through these steps in order and stop at the first one that fixes it.
    :attr:`k_mu <newton.Model.tet_materials>` for soft bodies. This is the stiffness ratio
    (:ref:`vbd-stiffness-ratio`).
 2. If not fixed, tune the self-contact damping, :attr:`~newton.Model.soft_contact_kd`,
-   and keep ``soft_contact_damping_bidirectional`` at its default ``True``.
-   This damper acts on the rate at which the distance of a contact pair
-   changes. With ``True`` it acts while the pair closes and while it opens, so the rebound
-   is damped too. With ``False`` it acts only while the pair closes and
-   leaves the rebound undamped. With that
-   closing-only damper a stack of thin layers, such as the cards in
-   ``example_cloth_poker_cards``, kept bouncing, and raising
-   :attr:`~newton.Model.soft_contact_kd` made it worse instead of better.
-   Potential artifact of ``True``: the damper also resists separation, so
-   contacts can look viscous. It can delay release, and a large damping
-   coefficient can hold a separating pair for a moment. The effect grows with
-   :attr:`~newton.Model.soft_contact_kd` relative to
-   :attr:`~newton.Model.soft_contact_ke`.
+   which acts on the rate at which the contact distance decreases. If thin layers
+   keep bouncing, as in ``example_cloth_poker_cards``, increasing the damping
+   coefficient can make the bouncing worse.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.

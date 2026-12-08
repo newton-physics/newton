@@ -53,9 +53,9 @@ from newton._src.solvers.implicit_mpm.solve_rheology import (
     update_batched_condition,
 )
 from newton.examples.mpm.example_mpm_viscous import Example as MPMViscousExample
-from newton.solvers import SolverImplicitMPM, SolverXPBD
+from newton.solvers import SolverImplicitMPM, SolverSemiImplicit, SolverXPBD
 from newton.solvers.experimental.coupled import SolverCoupled, SolverCoupledProxy
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices, requires
 
 
 def test_sparse_contact_preserves_first_interpolation(test, device):
@@ -418,6 +418,7 @@ def test_delassus_majorizer(test, device):
             wp.empty(0, dtype=float),
             wp.array(np.arange(count + 1), dtype=int),
             wp.array(np.arange(count), dtype=int),
+            None,
             wp.array(values, dtype=mat66),
             wp.empty(0, dtype=int),
             wp.empty((0, 0), dtype=float),
@@ -511,6 +512,7 @@ def _postprocessed_plastic_strain(diagonal_scale, device):
         inputs=[
             wp.array([0, 0], dtype=int, device=device),
             wp.empty(0, dtype=int, device=device),
+            None,
             wp.empty(0, dtype=mat66, device=device),
             wp.array([0, 1], dtype=int, device=device),
             wp.array([0], dtype=int, device=device),
@@ -1534,7 +1536,7 @@ def test_unbinned_particles_keep_state(test, device):
             frozen = initial_flags.copy()
             frozen[half:] &= ~active
             model.particle_flags.assign(frozen)
-            solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
             before = {name: getattr(state.mpm, name).numpy()[half:].copy() for name in history}
             next_state = model.state()
             solver.step(state, next_state, None, None, 1.0 / 240.0)
@@ -1557,7 +1559,7 @@ def test_unbinned_particles_keep_state(test, device):
             frozen = initial_flags.copy()
             frozen[::2] &= ~active
             model.particle_flags.assign(frozen)
-            solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
             velocity = state.particle_qd.numpy()[::2].copy()
             test.assertLess(velocity[:, 2].max(), -0.5)
             next_state = model.state()
@@ -1816,6 +1818,44 @@ def test_shape_adhesion_attribute(test, device):
     test.assertGreater(mean_vy[1], mean_vy[0] + 0.1)
 
 
+@requires("scipy")
+def test_convex_hull_collider_matches_mesh_collider(test, device):
+    """Verify a convex-hull shape collides by the hull of its vertices, like that hull typed as a triangle mesh."""
+    box = newton.Mesh.create_box(
+        0.5, 0.5, 0.5, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+    )
+    # same vertices with a single triangle: the hull is still the box
+    incomplete = newton.Mesh(box.vertices, box.indices[:3], compute_inertia=False)
+    config = _make_mpm_config()
+    config.max_iterations = 50
+
+    def run(add_collider, mesh=box):
+        # particles resting on the top face of a static box, released under gravity
+        builder = _make_mpm_particle_builder()
+        if add_collider is not None:
+            add_collider(builder, -1, xform=wp.transform(wp.vec3(0.05, -0.5, 0.05), wp.quat_identity()), mesh=mesh)
+        model = builder.finalize(device=device)
+        solver, state = _step_mpm(model, config, step_count=10)
+        meshes = [mesh for mesh in solver._mpm_model._collider_meshes if mesh is not None]
+        return meshes, state.particle_q.numpy(), state.particle_qd.numpy()
+
+    mesh_colliders, mesh_q, mesh_qd = run(newton.ModelBuilder.add_shape_mesh)
+    hull_colliders, hull_q, hull_qd = run(newton.ModelBuilder.add_shape_convex_hull)
+    partial_colliders, partial_q, partial_qd = run(newton.ModelBuilder.add_shape_convex_hull, incomplete)
+    _, _, free_qd = run(None)
+
+    test.assertEqual(len(mesh_colliders), 1)
+    for colliders, q, qd in ((hull_colliders, hull_q, hull_qd), (partial_colliders, partial_q, partial_qd)):
+        test.assertEqual(len(colliders), 1)
+        # the hull has the 8 corners and 12 triangles of the box, whatever the source triangles are
+        test.assertEqual(colliders[0].points.shape[0], 8)
+        test.assertEqual(colliders[0].indices.shape[0], 36)
+        np.testing.assert_allclose(q, mesh_q, rtol=0.0, atol=1.0e-5)
+        np.testing.assert_allclose(qd, mesh_qd, rtol=0.0, atol=1.0e-5)
+    # the collider holds the particles, so the comparison above is not one of two free falls
+    test.assertGreater(mesh_qd[:, 1].mean(), free_qd[:, 1].mean() + 0.1)
+
+
 def test_collider_face_materials(test, device):
     """Verify per-face material views of a mesh collider are writable and queried by the SDF."""
     model = _make_mpm_particle_builder().finalize(device=device)
@@ -1877,12 +1917,19 @@ def test_collider_face_materials(test, device):
 
     # shape-based collider: max(shape count, requested count) materials
     shape_model = _make_mpm_particle_builder()
-    for x in (-1.0, 1.0):
+    for x, friction_mode in ((-1.0, newton.ShapeFrictionMode.NONE), (1.0, newton.ShapeFrictionMode.SLIDING)):
         shape_model.add_shape_box(
-            -1, xform=wp.transform(wp.vec3(x, -1.0, 0.0), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.5
+            -1,
+            xform=wp.transform(wp.vec3(x, -1.0, 0.0), wp.quat_identity()),
+            hx=0.5,
+            hy=0.5,
+            hz=0.5,
+            cfg=newton.ModelBuilder.ShapeConfig(mu=0.7, friction_mode=friction_mode),
         )
     shape_solver = SolverImplicitMPM(shape_model.finalize(device=device), _make_mpm_config())
     test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 2)
+    # A frictionless shape gives its collider material zero friction
+    np.testing.assert_allclose(shape_solver.collider_materials(0)["friction"].numpy(), [0.0, 0.7], rtol=1.0e-6)
     shape_solver.setup_collider(collider_body_ids=[-1], collider_adhesion=[7.0], collider_material_counts=[1])
     test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 2)
     shape_solver.setup_collider(collider_body_ids=[-1], collider_adhesion=[7.0], collider_material_counts=[4])
@@ -1890,6 +1937,9 @@ def test_collider_face_materials(test, device):
     face_ids = np.unique(shape_solver.collider_face_materials(0).numpy())
     np.testing.assert_array_equal(face_ids, [0, 1])
     np.testing.assert_allclose(shape_solver.collider_materials(0)["adhesion"].numpy(), 7.0)
+    # An explicit collider friction replaces the shape values, including the frictionless one
+    shape_solver.setup_collider(collider_body_ids=[-1], collider_friction=[0.3])
+    np.testing.assert_allclose(shape_solver.collider_materials(0)["friction"].numpy(), 0.3, rtol=1.0e-6)
 
 
 def test_point_warmstart_unbinned_particles(test, device):
@@ -2862,6 +2912,288 @@ def test_proxy_particle_gravity_is_not_coupling_feedback(test, device):
         state_0, state_1 = state_1, state_0
 
 
+def test_proxy_rewind_leaves_rigid_colliders_alone(test, device):
+    """Rewind lagged feedback and gravity only from proxy bodies the solve treats as compliant."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    kinematic = builder.add_body(mass=1.0, is_kinematic=True)
+    builder.add_shape_box(kinematic, hx=0.1, hy=0.1, hz=0.1)
+    dynamic = builder.add_body(mass=1.0)
+    builder.add_shape_box(dynamic, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+    model = builder.finalize(device=device)
+    model.body_flags.assign(model.body_flags.numpy() | int(newton.BodyFlags.PROXY))
+
+    config = SolverImplicitMPM.Config()
+    config.voxel_size = 0.1
+    config.grid_type = "fixed"
+    config.grid_padding = 2
+    solver = SolverImplicitMPM(model, config)
+
+    state = model.state()
+    state.body_qd.fill_(wp.spatial_vector(0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
+    forces = wp.array([wp.spatial_vector(0.0, 0.0, 5.0, 0.0, 0.0, 0.0)] * 2, dtype=wp.spatial_vector, device=device)
+    gravity = wp.array([wp.vec3(0.0, 0.0, -10.0)] * 2, dtype=wp.vec3, device=device)
+    solver.coupling_rewind_proxy_body(wp.array([0, 1], dtype=int, device=device), state, forces, gravity, 0.1)
+
+    np.testing.assert_allclose(state.body_qd.numpy()[kinematic][:3], [0.0, 0.0, 1.0], atol=1.0e-6)
+    inv_mass = float(model.body_inv_mass.numpy()[dynamic])
+    np.testing.assert_allclose(
+        state.body_qd.numpy()[dynamic][:3], [0.0, 0.0, 1.0 - 0.1 * (5.0 * inv_mass - 10.0)], atol=1.0e-5
+    )
+
+
+def test_proxy_body_gravity_uses_global_world_entry(test, device):
+    """Report the global-world gravity, not world 0's, for a proxy body outside every world."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    body = builder.add_body(mass=1.0)
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder.begin_world()
+    builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+    builder.end_world()
+    model = builder.finalize(device=device)
+    model.set_gravity((0.0, 0.0, -3.0), world=0)
+    flags = model.body_flags.numpy()
+    flags[body] |= int(newton.BodyFlags.PROXY)
+    model.body_flags.assign(flags)
+
+    config = SolverImplicitMPM.Config()
+    config.voxel_size = 0.1
+    config.grid_type = "fixed"
+    config.grid_padding = 2
+    solver = SolverImplicitMPM(model, config)
+
+    body_gravity = wp.zeros(model.body_count, dtype=wp.vec3, device=device)
+    particle_gravity = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
+    solver.coupling_eval_gravity_acceleration(body_gravity, particle_gravity)
+
+    np.testing.assert_allclose(body_gravity.numpy()[body], [0.0, 0.0, -10.0], atol=1.0e-6)
+
+
+def test_proxy_rewind_gravity_follows_collider_mass_updates(test, device):
+    """Rewind the gravity MPM applies to a proxy even if its collider mass changed after gravity was evaluated."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    body = builder.add_body(mass=1.0)
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+    model = builder.finalize(device=device)
+    flags = model.body_flags.numpy()
+    flags[body] |= int(newton.BodyFlags.PROXY)
+    model.body_flags.assign(flags)
+
+    config = SolverImplicitMPM.Config()
+    config.voxel_size = 0.1
+    config.grid_type = "fixed"
+    config.grid_padding = 2
+    solver = SolverImplicitMPM(model, config)
+
+    # Gravity is evaluated while the collider is rigid, then the collider becomes compliant.
+    solver.setup_collider(body_mass=wp.zeros(model.body_count, dtype=float, device=device))
+    body_gravity = wp.zeros(model.body_count, dtype=wp.vec3, device=device)
+    solver.coupling_eval_gravity_acceleration(body_gravity, None)
+    solver.setup_collider()
+
+    dt = 0.1
+    state_0, state_1 = model.state(), model.state()
+    forces = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=device)
+    solver.coupling_rewind_proxy_body(wp.array([0], dtype=int, device=device), state_0, forces, body_gravity, dt)
+    np.testing.assert_allclose(state_0.body_qd.numpy()[body][:3], [0.0, 0.0, 1.0], atol=1.0e-5)
+    solver.step(state_0, state_1, control=None, contacts=None, dt=dt)
+
+    np.testing.assert_allclose(state_1.body_qd.numpy()[body][:3], [0.0, 0.0, 0.0], atol=1.0e-5)
+
+
+def test_backward_collider_motion_after_mode_switch_uses_proxy_velocity(test, device):
+    """Use integrated proxy velocities for collider motion after switching to backward mode post-construction."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    body = builder.add_body(mass=1.0)
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+    model = builder.finalize(device=device)
+    model.body_flags.assign(model.body_flags.numpy() | int(newton.BodyFlags.PROXY))
+
+    config = SolverImplicitMPM.Config()
+    config.voxel_size = 0.1
+    config.grid_type = "fixed"
+    config.grid_padding = 2
+    solver = SolverImplicitMPM(model, config)
+    solver.collider_velocity_mode = "backward"
+
+    proxy_qd = wp.array([wp.spatial_vector(0.0, 0.0, -2.0, 0.0, 0.0, 0.0)], dtype=wp.spatial_vector, device=device)
+    body_qd, _body_q_prev = solver._collider_body_motion(model.state(), solver._last_step_data, proxy_qd)
+
+    test.assertIsNotNone(body_qd)
+    np.testing.assert_allclose(body_qd.numpy()[body][:3], [0.0, 0.0, -2.0], atol=1.0e-6)
+
+
+def test_backward_collider_motion_keeps_pose_of_bodies_missing_from_external_colliders(test, device):
+    """Use the current pose as previous pose for solver bodies an external collider model does not cover."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    for _ in range(2):
+        body = builder.add_body(mass=1.0)
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+    model = builder.finalize(device=device)
+    model.body_flags.assign(model.body_flags.numpy() | int(newton.BodyFlags.PROXY))
+
+    config = SolverImplicitMPM.Config()
+    config.voxel_size = 0.1
+    config.grid_type = "fixed"
+    config.grid_padding = 2
+    config.collider_velocity_mode = "backward"
+    solver = SolverImplicitMPM(model, config)
+
+    external_builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    external_body = external_builder.add_body(mass=1.0, is_kinematic=True)
+    external_builder.add_shape_box(external_body, hx=0.1, hy=0.1, hz=0.1)
+    solver.setup_collider(model=external_builder.finalize(device=device))
+
+    state = model.state()
+    pose = wp.transform((1.0, 2.0, 3.0), wp.quat_rpy(0.1, 0.2, 0.3))
+    state.body_q.assign([wp.transform_identity(), pose])
+    _body_qd, body_q_prev = solver._collider_body_motion(state, solver._last_step_data, state.body_qd)
+
+    np.testing.assert_allclose(body_q_prev.numpy()[1], np.array(pose), atol=1.0e-6)
+
+
+def test_proxy_wrench_torque_is_about_model_com(test, device):
+    """Harvest proxy torque about the model center of mass when the collider center of mass is offset."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    body = builder.add_body(mass=1.0)
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.01)
+    model = builder.finalize(device=device)
+    model.body_flags.assign(model.body_flags.numpy() | int(newton.BodyFlags.PROXY))
+
+    config = SolverImplicitMPM.Config()
+    config.voxel_size = 0.1
+    config.grid_type = "fixed"
+    config.grid_padding = 2
+    solver = SolverImplicitMPM(model, config)
+    collider_com = model.body_com.numpy()[body] + np.array([0.1, 0.0, 0.0], dtype=np.float32)
+    solver.setup_collider(body_com=wp.array([collider_com], dtype=wp.vec3, device=device))
+
+    # A vertical impulse through the collider center of mass, accumulated over the coupled step.
+    dt = 0.1
+    solver._proxy_body_impulse.assign([wp.spatial_vector(0.0, 0.0, 2.0, 0.0, 0.0, 0.0)])
+    wrench = wp.zeros(1, dtype=wp.spatial_vector, device=device)
+    state = model.state()
+    solver.coupling_harvest_proxy_wrenches(
+        wp.array([0], dtype=int, device=device),
+        wrench,
+        body_qd_before=state.body_qd,
+        state=state,
+        state_out=state,
+        contacts=None,
+        dt=dt,
+    )
+
+    # Torque about the model COM: (0.1, 0, 0) x (0, 0, 20) = (0, -2, 0).
+    np.testing.assert_allclose(wrench.numpy()[0], [0.0, 0.0, 20.0, 0.0, -2.0, 0.0], atol=1.0e-5)
+
+
+def _settle_proxy_box_on_sand(
+    device, mpm_substeps, in_place=True, step_count=60, dt=0.01, collider_velocity_mode="forward"
+):
+    """Drop a dynamic box on MPM sand through a lagged body proxy and return the box height per step."""
+    voxel_size = 0.05
+    box_half = 0.075
+    bed_half, bed_depth = 0.2, 0.15
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    box = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, bed_depth + box_half + 0.01), wp.quat_identity()))
+    builder.add_shape_box(
+        box, hx=box_half, hy=box_half, hz=box_half, cfg=newton.ModelBuilder.ShapeConfig(density=2000.0)
+    )
+    builder.add_ground_plane()
+    res = int(round(2.0 * bed_half / voxel_size)) * 2
+    cell = 2.0 * bed_half / res
+    depth_res = int(round(bed_depth / cell))
+    builder.add_particle_grid(
+        pos=wp.vec3(-bed_half, -bed_half, 0.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=res + 1,
+        dim_y=res + 1,
+        dim_z=depth_res + 1,
+        cell_x=cell,
+        cell_y=cell,
+        cell_z=cell,
+        mass=cell**3 * 2500.0,
+        jitter=0.0,
+        radius_mean=0.5 * cell,
+        custom_attributes={"mpm:friction": 0.75},
+    )
+    model = builder.finalize(device=device)
+
+    config = SolverImplicitMPM.Config()
+    config.voxel_size = voxel_size
+    config.grid_type = "fixed"
+    config.grid_padding = 4
+    config.max_active_cell_count = 1 << 12
+    config.strain_basis = "P0"
+    config.max_iterations = 30
+    config.critical_fraction = 0.0
+    config.collider_velocity_mode = collider_velocity_mode
+
+    solver = SolverCoupledProxy(
+        model=model,
+        entries=[
+            SolverCoupled.Entry(name="rigid", solver=SolverSemiImplicit, bodies=[box]),
+            SolverCoupled.Entry(
+                name="mpm",
+                solver=lambda view: SolverImplicitMPM(model=view, config=config),
+                particles=range(model.particle_count),
+                substeps=mpm_substeps,
+                in_place=in_place,
+            ),
+        ],
+        coupling=SolverCoupledProxy.Config(
+            proxies=[
+                SolverCoupledProxy.Proxy(
+                    source="rigid", destination="mpm", bodies=[box], collision_pipeline=lambda _view: None
+                )
+            ],
+            # One lagged pass chatters with a sub-stepped MPM destination.
+            iterations=2,
+        ),
+    )
+
+    state = model.state()
+    heights = []
+    for _ in range(step_count):
+        state.clear_forces()
+        solver.step(state, state, control=None, contacts=None, dt=dt)
+        heights.append(float(state.body_q.numpy()[box][2]))
+    return np.array(heights)
+
+
+def test_proxy_box_rests_on_sand_independent_of_mpm_substeps(test, device):
+    """Rest a proxy box on MPM sand at the same depth for one or four MPM substeps and either collider velocity mode."""
+    rest_heights = {}
+    for mode in ("forward", "backward"):
+        for substeps in (1, 4):
+            heights = _settle_proxy_box_on_sand(device, substeps, collider_velocity_mode=mode)
+            tail = heights[-10:]
+            test.assertLess(
+                tail.max() - tail.min(), 1.0e-3, msg=f"{mode}, substeps={substeps}: box still moving, heights {tail}"
+            )
+            rest_heights[mode, substeps] = tail.mean()
+    for key, height in rest_heights.items():
+        test.assertAlmostEqual(
+            height,
+            rest_heights["forward", 1],
+            delta=6.0e-3,
+            msg=f"box rests at {height:.4f} m with {key} vs {rest_heights['forward', 1]:.4f} m with forward, 1 substep",
+        )
+
+
 devices = get_test_devices()
 basic_devices = get_test_devices(mode="basic")
 basic_cuda_devices = get_cuda_test_devices(mode="basic")
@@ -3241,7 +3573,6 @@ def test_inactive_viscous_particles(test, device):
     )
     state = model.state()
     initial = state.particle_q.numpy().copy()
-    test.assertTrue(solver._mpm_model.has_viscosity)
     np.testing.assert_array_equal(solver._mpm_model.material_particle_volume.numpy()[-2:], 0.0)
 
     def assert_finite():
@@ -3263,7 +3594,7 @@ def test_inactive_viscous_particles(test, device):
     flags = model.particle_flags.numpy()
     flags[-2] |= int(newton.ParticleFlags.ACTIVE)
     model.particle_flags.assign(flags)
-    solver.notify_model_changed(newton.ModelFlags.MODEL_PROPERTIES)
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
     test.assertGreater(solver._mpm_model.material_particle_volume.numpy()[-2], 0.0)
     solver.step(state, state, None, None, 1.0 / 240.0)
     assert_finite()
@@ -3504,6 +3835,13 @@ add_function_test(
 
 add_function_test(
     TestImplicitMPM,
+    "test_convex_hull_collider_matches_mesh_collider",
+    test_convex_hull_collider_matches_mesh_collider,
+    devices=basic_devices,
+)
+
+add_function_test(
+    TestImplicitMPM,
     "test_collider_face_materials",
     test_collider_face_materials,
     devices=basic_devices,
@@ -3661,6 +3999,61 @@ add_function_test(
     "test_proxy_particle_gravity_is_not_coupling_feedback",
     test_proxy_particle_gravity_is_not_coupling_feedback,
     devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_proxy_rewind_leaves_rigid_colliders_alone",
+    test_proxy_rewind_leaves_rigid_colliders_alone,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_proxy_body_gravity_uses_global_world_entry",
+    test_proxy_body_gravity_uses_global_world_entry,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_proxy_rewind_gravity_follows_collider_mass_updates",
+    test_proxy_rewind_gravity_follows_collider_mass_updates,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_backward_collider_motion_after_mode_switch_uses_proxy_velocity",
+    test_backward_collider_motion_after_mode_switch_uses_proxy_velocity,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_backward_collider_motion_keeps_pose_of_bodies_missing_from_external_colliders",
+    test_backward_collider_motion_keeps_pose_of_bodies_missing_from_external_colliders,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestImplicitMPM,
+    "test_proxy_wrench_torque_is_about_model_com",
+    test_proxy_wrench_torque_is_about_model_com,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_proxy_box_rests_on_sand_independent_of_mpm_substeps",
+    test_proxy_box_rests_on_sand_independent_of_mpm_substeps,
+    devices=basic_cuda_devices,
     check_output=False,
 )
 
