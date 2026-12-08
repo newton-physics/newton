@@ -31,6 +31,7 @@ from .usd_parser import (
     ActuatorParsed,
     ComponentKind,
     SchemaNames,
+    get_actuator_schemas,
     parse_actuator_prim,
     register_actuator_component,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "TransmissionBase",
     "TransmissionDirect",
     "TransmissionFixed",
+    "get_actuator_schemas",
     "parse_actuator_prim",
     "register_actuator_component",
 ]

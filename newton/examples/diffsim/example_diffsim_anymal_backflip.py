@@ -162,7 +162,6 @@ CHAN_OF_JOINT = np.array([GROUP_OF_JOINT[j] * 2 + (1 if j % 3 == 2 else 0) for j
 # around touchdown; past the last knot the final values are held)
 N_C, NSEG_C = 1600, 8
 LAND_SHORT_WINDOWS = (300, 0, 600)  # first-stage window per landing attempt (steps; 0 = none)
-C_SPS = N_C // NSEG_C
 LC_ITERS = 10
 LC_RADII = (0.6, 0.4, 0.25, 0.15, 0.08, 0.04, 0.02, 0.01)
 PROF_KNOTS_MS = [0, 20, 40, 60, 90, 120, 160, 200, 260, 320, 400, 500, 650, 850, 1150, 1600]
@@ -763,13 +762,14 @@ class Example:
         robot.joint_q[6] = 1.0  # identity quaternion (w)
         robot.joint_q[7:19] = STAND.tolist()
         scene = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        scene.replicate(robot, 1)
         scene.add_ground_plane(cfg=robot.default_shape_cfg)
+        robot_shape_start = scene.shape_count
+        scene.replicate(robot, 1)
         self.model = scene.finalize(requires_grad=True)
 
         # contact realism: stiffen/damp every shape material
-        ke0 = float(self.model.shape_material_ke.numpy()[0])
-        kd0 = float(self.model.shape_material_kd.numpy()[0])
+        ke0 = float(self.model.shape_material_ke.numpy()[robot_shape_start])
+        kd0 = float(self.model.shape_material_kd.numpy()[robot_shape_start])
         n_shapes = len(self.model.shape_material_ke.numpy())
         self.model.shape_material_ke.assign(np.full(n_shapes, ke0 * KE_SCALE, dtype=np.float32))
         self.model.shape_material_kd.assign(np.full(n_shapes, kd0 * np.sqrt(KE_SCALE) * KD_SCALE, dtype=np.float32))

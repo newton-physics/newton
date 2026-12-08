@@ -860,6 +860,13 @@ class TestTendonExamples(unittest.TestCase):
 
 add_example_test(
     TestTendonExamples,
+    name="tendon.example_tendon_arm",
+    devices=test_devices,
+    use_viewer=True,
+    test_options={"num-frames": 360},  # Reach the firm press after the light press at 4.5 s.
+)
+add_example_test(
+    TestTendonExamples,
     name="tendon.example_tendon_pulley",
     devices=test_devices,
     use_viewer=True,
@@ -2154,6 +2161,16 @@ add_example_test(
                 "dynamics-solver": "scc",
                 "use-kamino-contacts": True,
                 "ldl": True,
+            },
+        },
+        {
+            "test_suffix": "scc_moreau_newton_contacts",
+            "test_options": {
+                "requires": ("git", "pxr.Usd"),
+                "num-frames": 120,
+                "dynamics-solver": "scc",
+                "use-kamino-contacts": False,
+                "integrator": "moreau",
             },
         },
     ],

@@ -864,7 +864,7 @@ OpenGL Viewer
 Newton provides :class:`~newton.viewer.ViewerGL`, an OpenGL viewer with a docked
 inspection workspace (see :ref:`viewer-inspection`) for interactive real-time
 visualization and debugging of simulations.
-The viewer requires pyglet (version >= 2.1.6) and imgui_bundle (version >= 1.92.0) to be installed, and a graphics driver that supports OpenGL 3.3 or newer.
+The viewer requires pyglet (version >= 2.1.6) and imgui_bundle (version >= 1.93.101) to be installed, and a graphics driver that supports OpenGL 3.3 or newer.
 
 .. code-block:: python
 
@@ -1110,13 +1110,13 @@ and lets ``label_prefixes`` root each world's labels at its own environment:
     for labels in (prototype.body_label, prototype.joint_label, prototype.shape_label, prototype.articulation_label):
         labels[:] = [label.removeprefix(f"{envs[0]}/") for label in labels]
     builder = newton.ModelBuilder()
+    builder.add_ground_plane()
     builder.replicate(
         prototype,
         env_count,
         xforms=[wp.transform((spacing * i, 0.0, 0.0), wp.quat_identity()) for i in range(env_count)],
         label_prefixes=envs,
     )
-    builder.add_ground_plane()
     model = builder.finalize()
 
     viewer = newton.viewer.ViewerRTX(ovstage=stage)
