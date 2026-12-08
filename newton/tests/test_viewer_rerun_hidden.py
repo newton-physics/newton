@@ -381,7 +381,11 @@ class TestViewerRerunHidden(unittest.TestCase):
 
     @staticmethod
     def _is_visible(chunks, entity_path: str, component: str, time: float) -> bool:
-        """Return whether a latest-at query at ``time`` [s] finds ``component`` data that no clear hides."""
+        """Return whether a latest-at query at ``time`` [s] finds ``component`` data that no clear hides.
+
+        Read the raw chunks, because the dataframe queries of Rerun need
+        ``datafusion``, which Newton does not install.
+        """
         events = []  # (time [ns], row ID, is data instead of a clear)
         for chunk in chunks:
             if chunk.entity_path != entity_path or "time" not in chunk.timeline_names:
