@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from ...core.types import override
@@ -249,6 +250,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._set_module_options(module_options, module=solve_joint_mimics.module)
 
         self._init_kinematic_state()
+        self._body_damped_joint_count = self._count_body_damped_joints(model)
         self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
 
         # helper variables to track constraint resolution vars
@@ -307,6 +309,28 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
     def _non_graphable_model_flags(self) -> int:
         # The tendon refresh validates on the host and rebuilds the tendon reset state.
         return int(ModelFlags.TENDON_PROPERTIES) if self.model.tendon_count > 0 else 0
+
+    @staticmethod
+    def _count_body_damped_joints(model: Model) -> wp.array[int] | None:
+        """Number of joints that passive joint damping can act through on each body (at least one).
+
+        :func:`apply_joint_forces` damps every joint at once and scales each body's inverse mass by this
+        count, so the damping forces of all the joints on a body together cannot overshoot. The count
+        covers every REVOLUTE, PRISMATIC, BALL and D6 joint regardless of its damping value, so it only
+        depends on the joint topology.
+        """
+        if model.body_count == 0:
+            return None
+        counts = np.zeros(model.body_count, dtype=np.int32)
+        if model.joint_count:
+            damped = np.isin(
+                model.joint_type.numpy(),
+                (int(JointType.REVOLUTE), int(JointType.PRISMATIC), int(JointType.BALL), int(JointType.D6)),
+            )
+            parents = model.joint_parent.numpy()[damped]
+            np.add.at(counts, model.joint_child.numpy()[damped], 1)
+            np.add.at(counts, parents[parents >= 0], 1)
+        return wp.array(np.maximum(counts, 1), dtype=wp.int32, device=model.device)
 
     def _refresh_rigid_restitution_enabled(self) -> None:
         restitution = self.model.shape_material_restitution
@@ -661,7 +685,11 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         dim=model.joint_count,
                         inputs=[
                             state_in.body_q,
+                            state_in.body_qd,
                             model.body_com,
+                            self.body_inv_mass_effective,
+                            self.body_inv_inertia_effective,
+                            self._body_damped_joint_count,
                             model.joint_type,
                             model.joint_enabled,
                             model.joint_parent,
@@ -671,6 +699,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             model.joint_qd_start,
                             model.joint_dof_dim,
                             model.joint_axis,
+                            model.joint_damping,
                             control.joint_f,
                             dt,
                         ],

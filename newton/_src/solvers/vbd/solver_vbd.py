@@ -4003,7 +4003,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     dim=model.joint_count,
                     inputs=[
                         state_in.body_q,
+                        None,  # body_qd: VBD does not apply Model.joint_damping here
                         model.body_com,
+                        None,  # body_inv_mass
+                        None,  # body_inv_inertia
+                        None,  # body_damped_joint_count
                         model.joint_type,
                         model.joint_enabled,
                         model.joint_parent,
@@ -4013,6 +4017,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         model.joint_qd_start,
                         model.joint_dof_dim,
                         model.joint_axis,
+                        None,  # joint_damping
                         control.joint_f,
                         dt,
                     ],

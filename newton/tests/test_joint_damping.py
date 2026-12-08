@@ -233,6 +233,138 @@ def test_steel_ball_joint_damping_matches_featherstone(test: TestJointDamping, d
             np.testing.assert_allclose(damped_final, reference_final, rtol=0.02)
 
 
+def _xpbd(model):
+    return newton.solvers.SolverXPBD(model, angular_damping=0.0)
+
+
+def _featherstone(model):
+    return newton.solvers.SolverFeatherstone(model, angular_damping=0.0)
+
+
+def test_xpbd_ball_joint_damping_matches_featherstone(test: TestJointDamping, device):
+    """Decay XPBD ball-joint speed with joint damping, as SolverFeatherstone does."""
+    rotated = wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.3))
+    cases = (
+        ((1.0, 0.0, 0.0), None),
+        ((0.0, 1.0, 0.0), None),
+        ((0.0, 0.0, 1.0), None),
+        ((0.5, -0.25, 1.0), None),
+        ((0.5, -0.25, 1.0), rotated),
+    )
+    for initial_qd, parent_xform in cases:
+        with test.subTest(initial_qd=initial_qd, rotated=parent_xform is not None):
+            kwargs = {"initial_qd": initial_qd, "parent_xform": parent_xform}
+            undamped_initial, undamped_final = _simulate_ball_joint_damping(device, _xpbd, damping=0.0, **kwargs)
+            damped_initial, damped_final = _simulate_ball_joint_damping(device, _xpbd, damping=3.0, **kwargs)
+            _, reference_final = _simulate_ball_joint_damping(device, _featherstone, damping=3.0, **kwargs)
+
+            np.testing.assert_allclose(undamped_final, undamped_initial, atol=1.0e-5, rtol=1.0e-5)
+            test.assertLess(damped_final, damped_initial * 0.85)
+            np.testing.assert_allclose(damped_final, reference_final, rtol=0.02)
+
+
+def _simulate_d6_joint_damping(device, solver_fn, linear_axes, angular_axes, damping, initial_qd) -> np.ndarray:
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+    body = builder.add_link(
+        mass=1.0,
+        inertia=wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+        lock_inertia=True,
+    )
+
+    def dof(axis, k):
+        return newton.ModelBuilder.JointDofConfig(axis=axis, damping=damping[k], armature=0.0, friction=0.0)
+
+    joint = builder.add_joint_d6(
+        parent=-1,
+        child=body,
+        linear_axes=[dof(axis, k) for k, axis in enumerate(linear_axes)],
+        angular_axes=[dof(axis, len(linear_axes) + k) for k, axis in enumerate(angular_axes)],
+    )
+    builder.add_articulation([joint])
+    builder.joint_qd[0 : len(initial_qd)] = list(initial_qd)
+    model = builder.finalize(device=device)
+    solver = solver_fn(model)
+
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    for _ in range(8):
+        solver.step(state_0, state_1, control, None, 0.01)
+        state_0, state_1 = state_1, state_0
+
+    newton.eval_ik(model, state_0, state_0.joint_q, state_0.joint_qd)
+    return state_0.joint_qd.numpy()
+
+
+def test_xpbd_d6_joint_damping_matches_featherstone(test: TestJointDamping, device):
+    """Damp each XPBD D6 DOF (linear, one, two and three angular axes) by its own coefficient, as Featherstone does."""
+    X, Y, Z = newton.Axis.X, newton.Axis.Y, newton.Axis.Z
+    cases = {
+        "prismatic": ([X], [], (2.0,), (1.0,)),
+        "linear_and_hinge": ([X, Y], [Z], (2.0, 0.0, 3.0), (1.0, -0.5, 1.0)),
+        "two_angular": ([], [X, Y], (3.0, 1.0), (0.4, -0.3)),
+        "three_angular": ([], [X, Y, Z], (3.0, 1.0, 0.0), (0.4, -0.3, 0.2)),
+    }
+    for name, (linear_axes, angular_axes, damping, initial_qd) in cases.items():
+        with test.subTest(case=name):
+            # Coordinate rates of a multi-axis angular joint drift even without damping, so the undamped run is
+            # compared with Featherstone too rather than with the initial rates.
+            undamped_damping = (0.0,) * len(damping)
+            undamped = _simulate_d6_joint_damping(
+                device, _xpbd, linear_axes, angular_axes, undamped_damping, initial_qd
+            )
+            undamped_reference = _simulate_d6_joint_damping(
+                device, _featherstone, linear_axes, angular_axes, undamped_damping, initial_qd
+            )
+            damped = _simulate_d6_joint_damping(device, _xpbd, linear_axes, angular_axes, damping, initial_qd)
+            reference = _simulate_d6_joint_damping(
+                device, _featherstone, linear_axes, angular_axes, damping, initial_qd
+            )
+
+            np.testing.assert_allclose(undamped, undamped_reference, rtol=0.02, atol=1.0e-4)
+            np.testing.assert_allclose(damped, reference, rtol=0.02, atol=1.0e-4)
+            for k, d in enumerate(damping):
+                if d > 0.0:
+                    test.assertLess(abs(damped[k]), abs(undamped[k]) * 0.95)
+
+
+def test_xpbd_joint_damping_ignores_common_rotation(test: TestJointDamping, device):
+    """XPBD damps the child's velocity relative to its parent, so two bodies spinning together keep spinning."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+    inertia = wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    root = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+    child = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+    root_joint = builder.add_joint_free(child=root)
+    hinge = builder.add_joint_revolute(parent=root, child=child, axis=newton.Axis.Z, damping=3.0)
+    builder.add_articulation([root_joint, hinge])
+    builder.joint_qd[0:6] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    model = builder.finalize(device=device)
+    solver = _xpbd(model)
+
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    for _ in range(8):
+        solver.step(state_0, state_1, control, None, 0.01)
+        state_0, state_1 = state_1, state_0
+
+    body_w = state_0.body_qd.numpy()[:, 3:6]
+    np.testing.assert_allclose(body_w, [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], atol=1.0e-4)
+
+
+def test_xpbd_stiff_joint_damping_is_stable(test: TestJointDamping, device):
+    """Damping far beyond the explicit limit (d * dt / I = 100) stops XPBD joints without overshoot or NaN."""
+    _, ball_final = _simulate_ball_joint_damping(device, _xpbd, damping=1.0e4, initial_qd=(0.5, -0.25, 1.0))
+    test.assertTrue(np.isfinite(ball_final))
+    test.assertLess(ball_final, 1.0e-2)
+
+    qd = _simulate_d6_joint_damping(
+        device, _xpbd, [newton.Axis.X], [newton.Axis.X, newton.Axis.Y], (1.0e4, 1.0e4, 1.0e4), (1.0, 0.4, -0.3)
+    )
+    test.assertTrue(np.all(np.isfinite(qd)))
+    np.testing.assert_allclose(qd, 0.0, atol=1.0e-2)
+
+
 def test_add_joint_ball_sets_passive_damping(test: TestJointDamping, device):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
     body = builder.add_link(
@@ -253,6 +385,7 @@ solvers = {
     "semi_implicit": (lambda model: newton.solvers.SolverSemiImplicit(model, angular_damping=0.0), True),
     "kamino": (newton.solvers.SolverKamino, False),
     "steel": (newton.solvers.SolverSteel, False),
+    "xpbd": (lambda model: newton.solvers.SolverXPBD(model, angular_damping=0.0), True),
 }
 
 for device in devices:
@@ -283,6 +416,30 @@ for device in devices:
         TestJointDamping,
         "test_steel_ball_joint_damping_matches_featherstone",
         test_steel_ball_joint_damping_matches_featherstone,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_ball_joint_damping_matches_featherstone",
+        test_xpbd_ball_joint_damping_matches_featherstone,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_d6_joint_damping_matches_featherstone",
+        test_xpbd_d6_joint_damping_matches_featherstone,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_joint_damping_ignores_common_rotation",
+        test_xpbd_joint_damping_ignores_common_rotation,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_stiff_joint_damping_is_stable",
+        test_xpbd_stiff_joint_damping_is_stable,
         devices=[device],
     )
     add_function_test(
