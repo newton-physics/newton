@@ -2159,14 +2159,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 scaling articulation velocities that already exceed a limit. The free-body limits of
                 :meth:`register_custom_attributes` are independent of this option. Their rows exist
                 only when a free body has a finite positive limit at construction; such a solver
-                applies later edits of any free body's limits on the next step. On a solver
-                constructed without one, notifying ``BODY_PROPERTIES`` after adding such a limit
-                raises :class:`ValueError`; construct a new solver to enforce it.
+                applies later in-place edits of any free body's limits on the next step. An eager
+                step reads a replaced array; a captured graph keeps the array it was captured with,
+                so recapture after replacing it. On a solver constructed without one, notifying
+                ``BODY_PROPERTIES`` after adding such a limit raises :class:`ValueError`; construct
+                a new solver to enforce it.
             velocity_limit_activation_fraction: Create the velocity-limit rows of a DOF only
                 when ``|qd| >= velocity_limit_activation_fraction * limit``. ``0`` creates
                 them for every limited DOF each step; ``inf`` never creates them. The gate
                 samples the velocity before the solve, so a DOF that crosses the threshold
-                during a step is clamped one step later. Must be in ``[0, 1]`` or ``inf``.
+                during a step is clamped one step later. The free-body velocity limits use the same
+                gate per axis. Must be in ``[0, 1]`` or ``inf``.
             enable_joint_friction: Enforce :attr:`~newton.Model.joint_friction` [N or N·m] as dry
                 joint friction (MuJoCo ``frictionloss``). Each PRISMATIC, REVOLUTE, BALL or D6 DOF with
                 positive friction adds one row whose impulse is bounded by ``joint_friction * dt``
