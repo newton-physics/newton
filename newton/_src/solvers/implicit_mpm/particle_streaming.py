@@ -36,17 +36,18 @@ def _update_window_center(
     body_q: wp.array[wp.transform],
     body_indices: wp.array[int],
     world_origins: wp.array[wp.vec3],
-    surface_center: wp.vec2,
-    surface_size: wp.vec2,
+    surface_centers: wp.array[wp.vec2],
+    surface_sizes: wp.array[wp.vec2],
     pool_size: wp.vec2,
     tile_size: float,
     window_centers: wp.array[wp.vec2],
 ):
-    """Snap each anchor's XY position [m] to the tile grid and keep the whole pool on the surface."""
+    """Snap each anchor's XY position [m] to the tile grid and keep the whole pool on its world's surface."""
     i = wp.tid()
     p = wp.transform_get_translation(body_q[body_indices[i]])
     o = world_origins[i]
-    allowed_half = (surface_size - pool_size) * 0.5
+    surface_center = surface_centers[i]
+    allowed_half = (surface_sizes[i] - pool_size) * 0.5
     x = wp.floor((p[0] - o[0]) / tile_size + 0.5) * tile_size
     y = wp.floor((p[1] - o[1]) / tile_size + 0.5) * tile_size
     window_centers[i] = wp.vec2(
@@ -65,7 +66,7 @@ def _recycle_particles(
     initial_plastic_volume_ratio: wp.array[float],
     window_size: wp.vec2,
     pool_size: wp.vec2,
-    surface_mesh: wp.uint64,
+    surface_meshes: wp.array[wp.uint64],
     ray_z: float,
     ray_length: float,
     reset_positions: wp.array[wp.vec3],
@@ -103,7 +104,7 @@ def _recycle_particles(
     reset_position = reset_positions[i]
     reset_site = wp.abs(reset_position[0] - x) > 1.0e-5 or wp.abs(reset_position[1] - y) > 1.0e-5
     if reset_site or reset_requested[world] != 0:
-        hit, height = _surface_height(surface_mesh, x, y, ray_z, ray_length)
+        hit, height = _surface_height(surface_meshes[world], x, y, ray_z, ray_length)
         if not hit:
             wp.atomic_add(surface_miss_count, 0, 1)
             recycled[i] = 0
@@ -191,13 +192,84 @@ def _set_world_dynamic_mass(
         dynamic_mass[i] = density[world] * (8.0 * r * r * r)
 
 
+def surface_meshes_from_shapes(model: newton.Model, shape_ids: Sequence[int]) -> list[wp.Mesh]:
+    """Build the meshes on which a streaming pool places its particles from collision shapes of the model.
+
+    Shapes that belong to no world give one mesh shared by all worlds. Otherwise every world needs at least
+    one of the shapes, and each world gets the mesh of its own. A shape attached to a body is placed at the
+    body's pose in ``model.body_q``; the mesh does not follow the body afterwards.
+
+    Args:
+        model: Model owning the shapes.
+        shape_ids: Indices of the shapes that form the surface.
+
+    Returns:
+        One mesh, or one mesh per world, in world coordinates [m].
+    """
+    from .implicit_mpm_model import _create_body_collider_mesh  # noqa: PLC0415
+
+    shapes = np.unique(np.asarray(shape_ids, dtype=int))
+    if len(shapes) == 0 or shapes[0] < 0 or shapes[-1] >= model.shape_count:
+        raise ValueError("The streaming surface needs at least one valid shape index.")
+    worlds = model.shape_world.numpy()[shapes]
+    if model.world_count <= 1 or np.all(worlds < 0):
+        groups = [shapes]
+    elif np.any(worlds < 0):
+        raise ValueError("The streaming surface shapes must either all be global or all belong to a world.")
+    else:
+        groups = [shapes[worlds == world] for world in range(model.world_count)]
+        if any(len(group) == 0 for group in groups):
+            raise ValueError("Every world needs at least one streaming surface shape.")
+    bodies = model.shape_body.numpy()
+    body_q = model.body_q.numpy() if model.body_count else None
+    meshes = []
+    with wp.ScopedDevice(model.device):
+        for group in groups:
+            points, indices, offset = [], [], 0
+            for body in np.unique(bodies[group]):
+                mesh, _ = _create_body_collider_mesh(model, group[bodies[group] == body])
+                p = mesh.points.numpy()
+                if body >= 0:
+                    t, u, w = body_q[body, :3], body_q[body, 3:6], body_q[body, 6]
+                    p = p + 2.0 * w * np.cross(u, p) + 2.0 * np.cross(u, np.cross(u, p)) + t
+                points.append(p)
+                indices.append(mesh.indices.numpy() + offset)
+                offset += len(p)
+            meshes.append(
+                wp.Mesh(
+                    points=wp.array(np.concatenate(points), dtype=wp.vec3),
+                    indices=wp.array(np.concatenate(indices), dtype=int),
+                )
+            )
+    return meshes
+
+
+def _world_surfaces(surface_mesh, world_count: int, device):
+    """Return the surface meshes, the mesh ID of each world, and each world's bounds [m], shape ``(world_count, 2, 3)``."""
+    meshes = [surface_mesh] if isinstance(surface_mesh, wp.Mesh) else list(surface_mesh)
+    if len(meshes) not in (1, world_count):
+        raise ValueError("Provide one streaming surface mesh, or one per world.")
+    bounds = []
+    for mesh in meshes:
+        if mesh.points.device != device or mesh.points.shape[0] == 0:
+            raise ValueError("The streaming surface mesh must be nonempty and on the particle device.")
+        points = mesh.points.numpy()
+        if not np.isfinite(points).all():
+            raise ValueError("Streaming surface mesh vertices must be finite.")
+        bounds.append((points.min(axis=0), points.max(axis=0)))
+    if len(meshes) == 1:
+        meshes, bounds = meshes * world_count, bounds * world_count
+    ids = wp.array([mesh.id for mesh in meshes], dtype=wp.uint64, device=device)
+    return meshes, ids, np.asarray(bounds, dtype=np.float32)
+
+
 class ParticleStreaming:
     """Fixed pool of particles that follows one anchor body per world.
 
     The pool is a rectangle of the dynamic window plus a ring of width ``margin`` on each side.
     Every particle keeps a lattice site that wraps around the pool, so when the window center moves
     by one ``tile_size`` step, the strip left behind reappears at the leading edge in the default
-    material state, placed on ``surface_mesh``. Ring particles are kinematic: they carry zero mass and
+    material state, placed on ``surface_mesh``: one mesh for all worlds, or one mesh per world. Ring particles are kinematic: they carry zero mass and
     are returned to their sites by :meth:`post_step`. No particle is created or destroyed, and no
     history is kept for sand that leaves the pool.
 
@@ -222,7 +294,7 @@ class ParticleStreaming:
         size: Sequence[float],
         margin: float,
         tile_size: float,
-        surface_mesh: wp.Mesh,
+        surface_mesh: wp.Mesh | Sequence[wp.Mesh],
         world_origins,
         spawn_heights,
         model=None,
@@ -293,17 +365,15 @@ class ParticleStreaming:
         self.world_origins = wp.array(origins, dtype=wp.vec3, device=device)
         self.window_centers = wp.array(origins[:, :2], dtype=wp.vec2, device=device)
 
-        if surface_mesh.points.device != device or surface_mesh.points.shape[0] == 0:
-            raise ValueError("The streaming surface mesh must be nonempty and on the particle device.")
-        self.surface_mesh = surface_mesh
-        points = surface_mesh.points.numpy()
-        if not np.isfinite(points).all():
-            raise ValueError("Streaming surface mesh vertices must be finite.")
-        self.surface_bounds = np.stack((points.min(axis=0), points.max(axis=0)))
-        self._ray_z = float(self.surface_bounds[1, 2] + 1.0)
-        self._ray_length = float(self.surface_bounds[1, 2] - self.surface_bounds[0, 2] + 2.0)
-        if np.any(origins[:, :2] - 0.5 * np.asarray(self.pool_size) < self.surface_bounds[0, :2]) or np.any(
-            origins[:, :2] + 0.5 * np.asarray(self.pool_size) > self.surface_bounds[1, :2]
+        # The meshes are kept so that their IDs stay valid.
+        self.surface_meshes, self.surface_ids, bounds = _world_surfaces(surface_mesh, world_count, device)
+        self.surface_bounds = bounds
+        self._surface_centers = wp.array(0.5 * (bounds[:, 0, :2] + bounds[:, 1, :2]), dtype=wp.vec2, device=device)
+        self._surface_sizes = wp.array(bounds[:, 1, :2] - bounds[:, 0, :2], dtype=wp.vec2, device=device)
+        self._ray_z = float(bounds[:, 1, 2].max() + 1.0)
+        self._ray_length = float(bounds[:, 1, 2].max() - bounds[:, 0, 2].min() + 2.0)
+        if np.any(origins[:, :2] - 0.5 * np.asarray(self.pool_size) < bounds[:, 0, :2]) or np.any(
+            origins[:, :2] + 0.5 * np.asarray(self.pool_size) > bounds[:, 1, :2]
         ):
             raise ValueError("The surface mesh must contain every initial particle pool.")
 
@@ -333,7 +403,6 @@ class ParticleStreaming:
             state: State holding the anchor ``body_q`` and the particle kinematics to update.
         """
         model = self.model
-        bounds = self.surface_bounds
         wp.launch(
             _update_window_center,
             dim=model.world_count,
@@ -341,8 +410,8 @@ class ParticleStreaming:
                 state.body_q,
                 self.body_indices,
                 self.world_origins,
-                wp.vec2(*((bounds[0, :2] + bounds[1, :2]) / 2)),
-                wp.vec2(*(bounds[1, :2] - bounds[0, :2])),
+                self._surface_centers,
+                self._surface_sizes,
                 wp.vec2(*self.pool_size),
                 self.tile_size,
             ],
@@ -365,7 +434,7 @@ class ParticleStreaming:
                 self.initial_plastic_volume_ratio,
                 wp.vec2(*self.window_size),
                 wp.vec2(*self.pool_size),
-                self.surface_mesh.id,
+                self.surface_ids,
                 self._ray_z,
                 self._ray_length,
             ],
@@ -492,7 +561,9 @@ class CachedParticleStreaming:
 
     The ground is divided into square tiles of ``tile_size``. Each anchor loads the tiles of its pool
     footprint: the dynamic window plus a kinematic ring of width ``margin``. When a pool moves, the
-    tiles it leaves are saved to a per-world record store and their simulation slots are freed. Tiles
+    tiles it leaves are saved to a per-world record store and their simulation slots are freed.
+    A record keeps the particle's position and the properties named in ``properties``; the others
+    return in the default material state. Tiles
     it enters are restored from that store, or generated from a tile template settled once at
     construction if they were never visited. Spare simulation slots hold no sand until a tile needs them.
     A world that holds no particles has no pool.
@@ -518,7 +589,7 @@ class CachedParticleStreaming:
         margin: float,
         tile_size: float,
         depth: float,
-        surface_mesh: wp.Mesh,
+        surface_mesh: wp.Mesh | Sequence[wp.Mesh],
         world_origins,
         tile_template,
         tile_radius: float,
@@ -528,9 +599,10 @@ class CachedParticleStreaming:
         settle_speed: float,
         settle_dt: float,
         world_bounds=None,
+        properties: Sequence[str] | None = None,
         model=None,
     ):
-        from .particle_cache import GpuParticleStateCache  # noqa: PLC0415
+        from .particle_cache import CACHE_PROPERTIES, GpuParticleStateCache  # noqa: PLC0415
 
         self.solver = solver
         # In a coupled solver ``model`` is the parent model; the material history stays in the MPM entry's state.
@@ -591,14 +663,17 @@ class CachedParticleStreaming:
         self.terrain_query_miss_count = wp.zeros(1, dtype=int, device=device)
         self._arrived = wp.zeros(model.particle_count, dtype=int, device=device)
 
-        points = surface_mesh.points.numpy()
-        bounds = np.stack((points.min(axis=0), points.max(axis=0)))
-        self.background_mesh = SimpleNamespace(
-            mesh=surface_mesh,
-            bounds=bounds,
-            height_query_start_z=float(bounds[1, 2] + 1.0),
-            height_query_max_distance=float(bounds[1, 2] - bounds[0, 2] + 2.0),
-        )
+        # The meshes are kept so that their IDs stay valid.
+        self.surface_meshes, self.surface_ids, bounds = _world_surfaces(surface_mesh, world_count, device)
+        self.surface_bounds = bounds
+        self.ray_z = float(bounds[:, 1, 2].max() + 1.0)
+        self.ray_length = float(bounds[:, 1, 2].max() - bounds[:, 0, 2].min() + 2.0)
+        if properties is not None and set(properties) - set(CACHE_PROPERTIES):
+            raise ValueError(
+                f"Unknown cached particle properties {sorted(set(properties) - set(CACHE_PROPERTIES))}; "
+                f"choose from {sorted(CACHE_PROPERTIES)}."
+            )
+        self.cache_properties = None if properties is None else tuple(properties)
         self.terrain = SimpleNamespace(
             total_patch_size=self.pool_size,
             simulated_terrain_size=self.window_size,
@@ -613,10 +688,11 @@ class CachedParticleStreaming:
                 settle_dt=float(settle_dt),
             ),
         )
-        # Rectangle that holds each world's pool: the whole surface mesh, or one rectangle per world when the
-        # worlds have separate grounds (``world_bounds`` as ``(world_count, 4)``: x min, y min, x max, y max [m]).
+        # Rectangle that holds each world's pool: its surface mesh, or one rectangle per world when the worlds
+        # share a mesh but have separate grounds (``world_bounds`` as ``(world_count, 4)``: x min, y min, x max,
+        # y max [m]).
         if world_bounds is None:
-            limits = np.tile(np.concatenate((bounds[0, :2], bounds[1, :2])), (world_count, 1))
+            limits = np.concatenate((bounds[:, 0, :2], bounds[:, 1, :2]), axis=1)
         else:
             limits = np.asarray(world_bounds, dtype=np.float32)
             if limits.shape != (world_count, 4) or np.any(limits[:, 2:] - limits[:, :2] < np.asarray(self.pool_size)):

@@ -88,6 +88,17 @@ particle slots beyond one pool, since saved and restored tiles differ in
 their particle counts. Several anchors per world share the slots and the
 store. Capacity overruns are reported by the pool's ``check_status()``.
 
+The ``properties`` entry of ``cache`` names the particle properties a saved tile
+keeps besides the positions, for example ``["particle_qd", "particle_stress"]``.
+A property that is left out takes no memory in the store, and returning sand
+gets its default material state for that property. By default all are kept.
+
+The surface on which a pool places new sand is either ``surface_mesh``, one
+mesh or one per world, or ``surface_shapes``, the collision shapes that form
+it. Shapes that belong to worlds give each world its own surface, such as a
+test bed per robot. A tile template with positive heights rests on the
+surface; one with negative heights fills the layer below it.
+
 In a coupled solver, pass the parent model as ``model`` and the MPM entry's
 state as ``state``, and call the pool's ``update`` with the parent state that
 holds the anchor poses.

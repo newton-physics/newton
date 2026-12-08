@@ -83,6 +83,54 @@ def copy_particle(source: ParticleState, i: int, target: ParticleState, j: int):
     target.flags[j] = source.flags[i]
 
 
+@wp.func
+def save_particle(source: ParticleState, i: int, saved: ParticleState, j: int):
+    """Store a particle in a record. The arrays of properties that are not cached are empty."""
+    saved.q[j] = source.q[i]
+    saved.mass[j] = source.mass[i]
+    saved.radius[j] = source.radius[i]
+    saved.flags[j] = source.flags[i]
+    if saved.qd.shape[0] > 0:
+        saved.qd[j] = source.qd[i]
+    if saved.grad.shape[0] > 0:
+        saved.grad[j] = source.grad[i]
+    if saved.elastic.shape[0] > 0:
+        saved.elastic[j] = source.elastic[i]
+    if saved.plastic.shape[0] > 0:
+        saved.plastic[j] = source.plastic[i]
+    if saved.stress.shape[0] > 0:
+        saved.stress[j] = source.stress[i]
+    if saved.transform.shape[0] > 0:
+        saved.transform[j] = source.transform[i]
+
+
+@wp.func
+def restore_particle(saved: ParticleState, j: int, target: ParticleState, i: int, initial_plastic: float):
+    """Load a particle from a record. Properties that are not cached get the default material state."""
+    target.q[i] = saved.q[j]
+    target.mass[i] = saved.mass[j]
+    target.radius[i] = saved.radius[j]
+    target.flags[i] = saved.flags[j]
+    target.qd[i] = wp.vec3(0.0)
+    target.grad[i] = wp.mat33(0.0)
+    target.elastic[i] = wp.identity(n=3, dtype=float)
+    target.plastic[i] = initial_plastic
+    target.stress[i] = wp.mat33(0.0)
+    target.transform[i] = wp.identity(n=3, dtype=float)
+    if saved.qd.shape[0] > 0:
+        target.qd[i] = saved.qd[j]
+    if saved.grad.shape[0] > 0:
+        target.grad[i] = saved.grad[j]
+    if saved.elastic.shape[0] > 0:
+        target.elastic[i] = saved.elastic[j]
+    if saved.plastic.shape[0] > 0:
+        target.plastic[i] = saved.plastic[j]
+    if saved.stress.shape[0] > 0:
+        target.stress[i] = saved.stress[j]
+    if saved.transform.shape[0] > 0:
+        target.transform[i] = saved.transform[j]
+
+
 @wp.kernel(enable_backward=False)
 def plan_transitions(
     live: ParticleState,
@@ -321,12 +369,12 @@ def compute_tile_begins(
     body_counts: wp.array[int],
     tile_size: wp.float64,
     shape: wp.vec2i,
-    lower: wp.vec2i,
-    upper: wp.vec2i,
+    lower: wp.array[wp.vec2i],
+    upper: wp.array[wp.vec2i],
     centers: wp.array2d[wp.vec2],
     begins: wp.array2d[wp.vec2i],
 ):
-    """Snap each tracked body's patch to the tile grid and keep it inside the background terrain.
+    """Snap each tracked body's patch to the tile grid and keep it on its world's surface.
 
     The arithmetic mirrors the host cache exactly (float32 quotient, float64 offset and product) so that patch centers
     and the layer of boundary particles are bit-identical.
@@ -339,8 +387,8 @@ def compute_tile_begins(
         c = centers[w, r]
         qx = wp.float64(c[0] / tile_f32) - half_x
         qy = wp.float64(c[1] / tile_f32) - half_y
-        bx = wp.clamp(int(wp.rint(qx)), lower[0], upper[0])
-        by = wp.clamp(int(wp.rint(qy)), lower[1], upper[1])
+        bx = wp.clamp(int(wp.rint(qx)), lower[w][0], upper[w][0])
+        by = wp.clamp(int(wp.rint(qy)), lower[w][1], upper[w][1])
         begins[w, r] = wp.vec2i(bx, by)
         cx = float((wp.float64(bx) + half_x) * tile_size)
         cy = float((wp.float64(by) + half_y) * tile_size)
@@ -432,9 +480,9 @@ def save_outgoing(
         wp.atomic_or(errors, w, ERROR_RECORDS)
         return
     if layers[slot] == 2:
-        copy_particle(frozen, slot, saved, record)
+        save_particle(frozen, slot, saved, record)
     else:
-        copy_particle(live, slot, saved, record)
+        save_particle(live, slot, saved, record)
     entry, _inserted = find_or_insert(keys, visited_count, w, pack_tile(tile[0], tile[1]))
     if entry < 0 or visited_count[w] > max_visited:
         wp.atomic_or(errors, w, ERROR_TILES)
@@ -453,6 +501,7 @@ def restore_entering_tiles(
     prev_begins: wp.array2d[wp.vec2i],
     shape: wp.vec2i,
     saved: ParticleState,
+    initial_plastic: wp.array[float],
     live: ParticleState,
     frozen: ParticleState,
     keys: wp.array2d[int],
@@ -517,7 +566,7 @@ def restore_entering_tiles(
             wp.atomic_or(errors, w, ERROR_SLOTS)
             break
         following = record_next[record]
-        copy_particle(saved, record, live, slot)
+        restore_particle(saved, record, live, slot, initial_plastic[slot])
         finish_loading(live, frozen, slot, centers, w, size, layers, dynamic, anchors, inv_mass)
         top = wp.atomic_add(record_free_count, w, 1)
         record_free[w * record_capacity + top] = record
@@ -538,7 +587,7 @@ def generate_fresh_tiles(
     template_plastic: wp.array[float],
     template_count: int,
     tile_size: float,
-    mesh: wp.uint64,
+    meshes: wp.array[wp.uint64],
     ray_z: float,
     ray_length: float,
     masses: wp.array[float],
@@ -559,7 +608,7 @@ def generate_fresh_tiles(
     slot_table: wp.array[int],
     errors: wp.array[int],
 ):
-    """Generate the undeformed template particles of each never-visited tile from the background mesh."""
+    """Generate the undeformed template particles of each never-visited tile on its world's surface mesh."""
     k = wp.tid()
     f = k // template_count
     if f >= flags[FLAG_FRESH]:
@@ -581,7 +630,7 @@ def generate_fresh_tiles(
     p = wp.vec3(wp.where(dx < 0.0, tile_size - p[0], p[0]), wp.where(dy < 0.0, tile_size - p[1], p[1]), p[2])
     x = float(tile[0]) * tile_size + p[0]
     y = float(tile[1]) * tile_size + p[1]
-    hit, height = surface_height(mesh, x, y, ray_z, ray_length)
+    hit, height = surface_height(meshes[w], x, y, ray_z, ray_length)
     if not hit:
         wp.atomic_add(missed, 0, 1)
     live.q[i] = wp.vec3(x, y, height + p[2])

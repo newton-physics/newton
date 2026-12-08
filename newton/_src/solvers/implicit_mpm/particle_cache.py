@@ -52,11 +52,32 @@ PARTICLE_FIELDS = {
 }
 
 
-def allocate_particle_state(count: int, device: wp.Device) -> ParticleState:
-    """Allocate the particle fields needed to resume the material solve."""
+CACHE_PROPERTIES = {
+    "particle_qd": "qd",
+    "particle_qd_grad": "grad",
+    "particle_elastic_strain": "elastic",
+    "particle_Jp": "plastic",
+    "particle_stress": "stress",
+    "particle_transform": "transform",
+}
+"""Particle properties a record may keep, by their state attribute name, and the record field that holds them."""
+
+
+def allocate_particle_state(count: int, device: wp.Device, properties=None) -> ParticleState:
+    """Allocate the particle fields needed to resume the material solve.
+
+    Args:
+        count: Number of particles.
+        device: Device of the arrays.
+        properties: Names from :data:`CACHE_PROPERTIES` to allocate; the others stay empty. None allocates all.
+            Position, mass, radius and flags are always allocated.
+    """
+    skipped = (
+        set() if properties is None else {CACHE_PROPERTIES[name] for name in set(CACHE_PROPERTIES) - set(properties)}
+    )
     data = ParticleState()
     for name, dtype in PARTICLE_FIELDS.items():
-        setattr(data, name, wp.empty(count, dtype=dtype, device=device))
+        setattr(data, name, wp.empty(0 if name in skipped else count, dtype=dtype, device=device))
     return data
 
 
@@ -112,8 +133,10 @@ def settle_template(positions, size, depth, material, mass, radius, plastic, vox
         builder.add_shape_box(
             -1, xform=wp.transform((0.5 * size, y, hz), wp.quat_identity()), hx=size, hy=t, hz=hz, cfg=wall
         )
+    # The layer hangs below the surface when the template lies below it, and rests on the surface otherwise.
+    base = -depth if positions[:, 2].mean() < 0.0 else 0.0
     points = positions.copy()
-    points[:, 2] = np.clip(points[:, 2] + depth, 0.0, depth)
+    points[:, 2] = np.clip(points[:, 2] - base, 0.0, depth)
     n = len(points)
     builder.add_particles(pos=points.tolist(), vel=[(0.0, 0.0, 0.0)] * n, mass=[mass] * n, radius=[radius] * n)
     model = builder.finalize(device=device)
@@ -145,7 +168,7 @@ def settle_template(positions, size, depth, material, mass, radius, plastic, vox
     q = state.particle_q.numpy()
     if float(np.ptp(q[:, 2])) < 0.25 * depth:
         raise RuntimeError("MPM template collapsed against the floor instead of supporting its material depth")
-    q[:, 2] -= depth
+    q[:, 2] += base
     return {
         "q": q,
         "elastic": state.mpm.particle_elastic_strain.numpy(),
@@ -291,8 +314,9 @@ class GpuParticleStateCache:
         self.device = patch.model.device
         # Keep reserve slots outside the terrain, including the sparse grid's
         # boundary cells. Inactive flags alone do not exclude quadrature points.
+        bounds = patch.surface_bounds  # (world_count, 2, 3)
         self.inactive_position = wp.vec3(
-            *(patch.background_mesh.bounds[0] - max(patch.terrain.total_patch_size) - patch.terrain.particle_depth)
+            *(bounds[:, 0].min(axis=0) - max(patch.terrain.total_patch_size) - patch.terrain.particle_depth)
         )
         self.worlds = patch.particle_world.numpy()
         self.world_count = patch.model.world_count
@@ -314,14 +338,16 @@ class GpuParticleStateCache:
         self.table_capacity = 1 << max(4, (2 * self.max_visited - 1).bit_length())
 
         self.tile_shape = np.rint(np.asarray(patch.terrain.total_patch_size) / self.cfg.tile_size).astype(int)
-        bounds = patch.background_mesh.bounds
-        self.tile_lower = np.ceil(bounds[0, :2] / self.cfg.tile_size).astype(int)
-        self.tile_upper = np.floor(bounds[1, :2] / self.cfg.tile_size).astype(int) - self.tile_shape
-        if np.any(self.tile_upper < self.tile_lower):
-            raise ValueError("Background terrain must contain at least one full tile-aligned particle patch")
-        extent = np.max(np.abs(bounds[:, :2])) / self.cfg.tile_size + np.max(self.tile_shape) + 2
+        # Tile range each world's pool may occupy, shape (world_count, 2).
+        tile_lower = np.ceil(bounds[:, 0, :2] / self.cfg.tile_size).astype(int)
+        tile_upper = np.floor(bounds[:, 1, :2] / self.cfg.tile_size).astype(int) - self.tile_shape
+        if np.any(tile_upper < tile_lower):
+            raise ValueError("Each surface must contain at least one full tile-aligned particle pool")
+        extent = np.max(np.abs(bounds[:, :, :2])) / self.cfg.tile_size + np.max(self.tile_shape) + 2
         if extent >= int(TILE_OFFSET):
-            raise ValueError("Background terrain is too large for the packed tile keys of the GPU particle cache")
+            raise ValueError("The surface is too large for the packed tile keys of the GPU particle cache")
+        self.tile_lower = wp.array(tile_lower, dtype=wp.vec2i, device=self.device)
+        self.tile_upper = wp.array(tile_upper, dtype=wp.vec2i, device=self.device)
 
         count = patch.model.particle_count
         regions = patch.bodies.shape[1]
@@ -329,7 +355,7 @@ class GpuParticleStateCache:
         # particle state
         # Only worlds that hold particles save records, so the record store ends at the last such world.
         record_count = self.record_capacity * (int(self.worlds.max()) + 1 if len(self.worlds) else 0)
-        self.saved = allocate_particle_state(record_count, self.device)
+        self.saved = allocate_particle_state(record_count, self.device, patch.cache_properties)
         self.frozen = allocate_particle_state(count, self.device)
         self.layers = wp.zeros(count, dtype=int, device=self.device)
         self.next_layers = wp.empty_like(self.layers)
@@ -407,8 +433,8 @@ class GpuParticleStateCache:
                 self.body_counts,
                 tile64,
                 shape,
-                wp.vec2i(*(int(v) for v in self.tile_lower)),
-                wp.vec2i(*(int(v) for v in self.tile_upper)),
+                self.tile_lower,
+                self.tile_upper,
                 patch.patch_centers,
                 self.tile_begins,
             ],
@@ -518,6 +544,7 @@ class GpuParticleStateCache:
                 self.prev_begins,
                 shape,
                 self.saved,
+                patch.initial_particle_plastic_volume_ratio,
                 self.live,
                 self.frozen,
                 self.table_keys,
@@ -548,7 +575,6 @@ class GpuParticleStateCache:
             ],
             device=self.device,
         )
-        mesh = patch.background_mesh
         wp.launch(
             generate_fresh_tiles,
             dim=self.fresh_capacity * self.template_count,
@@ -562,9 +588,9 @@ class GpuParticleStateCache:
                 self.templates.plastic,
                 self.template_count,
                 tile,
-                mesh.mesh.id,
-                mesh.height_query_start_z,
-                mesh.height_query_max_distance,
+                patch.surface_ids,
+                patch.ray_z,
+                patch.ray_length,
                 patch.particle_dynamic_mass,
                 self.radius,
                 self.live,
