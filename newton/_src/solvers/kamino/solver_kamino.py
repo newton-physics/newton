@@ -185,11 +185,10 @@ class SolverKamino(SolverBase, CouplingInterface):
     reaches the target pose within the step. Bodies welded to a kinematic body move
     rigidly with it.
 
-    PADMM and SCC expose ``BODY_PARENT_F`` on request: the sum of incoming joint
-    actuation, constraint, friction, and limit wrenches, in world coordinates about
-    each follower's center of mass at the dynamics evaluation. Free joints contribute
-    zero. LOX does not yet provide this observable, including reactions of welded
-    bodies eliminated from its solve.
+    PADMM and SCC expose ``BODY_PARENT_F`` on request: the sum of all incoming joints'
+    actuation, constraint, friction, and limit wrenches on each body, in world coordinates
+    about the body's center of mass. LOX does not support this observable yet. See
+    :ref:`solver_observables` for the evaluation pose and the interpretation in closed loops.
 
     Example
     -------

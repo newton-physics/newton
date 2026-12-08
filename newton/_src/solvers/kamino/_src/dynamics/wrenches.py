@@ -10,7 +10,7 @@ from __future__ import annotations
 import warp as wp
 
 from ..core.data import DataKamino
-from ..core.joints import DofActuationPath, JointDoFType, clamp_joint_effort_wp
+from ..core.joints import DofActuationPath, clamp_joint_effort_wp
 from ..core.model import ModelKamino
 from ..core.types import mat63f, vec6f
 from ..geometry.contacts import ContactsKamino
@@ -24,6 +24,7 @@ from ..kinematics.limits import LimitsKamino
 __all__ = [
     "compute_constraint_body_wrenches",
     "compute_joint_dof_body_wrenches",
+    "compute_joint_parent_wrenches",
 ]
 
 
@@ -40,98 +41,142 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
 @wp.kernel
-def _accumulate_joint_parent_wrenches(
-    joint_world: wp.array[wp.int32],
-    joint_base: wp.array[wp.int32],
-    joint_follower: wp.array[wp.int32],
-    joint_type: wp.array[wp.int32],
-    bodies_offset: wp.array[wp.int32],
-    world_rows_offset: wp.array[wp.int32],
-    joint_rows_offset: wp.array[wp.int32],
-    joint_total_rows_offset: wp.array[wp.int32],
-    dynamic_count: wp.array[wp.int32],
-    kinematic_count: wp.array[wp.int32],
-    friction_count: wp.array[wp.int32],
-    sparse_offsets: wp.array[wp.int32],
-    jacobian: wp.array2d[wp.float32],
-    values: wp.array[wp.float32],
-    impulse_offsets: wp.array[wp.int32],
-    inv_dt: wp.array[wp.float32],
-    actuation_paths: wp.array[wp.int32],
-    effort_limits: wp.array[wp.float32],
+def _compute_joint_parent_wrenches(
+    # Inputs:
+    model_info_bodies_offset: wp.array[wp.int32],
+    model_info_group_offset: wp.array[wp.int32],
+    model_time_inv_dt: wp.array[wp.float32],
+    model_joints_wid: wp.array[wp.int32],
+    model_joints_bid_B: wp.array[wp.int32],
+    model_joints_bid_F: wp.array[wp.int32],
+    model_joints_group_offset: wp.array[wp.int32],
+    model_joints_group_offset_total: wp.array[wp.int32],
+    model_joints_num_dynamic_cts: wp.array[wp.int32],
+    model_joints_num_kinematic_cts: wp.array[wp.int32],
+    model_joints_num_friction_cts: wp.array[wp.int32],
+    model_joints_dof_act_paths: wp.array[wp.int32],
+    model_joints_tau_j_max: wp.array[wp.float32],
+    jacobian_joint_nzb_offsets: wp.array[wp.int32],
+    jacobian_data_storage: wp.array2d[wp.float32],
+    lambdas_offsets: wp.array[wp.int32],
+    group_data: wp.array[wp.float32],
     group: wp.int32,
+    # Outputs:
     body_parent_f: wp.array[wp.spatial_vectorf],
 ):
-    """Accumulate follower blocks: groups 0-3 are dynamics, kinematics, friction, effort; -1 is actuation."""
-    joint = wp.tid()
-    if joint_type[joint] == JointDoFType.FREE:
-        return
-    world = joint_world[joint]
-    follower = joint_follower[joint]
-    start = joint_rows_offset[joint]
-    count = joint_rows_offset[joint + 1] - start
-    row = joint_total_rows_offset[joint] - world_rows_offset[world]
-    stride = 6 * (bodies_offset[world + 1] - bodies_offset[world])
-    first = row * stride + 6 * (follower - bodies_offset[world])
-    matrix = world
-    if sparse_offsets:
-        preceding = int(0)
+    """
+    Accumulates the follower-body wrench of one group of joint rows into the parent wrenches.
+
+    ``group`` selects the rows: 0-3 are the dynamic, kinematic, friction, and effort constraints,
+    whose impulses are read from ``group_data`` at ``lambdas_offsets``; -1 is the explicit actuation,
+    whose generalized forces are read from ``group_data`` directly (``lambdas_offsets`` is null).
+    The ``*_group_offset*`` arrays are the offsets of the selected group. A null
+    ``jacobian_joint_nzb_offsets`` selects dense Jacobian storage.
+    """
+    # Retrieve the thread index as the joint index
+    jid = wp.tid()
+
+    # Retrieve the world index and the follower body index of the joint
+    wid = model_joints_wid[jid]
+    bid_F_j = model_joints_bid_F[jid]
+
+    # Retrieve the element index offset of the bodies of the world
+    bio = model_info_bodies_offset[wid]
+
+    # Retrieve the size and index offset of the joint rows, and their first row within the world
+    start_j = model_joints_group_offset[jid]
+    num_j = model_joints_group_offset[jid + 1] - start_j
+    row_j = model_joints_group_offset_total[jid] - model_info_group_offset[wid]
+
+    # Dense: index the follower columns of the first joint row in the matrix of the world
+    stride = 6 * (model_info_bodies_offset[wid + 1] - bio)
+    mio_j = stride * row_j + 6 * (bid_F_j - bio)
+    storage = wid
+
+    # Sparse: index the first follower block of the group. Per-joint blocks are stored by group as
+    # dynamic, kinematic, friction, effort, each with its follower blocks before its base blocks.
+    if jacobian_joint_nzb_offsets:
+        num_preceding = int(0)
         if group > 0:
-            preceding += dynamic_count[joint]
+            num_preceding += model_joints_num_dynamic_cts[jid]
         if group > 1:
-            preceding += kinematic_count[joint]
+            num_preceding += model_joints_num_kinematic_cts[jid]
         if group > 2:
-            preceding += friction_count[joint]
-        first = 6 * (sparse_offsets[joint] + preceding * (1 + int(joint_base[joint] >= 0)))
+            num_preceding += model_joints_num_friction_cts[jid]
+        num_adjacent_bodies = 1 + int(model_joints_bid_B[jid] >= 0)
+        mio_j = 6 * (jacobian_joint_nzb_offsets[jid] + num_preceding * num_adjacent_bodies)
         stride = 6
-        matrix = 0
-    value_start = start
+        storage = 0
+
+    # Constraint impulses are scaled by the inverse time-step to forces
+    vio_j = start_j
     scale = wp.float32(1.0)
-    if impulse_offsets:
-        value_start = impulse_offsets[world] + row
-        scale = inv_dt[world]
-    wrench = wp.spatial_vectorf(0.0)
-    for local in range(count):
-        value = values[value_start + local] * scale
+    if lambdas_offsets:
+        vio_j = lambdas_offsets[wid] + row_j
+        scale = model_time_inv_dt[wid]
+
+    # Compute and store the joint wrench for the follower body
+    w_F_j = wp.spatial_vectorf(0.0)
+    for j in range(num_j):
+        value_j = scale * group_data[vio_j + j]
         if group < 0:
-            if actuation_paths[start + local] != DofActuationPath.BODY_WRENCHES:
+            if model_joints_dof_act_paths[start_j + j] != DofActuationPath.BODY_WRENCHES:
                 continue
-            value = clamp_joint_effort_wp(value, effort_limits[start + local])
-        for axis in range(6):
-            wrench[axis] += jacobian[matrix, first + local * stride + axis] * value
-    wp.atomic_add(body_parent_f, follower, wrench)
+            value_j = clamp_joint_effort_wp(value_j, model_joints_tau_j_max[start_j + j])
+        for i in range(6):
+            w_F_j[i] += jacobian_data_storage[storage, mio_j + stride * j + i] * value_j
+    wp.atomic_add(body_parent_f, bid_F_j, w_F_j)
 
 
 @wp.kernel
-def _accumulate_limit_parent_wrenches(
-    active_limits: wp.array[wp.int32],
-    limit_world: wp.array[wp.int32],
-    limit_local: wp.array[wp.int32],
-    limit_bodies: wp.array[wp.vec2i],
-    limit_reaction: wp.array[wp.float32],
-    bodies_offset: wp.array[wp.int32],
-    limit_rows_offset: wp.array[wp.int32],
-    sparse_offsets: wp.array[wp.int32],
-    jacobian: wp.array2d[wp.float32],
+def _compute_limit_parent_wrenches(
+    # Inputs:
+    model_info_bodies_offset: wp.array[wp.int32],
+    data_info_limit_cts_group_offset: wp.array[wp.int32],
+    limits_model_num: wp.array[wp.int32],
+    limits_wid: wp.array[wp.int32],
+    limits_lid: wp.array[wp.int32],
+    limits_bids: wp.array[wp.vec2i],
+    limits_reaction: wp.array[wp.float32],
+    jacobian_cts_limit_nzb_offsets: wp.array[wp.int32],
+    jacobian_cts_data_storage: wp.array2d[wp.float32],
+    # Outputs:
     body_parent_f: wp.array[wp.spatial_vectorf],
 ):
-    """Accumulate active joint limits at the follower body's dynamics-evaluation center of mass."""
-    limit = wp.tid()
-    if limit >= active_limits[0]:
+    """
+    Accumulates the follower-body wrenches of the active joint limits into the parent wrenches.
+
+    A null ``jacobian_cts_limit_nzb_offsets`` selects dense Jacobian storage.
+    """
+    # Retrieve the thread index
+    tid = wp.tid()
+
+    # Skip if tid is greater than the number of active limits in the model
+    if tid >= limits_model_num[0]:
         return
-    world = limit_world[limit]
-    follower = limit_bodies[limit][1]
-    stride = 6 * (bodies_offset[world + 1] - bodies_offset[world])
-    first = (limit_rows_offset[world] + limit_local[limit]) * stride
-    first += 6 * (follower - bodies_offset[world])
-    matrix = world
-    if sparse_offsets:
-        first = 6 * sparse_offsets[limit]
-        matrix = 0
-    wrench = wp.spatial_vectorf(0.0)
-    for axis in range(6):
-        wrench[axis] = jacobian[matrix, first + axis] * limit_reaction[limit]
-    wp.atomic_add(body_parent_f, follower, wrench)
+
+    # Retrieve the world index and the follower body index of the limit
+    wid = limits_wid[tid]
+    bid_F = limits_bids[tid][1]
+
+    # Retrieve the element index offset of the bodies of the world
+    bio = model_info_bodies_offset[wid]
+
+    # Dense: index the follower columns of the limit row in the matrix of the world
+    nbd = 6 * (model_info_bodies_offset[wid + 1] - bio)
+    mio_l = nbd * (data_info_limit_cts_group_offset[wid] + limits_lid[tid]) + 6 * (bid_F - bio)
+    storage = wid
+
+    # Sparse: the follower block of the limit is stored first
+    if jacobian_cts_limit_nzb_offsets:
+        mio_l = 6 * jacobian_cts_limit_nzb_offsets[tid]
+        storage = 0
+
+    # Compute and store the limit wrench for the follower body
+    w_l_F = wp.spatial_vectorf(0.0)
+    for i in range(6):
+        w_l_F[i] = jacobian_cts_data_storage[storage, mio_l + i] * limits_reaction[tid]
+    wp.atomic_add(body_parent_f, bid_F, w_l_F)
 
 
 @wp.kernel
@@ -1108,3 +1153,120 @@ def compute_constraint_body_wrenches(
         )
     else:
         raise ValueError(f"Expected `DenseSystemJacobians` or `SparseSystemJacobians` but got {type(jacobians)}.")
+
+
+def compute_joint_parent_wrenches(
+    model: ModelKamino,
+    data: DataKamino,
+    jacobians: DenseSystemJacobians | SparseSystemJacobians,
+    lambdas_offsets: wp.array[wp.int32],
+    lambdas_data: wp.array[wp.float32],
+    body_parent_f: wp.array[wp.spatial_vectorf],
+    limits: LimitsKamino | None = None,
+    reset_to_zero: bool = True,
+) -> None:
+    """
+    Launches the kernels to compute the wrench applied on each body by its incoming joints.
+
+    Each joint contributes its explicit actuation, dynamic, kinematic, friction, effort, and active limit
+    wrenches on its follower body. Wrenches are expressed in world coordinates about the follower's center
+    of mass.
+
+    Args:
+        model: The model containing the joint and body layout.
+        data: The data containing the joint actuation forces.
+        jacobians: The system Jacobians of the dynamics solve.
+        lambdas_offsets: The per-world offsets of the constraint impulses.
+        lambdas_data: The constraint impulses of the dynamics solve.
+        body_parent_f: The output parent wrenches, with shape ``(sum_of_num_bodies,)`` [N, N·m].
+        limits: The joint limits, with reactions unpacked from the dynamics solve.
+        reset_to_zero: Whether to clear ``body_parent_f`` before accumulating into it.
+    """
+    # Retrieve the Jacobian data. Dense matrices are stored per world, while
+    # sparse blocks are viewed as a single row and indexed by their block offsets
+    if isinstance(jacobians, DenseSystemJacobians):
+        J_cts_data = jacobians.data.J_cts_data
+        J_dofs_data = jacobians.data.J_dofs_data
+        J_cts_joint_nzb_offsets = None
+        J_dofs_joint_nzb_offsets = None
+        J_cts_limit_nzb_offsets = None
+    elif isinstance(jacobians, SparseSystemJacobians):
+        J_cts_data = jacobians._J_cts.bsm.nzb_values.view(dtype=wp.float32).reshape((1, -1))
+        J_dofs_data = jacobians._J_dofs.bsm.nzb_values.view(dtype=wp.float32).reshape((1, -1))
+        J_cts_joint_nzb_offsets = jacobians._J_cts_joint_nzb_offsets
+        J_dofs_joint_nzb_offsets = jacobians._J_dofs_joint_nzb_offsets
+        J_cts_limit_nzb_offsets = jacobians._J_cts_limit_nzb_offsets
+    else:
+        raise ValueError(f"Expected `DenseSystemJacobians` or `SparseSystemJacobians` but got {type(jacobians)}.")
+
+    # Optionally clear the previous parent wrenches, because the kernels computing them
+    # use an atomic add to accumulate contributions from each joint and limit, and
+    # thus assume the target array is zeroed out before each call
+    if reset_to_zero:
+        body_parent_f.zero_()
+
+    if model.size.sum_of_num_joints == 0:
+        return
+
+    # Proceed by row group, as (group, number of rows, per-joint offsets, per-joint offsets among all rows).
+    # The group index selects the constraint group in the kernel, where -1 is the explicit actuation
+    joints = model.joints
+    size = model.size
+    groups = (
+        (0, size.sum_of_num_dynamic_joint_cts, joints.dynamic_cts_offset, joints.dynamic_cts_offset_total_cts),
+        (1, size.sum_of_num_kinematic_joint_cts, joints.kinematic_cts_offset, joints.kinematic_cts_offset_total_cts),
+        (2, size.sum_of_num_friction_joint_cts, joints.friction_cts_offset, joints.friction_cts_offset_total_cts),
+        (3, size.sum_of_num_effort_joint_cts, joints.effort_cts_offset, joints.effort_cts_offset_total_cts),
+        (-1, size.sum_of_num_joint_dofs, joints.dofs_offset, joints.dofs_offset),
+    )
+    for group, num_rows, group_offset, group_offset_total in groups:
+        if num_rows == 0:
+            continue
+        is_actuation = group < 0
+        wp.launch(
+            _compute_joint_parent_wrenches,
+            dim=size.sum_of_num_joints,
+            inputs=[
+                # Inputs:
+                model.info.bodies_offset,
+                model.info.joint_dofs_offset if is_actuation else model.info.total_cts_offset,
+                model.time.inv_dt,
+                joints.wid,
+                joints.bid_B,
+                joints.bid_F,
+                group_offset,
+                group_offset_total,
+                joints.num_dynamic_cts,
+                joints.num_kinematic_cts,
+                joints.num_friction_cts,
+                joints.dof_act_paths,
+                joints.tau_j_max,
+                J_dofs_joint_nzb_offsets if is_actuation else J_cts_joint_nzb_offsets,
+                J_dofs_data if is_actuation else J_cts_data,
+                None if is_actuation else lambdas_offsets,
+                data.joints.tau_j if is_actuation else lambdas_data,
+                group,
+            ],
+            outputs=[body_parent_f],
+            device=model.device,
+        )
+
+    if limits is not None and limits.model_max_limits_host > 0:
+        wp.launch(
+            _compute_limit_parent_wrenches,
+            dim=limits.model_max_limits_host,
+            inputs=[
+                # Inputs:
+                model.info.bodies_offset,
+                data.info.limit_cts_group_offset,
+                limits.model_active_limits,
+                limits.wid,
+                limits.lid,
+                limits.bids,
+                limits.reaction,
+                J_cts_limit_nzb_offsets,
+                J_cts_data,
+            ],
+            outputs=[body_parent_f],
+            device=model.device,
+        )

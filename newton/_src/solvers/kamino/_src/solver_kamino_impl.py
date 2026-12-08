@@ -31,10 +31,9 @@ from .core.state import StateKamino
 from .core.time import advance_time
 from .dynamics.dual import DualProblem
 from .dynamics.wrenches import (
-    _accumulate_joint_parent_wrenches,
-    _accumulate_limit_parent_wrenches,
     compute_constraint_body_wrenches,
     compute_joint_dof_body_wrenches,
+    compute_joint_parent_wrenches,
 )
 from .geometry.contacts import ContactsKamino
 from .geometry.detector import CollisionDetector
@@ -856,82 +855,19 @@ class SolverKaminoImpl(SolverBase):
 
     def write_parent_wrenches(self, body_parent_f: wp.array[wp.spatial_vectorf]) -> None:
         """Export solved incoming joint wrenches using the Jacobians of the last dynamics solve."""
-        body_parent_f.zero_()
-        model, data = self._model, self._data
-        if model.size.sum_of_num_joints == 0:
-            return
-        joints = model.joints
-        sparse = isinstance(self._jacobians, SparseSystemJacobians)
-        if sparse:
-            cts = self._jacobians._J_cts.bsm.nzb_values.view(dtype=wp.float32).reshape((1, -1))
-            dofs = self._jacobians._J_dofs.bsm.nzb_values.view(dtype=wp.float32).reshape((1, -1))
-            cts_offsets = self._jacobians._J_cts_joint_nzb_offsets
-            dofs_offsets = self._jacobians._J_dofs_joint_nzb_offsets
-        else:
-            cts, dofs = self._jacobians.data.J_cts_data, self._jacobians.data.J_dofs_data
-            cts_offsets, dofs_offsets = None, None
-
         # Use the same stable impulses as the dynamics, before recoupling the reported joint forces.
-        impulses = self._solver_fd.data.solution.lambdas
+        lambdas = self._solver_fd.data.solution.lambdas
         if self._problem_fd.joint_decoupling is not None:
-            impulses = self._body_lambdas
-        impulse_offsets = self._problem_fd.data.vio
-        for group, offsets, total_offsets, forces in (
-            (0, joints.dynamic_cts_offset, joints.dynamic_cts_offset_total_cts, data.joints.lambda_dyn_j),
-            (1, joints.kinematic_cts_offset, joints.kinematic_cts_offset_total_cts, data.joints.lambda_kin_j),
-            (2, joints.friction_cts_offset, joints.friction_cts_offset_total_cts, data.joints.lambda_f_j),
-            (3, joints.effort_cts_offset, joints.effort_cts_offset_total_cts, data.joints.lambda_tau_j),
-            (-1, joints.dofs_offset, joints.dofs_offset, data.joints.tau_j),
-        ):
-            if forces.size == 0:
-                continue
-            actuation = group < 0
-            wp.launch(
-                _accumulate_joint_parent_wrenches,
-                dim=model.size.sum_of_num_joints,
-                inputs=[
-                    joints.wid,
-                    joints.bid_B,
-                    joints.bid_F,
-                    joints.dof_type,
-                    model.info.bodies_offset,
-                    model.info.joint_dofs_offset if actuation else model.info.total_cts_offset,
-                    offsets,
-                    total_offsets,
-                    joints.num_dynamic_cts,
-                    joints.num_kinematic_cts,
-                    joints.num_friction_cts,
-                    dofs_offsets if actuation else cts_offsets,
-                    dofs if actuation else cts,
-                    forces if actuation else impulses,
-                    None if actuation else impulse_offsets,
-                    model.time.inv_dt,
-                    joints.dof_act_paths,
-                    joints.tau_j_max,
-                    group,
-                ],
-                outputs=[body_parent_f],
-                device=model.device,
-            )
-        if self._limits is not None and self._limits.model_max_limits_host:
-            limits = self._limits
-            wp.launch(
-                _accumulate_limit_parent_wrenches,
-                dim=limits.model_max_limits_host,
-                inputs=[
-                    limits.model_active_limits,
-                    limits.wid,
-                    limits.lid,
-                    limits.bids,
-                    limits.reaction,
-                    model.info.bodies_offset,
-                    data.info.limit_cts_group_offset,
-                    self._jacobians._J_cts_limit_nzb_offsets if sparse else None,
-                    cts,
-                ],
-                outputs=[body_parent_f],
-                device=model.device,
-            )
+            lambdas = self._body_lambdas
+        compute_joint_parent_wrenches(
+            model=self._model,
+            data=self._data,
+            jacobians=self._jacobians,
+            lambdas_offsets=self._problem_fd.data.vio,
+            lambdas_data=lambdas,
+            body_parent_f=body_parent_f,
+            limits=self._limits,
+        )
 
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
