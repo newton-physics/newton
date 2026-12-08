@@ -202,8 +202,14 @@ class CustomAttribute:
             self.default = self._default_for_dtype(self.dtype)
 
         # Initialize values with correct container type based on frequency
-        if self.values is None:
-            self.values = self._create_empty_values_container()
+        if self.__dict__.get("values") is None:
+            if self.is_custom_frequency:
+                self.values = []
+            else:
+                # Hold the new dict privately until it is read, so replication can
+                # defer rows into it while no caller can hold a reference to it.
+                del self.__dict__["values"]
+                self.__dict__["_deferred_values"] = _DeferredCustomAttributeValues({})
         if self.usd_attribute_name is None:
             self.usd_attribute_name = f"newton:{self.key}"
         if self.mjcf_attribute_name is None:
@@ -244,43 +250,59 @@ class CustomAttribute:
         """Create appropriate empty container based on frequency type."""
         return [] if self.is_custom_frequency else {}
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "values":
+            # Assigned values replace this declaration's deferred rows. Shallow copies
+            # that share the deferred rows keep them.
+            self.__dict__.pop("_deferred_values", None)
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "values" and "_deferred_values" in self.__dict__:
+            del self.__dict__["_deferred_values"]
+            return
+        object.__delattr__(self, name)
+
     def _value_state(self) -> tuple[dict[int, Any] | list[Any] | None, Sequence[_TiledCustomValues]]:
         """Return stored values and deferred tiled rows without materializing them.
 
         Rows in the deferred blocks are applied after the stored values, in block order.
         """
         instance_dict = self.__dict__
-        if "values" in instance_dict:
-            # Direct assignment to ``values`` supersedes previously deferred rows.
-            instance_dict.pop("_deferred_values", None)
-            return instance_dict["values"], ()
-        deferred = instance_dict["_deferred_values"]
+        deferred = instance_dict.get("_deferred_values")
+        if deferred is None:
+            return instance_dict.get("values"), ()
         return deferred.values, deferred.blocks
 
     def _ensure_values_container(self) -> None:
         """Create an empty values container if none exists, keeping deferred rows deferred."""
-        if "values" in self.__dict__ and self.values is None:
+        instance_dict = self.__dict__
+        if instance_dict.get("values") is None and "_deferred_values" not in instance_dict:
             self.values = self._create_empty_values_container()
 
-    def _defer_tiled_values(self, starts: np.ndarray, keys: np.ndarray, values: list[Any]) -> None:
+    def _defer_tiled_values(self, starts: np.ndarray, keys: np.ndarray, values: list[Any]) -> bool:
         """Record ``values[j]`` at rows ``starts[i] + keys[j]`` without per-row dictionary entries.
 
         Replication repeats the same source rows in every copy. Deferring them avoids building
         one dictionary entry per copied row, which :meth:`build_array` would immediately
-        unpack again. Ordinary access to :attr:`values` materializes the rows in recording order.
+        unpack again. Reading :attr:`values` writes the rows into the dict in recording order.
+
+        Rows are deferred only while the values dict has not been read. Once a caller can hold
+        a reference to the dict, the caller must write the rows into it directly.
 
         Args:
             starts: Destination row offset of each copy.
             keys: Source row indices. Rows of different copies must not overlap.
             values: Source values, one per key.
+
+        Returns:
+            Whether the rows were deferred.
         """
-        instance_dict = self.__dict__
-        deferred = None if "values" in instance_dict else instance_dict.get("_deferred_values")
-        if deferred is None:
-            stored = instance_dict.pop("values", None)
-            deferred = _DeferredCustomAttributeValues({} if stored is None else stored)
-            instance_dict["_deferred_values"] = deferred
+        deferred = self.__dict__.get("_deferred_values")
+        if deferred is None or deferred.exposed:
+            return False
         deferred.blocks.append((starts, keys, values))
+        return True
 
     def _values_with_defaults(self, count: int) -> dict[int, Any] | list[Any]:
         """Return explicit values for existing rows without changing this declaration."""
@@ -609,11 +631,13 @@ _TiledCustomValues = tuple[np.ndarray, np.ndarray, list[Any]]
 class _DeferredCustomAttributeValues:
     """Custom attribute values with replicated rows not yet written into the values dict."""
 
-    __slots__ = ("blocks", "values")
+    __slots__ = ("blocks", "exposed", "values")
 
     def __init__(self, values: dict[int, Any]):
         self.values = values
         self.blocks: list[_TiledCustomValues] = []
+        # Whether a caller has read ``values``; rows can no longer be deferred then.
+        self.exposed = False
 
     def materialize(self) -> dict[int, Any]:
         """Write the deferred rows into :attr:`values` and return it.
@@ -637,11 +661,14 @@ class _CustomAttributeValuesAccess:
             # Keep the dataclass field default visible on the class.
             return None
         instance_dict = instance.__dict__
-        deferred = instance_dict.pop("_deferred_values", None)
+        deferred = instance_dict.get("_deferred_values")
         if deferred is None:
-            raise AttributeError(f"{owner.__name__!r} object has no attribute 'values'")
+            # ``values`` was deleted; report the dataclass field default.
+            return None
         values = deferred.materialize()
+        deferred.exposed = True
         instance_dict["values"] = values
+        del instance_dict["_deferred_values"]
         return values
 
 

@@ -6199,7 +6199,7 @@ class ModelBuilder:
         ) -> ModelBuilder.CustomAttribute:
             merged = self.custom_attributes.get(full_key)
             if merged is None:
-                merged = replace(attr, values=[] if is_custom_frequency else {})
+                merged = replace(attr, values=None)
                 self.custom_attributes[full_key] = merged
                 self._custom_schema_epoch += 1
                 self._index_custom_world_reference_attribute(merged)
@@ -6298,10 +6298,12 @@ class ModelBuilder:
                         merged.values.extend(padded * (copy_count - 1))
                         merged.values.extend(src_list)
                 elif source_values:
-                    if int(src_keys.min()) >= 0 and int(src_keys.max()) < src_freq_count:
-                        # Copies cannot overlap, so defer the rows until values are accessed.
-                        merged._defer_tiled_values(idx_starts, src_keys, list(source_values.values()))
-                    else:
+                    # Copies of in-range rows cannot overlap, so defer them until values are read.
+                    if not (
+                        int(src_keys.min()) >= 0
+                        and int(src_keys.max()) < src_freq_count
+                        and merged._defer_tiled_values(idx_starts, src_keys, list(source_values.values()))
+                    ):
                         all_keys = (idx_starts[:, None] + src_keys[None, :]).ravel().tolist()
                         all_vals = list(source_values.values()) * copy_count
                         merged.values.update(zip(all_keys, all_vals, strict=False))
