@@ -1881,6 +1881,22 @@ def test_extra_free_joints_carry_the_published_kinematics(test, device):
             _assert_histories_close(test, reference, carried)
 
 
+def test_free_joint_on_a_jointless_link_keeps_the_generic_publication(test, device):
+    """Publish a FREE joint whose parent is a link without a joint through eval_fk, which reads that link's body_qd."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
+    parent = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia)
+    child = builder.add_link(
+        xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()),
+        mass=1.0,
+        com=wp.vec3(0.05, -0.03, 0.02),
+        inertia=inertia,
+    )
+    builder.add_articulation([builder.add_joint_free(child, parent=parent)])
+    model = builder.finalize(device=device)
+    test.assertFalse(SolverSteel(model, reuse_kinematics=True).reuse_kinematics)
+
+
 def test_state_notice_validates_its_world_mask(test, device):
     """Reject a short, host or non-boolean world mask as reset does, whether or not the carry runs."""
     model = _build_contact_scene(device)
@@ -1974,6 +1990,7 @@ for _fn in (
     test_reused_kinematics_follow_a_timestep_change,
     test_captured_step_replays_the_same_result_from_an_unchanged_input,
     test_extra_free_joints_carry_the_published_kinematics,
+    test_free_joint_on_a_jointless_link_keeps_the_generic_publication,
     test_state_notice_validates_its_world_mask,
     test_torsion_rollback_drops_the_carried_kinematics,
     test_captured_chain_with_a_refresh_interval_matches_the_recomputing_solver,

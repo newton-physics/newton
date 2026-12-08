@@ -403,7 +403,8 @@ repository examples spend tuning effort, not a shared solver API.
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,
-       the parallel tree); the attribute reports whether it runs, and a
+       the parallel tree, a FREE or DISTANCE joint parented outside its
+       articulation); the attribute reports whether it runs, and a
        caller that writes joint or body state in place between steps then calls
        ``notify_state_changed`` or ``reset`` with a world mask. The
        experimental ``enable_sleeping`` freezes settled, supported islands of
