@@ -6028,7 +6028,10 @@ class TestActuatorBuilder(unittest.TestCase):
             loads = [supply.loads.numpy().tolist() for supply in model.power_supplies]
             return result["actuator_count"], builder.joint_count, robot_dofs, loads
 
-        for asset, actuator_count, loads in (("actuator_test.usda", 4, []), ("actuator_bam_test.usda", 6, [[0, 1, 3, 4]])):
+        for asset, actuator_count, loads in (
+            ("actuator_test.usda", 4, []),
+            ("actuator_bam_test.usda", 6, [[0, 1, 3, 4]]),
+        ):
             with self.subTest(asset=asset):
                 expected = load(asset, instanceable=False)
                 self.assertEqual((expected[0], expected[3]), (actuator_count, loads))
@@ -6354,6 +6357,224 @@ def Xform "World"
             load("/World/Robot/Base")
         with self.assertRaisesRegex(ValueError, "output_joint"):
             load(None)
+
+
+@requires("pxr.Usd", "newton_usd_schemas")
+class TestActuatorUsdMotor(unittest.TestCase):
+    """USD import of motors, duty clamps, power supplies and the renamed schema attributes."""
+
+    _ASSET = os.path.join(os.path.dirname(__file__), "assets", "actuator_bam_test.usda")
+
+    def _stage(self) -> Usd.Stage:
+        """Open the BAM asset with the session layer as edit target."""
+        stage = Usd.Stage.Open(self._ASSET)
+        stage.SetEditTarget(stage.GetSessionLayer())
+        return stage
+
+    @staticmethod
+    def _inline_stage(schemas: Sequence[str], attributes: str = "") -> Usd.Stage:
+        """Return a stage with one revolute joint driven by an actuator with *schemas* and *attributes*."""
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(
+            f"""#usda 1.0
+def Xform "World"
+{{
+    def PhysicsRevoluteJoint "Joint"
+    {{
+    }}
+    def NewtonActuator "Actuator" (
+        prepend apiSchemas = {json.dumps(list(schemas))}
+    )
+    {{
+        rel newton:targets = </World/Joint>
+        {attributes}
+    }}
+}}
+"""
+        )
+        return stage
+
+    def test_motor_from_usd(self):
+        """Servos with a DC motor, duty clamps and a shared DC source, loaded from USD and replicated.
+
+        The knee and ankle servos draw from PowerSupply and estimate the
+        current from its voltage. The toe servo has a fixed 5 V supply and
+        estimates the current from a nominal 12 V with its own firmware
+        estimates of kt and resistance. SpareBattery has no actuators, so it
+        is not imported. Each servo computes the duty ``0.5 * error``,
+        bounded by the current window ``resistance_estimate * max_current /
+        voltage_estimate`` at rest and by ``max_duty``, and the source of
+        nominal voltage ``E`` and resistance ``R`` settles at
+        ``E / (1 + R * sum(duty**2 / resistance))`` for loads at rest.
+        """
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        result = parse_usd(template, self._stage())
+        self.assertEqual(result["actuator_count"], 3)
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize()
+
+        self.assertEqual(len(model.actuators), 2)
+        knee_and_ankle = next(a for a in model.actuators if a.num_actuators == 4)
+        toe = next(a for a in model.actuators if a.num_actuators == 2)
+        np.testing.assert_allclose(knee_and_ankle.motor.kt.numpy(), [0.6] * 4)
+        np.testing.assert_allclose(knee_and_ankle.motor.resistance.numpy(), [2.0] * 4)
+        np.testing.assert_array_equal(knee_and_ankle.motor.use_power_supply.numpy(), [1.0] * 4)
+        np.testing.assert_allclose(toe.motor.supply_voltage.numpy(), [5.0] * 2)
+        np.testing.assert_array_equal(toe.motor.use_power_supply.numpy(), [0.0] * 2)
+        (clamp,) = toe.clamping
+        self.assertIsInstance(clamp, ClampingCurrentDuty)
+        self.assertIs(clamp.voltage_source, ClampingCurrentDuty.VoltageSource.NOMINAL)
+        for name, value in {
+            "max_current": 1.0,
+            "max_duty": 0.3,
+            "kt_estimate": 0.8,
+            "resistance_estimate": 3.0,
+            "voltage_estimate": 12.0,
+            "min_voltage_estimate": 0.5,
+        }.items():
+            np.testing.assert_allclose(getattr(clamp, name).numpy(), [value] * 2, rtol=1e-6, err_msg=name)
+        self.assertIs(knee_and_ankle.clamping[0].voltage_source, ClampingCurrentDuty.VoltageSource.INPUT)
+        np.testing.assert_array_equal(_delay_of(toe).delay_steps.numpy(), [2, 2])
+        (sources,) = model.power_supplies
+        self.assertIsInstance(sources, PowerSupplyDCSource)
+        np.testing.assert_allclose(sources.nominal_voltage.numpy(), [6.0, 6.0])
+        np.testing.assert_allclose(sources.resistance.numpy(), [0.5, 0.5])
+        np.testing.assert_allclose(sources.bus_time_constant.numpy(), [0.0, 0.0])
+        np.testing.assert_array_equal(sources.load_start.numpy(), [0, 2, 4])
+        np.testing.assert_array_equal(sources.loads.numpy(), [0, 1, 3, 4])
+        np.testing.assert_array_equal(sources.world.numpy(), [0, 1])
+
+        coords = [
+            template.joint_q_start[template.joint_label.index(f"/World/Robot/{n}")] for n in ("knee", "ankle", "toe")
+        ]
+        q = np.zeros(model.joint_coord_count, dtype=np.float32)
+        for world, values in enumerate(([0.3, -0.1, 0.2], [-0.2, 0.4, -0.3])):
+            q[np.array(coords) + world * template.joint_coord_count] = values
+        state, control = model.state(), model.control()
+        state.joint_q.assign(q)
+        control.joint_target_q.fill_(1.0)
+        dof = _actuator_dofs(model)
+        duty_request = 0.5 * (1.0 - q[dof])
+        on_source = np.tile([True, True, False], 2)
+        source = np.repeat([0, 1], 3)
+        kt, resistance = 0.6, 2.0
+        resistance_estimate, max_duty = np.tile([2.0, 2.0, 3.0], 2), np.tile([1.0, 1.0, 0.3], 2)
+        source_voltage = np.array([6.0, 6.0])
+        states = [(actuator, actuator.state(), actuator.state()) for actuator in model.actuators]
+        for step in range(2):
+            voltage = np.where(on_source, source_voltage[source], 5.0)
+            window = resistance_estimate * 1.0 / np.where(on_source, voltage, 12.0)
+            duty = np.clip(np.clip(duty_request, -window, window), -max_duty, max_duty)
+            control.joint_f.zero_()
+            for actuator, current, nxt in states:
+                actuator.step(state, control, current, nxt, dt=0.01)
+            states = [(actuator, nxt, current) for actuator, current, nxt in states]
+            sources.step(control)
+            applied = np.zeros(model.joint_dof_count)
+            applied[dof] = kt * duty * voltage / resistance
+            np.testing.assert_allclose(control.joint_f.numpy(), applied, rtol=1e-5, err_msg=f"step {step}")
+            conductance = np.bincount(source[on_source], (duty**2 / resistance)[on_source], minlength=2)
+            source_voltage = 6.0 / (1.0 + 0.5 * conductance)
+        self.assertTrue(np.all(source_voltage < 6.0))
+
+    def test_power_supply_prims(self):
+        """Power supply prims parse to their class and authored parameters, which the class accepts."""
+        from newton._src.actuators.usd_parser import _parse_power_supply_prim  # noqa: PLC0415
+
+        stage = self._stage()
+        cls, kwargs = _parse_power_supply_prim(stage.GetPrimAtPath("/World/Robot/PowerSupply"))
+        self.assertIs(cls, PowerSupplyDCSource)
+        self.assertEqual(kwargs, {"nominal_voltage": 6.0, "resistance": 0.5})
+        cls, kwargs = _parse_power_supply_prim(stage.GetPrimAtPath("/World/Robot/SpareBattery"))
+        self.assertIs(cls, PowerSupplyBattery)
+        resolved = cls.resolve_arguments(kwargs)
+        for name, value in {
+            "capacity": 7200.0,
+            "ocv_voltage": (18.0, 22.2, 25.2),
+            "ocv_state_of_charge": (0.0, 0.2, 1.0),
+            "resistance": 0.1,
+            "polarization_resistance": (0.02,),
+            "polarization_time_constant": (30.0,),
+            "min_voltage": 18.0,
+            "initial_state_of_charge": 0.8,
+            "coulombic_efficiency": 1.0,
+        }.items():
+            np.testing.assert_allclose(resolved[name], value, rtol=1e-6, err_msg=name)
+        self.assertIsNone(_parse_power_supply_prim(stage.GetPrimAtPath("/World/Robot/knee")))
+
+    def test_bias_and_deprecated_const_effort(self):
+        """newton:bias maps to bias; the deprecated newton:constEffort is used, with a warning, only without it."""
+        for bias, const_effort, expected in ((0.25, None, 0.25), (None, 0.5, 0.5), (0.25, 0.5, 0.25)):
+            with self.subTest(bias=bias, const_effort=const_effort):
+                stage = self._stage()
+                prim = stage.GetPrimAtPath("/World/Robot/knee_actuator")
+                for name, value in (("newton:bias", bias), ("newton:constEffort", const_effort)):
+                    if value is not None:
+                        prim.GetAttribute(name).Set(value)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    parsed = parse_actuator_prim(prim)
+                self.assertEqual(parsed.control_kwargs["bias"], expected)
+                self.assertNotIn("const_effort", parsed.control_kwargs)
+                deprecations = [str(w.message) for w in caught if issubclass(w.category, NewtonDeprecationWarning)]
+                if bias is None:
+                    self.assertEqual(len(deprecations), 1)
+                    self.assertIn("/World/Robot/knee_actuator", deprecations[0])
+                else:
+                    self.assertEqual(deprecations, [])
+                builder = newton.ModelBuilder()
+                parse_usd(builder, stage)
+                model = builder.finalize()
+                knee_and_ankle = next(a for a in model.actuators if a.num_actuators == 2)
+                np.testing.assert_allclose(knee_and_ankle.control.bias.numpy(), [expected, 0.0])
+
+    def test_effort_speed_clamping(self):
+        """NewtonEffortSpeedClampingAPI and the deprecated NewtonDCMotorClampingAPI map to ClampingEffortSpeed."""
+        attributes = "float newton:saturationEffort = 8.0\n        float newton:velocityLimit = 4.0"
+        for schema, deprecated in (("NewtonEffortSpeedClampingAPI", False), ("NewtonDCMotorClampingAPI", True)):
+            with self.subTest(schema=schema), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                stage = self._inline_stage(["NewtonPDControlAPI", schema], attributes)
+                parsed = parse_actuator_prim(stage.GetPrimAtPath("/World/Actuator"))
+                self.assertEqual(
+                    parsed.component_specs,
+                    [(ClampingEffortSpeed, {"saturation_effort": 8.0, "velocity_limit": 4.0})],
+                )
+                deprecations = [str(w.message) for w in caught if issubclass(w.category, NewtonDeprecationWarning)]
+                self.assertEqual(len(deprecations), int(deprecated))
+                if deprecated:
+                    self.assertIn("NewtonEffortSpeedClampingAPI", deprecations[0])
+        stage = self._inline_stage(
+            ["NewtonPDControlAPI", "NewtonEffortSpeedClampingAPI", "NewtonDCMotorClampingAPI"], attributes
+        )
+        with self.assertRaisesRegex(ValueError, "/World/Actuator.*applies both"):
+            parse_actuator_prim(stage.GetPrimAtPath("/World/Actuator"))
+
+    def test_parse_errors(self):
+        """Invalid motor, duty and power supply setups raise errors that name the actuator prim."""
+        newton.actuators.register_actuator_component("TestMotorAPI", MotorDC, newton.actuators.ComponentKind.MOTOR)
+        from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY  # noqa: PLC0415
+
+        self.addCleanup(_SCHEMA_REGISTRY.pop, "TestMotorAPI")
+        cases = {
+            "multiple motors": lambda prim: prim.AddAppliedSchema("TestMotorAPI"),
+            "EFFORT clamps cannot be combined with a motor": lambda prim: prim.AddAppliedSchema(
+                "NewtonMaxEffortClampingAPI"
+            ),
+            "A DUTY control requires a motor": lambda prim: prim.RemoveAppliedSchema("NewtonDCMotorAPI"),
+            "not a power supply prim": lambda prim: prim.CreateRelationship("newton:powerSupply").SetTargets(
+                ["/World/Robot/knee"]
+            ),
+            r"missing parameter\(s\): kt": lambda prim: prim.GetAttribute("newton:kt").Block(),
+            "NOMINAL voltage_source requires": lambda prim: prim.GetAttribute("newton:voltageEstimate").Block(),
+        }
+        for message, author in cases.items():
+            with self.subTest(message):
+                stage = self._stage()
+                author(stage.GetPrimAtPath("/World/Robot/toe_actuator"))
+                with self.assertRaisesRegex(ValueError, f"/World/Robot/toe_actuator'.*{message}"):
+                    parse_usd(newton.ModelBuilder(), stage)
 
 
 # ---------------------------------------------------------------------------

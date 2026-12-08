@@ -35,6 +35,31 @@ def _rename_compute_output(compute: Any, legacy: bool) -> Any:
     return wrapper
 
 
+_PREPARE_IMPLICIT_DRIVE_STATE_DEPRECATION_MSG = (
+    "The drive_state argument of ActuatorControlBase.prepare_implicit() is deprecated in Newton 1.9; "
+    "use control_state instead."
+)
+
+
+def _rename_prepare_implicit_state(prepare_implicit: Any, legacy: bool) -> Any:
+    """Wrap a control's ``prepare_implicit`` so ``drive_state=`` and ``control_state=`` reach the name it declares."""
+
+    @wraps(prepare_implicit)
+    def wrapper(self: ActuatorControlBase, *args: Any, **kwargs: Any) -> None:
+        if "drive_state" in kwargs:
+            if "control_state" in kwargs:
+                raise TypeError(
+                    "prepare_implicit() got values for both 'control_state' and its deprecated name 'drive_state'"
+                )
+            warn_deprecation(_PREPARE_IMPLICIT_DRIVE_STATE_DEPRECATION_MSG)
+            kwargs["control_state"] = kwargs.pop("drive_state")
+        if legacy and "control_state" in kwargs:
+            kwargs["drive_state"] = kwargs.pop("control_state")
+        return prepare_implicit(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _deprecated_const_effort(owner: str, bias: Any, const_effort: Any) -> Any:
     """Return *bias*, or the value given through its deprecated name ``const_effort``."""
     if const_effort is None:
@@ -138,6 +163,7 @@ class ActuatorControlBase:
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        cls._wrap_prepare_implicit()
         compute = cls.__dict__.get("compute")
         if compute is None:
             return
@@ -148,6 +174,19 @@ class ActuatorControlBase:
                 "in Newton 1.9; rename it to 'output'."
             )
         cls.compute = _rename_compute_output(compute, legacy)
+
+    @classmethod
+    def _wrap_prepare_implicit(cls) -> None:
+        prepare_implicit = cls.__dict__.get("prepare_implicit")
+        if prepare_implicit is None:
+            return
+        legacy = "drive_state" in inspect.signature(prepare_implicit).parameters
+        if legacy:
+            warn_deprecation(
+                f"{cls.__name__}.prepare_implicit() names its state argument 'drive_state', which is deprecated "
+                "in Newton 1.9; rename it to 'control_state'."
+            )
+        cls.prepare_implicit = _rename_prepare_implicit_state(prepare_implicit, legacy)
 
     @classmethod
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
@@ -308,3 +347,6 @@ class ActuatorControlBase:
             next_state: Next control state to write.
         """
         pass
+
+
+ActuatorControlBase._wrap_prepare_implicit()

@@ -6,6 +6,7 @@
 import types
 import typing
 import unittest
+import warnings
 from unittest.mock import patch
 
 import numpy as np
@@ -185,6 +186,29 @@ class TestActuatorControlAPI(unittest.TestCase):
                         device,
                         **kwargs,
                     )
+
+        with self.assertWarnsRegex(NewtonDeprecationWarning, r"rename it to 'control_state'"):
+
+            class _LegacyImplicitDrive(actuators.ActuatorControlPD):
+                def prepare_implicit(self, *args, drive_state, dt, **kwargs):
+                    self.prepared = drive_state
+                    return super().prepare_implicit(*args, drive_state=drive_state, dt=dt, **kwargs)
+
+        implicit_args = args[:4] + args[5:]
+        for drive_class, legacy in ((actuators.ActuatorControlPD, False), (_LegacyImplicitDrive, True)):
+            drive = drive_class(kp=kp, kd=kd)
+            for name in ("control_state", "drive_state"):
+                with self.subTest(prepare_implicit=drive_class.__name__, name=name):
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        drive.prepare_implicit(*implicit_args, **{name: "state"}, dt=0.01)
+                    messages = [str(w.message) for w in caught if issubclass(w.category, NewtonDeprecationWarning)]
+                    self.assertEqual(len(messages), int(legacy) + int(name == "drive_state"))
+                    self.assertTrue(all("drive_state argument" in m and "use control_state" in m for m in messages))
+                    self.assertEqual(getattr(drive, "prepared", "state"), "state")
+            with self.assertRaisesRegex(TypeError, "both 'control_state' and its deprecated name 'drive_state'"):
+                drive.prepare_implicit(*implicit_args, control_state=None, drive_state=None, dt=0.01)
+        actuators.ActuatorControlPD(kp=kp, kd=kd).prepare_implicit(*implicit_args, None, 0.01)
 
         for drive_class in (actuators.ActuatorControlPD, _LegacyDrive):
             with self.subTest(control=drive_class.__name__):
@@ -392,8 +416,9 @@ class TestActuatorControlAPI(unittest.TestCase):
             self.assertEqual(parsed.drive_kwargs, {"kp": 1.0})
 
         for legacy in (lambda: ComponentKind.DRIVE, lambda: ComponentKind["DRIVE"], lambda: ComponentKind("drive")):
-            with deprecated:
+            with deprecated as caught:
                 self.assertIs(legacy(), ComponentKind.CONTROL)
+            self.assertEqual(caught.filename, __file__)
 
     def test_deprecated_const_effort_and_clamping_names_warn_and_forward(self):
         """The deprecated const_effort argument and attribute and ClampingDCMotor forward to bias and ClampingEffortSpeed."""

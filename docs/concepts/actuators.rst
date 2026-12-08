@@ -450,10 +450,12 @@ state objects — simply omit them:
 
    m2.actuators[0].step(m2.state(), m2.control())
 
+.. _custom-drive-inputs:
+
 .. _custom-control-inputs:
 
 Custom Control Inputs
--------------------
+---------------------
 
 A control can read extra arrays from ``sim_control`` beyond the positions,
 velocities and targets the actuator already reads, e.g. an estimated load.  It lists
@@ -1185,7 +1187,9 @@ finalization and require explicit stepping before the physics solver, as
 shown in `Usage`_. Standard USD joint drives instead run inside ``solver.step()``;
 see :ref:`the stepping guidance above <actuator-stepping>`.
 
-Each applied API schema becomes one component:
+Each applied API schema becomes one component, and each ``newton:`` attribute
+the keyword argument of the same name in snake case, e.g. ``newton:maxDuty``
+becomes ``max_duty``:
 
 .. list-table::
    :header-rows: 1
@@ -1193,17 +1197,46 @@ Each applied API schema becomes one component:
    * - USD
      - Newton
    * - ``NewtonPDControlAPI``, ``NewtonPIDControlAPI``, ``NewtonNeuralControlAPI``
-     - :class:`ActuatorControlPD`, :class:`ActuatorControlPID`, a neural control
-   * - ``NewtonMaxEffortClampingAPI``, ``NewtonDCMotorClampingAPI``,
+     - :class:`ActuatorControlPD`, :class:`ActuatorControlPID`, a neural control;
+       ``newton:outputSpace`` becomes ``output_space`` (:class:`OutputSpace`)
+       and ``newton:bias`` becomes ``bias``
+   * - ``NewtonMaxEffortClampingAPI``, ``NewtonEffortSpeedClampingAPI``,
        ``NewtonPositionBasedClampingAPI``
      - :class:`ClampingMaxEffort`, :class:`ClampingEffortSpeed`,
        :class:`ClampingPositionBased`
+   * - ``NewtonCurrentDutyClampingAPI``
+     - :class:`ClampingCurrentDuty`
+   * - ``NewtonDCMotorAPI``
+     - :class:`MotorDC`, at most one motor per actuator
    * - ``NewtonActuatorDelayAPI``
      - :class:`CommandInterfaceDelay`
 
-Motors, power supplies, duty controls and clamps, and encoders have no USD schema
-yet; add them with :meth:`~newton.ModelBuilder.add_actuator` and
-:meth:`~newton.ModelBuilder.add_power_supply`.
+The motor's ``newton:powerSupply`` relationship targets a power supply prim,
+which may lie outside the imported root path. The motor then gets
+``use_power_supply=True``, and the import adds one power supply per targeted
+prim with :meth:`~newton.ModelBuilder.add_power_supply`, shared by all
+actuators that target it. Power supply prims that no actuator targets are not
+imported:
+
+.. list-table::
+   :header-rows: 1
+
+   * - USD
+     - Newton
+   * - ``NewtonDCSource``
+     - :class:`PowerSupplyDCSource`
+   * - ``NewtonBattery``
+     - :class:`PowerSupplyBattery`; ``newton:openCircuitVoltage`` becomes
+       ``ocv_voltage`` and ``newton:stateOfChargeBreakpoints`` becomes
+       ``ocv_state_of_charge``
+
+The import checks each actuator against one modeling path: an ``"effort"``
+control with effort clamps and no motor, or a ``"duty"`` control with duty
+clamps such as ``NewtonCurrentDutyClampingAPI`` and a motor. It reads the
+deprecated ``NewtonDCMotorClampingAPI`` as ``NewtonEffortSpeedClampingAPI``,
+and the deprecated ``newton:constEffort`` as ``bias`` when ``newton:bias`` is
+not authored, and warns for both. Encoders have no USD schema yet; add them
+with :meth:`~newton.ModelBuilder.add_actuator`.
 
 :func:`parse_actuator_prim` returns the parsed classes and arguments without
 building a model.  Register further schemas

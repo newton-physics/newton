@@ -53,11 +53,11 @@ _DRIVE_KWARGS_DEPRECATION_MSG = (
 )
 
 
-def _warn_component_kind_deprecated(name: str, replacement: str) -> None:
+def _warn_component_kind_deprecated(name: str, replacement: str, stacklevel: int = 3) -> None:
     warnings.warn(
         f"ComponentKind.{name} is deprecated in Newton 1.9; use ComponentKind.{replacement} instead.",
         NewtonDeprecationWarning,
-        stacklevel=3,
+        stacklevel=stacklevel,
     )
 
 
@@ -92,7 +92,7 @@ class ComponentKind(enum.Enum, metaclass=_ComponentKindMeta):
     def _missing_(cls, value: object):
         replacement = _COMPONENT_KIND_DEPRECATED_VALUES.get(value) if isinstance(value, str) else None
         if replacement is not None:
-            _warn_component_kind_deprecated(value.upper(), replacement)
+            _warn_component_kind_deprecated(value.upper(), replacement, stacklevel=5)
             return cls[replacement]
         return None
 
