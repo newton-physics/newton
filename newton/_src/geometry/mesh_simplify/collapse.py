@@ -1432,7 +1432,7 @@ def remesh_simplify(
 
     Raises:
         ValueError: For invalid arguments, and for vertices that are not exact in float32 when
-            their rounding alone exceeds ``max_distance``, merges corners of a face, or is combined
+            their rounding alone exceeds ``max_distance``, merges distinct vertices, or is combined
             with ``bound="outer"`` or ``"inner"``.
     """
     if bound not in _BOUND_SIGN:
@@ -1466,13 +1466,9 @@ def remesh_simplify(
             )
         if bound != "none":
             raise ValueError(f"bound={bound!r} needs float32 vertices, since rounding can break containment" + hint)
-        exact = np.unique(vertices[used], axis=0, return_inverse=True)[1].reshape(-1)
-        near = np.unique(rounded[used], axis=0, return_inverse=True)[1].reshape(-1)
-        ids = np.searchsorted(used, faces)
-        if np.count_nonzero(exact[ids] != exact[ids[:, [1, 2, 0]]]) != np.count_nonzero(
-            near[ids] != near[ids[:, [1, 2, 0]]]
-        ):
-            raise ValueError("rounding the vertices to float32 merges corners of a face" + hint)
+        # merged vertices would drop or glue faces without a certificate
+        if len(np.unique(rounded[used], axis=0)) < len(np.unique(vertices[used], axis=0)):
+            raise ValueError("rounding the vertices to float32 merges distinct vertices" + hint)
     budget = float(max_distance) - shift
     pos, faces = preprocess.weld(rounded, faces)
     pos32 = pos.astype(np.float32)

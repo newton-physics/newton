@@ -651,8 +651,22 @@ class TestMeshSimplify(unittest.TestCase):
                 remesh(tet, tet_faces, method="simplify", max_distance=1.0e-3, bound=bound)
         remesh(tet.astype(np.float32), tet_faces, method="simplify", max_distance=1.0e-3, bound="outer")
         tiny = np.array([[10.0, 0.0, 0.0], [10.0 + 2.0**-23, 0.0, 0.0], [10.0, 2.0**-23, 0.0]])
-        with self.assertRaisesRegex(ValueError, "merges corners"):
+        with self.assertRaisesRegex(ValueError, "merges distinct"):
             remesh(tiny, tri, method="simplify", max_distance=1.0e-6)
+        # a bipyramid whose poles share no face but round to the same point
+        e = 1.0 + 2.0**-26
+        bipyramid = np.array(
+            [[1.0, 0.0, 0.0], [1.0 + 2.0**-25, 0.0, 0.0], [e, 1.0, 0.0], [e, -0.5, 0.75], [e, -0.5, -0.75]]
+        )
+        ring = np.array([[2, 3], [3, 4], [4, 2]])
+        poles = np.r_[np.c_[np.zeros(3, int), ring], np.c_[np.ones(3, int), ring[:, ::-1]]]
+        with self.assertRaisesRegex(ValueError, "merges distinct"):
+            remesh(bipyramid, poles, method="simplify", max_distance=1.0e-6)
+        # vertices that are already identical in the input still weld
+        x = 1.0 + 2.0**-30
+        dup = np.array([[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0], [x, 0.0, 0.0], [x, 1.0, 1.0]])
+        v1, _ = remesh(dup, np.array([[0, 1, 2], [3, 2, 1], [1, 4, 2]]), method="simplify", max_distance=1.0e-6)
+        self.assertEqual(len(v1), 4)
 
     def test_collinear_face_fills_grid(self):
         # a long face with collinear corners spans a whole box of grid cells; the grid must be
