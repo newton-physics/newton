@@ -28,7 +28,14 @@ if TYPE_CHECKING:
     from ...dynamics.dual import DualProblem
     from .sparse import SparseSCCPath
 
-wp.set_module_options({"enable_backward": False, "enable_mathdx_solver": False, "enable_mathdx_gemm": False})
+wp.set_module_options(
+    {
+        "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+        "enable_backward": False,
+        "enable_mathdx_solver": False,
+        "enable_mathdx_gemm": False,
+    }
+)
 
 
 # Bound fill storage on the small-batch path; larger graphs retain RCM.
@@ -484,7 +491,12 @@ def _make_assemble_entries(shared: bool):
 
     @wp.kernel(
         module="unique",
-        module_options={"enable_backward": False, "enable_mathdx_solver": False, "enable_mathdx_gemm": False},
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "enable_mathdx_solver": False,
+            "enable_mathdx_gemm": False,
+        },
     )
     def assemble_entries(
         inv_mass: wp.array[wp.float32],
@@ -686,7 +698,7 @@ def _scatter(
 def make_response_kernel(use_packed: bool):
     """Specialize coefficient loads while sharing the block-whitening algorithm."""
 
-    @wp.kernel(module="unique")
+    @wp.kernel(module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED})
     def response(
         packed_masks: wp.array[wp.uint64],
         packed_values: wp.array[wp.float32],

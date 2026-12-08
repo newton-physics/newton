@@ -11,7 +11,7 @@ from ...linalg.factorize._array_ptr import get_float32_array_offset_ptr
 from .kernels import _compact_schur_fits
 from .sparse_kernels import _subgroup_sum
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 _RESPONSE_WIDTH = 16
 
@@ -27,7 +27,9 @@ def make_response_kernel(width: int = _RESPONSE_WIDTH):
     """
     block_size = 32
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False})
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False}
+    )
     def response(
         dim: wp.array[wp.int32],
         njc: wp.array[wp.int32],

@@ -680,7 +680,14 @@ def _make_merge_preconditioner_kernel(block_type: BlockDType):
     # Generic overloads with deferred statics rehash after their first build; a concrete dtype keeps the hash stable.
     block_warp_type = block_type.warp_type
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def merge_preconditioner_kernel(
         # Inputs:
         num_nzb: wp.array[wp.int32],
@@ -985,7 +992,14 @@ def _make_block_sparse_gemv_regularization_kernel(alpha: wp.float32, coupled_row
     # alpha changes over time, this would need to be revisited (to avoid multiple recompilations).
     # With ``coupled_rows``, the regularization also adds the joint-space couplings of decoupled
     # joint rows from the per-row coupled-row table (see `update_decoupled_coupled_rows`).
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _block_sparse_gemv_regularization_kernel(
         # Matrix data:
         dims: wp.array2d[wp.int32],

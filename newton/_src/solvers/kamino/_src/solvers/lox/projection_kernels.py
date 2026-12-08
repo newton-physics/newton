@@ -84,7 +84,7 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
@@ -1078,7 +1078,9 @@ def _apply_twist_delta(
 def make_sweep_kernel(spatial: bool):
     """Build the sweep kernel, projecting contacts as spatial contacts with angular friction."""
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def sweep(
         # Inputs:
         worker_count: wp.int32,
@@ -1434,7 +1436,9 @@ def make_contact_residuals_kernel(spatial: bool):
         spatial: Whether the contacts are spatial contacts with angular friction.
     """
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def compute_contact_residuals(
         # Inputs:
         thread_count: wp.int32,
@@ -1544,7 +1548,9 @@ def make_iteration_residuals_kernel(spatial: bool):
         spatial: Whether the contacts are spatial contacts with angular friction.
     """
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def reduce_iteration_residuals(
         # Inputs:
         thread_count: wp.int32,

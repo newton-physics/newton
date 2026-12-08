@@ -46,7 +46,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###
@@ -1304,7 +1306,14 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
     Generates the kernel to compute the joint states based on the current body states.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _compute_joints_data(
         # Inputs:
         model_time_dt: wp.array[wp.float32],

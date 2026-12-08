@@ -12,6 +12,8 @@ import warp as wp
 
 from ..core.size import SizeKamino
 
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED})
+
 if TYPE_CHECKING:
     from ..core.model import ModelKamino
 

@@ -21,7 +21,9 @@ from .sparse_operator import BlockSparseLinearOperators
 from .types import IndexType, ScalarType
 
 # No need to auto-generate adjoint code for linear solvers
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 # based on the warp.optim.linear implementation
 
@@ -411,7 +413,14 @@ def less_than_op(i: wp.int32, threshold: wp.int32) -> wp.float32:
 def make_dot_kernel(tile_size: int, maxdim: int):
     num_tiles = (maxdim + tile_size - 1) // tile_size
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def dot(
         a: wp.array2d[Any],
         b: wp.array2d[Any],

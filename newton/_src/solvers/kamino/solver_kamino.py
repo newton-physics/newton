@@ -1025,6 +1025,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         # A copy, so that the caller's config keeps its requested mode.
         self._config = replace(config)
         config = self._config
+        config.deterministic = self._deterministic
+        self._configure_determinism()
         if config.use_collision_detector and model._has_body_variants:
             raise NotImplementedError(
                 "SolverKamino supports body variants only with Newton contacts; set use_collision_detector=False."
@@ -1153,8 +1155,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             midpoint_detection=self._pipeline_detector is not None,
         )
 
-        self._config.deterministic = self._deterministic
-        self._configure_determinism()
         if self._deterministic == wp.DeterministicMode.RUN_TO_RUN and self._contacts_kamino is not None:
             # Reads the model back from the device, which a first step inside CUDA graph capture cannot do.
             from ._src.geometry.contacts import prepare_deterministic_contact_slots  # noqa: PLC0415

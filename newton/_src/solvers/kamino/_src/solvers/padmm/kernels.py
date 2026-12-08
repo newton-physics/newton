@@ -80,7 +80,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###
@@ -259,7 +261,14 @@ def make_initialize_solver_kernel(use_acceleration: bool = False):
         The kernel function to initialize the PADMM solver.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _initialize_solver(
         # Inputs:
         problem_dim: wp.array[wp.int32],
@@ -332,7 +341,14 @@ def make_initialize_solver_kernel(use_acceleration: bool = False):
 
 
 def make_update_proximal_regularization_kernel(method: PADMMPenaltyUpdate):
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _update_proximal_regularization(
         # Inputs:
         solver_config: wp.array[PADMMConfigStruct],
@@ -614,7 +630,14 @@ def make_desaxce_correction_and_velocity_bias_kernel(has_contacts: bool, collect
         collect_info: Whether to persist the De Saxce correction to solver_s.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _compute_desaxce_correction_and_velocity_bias(
         # Inputs:
         problem_dim: wp.array[wp.int32],
@@ -893,7 +916,14 @@ def make_update_dual_variables_and_compute_primal_dual_residuals(
         The kernel function to update dual variables and compute residuals.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _update_dual_variables_and_compute_primal_dual_residuals(
         # Inputs:
         problem_dim: wp.array[wp.int32],
@@ -1024,7 +1054,14 @@ def _make_project_dual_convergence_accel_kernel(
     variable component of each contact to its primal tolerance.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _project_dual_convergence_accel(
         # Inputs:
         problem_dim: wp.array[wp.int32],
@@ -1385,7 +1422,14 @@ def mul_mask(mask: Any, value: Any):
 def _make_compute_infnorm_residuals_kernel(tile_size: int, n_cts_max: int):
     num_tiles_cts = (n_cts_max + tile_size - 1) // tile_size
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _compute_infnorm_residuals(
         # Inputs:
         problem_dim: wp.array[wp.int32],
@@ -1502,7 +1546,14 @@ def make_collect_solver_info_kernel(use_acceleration: bool):
         The kernel function to collect solver convergence information.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _collect_solver_convergence_info(
         # Inputs:
         problem_nbc: wp.array[wp.int32],
@@ -1748,7 +1799,14 @@ def make_collect_solver_info_kernel_sparse(use_acceleration: bool):
         The kernel function to collect solver convergence information.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def _collect_solver_convergence_info_sparse(
         # Inputs:
         problem_nbc: wp.array[wp.int32],

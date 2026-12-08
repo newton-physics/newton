@@ -43,7 +43,7 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 ###
@@ -94,7 +94,14 @@ def make_llt_blocked_rcm_traversal_solve_kernel(block_size: int):
     original order. The tile operations match Kamino's ``make_llt_blocked_rcm_solve_kernel``.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_rcm_traversal_solve_kernel(
         # Inputs:
         dim: wp.array[wp.int32],

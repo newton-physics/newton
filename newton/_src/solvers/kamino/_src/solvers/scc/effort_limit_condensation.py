@@ -25,7 +25,14 @@ from .projections import (
 from .sparse_kernels import COMPACT_SCHUR_PGS_BLOCK_DIM, make_compact_schur_pgs_kernel
 from .types import SCCConfigStruct, SCCStatus
 
-wp.set_module_options({"enable_backward": False, "enable_mathdx_solver": False, "enable_mathdx_gemm": False})
+wp.set_module_options(
+    {
+        "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+        "enable_backward": False,
+        "enable_mathdx_solver": False,
+        "enable_mathdx_gemm": False,
+    }
+)
 
 
 @wp.struct

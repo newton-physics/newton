@@ -36,7 +36,7 @@ __all__ = ["RedundantRowShift"]
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 ###
 # Constants
@@ -418,7 +418,9 @@ def _make_shift_redundant_rows_kernel(block_dim: int, max_rows: int, shared: boo
     diagonal_offset = rows
     ratio_offset = 2 * rows
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def _shift_redundant_rows(
         # Inputs:
         ld: wp.array[wp.int32],
@@ -605,7 +607,9 @@ def _make_check_kernel():
     tile = _CHECK_TILE
     forward, backward = _make_triangular_solves(1)
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def _check_shifted_rows(
         # Inputs:
         num_rows: wp.array[wp.int32],
