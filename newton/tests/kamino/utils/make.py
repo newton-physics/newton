@@ -13,6 +13,7 @@ import numpy as np
 import warp as wp
 
 from newton import CollisionPipeline, ModelBuilder
+from newton._src.sim.collide import _estimate_rigid_contact_max
 from newton._src.solvers.kamino._src.core.bodies import convert_body_com_to_origin, update_body_inertias
 from newton._src.solvers.kamino._src.core.data import DataKamino
 from newton._src.solvers.kamino._src.core.math import quat_exp
@@ -31,6 +32,7 @@ from newton._src.solvers.kamino._src.kinematics.jacobians import (
 from newton._src.solvers.kamino._src.kinematics.joints import compute_joints_data
 from newton._src.solvers.kamino._src.kinematics.limits import LimitsKamino
 from newton._src.solvers.kamino._src.linalg.core import DenseSquareMultiLinearInfo
+from newton._src.solvers.kamino.solver_kamino import _world_contact_capacity
 from newton.tests.utils.basics import build_boxes_fourbar, make_basics_heterogeneous_builder
 
 from .print import (
@@ -160,7 +162,9 @@ class NewtonContactDetector:
         if max_world_contacts > 0:
             world_max_contacts = [max_world_contacts] * model.size.num_worlds
         else:
-            world_max_contacts = list(model.geoms.world_minimum_contacts)
+            world_max_contacts = _world_contact_capacity(
+                model._model, "estimate", _estimate_rigid_contact_max(model._model)
+            )
         self.contacts = None
         self.pipeline = None
         if sum(world_max_contacts) == 0:

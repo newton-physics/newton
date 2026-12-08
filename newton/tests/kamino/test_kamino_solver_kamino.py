@@ -17,12 +17,12 @@ import warp as wp
 
 import newton
 import newton._src.solvers.kamino.config as kamino_config
+from newton._src.geometry.types import GeoType
 from newton._src.sim.shape_contact_pairs import _ShapeContactPairs
 from newton._src.solvers.kamino._src.core.control import ControlKamino
 from newton._src.solvers.kamino._src.core.data import DataKamino
 from newton._src.solvers.kamino._src.core.joints import JointActuationType
 from newton._src.solvers.kamino._src.core.model import ModelKamino
-from newton._src.solvers.kamino._src.core.shapes import GeoType
 from newton._src.solvers.kamino._src.core.state import StateKamino
 from newton._src.solvers.kamino._src.dynamics import DualProblem
 from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino
@@ -36,7 +36,7 @@ from newton._src.solvers.kamino._src.solvers import PADMMSolver
 from newton._src.solvers.kamino._src.solvers.common import tolerance_scaled_residual
 from newton._src.solvers.kamino.examples import print_progress_bar
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.kamino import expect_contact_capacity_warning, setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.make import NewtonContactDetector
 from newton.tests.kamino.utils.sampling import sample_world_mask
 from newton.tests.unittest_utils import NewtonTestCase
@@ -597,26 +597,128 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
             solver.step(state, model.state(), None, contacts, 0.001)
         self.assertIsNone(model._shape_contact_pairs)
 
-    def test_capacity_allocation_for_pipeline_allocated_after_kamino(self):
-        """Verify capacity allocation for a pipeline allocated after Kamino."""
+    def _make_heterogeneous_model(self) -> newton.Model:
+        """Two worlds on a shared ground plane: four boxes, and one box with a box mesh."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        for box_count, with_mesh in ((4, False), (1, True)):
+            builder.begin_world()
+            for i in range(box_count):
+                body = builder.add_body(xform=wp.transform((0.3 * i, 0.0, 0.2), wp.quat_identity()))
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+            if with_mesh:
+                body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+                builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1))
+            builder.end_world()
+        return builder.finalize(device=self.default_device)
+
+    def test_capacity_is_independent_of_pipeline_allocation_order(self):
+        """Size each world from the estimate whether the pipeline is allocated before or after Kamino."""
+        for pipeline_first in (False, True):
+            with self.subTest(pipeline_first=pipeline_first):
+                model = self._make_three_world_model()
+                pipeline = newton.CollisionPipeline(model) if pipeline_first else None
+                solver = SolverKamino(model, config=SolverKamino.Config())
+                if pipeline is None:
+                    pipeline = newton.CollisionPipeline(model)
+                # One sphere-plane pair per world
+                self.assertEqual(solver.world_contact_capacity, [5, 5, 5])
+                self.assertLessEqual(solver._model_kamino.size.sum_of_max_contacts, pipeline.rigid_contact_max)
+
+    def test_capacity_settings(self):
+        """Resolve each capacity setting per world, capped by the pipeline capacity."""
+        model = self._make_heterogeneous_model()
+        rigid_contact_max = newton.CollisionPipeline(model).rigid_contact_max
+        capacities = {}
+        for setting in ("estimate", "upper_bound", 7, [3, 9], 10**9):
+            with self.subTest(setting=setting):
+                solver = SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=setting))
+                capacities[str(setting)] = solver.world_contact_capacity
+                self.assertEqual(solver._model_kamino.size.sum_of_max_contacts, sum(solver.world_contact_capacity))
+
+        # World 0 has 10 convex pairs; world 1 has a box-plane pair and two mesh pairs
+        self.assertEqual(capacities["estimate"], [50, 5 + 2 * 40])
+        self.assertEqual(capacities["upper_bound"][0], 50)
+        self.assertGreater(capacities["upper_bound"][1], capacities["estimate"][1])
+        self.assertLessEqual(sum(capacities["upper_bound"]), rigid_contact_max)
+        self.assertEqual(capacities["7"], [7, 7])
+        self.assertEqual(capacities["[3, 9]"], [3, 9])
+        self.assertEqual(capacities[str(10**9)], [rigid_contact_max] * 2)
+
+        # Reject invalid settings
+        for setting in ("bound", -1, [1, -1]):
+            with self.subTest(setting=setting), self.assertRaises(ValueError):
+                SolverKamino.Config(max_contacts_per_world=setting)
+        with self.assertRaisesRegex(ValueError, "3 entries"):
+            SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=[1, 2, 3]))
+
+    def test_zero_capacity_world(self):
+        """Step worlds without any constraint next to worlds with contacts."""
+        self.allowOutputRegex(r"[^\n]*Sparse dynamics requires an iterative solver[^\n]*\n", stream="stderr")
         model = self._make_three_world_model()
+        for dynamics_solver, sparse in (("padmm", False), ("padmm", True), ("scc", True), ("lox", False)):
+            with self.subTest(dynamics_solver=dynamics_solver, sparse=sparse):
+                config = SolverKamino.Config(
+                    dynamics_solver=dynamics_solver,
+                    sparse_dynamics=sparse,
+                    sparse_jacobian=sparse or dynamics_solver == "lox",
+                    max_contacts_per_world=[0, 5, 0],
+                )
+                solver = SolverKamino(model, config=config)
+                self.assertEqual(solver.world_contact_capacity, [0, 5, 0])
+                pipeline = newton.CollisionPipeline(model)
+                contacts = pipeline.contacts()
+                state_in, state_out = model.state(), model.state()
+                for _ in range(3):
+                    pipeline.collide(state_in, contacts)
+                    solver.step(state_in, state_out, None, contacts, SIM_DT)
+                    state_in, state_out = state_out, state_in
+                self.assertTrue(np.isfinite(state_in.body_q.numpy()).all())
 
-        solver = SolverKamino(model, config=SolverKamino.Config())
-
+    def test_dropped_contacts_are_counted_and_reported(self):
+        """Latch the contacts dropped by full worlds, report them on the host, and clear them on reset."""
+        expect_contact_capacity_warning(self)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_ground_plane()
+        for _ in range(2):
+            builder.begin_world()
+            body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.099), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+            builder.end_world()
+        model = builder.finalize(device=self.default_device)
+        solver = SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=[1, 8]))
         pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_in, state_out = model.state(), model.state()
 
-        # Kamino's capacity should be equal to the pipeline's capacity.
-        self.assertEqual(solver._contacts_kamino.model_max_contacts_host, pipeline.rigid_contact_max)
+        # Step from the same input so that every step drops the same contacts
+        def simulate():
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, None, contacts, SIM_DT)
 
-    def test_capacity_allocation_for_pipeline_allocated_before_kamino(self):
-        """Verify capacity allocation for a pipeline allocated before Kamino."""
-        model = self._make_three_world_model()
+        # Count the contacts beyond the capacity of world 0, including in graph replays
+        solver.check_contact_capacity()
+        simulate()
+        dropped = solver.contacts_dropped.numpy()
+        self.assertGreater(dropped[0], 0)
+        self.assertEqual(dropped[1], 0)
+        if self.default_device.is_cuda and not wp.config.verify_cuda:
+            with wp.ScopedCapture(device=self.default_device) as capture:
+                simulate()
+            wp.capture_launch(capture.graph)
+            wp.capture_launch(capture.graph)
+            self.assertEqual(solver.contacts_dropped.numpy()[0], 3 * dropped[0])
+        with self.assertRaisesRegex(RuntimeError, r"world 0: \d+ dropped, capacity 1"):
+            solver.check_contact_capacity()
 
-        pipeline = newton.CollisionPipeline(model)
-        solver = SolverKamino(model, config=SolverKamino.Config())
-
-        # Kamino's capacity should be at least as large as the pipeline's capacity. Due to rounding up to the nearest multiple of the world count.
-        self.assertGreaterEqual(solver._contacts_kamino.model_max_contacts_host, pipeline.rigid_contact_max)
+        # Clear the counters of the reset worlds only
+        solver.reset(state_in, world_mask=wp.array([False, True, False], dtype=wp.bool, device=self.default_device))
+        self.assertGreater(solver.contacts_dropped.numpy()[0], 0)
+        solver.reset(state_in, world_mask=wp.array([True, False, False], dtype=wp.bool, device=self.default_device))
+        np.testing.assert_array_equal(solver.contacts_dropped.numpy(), [0, 0])
+        solver.check_contact_capacity()
 
     def test_contact_observables_bind_at_allocation(self):
         """Allocate from the supplied contacts and populate them with Kamino geometry."""
@@ -759,15 +861,14 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
             SolverKamino(model, config=SolverKamino.Config(integrator="moreau"))
 
     def test_external_collisions_preserve_explicit_rigid_contact_max(self):
-        """Verify external collisions preserve an explicit contact capacity."""
+        """Cap each world by an explicit contact capacity without changing it."""
         model = self._make_three_world_model()
-        model.rigid_contact_max = 1000
-
-        solver = SolverKamino(model, config=SolverKamino.Config())
-
-        self.assertEqual(model.rigid_contact_max, 1000)
-        self.assertEqual(solver._contacts_kamino.world_max_contacts_host, [334, 334, 334])
-        self.assertEqual(solver._contacts_kamino.model_max_contacts_host, 1002)
+        for rigid_contact_max, capacity in ((1000, [5, 5, 5]), (2, [2, 2, 2])):
+            with self.subTest(rigid_contact_max=rigid_contact_max):
+                model.rigid_contact_max = rigid_contact_max
+                solver = SolverKamino(model, config=SolverKamino.Config())
+                self.assertEqual(model.rigid_contact_max, rigid_contact_max)
+                self.assertEqual(solver.world_contact_capacity, capacity)
 
         contacts = newton.CollisionPipeline(model).contacts()
         with warnings.catch_warnings(), self.assertNoLogs(level="WARNING"):
@@ -1085,9 +1186,10 @@ class TestSolverKaminoOwnedPipeline(NewtonTestCase):
         model = self._make_model()
         model.rigid_contact_max = 1
         pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, publish_capacity=False)
-        solver = self._make_solver(model, "moreau", pipeline)
+        config = SolverKamino.Config(integrator="moreau", max_contacts_per_world=100)
+        solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
         self.assertEqual(model.rigid_contact_max, 1)
-        self.assertEqual(solver._contacts_kamino.model_max_contacts_host, 64)
+        self.assertEqual(solver.world_contact_capacity, [64])
 
 
 class TestSolverKaminoStatus(NewtonTestCase):
@@ -1480,7 +1582,7 @@ class TestSolverKaminoImpl(NewtonTestCase):
         """
         builder = build_boxes_fourbar()
         model = ModelKamino.from_newton(builder.finalize(device=self.default_device))
-        contacts = ContactsKamino(model=model)
+        contacts = ContactsKamino(capacity=[64] * model.size.num_worlds, device=model.device)
         solver = SolverKaminoImpl(model=model, contacts=contacts)
         self.assertIsInstance(solver, SolverKaminoImpl)
         assert_solver_components(self, solver)
@@ -1502,7 +1604,7 @@ class TestSolverKaminoImpl(NewtonTestCase):
         """
         builder = build_boxes_fourbar(limits=False)
         model = ModelKamino.from_newton(builder.finalize(device=self.default_device))
-        contacts = ContactsKamino(model=model)
+        contacts = ContactsKamino(capacity=[64] * model.size.num_worlds, device=model.device)
         solver = SolverKaminoImpl(model=model, contacts=contacts)
         self.assertIsInstance(solver, SolverKaminoImpl)
         assert_solver_components(self, solver)
@@ -2359,7 +2461,7 @@ class TestSolverKaminoImpl(NewtonTestCase):
             logger.debug("[single]: [init]: single_state_p.lambda_f_j:\n%s\n\n", single_state_p.lambda_f_j)
             logger.debug("[single]: [init]: single_state_p.lambda_tau_j:\n%s\n\n", single_state_p.lambda_tau_j)
         # Create a contacts container for the single-instance system
-        single_contacts = ContactsKamino(model=single_model)
+        single_contacts = ContactsKamino(capacity=[64] * single_model.size.num_worlds, device=single_model.device)
 
         # Create simulator and check if the initial state is consistent with the contents of the builder
         single_solver = SolverKaminoImpl(model=single_model, contacts=single_contacts)
@@ -2471,7 +2573,7 @@ class TestSolverKaminoImpl(NewtonTestCase):
         multi_control = multi_model.control()
 
         # Create a contacts container for the multi-instance system
-        multi_contacts = ContactsKamino(model=multi_model)
+        multi_contacts = ContactsKamino(capacity=[64] * multi_model.size.num_worlds, device=multi_model.device)
 
         # Create simulator and check if the initial state is consistent with the contents of the builder
         multi_solver = SolverKaminoImpl(model=multi_model, contacts=multi_contacts)

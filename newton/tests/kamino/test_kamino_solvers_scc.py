@@ -3797,7 +3797,7 @@ class TestSCCSolver(NewtonTestCase):
 
     @requires("git", "pxr.Usd")
     def test_08b_dr_legs_contact_capacity_scales_with_world_count(self):
-        """Scale DR Legs contact capacity with the replicated world count."""
+        """Reserve the DR Legs contact capacity in every replicated world."""
         if not self.device.is_cuda:
             self.skipTest("Dr Legs multi-world capacity regression uses the CUDA graph path")
 
@@ -3814,10 +3814,9 @@ class TestSCCSolver(NewtonTestCase):
         )
         example = Example(ViewerNull(num_frames=1), args)
 
-        expected_capacity = 72 * world_count
-        self.assertEqual(example.model.rigid_contact_max, expected_capacity)
-        self.assertEqual(example.contacts.rigid_contact_max, expected_capacity)
-        self.assertEqual(example.collision_pipeline.rigid_contact_max, expected_capacity)
+        self.assertEqual(example.solver.world_contact_capacity, [72] * world_count)
+        self.assertGreaterEqual(example.collision_pipeline.rigid_contact_max, 72 * world_count)
+        self.assertEqual(example.contacts.rigid_contact_max, example.collision_pipeline.rigid_contact_max)
 
     @requires("git", "pxr.Usd")
     def test_09_dr_legs_scc_first_contact_remains_finite(self):

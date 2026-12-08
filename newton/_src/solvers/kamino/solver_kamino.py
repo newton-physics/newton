@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -30,7 +30,12 @@ from ...sim import (
     State,
     StateFlags,
 )
-from ...sim.collide import CollisionPipeline, _estimate_rigid_contact_max
+from ...sim.collide import (
+    CollisionPipeline,
+    _estimate_rigid_contact_max,
+    _estimate_rigid_contact_upper_bound_per_world,
+    _estimate_rigid_contacts_per_pair_world,
+)
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
@@ -55,6 +60,44 @@ logger = logging.getLogger(__name__)
 ###
 
 __all__ = ["SolverKamino"]
+
+
+def _validate_max_contacts_per_world(setting: int | Sequence[int] | str) -> None:
+    """Validate a :attr:`SolverKamino.Config.max_contacts_per_world` setting."""
+    if isinstance(setting, str):
+        if setting not in {"estimate", "upper_bound"}:
+            raise ValueError(
+                f"Invalid max_contacts_per_world: {setting!r}. Must be 'estimate', 'upper_bound', "
+                "a non-negative integer or a sequence of non-negative integers."
+            )
+    elif isinstance(setting, (int, np.integer)):
+        if setting < 0:
+            raise ValueError(f"max_contacts_per_world must be non-negative, got {setting}.")
+    elif not all(isinstance(c, (int, np.integer)) and c >= 0 for c in setting):
+        raise ValueError("max_contacts_per_world must contain non-negative integers only.")
+
+
+def _world_contact_capacity(model: Model, setting: int | Sequence[int] | str, rigid_contact_max: int) -> list[int]:
+    """Resolve :attr:`SolverKamino.Config.max_contacts_per_world` into one capacity per world."""
+    world_count = model.world_count
+    if isinstance(setting, str):
+        # Global pairs count toward every world, as in SolverMuJoCo's constraint sizing
+        upper_bound = _estimate_rigid_contact_upper_bound_per_world(model)
+        upper_bound = upper_bound[0] + upper_bound[1:]
+        if setting == "estimate" and model.shape_contact_pair_count > 0:
+            typical = _estimate_rigid_contacts_per_pair_world(model)
+            capacity = np.minimum(typical[0] + typical[1:], upper_bound)
+        else:
+            capacity = upper_bound
+    elif isinstance(setting, (int, np.integer)):
+        capacity = np.full(world_count, int(setting), dtype=np.int64)
+    else:
+        capacity = np.asarray(setting, dtype=np.int64)
+        if capacity.shape != (world_count,):
+            raise ValueError(
+                f"max_contacts_per_world has {capacity.size} entries, but the model has {world_count} worlds."
+            )
+    return np.minimum(capacity, rigid_contact_max).astype(int).tolist()
 
 
 class _PipelineDetector:
@@ -302,6 +345,24 @@ class SolverKamino(SolverBase, CouplingInterface):
         If `None`, default values will be used.
         """
 
+        max_contacts_per_world: int | Sequence[int] | Literal["estimate", "upper_bound"] = "estimate"
+        """
+        The maximum number of contacts in each world.
+
+        - ``"estimate"``: each world's capacity is set based on an estimate, using the typical
+          number of contacts of the shape pairs it contains. This suffices in most cases,
+          but in extreme cases contacts may be dropped, with a warning; use then
+          ``"upper_bound"`` or explicit capacities.
+        - ``"upper_bound"``: each world's capacity is set based on a conservative estimate,
+          mirroring :attr:`~newton.CollisionPipeline.rigid_contact_max`. It uses more memory
+          and computation per world, since the constraint matrices grow with the capacity.
+        - An integer for every world, or a sequence with one entry per world.
+
+        No capacity exceeds the rigid-contact capacity of the collision pipeline.
+        See :meth:`SolverKamino.check_contact_capacity` to detect dropped contacts.\n
+        Defaults to ``"estimate"``.
+        """
+
         rotation_correction: Literal["twopi", "continuous", "none"] = "twopi"
         """
         The rotation correction mode to use for rotational DoFs.\n
@@ -541,6 +602,9 @@ class SolverKamino(SolverBase, CouplingInterface):
                 and self.padmm.penalty_update_method != "fixed"
             ):
                 raise ValueError("Adaptive PADMM penalty updates require `sparse_dynamics=True`.")
+
+            # Ensure the contact capacities are valid
+            _validate_max_contacts_per_world(self.max_contacts_per_world)
 
             # Conversion to JointCorrectionMode will raise an error if the input string is invalid.
             JointCorrectionMode.from_string(self.rotation_correction)
@@ -935,27 +999,19 @@ class SolverKamino(SolverBase, CouplingInterface):
             device=model.device,
         )
 
-        # Allocate Kamino contacts to match the capacity of the Newton collision pipeline
-        world_count = self.model.world_count
+        # Allocate Kamino contacts with the contact capacity of each world
         if collision_pipeline is not None:
             # Match the owned pipeline, which need not publish its capacity to the model
             rigid_contact_max = collision_pipeline.rigid_contact_max
-        else:
-            if self.model.rigid_contact_max is None or (
-                self.model.rigid_contact_max == 0 and not self.model._contact_capacity_initialized
-            ):
-                estimated_contacts = _estimate_rigid_contact_max(model)
-                # Write back to the model to ensure the CollisionPipeline capacity is consistent.
-                model.rigid_contact_max = ((estimated_contacts + world_count - 1) // world_count) * world_count
+        elif model.rigid_contact_max is not None and (
+            model.rigid_contact_max > 0 or model._contact_capacity_initialized
+        ):
             rigid_contact_max = model.rigid_contact_max
-
-        # Round up to the nearest multiple of the world count to account for Kamino's per world capacity.
-        # NOTE: An owned pipeline without capacity allocates no contacts, since ContactsKamino reads
-        # a zero capacity as its default capacity.
-        # TODO: Bound the per-world capacity more tightly.
+        else:
+            rigid_contact_max = _estimate_rigid_contact_max(model)
+        world_max_contacts = _world_contact_capacity(model, config.max_contacts_per_world, rigid_contact_max)
         self._contacts_kamino = None
-        if collision_pipeline is None or rigid_contact_max > 0:
-            world_max_contacts = [(rigid_contact_max + world_count - 1) // world_count] * world_count
+        if sum(world_max_contacts) > 0:
             self._contacts_kamino = self._kamino.ContactsKamino(
                 capacity=world_max_contacts,
                 device=self.model.device,
@@ -1062,6 +1118,55 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         return self._solver_kamino.solver_status
 
+    @property
+    def world_contact_capacity(self) -> list[int]:
+        """The contact capacity of each world, resolved from :attr:`Config.max_contacts_per_world`."""
+        if self._contacts_kamino is None:
+            return [0] * self.model.world_count
+        return list(self._contacts_kamino.world_max_contacts_host)
+
+    @property
+    def contacts_dropped(self) -> wp.array[wp.int32] | None:
+        """Per-world number of contacts dropped because their world's contact capacity was full.
+
+        Counts accumulate over steps until :meth:`reset` resets the world. The array aliases
+        the solver's device-resident storage, so kernels can read it without host
+        synchronization, also under CUDA graph capture. Shape ``(world_count,)``, or ``None``
+        when no world has a contact capacity.
+        """
+        if self._contacts_kamino is None:
+            return None
+        return self._contacts_kamino.world_contacts_dropped
+
+    def check_contact_capacity(self) -> None:
+        """Raise if any world dropped contacts since its last :meth:`reset`.
+
+        Kamino sizes the contact constraints of each world for
+        :attr:`world_contact_capacity` contacts and drops the contacts beyond it, see
+        :attr:`Config.max_contacts_per_world`. Contacts that the collision pipeline drops
+        because its own buffer is full are not counted. Reads :attr:`contacts_dropped` on
+        the host, so call it outside CUDA graph capture, for example at the end of a rollout.
+
+        Raises:
+            RuntimeError: If called during graph capture, or if any world dropped contacts.
+        """
+        if self.model.device.is_capturing:
+            raise RuntimeError("check_contact_capacity() must run outside CUDA graph capture")
+        if self._contacts_kamino is None:
+            return
+        dropped = self._contacts_kamino.world_contacts_dropped.numpy()
+        worlds = np.flatnonzero(dropped)
+        if worlds.size == 0:
+            return
+        capacity = np.asarray(self._contacts_kamino.world_max_contacts_host)
+        shown = ", ".join(f"world {w}: {dropped[w]} dropped, capacity {capacity[w]}" for w in worlds[:5])
+        more = f", and {worlds.size - 5} more worlds" if worlds.size > 5 else ""
+        raise RuntimeError(
+            f"SolverKamino dropped {int(dropped.sum())} contacts in {worlds.size} of {self.model.world_count} worlds "
+            f"since their last reset ({shown}{more}). Increase SolverKamino.Config.max_contacts_per_world, "
+            f'for example to "upper_bound" or to explicit capacities.'
+        )
+
     @override
     def reset(
         self,
@@ -1157,6 +1262,8 @@ class SolverKamino(SolverBase, CouplingInterface):
             world_mask=pose_world_mask,
             body_wid=self._model_kamino.bodies.wid,
         )
+        if self._contacts_kamino is not None:
+            self._contacts_kamino.clear_contacts_dropped(local_world_mask)
         try:
             self._solver_kamino.reset(
                 state=state_kamino,

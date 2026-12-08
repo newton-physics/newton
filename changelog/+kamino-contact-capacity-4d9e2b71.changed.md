@@ -1,0 +1,1 @@
+Stop deriving the per-world contact capacity of `SolverKamino` from `Model.rigid_contact_max`, which now only caps each world's capacity. Set `SolverKamino.Config.max_contacts_per_world` instead of `Model.rigid_contact_max = n * world_count` to reserve `n` contacts per world.

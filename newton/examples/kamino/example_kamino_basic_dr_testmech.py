@@ -62,12 +62,10 @@ class Example:
         # Create the model from the builder
         self.model = builder.finalize(skip_validation_joints=True)
 
-        # The mechanism is simulated without collisions, so reserve only a
-        # single contact slot per world.
-        self.model.rigid_contact_max = self.world_count
-
         # Create the Kamino solver for the given model
         self.config = newton.solvers.SolverKamino.Config.from_model(self.model)
+        # The mechanism is simulated without collisions
+        self.config.max_contacts_per_world = 0
         self.config.use_fk_solver = False
         self.config.padmm.max_iterations = 200
         self.config.padmm.primal_tolerance = 1e-6

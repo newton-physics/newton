@@ -18,7 +18,7 @@ from newton.tests.unittest_utils import MODULE_LOAD_OUTPUT_RE, NEWTON_ASSET_DOWN
 
 __all__ = ["expect_contact_capacity_warning", "setup_test_output", "setup_tests", "test_context"]
 
-_CONTACT_CAPACITY_WARNING_RE = r"^Warning: Kamino per-world contact capacity exceeded\..*\n?"
+_CONTACT_CAPACITY_WARNING_RE = r"^Warning: Kamino dropped contacts of world \d+ beyond its capacity.*\n?"
 
 
 def setup_test_output(test: NewtonTestCase, verbose: bool = False):

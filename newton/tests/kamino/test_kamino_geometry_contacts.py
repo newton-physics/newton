@@ -611,39 +611,19 @@ class TestGeometryContacts(NewtonTestCase):
         self.assertEqual(len(contacts.mode), contacts.default_max_world_contacts)
         self.assertEqual(len(contacts.remap), contacts.default_max_world_contacts)
 
-    def test_multiple_default_allocations(self):
-        num_worlds = 10
-        capacities = [0] * num_worlds
-        contacts = ContactsKamino(capacity=capacities, device=self.default_device, remappable=True)
+    def test_zero_world_allocations(self):
+        # Keep the zero capacities of a list
+        contacts = ContactsKamino(capacity=[0, 3, 0], device=self.default_device, remappable=True)
+        self.assertEqual(contacts.world_max_contacts_host, [0, 3, 0])
+        self.assertEqual(contacts.model_max_contacts_host, 3)
+        self.assertEqual(contacts.world_max_contacts.numpy().tolist(), [0, 3, 0])
+        self.assertEqual(contacts.world_contacts_dropped.numpy().tolist(), [0, 0, 0])
+        self.assertEqual(len(contacts.wid), 3)
 
-        model_max_contacts = contacts.model_max_contacts.numpy()
-        model_active_contacts = contacts.model_active_contacts.numpy()
-        self.assertEqual(len(contacts.model_max_contacts), 1)
-        self.assertEqual(len(contacts.model_active_contacts), 1)
-        self.assertEqual(model_max_contacts[0], num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(model_active_contacts[0], 0)
-
-        world_max_contacts = contacts.world_max_contacts.numpy()
-        world_active_contacts = contacts.world_active_contacts.numpy()
-        self.assertEqual(len(contacts.world_max_contacts), num_worlds)
-        self.assertEqual(len(contacts.world_active_contacts), num_worlds)
-        for i in range(num_worlds):
-            self.assertEqual(world_max_contacts[i], contacts.default_max_world_contacts)
-            self.assertEqual(world_active_contacts[i], 0)
-        self.assertEqual(len(contacts.wid), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.cid), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.gid_AB), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.bid_AB), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.position_A), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.position_B), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.gapfunc), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.frame), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.material), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.key), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.reaction), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.velocity), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.mode), num_worlds * contacts.default_max_world_contacts)
-        self.assertEqual(len(contacts.remap), num_worlds * contacts.default_max_world_contacts)
+        # Skip allocations when every world has a zero capacity
+        contacts = ContactsKamino(capacity=[0] * 10, device=self.default_device, remappable=True)
+        with self.assertRaises(RuntimeError):
+            _ = contacts.data
 
     def test_multiple_custom_allocations(self):
         capacities = [10, 20, 30, 40, 50, 60]
@@ -1239,12 +1219,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         small_capacity = max(1, nc // 3)
         self.assertLess(small_capacity, nc)
         kamino_small = ContactsKamino(capacity=small_capacity, device=self.default_device)
-        with self.assertLogs(level="WARNING") as logs:
-            convert_contacts_newton_to_kamino(model, state, contacts, kamino_small)
-        self.assertTrue(
-            any("active contacts may be truncated" in message for message in logs.output),
-            "An undersized Kamino contact buffer must warn about possible truncation",
-        )
+        convert_contacts_newton_to_kamino(model, state, contacts, kamino_small)
         nc_small = int(kamino_small.model_active_contacts.numpy()[0])
         self.assertLessEqual(
             nc_small,
@@ -1252,14 +1227,14 @@ class TestGeometryContactConversions(NewtonTestCase):
             f"Active count {nc_small} must not exceed Kamino capacity {small_capacity}",
         )
         self.assertEqual(int(kamino_small._data._contact_overflow_warning_emitted.numpy()[0]), 1)
+        self.assertEqual(int(kamino_small.world_contacts_dropped.numpy()[0]), nc - nc_small)
 
-        with self.assertLogs(level="WARNING"):
-            convert_contacts_newton_to_kamino(model_nc, state_nc, contacts_nc, kamino_small)
+        # The warning re-arms on every conversion, while the dropped count accumulates
+        convert_contacts_newton_to_kamino(model_nc, state_nc, contacts_nc, kamino_small)
         self.assertEqual(int(kamino_small._data._contact_overflow_warning_emitted.numpy()[0]), 0)
-
-        with self.assertLogs(level="WARNING"):
-            convert_contacts_newton_to_kamino(model, state, contacts, kamino_small)
+        convert_contacts_newton_to_kamino(model, state, contacts, kamino_small)
         self.assertEqual(int(kamino_small._data._contact_overflow_warning_emitted.numpy()[0]), 1)
+        self.assertEqual(int(kamino_small.world_contacts_dropped.numpy()[0]), 2 * (nc - nc_small))
         # Geometry must be sound for whatever was kept.
         bid_AB = kamino_small.bid_AB.numpy()[:nc_small]
         for i in range(nc_small):
@@ -1344,14 +1319,10 @@ class TestGeometryContactConversions(NewtonTestCase):
         self.assertGreater(input_count, 2)
 
         kamino = ContactsKamino(capacity=[1, 1], device=self.default_device)
-        with self.assertLogs(level="WARNING") as logs:
-            convert_contacts_newton_to_kamino(model, state, contacts, kamino)
-        self.assertTrue(
-            any("active contacts may be truncated" in message for message in logs.output),
-            "An undersized per-world contact buffer must warn about possible truncation",
-        )
+        convert_contacts_newton_to_kamino(model, state, contacts, kamino)
 
         np.testing.assert_array_equal(kamino.world_active_contacts.numpy(), [1, 1])
+        self.assertEqual(int(kamino.world_contacts_dropped.numpy().sum()), input_count - 2)
         self.assertEqual(int(kamino.model_active_contacts.numpy()[0]), 2)
         bid_AB = kamino.bid_AB.numpy()[:2]
         self.assertTrue(np.all(bid_AB[:, 1] >= 0))
@@ -1578,8 +1549,8 @@ class TestGeometryContactConversions(NewtonTestCase):
                 cfg=builder.ShapeConfig(mu=0.5, mu_torsional=0.06, mu_rolling=0.08),
             )
             model = builder.finalize(device=self.default_device)
-            kamino = ModelKamino.from_newton(model)
-            contacts = ContactsKamino(model=kamino, device=self.default_device, remappable=True)
+            ModelKamino.from_newton(model)
+            contacts = ContactsKamino(capacity=[8], device=self.default_device, remappable=True)
             state = model.state()
             external_pipeline = newton.CollisionPipeline(model, rigid_contact_max=contacts.model_max_contacts_host)
             external = external_pipeline.contacts()
@@ -1611,8 +1582,8 @@ class TestGeometryContactConversions(NewtonTestCase):
             builder.add_shape_sphere(body, radius=0.5)
             builder.add_shape_sphere(-1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.5), wp.quat_identity()), radius=0.5)
             model = builder.finalize(device=self.default_device)
-            kamino = ModelKamino.from_newton(model)
-            contacts = ContactsKamino(model=kamino, device=self.default_device, remappable=True)
+            ModelKamino.from_newton(model)
+            contacts = ContactsKamino(capacity=[8], device=self.default_device, remappable=True)
             state = model.state()
             external_pipeline = newton.CollisionPipeline(model, rigid_contact_max=contacts.model_max_contacts_host)
             external = external_pipeline.contacts()

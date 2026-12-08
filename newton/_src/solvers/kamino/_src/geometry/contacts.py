@@ -39,7 +39,6 @@ from .....sim.model import Model
 from .....sim.state import State
 from ..core.bodies import is_immovable_for_kamino
 from ..core.materials import MaterialMixMode, make_get_mixed_material_pair_property
-from ..core.model import ModelKamino
 from ..core.types import (
     to_warp_int32_array,
 )
@@ -222,6 +221,13 @@ class ContactsKaminoData:
     world_active_contacts: wp.array[wp.int32] | None = None
     """
     The number of active contacts detected in each world.
+    Shape of ``(num_worlds,)``.
+    """
+
+    world_contacts_dropped: wp.array[wp.int32] | None = None
+    """
+    The number of contacts dropped in each world because its capacity was full.
+    Accumulates over conversions; :meth:`clear` and :meth:`reset` leave it unchanged.
     Shape of ``(num_worlds,)``.
     """
 
@@ -410,35 +416,44 @@ def make_contact_frame_xnorm(n: wp.vec3f) -> wp.mat33f:
     return wp.mat33f(n.x, t.x, o.x, n.y, t.y, o.y, n.z, t.z, o.z)
 
 
-@wp.func
-def _print_world_contact_capacity_warning():
-    wp.printf("Warning: Kamino per-world contact capacity exceeded. Increase the per-world contact capacity.\n")
+@wp.kernel(enable_backward=False)
+def _clear_masked_world_counts(world_mask: wp.array[wp.bool], counts: wp.array[wp.int32]):
+    wid = wp.tid()
+    if world_mask[wid]:
+        counts[wid] = 0
 
 
 @wp.func
-def _print_model_contact_capacity_warning():
-    wp.printf("Warning: Kamino model contact capacity exceeded. Increase the model contact capacity.\n")
+def _print_world_contact_capacity_warning(wid: wp.int32, world_max_contacts: wp.int32):
+    wp.printf(
+        "Warning: Kamino dropped contacts of world %d beyond its capacity of %d contacts. "
+        "Increase SolverKamino.Config.max_contacts_per_world, see SolverKamino.check_contact_capacity().\n",
+        wid,
+        world_max_contacts,
+    )
 
 
 @wp.func
 def reserve_contact_capacity(
-    model_max_contacts: wp.int32,
     world_max_contacts: wp.int32,
     wid: wp.int32,
     num_contacts: wp.int32,
     contact_model_num: wp.array[wp.int32],
     contact_world_num: wp.array[wp.int32],
+    world_contacts_dropped: wp.array[wp.int32],
     contact_overflow_warning_emitted: wp.array[wp.int32],
 ) -> wp.vec3i:
     """Reserve contact capacity atomically in the per-world and model counters.
 
+    The model buffer holds the sum of the world capacities, so only the world capacity is checked.
+
     Args:
-        model_max_contacts: Contact capacity of the model buffer.
         world_max_contacts: Contact capacity of world ``wid``.
         wid: World index of the contacts to reserve.
         num_contacts: Number of contacts requested.
         contact_model_num: Model-level active contact counter, shape ``(1,)``.
         contact_world_num: Per-world active contact counters, shape ``(num_worlds,)``.
+        world_contacts_dropped: Per-world counters of the contacts that did not fit, shape ``(num_worlds,)``.
         contact_overflow_warning_emitted: One-time overflow warning flag, shape ``(1,)``.
 
     Returns:
@@ -447,48 +462,20 @@ def reserve_contact_capacity(
         ``num_contacts``; callers requesting more than one contact must write only
         ``num_reserved`` contacts starting at ``world_contact_index`` and ``model_index``.
     """
-    # Note: the world counter must be incremented first to ensure that once
-    # a thread increments the global counter, it won't decrease it again after
-    # because its world is saturated (leading to potential non-unique
-    # mcid in other threads working on other worlds)
-    # The decrease to the world counter if the model is saturated is not
-    # problematic because the model is saturated for all threads in all worlds anyway.
+    # Reserve world capacity, keeping the world counter equal to the number of contacts retained
     wcio = wp.atomic_add(contact_world_num, wid, num_contacts)
-    if wcio >= world_max_contacts:
-        wp.atomic_sub(contact_world_num, wid, num_contacts)
+    num_reserved = wp.clamp(world_max_contacts - wcio, 0, num_contacts)
+    if num_reserved < num_contacts:
+        wp.atomic_sub(contact_world_num, wid, num_contacts - num_reserved)
+        wp.atomic_add(world_contacts_dropped, wid, num_contacts - num_reserved)
         if wp.atomic_exch(contact_overflow_warning_emitted, 0, 1) == 0:
-            _print_world_contact_capacity_warning()
+            _print_world_contact_capacity_warning(wid, world_max_contacts)
+    if num_reserved == 0:
         return wp.vec3i(0, -1, -1)
 
-    # Handle case where this thread saturated the world and only partial contacts can be written
-    max_num_contacts = wp.min(world_max_contacts - wcio, num_contacts)
-    if max_num_contacts < num_contacts:
-        # Keep the world counter equal to the number of contacts retained.
-        wp.atomic_sub(contact_world_num, wid, num_contacts - max_num_contacts)
-        if wp.atomic_exch(contact_overflow_warning_emitted, 0, 1) == 0:
-            _print_world_contact_capacity_warning()
-
-    # Reserve model capacity only after the world reservation has been capped.
-    mcio = wp.atomic_add(contact_model_num, 0, max_num_contacts)
-    if mcio >= model_max_contacts:
-        wp.atomic_sub(contact_model_num, 0, max_num_contacts)
-        # Model saturation applies to every world, so this rollback is safe.
-        wp.atomic_sub(contact_world_num, wid, max_num_contacts)
-        if wp.atomic_exch(contact_overflow_warning_emitted, 0, 1) == 0:
-            _print_model_contact_capacity_warning()
-        return wp.vec3i(0, -1, -1)
-
-    # Handle case where this thread saturated the model and only partial contacts can be written
-    max_num_contacts_prev = max_num_contacts
-    max_num_contacts = wp.min(model_max_contacts - mcio, max_num_contacts_prev)
-    if max_num_contacts < max_num_contacts_prev:
-        # Release capacity for contacts that cannot fit in the model buffer.
-        wp.atomic_sub(contact_model_num, 0, max_num_contacts_prev - max_num_contacts)
-        wp.atomic_sub(contact_world_num, wid, max_num_contacts_prev - max_num_contacts)
-        if wp.atomic_exch(contact_overflow_warning_emitted, 0, 1) == 0:
-            _print_model_contact_capacity_warning()
-
-    return wp.vec3i(max_num_contacts, wcio, mcio)
+    # Reserve the model buffer slots
+    mcio = wp.atomic_add(contact_model_num, 0, num_reserved)
+    return wp.vec3i(num_reserved, wcio, mcio)
 
 
 ###
@@ -507,7 +494,6 @@ class ContactsKamino:
 
     def __init__(
         self,
-        model: ModelKamino | None = None,
         capacity: int | list[int] | None = None,
         default_max_contacts: int | None = None,
         device: wp.DeviceLike = None,
@@ -517,20 +503,14 @@ class ContactsKamino:
         Initializes a new ContactsKamino container.
 
         Args:
-            model:
-                The model container holding the time-invariant data of the system being simulated.
-                If provided, the contacts will be finalized using the contact allocation meta-data of the model.
-                Cannot be specified together with `capacity`.
-                If `None``, and `capacity` is also `None`, the contacts will be created empty without
-                allocating data, and can be finalized later by providing model/capacity to `finalize`.
             capacity:
-                The maximum number of contacts to allocate if no model is provided.
+                The maximum number of contacts to allocate.
                 If an integer is provided, it specifies the capacity for a single world.
                 If a list of integers is provided, it specifies the capacity for each world.
-                Cannot be specified together with `model`.
+                If `None`, the contacts will be created empty without allocating data,
+                and can be finalized later by providing a capacity to `finalize`.
             default_max_contacts:
-                The default maximum number of contacts per world, if no model and no positive capacity
-                are provided.
+                The default maximum number of contacts of a single world given a zero capacity.
                 If `None`, uses the default value of 128.
             device:
                 The device on which to allocate the contacts data.
@@ -552,8 +532,8 @@ class ContactsKamino:
         self._data: ContactsKaminoData = ContactsKaminoData()
 
         # If a capacity is specified, finalize the contacts data allocation
-        if model is not None or capacity is not None:
-            self.finalize(model=model, capacity=capacity, device=device, remappable=remappable)
+        if capacity is not None:
+            self.finalize(capacity=capacity, device=device, remappable=remappable)
 
     ###
     # Properties
@@ -562,8 +542,8 @@ class ContactsKamino:
     @property
     def default_max_world_contacts(self) -> int:
         """
-        Returns the default maximum number of contacts per world.
-        This value is used when the capacity at allocation-time is unspecified or equals 0.
+        Returns the default maximum number of contacts of a single world.
+        This value is used when the integer capacity at allocation-time equals 0.
         """
         return self._default_max_world_contacts
 
@@ -647,6 +627,15 @@ class ContactsKamino:
         """
         self._assert_has_data()
         return self._data.world_active_contacts
+
+    @property
+    def world_contacts_dropped(self) -> wp.array[wp.int32]:
+        """
+        Returns the number of contacts dropped in each world because its capacity was full.
+        Shape of ``(num_worlds,)``.
+        """
+        self._assert_has_data()
+        return self._data.world_contacts_dropped
 
     @property
     def wid(self) -> wp.array[wp.int32]:
@@ -809,59 +798,52 @@ class ContactsKamino:
     # Operations
     ###
 
+    def clear_contacts_dropped(self, world_mask: wp.array[wp.bool] | None = None):
+        """
+        Zeros the dropped-contact counters of all worlds, or of the worlds selected by ``world_mask``.
+
+        Args:
+            world_mask: Optional per-world selection, shape ``(num_worlds,)``.
+        """
+        if self._data.world_contacts_dropped is None:
+            return
+        if world_mask is None:
+            self._data.world_contacts_dropped.zero_()
+            return
+        wp.launch(
+            _clear_masked_world_counts,
+            dim=len(self._data.world_contacts_dropped),
+            inputs=[world_mask],
+            outputs=[self._data.world_contacts_dropped],
+            device=self._device,
+        )
+
     def finalize(
         self,
-        model: ModelKamino | None = None,
-        capacity: int | list[int] | None = None,
+        capacity: int | list[int],
         device: wp.DeviceLike = None,
         remappable: bool = False,
     ):
         """
-        Finalizes the contacts data allocations based on the specified model or capacity.
+        Finalizes the contacts data allocations based on the specified capacity.
+
+        The model capacity is the sum of the world capacities, so a contact that fits in
+        its world always fits in the model buffer.
 
         Args:
-            model:
-                The model container holding the time-invariant data of the system being simulated.
-                If provided, the contacts will be finalized using the contact allocation meta-data of the model.
-                Cannot be specified together with `capacity`.
             capacity:
-                The maximum number of contacts to allocate if no model is provided.
+                The maximum number of contacts to allocate.
                 If an integer is provided, it specifies the capacity for a single world.
                 If a list of integers is provided, it specifies the capacity for each world.
-                Cannot be specified together with `model`.
             device:
-                The device on which to allocate the contacts data, if no model is provided.
+                The device on which to allocate the contacts data.
             remappable:
                 Whether to allocate a buffer necessary for consistent mapping of Kamino and Newton
                 contacts during conversions. Defaults to `False`, to be set to `True` if these
                 contacts need to be converted from/to Newton contacts (e.g. if Kamino is used
                 through the Newton API).
         """
-        # Raise errors if both model and capacity are provided or both are None
-        if model is not None and capacity is not None:
-            raise ValueError("Expected either 'model' or 'capacity' argument to be provided, but not both.")
-        if model is None and capacity is None:
-            raise ValueError("Expected either 'model' or 'capacity' argument to be provided, but got neither")
-
-        # The memory allocation requires the total number of contacts (over multiple worlds)
-        # as well as the contacts capacities for each world. Corresponding sizes are defaulted to 0 (empty).
-        model_max_contacts = 0
-        world_max_contacts = [0]
-
-        # If a model is provided, extract the required contacts capacity from that
-        if model is not None:
-            model_max_contacts: int = 0
-            world_max_contacts: list[int] = [0 for _ in range(model.size.num_worlds)]
-            if model.geoms.model_minimum_contacts > 0:
-                model_max_contacts = model.geoms.model_minimum_contacts
-                world_max_contacts = model.geoms.world_minimum_contacts
-            else:
-                num_worlds = model.size.num_worlds
-                world_max_contacts = [model_max_contacts // num_worlds] * num_worlds
-            capacity = world_max_contacts
-            self._device = model.device
-        else:
-            self._device = device
+        self._device = device
 
         # If the capacity is a list, this means we are allocating for multiple worlds
         if isinstance(capacity, list):
@@ -870,10 +852,8 @@ class ContactsKamino:
             for i in range(len(capacity)):
                 if capacity[i] < 0:
                     raise ValueError(f"`capacity[{i}]` must be a non-negative integer")
-                if capacity[i] == 0:
-                    capacity[i] = self._default_max_world_contacts
-            model_max_contacts = sum(capacity)
-            world_max_contacts = capacity
+            world_max_contacts = list(capacity)
+            model_max_contacts = sum(world_max_contacts)
 
         # If the capacity is a single integer, this means we are allocating for a single world
         elif isinstance(capacity, int):
@@ -901,6 +881,7 @@ class ContactsKamino:
                 model_active_contacts=wp.zeros(shape=1, dtype=wp.int32),
                 world_max_contacts=to_warp_int32_array(world_max_contacts),
                 world_active_contacts=wp.zeros(shape=len(world_max_contacts), dtype=wp.int32),
+                world_contacts_dropped=wp.zeros(shape=len(world_max_contacts), dtype=wp.int32),
                 _contact_overflow_warning_emitted=wp.zeros(shape=1, dtype=wp.int32),
                 wid=wp.full(value=-1, shape=(model_max_contacts,), dtype=wp.int32),
                 cid=wp.full(value=-1, shape=(model_max_contacts,), dtype=wp.int32),
@@ -980,9 +961,7 @@ def make_convert_contacts_newton_to_kamino(
     def _convert_contacts_newton_to_kamino(
         # Inputs:
         num_worlds: wp.int32,
-        kamino_model_max_contacts: wp.array[wp.int32],
         kamino_world_max_contacts: wp.array[wp.int32],
-        contact_overflow_warning_emitted: wp.array[wp.int32],
         newton_count: wp.array[wp.int32],
         newton_shape0: wp.array[wp.int32],
         newton_shape1: wp.array[wp.int32],
@@ -1019,6 +998,8 @@ def make_convert_contacts_newton_to_kamino(
         # Outputs:
         kamino_model_active: wp.array[wp.int32],
         kamino_world_active: wp.array[wp.int32],
+        kamino_world_dropped: wp.array[wp.int32],
+        contact_overflow_warning_emitted: wp.array[wp.int32],
         kamino_wid: wp.array[wp.int32],
         kamino_cid: wp.array[wp.int32],
         kamino_gid_AB: wp.array[wp.vec2i],
@@ -1085,9 +1066,8 @@ def make_convert_contacts_newton_to_kamino(
         if wid < 0 or wid >= num_worlds:
             return
 
-        # Retrieve per-world/global contact capacities
+        # Retrieve the per-world contact capacity
         world_max_contacts = kamino_world_max_contacts[wid]
-        model_max_contacts = kamino_model_max_contacts[0]
 
         # Body-local → world-space
         X_0 = wp.transform_identity()
@@ -1184,12 +1164,12 @@ def make_convert_contacts_newton_to_kamino(
         q_frame = wp.quat_from_matrix(make_contact_frame_znorm(normal))
 
         reservation = reserve_contact_capacity(
-            model_max_contacts,
             world_max_contacts,
             wid,
             1,
             kamino_model_active,
             kamino_world_active,
+            kamino_world_dropped,
             contact_overflow_warning_emitted,
         )
         if reservation[0] == 0:
@@ -1485,21 +1465,12 @@ def convert_contacts_newton_to_kamino(
             f"contacts_out.device={contacts_out.device}"
         )
 
-    # Issue warning to the user if the number of contacts to
-    # convert exceeds the capacity of the output contacts.
-    if contacts_in.rigid_contact_max > contacts_out.model_max_contacts_host:
-        logger.warning(
-            "Newton `rigid_contact_max` (%d) exceeds Kamino `model_max_contacts_host` (%d); active contacts may be truncated.",
-            contacts_in.rigid_contact_max,
-            contacts_out.model_max_contacts_host,
-        )
-
     # Skip conversion of contact forces if not requested
     contacts_in_force = contact_f if convert_forces else None
 
     # Scan every Newton contact slot so saturated worlds cannot prevent later
     # worlds from filling their own capacity. The kernel skips inactive slots
-    # and enforces per-world and model limits.
+    # and enforces the per-world limits.
     max_converted_contacts = contacts_in.rigid_contact_max
 
     # Clear the output contacts to reset the active contact
@@ -1521,9 +1492,7 @@ def convert_contacts_newton_to_kamino(
         dim=max_converted_contacts,
         inputs=[
             wp.int32(model.world_count),
-            contacts_out.model_max_contacts,
             contacts_out.world_max_contacts,
-            contacts_out._data._contact_overflow_warning_emitted,
             contacts_in.rigid_contact_count,
             contacts_in.rigid_contact_shape0,
             contacts_in.rigid_contact_shape1,
@@ -1561,6 +1530,8 @@ def convert_contacts_newton_to_kamino(
         outputs=[
             contacts_out.model_active_contacts,
             contacts_out.world_active_contacts,
+            contacts_out.world_contacts_dropped,
+            contacts_out._data._contact_overflow_warning_emitted,
             contacts_out.wid,
             contacts_out.cid,
             contacts_out.gid_AB,

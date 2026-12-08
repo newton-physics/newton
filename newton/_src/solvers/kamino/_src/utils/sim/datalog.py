@@ -157,7 +157,7 @@ class SimulationLogger:
         # Log unilateral constraints info
         if self._sim.limits.model_max_limits_host > 0:
             self.log_num_limits[self._frames] = self._sim.limits.model_active_limits.numpy()[0]
-        if self._sim.contacts.model_max_contacts_host > 0:
+        if self._sim.contacts is not None:
             self.log_num_contacts[self._frames] = self._sim.contacts.data.model_active_contacts.numpy()[0]
 
         # Log PADMM solver info

@@ -10,7 +10,11 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.sim.collide import _estimate_rigid_contact_max_per_world, _estimate_rigid_contacts_per_pair_world
+from newton._src.sim.collide import (
+    _estimate_rigid_contact_max_per_world,
+    _estimate_rigid_contact_upper_bound_per_world,
+    _estimate_rigid_contacts_per_pair_world,
+)
 from newton._src.sim.model import _pack_shape_pair_codes, _ShapeCollisionFilterPairs
 from newton._src.sim.shape_contact_pairs import (
     _shape_contact_pair_count_for_mask,
@@ -19,9 +23,7 @@ from newton._src.sim.shape_contact_pairs import (
     _ShapeContactPairs,
 )
 from newton._src.solvers.coupled.model_view import ModelView
-from newton._src.solvers.kamino._src.core.conversions import compute_required_contact_capacity
 from newton._src.solvers.kamino._src.core.model import ModelKamino
-from newton._src.solvers.kamino._src.core.shapes import max_contacts_for_shape_pair
 from newton._src.viewer.viewer_file import depointer_as_key, pointer_as_key, transfer_to_model
 from newton.tests.unittest_utils import add_function_test, get_selected_cuda_test_devices, get_test_devices
 
@@ -110,12 +112,14 @@ class TestShapeContactPairs(unittest.TestCase):
         for device in get_test_devices():
             model = builder.finalize(device=device)
             view = ModelView(model, "replacement")
-            self.assertEqual(compute_required_contact_capacity(view), (6, [3, 3]))
+            np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(view), [0, 15, 15])
             for pairs in (replacement, replacement[:3]):
                 with self.subTest(device=device, pairs=len(pairs)):
                     model.shape_contact_pairs = wp.array(pairs, dtype=wp.vec2i, device=device)
                     self.assertEqual(view.shape_contact_pair_count, len(pairs))
-                    self.assertEqual(compute_required_contact_capacity(view), (len(pairs), [len(pairs), 0]))
+                    np.testing.assert_array_equal(
+                        _estimate_rigid_contact_upper_bound_per_world(view), [0, 5 * len(pairs), 0]
+                    )
                     self.assertEqual(_estimate_rigid_contact_max_per_world(view, 100), 5 * len(pairs))
                     pipeline = newton.CollisionPipeline(view)
                     contacts = pipeline.contacts()
@@ -357,7 +361,7 @@ class TestShapeContactPairs(unittest.TestCase):
         """Keep inherited pairs, totals and summaries consistent across view overrides."""
         model = _make_builder().finalize(device="cpu")
         counts = _shape_contact_pair_counts(model)
-        capacity = compute_required_contact_capacity(model)
+        capacity = _estimate_rigid_contact_upper_bound_per_world(model)
         views = []
         with mock.patch.object(_ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")):
             for name, value in (
@@ -374,14 +378,15 @@ class TestShapeContactPairs(unittest.TestCase):
                     with self.subTest(override=name, view=candidate.name):
                         np.testing.assert_array_equal(_shape_contact_pair_counts(candidate), counts)
                         self.assertEqual(candidate.shape_contact_pair_count, int(counts.sum()))
-                        if name != "shape_count":
-                            self.assertEqual(compute_required_contact_capacity(candidate), capacity)
+                        # The pipeline routes shapes by their flags
+                        if name not in ("shape_count", "shape_flags"):
+                            np.testing.assert_array_equal(
+                                _estimate_rigid_contact_upper_bound_per_world(candidate), capacity
+                            )
                         views.append(candidate)
         self.assertIsNone(model._shape_contact_pairs)
         for view in views:
             self.assertIs(view.shape_contact_pairs, model.shape_contact_pairs)
-            if view.shape_count == model.shape_count:
-                self.assertEqual(compute_required_contact_capacity(view), capacity)
 
     def test_supplied_pair_array_replacements(self):
         """Refresh per-world and masked capacity estimates after replacing supplied pairs."""
@@ -406,7 +411,9 @@ class TestShapeContactPairs(unittest.TestCase):
                     np.testing.assert_array_equal(_shape_contact_pair_counts(model), counts)
                     np.testing.assert_array_equal(_shape_contact_pair_counts(model, shape_mask=mask), masked_counts)
                     self.assertEqual(_estimate_rigid_contact_max_per_world(model, 100), estimate)
-                    self.assertEqual(compute_required_contact_capacity(model), (2, counts[1:]))
+                    np.testing.assert_array_equal(
+                        _estimate_rigid_contact_upper_bound_per_world(model), 5 * np.asarray(counts)
+                    )
                     self.assertEqual(model.shape_contact_pair_count, 2)
 
     def test_per_world_contact_estimate_counts_masked_pairs(self):
@@ -530,21 +537,18 @@ class TestShapeContactPairs(unittest.TestCase):
                     add_shape(builder.add_body())
                 builder.end_world()
                 model = builder.finalize(device=device)
-                types = model.shape_type.numpy()
-                expected = sum(
-                    sum(max_contacts_for_shape_pair(int(types[a]), int(types[b])))
-                    for a, b in itertools.combinations(range(4), 2)
-                )
+                pair_count = global_count * (global_count - 1) // 2
+                expected = [5 * pair_count, 5 * (6 - pair_count)]
                 with mock.patch.object(
                     _ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")
                 ):
-                    kamino = ModelKamino.from_newton(model)
-                self.assertEqual(kamino.geoms.model_minimum_contacts, expected)
-                self.assertEqual(kamino.geoms.world_minimum_contacts, [expected])
+                    ModelKamino.from_newton(model)
+                    # Bin by the pair topology, which keeps the global shapes in slot 0
+                    np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(model), expected)
                 self.assertIsNone(model._shape_contact_pairs)
 
-    def test_kamino_pair_replacements(self):
-        """Honor replacement pair arrays and contact caps on models and inherited views."""
+    def test_upper_bound_pair_replacements(self):
+        """Honor replacement pair arrays in per-world upper bounds on models and inherited views."""
         builder = newton.ModelBuilder()
         builder.begin_world()
         for _ in range(4):
@@ -560,34 +564,28 @@ class TestShapeContactPairs(unittest.TestCase):
                 model = builder.finalize(device=device)
                 view = ModelView(model, "replacement")
                 candidate = {"model": model, "view": view, "nested": ModelView(view, "nested")}[scope]
-                self.assertEqual(compute_required_contact_capacity(candidate), (13, [5, 8]))
+                np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(candidate), [0, 25, 5])
                 np.testing.assert_array_equal(_shape_contact_pair_counts(candidate), [0, 5, 1])
                 self.assertIsNone(model._shape_contact_pairs)
                 candidate.shape_contact_pairs = None
                 with mock.patch.object(
                     _ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")
                 ):
-                    self.assertEqual(compute_required_contact_capacity(candidate), (0, [0, 0]))
+                    np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(candidate), [0, 0, 0])
                     np.testing.assert_array_equal(_shape_contact_pair_counts(candidate), [0, 0, 0])
                 self.assertIsNone(model._shape_contact_pairs)
                 pairs = wp.array(_reference_builder_pairs(builder), dtype=wp.vec2i, device=device)
                 candidate.shape_contact_pairs = pairs[:1]
-                self.assertEqual(compute_required_contact_capacity(candidate), (1, [1, 0]))
+                np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(candidate), [0, 5, 0])
                 np.testing.assert_array_equal(_shape_contact_pair_counts(candidate), [0, 1, 0])
                 mask = np.ones(model.shape_count, dtype=bool)
                 np.testing.assert_array_equal(_shape_contact_pairs_for_mask(candidate, mask), [[0, 1]])
-                for pair_count, pair_cap, world_cap, capacity in (
-                    (2, None, None, (2, [2, 0])),
-                    (5, None, None, (5, [5, 0])),
-                    (6, None, None, (13, [5, 8])),
-                    (6, 1, None, (6, [5, 1])),
-                    (6, None, 3, (6, [3, 3])),
-                ):
+                for pair_count, capacity in ((2, [0, 10, 0]), (5, [0, 25, 0]), (6, [0, 25, 5])):
                     candidate.shape_contact_pairs = pairs[:pair_count]
-                    self.assertEqual(compute_required_contact_capacity(candidate, pair_cap, world_cap), capacity)
+                    np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(candidate), capacity)
 
-    def test_kamino_weighted_pair_counts(self):
-        """Size contacts from pair weights, preserving caps, globals and replacement arrays."""
+    def test_upper_bound_per_world_follows_pair_topology(self):
+        """Bin per-world upper bounds like the pair counts, across overrides, globals and replacement arrays."""
         builder = _make_builder()
         expected = _reference_builder_pairs(builder)
         global_builder = newton.ModelBuilder()
@@ -620,40 +618,26 @@ class TestShapeContactPairs(unittest.TestCase):
                 ("global_only", global_model, global_pairs),
                 ("normalized_globals", normalized, global_pairs),
             ):
-                worlds, types = candidate.shape_world.numpy(), candidate.shape_type.numpy()
-                for pair_cap, world_cap in ((None, None), (-1, None), (0, None), (1, None), (5, 7), (None, 0)):
-                    with self.subTest(device=device, source=source, pair_cap=pair_cap, world_cap=world_cap):
-                        required = np.zeros(candidate.world_count, dtype=int)
-                        for a, b in pairs:
-                            world = max(worlds[a], worlds[b])
-                            if world < 0:
-                                continue
-                            weight = sum(max_contacts_for_shape_pair(int(types[a]), int(types[b])))
-                            if pair_cap is not None and pair_cap >= 0:
-                                weight = min(weight, pair_cap)
-                            required[world] += weight
-                        if world_cap is not None:
-                            required = np.minimum(required, world_cap)
-                        capacity = (int(required.sum()), required.tolist())
-                        with (
-                            mock.patch.object(
-                                _ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")
-                            ),
-                            mock.patch(
-                                "newton._src.sim.shape_contact_pairs._shape_contact_pair_counts",
-                                side_effect=AssertionError("Repeated masked counting"),
-                            ),
-                        ):
-                            self.assertEqual(
-                                compute_required_contact_capacity(candidate, pair_cap, world_cap), capacity
-                            )
+                # Convex pairs only; overridden worlds don't move the inherited pair topology
+                base = global_model if source in ("global_only", "normalized_globals") else model
+                worlds = base.shape_world.numpy()
+                bound = np.zeros(candidate.world_count + 1, dtype=int)
+                for a, b in pairs:
+                    bound[max(worlds[a], worlds[b]) + 1] += 5
+                with self.subTest(device=device, source=source):
+                    with mock.patch.object(
+                        _ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")
+                    ):
+                        np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(candidate), bound)
             self.assertIsNone(model._shape_contact_pairs)
             self.assertIsNone(global_model._shape_contact_pairs)
             model.shape_contact_pairs = None
             with mock.patch.object(
                 _ShapeContactPairs, "count_pairs", side_effect=AssertionError("Counted disabled pairs")
             ):
-                self.assertEqual(compute_required_contact_capacity(model), (0, [0] * model.world_count))
+                np.testing.assert_array_equal(
+                    _estimate_rigid_contact_upper_bound_per_world(model), [0] * (model.world_count + 1)
+                )
 
     def test_sparse_group_body_combinations(self):
         """Skip dense same-body blocks for correlated collision groups."""

@@ -5,14 +5,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 
 import warp as wp
 
 import newton
 
-from ....solver_kamino import SolverKamino
+from ....solver_kamino import SolverKamino, _validate_max_contacts_per_world, _world_contact_capacity
 from ...core.bodies import convert_body_com_to_origin
 from ...core.control import ControlKamino
 from ...core.data import DataKamino
@@ -167,6 +168,12 @@ class Simulator:
         See :class:`SolverKaminoImpl.Config` for more details.
         """
 
+        max_contacts_per_world: int | Sequence[int] | Literal["estimate", "upper_bound"] = "estimate"
+        """
+        The contact capacity of each world.
+        See :attr:`SolverKamino.Config.max_contacts_per_world` for more details.
+        """
+
         def validate(self) -> None:
             """
             Validates the simulator configurations.
@@ -193,6 +200,7 @@ class Simulator:
 
             # Then check the nested config values
             self.solver.validate()
+            _validate_max_contacts_per_world(self.max_contacts_per_world)
 
         def __post_init__(self):
             """Post-initialization processing to ensure nested configs are properly created."""
@@ -234,23 +242,22 @@ class Simulator:
         # Allocate time-varying simulation data
         self._data = SimulatorData(model=self.model)
 
-        # Allocate collision detection and Kamino contacts matching the pipeline capacity
+        # Allocate collision detection and Kamino contacts with the contact capacity of each world
         dt = self._config.dt if isinstance(self._config.dt, float) else None
         self._detector = _NewtonContactDetector(model=self.model, config=self._config.solver, dt=dt)
-        world_count = model.world_count
-        rigid_contact_max = self._detector.pipeline.rigid_contact_max
-        self._contacts = ContactsKamino(
-            capacity=[(rigid_contact_max + world_count - 1) // world_count] * world_count,
-            device=model.device,
-            remappable=True,
+        world_max_contacts = _world_contact_capacity(
+            model, self._config.max_contacts_per_world, self._detector.pipeline.rigid_contact_max
         )
+        self._contacts = None
+        if sum(world_max_contacts) > 0:
+            self._contacts = ContactsKamino(capacity=world_max_contacts, device=model.device, remappable=True)
 
         # Define a physics solver for time-stepping
         self._solver = SolverKaminoImpl(
             model=self.model,
             contacts=self.contacts,
             config=self._config.solver,
-            midpoint_detection=True,
+            midpoint_detection=self._contacts is not None,
         )
 
         # Initialize callbacks
@@ -324,7 +331,7 @@ class Simulator:
     @property
     def contacts(self):
         """
-        Returns the contacts container of the simulation.
+        Returns the contacts container of the simulation, or ``None`` if no world has a contact capacity.
         """
         return self._contacts
 
@@ -448,5 +455,5 @@ class Simulator:
             state_out=self._data.state_n,
             control=self._data.control,
             contacts=self._contacts,
-            detector=self._detector,
+            detector=self._detector if self._contacts is not None else None,
         )
