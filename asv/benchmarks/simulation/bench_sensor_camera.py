@@ -1241,9 +1241,10 @@ if __name__ == "__main__":
         ):
             print(f"Wrote {path}")
     else:
-        for key in args.bench or benchmark_list.keys():
-            if benchmark_list[key].scene not in scenes:
-                print(f"Skipping {key}: OptiX does not support its {benchmark_list[key].scene} scene")
-                continue
+        keys = args.bench or [key for key, cls in benchmark_list.items() if cls.scene in scenes]
+        unsupported = [key for key in keys if benchmark_list[key].scene not in scenes]
+        if unsupported:
+            parser.error(f"OptiX does not support the scenes of {', '.join(unsupported)}")
+        for key in keys:
             benchmark_list[key].backend = args.backend
             print_fps_results(run_benchmark(benchmark_list[key]))
