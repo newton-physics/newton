@@ -23,7 +23,7 @@ from ...solver import SolverBase
 from ..solver_kamino import SolverKamino
 from .core.bodies import update_body_inertias, update_body_wrenches
 from .core.control import ControlKamino
-from .core.conversions import gather_joint_multipliers, scatter_joint_multipliers
+from .core.conversions import copy_step_state_kernel, gather_joint_multipliers, scatter_joint_multipliers
 from .core.data import DataKamino
 from .core.joints import JointCorrectionMode
 from .core.model import ModelKamino
@@ -946,14 +946,33 @@ class SolverKaminoImpl(SolverBase):
         """
         # TODO: Remove corresponding data copies
         # by directly using the input containers
-        wp.copy(self._data.bodies.q_i, state_in.q_i)
-        wp.copy(self._data.bodies.u_i, state_in.u_i)
-        wp.copy(self._data.bodies.w_i, state_in.w_i)
-        wp.copy(self._data.bodies.w_e_i, state_in.w_i_e)
-        wp.copy(self._data.joints.q_j, state_in.q_j)
-        wp.copy(self._data.joints.q_j_p, state_in.q_j_p)
-        wp.copy(self._data.joints.dq_j, state_in.dq_j)
-        wp.copy(self._data.joints.lambda_kin_j, state_in.lambda_kin_j)
+        bodies, joints = self._data.bodies, self._data.joints
+        sources = [
+            state_in.q_i,
+            state_in.u_i,
+            state_in.w_i,
+            state_in.w_i_e,
+            state_in.q_j,
+            state_in.q_j_p,
+            state_in.dq_j,
+            state_in.lambda_kin_j,
+        ]
+        wp.launch(
+            copy_step_state_kernel,
+            dim=max(a.shape[0] for a in sources),
+            inputs=sources,
+            outputs=[
+                bodies.q_i,
+                bodies.u_i,
+                bodies.w_i,
+                bodies.w_e_i,
+                joints.q_j,
+                joints.q_j_p,
+                joints.dq_j,
+                joints.lambda_kin_j,
+            ],
+            device=bodies.q_i.device,
+        )
         gather_joint_multipliers(self._model, state_in, self._data.joints)
         # Alias read-only control inputs
         self._data.joints.tau_j = control_in.tau_j
@@ -967,14 +986,34 @@ class SolverKaminoImpl(SolverBase):
         """
         # TODO: Remove corresponding data copies
         # by directly using the input containers
-        wp.copy(state_out.q_i, self._data.bodies.q_i)
-        wp.copy(state_out.u_i, self._data.bodies.u_i)
-        wp.copy(state_out.w_i, self._data.bodies.w_i)
+        bodies, joints = self._data.bodies, self._data.joints
         # External wrenches (w_i_e) are a step input and are never written to the output state.
-        wp.copy(state_out.q_j, self._data.joints.q_j)
-        wp.copy(state_out.q_j_p, self._data.joints.q_j_p)
-        wp.copy(state_out.dq_j, self._data.joints.dq_j)
-        wp.copy(state_out.lambda_kin_j, self._data.joints.lambda_kin_j)
+        sources = [
+            bodies.q_i,
+            bodies.u_i,
+            bodies.w_i,
+            None,
+            joints.q_j,
+            joints.q_j_p,
+            joints.dq_j,
+            joints.lambda_kin_j,
+        ]
+        wp.launch(
+            copy_step_state_kernel,
+            dim=max(a.shape[0] for a in sources if a is not None),
+            inputs=sources,
+            outputs=[
+                state_out.q_i,
+                state_out.u_i,
+                state_out.w_i,
+                None,
+                state_out.q_j,
+                state_out.q_j_p,
+                state_out.dq_j,
+                state_out.lambda_kin_j,
+            ],
+            device=bodies.q_i.device,
+        )
         scatter_joint_multipliers(self._model, self._data.joints, state_out)
 
     ###

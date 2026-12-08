@@ -57,6 +57,94 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 ###
 
 
+def _check_cache_capacity(what: str, sources: list[wp.array], destinations: list[wp.array]):
+    """Raise if a source array is longer than the cache array it is copied to.
+
+    The copy kernels index every pair with the same range and only guard the read, so a source
+    longer than its cache array would write past it. The check reads host-side shapes only.
+    """
+    for src, dst in zip(sources, destinations, strict=True):
+        if src.shape[0] > dst.shape[0]:
+            raise ValueError(
+                f"The {what} to cache hold arrays of {src.shape[0]} elements, "
+                f"more than the {dst.shape[0]} elements of the warmstart cache they are copied to."
+            )
+
+
+@wp.kernel
+def _copy_limits_to_cache(
+    # Inputs:
+    limits_model_active_limits: wp.array[wp.int32],
+    limits_key: wp.array[wp.uint64],
+    limits_velocity: wp.array[wp.float32],
+    limits_reaction: wp.array[wp.float32],
+    limits_wid: wp.array[wp.int32],
+    # Outputs:
+    cache_model_active_limits: wp.array[wp.int32],
+    cache_key: wp.array[wp.uint64],
+    cache_velocity: wp.array[wp.float32],
+    cache_reaction: wp.array[wp.float32],
+    cache_wid: wp.array[wp.int32],
+):
+    """Copies the limits data to the warm-start cache in one launch (one operation instead of one copy per array)."""
+    i = wp.tid()
+    if i < limits_model_active_limits.shape[0]:
+        cache_model_active_limits[i] = limits_model_active_limits[i]
+    if i < limits_key.shape[0]:
+        cache_key[i] = limits_key[i]
+    if i < limits_velocity.shape[0]:
+        cache_velocity[i] = limits_velocity[i]
+    if i < limits_reaction.shape[0]:
+        cache_reaction[i] = limits_reaction[i]
+    if i < limits_wid.shape[0]:
+        cache_wid[i] = limits_wid[i]
+
+
+@wp.kernel
+def _copy_contacts_to_cache(
+    # Inputs:
+    contacts_model_active_contacts: wp.array[wp.int32],
+    contacts_bid_AB: wp.array[wp.vec2i],
+    contacts_position_A: wp.array[wp.vec3f],
+    contacts_position_B: wp.array[wp.vec3f],
+    contacts_frame: wp.array[wp.quatf],
+    contacts_key: wp.array[wp.uint64],
+    contacts_velocity: wp.array[wp.vec3f],
+    contacts_reaction: wp.array[wp.vec3f],
+    contacts_wid: wp.array[wp.int32],
+    # Outputs:
+    cache_model_active_contacts: wp.array[wp.int32],
+    cache_bid_AB: wp.array[wp.vec2i],
+    cache_position_A: wp.array[wp.vec3f],
+    cache_position_B: wp.array[wp.vec3f],
+    cache_frame: wp.array[wp.quatf],
+    cache_key: wp.array[wp.uint64],
+    cache_velocity: wp.array[wp.vec3f],
+    cache_reaction: wp.array[wp.vec3f],
+    cache_wid: wp.array[wp.int32],
+):
+    """Copies the contacts data to the warm-start cache in one launch (one operation instead of one copy per array)."""
+    i = wp.tid()
+    if i < contacts_model_active_contacts.shape[0]:
+        cache_model_active_contacts[i] = contacts_model_active_contacts[i]
+    if i < contacts_bid_AB.shape[0]:
+        cache_bid_AB[i] = contacts_bid_AB[i]
+    if i < contacts_position_A.shape[0]:
+        cache_position_A[i] = contacts_position_A[i]
+    if i < contacts_position_B.shape[0]:
+        cache_position_B[i] = contacts_position_B[i]
+    if i < contacts_frame.shape[0]:
+        cache_frame[i] = contacts_frame[i]
+    if i < contacts_key.shape[0]:
+        cache_key[i] = contacts_key[i]
+    if i < contacts_velocity.shape[0]:
+        cache_velocity[i] = contacts_velocity[i]
+    if i < contacts_reaction.shape[0]:
+        cache_reaction[i] = contacts_reaction[i]
+    if i < contacts_wid.shape[0]:
+        cache_wid[i] = contacts_wid[i]
+
+
 @wp.kernel
 def _invalidate_keys_from_select_worlds(
     world_id: wp.array[wp.int32],
@@ -1006,11 +1094,17 @@ class WarmstarterLimits:
             return
 
         # Otherwise, copy over the limits data to the internal cache
-        wp.copy(self._cache.model_active_limits, limits.model_active_limits)
-        wp.copy(self._cache.key, limits.key)
-        wp.copy(self._cache.velocity, limits.velocity)
-        wp.copy(self._cache.reaction, limits.reaction)
-        wp.copy(self._cache.wid, limits.wid)
+        sources = [limits.model_active_limits, limits.key, limits.velocity, limits.reaction, limits.wid]
+        cache = self._cache
+        destinations = [cache.model_active_limits, cache.key, cache.velocity, cache.reaction, cache.wid]
+        _check_cache_capacity("limits", sources, destinations)
+        wp.launch(
+            _copy_limits_to_cache,
+            dim=max(a.shape[0] for a in sources),
+            inputs=sources,
+            outputs=destinations,
+            device=cache.key.device,
+        )
 
     def reset(self, world_mask: wp.array[wp.bool] | None = None):
         """
@@ -1302,15 +1396,37 @@ class WarmstarterContacts:
             return
 
         # Otherwise, copy over the contacts data to the internal cache
-        wp.copy(self._cache.model_active_contacts, contacts.model_active_contacts)
-        wp.copy(self._cache.bid_AB, contacts.bid_AB)
-        wp.copy(self._cache.position_A, contacts.position_A)
-        wp.copy(self._cache.position_B, contacts.position_B)
-        wp.copy(self._cache.frame, contacts.frame)
-        wp.copy(self._cache.key, contacts.key)
-        wp.copy(self._cache.velocity, contacts.velocity)
-        wp.copy(self._cache.reaction, contacts.reaction)
-        wp.copy(self._cache.wid, contacts.wid)
+        sources = [
+            contacts.model_active_contacts,
+            contacts.bid_AB,
+            contacts.position_A,
+            contacts.position_B,
+            contacts.frame,
+            contacts.key,
+            contacts.velocity,
+            contacts.reaction,
+            contacts.wid,
+        ]
+        cache = self._cache
+        destinations = [
+            cache.model_active_contacts,
+            cache.bid_AB,
+            cache.position_A,
+            cache.position_B,
+            cache.frame,
+            cache.key,
+            cache.velocity,
+            cache.reaction,
+            cache.wid,
+        ]
+        _check_cache_capacity("contacts", sources, destinations)
+        wp.launch(
+            _copy_contacts_to_cache,
+            dim=max(a.shape[0] for a in sources),
+            inputs=sources,
+            outputs=destinations,
+            device=cache.key.device,
+        )
 
     def reset(self, world_mask: wp.array[wp.bool] | None = None):
         """

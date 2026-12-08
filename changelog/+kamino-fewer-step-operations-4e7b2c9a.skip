@@ -1,0 +1,1 @@
+Performance only: issue the Kamino per-step state resets, cache updates and state copies as one kernel launch each instead of one fill or copy per array; results are unchanged.

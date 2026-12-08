@@ -419,6 +419,69 @@ class PADMMPenalty:
 
 
 ###
+# Kernels
+###
+
+
+@wp.kernel
+def _reset_padmm_state(
+    use_acceleration: wp.bool,
+    # Outputs:
+    done: wp.array[wp.int32],
+    sigma: wp.array[wp.vec2f],
+    s: wp.array[wp.float32],
+    v: wp.array[wp.float32],
+    x: wp.array[wp.float32],
+    x_p: wp.array[wp.float32],
+    Dx_p: wp.array[wp.float32],
+    y: wp.array[wp.float32],
+    y_p: wp.array[wp.float32],
+    z: wp.array[wp.float32],
+    z_p: wp.array[wp.float32],
+    y_hat: wp.array[wp.float32],
+    z_hat: wp.array[wp.float32],
+    a: wp.array[wp.float32],
+    a_p: wp.array[wp.float32],
+    a_factor: wp.array[wp.float32],
+):
+    """Resets every PADMM state array in one launch (one operation instead of one fill per array)."""
+    i = wp.tid()
+    if i < done.shape[0]:
+        done[i] = 0
+    if i < sigma.shape[0]:
+        sigma[i] = wp.vec2f(0.0, 0.0)
+    if i < s.shape[0]:
+        s[i] = 0.0
+    if i < v.shape[0]:
+        v[i] = 0.0
+    if i < x.shape[0]:
+        x[i] = 0.0
+    if i < x_p.shape[0]:
+        x_p[i] = 0.0
+    if i < Dx_p.shape[0]:
+        Dx_p[i] = 0.0
+    if i < y.shape[0]:
+        y[i] = 0.0
+    if i < y_p.shape[0]:
+        y_p[i] = 0.0
+    if i < z.shape[0]:
+        z[i] = 0.0
+    if i < z_p.shape[0]:
+        z_p[i] = 0.0
+    if use_acceleration:
+        if i < y_hat.shape[0]:
+            y_hat[i] = 0.0
+        if i < z_hat.shape[0]:
+            z_hat[i] = 0.0
+        if i < a.shape[0]:
+            a[i] = 1.0
+        if i < a_p.shape[0]:
+            a_p[i] = 1.0
+        if i < a_factor.shape[0]:
+            a_factor[i] = 0.0
+
+
+###
 # Containers
 ###
 
@@ -649,28 +712,33 @@ class PADMMState:
                 If `True`, auxiliary state variables and acceleration scales are reset as well.
                 Defaults to `False`.
         """
-        # Reset primary state variables
-        self.done.zero_()
-        self.sigma.zero_()
-        self.s.zero_()
-        self.v.zero_()
-        self.x.zero_()
-        self.x_p.zero_()
-        self.Dx_p.zero_()
-        self.y.zero_()
-        self.y_p.zero_()
-        self.z.zero_()
-        self.z_p.zero_()
-
-        # Optionally reset acceleration state
-        if use_acceleration:
-            # Reset auxiliary state variables
-            self.y_hat.zero_()
-            self.z_hat.zero_()
-            # Reset acceleration scale variables
-            self.a.fill_(1.0)
-            self.a_p.fill_(1.0)
-            self.a_factor.zero_()
+        # Reset the primary state variables and, optionally, the auxiliary state variables
+        # and the acceleration scales (`a` and `a_p` set to ones), in a single launch
+        dim = max(self.done.shape[0], self.sigma.shape[0], self.s.shape[0])
+        wp.launch(
+            _reset_padmm_state,
+            dim=dim,
+            inputs=[use_acceleration],
+            outputs=[
+                self.done,
+                self.sigma,
+                self.s,
+                self.v,
+                self.x,
+                self.x_p,
+                self.Dx_p,
+                self.y,
+                self.y_p,
+                self.z,
+                self.z_p,
+                self.y_hat if use_acceleration else None,
+                self.z_hat if use_acceleration else None,
+                self.a if use_acceleration else None,
+                self.a_p if use_acceleration else None,
+                self.a_factor if use_acceleration else None,
+            ],
+            device=self.done.device,
+        )
 
 
 class PADMMResiduals:

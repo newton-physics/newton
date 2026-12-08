@@ -473,6 +473,50 @@ def _build_dual_preconditioner_entry(
 
 
 @wp.kernel
+def _zero_dual_problem(
+    # Outputs:
+    problem_h: wp.array[wp.spatial_vectorf],
+    problem_u_f: wp.array[wp.spatial_vectorf],
+    problem_v_b: wp.array[wp.float32],
+    problem_v_i: wp.array[wp.float32],
+    problem_v_f: wp.array[wp.float32],
+    problem_mu: wp.array[wp.float32],
+    problem_bound_lower: wp.array[wp.float32],
+    problem_bound_upper: wp.array[wp.float32],
+    problem_P: wp.array[wp.float32],
+    problem_compliance: wp.array[wp.float32],
+    problem_v_b_friction: wp.array[wp.float32],
+):
+    """Resets the dual problem vectors in one launch (one operation instead of one fill per array)."""
+    i = wp.tid()
+    if problem_h:
+        if i < problem_h.shape[0]:
+            problem_h[i] = wp.spatial_vectorf(0.0)
+    if i < problem_u_f.shape[0]:
+        problem_u_f[i] = wp.spatial_vectorf(0.0)
+    if i < problem_v_b.shape[0]:
+        problem_v_b[i] = 0.0
+    if i < problem_v_i.shape[0]:
+        problem_v_i[i] = 0.0
+    if i < problem_v_f.shape[0]:
+        problem_v_f[i] = 0.0
+    if i < problem_mu.shape[0]:
+        problem_mu[i] = 0.0
+    if i < problem_bound_lower.shape[0]:
+        problem_bound_lower[i] = 0.0
+    if i < problem_bound_upper.shape[0]:
+        problem_bound_upper[i] = 0.0
+    if i < problem_P.shape[0]:
+        problem_P[i] = 1.0
+    if problem_compliance:
+        if i < problem_compliance.shape[0]:
+            problem_compliance[i] = 0.0
+    if problem_v_b_friction:
+        if i < problem_v_b_friction.shape[0]:
+            problem_v_b_friction[i] = 0.0
+
+
+@wp.kernel
 def _build_nonlinear_generalized_force(
     # Inputs:
     model_time_dt: wp.array[wp.float32],
@@ -1677,20 +1721,16 @@ class DualProblem:
                     self._delassus.set_joint_decoupling(decoupling)
 
     def zero(self):
-        if self._compute_h:
-            self._data.h.zero_()
-        self._data.u_f.zero_()
-        self._data.v_b.zero_()
-        self._data.v_i.zero_()
-        self._data.v_f.zero_()
-        self._data.mu.zero_()
-        self._data.bound_lower.zero_()
-        self._data.bound_upper.zero_()
-        self._data.P.fill_(1.0)
-        if self._data.compliance is not None:
-            self._data.compliance.zero_()
-        if self._data.v_b_friction is not self._data.v_b:
-            self._data.v_b_friction.zero_()
+        d = self._data
+        h = d.h if self._compute_h else None
+        v_b_friction = d.v_b_friction if d.v_b_friction is not d.v_b else None
+        arrays = [h, d.u_f, d.v_b, d.v_i, d.v_f, d.mu, d.bound_lower, d.bound_upper, d.P, d.compliance, v_b_friction]
+        wp.launch(
+            _zero_dual_problem,
+            dim=max(a.shape[0] for a in arrays if a is not None),
+            outputs=arrays,
+            device=d.u_f.device,
+        )
         if self._sparse:
             self._delassus.set_needs_update()
 
