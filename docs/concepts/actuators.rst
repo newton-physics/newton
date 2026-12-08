@@ -1136,7 +1136,7 @@ DC source:
    builder.add_power_supply(
        PowerSupplyBattery,
        actuators[:2],
-       open_circuit_voltage=(3.0, 3.6, 3.75, 3.93, 4.2),  # of one cell, from empty to full
+       ocv_voltage=(3.0, 3.6, 3.75, 3.93, 4.2),  # of one cell, from empty to full
        series_cells=6,
        capacity_ah=5.0,
        resistance=0.008,

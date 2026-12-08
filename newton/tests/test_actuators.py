@@ -3244,7 +3244,7 @@ class TestPowerSupply(unittest.TestCase):
         """
         for device in get_test_devices():
             with self.subTest(device=device), wp.ScopedDevice(device):
-                cells = {"open_circuit_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 1.0}
+                cells = {"ocv_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 1.0}
                 pair = {"polarization_resistance": (0.004,), "polarization_time_constant": (20.0,)}
                 charging = {"resistance": 0.025, "coulombic_efficiency": 0.9, "max_charge_current": 4.0}
                 sagging = {"resistance": 0.5 / 6.0, "min_voltage": 3.0}
@@ -3255,7 +3255,7 @@ class TestPowerSupply(unittest.TestCase):
                     {**cells, **sagging, "initial_state_of_charge": 0.05},
                     {**cells, "resistance": 0.1, "max_voltage": 4.2, "initial_state_of_charge": 0.5},
                     {
-                        "open_circuit_voltage": (3.0, 4.2),
+                        "ocv_voltage": (3.0, 4.2),
                         "series_cells": 6,
                         "capacity": 1e-3,
                         "initial_state_of_charge": 0.001,
@@ -3286,9 +3286,9 @@ class TestPowerSupply(unittest.TestCase):
                 states[1].assign(states[0])
                 np.testing.assert_array_equal(states[1].cutoff.numpy(), [0, 0, 1, 0, 3])
 
-                large = {"open_circuit_voltage": (3.0, 3.9, 4.2), "capacity_ah": 10.0, "initial_state_of_charge": 0.25}
+                large = {"ocv_voltage": (3.0, 3.9, 4.2), "capacity_ah": 10.0, "initial_state_of_charge": 0.25}
                 large = _supplies(PowerSupplyBattery, large)
-                large.open_circuit_voltage.requires_grad = True
+                large.ocv_voltage.requires_grad = True
                 states = [large.state(requires_grad=True), large.state(requires_grad=True)]
                 voltage = wp.zeros(1, dtype=float, requires_grad=True)
                 control = {"actuator_supply_current": wp.ones(1, dtype=float), "actuator_supply_voltage": voltage}
@@ -3297,12 +3297,12 @@ class TestPowerSupply(unittest.TestCase):
                 tape.backward(grads={voltage: wp.ones(1, dtype=float)})
                 np.testing.assert_allclose(0.25 - states[1].state_of_charge.numpy(), [1e-3 / 36000.0], rtol=1e-6)
                 np.testing.assert_allclose(states[0].state_of_charge.grad.numpy(), [1.8], rtol=1e-6)
-                np.testing.assert_allclose(large.open_circuit_voltage.grad.numpy(), [[0.5, 0.5, 0.0]], rtol=1e-6)
+                np.testing.assert_allclose(large.ocv_voltage.grad.numpy(), [[0.5, 0.5, 0.0]], rtol=1e-6)
 
                 # Loads that read 12 V and draw I = 6 V - 5 from a 12 V pack with R = 0.2: an explicit
                 # step would settle below 0 V and trip the cutoff; the solve gives the equilibrium.
                 stiff = {
-                    "open_circuit_voltage": (12.0, 12.0),
+                    "ocv_voltage": (12.0, 12.0),
                     "capacity_ah": 10.0,
                     "resistance": 0.2,
                     "min_voltage": 3.0,
@@ -3332,12 +3332,12 @@ class TestPowerSupply(unittest.TestCase):
                 builder.add_actuator(ActuatorControlPD, index=index, kp=1.0, output_space=OutputSpace.DUTY, motor=motor)
             )
         pairs = {"polarization_resistance": (0.01, 0.005), "polarization_capacitance": (1000.0, 20000.0)}
-        cells = {"open_circuit_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 0.01, "resistance": 0.02}
+        cells = {"ocv_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 0.01, "resistance": 0.02}
         builder.add_power_supply(PowerSupplyBattery, servos[:1], **cells, **pairs, initial_state_of_charge=0.9)
-        builder.add_power_supply(PowerSupplyBattery, servos[1:], open_circuit_voltage=(20.0, 25.0), capacity=36.0)
+        builder.add_power_supply(PowerSupplyBattery, servos[1:], ocv_voltage=(20.0, 25.0), capacity=36.0)
         model = builder.finalize()
         (battery,) = model.power_supplies
-        np.testing.assert_allclose(battery.open_circuit_voltage.numpy()[1], [20.0] + [25.0] * 4)
+        np.testing.assert_allclose(battery.ocv_voltage.numpy()[1], [20.0] + [25.0] * 4)
         np.testing.assert_allclose(battery.polarization_resistance.numpy(), [[0.06, 0.03], [0.0, 0.0]], rtol=1e-6)
         np.testing.assert_allclose(battery.polarization_time_constant.numpy()[0], [10.0, 100.0], rtol=1e-6)
         state, control = model.state(), model.control()
@@ -5992,7 +5992,7 @@ class TestActuatorBuilder(unittest.TestCase):
 
     @requires("pxr.Usd", "newton_usd_schemas")
     def test_from_usd_instanceable(self):
-        """Actuators under instanceable prims import like the uninstanced asset."""
+        """Actuators and power supplies under instanceable prims import like the uninstanced asset."""
         from pxr import UsdPhysics
 
         test_dir = os.path.join(os.path.dirname(__file__), "assets")
@@ -6024,12 +6024,15 @@ class TestActuatorBuilder(unittest.TestCase):
                     self.assertEqual(builder.articulation_label[articulation], f"/World/Robot{i}")
                 robot_dofs.append([dof - dof_start[a] for dof, a in zip(dofs, articulations, strict=True)])
             self.assertEqual(robot_dofs[0], robot_dofs[1])
-            builder.finalize()
-            return result["actuator_count"], builder.joint_count, robot_dofs
+            model = builder.finalize()
+            loads = [supply.loads.numpy().tolist() for supply in model.power_supplies]
+            return result["actuator_count"], builder.joint_count, robot_dofs, loads
 
-        expected = load("actuator_test.usda", instanceable=False)
-        self.assertEqual(expected[0], 4)
-        self.assertEqual(load("actuator_test.usda", instanceable=True), expected)
+        for asset, actuator_count, loads in (("actuator_test.usda", 4, []), ("actuator_bam_test.usda", 6, [[0, 1, 3, 4]])):
+            with self.subTest(asset=asset):
+                expected = load(asset, instanceable=False)
+                self.assertEqual((expected[0], expected[3]), (actuator_count, loads))
+                self.assertEqual(load(asset, instanceable=True), expected)
 
     @requires("pxr.Usd")
     def test_from_usd_schema_plugin_not_loaded(self):
@@ -6208,18 +6211,18 @@ class TestActuatorBuilder(unittest.TestCase):
         builder.add_power_supply(PowerSupplyDCSource, [1], nominal_voltage=12.0, resistance=0.5)
 
         valid = {"nominal_voltage": 12.0, "resistance": 0.5, "capacitance": 1e-3}
-        battery = {"open_circuit_voltage": (3.0, 4.2), "series_cells": 6, "capacity_ah": 2.0}
+        battery = {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity_ah": 2.0}
         cases = {
             "at least one": (PowerSupplyDCSource, [], valid),
             "requires 'nominal_voltage'": (PowerSupplyDCSource, [2], {"resistance": 0.5}),
             "resistance must be non-negative": (PowerSupplyDCSource, [2], {**valid, "resistance": -0.5}),
             "capacitance must be non-negative": (PowerSupplyDCSource, [2], {**valid, "capacitance": -1.0}),
             r"unknown argument\(s\) \['min_voltage'\]": (PowerSupplyDCSource, [2], {**valid, "min_voltage": 9.0}),
-            "requires 'capacity'": (PowerSupplyBattery, [2], {"open_circuit_voltage": (3.0, 4.2)}),
-            "open_circuit_voltage must be finite, non-negative and not decrease": (
+            "requires 'capacity'": (PowerSupplyBattery, [2], {"ocv_voltage": (3.0, 4.2)}),
+            "ocv_voltage must be finite, non-negative and not decrease": (
                 PowerSupplyBattery,
                 [2],
-                {**battery, "open_circuit_voltage": (4.2, 3.0)},
+                {**battery, "ocv_voltage": (4.2, 3.0)},
             ),
             "already draws": (PowerSupplyDCSource, [1], valid),
             "does not draw from a power supply": (PowerSupplyDCSource, [2], valid),
