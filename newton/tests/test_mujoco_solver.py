@@ -10484,6 +10484,9 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
         }
     )
 
+    # Read in every step, so a notification leaves the MuJoCo model unchanged without mujoco:gravcomp.
+    READ_EACH_STEP = frozenset({"body_gravity_scale"})
+
     # Integer enumerations and masks, which have no generic perturbation.
     NOT_PERTURBED = frozenset(
         {
@@ -10536,7 +10539,9 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
         names = [
             name
             for name, spec in model.attribute_specs.items()
-            if spec.notify_flags and not spec.deprecated and name not in self.NOT_CONSUMED | self.NOT_PERTURBED
+            if spec.notify_flags
+            and not spec.deprecated
+            and name not in self.NOT_CONSUMED | self.READ_EACH_STEP | self.NOT_PERTURBED
         ]
         self.assertGreater(len(names), 60)
         for name in names:
@@ -16932,6 +16937,321 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                     solver.step(states[0], states[1], control, None, self.DT)
                     states.reverse()
                 np.testing.assert_allclose(states[0].body_qd.numpy()[0], np.zeros(6), atol=1.0e-5)
+
+
+@requires(*MUJOCO_MODULES)
+class TestMuJoCoBodyGravityScale(unittest.TestCase):
+    """Per-body gravity scales applied as a force in MuJoCo's ``xfrc_applied``."""
+
+    # (gravity scale, gravcomp) pairs of free unit-mass bodies.
+    PAIRS = ((1.0, 0.0), (1.0, 0.5), (0.0, 0.5), (0.5, 0.5), (-1.0, 0.5), (2.0, 0.25), (0.0, 1.0))
+    DT = 0.01
+
+    @staticmethod
+    def _builder(gravity):
+        builder = newton.ModelBuilder(gravity=gravity)
+        SolverMuJoCo.register_custom_attributes(builder)
+        return builder
+
+    @staticmethod
+    def _add_free_body(builder, scale, gravcomp, x=0.0):
+        return builder.add_body(
+            xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3) * 0.01),
+            gravity_scale=scale,
+            custom_attributes={"mujoco:gravcomp": gravcomp},
+        )
+
+    def test_scale_gravcomp_matrix(self):
+        """Accelerate at s * (1 - gravcomp) * g, also for global bodies that share world 0's MuJoCo world."""
+        gravity = (0.0, 0.0, -5.0)
+        for global_bodies in (False, True):
+            with self.subTest(global_bodies=global_bodies):
+                builder = self._builder(gravity)
+                if global_bodies:
+                    bodies = [self._add_free_body(builder, *pair, x=2.0 * i) for i, pair in enumerate(self.PAIRS)]
+                builder.begin_world(gravity=gravity)
+                local = [self._add_free_body(builder, *pair, x=2.0 * i) for i, pair in enumerate(self.PAIRS)]
+                builder.end_world()
+                if not global_bodies:
+                    bodies = local
+                model = builder.finalize()
+                solver = SolverMuJoCo(model)
+                observables = solver.observables(kinds={SolverMuJoCo.ObservableKind.BODY_PARENT_F})
+                state_0, state_1 = model.state(), model.state()
+                solver.step(state_0, state_1, model.control(), None, self.DT, observables=observables)
+                hook = wp.empty(model.body_count, dtype=wp.vec3, device=model.device)
+                solver.coupling_eval_gravity_acceleration(hook, None)
+
+                scale, gravcomp = (
+                    np.array(column, dtype=np.float32)[:, None] for column in zip(*self.PAIRS, strict=True)
+                )
+                acceleration = scale * (1.0 - gravcomp) * np.array(gravity)
+                np.testing.assert_allclose(state_1.body_qd.numpy()[bodies, :3], acceleration * self.DT, atol=1.0e-5)
+                np.testing.assert_allclose(hook.numpy()[bodies], acceleration, atol=1.0e-5)
+                # The compensation s * gravcomp passes through the free joint; the scale correction doesn't.
+                compensation = -scale * gravcomp * np.array(gravity)
+                np.testing.assert_allclose(observables.body_parent_f.numpy()[bodies, :3], compensation, atol=1.0e-4)
+
+    def test_shared_world_global_gravity_as_scale(self):
+        """Reject a global gravity different from world 0's in one MuJoCo world; a gravity scale reproduces s * g."""
+        builder = self._builder((0.0, 0.0, -2.0))
+        self._add_free_body(builder, 1.0, 0.5)
+        builder.begin_world(gravity=(0.0, 0.0, -5.0))
+        self._add_free_body(builder, 1.0, 0.5, x=2.0)
+        builder.end_world()
+        model = builder.finalize()
+        with self.assertRaisesRegex(ValueError, "has one gravity"):
+            SolverMuJoCo(model)
+
+        model.set_gravity((0.0, 0.0, -5.0), world=-1)
+        model.body_gravity_scale.assign([0.4, 1.0])
+        solver = SolverMuJoCo(model)
+        state_0, state_1 = model.state(), model.state()
+        solver.step(state_0, state_1, model.control(), None, self.DT)
+        np.testing.assert_allclose(state_1.body_qd.numpy()[:, 2], [-1.0 * self.DT, -2.5 * self.DT], atol=1.0e-5)
+
+    def test_spring_and_damper_disabled(self):
+        """Apply the scale with MuJoCo's spring and damper flags disabled, which turn off its gravcomp, and report the
+        resulting acceleration through the coupling hook."""
+        pairs = [(scale, gravcomp) for gravcomp in (0.0, 0.5, 1.0) for scale in (0.0, 0.5, 1.0, 2.0)]
+        disable = SolverMuJoCo._mujoco.mjtDisableBit
+        for use_mujoco_cpu in (False, True):
+            for passive in (False, True):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, passive=passive):
+                    builder = self._builder((0.0, 0.0, -10.0))
+                    for i, (scale, gravcomp) in enumerate(pairs):
+                        self._add_free_body(builder, scale, gravcomp, x=2.0 * i)
+                    model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                    model.mujoco.flag_spring.fill_(passive)
+                    model.mujoco.flag_damper.fill_(passive)
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                    passive_off = disable.mjDSBL_SPRING | disable.mjDSBL_DAMPER
+                    self.assertEqual(solver.mj_model.opt.disableflags & passive_off == passive_off, not passive)
+                    scale, gravcomp = (np.array(column) for column in zip(*pairs, strict=True))
+                    expected = -10.0 * scale * (1.0 - gravcomp) if passive else -10.0 * scale
+                    hook = wp.empty(model.body_count, dtype=wp.vec3, device=model.device)
+
+                    states = [model.state(), model.state()]
+                    solver.step(states[0], states[1], model.control(), None, self.DT)
+                    acceleration = states[1].body_qd.numpy()[:, 2] / self.DT
+                    np.testing.assert_allclose(acceleration, expected, atol=1.0e-3)
+                    solver.coupling_eval_gravity_acceleration(hook, None)
+                    np.testing.assert_allclose(hook.numpy()[:, 2], acceleration, atol=1.0e-3)
+
+                    # A runtime change applies on the next step.
+                    model.body_gravity_scale.assign(scale[::-1])
+                    solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+                    solver.step(states[1], states[0], model.control(), None, self.DT)
+                    acceleration = (states[0].body_qd.numpy()[:, 2] - states[1].body_qd.numpy()[:, 2]) / self.DT
+                    expected = -10.0 * scale[::-1] * ((1.0 - gravcomp) if passive else 1.0)
+                    np.testing.assert_allclose(acceleration, expected, atol=1.0e-3)
+                    solver.coupling_eval_gravity_acceleration(hook, None)
+                    np.testing.assert_allclose(hook.numpy()[:, 2], acceleration, atol=1.0e-3)
+
+    def test_gravity_disabled(self):
+        """Apply no gravity, scale correction or compensation with MuJoCo gravity disabled, and report none."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                builder = self._builder((0.0, 0.0, -10.0))
+                for i, (scale, gravcomp) in enumerate(((0.0, 0.0), (0.5, 0.5), (2.0, 0.0))):
+                    self._add_free_body(builder, scale, gravcomp, x=2.0 * i)
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                gravity_off = int(SolverMuJoCo._mujoco.mjtDisableBit.mjDSBL_GRAVITY)
+                solver.mj_model.opt.disableflags |= gravity_off
+                solver.mjw_model.opt.disableflags |= gravity_off
+                state_0, state_1 = model.state(), model.state()
+                solver.step(state_0, state_1, model.control(), None, self.DT)
+                np.testing.assert_allclose(state_1.body_qd.numpy(), np.zeros((3, 6)), atol=1.0e-6)
+                hook = wp.empty(model.body_count, dtype=wp.vec3, device=model.device)
+                solver.coupling_eval_gravity_acceleration(hook, None)
+                np.testing.assert_allclose(hook.numpy(), np.zeros((3, 3)), atol=1.0e-6)
+
+    def test_scale_changes_refresh_native_gravcomp(self):
+        """Write s * gravcomp on scale changes without an inertial refresh."""
+        for use_mujoco_cpu in (False, True):
+            for gravcomp in (0.0, 0.5):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, gravcomp=gravcomp):
+                    builder = self._builder((0.0, 0.0, -10.0))
+                    self._add_free_body(builder, 1.0, gravcomp)
+                    model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                    states = [model.state(), model.state()]
+                    for scale in (0.0, 1.0, 0.5, 2.0, 1.0):
+                        model.body_gravity_scale.fill_(scale)
+                        with (
+                            patch.object(solver, "_update_model_inertial_properties") as inertial,
+                            patch.object(solver, "_set_const_0", wraps=solver._set_const_0) as set_const,
+                        ):
+                            solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+                        inertial.assert_not_called()
+                        set_const.assert_not_called()
+                        np.testing.assert_allclose(solver.mjw_model.body_gravcomp.numpy()[0, 1], scale * gravcomp)
+                        if use_mujoco_cpu:
+                            np.testing.assert_allclose(solver.mj_model.body_gravcomp[1], scale * gravcomp)
+                        before = states[0].body_qd.numpy()[0, 2]
+                        solver.step(states[0], states[1], model.control(), None, self.DT)
+                        states.reverse()
+                        dv = states[0].body_qd.numpy()[0, 2] - before
+                        np.testing.assert_allclose(dv, -10.0 * scale * (1.0 - gravcomp) * self.DT, atol=1.0e-5)
+
+    def test_native_mujoco_gravcomp_recount(self):
+        """Recount native ngravcomp when a scale change brings back a positive gravcomp after a constant refresh."""
+        builder = self._builder((0.0, 0.0, -10.0))
+        self._add_free_body(builder, 0.0, 0.5)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        self.assertEqual(solver.mj_model.ngravcomp, 0)
+        model.body_gravity_scale.fill_(1.0)
+        solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+        self.assertEqual(solver.mj_model.ngravcomp, 1)
+        state_0, state_1 = model.state(), model.state()
+        solver.step(state_0, state_1, model.control(), None, self.DT)
+        np.testing.assert_allclose(state_1.body_qd.numpy()[0, 2], -5.0 * self.DT, atol=1.0e-5)
+
+    def test_native_mujoco_negative_gravcomp(self):
+        """Apply a negative scale on a gravcomp body on native MuJoCo next to a positive gravcomp, and raise without
+        one."""
+        builder = self._builder((0.0, 0.0, -10.0))
+        self._add_free_body(builder, -1.0, 0.5)
+        model = builder.finalize(device="cpu")
+        with self.assertRaisesRegex(NotImplementedError, "unless a body has a positive one"):
+            SolverMuJoCo(model, use_mujoco_cpu=True)
+
+        builder = self._builder((0.0, 0.0, -10.0))
+        self._add_free_body(builder, -1.0, 0.5)
+        self._add_free_body(builder, 1.0, 0.5, x=2.0)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        state_0, state_1 = model.state(), model.state()
+        solver.step(state_0, state_1, model.control(), None, self.DT)
+        np.testing.assert_allclose(state_1.body_qd.numpy()[:, 2], [5.0 * self.DT, -5.0 * self.DT], atol=1.0e-5)
+
+        # Removing the last positive gravcomp by a scale change raises, and so does any later constant refresh.
+        model.body_gravity_scale.assign([-1.0, 0.0])
+        for flags in (ModelFlags.MODEL_PROPERTIES, ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES):
+            with self.assertRaisesRegex(NotImplementedError, "unless a body has a positive one"):
+                solver.notify_model_changed(flags)
+
+    def test_clamped_actuator_gravcomp(self):
+        """Count only the authored compensation of the scaled gravity against the actuator force limit."""
+        # (scale, gravcomp) -> the actuator carries 10 * s * gravcomp N of compensation, up to its 6 N limit.
+        for scale, gravcomp in ((1.0, 1.0), (0.5, 1.0), (0.0, 0.0), (0.0, 1.0), (2.0, 0.5)):
+            with self.subTest(scale=scale, gravcomp=gravcomp):
+                builder = self._builder((0.0, 0.0, -10.0))
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01), gravity_scale=scale)
+                joint = builder.add_joint_prismatic(
+                    -1,
+                    body,
+                    axis=(0.0, 0.0, 1.0),
+                    actuator_mode=newton.JointTargetMode.POSITION,
+                    target_ke=0.0,
+                    target_kd=0.0,
+                    effort_limit=6.0,
+                    custom_attributes={"mujoco:jnt_actgravcomp": True},
+                )
+                builder.add_articulation([joint])
+                model = builder.finalize()
+                model.mujoco.gravcomp.fill_(gravcomp)
+                solver = SolverMuJoCo(model)
+                observables = solver.observables(kinds={SolverMuJoCo.ObservableKind.BODY_PARENT_F})
+                state_0, state_1 = model.state(), model.state()
+                solver.step(state_0, state_1, model.control(), None, self.DT, observables=observables)
+
+                compensation = min(10.0 * scale * gravcomp, 6.0)
+                np.testing.assert_allclose(
+                    state_1.joint_qd.numpy()[0], (-10.0 * scale + compensation) * self.DT, atol=1.0e-5
+                )
+                np.testing.assert_allclose(observables.body_parent_f.numpy()[0, 2], compensation, atol=1.0e-4)
+                hook = wp.empty(1, dtype=wp.vec3, device=model.device)
+                solver.coupling_eval_gravity_acceleration(hook, None)
+                np.testing.assert_allclose(hook.numpy()[0, 2], -10.0 * scale * (1.0 - gravcomp), atol=1.0e-6)
+
+    def test_arm_holds_without_actuator_effort(self):
+        """Keep a scale-0 arm in place with weak position actuators and actuator gravcomp; at scale 1 it sags."""
+        for use_mujoco_cpu in (False, True):
+            for scale in (0.0, 1.0):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, scale=scale):
+                    builder = self._builder((0.0, 0.0, -9.81))
+                    torso = builder.add_link(mass=5.0, inertia=wp.mat33(np.eye(3) * 0.01))
+                    joints = [builder.add_joint_fixed(-1, torso)]
+                    parent, parent_xform = torso, wp.transform((0.0, 0.15, 0.4), wp.quat_identity())
+                    for i, mass in enumerate((0.72, 0.64, 0.73, 0.6, 1.36)):
+                        link = builder.add_link(
+                            xform=wp.transform((0.1 * i, 0.15, 0.4), wp.quat_identity()),
+                            mass=mass,
+                            com=(0.05, 0.0, 0.0),
+                            inertia=wp.mat33(np.eye(3) * 0.01),
+                            gravity_scale=scale,
+                        )
+                        joint = builder.add_joint_revolute(
+                            parent,
+                            link,
+                            parent_xform=parent_xform,
+                            axis=(0.0, 1.0, 0.0),
+                            actuator_mode=newton.JointTargetMode.POSITION,
+                            target_ke=10.0,
+                            target_kd=1.0,
+                            effort_limit=0.1,
+                            custom_attributes={"mujoco:jnt_actgravcomp": True},
+                        )
+                        joints.append(joint)
+                        parent, parent_xform = link, wp.transform((0.1, 0.0, 0.0), wp.quat_identity())
+                    builder.add_articulation(joints)
+                    model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                    observables = solver.observables(kinds={SolverMuJoCo.ObservableKind.BODY_PARENT_F})
+                    states, control = [model.state(), model.state()], model.control()
+                    for _ in range(100):
+                        solver.step(states[0], states[1], control, None, 2.0e-3, observables=observables)
+                        states.reverse()
+                    joint_q = states[0].joint_q.numpy()
+                    shoulder_f = observables.body_parent_f.numpy()[1]
+                    if scale == 0.0:
+                        np.testing.assert_allclose(joint_q, np.zeros(5), atol=1.0e-6)
+                        np.testing.assert_allclose(shoulder_f, np.zeros(6), atol=1.0e-4)
+                    else:
+                        self.assertGreater(np.abs(joint_q).max(), 0.05)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
+    def test_graph_capture_notify_and_step(self):
+        """Replay a graph that captured a scale notification and a step, with mujoco:gravcomp."""
+        builder = self._builder((0.0, 0.0, -10.0))
+        self._add_free_body(builder, 1.0, 0.5)
+        self._add_free_body(builder, 1.0, 0.0, x=2.0)
+        model = builder.finalize(device="cuda:0")
+        solver = SolverMuJoCo(model)
+        states, control = [model.state(), model.state()], model.control()
+        for _ in range(2):
+            solver.step(states[0], states[1], control, None, self.DT)
+            states.reverse()
+        with wp.ScopedCapture(device=model.device) as capture:
+            solver.notify_model_changed(ModelFlags.MODEL_PROPERTIES)
+            solver.step(states[0], states[1], control, None, self.DT)
+            solver.step(states[1], states[0], control, None, self.DT)
+        for scale in (0.0, 2.0, 0.5, 1.0):
+            model.body_gravity_scale.fill_(scale)
+            before = states[0].body_qd.numpy()[:, 2]
+            wp.capture_launch(capture.graph)
+            dv = states[0].body_qd.numpy()[:, 2] - before
+            np.testing.assert_allclose(dv, -10.0 * scale * np.array([0.5, 1.0]) * 2 * self.DT, atol=1.0e-5)
+
+    def test_imu_at_rest_reads_world_gravity(self):
+        """Read the world-gravity specific force from a body at rest with no gravity."""
+        builder = self._builder((0.0, 0.0, -9.81))
+        body = self._add_free_body(builder, 0.0, 0.0)
+        site = builder.add_site(body)
+        model = builder.finalize()
+        imu = newton.sensors.SensorIMU(model, sites=[site])
+        solver = SolverMuJoCo(model)
+        observables = solver.observables(kinds=imu.solver_observable_kinds)
+        state_0, state_1 = model.state(), model.state()
+        solver.step(state_0, state_1, model.control(), None, self.DT, observables=observables)
+        imu.update(state_1, observables=observables)
+        np.testing.assert_allclose(state_1.body_qd.numpy()[0], np.zeros(6), atol=1.0e-6)
+        np.testing.assert_allclose(imu.accelerometer.numpy()[0], (0.0, 0.0, 9.81), atol=1.0e-4)
 
 
 if __name__ == "__main__":

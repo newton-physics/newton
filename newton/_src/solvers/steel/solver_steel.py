@@ -2881,6 +2881,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_compliance = bool(contact_compliance)
         self._compliance = None
         super().__init__(model)
+        self._validate_body_gravity_scale(applies_scale=True)
         self._solve_mode = solve_mode
         if model.requires_grad:
             raise NotImplementedError("SolverSteel does not support gradients (model.requires_grad=True).")
@@ -3731,7 +3732,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
         Steel ignores. A captured notification skips these host reads. An eager shape notification
         reads the scaled friction coefficients on the host and raises :class:`ValueError` when one is not finite
-        in float32; a captured one leaves the error to :meth:`check_constraint_capacity`.
+        in float32; a captured one leaves the error to :meth:`check_constraint_capacity`. An eager
+        ``MODEL_PROPERTIES`` notification also checks :attr:`~newton.Model.body_gravity_scale` on the host and
+        raises :class:`ValueError` for non-finite values; a captured one skips the check. Like other
+        ``MODEL_PROPERTIES`` notifications, it wakes every sleeping island.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
@@ -3741,6 +3745,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 discards the warm-start impulses of every world.
         """
         world_mask = self._normalize_reset_world_mask(world_mask)
+        self._notify_body_gravity_scale(flags, applies_scale=True)
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
             _validate_equality_constraints(self.model)
             if self._mimic_reads_equality:
@@ -9275,6 +9280,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             0,
             model.body_world,
             model.gravity,
+            model.body_gravity_scale,
         ]
         fk_outputs = [
             state_in.body_q,
@@ -9358,6 +9364,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     0,
                     model.body_world,
                     model.gravity,
+                    model.body_gravity_scale,
                     state_aug._body_v_s,
                     state_aug._body_a_s,
                     self._dynamics_body_active,
@@ -11719,6 +11726,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         0,
                         model.body_world,
                         model.gravity,
+                        model.body_gravity_scale,
                         self._body_v_s,
                         self._body_a_s,
                         self._dynamics_body_active,

@@ -120,6 +120,7 @@ from .kernels import (
     sync_static_geom_xposes_kernel,
     update_actuator_properties_kernel,
     update_axis_properties_kernel,
+    update_body_gravcomp_kernel,
     update_body_inertia_kernel,
     update_body_mass_ipos_kernel,
     update_connect_constraint_anchors_kernel,
@@ -566,6 +567,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         - For installation instructions, see the `mujoco_warp`_ repository.
         - ``shape_collision_radius`` from Newton models is not used by MuJoCo. Instead, MuJoCo computes
           bounding sphere radii (``geom_rbound``) internally based on the geometry definition.
+        - :attr:`~newton.Model.body_gravity_scale` ``s`` is applied as the force ``m * (s - 1) * g`` at the
+          body's center of mass, added to ``State.body_f`` in MuJoCo's ``xfrc_applied``, so ``BODY_PARENT_F``
+          excludes the removed weight as in the other solvers. ``qfrc_bias`` keeps the unscaled gravity.
+          ``mujoco:gravcomp`` compensates the scaled gravity: MuJoCo gets ``s * gravcomp``, and the body
+          accelerates at ``s * (1 - gravcomp) * g`` while MuJoCo applies that compensation, that is, unless it is
+          clamped or the ``spring`` and ``damper`` flags are both disabled. A body with a scale
+          other than ``1`` stays awake with MuJoCo sleeping, since its ``xfrc_applied`` is nonzero.
+          Native MuJoCo (``use_mujoco_cpu=True``) applies a negative ``s * gravcomp`` only when some body has a
+          positive one; otherwise construction and :meth:`notify_model_changed` raise :class:`NotImplementedError`.
 
     Joint support:
         - Supported joint types: PRISMATIC, REVOLUTE, BALL, FIXED, FREE, D6.
@@ -5938,7 +5948,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         out_body_acceleration: wp.array[wp.vec3] | None,
         out_particle_acceleration: wp.array[wp.vec3] | None,
     ) -> None:
-        """Evaluate MuJoCo's internally applied gravity acceleration for coupling."""
+        """Evaluate MuJoCo's internally applied gravity acceleration for coupling.
+
+        A body's acceleration is ``s * (1 - gravcomp) * g`` with its
+        :attr:`~newton.Model.body_gravity_scale` ``s``, or ``s * g`` when the ``spring`` and ``damper``
+        flags are both disabled, since MuJoCo then skips gravity compensation. It is zero when MuJoCo gravity is
+        disabled. When actuator gravity compensation saturates an actuator's force limit, this overstates the
+        compensation MuJoCo applies.
+        """
         if out_particle_acceleration is not None:
             super().coupling_eval_gravity_acceleration(None, out_particle_acceleration)
 
@@ -5950,15 +5967,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             super().coupling_eval_gravity_acceleration(out_body_acceleration, None)
             return
 
+        disable = self._mujoco.mjtDisableBit
+        disableflags = self.mj_model.opt.disableflags if self.use_mujoco_cpu else self.mjw_model.opt.disableflags
+        # MuJoCo computes gravcomp in its passive pass, which it skips with springs and dampers both disabled.
+        passive_off = int(disable.mjDSBL_SPRING | disable.mjDSBL_DAMPER)
         wp.launch(
             eval_mujoco_coupling_gravity_acceleration_kernel,
             dim=out_body_acceleration.shape[0],
             inputs=[
                 self.model.gravity,
                 self.model.body_world,
+                self.model.body_gravity_scale,
                 self.mjc_body_to_newton,
                 body_gravcomp,
                 self._option_world,
+                int(not disableflags & disable.mjDSBL_GRAVITY),
+                int(disableflags & passive_off != passive_off),
             ],
             outputs=[out_body_acceleration],
             device=self.model.device,
@@ -6273,6 +6297,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if flags & ModelFlags.SHAPE_PROPERTIES:
             self._validate_compiled_mesh_scales()
 
+        self._notify_body_gravity_scale(flags, applies_scale=True)
         if flags & ModelFlags.BODY_INERTIAL_PROPERTIES:
             self._update_model_inertial_properties()
             # set_const_fixed / set_const_0 (called below) recompute MuJoCo
@@ -6283,6 +6308,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._invalidate_contact_fast_path()
             need_const_fixed = True
             need_const_0 = True
+        elif flags & ModelFlags.MODEL_PROPERTIES:
+            # mujoco:gravcomp compensates the scaled gravity.
+            if self._update_body_gravcomp() and self.use_mujoco_cpu:
+                self.mj_model.body_gravcomp[:] = self.mjw_model.body_gravcomp.numpy()[0]
+                # mj_setConst recounts ngravcomp, and MuJoCo skips all gravcomp while that count is 0.
+                need_const_0 = self.mj_model.ngravcomp == 0 and bool(np.any(self.mj_model.body_gravcomp > 0.0))
         if flags & ModelFlags.JOINT_PROPERTIES:
             self._update_joint_properties()
         if flags & ModelFlags.BODY_PROPERTIES:
@@ -6400,6 +6431,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     getattr(self.mj_model, name)[ctrl_direct] = getattr(self.mjw_model, name).numpy()[0, ctrl_direct]
             if need_const_fixed or need_const_0:
                 self._set_const_0()
+            # mj_setConst counts only positive gravcomp, so any later constant refresh drops a negative-only one.
+            body_gravcomp = self.mj_model.body_gravcomp
+            if np.any(body_gravcomp < 0.0) and not np.any(body_gravcomp > 0.0):
+                raise NotImplementedError(
+                    "Native MuJoCo skips negative gravcomp, as from a negative body_gravity_scale, unless a body has a positive one"
+                )
             if need_solref_update:
                 self._update_solref_from_invweight0()
             if need_const_0:
@@ -6653,6 +6690,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         # Runs every step, also without body forces: the free-joint kernel below adds to xfrc_applied.
         nbody = self.mjc_body_to_newton.shape[1]
+        disableflags = self.mj_model.opt.disableflags if self.use_mujoco_cpu else self.mjw_model.opt.disableflags
         wp.launch(
             apply_mjc_body_f_kernel,
             dim=(nworld, nbody),
@@ -6660,6 +6698,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjc_body_to_newton,
                 model.body_flags,
                 state.body_f,
+                model.body_mass,
+                model.body_gravity_scale,
+                model.gravity,
+                self._option_world,
+                int(not disableflags & self._mujoco.mjtDisableBit.mjDSBL_GRAVITY),
             ],
             outputs=[
                 xfrc,
@@ -10691,6 +10734,24 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
+    def _update_body_gravcomp(self) -> bool:
+        """Write MuJoCo's gravcomp ``s * gravcomp`` from ``mujoco:gravcomp`` and the body gravity scales.
+
+        Returns whether the model has ``mujoco:gravcomp``.
+        """
+        mujoco_attrs = getattr(self.model, "mujoco", None)
+        gravcomp = getattr(mujoco_attrs, "gravcomp", None) if mujoco_attrs is not None else None
+        if gravcomp is None or self.model.body_count == 0:
+            return False
+        wp.launch(
+            update_body_gravcomp_kernel,
+            dim=self.mjc_body_to_newton.shape,
+            inputs=[self.mjc_body_to_newton, gravcomp, self.model.body_gravity_scale],
+            outputs=[self.mjw_model.body_gravcomp],
+            device=self.model.device,
+        )
+        return True
+
     def _update_model_inertial_properties(self):
         if self.model.body_count == 0:
             return
@@ -10719,6 +10780,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
+        self._update_body_gravcomp()
 
         wp.launch(
             update_body_inertia_kernel,

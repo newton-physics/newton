@@ -934,6 +934,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         # Initialize the base solver
         super().__init__(model=model, collision_pipeline=collision_pipeline)
+        self._validate_body_gravity_scale(applies_scale=False)
         self._contact_observable_state: State | None = None
 
         # Import all Kamino dependencies and cache them
@@ -1496,6 +1497,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which properties changed.
         """
         self._validate_rod_joint_properties(flags)
+        self._notify_body_gravity_scale(flags, applies_scale=False)
         self._validate_structural_invariants(flags)
         self._solver_kamino.validate_model_changed(flags)
 
