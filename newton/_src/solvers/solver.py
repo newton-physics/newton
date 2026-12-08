@@ -602,10 +602,6 @@ class SolverBase:
                 if declarations[kind][1].frequency in _CONTACT_FREQUENCIES
             }
 
-        def _has_contact_observables(self) -> bool:
-            """Identify containers that request contact-indexed arrays."""
-            return bool(self._contact_fields())
-
         def contacts_for_kind(self, kind: str) -> Contacts | None:
             """Return the contacts the array of ``kind`` was last produced with.
 
@@ -687,7 +683,8 @@ class SolverBase:
     supports_collision_pipeline: bool = False
     """Whether this solver can own a :class:`~newton.CollisionPipeline` and drive detection itself.
 
-    Currently only :class:`~newton.solvers.SolverVBD` opts in; passing
+    Currently only :class:`~newton.solvers.SolverVBD` and
+    :class:`~newton.solvers.SolverKamino` opt in; passing
     ``collision_pipeline`` to any other solver raises ``ValueError`` (drive
     detection externally instead).
     """
