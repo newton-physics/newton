@@ -10484,6 +10484,9 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
         }
     )
 
+    # Read in every step, so a notification leaves the MuJoCo model unchanged without mujoco:gravcomp.
+    READ_EACH_STEP = frozenset({"body_gravity_scale"})
+
     # Integer enumerations and masks, which have no generic perturbation.
     NOT_PERTURBED = frozenset(
         {
@@ -10536,7 +10539,9 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
         names = [
             name
             for name, spec in model.attribute_specs.items()
-            if spec.notify_flags and not spec.deprecated and name not in self.NOT_CONSUMED | self.NOT_PERTURBED
+            if spec.notify_flags
+            and not spec.deprecated
+            and name not in self.NOT_CONSUMED | self.READ_EACH_STEP | self.NOT_PERTURBED
         ]
         self.assertGreater(len(names), 60)
         for name in names:
