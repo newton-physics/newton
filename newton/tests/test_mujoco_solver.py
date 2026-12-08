@@ -15242,6 +15242,188 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                     self.assertAlmostEqual(float(dampratio) / expected_dampratio, 1.0, places=5)
                 np.testing.assert_array_equal(solimp[:, 0], solimp[:, 1])
 
+    def test_hydroelastic_patch_subdivision(self):
+        """Preserve patch response and friction across subdivision, worlds, integrators, and captured timesteps."""
+        if not wp.is_cuda_available():
+            self.skipTest("Requires CUDA")
+        with wp.ScopedDevice("cuda:0"):
+            world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverMuJoCo.register_custom_attributes(world)
+            cfg = newton.ModelBuilder.ShapeConfig(
+                is_hydroelastic=True, sdf_max_resolution=8, density=125.0, margin=0.0, gap=0.0, mu=0.5
+            )
+            attrs = {"mujoco:solref_mode": SOLREF_MODE_FORCE_SPACE}
+            world.add_shape_box(-1, hx=0.5, hy=0.2, hz=0.1, cfg=cfg, custom_attributes=attrs)
+            for x in (-0.2, 0.2):
+                body = world.add_body(xform=wp.transform((x, 0.0, 0.095), wp.quat_identity()))
+                world.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg, custom_attributes=attrs)
+            builder = newton.ModelBuilder()
+            builder.replicate(world, 2)
+            model = builder.finalize()
+            options = {
+                "use_mujoco_contacts": False,
+                "cone": "elliptic",
+                "impratio": 100.0,
+                "nconmax": 16,
+                "njmax": 64,
+                "iterations": 30,
+                "deterministic": wp.DeterministicMode.RUN_TO_RUN,
+            }
+            for settings in ({"cone": None}, {"integrator": "rk4"}):
+                with (
+                    self.subTest(**settings),
+                    self.assertWarnsRegex(NewtonWarning, "hydroelastic patch response requires"),
+                ):
+                    SolverMuJoCo(model, **(options | settings))
+            solver = SolverMuJoCo(model, **options)
+            discrete = SolverMuJoCo(model, integrator="discrete", **options)
+            state, output = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            contacts = newton.Contacts(10, 0, per_contact_shape_properties=True)
+            contacts.rigid_contact_count.fill_(10)
+            contacts.rigid_contact_shape0.assign(np.repeat([0, 3], 5).astype(np.int32))
+            contacts.rigid_contact_shape1.assign(np.array([1, 2, 2, 2, 1, 4, 5, 5, 5, 4], dtype=np.int32))
+            contacts.rigid_contact_point0.assign(
+                np.tile([[-0.2, 0.0, 0.0975]] + [[0.2, 0.0, 0.0975]] * 3 + [[-0.2, 0.0, 0.08]], (2, 1))
+            )
+            contacts.rigid_contact_point1.fill_(wp.vec3(0.0, 0.0, -0.0025))
+            contacts.rigid_contact_normal.fill_(wp.vec3(0.0, 0.0, 1.0))
+            contacts.rigid_contact_stiffness.assign(np.array([1.0e4, 1.0e3, 3.0e3, 6.0e3, 1.0e10] * 2))
+            contacts.rigid_contact_damping.assign(0.02 * contacts.rigid_contact_stiffness.numpy())
+            contacts.contact_generation.fill_(1)
+            alias = copy(contacts)  # Share the device buffers before the solver creates any caches.
+            graphs, expected = [], []
+            for dt in (0.001, 0.05):
+                with wp.ScopedCapture() as capture:
+                    solver.step(state, output, None, contacts, dt)
+                graphs.append(capture.graph)
+                wp.capture_launch(capture.graph)
+                expected.append(output.body_qd.numpy().copy())
+                solver.step(state, output, None, contacts, dt)
+                np.testing.assert_allclose(output.body_qd.numpy(), expected[-1], rtol=2.0e-4, atol=1.0e-7)
+            # Backward-Euler spring-damper response: m=1 kg, K=1e4 N/m, C=200 N s/m, depth=5 mm.
+            for dt, velocity in zip((0.001, 0.05), expected, strict=True):
+                speed = dt * 50.0 / (1.0 + dt * 200.0 + dt * dt * 1.0e4)
+                np.testing.assert_allclose(velocity[:, 2], speed, rtol=2.0e-4)
+            # Discrete integration adds the impedance floor's inertia for each pressure row.
+            rows = np.array([1.0, 3.0, 1.0, 3.0])
+            discrete.step(state, output, None, contacts, 0.001)
+            speed = 0.001 * 50.0 / (1.21 + 1.0e-4 * rows)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 2], speed, rtol=2.0e-5)
+            for index in (0, 1, 0):
+                wp.capture_launch(graphs[index])
+                np.testing.assert_allclose(output.body_qd.numpy(), expected[index], rtol=2.0e-4, atol=1.0e-7)
+                # Contact frames remain orthonormal for native force readouts.
+                frame = solver.mjw_data.contact.frame.numpy()[:10]
+                np.testing.assert_allclose(
+                    frame @ frame.transpose(0, 2, 1), np.tile(np.eye(3), (10, 1, 1)), atol=1.0e-6
+                )
+
+            pose = state.body_q.numpy()
+            # A different buffer can share a generation number but contain only separated rows.
+            separated = copy(contacts)
+            separated.contact_generation = wp.clone(contacts.contact_generation)
+            points = contacts.rigid_contact_point0.numpy()
+            points[:, 2] -= 0.02
+            separated.rigid_contact_point0 = wp.array(points, dtype=wp.vec3)
+            solver.step(state, output, None, separated, 0.001)
+            with wp.ScopedCapture() as capture:
+                solver.step(state, output, None, separated, 0.001)
+            wp.capture_launch(graphs[0])
+            np.testing.assert_allclose(output.body_qd.numpy(), expected[0], rtol=2.0e-4, atol=1.0e-7)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1], 0.95)
+
+            # Rebind the original buffer with refreshed collision data before replaying its old graph.
+            contacts.contact_generation.fill_(2)
+            solver.step(state, output, None, contacts, 0.001)
+            # Changing the timestep at a moved pose must not reclassify held activation rows.
+            moved = pose.copy()
+            moved[:, 2] -= 0.1
+            state.body_q.assign(moved)
+            for graph in (graphs[1], graphs[0]):
+                solver.mjw_data.qacc_warmstart.zero_()
+                wp.capture_launch(graph)
+                activation = solver.mjw_data.contact.dist.numpy()[:10] > -0.09
+                self.assertEqual(np.count_nonzero(activation), 2)
+                np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1][activation], 0.95)
+            reused_velocity = output.body_qd.numpy().copy()
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, alias, 0.001)
+            np.testing.assert_allclose(output.body_qd.numpy(), reused_velocity, rtol=2.0e-4, atol=1.0e-7)
+            state.body_q.assign(pose)
+
+            # Unrelated patches and separated activation rows must not change this body's response.
+            contacts.rigid_contact_count.fill_(1)
+            contacts.contact_generation.fill_(3)
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, contacts, 0.001)
+            np.testing.assert_allclose(output.body_qd.numpy()[0], expected[0][0], rtol=2.0e-4, atol=1.0e-7)
+
+            # An explicit zero damping must remain undamped, without a critical-damping fallback.
+            contacts.rigid_contact_damping.zero_()
+            contacts.contact_generation.fill_(4)
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, contacts, 0.001)
+            self.assertAlmostEqual(float(output.body_qd.numpy()[0, 2]), 0.05 / 1.01, delta=1.0e-5)
+            contacts.rigid_contact_damping.assign(0.02 * contacts.rigid_contact_stiffness.numpy())
+
+            # Preload N=50 N: hold below mu * N = 25 N, and slide under a larger load.
+            contacts.rigid_contact_count.fill_(10)
+            contacts.contact_generation.fill_(5)
+            initial_velocity = np.zeros(model.joint_dof_count, dtype=np.float32)
+            initial_velocity[::6] = 5.0e-4
+            state.joint_qd.assign(initial_velocity)
+            load = np.zeros((model.body_count, 6), dtype=np.float32)
+            load[:, 2] = -50.0
+            for force, held in ((10.0, True), (40.0, False)):
+                load[:, 0] = force
+                state.body_f.assign(load)
+                solver.mjw_data.qacc_warmstart.zero_()
+                solver.step(state, output, None, contacts, 0.001)
+                body_velocity = output.body_qd.numpy()
+                velocity = body_velocity[:, 0]
+                if held:
+                    # Native tangential regularization leaves a small residual velocity.
+                    speed = (5.0e-4 + 0.001 * force) / (1.0 + 100.0 * 0.001 * (200.0 + 0.001 * 1.0e4))
+                    np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
+                else:
+                    # The cone can increase normal force while sliding; use the solved normal impulse.
+                    normal_impulse = 0.001 * 50.0 + body_velocity[:, 2]
+                    speed = 5.0e-4 + 0.001 * force - 0.5 * normal_impulse
+                    np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
+
+            load[:, 0] = 10.0
+            state.body_f.assign(load)
+            discrete.mjw_data.qacc_warmstart.zero_()
+            discrete.step(state, output, None, contacts, 0.001)
+            # Discrete friction retains the floor's inertia and a small damping residual.
+            weight = 100.0 * (1.0e-4 * rows + 0.001 * (200.0 + 0.001 * 1.0e4))
+            speed = (5.0e-4 * (1.0 + 1.0e-4 * weight) + 0.001 * 10.0) / (1.0 + weight)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 0], speed, rtol=2.0e-5)
+
+            # At the impedance floor, friction must still balance the load at 0.5 mm/s.
+            load[:, 0] = 10.0
+            state.body_f.assign(load)
+            solver.mjw_data.qacc_warmstart.zero_()
+            solver.step(state, output, None, contacts, 1.0e-7)
+            np.testing.assert_allclose(output.body_qd.numpy()[:, 0], 5.0e-4, rtol=2.0e-4, atol=1.0e-7)
+
+            # Upper impedance clamping must not amplify the implicit response.
+            contacts.rigid_contact_stiffness.assign(1.0e8 * contacts.rigid_contact_stiffness.numpy())
+            state.body_f.zero_()
+            for tau, velocity in ((0.0, 0.0), (0.02, -0.1)):
+                contacts.rigid_contact_damping.assign(tau * contacts.rigid_contact_stiffness.numpy())
+                contacts.contact_generation.fill_(6 + int(tau > 0.0))
+                initial_velocity.fill(0.0)
+                initial_velocity[2::6] = velocity
+                state.joint_qd.assign(initial_velocity)
+                speed = (velocity + 0.01 * 1.0e12 * 0.005) / (1.0 + 0.01 * tau * 1.0e12 + 0.01**2 * 1.0e12)
+                for response in (solver, discrete):
+                    response.mjw_data.qacc_warmstart.zero_()
+                    response.step(state, output, None, contacts, 0.01)
+                    np.testing.assert_allclose(output.body_qd.numpy()[:, 2], speed, rtol=2.0e-4)
+
     def _simulate_sphere_contact(
         self,
         *,
@@ -15547,8 +15729,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
-        messages = [str(w.message) for w in caught if "SOLREF_MODE_FORCE_SPACE" in str(w.message)]
-        self.assertEqual(len(messages), 0, f"unexpected FORCE_SPACE warning(s): {messages}")
+        messages = [str(w.message) for w in caught if issubclass(w.category, NewtonWarning)]
+        self.assertEqual(len(messages), 0, f"unexpected Newton warning(s): {messages}")
 
     def test_force_space_contact_solref_heterogeneous_mix(self):
         """Heterogeneous ke/kd: the override must blend per-shape values via ``contact_params`` ``mix``.
