@@ -10480,7 +10480,7 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
             "tendon_guide_mu",
             "tendon_compliance",
             "tendon_damping",
-            "tendon_segment_rest_length",
+            "tendon_segment_material_length",
         }
     )
 

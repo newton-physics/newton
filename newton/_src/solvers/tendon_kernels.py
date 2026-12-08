@@ -12,6 +12,8 @@ from ..math import quat_velocity
 from ..sim.enums import BodyFlags
 from ..sim.tendon import TendonGuideFlags, TendonGuideType
 
+_MIN_POSITIVE_COMPLIANCE = wp.constant(1.0e-30)
+
 
 @wp.struct
 class TendonElasticity:
@@ -24,7 +26,7 @@ class TendonElasticity:
 @wp.func
 def _compliance_at_rest(rest: float, ea: float, fixed: float, floor: float) -> float:
     if ea > 0.0:
-        return wp.max(wp.max(rest, 1.0e-6) / ea, floor)
+        return wp.max(wp.max(rest, 1.0e-6) / ea, wp.max(floor, _MIN_POSITIVE_COMPLIANCE))
     return wp.max(fixed, floor)
 
 
@@ -50,7 +52,7 @@ def _segment_compliance(law: TendonElasticity, seg: int, rest: float) -> float:
     if law.compliance.shape[0] > 0:
         c = law.compliance[law.segment_tendon[seg]]
         if c > 0.0:
-            return wp.max(rest, 1.0e-6) * c
+            return wp.max(wp.max(rest, 1.0e-6) * c, _MIN_POSITIVE_COMPLIANCE)
     return law.fixed[seg]
 
 
@@ -259,8 +261,8 @@ def _material_sweep_guide_converged(
         if c_r > 0.0
         else 0.0
     )
-    tension_l = wp.max(stretch[left] / wp.max(c_l, 1.0e-30) + damping_l, 0.0)
-    tension_r = wp.max(stretch[right] / wp.max(c_r, 1.0e-30) + damping_r, 0.0)
+    tension_l = wp.max(stretch[left] / wp.max(c_l, _MIN_POSITIVE_COMPLIANCE) + damping_l, 0.0)
+    tension_r = wp.max(stretch[right] / wp.max(c_r, _MIN_POSITIVE_COMPLIANCE) + damping_r, 0.0)
     # Bounds are applied at stretch scale in the pair update. Any remaining
     # transferable material can still matter for a stiff neighboring span.
     error = _material_sweep_contact_error(
@@ -285,7 +287,7 @@ def tendon_body_pose(body_q: wp.array[wp.transform], body: int) -> wp.transform:
 @wp.func
 def tendon_material_tension(length: float, rest_length: float, compliance: float) -> float:
     """Evaluate unilateral tendon tension from linear compliance."""
-    return wp.max(length - rest_length, 0.0) / wp.max(compliance, 1.0e-30)
+    return wp.max(length - rest_length, 0.0) / wp.max(compliance, _MIN_POSITIVE_COMPLIANCE)
 
 
 @wp.func
@@ -2094,6 +2096,8 @@ def _sweep_tendon_material(
     material_damping: float = 0.0,
 ) -> float:
     """Apply rolling and project the initialized material trial in place."""
+    if ea > 0.0:
+        compliance_floor = wp.max(compliance_floor, _MIN_POSITIVE_COMPLIANCE)
     material_added = initial_material_added
     min_rest = 1.0e-6
     guide_end = guide_start + num_guides

@@ -29,7 +29,7 @@ Pass a complete ordered list of {class}`~newton.TendonGuide` entries to
 with a body or the world; it is not an articulation link. Each guide after the first can specify the initial
 `material_length` of its incoming segment. This is the unstretched length of the
 tendon material between that guide and the previous one. The model stores these authored values in
-`Model.tendon_segment_rest_length`; the corresponding state array tracks the material as it moves.
+`Model.tendon_segment_material_length`; the corresponding state array tracks the material as it moves.
 
 Set the material properties once: `add_tendon(route, compliance=0.01, damping=2.0)`. Tendon compliance is axial
 strain per newton (1/EA, in 1/N): 1 N produces 1% strain in this example.
@@ -404,7 +404,7 @@ call `state.assign(checkpoint)` to restore the checkpoint, including tendon hist
 
 After editing `Model.tendon_compliance`, `Model.tendon_damping`, or guide friction, call
 `solver.notify_model_changed(ModelFlags.TENDON_PROPERTIES)`. These edits preserve
-existing material history. Changing `Model.tendon_segment_rest_length` instead updates
+existing material history. Changing `Model.tendon_segment_material_length` instead updates
 the authored reset baseline: notify the solver, then reset a trajectory to apply
 the new lengths. Initialized states keep their existing material distribution
 until reset. This is not a tendon actuation interface. Negative

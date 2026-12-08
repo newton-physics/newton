@@ -48,7 +48,7 @@ class TestTendonBuilder(unittest.TestCase):
                     atol=1e-6,
                 )
                 solver = newton.solvers.SolverXPBD(model, iterations=1)
-                np.testing.assert_allclose(solver.tendon_segment_rest_length.numpy(), np.sqrt(1.01), atol=1e-6)
+                np.testing.assert_allclose(solver.tendon_segment_material_length.numpy(), np.sqrt(1.01), atol=1e-6)
         # The world-body sentinel does not authorize cross-world routes.
         with self.assertRaisesRegex(ValueError, "same world"):
             target.add_tendon([newton.TendonGuide(body=-1), newton.TendonGuide(body=0)])
@@ -423,7 +423,7 @@ class TestTendonBuilder(unittest.TestCase):
                         solver = solver_type(model, iterations=2)
                         state_0, state_1 = model.state(), model.state()
                         control = model.control()
-                        initial_rest = solver.tendon_segment_rest_length.numpy().copy()
+                        initial_rest = solver.tendon_segment_material_length.numpy().copy()
                         np.testing.assert_array_equal(
                             solver.tendon_guide_active.numpy()[[1, 4, 7]], [False, False, False]
                         )
@@ -437,20 +437,20 @@ class TestTendonBuilder(unittest.TestCase):
                                 solver.tendon_guide_active.numpy()[[1, 4, 7]], [False, active, False]
                             )
                             np.testing.assert_array_equal(
-                                solver.tendon_segment_rest_length.numpy()[[0, 1, 4, 5]], initial_rest[[0, 1, 4, 5]]
+                                solver.tendon_segment_material_length.numpy()[[0, 1, 4, 5]], initial_rest[[0, 1, 4, 5]]
                             )
-                        changed = state_0.tendon_segment_rest_length.numpy().copy()
+                        changed = state_0.tendon_segment_material_length.numpy().copy()
                         # The second slot of each bypassed route is an inactive
                         # placeholder, not another physical free span.
                         changed[::2] += np.float32(0.01)
-                        state_0.tendon_segment_rest_length.assign(changed)
+                        state_0.tendon_segment_material_length.assign(changed)
                         mask = wp.array([False, True, False, False], dtype=wp.bool, device=device)
                         solver.reset(state_0, world_mask=mask, flags=0)
                         expected = changed.copy()
                         expected[2:4] = initial_rest[2:4]
-                        np.testing.assert_array_equal(state_0.tendon_segment_rest_length.numpy(), expected)
+                        np.testing.assert_array_equal(state_0.tendon_segment_material_length.numpy(), expected)
                         solver.step(state_0, state_1, control, None, 1.0 / 60.0)
-                        np.testing.assert_array_equal(state_1.tendon_segment_rest_length.numpy(), expected)
+                        np.testing.assert_array_equal(state_1.tendon_segment_material_length.numpy(), expected)
 
     def test_xpbd_reports_wraps_only_at_accepted_pose(self):
         """Suppress unsupported-wrap warnings during unconverged iterations."""
@@ -541,7 +541,7 @@ class TestTendonBuilder(unittest.TestCase):
                     solver = solver_type(model, iterations=1)
                     state_0, state_1 = model.state(), model.state()
                     solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
-                    np.testing.assert_allclose(solver.tendon_segment_rest_length.numpy(), [1.0, 1.0, 1.0])
+                    np.testing.assert_allclose(solver.tendon_segment_material_length.numpy(), [1.0, 1.0, 1.0])
 
 
 if __name__ == "__main__":

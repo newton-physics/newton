@@ -569,8 +569,8 @@ def test_vbd_rolling_chain_tension_matches_accepted_pose(test, device):
             rtol=np.finfo(np.float32).eps,
             atol=0,
         )
-        tension = np.maximum(lengths - solver.tendon_segment_rest_length.numpy(), 0.0) / np.maximum(
-            model.tendon_compliance.numpy()[0] * solver.tendon_segment_rest_length.numpy(), 1.0e-8
+        tension = np.maximum(lengths - solver.tendon_segment_material_length.numpy(), 0.0) / np.maximum(
+            model.tendon_compliance.numpy()[0] * solver.tendon_segment_material_length.numpy(), 1.0e-8
         )
         test.assertGreater(np.min(tension), 1.0, f"Every rolling-chain span should carry load: {tension}")
         test.assertLess(np.ptp(tension), 5.0e-3, f"Frictionless rolling-chain tensions did not converge: {tension}")
@@ -590,10 +590,10 @@ def test_vbd_dynamic_tendon_route_switches_inside_solver(test, device):
         state_1 = model.state()
         control = model.control()
 
-        rest_length = solver.tendon_segment_rest_length.numpy().copy()
+        rest_length = solver.tendon_segment_material_length.numpy().copy()
         rest_length[0] -= 0.02
         solver.reset(state_0)
-        state_0.tendon_segment_rest_length.assign(rest_length)
+        state_0.tendon_segment_material_length.assign(rest_length)
 
         body_colors = np.full(model.body_count, -1, dtype=np.int32)
         for color, group in enumerate(model.body_color_groups):
@@ -703,7 +703,7 @@ def test_vbd_tendon_compliance_uses_physical_tension(test, device):
 
             attachment_l = solver.tendon_segment_attachment_l.numpy()[0]
             attachment_r = solver.tendon_segment_attachment_r.numpy()[0]
-            rest_length = float(solver.tendon_segment_rest_length.numpy()[0])
+            rest_length = float(solver.tendon_segment_material_length.numpy()[0])
             stretch = float(np.linalg.norm(attachment_r - attachment_l)) - rest_length
             material_tension = stretch / (compliance * rest_length)
             final_z = float(state_0.body_q.numpy()[body_idx][2])
@@ -738,12 +738,12 @@ def test_vbd_reset_restores_tendon_state(test, device):
         model, _ = build_kinematic_rolling_transport(mu=10.0)
         _set_serial_body_coloring(model)
         solver = _make_tendon_vbd_solver(model)
-        initial_rest = solver.tendon_segment_rest_length.numpy().copy()
+        initial_rest = solver.tendon_segment_material_length.numpy().copy()
         initial_local_l = solver.tendon_segment_attachment_l_local.numpy().copy()
         initial_active = solver.tendon_guide_active.numpy().copy()
         initial_total = solver.tendon_total_cable.numpy().copy()
 
-        solver.tendon_segment_rest_length.fill_(0.123)
+        solver.tendon_segment_material_length.fill_(0.123)
         solver.tendon_segment_attachment_l_local.zero_()
         solver.tendon_guide_active.zero_()
         solver.tendon_total_cable.zero_()
@@ -751,7 +751,7 @@ def test_vbd_reset_restores_tendon_state(test, device):
         world_mask = wp.array([False] * model.world_count + [True], dtype=wp.bool, device=device)
         solver.reset(model.state(), world_mask=world_mask, flags=0)
 
-        np.testing.assert_allclose(solver.tendon_segment_rest_length.numpy(), initial_rest, atol=1.0e-7)
+        np.testing.assert_allclose(solver.tendon_segment_material_length.numpy(), initial_rest, atol=1.0e-7)
         np.testing.assert_allclose(solver.tendon_segment_attachment_l_local.numpy(), initial_local_l, atol=1.0e-7)
         np.testing.assert_array_equal(solver.tendon_guide_active.numpy(), initial_active)
         np.testing.assert_allclose(solver.tendon_total_cable.numpy(), initial_total, atol=1.0e-7)
@@ -765,7 +765,7 @@ def test_vbd_reset_rebaselines_tendon_at_custom_pose(test, device):
         solver = _make_tendon_vbd_solver(model)
         state_0 = model.state()
         state_1 = model.state()
-        initial_rest = solver.tendon_segment_rest_length.numpy().copy()
+        initial_rest = solver.tendon_segment_material_length.numpy().copy()
 
         body_q = state_0.body_q.numpy()
         angle = 0.4
@@ -774,7 +774,7 @@ def test_vbd_reset_rebaselines_tendon_at_custom_pose(test, device):
         solver.reset(state_0, flags=0)
         solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
 
-        np.testing.assert_allclose(solver.tendon_segment_rest_length.numpy(), initial_rest, atol=1.0e-7)
+        np.testing.assert_allclose(solver.tendon_segment_material_length.numpy(), initial_rest, atol=1.0e-7)
 
 
 def test_vbd_tendon_diagnostics_match_final_pose(test, device):
@@ -906,7 +906,7 @@ def test_vbd_rolling_spin_does_not_add_damping_tension(test, device):
         solver = _make_tendon_vbd_solver(model)
         state_0 = model.state()
         state_1 = model.state()
-        initial_rest = solver.tendon_segment_rest_length.numpy().copy()
+        initial_rest = solver.tendon_segment_material_length.numpy().copy()
 
         body_q = state_0.body_q.numpy()
         angle = 0.4
@@ -915,7 +915,7 @@ def test_vbd_rolling_spin_does_not_add_damping_tension(test, device):
 
         solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
 
-        rest_delta = solver.tendon_segment_rest_length.numpy() - initial_rest
+        rest_delta = solver.tendon_segment_material_length.numpy() - initial_rest
         damping_tension = solver.tendon_segment_damping_tension.numpy()
         test.assertGreater(
             float(np.max(np.abs(rest_delta))),
@@ -1045,7 +1045,7 @@ def test_vbd_same_body_rolling_span_applies_net_torque(test, device):
         rest_lengths = span_lengths / (1.0 + 10.0 * model.tendon_compliance.numpy()[0])
         state_0, state_1 = model.state(), model.state()
         solver.reset(state_0)
-        state_0.tendon_segment_rest_length.assign(rest_lengths)
+        state_0.tendon_segment_material_length.assign(rest_lengths)
         initial_pose = state_0.body_q.numpy()[body].copy()
         dt = 0.002
         # With both spans carrying 10 N, internal endpoint forces cancel.
@@ -1157,9 +1157,9 @@ def test_vbd_slack_pinhole_does_not_redistribute(test, device):
         collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = collision_pipeline.contacts()
 
-        initial = solver.tendon_segment_rest_length.numpy().copy()
+        initial = solver.tendon_segment_material_length.numpy().copy()
         solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
-        final = solver.tendon_segment_rest_length.numpy()
+        final = solver.tendon_segment_material_length.numpy()
 
         np.testing.assert_allclose(
             final,
@@ -1339,7 +1339,7 @@ def test_vbd_unloaded_motorized_pulley_preserves_rest(test, device):
 
         q_start = int(model.joint_q_start.numpy()[drive_joint])
         initial_x = float(state_0.body_q.numpy()[slider_idx][0])
-        initial_rest = solver.tendon_segment_rest_length.numpy().copy()
+        initial_rest = solver.tendon_segment_material_length.numpy().copy()
         dt = 1.0 / 60.0 / 10.0
         for _ in range(30):
             control.joint_target_q[q_start : q_start + 1].fill_(1.0)
@@ -1354,7 +1354,7 @@ def test_vbd_unloaded_motorized_pulley_preserves_rest(test, device):
 
         test.assertGreater(theta, 0.1, f"VBD pulley should have started rotating: theta={theta:.4f}")
         test.assertAlmostEqual(slider_dx, 0.0, delta=1.0e-5)
-        np.testing.assert_allclose(state_0.tendon_segment_rest_length.numpy(), initial_rest, atol=1.0e-6, rtol=0)
+        np.testing.assert_allclose(state_0.tendon_segment_material_length.numpy(), initial_rest, atol=1.0e-6, rtol=0)
 
 
 def test_vbd_motorized_pulley_updates_rest_in_first_step(test, device):
@@ -1365,7 +1365,7 @@ def test_vbd_motorized_pulley_updates_rest_in_first_step(test, device):
             with test.subTest(mu=mu):
                 model, slider_idx, pulley_idx, drive_joint = build_motorized_pulley_drive(mu=mu)
                 model.tendon_compliance.fill_(1.0e-3)
-                model.tendon_segment_rest_length.fill_((0.4**2 - 0.1**2) ** 0.5 - 0.01)
+                model.tendon_segment_material_length.fill_((0.4**2 - 0.1**2) ** 0.5 - 0.01)
                 _set_serial_body_coloring(model)
                 solver = _make_tendon_vbd_solver(model)
                 state_0 = model.state()
@@ -1376,7 +1376,7 @@ def test_vbd_motorized_pulley_updates_rest_in_first_step(test, device):
                 newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
                 q_start = int(model.joint_q_start.numpy()[drive_joint])
-                initial_rest = solver.tendon_segment_rest_length.numpy().copy()
+                initial_rest = solver.tendon_segment_material_length.numpy().copy()
                 initial_x = float(state_0.body_q.numpy()[slider_idx, 0])
                 control.joint_target_q[q_start : q_start + 1].fill_(1.0)
 
@@ -1386,7 +1386,7 @@ def test_vbd_motorized_pulley_updates_rest_in_first_step(test, device):
 
                 body_q = state_1.body_q.numpy()
                 theta = abs(_hinge_z_angle(body_q, pulley_idx))
-                rest_delta = solver.tendon_segment_rest_length.numpy() - initial_rest
+                rest_delta = solver.tendon_segment_material_length.numpy() - initial_rest
 
                 test.assertGreater(
                     theta, 1.0e-3, f"VBD drive pulley should rotate in the first step: theta={theta:.6f}"

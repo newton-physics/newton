@@ -40,8 +40,8 @@ from .tendon_material import TendonMaterialStatus
 from .tendon_material_state import _create_tendon_material_workspace, solve_tendon_material_direct
 
 _TENDON_SEGMENT_STATE_FIELDS = (
-    "tendon_segment_rest_length",
-    "tendon_segment_rest_length_step",
+    "tendon_segment_material_length",
+    "tendon_segment_material_length_step",
     "tendon_segment_route_rest_length",
     "tendon_segment_stretch",
     "tendon_segment_material_tension",
@@ -179,7 +179,7 @@ def _segment_attachment_points_np(
 
 
 _TENDON_HISTORY_FIELDS = (
-    "tendon_segment_rest_length",
+    "tendon_segment_material_length",
     "tendon_segment_attachment_l_local",
     "tendon_segment_attachment_r_local",
     "tendon_guide_active",
@@ -226,8 +226,8 @@ class TendonStateMixin:
             model.tendon_guide_orientation,
             model.tendon_guide_offset,
             model.tendon_guide_axis,
-            self.tendon_segment_rest_length,
-            self.tendon_segment_rest_length_step,
+            self.tendon_segment_material_length,
+            self.tendon_segment_material_length_step,
             self.tendon_segment_route_rest_length,
             self.tendon_segment_stretch,
             self._tendon_extension_start,
@@ -348,7 +348,7 @@ class TendonStateMixin:
                 self.tendon_segment_active,
                 self.tendon_segment_attachment_l,
                 self.tendon_segment_attachment_r,
-                self.tendon_segment_rest_length,
+                self.tendon_segment_material_length,
                 self.tendon_segment_material_tension,
                 self.tendon_segment_damping_tension,
             ],
@@ -417,16 +417,16 @@ class TendonStateMixin:
                 raise ValueError(f"Changing {name} requires reconstructing the tendon model and solver")
         for name in (
             "tendon_guide_mu",
-            "tendon_segment_rest_length",
+            "tendon_segment_material_length",
         ):
             value = getattr(model, name).numpy()
             count = model.tendon_guide_count if name == "tendon_guide_mu" else model.tendon_segment_count
             if value.shape != (count,) or not np.isfinite(value).all():
                 raise ValueError(f"{name} must contain {count} finite values")
-            if name != "tendon_segment_rest_length" and (value < 0).any():
+            if name != "tendon_segment_material_length" and (value < 0).any():
                 raise ValueError(f"{name} must be non-negative")
         self._bind_tendon_elasticity(model)
-        rest = model.tendon_segment_rest_length.numpy()
+        rest = model.tendon_segment_material_length.numpy()
         if np.array_equal(rest, self._tendon_authored_rest_length):
             return
 
@@ -509,8 +509,8 @@ class TendonStateMixin:
                 f"got {self.tendon_activation_tol}"
             )
         if model.tendon_segment_count == 0:
-            self.tendon_segment_rest_length = None
-            self.tendon_segment_rest_length_step = None
+            self.tendon_segment_material_length = None
+            self.tendon_segment_material_length_step = None
             self.tendon_segment_route_rest_length = None
             self.tendon_segment_stretch = None
             self.tendon_segment_material_tension = None
@@ -607,15 +607,15 @@ class TendonStateMixin:
             self._tendon_elasticity.fixed = self.tendon_segment_active_compliance
             self._tendon_elasticity.segment_tendon = wp.array(guide_tendon[seg_guide_l], dtype=int)
 
-            rest_np = model.tendon_segment_rest_length.numpy().copy()
+            rest_np = model.tendon_segment_material_length.numpy().copy()
             auto_mask = rest_np < 0.0
             rest_np[auto_mask] = 0.0
-            self.tendon_segment_rest_length = wp.array(rest_np, dtype=float, device=model.device)
-            self.tendon_segment_rest_length_step = wp.array(rest_np.copy(), dtype=float, device=model.device)
+            self.tendon_segment_material_length = wp.array(rest_np, dtype=float, device=model.device)
+            self.tendon_segment_material_length_step = wp.array(rest_np.copy(), dtype=float, device=model.device)
             self.tendon_segment_route_rest_length = wp.array(rest_np.copy(), dtype=float, device=model.device)
             # scratch: per-segment stretch d = len - rest, snapshot+telescoped inside the capstan
             # transport (kept at its own scale so stiff-cable friction transfers survive float32)
-            self.tendon_segment_stretch = wp.zeros_like(self.tendon_segment_rest_length)
+            self.tendon_segment_stretch = wp.zeros_like(self.tendon_segment_material_length)
 
             guide_type_np = model.tendon_guide_type.numpy()
             guide_flags_np = model.tendon_guide_flags.numpy()
@@ -647,10 +647,10 @@ class TendonStateMixin:
 
     def _snapshot_tendon_step_state(self) -> None:
         """Snapshot mutable tendon material state at the start of a time step."""
-        if self.tendon_segment_rest_length is None:
+        if self.tendon_segment_material_length is None:
             return
 
-        wp.copy(self.tendon_segment_rest_length_step, self.tendon_segment_rest_length)
+        wp.copy(self.tendon_segment_material_length_step, self.tendon_segment_material_length)
         wp.copy(self.tendon_segment_attachment_l_local_step, self.tendon_segment_attachment_l_local)
         wp.copy(self.tendon_segment_attachment_r_local_step, self.tendon_segment_attachment_r_local)
         if self._has_dynamic_tendon_guides:
@@ -712,8 +712,8 @@ class TendonStateMixin:
                 model.tendon_guide_orientation,
                 model.tendon_guide_offset,
                 model.tendon_guide_axis,
-                model.tendon_segment_rest_length,
-                self.tendon_segment_rest_length_step,
+                model.tendon_segment_material_length,
+                self.tendon_segment_material_length_step,
                 self.tendon_guide_active,
                 self.tendon_guide_active_step,
                 self.tendon_guide_route_rest_length,
@@ -821,7 +821,7 @@ class TendonStateMixin:
 
     def _rebaseline_tendon_geometry(self, body_q: wp.array[wp.transform]) -> None:
         """Rebaseline reset-selected tangent history from the accepted pose."""
-        if self.tendon_segment_rest_length is None:
+        if self.tendon_segment_material_length is None:
             return
 
         wp.launch(
@@ -1014,8 +1014,8 @@ class TendonStateMixin:
                 model.tendon_guide_orientation,
                 model.tendon_guide_offset,
                 model.tendon_guide_axis,
-                self.tendon_segment_rest_length,
-                self.tendon_segment_rest_length_step,
+                self.tendon_segment_material_length,
+                self.tendon_segment_material_length_step,
                 self.tendon_segment_route_rest_length,
                 self.tendon_segment_stretch,
                 self._tendon_extension_start,
@@ -1057,11 +1057,11 @@ class TendonStateMixin:
 
         att_l_np = self.tendon_segment_attachment_l.numpy()
         att_r_np = self.tendon_segment_attachment_r.numpy()
-        rest_np = self.tendon_segment_rest_length.numpy()
+        rest_np = self.tendon_segment_material_length.numpy()
         for i in range(model.tendon_segment_count):
             if auto_mask[i] and not route_seg_mask[i]:
                 rest_np[i] = np.linalg.norm(att_r_np[i] - att_l_np[i])
-        self.tendon_segment_rest_length = wp.array(rest_np, dtype=float, device=model.device)
+        self.tendon_segment_material_length = wp.array(rest_np, dtype=float, device=model.device)
         self._snapshot_tendon_step_state()
 
         guide_type_np = model.tendon_guide_type.numpy()
@@ -1128,7 +1128,7 @@ class TendonStateMixin:
         self._tendon_fixed_model_values = {
             name: getattr(model, name).numpy().copy() for name in _TENDON_FIXED_MODEL_FIELDS
         }
-        self._tendon_authored_rest_length = model.tendon_segment_rest_length.numpy().copy()
+        self._tendon_authored_rest_length = model.tendon_segment_material_length.numpy().copy()
         tendon_world = model.tendon_world.numpy()
         segment_left_guide = self.tendon_segment_guide_l.numpy()
         tendon_start = model.tendon_start.numpy()
@@ -1144,7 +1144,7 @@ class TendonStateMixin:
 
     def _reset_tendon_state(self, state: State, world_mask: wp.array[wp.bool] | None) -> None:
         """Restore initialized tendon material and routing state for selected worlds."""
-        if self.tendon_segment_rest_length is None:
+        if self.tendon_segment_material_length is None:
             return
 
         groups = (

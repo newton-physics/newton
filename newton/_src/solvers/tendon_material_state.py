@@ -15,6 +15,7 @@ import warp as wp
 from ..sim import Model
 from ..sim.tendon import TendonGuideType
 from .tendon_kernels import (
+    _MIN_POSITIVE_COMPLIANCE,
     TendonElasticity,
     _compliance_at_rest,
     _initialize_tendon_material,
@@ -424,7 +425,7 @@ def solve_tendon_material_direct(
     law.ea = _rigidity(elasticity, tendon_id)
     viscosity = _material_damping(elasticity, segment_start)
     law.strain_damping = viscosity > 0.0
-    law.floor = compliance_floor
+    law.floor = wp.max(compliance_floor, _MIN_POSITIVE_COMPLIANCE) if law.ea > 0.0 else compliance_floor
     law.length = seg_length
     law.damping = workspace.rigidity_damping
     for seg in range(segment_start, segment_end):
@@ -480,9 +481,10 @@ def solve_tendon_material_direct(
             for seg in range(segment_start, segment_end):
                 b = seg_active_damping[seg]
                 bounds = tendon_damping_bounds(seg_damping_tension[seg], b, other_rates[seg])
-                law.damping[seg] = wp.vec4(
-                    extension_start[seg], (viscosity if law.strain_damping else b) / dt, bounds[0], bounds[1]
-                )
+                slope = float(0.0)
+                if bounds[0] != bounds[1]:
+                    slope = (viscosity if law.strain_damping else b) / dt
+                law.damping[seg] = wp.vec4(extension_start[seg], slope, bounds[0], bounds[1])
         valid = _project_tendon_material(
             workspace,
             tendon_id,
@@ -611,7 +613,7 @@ def solve_tendon_material_direct(
                         c = _compliance_at_rest(
                             seg_rest_length[seg], law.ea, seg_active_compliance[seg], compliance_floor
                         )
-                        tension = seg_stretch[seg] / wp.max(c, 1.0e-30)
+                        tension = seg_stretch[seg] / wp.max(c, _MIN_POSITIVE_COMPLIANCE)
                         finite = finite and wp.isfinite(tension + seg_damping_tension[seg])
                 for guide in range(guide_start + 1, guide_end - 1):
                     finite = finite and wp.isfinite(guide_material_transfer[guide])
