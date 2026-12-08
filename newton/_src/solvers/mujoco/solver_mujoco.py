@@ -573,6 +573,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
           accelerates at ``s * (1 - gravcomp) * g`` while MuJoCo applies that compensation, that is, unless it is
           clamped or the ``spring`` and ``damper`` flags are both disabled. A body with a scale
           other than ``1`` stays awake with MuJoCo sleeping, since its ``xfrc_applied`` is nonzero.
+          Native MuJoCo (``use_mujoco_cpu=True``) applies a negative ``s * gravcomp`` only when some body has a
+          positive one; otherwise construction and :meth:`notify_model_changed` raise :class:`NotImplementedError`.
 
     Joint support:
         - Supported joint types: PRISMATIC, REVOLUTE, BALL, FIXED, FREE, D6.
