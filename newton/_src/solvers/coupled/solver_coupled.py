@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -19,6 +19,7 @@ from ...core.types import override
 from ...geometry import ParticleFlags, ShapeFlags
 from ...geometry.sdf_planar_recovery import MeshRecoveryData
 from ...sim import JointType, Model, ModelFlags, StateFlags
+from ...sim.model import _BodyShapes
 from ..solver import SolverBase
 from .interface import (
     CouplingEndpointKind,
@@ -1366,10 +1367,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
         model = self.model
         visible_shapes = {int(i) for i in cfg.shapes}
         include_default_static_shapes = not cfg.shapes
-        for body in visible_bodies:
-            visible_shapes.update(int(shape) for shape in model.body_shapes.get(int(body), ()))
+        bodies = list(visible_bodies)
         if include_default_static_shapes:
-            visible_shapes.update(int(shape) for shape in model.body_shapes.get(-1, ()))
+            bodies.append(-1)
+        visible_shapes.update(_packed_body_shapes(model.body_shapes).shapes_of(bodies).tolist())
         return visible_shapes
 
     def _ordered_world_subset(
@@ -2403,24 +2404,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
     @staticmethod
     def _global_shape_body_shapes(
-        body_shapes: dict[int, list[int]],
+        body_shapes: Mapping[int, list[int]],
         body_global_to_local: dict[int, int],
         visible_shapes: set[int],
-    ) -> dict[int, list[int]]:
-        compact: dict[int, list[int]] = {-1: []}
-        for local_body in body_global_to_local.values():
-            compact[local_body] = []
-        for global_body, shapes in body_shapes.items():
-            if global_body < 0:
-                local_body = -1
-            else:
-                local_body = body_global_to_local.get(int(global_body))
-                if local_body is None:
-                    continue
-            for shape in shapes:
-                if int(shape) in visible_shapes:
-                    compact.setdefault(local_body, []).append(int(shape))
-        return compact
+    ) -> Mapping[int, list[int]]:
+        compact = _packed_body_shapes(body_shapes).remap(body_global_to_local, visible_shapes)
+        # A view's override must keep the type of the model's attribute.
+        return compact if isinstance(body_shapes, _BodyShapes) else dict(compact.items())
 
     def _compact_articulation_starts(
         self,
@@ -3929,6 +3919,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
     def _non_graphable_model_flags(self) -> int:
         # Entry model views re-project the changed attributes into newly allocated copies.
         return ~0
+
+
+def _packed_body_shapes(body_shapes: Mapping[int, list[int]]) -> _BodyShapes:
+    """Return ``body_shapes`` packed, converting a mapping assigned to :attr:`Model.body_shapes`."""
+    if isinstance(body_shapes, _BodyShapes):
+        return body_shapes
+    return _BodyShapes.from_rows(body_shapes, max(body_shapes, default=-1) + 1)
 
 
 def _entry_has_kinematic_particles(entry: SolverEntry) -> bool:

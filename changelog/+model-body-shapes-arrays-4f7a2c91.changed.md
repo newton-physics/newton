@@ -1,0 +1,1 @@
+Change `Model.body_shapes` to a read-only mapping, so the garbage collector no longer traverses one list per body. Each lookup returns a new list, so changing that list no longer changes the model; to change the mapping, assign a new one, such as an edited `dict(model.body_shapes)`.

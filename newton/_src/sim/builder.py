@@ -115,7 +115,7 @@ from .graph_coloring import (
     construct_particle_graph,
 )
 from .joint_mimic import _SUPPORTED_JOINT_TYPES
-from .model import Model, _pack_shape_pair_codes
+from .model import Model, _BodyShapes, _pack_shape_pair_codes
 from .rod import Rod
 from .shape_contact_pairs import _ShapeContactPairs
 from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
@@ -16899,7 +16899,7 @@ class ModelBuilder:
             )
             m.shape_body = wp.array(self.shape_body, dtype=wp.int32)
             m.shape_flags = wp.array(self.shape_flags, dtype=wp.int32)
-            m.body_shapes = self.body_shapes
+            m.body_shapes = _BodyShapes.from_rows(self.body_shapes, self.body_count)
 
             def _shape_requests_planar_sdf(shape_idx: int) -> bool:
                 """Whether a shape needs texture SDF data for planar-faced contact."""
