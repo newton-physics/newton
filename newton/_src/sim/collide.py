@@ -2016,8 +2016,8 @@ class CollisionPipeline:
             broad_phase:
                 Either a broad phase mode string ("explicit", "nxn", "sap", "tree") or
                 a prebuilt broad phase instance for expert usage. ``"tree"`` uses
-                :class:`~newton.geometry.BroadPhaseImplicitTree`, which is fastest for
-                worlds of thousands of shapes; ``"sap"`` suits many small worlds.
+                :class:`~newton.geometry.BroadPhaseImplicitTree`, which can speed up
+                broad-phase queries in large worlds with thousands of shapes.
 
                 .. experimental::
 

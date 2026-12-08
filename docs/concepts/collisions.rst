@@ -772,8 +772,8 @@ Broad Phase and Shape Compatibility
    * - **SAP**
      - Sweep-and-prune AABB broad phase. O(N log N), better for larger scenes with spatial coherence.
    * - **TREE**
-     - Bounding volume hierarchy rebuilt on every collision update. Fastest for worlds of thousands of
-       shapes, such as piles; SAP remains faster for many small worlds. Experimental.
+     - Bounding volume hierarchy rebuilt on every collision update. Can speed up broad-phase queries
+       in worlds with thousands of shapes, such as piles. Experimental.
    * - **EXPLICIT**
      - Uses precomputed shape pairs (default). Combines static pair efficiency with advanced contact algorithms.
 

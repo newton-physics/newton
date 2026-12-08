@@ -388,12 +388,11 @@ def _query(
 class BroadPhaseImplicitTree:
     """Bounding volume hierarchy broad phase, rebuilt on every launch.
 
-    Finds the same pairs as :class:`BroadPhaseSAP`. Its cost grows with the
-    number of overlapping boxes rather than with the boxes that share an
-    interval on one axis, so it is fastest for worlds of thousands of shapes,
-    such as piles and scenes spread over a plane; for many small worlds
-    :class:`BroadPhaseSAP` is faster. A launch only runs kernels on
-    preallocated buffers and can be captured in a CUDA graph.
+    Finds the same candidate pairs as :class:`BroadPhaseSAP` when the output
+    buffer has enough capacity. Three-axis pruning can improve performance
+    in large worlds where many boxes share intervals on the SAP sweep axis,
+    such as piles or scenes spread over a plane. A launch uses preallocated
+    tree buffers and can be captured in a CUDA graph.
 
     .. experimental::
     """
