@@ -15241,10 +15241,10 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         for stiffness, damping, saturated in (
             (1.0e4, 100.0, False),
             (1.0e4, 0.0, False),
-            (1.0e4, 5.3e3, False),  # Just below the damping cap.
-            (1.0e4, 5.5e3, True),
+            (1.0e4, 2.3e4, False),  # Just below the damping cap.
+            (1.0e4, 2.5e4, True),
             (1.0e4, 1.0e6, True),
-            (2.5e7, 1.0e4, False),  # Underdamped, even though timeconst is below 2*dt.
+            (2.5e7, 2.5e4, False),  # Underdamped, even though timeconst is below 2*dt.
         ):
             with self.subTest(stiffness=stiffness, damping=damping):
                 model, _ = self._build_box_on_plane(mass=mass, ke=3.0e4, kd=300.0)
@@ -15269,8 +15269,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                         expected_timeconst = 2.0 * dt
                         expected_dampratio = math.sqrt(mass / (stiffness * (1.0 - impedance))) / expected_timeconst
                     elif damping > 0.0:
-                        expected_timeconst = 2.0 * mass / (damping * math.sqrt(1.0 - impedance))
-                        expected_dampratio = damping / (2.0 * math.sqrt(mass * stiffness))
+                        expected_timeconst = 2.0 * mass / (damping * (1.0 - impedance))
+                        expected_dampratio = damping / 2.0 * math.sqrt((1.0 - impedance) / (mass * stiffness))
                     else:
                         expected_timeconst = math.sqrt(mass / (stiffness * (1.0 - impedance)))
                         expected_dampratio = 1.0
@@ -15555,8 +15555,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 expected_dim = 1 if parameters.get("kf") == 0.0 else parameters.get("condim", 3)
                 self.assertEqual(dimension, expected_dim)
 
-    def test_normal_motion_retains_force_space_damping_ratio(self):
-        """Recover the requested damping ratio from measured normal motion."""
+    def test_normal_motion_retains_authored_damping(self):
+        """Preserve per-contact relaxation time and shape-material damping ratio."""
         mass, stiffness, damping = 5.0, 1.0e4, 100.0
         equilibrium_height = 0.1 - mass * 9.81 / stiffness
         expected_ratio = damping / (2.0 * math.sqrt(stiffness * mass))
@@ -15575,8 +15575,11 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                     np.column_stack((-displacement, -velocity[1:-1])), acceleration, rcond=None
                 )[0]
                 self.assertGreater(omega_squared, 0.0)
-                ratio = beta / (2.0 * math.sqrt(omega_squared))
-                self.assertAlmostEqual(ratio / expected_ratio, 1.0, delta=0.05)
+                if per_contact:
+                    self.assertAlmostEqual(beta / omega_squared, damping / stiffness, delta=0.0005)
+                else:
+                    ratio = beta / (2.0 * math.sqrt(omega_squared))
+                    self.assertAlmostEqual(ratio / expected_ratio, 1.0, delta=0.05)
 
     def test_force_space_contact_solref_uses_two_body_invweight_sum(self):
         """Dynamic-vs-dynamic contact: factor uses the sum of both bodies' invweight0."""
