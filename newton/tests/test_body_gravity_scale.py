@@ -25,6 +25,7 @@ from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_t
 SCALES = (1.0, 0.5, 0.0, -1.0)
 INERTIA = wp.mat33(np.eye(3) * 0.01)
 DT = 0.01
+ARM_MASSES = (0.72, 0.64, 0.73, 0.6, 1.36)
 
 
 class TestBodyGravityScale(unittest.TestCase):
@@ -167,8 +168,7 @@ def _chain_model(device, *, mujoco: bool):
 
 
 def test_chain_hold(test, device, solver_fn, mujoco):
-    """Hold a chain with inverse-dynamics gravity torques. MuJoCo compensates the removed weight, so its reactions
-    and bias forces are those of the unscaled chain; the other solvers report reactions without it."""
+    """Hold a chain with inverse-dynamics gravity torques; the joint reactions leave out the removed weight."""
     model = _chain_model(device, mujoco=mujoco)
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
@@ -189,14 +189,65 @@ def test_chain_hold(test, device, solver_fn, mujoco):
 
     np.testing.assert_allclose(state_1.joint_qd.numpy(), [0.0, 0.0], atol=1.0e-4)
     parent_f = observables.body_parent_f.numpy()
+    np.testing.assert_allclose(parent_f[0], [0.0, 0.0, 20.0, 0.0, 0.0, 0.0], atol=1.0e-3)
+    np.testing.assert_allclose(parent_f[1], np.zeros(6), atol=1.0e-3)
     if mujoco:
-        # Weights of 20 N at x = 0.5 and 30 N at x = 1.5.
-        np.testing.assert_allclose(parent_f[0], [0.0, 0.0, 50.0, 0.0, -30.0, 0.0], atol=1.0e-3)
-        np.testing.assert_allclose(parent_f[1], [0.0, 0.0, 30.0, 0.0, 0.0, 0.0], atol=1.0e-3)
+        # The scale reaches MuJoCo as an applied force, so its bias forces keep the unscaled weights of 20 N at
+        # x = 0.5 and 30 N at x = 1.5.
         np.testing.assert_allclose(observables.qfrc_bias.numpy(), [-55.0, -15.0], atol=1.0e-3)
-    else:
-        np.testing.assert_allclose(parent_f[0], [0.0, 0.0, 20.0, 0.0, 0.0, 0.0], atol=1.0e-3)
-        np.testing.assert_allclose(parent_f[1], np.zeros(6), atol=1.0e-3)
+
+
+def _arm_model(device, *, scale: float, mujoco: bool):
+    """A fixed torso with a five-link horizontal arm of 4.05 kg, roughly a humanoid arm; the arm links have
+    gravity scale ``scale``."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    if mujoco:
+        SolverMuJoCo.register_custom_attributes(builder)
+    torso = builder.add_link(mass=5.0, com=(0.0, 0.0, 0.2), inertia=INERTIA)
+    joints = [builder.add_joint_fixed(-1, torso)]
+    parent, parent_xform = torso, wp.transform((0.0, 0.15, 0.4), wp.quat_identity())
+    # Shoulder pitch, roll and yaw, elbow and wrist roll.
+    axes = ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
+    for i, (mass, axis) in enumerate(zip(ARM_MASSES, axes, strict=True)):
+        link = builder.add_link(
+            xform=wp.transform((0.1 * i, 0.15, 0.4), wp.quat_identity()),
+            mass=mass,
+            com=(0.05, 0.0, 0.01 * i),
+            inertia=INERTIA,
+            gravity_scale=scale,
+        )
+        joints.append(builder.add_joint_revolute(parent, link, parent_xform=parent_xform, axis=axis))
+        parent, parent_xform = link, wp.transform((0.1, 0.0, 0.0), wp.quat_identity())
+    builder.add_articulation(joints)
+    return builder.finalize(device=device)
+
+
+def test_arm_joint_forces_scale(test, device, solver_fn, mujoco):
+    """Hold a humanoid-like arm with inverse-dynamics gravity torques; the shoulder carries the scaled arm weight."""
+    for scale in (0.0, 0.5, 1.0, 2.0):
+        with test.subTest(scale=scale):
+            model = _arm_model(device, scale=scale, mujoco=mujoco)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            newton.eval_inverse_dynamics_passive(model, state_0, gravity_force=control.joint_f)
+            solver = solver_fn(model)
+            observables = solver.observables(kinds={newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F})
+            solver.step(state_0, state_1, control, None, 1.0e-3, observables=observables)
+            np.testing.assert_allclose(state_1.joint_qd.numpy(), np.zeros(model.joint_dof_count), atol=1.0e-4)
+
+            # Static reactions at each COM: the weight of the subtree and its moment about that COM. Every link
+            # has the identity orientation.
+            com = state_0.body_q.numpy()[:, :3] + model.body_com.numpy()
+            weight = np.zeros((model.body_count, 3))
+            weight[:, 2] = 9.81 * model.body_mass.numpy() * model.body_gravity_scale.numpy()
+            expected = np.zeros((model.body_count, 6))
+            for body in range(model.body_count):
+                expected[body, :3] = weight[body:].sum(axis=0)
+                expected[body, 3:] = np.cross(com[body:] - com[body], weight[body:]).sum(axis=0)
+            parent_f = observables.body_parent_f.numpy()
+            np.testing.assert_allclose(parent_f, expected, atol=2.0e-3)
+            np.testing.assert_allclose(parent_f[1, 2], scale * sum(ARM_MASSES) * 9.81, atol=2.0e-3)
 
 
 def test_graph_replay_after_notify(test, device, solver_fn, mujoco):
@@ -460,6 +511,15 @@ for device in get_test_devices():
         )
         if name == "mujoco_warp_shared":
             continue
+        add_function_test(
+            TestBodyGravityScaleSolvers,
+            f"test_arm_joint_forces_scale_{name}",
+            test_arm_joint_forces_scale,
+            devices=[device],
+            solver_fn=solver_fn,
+            mujoco=mujoco,
+            requires=requires,
+        )
         add_function_test(
             TestBodyGravityScaleSolvers,
             f"test_chain_hold_{name}",
