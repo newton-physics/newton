@@ -3,8 +3,8 @@
 
 """Example Robot ANYmal C Walk
 
-Shows how to simulate ANYmal C using SolverMuJoCo and control it with a
-PhysX-trained policy exported to ONNX and run with Warp-NN.
+Shows how to simulate ANYmal C using SolverMuJoCo or SolverStyle3D and control
+it with a PhysX-trained policy exported to ONNX and run with Warp-NN.
 The default scene uses a flat ground plane.
 
 Success criteria:
@@ -12,6 +12,7 @@ Success criteria:
 
 Runs:
 - `python -m newton.examples robot_anymal_c_walk`
+- `python -m newton.examples robot_anymal_c_walk --solver style3d`
 """
 
 import numpy as np
@@ -80,7 +81,10 @@ def _compute_obs_kernel(
 
     for k in range(12):
         idx = lab_to_mujoco_idx[k]
-        obs[0, 12 + k] = joint_q[7 + idx] - joint_pos_initial[idx]
+        angle_error = joint_q[7 + idx] - joint_pos_initial[idx]
+        # Revolute coordinates are equivalent modulo 2*pi. Keep the policy
+        # observation continuous when IK changes the angle representation.
+        obs[0, 12 + k] = wp.atan2(wp.sin(angle_error), wp.cos(angle_error))
         obs[0, 24 + k] = joint_qd[6 + idx]
         obs[0, 36 + k] = prev_act[0, k]
 
@@ -123,6 +127,7 @@ class Example:
 
         self.sim_substeps = 4
         self.sim_dt = self.frame_dt / self.sim_substeps
+        self.solver_type = args.solver
 
         initial_q = {
             "RH_HAA": 0.0,
@@ -154,14 +159,20 @@ class Example:
         self.model = builder.finalize()
         use_mujoco_contacts = getattr(args, "use_mujoco_contacts", False)
 
-        self.solver = newton.solvers.SolverMuJoCo(
-            self.model,
-            use_mujoco_contacts=use_mujoco_contacts,
-            solver="newton",
-            ls_iterations=50,
-            njmax=50,
-            nconmax=100,
-        )
+        if self.solver_type == "mujoco":
+            self.solver = newton.solvers.SolverMuJoCo(
+                self.model,
+                use_mujoco_contacts=use_mujoco_contacts,
+                solver="newton",
+                ls_iterations=50,
+                njmax=50,
+                nconmax=100,
+            )
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
 
         self.viewer.set_model(self.model)
 
@@ -257,6 +268,11 @@ class Example:
 
             self.viewer.apply_forces(self.state_0)
 
+            if self.solver_type == "style3d":
+                # Style3D advances rigid-body states; refresh generalized
+                # velocities before they are used by the next substep.
+                newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
+
             if self.contacts is not None:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
 
@@ -303,6 +319,9 @@ class Example:
         wp.copy(self._prev_act_wp, act_wp)
 
     def step(self):
+        if self.solver_type == "style3d":
+            # The policy reads generalized state, while Style3D writes body state.
+            newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
         if self.graph:
             wp.capture_launch(self.graph)
         else:
@@ -389,6 +408,6 @@ class Example:
 
 if __name__ == "__main__":
     parser = Example.create_parser()
+    parser.add_argument("--solver", choices=["mujoco", "style3d"], default="mujoco")
     viewer, args = newton.examples.init(parser)
-
     newton.examples.run(Example(viewer, args), args)

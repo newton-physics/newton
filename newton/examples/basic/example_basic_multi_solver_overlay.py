@@ -105,6 +105,13 @@ def _create_kamino_solver(model: newton.Model) -> newton.solvers.SolverKamino:
     return newton.solvers.SolverKamino(model, config=config)
 
 
+def _create_style3d_solver(model: newton.Model) -> newton.solvers.SolverStyle3D:
+    return newton.solvers.SolverStyle3D(
+        model,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+    )
+
+
 class _SolverLayer:
     """Bundle of (layer_id, model, solver, states, contacts) tracked together.
 
@@ -210,6 +217,7 @@ class Example:
             ("XPBD", (0.95, 0.45, 0.10), newton.solvers.SolverXPBD, None, False),
             ("Featherstone", (0.20, 0.70, 0.95), newton.solvers.SolverFeatherstone, None, False),
             ("MuJoCo Warp", (0.50, 0.85, 0.30), newton.solvers.SolverMuJoCo, None, False),
+            ("Style3D", (1.00, 1.00, 1.00), _create_style3d_solver, None, False),
             (
                 "Kamino SCC",
                 (0.75, 0.35, 0.90),

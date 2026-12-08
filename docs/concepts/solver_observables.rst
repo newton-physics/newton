@@ -139,7 +139,8 @@ Standard observables
      - Contact spatial forces in the row layout of the step's contacts
      - :class:`~newton.solvers.SolverMuJoCo`,
        :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverVBD`,
-       :class:`~newton.solvers.SolverKamino`, and :class:`~newton.solvers.SolverSteel`
+       :class:`~newton.solvers.SolverKamino`, :class:`~newton.solvers.SolverSteel`,
+       and :class:`~newton.solvers.SolverStyle3D`
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`

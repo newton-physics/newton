@@ -14,6 +14,7 @@ Success criteria:
 
 Runs:
 - `python -m newton.examples newton_cradle`
+- `python -m newton.examples newton_cradle --solver style3d`
 """
 
 from __future__ import annotations
@@ -38,8 +39,9 @@ SUBSTEPS = {
     "mujoco": 10,
     "featherstone": 20,
     "kamino": 5,
+    "style3d": 4,
 }
-SOLVER_CHOICES = ("xpbd", "vbd", "mujoco", "featherstone", "kamino")
+SOLVER_CHOICES = ("xpbd", "vbd", "mujoco", "featherstone", "kamino", "style3d")
 NATIVE_CONTACT_SOLVERS = {"mujoco", "kamino"}
 
 
@@ -157,6 +159,17 @@ class Example:
             solver_config = newton.solvers.SolverKamino.Config.from_model(self.model)
             solver_config.use_collision_detector = True
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_name == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.ALL,
+                config=newton.solvers.SolverStyle3D.Config(
+                    affine_rigidity_ratio=1e4,
+                    joint_stiffness_ratio=1e4,
+                    linear_iterations=10,
+                    iterations=20,
+                ),
+            )
         else:
             raise ValueError(f"Unknown solver: {self.solver_name}")
         self.state_0 = self.model.state()

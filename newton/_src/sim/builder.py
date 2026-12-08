@@ -8611,7 +8611,8 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance limits are currently enforced only by :class:`newton.solvers.SolverXPBD` and,
+        .. note:: Distance limits are enforced by :class:`newton.solvers.SolverXPBD`,
+            :class:`newton.solvers.SolverStyle3D`, and,
             on a joint that roots its articulation with ``enable_joint_limits=True``,
             :class:`newton.solvers.SolverSteel`.
 

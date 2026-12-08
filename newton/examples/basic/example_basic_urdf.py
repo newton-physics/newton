@@ -18,6 +18,7 @@ Runs:
   - Sixteen quadrupeds appear.
 - `python -m newton.examples basic_urdf`
 - `python -m newton.examples basic_urdf --solver kamino`
+- `python -m newton.examples basic_urdf --solver style3d`
 """
 
 import numpy as np
@@ -26,6 +27,13 @@ import warp as wp
 import newton
 import newton.examples
 from newton.examples.kamino.utils.ldl import add_ldl_arguments, configure_ldl
+
+SUBSTEPS = {
+    "vbd": 10,
+    "xpbd": 10,
+    "kamino": 5,
+    "style3d": 2,
+}
 
 
 class Example:
@@ -38,7 +46,7 @@ class Example:
         self.solver_type = args.solver if hasattr(args, "solver") and args.solver else "xpbd"
         if self.solver_type != "kamino":
             configure_ldl(None, args)
-        self.sim_substeps = 5 if self.solver_type == "kamino" else 10
+        self.sim_substeps = SUBSTEPS[self.solver_type]
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.world_count = args.world_count
@@ -118,6 +126,12 @@ class Example:
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.use_schur_complement = True
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.update_step_interval = 1
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.update_step_interval = 1
             self.solver = newton.solvers.SolverXPBD(self.model)
@@ -227,7 +241,7 @@ class Example:
             "--solver",
             type=str,
             default="xpbd",
-            choices=["vbd", "xpbd", "kamino"],
+            choices=["vbd", "xpbd", "kamino", "style3d"],
             help="Solver type: xpbd (default), vbd, or kamino",
         )
         return parser
