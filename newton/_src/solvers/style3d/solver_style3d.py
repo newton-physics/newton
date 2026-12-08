@@ -286,25 +286,7 @@ class SolverStyle3D(SolverBase):
             )
 
         super().__init__(model)
-        effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
-        self._set_module_options(
-            {
-                "deterministic": effective_deterministic,
-                "deterministic_max_records": 0,
-            },
-            module=style3d_kernels,
-        )
-        self._set_module_options(
-            {
-                "deterministic": effective_deterministic,
-                # Untangling emits three face updates per candidate and two final
-                # edge updates per output array; buffer row zero stores the count.
-                "deterministic_max_records": 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
-                if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
-                else 0,
-            },
-            module=collision_kernels,
-        )
+        self._configure_determinism(deterministic)
         self._raise_if_kinematic_particles()
         if not hasattr(model, "style3d"):
             raise AttributeError(
@@ -651,6 +633,32 @@ class SolverStyle3D(SolverBase):
                 max_neighbors = _compute_max_neighbors(model.particle_count, tri_indices, edge_indices)
                 pd_matrix_builder = assemble(max_neighbors)
             self.pd_diags, self.pd_non_diags.num_nz, self.pd_non_diags.nz_ell = pd_matrix_builder.finalize(self.device)
+
+    def _configure_determinism(self, deterministic: wp.DeterministicMode | None) -> None:
+        """Configure deterministic accumulation and record bounds for the solver kernels."""
+        effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
+        for module in (style3d_kernels, collision_kernels):
+            self._set_module_options(
+                {"deterministic": effective_deterministic, "deterministic_max_records": 0}, module=module
+            )
+        # Only the dynamic candidate loops need an explicit bound. Keeping them
+        # in unique modules avoids inflating the body-contact scatter buffers.
+        for kernel in (
+            collision_kernels.handle_vertex_triangle_contacts_kernel,
+            collision_kernels.handle_edge_edge_contacts_kernel,
+            collision_kernels.solve_untangling_kernel,
+        ):
+            self._set_module_options(
+                {
+                    "deterministic": effective_deterministic,
+                    # Untangling emits three face updates per candidate and two final
+                    # edge updates per output array; buffer row zero stores the count.
+                    "deterministic_max_records": 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
+                    if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
+                    else 0,
+                },
+                module=kernel.module,
+            )
 
     def _update_drag_info(self, index: int, pos: wp.vec3, bary_coord: wp.vec3):
         """Should be invoked when state changed."""

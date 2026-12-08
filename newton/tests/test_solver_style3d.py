@@ -268,13 +268,18 @@ class TestSolverStyle3D(unittest.TestCase):
         config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
         solver = newton.solvers.SolverStyle3D(model, config=config, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
-        style_options = wp.get_module_options(module=style3d_kernels)
-        self.assertEqual(style_options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
-        self.assertEqual(style_options["deterministic_max_records"], 0)
-        collision_options = wp.get_module_options(module=collision_kernels)
-        self.assertEqual(collision_options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
         expected_records = 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
-        self.assertEqual(collision_options["deterministic_max_records"], expected_records)
+        module_record_bounds = (
+            (style3d_kernels, 0),
+            (collision_kernels.eval_body_contact_kernel.module, 0),
+            (collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
+            (collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
+            (collision_kernels.solve_untangling_kernel.module, expected_records),
+        )
+        for module, record_bound in module_record_bounds:
+            options = wp.get_module_options(module=module)
+            self.assertEqual(options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
+            self.assertEqual(options["deterministic_max_records"], record_bound)
         for candidates in (
             solver.collision.broad_phase_vf,
             solver.collision.broad_phase_ee,
@@ -289,15 +294,17 @@ class TestSolverStyle3D(unittest.TestCase):
         control = model.control()
         default_state_in, default_state_out = model.state(), model.state()
         default_solver.step(default_state_in, default_state_out, control, contacts, 1.0 / 60.0)
-        self.assertEqual(wp.get_module_options(module=style3d_kernels)["deterministic_max_records"], 0)
-        self.assertEqual(wp.get_module_options(module=collision_kernels)["deterministic_max_records"], 0)
+        for module, _ in module_record_bounds:
+            options = wp.get_module_options(module=module)
+            self.assertEqual(options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)
+            self.assertEqual(options["deterministic_max_records"], 0)
 
         state_in, state_out = model.state(), model.state()
         solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
-        self.assertEqual(
-            wp.get_module_options(module=style3d_kernels)["deterministic"], wp.DeterministicMode.RUN_TO_RUN
-        )
-        self.assertEqual(wp.get_module_options(module=collision_kernels)["deterministic_max_records"], expected_records)
+        for module, record_bound in module_record_bounds:
+            options = wp.get_module_options(module=module)
+            self.assertEqual(options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
+            self.assertEqual(options["deterministic_max_records"], record_bound)
 
     def test_capacity_matches_repeated_vertex_assembly(self):
         """Count self-target slots from repeated stencil positions as the kernels do."""

@@ -157,7 +157,7 @@ def test_particle_determinism(test, device, solver_name):
 
 
 def _build_style3d_contact_scene(device):
-    """Build two close cloth sheets that exercise Style3D self-contact kernels."""
+    """Exercise self-contact and particle-shape contact on separate cloth patches."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     newton.solvers.SolverStyle3D.register_custom_attributes(builder)
     for height in (0.0, 0.004):
@@ -172,58 +172,96 @@ def _build_style3d_contact_scene(device):
             cell_y=0.1,
             mass=0.1,
         )
-    return builder.finalize(device=device)
+    # Keep the collider patch away from the layered sheets so their responses
+    # independently prove that both contact paths ran.
+    body_contact_start = builder.particle_count
+    newton.solvers.style3d.add_cloth_grid(
+        builder,
+        pos=(1.0, 0.0, 0.002),
+        rot=wp.quat_identity(),
+        vel=(0.0, 0.0, 0.0),
+        dim_x=1,
+        dim_y=1,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+        particle_radius=0.005,
+    )
+    # Two overlapping colliders generate competing updates to each particle.
+    for height in (-0.05, -0.052):
+        builder.add_shape_box(
+            body=-1, xform=wp.transform((1.05, 0.05, height), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.05
+        )
+    return builder.finalize(device=device), body_contact_start
 
 
 def _assert_style3d_deterministic_options(solver):
-    style_options = wp.get_module_options(module=style3d_kernels)
-    collision_options = wp.get_module_options(module=style3d_collision_kernels)
-    if style_options["deterministic"] != DETERMINISTIC_MODE:
-        raise AssertionError(f"Style3D kernels run with {style_options['deterministic']!r}")
-    if collision_options["deterministic"] != DETERMINISTIC_MODE:
-        raise AssertionError(f"Style3D collision kernels run with {collision_options['deterministic']!r}")
     expected_records = 3 * (solver.collision.broad_phase_ef.shape[0] - 1) + 2
-    if collision_options["deterministic_max_records"] != expected_records:
-        raise AssertionError(f"Style3D collision record bound is {collision_options['deterministic_max_records']}")
+    for module, record_bound in (
+        (style3d_kernels, 0),
+        (style3d_collision_kernels.eval_body_contact_kernel.module, 0),
+        (style3d_collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
+        (style3d_collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
+        (style3d_collision_kernels.solve_untangling_kernel.module, expected_records),
+    ):
+        options = wp.get_module_options(module=module)
+        if options["deterministic"] != DETERMINISTIC_MODE:
+            raise AssertionError(f"Style3D module {module} runs with {options['deterministic']!r}")
+        if options["deterministic_max_records"] != record_bound:
+            raise AssertionError(f"Style3D module {module} has record bound {options['deterministic_max_records']}")
 
 
 def _run_style3d_contact_rollout(device, use_graph):
-    model = _build_style3d_contact_scene(device)
+    model, body_contact_start = _build_style3d_contact_scene(device)
     config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
     solver = newton.solvers.SolverStyle3D(model, config=config, deterministic=DETERMINISTIC_MODE)
     default_solver = newton.solvers.SolverStyle3D(
         model, config=config, deterministic=wp.DeterministicMode.NOT_GUARANTEED
     )
-    contacts = newton.CollisionPipeline(model).contacts()
+    pipeline = newton.CollisionPipeline(model, deterministic=DETERMINISTIC_MODE)
+    contacts = pipeline.contacts()
     control = model.control()
     state_in, state_out = model.state(), model.state()
     default_state_in, default_state_out = model.state(), model.state()
 
     def default_step():
         nonlocal default_state_in, default_state_out
+        pipeline.collide(default_state_in, contacts)
         default_solver.step(default_state_in, default_state_out, control, contacts, 1.0 / 60.0)
         default_state_in, default_state_out = default_state_out, default_state_in
 
     def deterministic_step():
         nonlocal state_in, state_out
+        pipeline.collide(state_in, contacts)
         solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
         state_in, state_out = state_out, state_in
         _assert_style3d_deterministic_options(solver)
+
+    def assert_contact_response():
+        hessians = solver.collision.contact_hessian_diags.numpy()
+        if not np.any(hessians[:body_contact_start]):
+            raise AssertionError("the layered cloth scene produced no self-contact Hessian")
+        if int(contacts.soft_contact_count.numpy()[0]) == 0 or not np.any(hessians[body_contact_start:]):
+            raise AssertionError("the collider patch produced no particle-shape contact Hessian")
+        positions = state_in.particle_q.numpy()
+        initial_positions = model.particle_q.numpy()
+        if np.array_equal(positions[:body_contact_start], initial_positions[:body_contact_start]):
+            raise AssertionError("the layered cloth scene produced no self-contact response")
+        if not np.any(positions[body_contact_start:, 2] > initial_positions[body_contact_start:, 2]):
+            raise AssertionError("the collider patch produced no upward contact response")
 
     if use_graph:
         # Exercise eager overflow checks before capture, with a default-mode step
         # between the two deterministic steps to verify option restoration.
         default_step()
         deterministic_step()
-        if not np.any(solver.collision.contact_hessian_diags.numpy()):
-            raise AssertionError("the layered cloth scene produced no self-contact Hessian")
-        if np.array_equal(state_in.particle_q.numpy().tobytes(), model.particle_q.numpy().tobytes()):
-            raise AssertionError("the layered cloth scene produced no contact response")
+        assert_contact_response()
 
         default_step()
         with wp.ScopedCapture() as capture:
             # Keep the same input buffer at the start of every graph replay.
             for _ in range(2):
+                pipeline.collide(state_in, contacts)
                 solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
                 state_in, state_out = state_out, state_in
         _assert_style3d_deterministic_options(solver)
@@ -231,18 +269,11 @@ def _run_style3d_contact_rollout(device, use_graph):
             wp.capture_launch(capture.graph)
         return _snapshot(state_in, ("particle_q", "particle_qd"))
 
-    saw_contact = False
-    saw_response = False
-    initial_positions = model.particle_q.numpy().tobytes()
-    for _ in range(3):
+    for step_index in range(3):
         default_step()
         deterministic_step()
-        saw_contact |= bool(np.any(solver.collision.contact_hessian_diags.numpy()))
-        saw_response |= state_in.particle_q.numpy().tobytes() != initial_positions
-    if not saw_contact:
-        raise AssertionError("the layered cloth scene produced no self-contact Hessian")
-    if not saw_response:
-        raise AssertionError("the layered cloth scene produced no contact response")
+        if step_index == 0:
+            assert_contact_response()
     return _snapshot(state_in, ("particle_q", "particle_qd"))
 
 
@@ -254,7 +285,7 @@ def _check_style3d_contact_determinism(device, use_graph):
 
 
 def test_style3d_contact_determinism(test, device, use_graph):
-    """Repeat layered-cloth self-contact bitwise with eager steps and CUDA graph replay."""
+    """Repeat self-contact and collider contact bitwise with eager steps and CUDA graph replay."""
     if use_graph and not wp.get_device(device).is_cuda:
         test.skipTest("CUDA graph capture requires a CUDA device")
     _run_isolated(test, "_check_style3d_contact_determinism", str(device), use_graph)
