@@ -48,7 +48,6 @@ try:
         bench_quadruped_xpbd,
         bench_selection,
         bench_sensor_camera,
-        bench_soft_contact_fidelity,
     )
 
     _DEFERRED_WORKLOAD_MODULES_AFTER_METRIC_IMPORT = {name: name in sys.modules for name in _DEFERRED_WORKLOAD_MODULES}
@@ -274,84 +273,6 @@ class TestSimulationBenchmarks(unittest.TestCase):
             ("box_coarse_cloth_256", "box", 8, 256, 1, False),
             bench_cloth.FastDeformableRigidCoarseClothVBD.params[0],
         )
-
-    def test_soft_contact_fidelity_tracks_stay_out_of_pr_gate(self):
-        """Discover every contact fidelity track and keep it out of the PR gate."""
-        benchmark_names = tuple(
-            f"simulation.bench_soft_contact_fidelity.SoftContactFidelity.track_{metric}"
-            for metric in ("lateral_drift", "rest_jitter", "rest_speed", "ground_reaction_error", "min_layer_gap")
-        )
-        inventory = {entry["name"]: entry["params"] for entry in self._discover_benchmarks(pr_gate=False)}
-        patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
-        for benchmark_name in benchmark_names:
-            with self.subTest(benchmark_name=benchmark_name):
-                self.assertIn(benchmark_name, inventory)
-                names = [benchmark_name] + [
-                    f"{benchmark_name}({', '.join(case)})" for case in itertools.product(*inventory[benchmark_name])
-                ]
-                self.assertEqual(len(names), 1 + 2 * 2 * len(bench_soft_contact_fidelity.ITERATIONS))
-                for name in names:
-                    self.assertFalse(any(pattern.search(name) for pattern in patterns), name)
-
-        with (
-            patch.object(bench_soft_contact_fidelity.wp, "get_cuda_device_count", return_value=0),
-            patch.object(bench_soft_contact_fidelity, "run_stack") as run_stack,
-        ):
-            self.assertIsNone(bench_soft_contact_fidelity.SoftContactFidelity().setup_cache())
-        run_stack.assert_not_called()
-
-    def test_soft_contact_fidelity_metrics_of_known_states(self):
-        """Report zero error for an exact rest state and the applied error for each perturbation."""
-        contact_ke, mass, radius = 1000.0, 0.01, 0.004
-        layers = [(0, 4), (4, 8)]
-        weight = 8 * mass * 9.81
-        # The four ground particles share the weight of both layers.
-        penetration = weight / (4 * contact_ke)
-        corners = np.array([[0.0, 0.0], [0.1, 0.0], [0.0, 0.1], [0.1, 0.1]])
-        rest = np.zeros((8, 3))
-        rest[:4, :2] = rest[4:, :2] = corners
-        rest[:4, 2] = radius - penetration
-        rest[4:, 2] = rest[:4, 2] + 0.008
-        contact_radius = np.full(8, radius)
-
-        def metrics(positions, velocities=None, initial=rest):
-            positions = np.asarray(positions)
-            if velocities is None:
-                velocities = np.zeros_like(positions)
-            return bench_soft_contact_fidelity.compute_contact_fidelity(
-                positions, velocities, initial, layers, contact_radius, contact_ke, weight
-            )
-
-        exact = metrics(np.repeat(rest[None], 5, axis=0))
-        self.assertAlmostEqual(exact.lateral_drift_mm, 0.0)
-        self.assertAlmostEqual(exact.rest_jitter_um, 0.0)
-        self.assertAlmostEqual(exact.rest_speed_mm_s, 0.0)
-        self.assertAlmostEqual(exact.ground_reaction_error_pct, 0.0, places=9)
-        self.assertAlmostEqual(exact.min_layer_gap_mm, 8.0)
-
-        # A steady slide of the upper layer is drift, not jitter.
-        slide = np.repeat(rest[None], 5, axis=0)
-        slide[:, 4:, 0] += 0.001 * np.arange(5)[:, None]
-        sliding = metrics(slide, velocities=np.full((5, 8, 3), (0.03, 0.0, 0.0)))
-        self.assertAlmostEqual(sliding.lateral_drift_mm, 4.0)
-        self.assertAlmostEqual(sliding.rest_jitter_um, 0.0)
-        self.assertAlmostEqual(sliding.rest_speed_mm_s, 30.0)
-
-        # One vertex that alternates by +-1 um about its rest position: its midpoint offset is 2 um.
-        shake = np.repeat(rest[None], 5, axis=0)
-        shake[:, 7, 1] += 1.0e-6 * np.array([1.0, -1.0, 1.0, -1.0, 1.0])
-        self.assertAlmostEqual(metrics(shake).rest_jitter_um, 2.0 / np.sqrt(8.0))
-
-        # Twice the ground penetration doubles the reaction; a layer inside its neighbor has a negative gap.
-        pressed = rest.copy()
-        pressed[:4, 2] = radius - 2.0 * penetration
-        self.assertAlmostEqual(metrics(np.repeat(pressed[None], 3, axis=0)).ground_reaction_error_pct, 100.0)
-        crossed = rest.copy()
-        crossed[4:, 2] = rest[:4, 2] - 0.001
-        self.assertAlmostEqual(metrics(np.repeat(crossed[None], 3, axis=0)).min_layer_gap_mm, -1.0)
-
-        with self.assertRaisesRegex(RuntimeError, "non-finite"):
-            metrics(np.full((3, 8, 3), np.nan))
 
     def test_deformable_rigid_benchmark_rejects_overflow(self):
         """Reject each truncated contact stream but allow exactly full buffers."""

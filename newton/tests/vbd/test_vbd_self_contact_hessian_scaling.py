@@ -20,6 +20,26 @@ _CONTACT_MARGIN = 0.02
 _CONTACT_KE = 1000.0
 _ROW_COUNT = 4
 
+_STACK_CONTACT_MARGIN = 0.008
+_STACK_PARTICLE_RADIUS = 0.004
+_STACK_DT = 1.0 / 480.0
+_STACK_SETTLE_STEPS = 120
+_STACK_REST_STEPS = 120
+_JITTER_STRIDE = 16
+"""Steps between the three positions of one jitter sample: 1/30 s."""
+_REST_JITTER_LIMIT = 2.0e-6
+"""Largest accepted rest jitter of the cloth stack [m].
+
+The limit is the geometric mean of the largest jitter with the scaling and the smallest
+jitter without it, so it has a factor of more than five to each side. The two values come
+from 222 runs of the stack on a CPU and on a CUDA device. To stand in for the rounding
+differences between platforms and for the nondeterministic CUDA summation order, most runs
+moved each start position by a random offset of up to 1 um or 0.1 mm:
+
+- with the scaling the jitter was 0.014 um to 0.37 um (the lower value is float32 rounding);
+- without the scaling the jitter was 13 um to 29 um.
+"""
+
 
 @wp.kernel
 def _scales_kernel(weights: wp.array[wp.vec4], same_color: wp.array[wp.vec4], scales: wp.array[wp.vec4]):
@@ -215,6 +235,104 @@ def test_hessian_scaling_converges_same_color_pair(test, device):
         test.assertGreater(unscaled, 100.0 * scaled)
 
 
+def _resting_cloth_stack():
+    """Create three free cloth sheets that lie on each other and on a ground plane.
+
+    Each sheet is smaller than the sheet below it, turned by 4 degrees and moved sideways,
+    so that every vertex has a triangle below it and no two contact edges are parallel.
+    The sheets start 0.1 mm above the distance at which contact starts.
+
+    Returns:
+        The model builder and the particle index range ``(begin, end)`` of each sheet,
+        from the lowest sheet to the highest.
+    """
+    builder = newton.ModelBuilder()
+    sheets = []
+    for sheet in range(3):
+        cell = 0.075 - 0.009 * sheet
+        rot = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(np.radians(4.0 * sheet)))
+        corner = wp.quat_rotate(rot, wp.vec3(-2.0 * cell, -2.0 * cell, 0.0))
+        begin = builder.particle_count
+        builder.add_cloth_grid(
+            pos=wp.vec3(corner[0] + 0.003 * sheet, corner[1] + 0.002 * sheet, 0.0041 + 0.0081 * sheet),
+            rot=rot,
+            vel=wp.vec3(0.0),
+            dim_x=4,
+            dim_y=4,
+            cell_x=cell,
+            cell_y=cell,
+            mass=0.002,
+            tri_ke=2000.0,
+            tri_ka=2000.0,
+            tri_kd=0.05,
+            edge_ke=0.02,
+            edge_kd=0.00005,
+            particle_radius=_STACK_PARTICLE_RADIUS,
+        )
+        sheets.append((begin, builder.particle_count))
+    builder.add_ground_plane()
+    builder.color(include_bending=True)
+    return builder, sheets
+
+
+def _simulate_resting_cloth_stack(builder, device, hessian_scaling):
+    """Let the cloth stack settle, then return the particle positions of every rest step [m]."""
+    model = builder.finalize(device=device)
+    # m / dt^2 = 461 N/m is far below the contact stiffness, so each contact couples its vertices.
+    model.soft_contact_ke = 30000.0
+    model.soft_contact_kd = 0.1
+    model.soft_contact_mu = 0.5
+    solver = newton.solvers.SolverVBD(
+        model,
+        iterations=10,
+        particle_enable_self_contact=True,
+        particle_self_contact_hessian_scaling=hessian_scaling,
+        particle_self_contact_margin=_STACK_CONTACT_MARGIN,
+        particle_self_contact_gap=_STACK_CONTACT_MARGIN,
+    )
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=_STACK_CONTACT_MARGIN)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+    control = model.control()
+    positions = []
+    for step in range(_STACK_SETTLE_STEPS + _STACK_REST_STEPS):
+        state_in.clear_forces()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, _STACK_DT)
+        state_in, state_out = state_out, state_in
+        if step >= _STACK_SETTLE_STEPS - 1:
+            positions.append(state_in.particle_q.numpy().astype(np.float64))
+    return np.stack(positions)
+
+
+def _rest_jitter(positions, stride):
+    """Return the RMS distance of each vertex from the midpoint of its earlier and later position [m].
+
+    The earlier and the later position are ``stride`` steps away. A vertex that does not move
+    or that moves at a constant velocity has no distance from this midpoint.
+    """
+    offset = positions[stride:-stride] - 0.5 * (positions[: -2 * stride] + positions[2 * stride :])
+    return float(np.sqrt(np.mean(np.sum(offset * offset, axis=-1))))
+
+
+def test_hessian_scaling_keeps_resting_cloth_stack_quiet(test, device):
+    """A resting cloth stack does not jitter with the scaling."""
+    builder, sheets = _resting_cloth_stack()
+    positions = _simulate_resting_cloth_stack(builder, device, hessian_scaling=True)
+    test.assertTrue(np.isfinite(positions).all())
+
+    # The stack rests in contact: the lowest sheet is on the ground, and each sheet is one
+    # contact margin above the sheet below it.
+    heights = [float(positions[-1, begin:end, 2].mean()) for begin, end in sheets]
+    test.assertGreater(heights[0], _STACK_PARTICLE_RADIUS - 0.3e-3)
+    test.assertLess(heights[0], _STACK_PARTICLE_RADIUS + 0.05e-3)
+    for lower, upper in itertools.pairwise(heights):
+        test.assertGreater(upper - lower, _STACK_CONTACT_MARGIN - 0.2e-3)
+        test.assertLess(upper - lower, _STACK_CONTACT_MARGIN + 0.05e-3)
+
+    test.assertLess(_rest_jitter(positions, _JITTER_STRIDE), _REST_JITTER_LIMIT)
+
+
 class TestVBDSelfContactHessianScaling(NewtonTestCase):
     def setUp(self):
         self.allowOutputRegex(r"^Module .* load on device .*\n?", stream="stdout")
@@ -224,6 +342,7 @@ for fn in (
     test_hessian_scales_bound_coupled_contact_blocks,
     test_hessian_scaling_in_self_contact_kernel,
     test_hessian_scaling_converges_same_color_pair,
+    test_hessian_scaling_keeps_resting_cloth_stack_quiet,
 ):
     add_function_test(TestVBDSelfContactHessianScaling, fn.__name__, fn, devices=get_test_devices())
 

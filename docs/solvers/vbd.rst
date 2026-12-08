@@ -725,8 +725,7 @@ The forces do not change, so the converged solution is the same; a contact
 with one vertex in the current color keeps its block. The larger blocks
 make each iteration more conservative: resting stacks stop drifting and
 jittering, but the contact forces need more iterations to reach the force
-balance of the step (see the :ref:`soft contact fidelity benchmark
-<soft-contact-fidelity-benchmark>`).
+balance of the step.
 
 *Rigid-soft contact* acts between a soft contact point and one shape of a
 rigid or static body. The point is a particle, or, with full-surface mesh
