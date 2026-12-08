@@ -132,7 +132,8 @@ Standard observables
      - Incoming parent-joint wrenches on rigid bodies
      - :class:`~newton.solvers.SolverMuJoCo`,
        :class:`~newton.solvers.SolverFeatherstone`,
-       :class:`~newton.solvers.SolverSteel`, and
+       :class:`~newton.solvers.SolverSteel`,
+       :class:`~newton.solvers.SolverKamino` (PADMM and SCC), and
        :class:`~newton.solvers.SolverXPBD`
    * - ``CONTACT_F`` / ``observables.contact_f``
      - Contact spatial forces in the row layout of the step's contacts
@@ -175,6 +176,28 @@ report zero. Contacts of sleeping islands whose rows are skipped report the forc
 previous solver step on the same contacts buffer, when every step requests ``CONTACT_F``
 and each collision pass matches to the preceding step's recorded contact set; otherwise they
 report zero until their island wakes. See :ref:`steel_sleep_observable`.
+
+:class:`~newton.solvers.SolverKamino` with PADMM or SCC reports the sum of all incoming joints'
+actuation, constraint, friction, and limit wrenches on each body in ``BODY_PARENT_F``. This
+includes all joints that have the body as a child/follower.
+
+The wrench is expressed in world coordinates about the body's center of mass
+at the dynamics evaluation (the input pose for Euler integration, and the midpoint
+for Moreau--Jean integration).
+
+For articulations that have a tree structure (no loops), ``BODY_PARENT_F`` is well-defined.
+In closed-loop systems, however, it does not necessarily have an easy interpretation for bodies
+participating in a loop:
+
+- Some bodies have more than one incoming joint; those report the sum of the incoming wrenches
+  across all incoming joints.
+- In a loop, the forces between the bodies that lead to given dynamics are typically not unique,
+  therefore the joint wrenches are not well-defined. The solver may not recover a minimum-norm
+  solution.
+- As a result, the reported wrenches will depend on both the solver and the exact joint topology
+  that was authored, as well as the degree of solver convergence.
+
+LOX does not support this observable yet.
 
 Kamino exports contact points in the step's input body frames and world-frame
 wrenches about the input centers of mass.
@@ -637,8 +660,7 @@ final configuration of the step -- the forces the last iteration balanced -- not
 averages; records without penetration are zero.
 
 For soft contacts this is the penalty law at the contact's mixed material stiffness, damping
-on the normal gap rate (while the contact point approaches the surface and, with the default
-``soft_contact_damping_bidirectional=True``, while it separates), and regularized Coulomb
+on the normal gap rate while the contact point approaches the surface, and regularized Coulomb
 friction on the step's slip, bounded by the elastic normal load. Body-body contacts use the
 compliant ALM contact law with its multipliers. Both evaluations retain the step-start pose history used
 by the iterations.
