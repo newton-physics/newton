@@ -9,8 +9,14 @@ from typing import Any, ClassVar
 
 import warp as wp
 
-from ..space import DriveOutputSpace
-from .base import DriveBase, _masked_zero_1d
+from ..space import OutputSpace
+from .base import (
+    ActuatorControlBase,
+    _const_effort_alias,
+    _deprecated_const_effort,
+    _masked_zero_1d,
+    _resolve_deprecated_const_effort,
+)
 
 
 @wp.func
@@ -23,14 +29,14 @@ def _pid_evaluate_force(
     params: wp.array2d[float],
     i: wp.int32,
 ) -> wp.float64:
-    """PD force law over ``params[i] = [kp, kd, const_eff]``, where
-    ``const_eff = const_effort + ki * integral`` is folded in per step by
-    :meth:`DrivePID.prepare_implicit`.
+    """PD force law over ``params[i] = [kp, kd, bias_eff]``, where
+    ``bias_eff = bias + ki * integral`` is folded in per step by
+    :meth:`ActuatorControlPID.prepare_implicit`.
     """
     kp = wp.float64(params[i, 0])
     kd = wp.float64(params[i, 1])
-    const_eff = wp.float64(params[i, 2])
-    return const_eff + feedforward + kp * (target_q - q) + kd * (target_qd - qd)
+    bias_eff = wp.float64(params[i, 2])
+    return bias_eff + feedforward + kp * (target_q - q) + kd * (target_qd - qd)
 
 
 @wp.kernel(enable_backward=False)
@@ -41,7 +47,7 @@ def _pid_prepare_kernel(
     target_pos_indices: wp.array[wp.uint32],
     ki: wp.array[float],
     integral_max: wp.array[float],
-    const_effort: wp.array[float],
+    bias: wp.array[float],
     integral_prev: wp.array[float],
     dt: float,
     params: wp.array2d[float],
@@ -54,10 +60,10 @@ def _pid_prepare_kernel(
     i = wp.tid()
     e_q = target_pos[target_pos_indices[i]] - positions[pos_indices[i]]
     integral = wp.clamp(integral_prev[i] + e_q * dt, -integral_max[i], integral_max[i])
-    const_e = float(0.0)
-    if const_effort:
-        const_e = const_effort[i]
-    params[i, 2] = const_e + ki[i] * integral
+    bias_i = float(0.0)
+    if bias:
+        bias_i = bias[i]
+    params[i, 2] = bias_i + ki[i] * integral
     next_integral[i] = integral
 
 
@@ -76,13 +82,13 @@ def _pid_effort_kernel(
     ki: wp.array[float],
     kd: wp.array[float],
     integral_max: wp.array[float],
-    const_effort: wp.array[float],
+    bias: wp.array[float],
     dt: float,
     current_integral: wp.array[float],
     efforts: wp.array[float],
     next_integral: wp.array[float],
 ):
-    """effort = const_effort + feedforward + kp*(target_pos - current_pos) + ki*integral(target_pos - current_pos) + kd*(target_vel - current_vel)."""
+    """effort = bias + feedforward + kp*(target_pos - current_pos) + ki*integral(target_pos - current_pos) + kd*(target_vel - current_vel)."""
     i = wp.tid()
     pos_idx = pos_indices[i]
     vel_idx = vel_indices[i]
@@ -95,36 +101,36 @@ def _pid_effort_kernel(
     integral = current_integral[i] + position_error * dt
     integral = wp.clamp(integral, -integral_max[i], integral_max[i])
 
-    const_e = float(0.0)
-    if const_effort:
-        const_e = const_effort[i]
+    bias_i = float(0.0)
+    if bias:
+        bias_i = bias[i]
 
     ff = float(0.0)
     if feedforward:
         ff = feedforward[tgt_vel_idx]
 
-    effort = const_e + ff + kp[i] * position_error + ki[i] * integral + kd[i] * velocity_error
+    effort = bias_i + ff + kp[i] * position_error + ki[i] * integral + kd[i] * velocity_error
     efforts[i] = effort
     next_integral[i] = integral
 
 
-class DrivePID(DriveBase):
-    """Stateful proportional-integral-derivative actuator drive.
+class ActuatorControlPID(ActuatorControlBase):
+    """Stateful proportional-integral-derivative actuator control.
 
     Effort law::
 
-        effort = const_effort + feedforward + kp * (target_pos - current_pos)
+        effort = bias + feedforward + kp * (target_pos - current_pos)
                + ki * integral(target_pos - current_pos) + kd * (target_vel - current_vel)
 
     Maintains an integral term with anti-windup clamping.
 
     Implicit actuation folds the integral term into a per-step constant (see
-    :meth:`prepare_implicit`); the rest solves as :class:`DrivePD`.
+    :meth:`prepare_implicit`); the rest solves as :class:`ActuatorControlPD`.
     """
 
     @dataclass
-    class State(DriveBase.State):
-        """Integral state for the PID drive."""
+    class State(ActuatorControlBase.State):
+        """Integral state for the PID control."""
 
         integral: wp.array[float] | None = None
         """Accumulated integral of position error [m·s or rad·s], shape ``(N,)``."""
@@ -167,12 +173,12 @@ class DrivePID(DriveBase):
         if integral_max < 0:
             raise ValueError(f"integral_max must be non-negative, got {integral_max}")
         return {
-            "output_space": DriveOutputSpace(args.get("output_space", DriveOutputSpace.EFFORT)),
+            "output_space": OutputSpace(args.get("output_space", OutputSpace.EFFORT)),
             "kp": kp,
             "ki": ki,
             "kd": kd,
             "integral_max": integral_max,
-            "const_effort": args.get("const_effort", 0.0),
+            "bias": _resolve_deprecated_const_effort("ActuatorControlPID.resolve_arguments()", args),
         }
 
     def __init__(
@@ -181,35 +187,39 @@ class DrivePID(DriveBase):
         ki: wp.array[float],
         kd: wp.array[float],
         integral_max: wp.array[float],
-        const_effort: wp.array[float] | None = None,
+        bias: wp.array[float] | None = None,
         *,
-        output_space: DriveOutputSpace = DriveOutputSpace.EFFORT,
+        output_space: OutputSpace = OutputSpace.EFFORT,
+        const_effort: wp.array[float] | None = None,
     ):
-        """Initialize the PID drive.
+        """Initialize the PID control.
 
         Args:
             kp: Proportional gains [N/m or N·m/rad]. Shape ``(N,)``.
             ki: Integral gains [N/(m·s) or N·m/(rad·s)]. Shape ``(N,)``.
             kd: Derivative gains [N·s/m or N·m·s/rad]. Shape ``(N,)``.
             integral_max: Anti-windup limits [m·s or rad·s]. Shape ``(N,)``.
-            const_effort: Constant bias in the selected output units. Shape ``(N,)``. ``None`` to skip.
+            bias: Constant bias in the selected output units. Shape ``(N,)``. ``None`` to skip.
             output_space: EFFORT or DUTY. Gains and feedforward must produce
                 these units; DUTY gains use duty in place of N or N·m above.
+            const_effort: Deprecated in Newton 1.9; use ``bias`` instead.
         """
+        bias = _deprecated_const_effort("ActuatorControlPID()", bias, const_effort)
         if kp.shape != ki.shape:
             raise ValueError(f"kp shape {kp.shape} must match ki shape {ki.shape}")
         if kp.shape != kd.shape:
             raise ValueError(f"kp shape {kp.shape} must match kd shape {kd.shape}")
         if kp.shape != integral_max.shape:
             raise ValueError(f"kp shape {kp.shape} must match integral_max shape {integral_max.shape}")
-        if const_effort is not None and const_effort.shape != kp.shape:
-            raise ValueError(f"const_effort shape {const_effort.shape} must match kp shape {kp.shape}")
-        self.output_space = DriveOutputSpace(output_space)
+        if bias is not None and bias.shape != kp.shape:
+            raise ValueError(f"bias shape {bias.shape} must match kp shape {kp.shape}")
+        self.output_space = OutputSpace(output_space)
         self.kp = kp
         self.ki = ki
         self.kd = kd
         self.integral_max = integral_max
-        self.const_effort = const_effort
+        self.bias = bias
+        """Constant bias in the selected output units, shape ``(N,)``, or ``None``."""
         self._next_integral: wp.array[float] | None = None
         self._requires_grad = False
         self._param_pack: wp.array2d[float] | None = None
@@ -225,6 +235,8 @@ class DrivePID(DriveBase):
         return True
 
     evaluate_force = _pid_evaluate_force
+
+    const_effort = _const_effort_alias
 
     def bind_params(self) -> wp.array2d[float]:
         # Same pack every time; a new one would also strand prepare_implicit().
@@ -253,7 +265,7 @@ class DrivePID(DriveBase):
         vel_indices: wp.array[wp.uint32],
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
-        drive_state: DrivePID.State | None,
+        control_state: ActuatorControlPID.State | None,
         dt: float,
         inv_mass: wp.array[float] | None = None,
         device: wp.Device | None = None,
@@ -265,8 +277,8 @@ class DrivePID(DriveBase):
         Advances the integral with the current-step error and anti-windup
         clamping. The implicit solve then holds that contribution constant.
         """
-        if drive_state is None:
-            raise RuntimeError("Implicit DrivePID requires drive state (integral)")
+        if control_state is None:
+            raise RuntimeError("Implicit ActuatorControlPID requires control state (integral)")
         wp.launch(
             _pid_prepare_kernel,
             dim=len(self._next_integral),
@@ -277,16 +289,16 @@ class DrivePID(DriveBase):
                 target_pos_indices,
                 self.ki,
                 self.integral_max,
-                self.const_effort,
-                drive_state.integral,
+                self.bias,
+                control_state.integral,
                 float(dt),
             ],
             outputs=[self._param_pack, self._next_integral],
             device=device or self.kp.device,
         )
 
-    def state(self, num_actuators: int, device: wp.Device) -> DrivePID.State:
-        return DrivePID.State(
+    def state(self, num_actuators: int, device: wp.Device) -> ActuatorControlPID.State:
+        return ActuatorControlPID.State(
             integral=wp.zeros(num_actuators, dtype=wp.float32, device=device, requires_grad=self._requires_grad),
         )
 
@@ -302,7 +314,7 @@ class DrivePID(DriveBase):
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
         output: wp.array[float],
-        state: DrivePID.State,
+        state: ActuatorControlPID.State,
         dt: float,
         device: wp.Device | None = None,
         *,
@@ -325,7 +337,7 @@ class DrivePID(DriveBase):
                 self.ki,
                 self.kd,
                 self.integral_max,
-                self.const_effort,
+                self.bias,
                 dt,
                 state.integral,
             ],
@@ -335,7 +347,7 @@ class DrivePID(DriveBase):
 
     def update_state(
         self,
-        current_state: DrivePID.State,
-        next_state: DrivePID.State,
+        current_state: ActuatorControlPID.State,
+        next_state: ActuatorControlPID.State,
     ) -> None:
         wp.copy(next_state.integral, self._next_integral)

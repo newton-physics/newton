@@ -806,7 +806,7 @@ actuators (including those created by the helper) must have identical parameters
 compiled template model across worlds.
 
 This native, stateful MuJoCo actuator is distinct from
-:class:`~newton.actuators.ClampingDCMotor`, which is a stateless Newton
+:class:`~newton.actuators.ClampingEffortSpeed`, which is a stateless Newton
 clamping stage and does not model winding current, thermal effects, cogging, or
 LuGre friction.
 
