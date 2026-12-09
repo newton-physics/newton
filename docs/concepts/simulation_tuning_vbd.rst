@@ -678,6 +678,13 @@ dominate normal stiffness while a shape with ``mu=0`` makes its pairs
 frictionless. Unexpected slip can also come from missing contacts or an
 incomplete solve.
 
+**Contact damping.** Body-body ``kd`` resists the compression rate of a
+contact while it closes, counting only compression gained after touch, so it
+softens landings without braking free approach across a gap. VBD solves this
+closing damper together with the contact spring in the normal row and
+bounds sliding, torsional and rolling friction by the row's whole normal
+reaction, spring and damper together.
+
 **Torsional and rolling friction.** Body-body contacts resist spin about the
 contact normal when the
 :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode` of either shape is
@@ -1470,6 +1477,26 @@ These examples demonstrate cable setup and behavior:
 Run, for example, ``python -m newton.examples cable_initial_rest_pose``.
 Example settings are specific to each scene; check convergence before reusing
 them.
+
+.. _vbd-rigid-contact-examples:
+
+Rigid contacts
+``````````````
+
+This validation example checks normal contact damping:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 30 50
+
+   * - Scenario
+     - Example
+     - What it demonstrates
+   * - Normal contact damping
+     - :github:`rigid_contact_damping <newton/examples/vbd/example_rigid_contact_damping.py>`
+     - Soft first-touch landing across sub-step phases, straight settling of
+       single- and mixed-color stacks, and Coulomb slip invariance between
+       dynamic bodies under stiff ``kd``.
 
 .. _vbd-rules-of-thumb:
 

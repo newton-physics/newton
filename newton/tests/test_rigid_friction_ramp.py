@@ -57,13 +57,16 @@ VBD_STOPPING_CONTACT_KE = 1.0e6  # Near-rigid normal for VBD kinetic-friction or
 
 SIM_DT = 1.0 / 60.0
 SIM_SUBSTEPS = 30
+# VBD takes its velocity from float32 positions, so 1800 Hz substeps cannot resolve a ramp cell's
+# acceleration several meters from the origin: the box keeps its landing speed instead of sliding.
+VBD_RAMP_SUBSTEPS = 2
 SETTLE_FRAMES = 30  # 0.5 s, lets the contact-stiffness transient decay
 MEASURE_FRAMES = 15  # 0.25 s window for sliding cells to accumulate a measurable displacement
 VIEWER_FRAMES = 600
 
 # Sweeps. Non-VBD solvers cover a wide mu range. VBD uses a denser low-mu
 # sweep around the static/sliding transition, where finite-step errors are
-# easiest to expose (see _VBD_THRESHOLDS). Higher-mu kinetic accuracy is
+# easiest to expose. Higher-mu kinetic accuracy is
 # covered by test_friction_stopping_distance. Angles are capped at 40 deg
 # because constraint-solver friction enforcement on a steep slope from rest
 # is noisy near 50 deg. mu=1.00 therefore exercises only the static side.
@@ -75,8 +78,7 @@ _VBD_ANGLES_DEG = (5.0, 7.5, 10.0, 12.5, 15.0, 17.5, 20.0)
 
 # Thresholds. Below-crit cells: |v| < v_rest AND post-settle disp < eps_pos.
 # Above-crit cells: post-settle disp >= min_slide (a sanity bound — the precise
-# kinetic-friction oracle is in test_friction_stopping_distance). VBD gets a
-# wider deadband and looser static thresholds near the static/kinetic boundary.
+# kinetic-friction oracle is in test_friction_stopping_distance).
 class _Thresholds(NamedTuple):
     margin_deg: float
     v_rest: float
@@ -85,9 +87,6 @@ class _Thresholds(NamedTuple):
 
 
 _DEFAULT_THRESHOLDS = _Thresholds(margin_deg=2.0, v_rest=0.10, eps_pos=0.02, min_slide=0.02)
-# VBD's min_slide is loose: finite-step / finite-iteration contact error can
-# creep borderline cells a few mm in 0.25 s rather than sliding fully.
-_VBD_THRESHOLDS = _Thresholds(margin_deg=5.0, v_rest=0.12, eps_pos=0.10, min_slide=0.005)
 
 # --- Stopping-distance config ---
 
@@ -162,13 +161,24 @@ def build_friction_grid(device, mus, angles_deg, contact_kf=0.0):
     return model, box_ids
 
 
-def simulate(solver, model, state_0, state_1, control, collision_pipeline, contacts, num_frames, graph=None):
-    dt_sub = SIM_DT / SIM_SUBSTEPS
+def simulate(
+    solver,
+    model,
+    state_0,
+    state_1,
+    control,
+    collision_pipeline,
+    contacts,
+    num_frames,
+    graph=None,
+    substeps=SIM_SUBSTEPS,
+):
+    dt_sub = SIM_DT / substeps
     for _ in range(num_frames):
         if graph is not None:
             wp.capture_launch(graph)
             continue
-        for _ in range(SIM_SUBSTEPS):
+        for _ in range(substeps):
             state_0.clear_forces()
             if contacts is not None:
                 collision_pipeline.collide(state_0, contacts)
@@ -177,14 +187,14 @@ def simulate(solver, model, state_0, state_1, control, collision_pipeline, conta
     return state_0, state_1
 
 
-def capture_frame(solver, model, state_0, state_1, control, collision_pipeline, contacts):
+def capture_frame(solver, model, state_0, state_1, control, collision_pipeline, contacts, substeps=SIM_SUBSTEPS):
     """Capture one frame on CUDA; launch overhead dominates these small scenes."""
     # An even substep count returns both states to their roles, so the graph replays as-is.
-    assert SIM_SUBSTEPS % 2 == 0
+    assert substeps % 2 == 0
     if not (model.device.is_cuda and wp.is_mempool_enabled(model.device)):
         return None
     with wp.ScopedCapture(model.device) as capture:
-        simulate(solver, model, state_0, state_1, control, collision_pipeline, contacts, 1)
+        simulate(solver, model, state_0, state_1, control, collision_pipeline, contacts, 1, substeps=substeps)
     return capture.graph
 
 
@@ -212,7 +222,17 @@ def assert_grid_behavior(test, settle_q, final_q, final_qd, mus, angles_deg, box
         test.fail("\n  ".join([f"{len(failures)} friction-ramp cell(s) failed:", *failures]))
 
 
-def test_friction_ramp(test, device, solver_fn, mus, angles_deg, thresholds, native_contacts=False, contact_kf=0.0):
+def test_friction_ramp(
+    test,
+    device,
+    solver_fn,
+    mus,
+    angles_deg,
+    thresholds,
+    native_contacts=False,
+    contact_kf=0.0,
+    substeps=SIM_SUBSTEPS,
+):
     """Verify static and sliding behavior across a friction-ramp grid."""
     model, box_ids = build_friction_grid(device, mus, angles_deg, contact_kf=contact_kf)
 
@@ -227,14 +247,14 @@ def test_friction_ramp(test, device, solver_fn, mus, angles_deg, thresholds, nat
         collision_pipeline = newton.CollisionPipeline(model)
         contacts = collision_pipeline.contacts()
 
-    graph = capture_frame(solver, model, state_0, state_1, control, collision_pipeline, contacts)
+    graph = capture_frame(solver, model, state_0, state_1, control, collision_pipeline, contacts, substeps)
     state_0, state_1 = simulate(
-        solver, model, state_0, state_1, control, collision_pipeline, contacts, SETTLE_FRAMES, graph
+        solver, model, state_0, state_1, control, collision_pipeline, contacts, SETTLE_FRAMES, graph, substeps
     )
     settle_q = state_0.body_q.numpy().copy()
 
     state_0, state_1 = simulate(
-        solver, model, state_0, state_1, control, collision_pipeline, contacts, MEASURE_FRAMES, graph
+        solver, model, state_0, state_1, control, collision_pipeline, contacts, MEASURE_FRAMES, graph, substeps
     )
     final_q = state_0.body_q.numpy()
     final_qd = state_0.body_qd.numpy()
@@ -473,9 +493,10 @@ _SOLVERS = {
             model,
             iterations=40,
         ),
+        "friction_ramp_substeps": VBD_RAMP_SUBSTEPS,
         "mus": _VBD_MUS,
         "angles_deg": _VBD_ANGLES_DEG,
-        "thresholds": _VBD_THRESHOLDS,
+        "thresholds": _DEFAULT_THRESHOLDS,
         "stopping_distance_contact_ke": VBD_STOPPING_CONTACT_KE,
         "stopping_distance_rel_tol": 0.02,
         "stopping_distance_rest_speed_max": STOPPING_REST_SPEED_MAX,
@@ -601,7 +622,17 @@ class TestRigidFrictionRamp(unittest.TestCase):
                     viewer.log_contacts(contacts, state_0)
                 viewer.end_frame()
 
-                state_0, state_1 = simulate(solver, model, state_0, state_1, control, collision_pipeline, contacts, 1)
+                state_0, state_1 = simulate(
+                    solver,
+                    model,
+                    state_0,
+                    state_1,
+                    control,
+                    collision_pipeline,
+                    contacts,
+                    1,
+                    substeps=cfg.get("friction_ramp_substeps", SIM_SUBSTEPS),
+                )
                 sim_time += SIM_DT
                 time.sleep(SIM_DT)
         except KeyboardInterrupt:
@@ -710,6 +741,7 @@ for device in devices:
             thresholds=cfg["thresholds"],
             native_contacts=cfg.get("native_contacts", False),
             contact_kf=cfg.get("friction_ramp_contact_kf", 0.0),
+            substeps=cfg.get("friction_ramp_substeps", SIM_SUBSTEPS),
         )
         if not cfg.get("run_stopping_distance", True):
             continue
