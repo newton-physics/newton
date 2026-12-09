@@ -2324,6 +2324,11 @@ class TestMjcfFrameJointInertial(unittest.TestCase):
             np.array([list(a) for a in builder.joint_axis]), [[1, 0, 0], [0, 1, 0], [0, 0, 1]], atol=1e-6
         )
 
+    def test_deeply_nested_frames(self):
+        depth = 1500
+        builder = self._build("<frame>" * depth + '<joint type="hinge" axis="0 1 0"/>' + "</frame>" * depth)
+        self.assertEqual(builder.joint_dof_count, 1)
+
     def test_freejoint_in_frame(self):
         builder = self._build("<frame><freejoint/></frame>")
         self.assertEqual(builder.joint_dof_count, 6)

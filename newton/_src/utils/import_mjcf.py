@@ -2753,22 +2753,23 @@ def parse_mjcf(
         """
         found = []
 
-        def visit(node, node_xform, node_defaults, node_class):
-            # Walk children in document order so joints keep their authored order across frame boundaries.
-            for child in node:
-                if child.tag in tags:
-                    found.append((child, node_xform, node_defaults))
-                elif child.tag == "frame":
-                    frame_class = child.get("childclass") or node_class
-                    frame_defaults = (
-                        resolve_class_defaults(frame_class, node_defaults) if frame_class else node_defaults
-                    )
-                    local = wp.transform(
-                        parse_vec(child.attrib, "pos", (0.0, 0.0, 0.0)), parse_orientation(child.attrib)
-                    )
-                    visit(child, local if node_xform is None else node_xform * local, frame_defaults, frame_class)
-
-        visit(body, None, defaults, childclass)
+        # Iterative depth-first walk in document order (no recursion, so deeply nested frames are fine).
+        stack = [(iter(body), None, defaults, childclass)]
+        while stack:
+            children, node_xform, node_defaults, node_class = stack[-1]
+            child = next(children, None)
+            if child is None:
+                stack.pop()
+                continue
+            if child.tag in tags:
+                found.append((child, node_xform, node_defaults))
+            elif child.tag == "frame":
+                frame_class = child.get("childclass") or node_class
+                frame_defaults = resolve_class_defaults(frame_class, node_defaults) if frame_class else node_defaults
+                local = wp.transform(parse_vec(child.attrib, "pos", (0.0, 0.0, 0.0)), parse_orientation(child.attrib))
+                stack.append(
+                    (iter(child), local if node_xform is None else node_xform * local, frame_defaults, frame_class)
+                )
         return found
 
     def parse_body(
