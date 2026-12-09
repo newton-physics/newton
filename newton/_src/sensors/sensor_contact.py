@@ -24,10 +24,15 @@ _SENSING_KIND_SHAPE = 1
 _SENSING_KIND_BODY = 2
 
 
-def _select_shapes(model: Model, shapes: str | list[str] | re.Pattern[str] | list[int] | ShapeFilter) -> list[int]:
+def _select_shapes(
+    model: Model, shapes: str | list[str] | re.Pattern[str] | list[int] | ShapeFilter, name: str
+) -> list[int]:
     """Shape indices matching a label selector or shape filter."""
     if isinstance(shapes, ShapeFilter):
-        return shapes.select(model).tolist()
+        selected = shapes.select(model).tolist()
+        if not selected:
+            raise ValueError(f"{name}: {shapes!r} selected no shapes.")
+        return selected
     return match_labels(model.shape_label, shapes)
 
 
@@ -481,7 +486,7 @@ class SensorContact:
             s_shapes = []
         else:
             s_bodies = []
-            s_shapes = _select_shapes(model, sensing_shapes)
+            s_shapes = _select_shapes(model, sensing_shapes, "sensing_shapes")
             _check_index_bounds(s_shapes, len(model.shape_label), "sensing_shapes", "shapes")
 
         using_counterparts = True
@@ -491,7 +496,7 @@ class SensorContact:
             c_shapes = []
         elif counterpart_shapes is not None:
             c_bodies = []
-            c_shapes = _select_shapes(model, counterpart_shapes)
+            c_shapes = _select_shapes(model, counterpart_shapes, "counterpart_shapes")
             _check_index_bounds(c_shapes, len(model.shape_label), "counterpart_shapes", "shapes")
         else:
             c_shapes = []

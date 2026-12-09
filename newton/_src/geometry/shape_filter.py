@@ -27,7 +27,7 @@ class ShapeFilter:
     """Shapes matching every criterion that is set, for queries such as ray casts; see :ref:`shape-filtering`."""
 
     flags: ShapeFlags | int | None = None
-    """Accept shapes with any of these :class:`~newton.ShapeFlags`; ``None`` accepts any."""
+    """Accept shapes with any of these :class:`~newton.ShapeFlags`; ``None`` accepts any. Transparent shapes are not ``VISIBLE``."""
 
     groups: Sequence[str] | None = None
     """Accept shapes in any of these groups; ``None`` accepts any."""
@@ -58,7 +58,7 @@ class ShapeFilter:
         """Return the sorted indices of the shapes of ``model`` this filter selects."""
         mask = _shape_filter_mask(
             self,
-            flags=model._shape_option_flags(),
+            flags=model._shape_filter_flags(),
             groups=model.shape_groups.numpy() if model.shape_groups is not None else None,
             labels=model.shape_label,
             group_names=model.shape_group_names,

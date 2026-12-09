@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -19,6 +20,7 @@ from ..core.types import override
 from ..geometry import Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh
 from ..geometry.materials import MaterialPairProperties
+from ..geometry.shape_filter import ShapeFilter
 from ..sim import Model, ModelFlags, State
 from ..sim.shape_contact_pairs import _ShapeContactPairs
 from .viewer import ViewerBase
@@ -567,6 +569,38 @@ def _serialize_warp_dtype(dtype) -> dict:
     return result
 
 
+def _shape_selector_to_json(selector):
+    if isinstance(selector, re.Pattern):
+        return {"regex": selector.pattern, "flags": int(selector.flags)}
+    return list(selector) if isinstance(selector, tuple) else selector
+
+
+def _shape_selector_from_json(value):
+    if isinstance(value, Mapping):
+        return re.compile(value["regex"], value["flags"])
+    return value
+
+
+def _shape_filter_to_json(shape_filter: ShapeFilter) -> dict:
+    return {
+        "flags": None if shape_filter.flags is None else int(shape_filter.flags),
+        "groups": None if shape_filter.groups is None else list(shape_filter.groups),
+        "shapes": _shape_selector_to_json(shape_filter.shapes),
+        "exclude_groups": list(shape_filter.exclude_groups),
+        "exclude_shapes": _shape_selector_to_json(shape_filter.exclude_shapes),
+    }
+
+
+def _shape_filter_from_json(data: Mapping[str, Any]) -> ShapeFilter:
+    return ShapeFilter(
+        flags=data["flags"],
+        groups=data["groups"],
+        shapes=_shape_selector_from_json(data["shapes"]),
+        exclude_groups=data["exclude_groups"],
+        exclude_shapes=_shape_selector_from_json(data["exclude_shapes"]),
+    )
+
+
 _MODEL_BVH_RECORDING_DEFAULTS = {
     "bvh_shapes": None,
     "bvh_shapes_group_roots": None,
@@ -577,7 +611,6 @@ _MODEL_BVH_RECORDING_DEFAULTS = {
     "_bvh_shape_class": None,
     "_bvh_shape_class_count": 1,
     "_bvh_shape_filters": [],
-    "_shape_filters": [],
     "bvh_particles": None,
     "bvh_particles_group_roots": None,
 }
@@ -585,6 +618,9 @@ _MODEL_BVH_RECORDING_DEFAULTS = {
 
 def pointer_as_key(obj, format_type: str = "json", cache: ArrayCache | None = None):
     def callback(x, path):
+        if path == "model._shape_filters":
+            # Filter ids index this list, so the BVH can be rebuilt with them on playback.
+            return {"__type__": "newton.ShapeFilter_list", "data": [_shape_filter_to_json(f) for f in x]}
         if path.startswith("model."):
             model_attr = path.removeprefix("model.").partition(".")[0]
             if model_attr in _MODEL_BVH_RECORDING_DEFAULTS:
@@ -736,6 +772,10 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
             "shape_collision_filter_pairs",
         }:
             target_obj._set_shape_collision_filter_pairs(source_value)  # pyright: ignore[reportPrivateUsage]
+            continue
+
+        if target_is_model and attr_name == "_shape_filters":
+            target_obj._shape_filters = list(source_value)  # pyright: ignore[reportPrivateUsage]
             continue
 
         if target_is_model and attr_name in {
@@ -1231,6 +1271,9 @@ def depointer_as_key(data: Mapping[str, Any], format_type: str = "json", cache: 
             except Exception as e:
                 logger.warning("[Recorder] Failed to deserialize Mesh at '%s': %s", path, e)
                 return None
+
+        elif x_type == "newton.ShapeFilter_list":
+            return [_shape_filter_from_json(f) for f in x["data"]]
 
         elif x_type == "callable":
             # Return None for callables as they can't be serialized/deserialized

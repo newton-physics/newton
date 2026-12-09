@@ -8,6 +8,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.viewer.viewer_file import depointer_as_key, pointer_as_key, transfer_to_model
 from newton.tests.unittest_utils import add_function_test, get_test_devices, requires
 
 ShapeConfig = newton.ModelBuilder.ShapeConfig
@@ -180,6 +181,7 @@ class TestShapeGroups(unittest.TestCase):
         terrain = builder.add_shape_filter(newton.ShapeFilter(groups=["terrain"]))
         self.assertEqual(terrain, 1)
         self.assertEqual(builder.add_shape_filter(newton.ShapeFilter(groups=("terrain",))), terrain)
+        builder.add_shape_filter(newton.ShapeFilter(exclude_shapes=re.compile(r"robot/.*")))
         model = builder.finalize(device="cpu")
 
         cases = {
@@ -205,10 +207,20 @@ class TestShapeGroups(unittest.TestCase):
             "ray_directions": wp.zeros(1, dtype=wp.vec3, device="cpu"),
             "ray_worlds": wp.zeros(1, dtype=wp.int32, device="cpu"),
         }
-        with self.assertRaisesRegex(ValueError, "Unknown shape filter id 2"):
-            newton.intersect_ray(model, **rays, shape_filter=2)
+        with self.assertRaisesRegex(ValueError, "Unknown shape filter id 3"):
+            newton.intersect_ray(model, **rays, shape_filter=3)
         with self.assertRaisesRegex(ValueError, "shape_filter requires backend='warp'"):
             newton.intersect_ray(model, **rays, shape_filter=terrain, backend="optix")
+
+        with self.assertRaisesRegex(ValueError, "counterpart_shapes: .* selected no shapes"):
+            newton.sensors.SensorContact(
+                model, sensing_shapes=[1], counterpart_shapes=newton.ShapeFilter(groups=["terrain"], shapes=[1])
+            )
+
+        # Recordings keep registered filters, so filter ids stay valid on playback.
+        played = newton.Model()
+        transfer_to_model(depointer_as_key(pointer_as_key({"model": model}))["model"], played)
+        self.assertEqual(played._shape_filters, model._shape_filters)
 
         limited = newton.ModelBuilder()
         for i in range(32):
@@ -245,6 +257,11 @@ def test_intersect_ray_shape_filters(test: TestShapeGroups, device):
     builder = _scene()
     ids = [builder.add_shape_filter(shape_filter) for shape_filter in _RAY_FILTERS]
     model = builder.finalize(device=device)
+    # Filters, in select() as in ray queries, treat a fully transparent shape as not VISIBLE.
+    opacity = model.shape_opacity.numpy()
+    opacity[model.shape_label.index("robot/visual")] = 0.0
+    model.shape_opacity.assign(opacity)
+    model.bvh_build_shapes(model.state())
     test.assertGreater(model._bvh_shape_class_count, 1)
     direct = [model._bvh_shape_filter(shape_filter).world_leaves is not None for shape_filter in ids]
     test.assertEqual(direct, [False] * 4 + [True] * 4)

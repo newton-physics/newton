@@ -2498,15 +2498,7 @@ class Model:
             device=device,
         )
 
-        # Variant rows get a leaf if any variant shape they can hold would, whatever the opacity of the
-        # one they hold now; ray queries skip rows that are empty or transparent at the last refit.
-        flags = self._shape_option_flags()
-        if self.shape_opacity is not None:
-            # Fully transparent shapes must not occlude; clear only VISIBLE so other flags still select them.
-            transparent = self.shape_opacity.numpy() <= 0.0
-            if self._has_variant_rows:
-                transparent[self._variant_row_shapes.numpy()] = False
-            flags = np.where(transparent, flags & ~int(ShapeFlags.VISIBLE), flags)
+        flags = self._shape_filter_flags()
 
         # Shapes selected by the same filters form a class; each (world, class) is one BVH group.
         shape_filters = [ShapeFilter(flags=shape_flags), *self._shape_filters]
@@ -2896,6 +2888,19 @@ class Model:
             offsets = (np.arange(len(entries)) % rows[body, 1])[held]
             set_options.append((rows[set_bodies, 0].astype(np.int64), offsets, entries[held]))
         return set_options
+
+    def _shape_filter_flags(self) -> np.ndarray:
+        """Shape flags that shape filters match: :meth:`_shape_option_flags` without VISIBLE on transparent shapes."""
+        flags = self._shape_option_flags()
+        if self.shape_opacity is not None:
+            # Variant rows get a leaf if any variant shape they can hold would, whatever the opacity of the
+            # one they hold now; ray queries skip rows that are empty or transparent at the last refit.
+            transparent = self.shape_opacity.numpy() <= 0.0
+            if self._has_variant_rows:
+                transparent[self._variant_row_shapes.numpy()] = False
+            # Fully transparent shapes must not occlude; clear only VISIBLE so other flags still select them.
+            flags = np.where(transparent, flags & ~int(ShapeFlags.VISIBLE), flags)
+        return flags
 
     def _shape_option_flags(self) -> np.ndarray:
         """Shape flags with each variant row's replaced by the flags it was finalized with.
