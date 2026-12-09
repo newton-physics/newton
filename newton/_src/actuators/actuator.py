@@ -563,15 +563,6 @@ class Actuator:
                 f"{type(control).__name__} declares custom inputs, which are indexed by DOF; "
                 f"{type(sensor).__name__} gives the control a measured buffer, so they cannot be combined"
             )
-        if (
-            sensor is not None
-            and StateSpace(state_space) is StateSpace.TRANSMISSION
-            and isinstance(self.transmission, TransmissionSite) != sensor.MEASURES_BODIES
-        ):
-            measured = "bodies" if sensor.MEASURES_BODIES else "joints"
-            raise NotImplementedError(
-                f"{type(sensor).__name__} measures {measured}, which {type(self.transmission).__name__} does not read"
-            )
         self.state_space = StateSpace(state_space)
         """Space of the positions and velocities the actuator reads."""
         if self.state_space is StateSpace.TRANSMISSION and (state_pos_attr is None or state_vel_attr is None):

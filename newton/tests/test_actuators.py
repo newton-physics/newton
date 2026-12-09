@@ -3808,8 +3808,6 @@ def _scale_twist_kernel(twists: wp.array[wp.spatial_vector], scale: float, out: 
 class _DoubledBodyVelocitySensor(ActuatorSensorBase):
     """Sensor on bodies that measures twice the body velocity."""
 
-    MEASURES_BODIES = True
-
     def compute(self, positions, velocities, pos_indices, dof_indices, device=None):
         measured = wp.empty_like(velocities)
         wp.launch(
@@ -3868,8 +3866,6 @@ class TestTransmissionSite(unittest.TestCase):
 
         with self.assertRaisesRegex(NotImplementedError, "TransmissionSite"):
             actuator.set_effort_mode_implicit(None)
-        with self.assertRaisesRegex(NotImplementedError, "measures joints"):
-            _quadrotor_actuator(body=1, body_com=body_com, sensor=ActuatorSensorEncoder(wp.zeros(4, dtype=wp.uint32)))
         builder = newton.ModelBuilder()
         builder.add_body(mass=1.0)
         with self.assertRaisesRegex(NotImplementedError, "TransmissionSite"):

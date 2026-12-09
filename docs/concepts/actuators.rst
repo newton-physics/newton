@@ -78,13 +78,13 @@ An actuator is composed of six building blocks, applied in this order:
 **Sensor**
    Measures the positions and velocities the actuator reads, in their own
    space.  With :attr:`StateSpace.TRANSMISSION` (the default) that is the
-   joint state, measured before the transmission maps it, e.g. an encoder
-   behind a passive backlash joint, so the transmission turns the measurement
-   into actuator units.  With :attr:`StateSpace.ACTUATOR` it is the actuator
-   state, which the control reads directly.  A sensor that sets
-   :attr:`ActuatorSensorBase.MEASURES_BODIES` measures the body poses and
-   velocities a :class:`TransmissionSite` reads.  The control reads the measurement; the clamps and the motor read the
-   simulated actuator velocity.  At most one sensor per actuator.
+   space the effort is written to, joints or bodies, measured before the
+   transmission maps it, e.g. an encoder behind a passive backlash joint, so
+   the transmission turns the measurement into actuator units.  With
+   :attr:`StateSpace.ACTUATOR` it is the actuator state, which the control
+   reads directly.  The control reads the measurement; the clamps and the
+   motor read the simulated actuator velocity.  At most one sensor per
+   actuator.
 
 **Transmission**
    Maps the state at the start of each step, after the sensor, and the
