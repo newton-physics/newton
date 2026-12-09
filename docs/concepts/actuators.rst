@@ -372,13 +372,16 @@ By default, :class:`Actuator` reads the joint or body state named by
 the actuator position and velocity.  With
 ``state_space=StateSpace.ACTUATOR``, the state is already in actuator
 coordinates: ``state_pos_attr`` and ``state_vel_attr`` name arrays with one
-entry per actuator, read through ``actuator_indices``, and ``None`` reads
-zeros, e.g. for an actuator driven by feedforward alone.  The transmission
+entry per actuator, read through ``actuator_indices``.  The transmission
 then only maps the effort.  Targets and feedforward are per actuator, as with
 any transmission other than :class:`TransmissionDirect`.  A sensor measures
 the actuator state if its :attr:`ActuatorSensorBase.STATE_SPACES` includes
 :attr:`StateSpace.ACTUATOR`.  Implicit mode does not support
 :attr:`StateSpace.ACTUATOR`.
+
+Setting ``state_pos_attr`` or ``state_vel_attr`` to ``None`` reads zero
+actuator positions or velocities, e.g. for an actuator driven by feedforward
+alone.
 
 A transmission that needs extra arrays from ``sim_state``, such as the body
 poses :class:`TransmissionSite` reads, lists their names in

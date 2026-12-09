@@ -65,13 +65,16 @@ def _transmission_site_state_kernel(
     output_velocities: wp.array[float],
 ):
     i = wp.tid()
+    if output_positions:
+        output_positions[i] = 0.0
+    if not body_qd:
+        output_velocities[i] = 0.0
+        return
     rot, lever = _site_world(body_q, body_com, pos_indices[0, i], pose[i])
     twist = body_qd[dof_indices[0, i]]
     angular = wp.spatial_bottom(twist)
     linear = wp.spatial_top(twist) + wp.cross(angular, lever)
     g = gear[i]
-    if output_positions:
-        output_positions[i] = 0.0
     output_velocities[i] = wp.dot(wp.spatial_top(g), wp.quat_rotate_inv(rot, linear)) + wp.dot(
         wp.spatial_bottom(g), wp.quat_rotate_inv(rot, angular)
     )
@@ -239,6 +242,8 @@ class TransmissionSite(TransmissionBase):
         dof_indices: wp.array2d[wp.uint32],
         device: wp.Device | None = None,
     ) -> tuple[wp.array[float], wp.array[wp.uint32], wp.array[float], wp.array[wp.uint32]]:
+        if positions is None and velocities is not None:
+            raise ValueError("TransmissionSite maps the body velocities through the body poses; pass both")
         out_positions, out_velocities = self._positions, self._velocities
         if self._positions.requires_grad:
             out_positions, out_velocities = wp.empty_like(out_positions), wp.empty_like(out_velocities)

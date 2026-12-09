@@ -3633,6 +3633,35 @@ class TestSensors(unittest.TestCase):
 class TestTransmission(unittest.TestCase):
     """Transmissions mapping actuator effort onto several DOFs."""
 
+    def test_transmission_without_state_reads_zeros(self):
+        """Read zeros for a state attribute of ``None``: the PD sees zeros and the joint targets.
+
+        Without any state, actuator 0 drives DOF 1 with
+        ``2 · 1.0 + 3 · 2.0 + 0.2 = 8.2`` and actuator 1 drives DOF 0 with
+        ``2 · 0.5 + 3 · 1.0 + 0.1 = 4.1``. With only the velocities
+        ``[0.5, 1.0]``, they drive ``2 · 1.0 + 3 · 1.0 + 0.2 = 5.2`` and
+        ``2 · 0.5 + 3 · 0.5 + 0.1 = 2.6``.
+        """
+        kwargs = {
+            "indices": wp.array([1, 0], dtype=wp.uint32),
+            "control": ActuatorControlPD(kp=wp.full(2, 2.0, dtype=float), kd=wp.full(2, 3.0, dtype=float)),
+        }
+        actuator = Actuator(**kwargs, state_pos_attr=None, state_vel_attr=None)
+        self.assertEqual(actuator.sim_state().__slots__, ())
+        control = {
+            "joint_target_q": wp.array([0.5, 1.0], dtype=float),
+            "joint_target_qd": wp.array([1.0, 2.0], dtype=float),
+            "joint_act": wp.array([0.1, 0.2], dtype=float),
+            "joint_f": wp.zeros(2, dtype=float),
+        }
+        actuator.step({}, control, dt=0.01)
+        np.testing.assert_allclose(control["joint_f"].numpy(), [4.1, 8.2], rtol=1e-6)
+
+        actuator = Actuator(**kwargs, state_pos_attr=None)
+        control["joint_f"].zero_()
+        actuator.step({"joint_qd": wp.array([0.5, 1.0], dtype=float)}, control, dt=0.01)
+        np.testing.assert_allclose(control["joint_f"].numpy(), [2.6, 5.2], rtol=1e-6)
+
     def test_fixed_transmission_fans_effort_out(self):
         """Fan applied and raw effort out to every driven DOF by its gear and efficiency, and refuse implicit mode.
 
