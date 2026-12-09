@@ -996,6 +996,13 @@ def test_unnotified_finite_rigid_velocity_limit_flags_status_check(test, device)
     solver.check_constraint_capacity()
 
 
+def test_negative_infinite_activation_fraction_raises(test, device):
+    """Reject a negative infinite velocity_limit_activation_fraction; only positive inf turns the limits off."""
+    model = _free_boxes(device, [(0.5, 1.0)])
+    with test.assertRaisesRegex(ValueError, "velocity_limit_activation_fraction"):
+        SolverSteel(model, velocity_limit_activation_fraction=-np.inf)
+
+
 class TestSteelVelocityLimitActivationFraction(unittest.TestCase):
     pass
 
@@ -1038,6 +1045,7 @@ for _func in (
     test_one_finite_rigid_velocity_limit_adds_rows,
     test_rigid_velocity_limit_edits_follow_body_notifications,
     test_unnotified_finite_rigid_velocity_limit_flags_status_check,
+    test_negative_infinite_activation_fraction_raises,
 ):
     add_function_test(TestSteelVelocityLimitActivationFraction, _func.__name__, _func, devices=get_test_devices())
 

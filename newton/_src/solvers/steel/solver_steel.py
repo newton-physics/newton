@@ -2791,7 +2791,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._enable_joint_friction = bool(enable_joint_friction)
         self._velocity_limit_activation_fraction = float(velocity_limit_activation_fraction)
         frac = self._velocity_limit_activation_fraction
-        if np.isnan(frac) or not (0.0 <= frac <= 1.0 or np.isinf(frac)):
+        if np.isnan(frac) or not (0.0 <= frac <= 1.0 or frac == np.inf):
             # Finite values above 1 would leave speeds in (limit, fraction * limit)
             # permanently unclamped: the row only allocates at |qd| >= fraction * limit.
             raise ValueError("velocity_limit_activation_fraction must be in [0, 1] or inf")

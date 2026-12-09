@@ -1,0 +1,1 @@
+Reject `velocity_limit_activation_fraction=-inf` in `SolverSteel` with `ValueError`; it was accepted and acted as 0 in the row kernels but as `inf` elsewhere. Pass `float("inf")` to turn velocity limits off, or 0 to keep every row.
