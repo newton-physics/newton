@@ -6741,6 +6741,8 @@ def Xform "Articulation" (
             result = builder.add_usd(composed)
             full = builder.shape_source[result["path_shape_map"][shape_path]]
             self.assertIs(full.texture, builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture)
+            # Mesh approximation copies meshes; the read-only atlas must stay shared.
+            self.assertIs(full.copy().texture, full.texture)
             for imported in (
                 full,
                 usd.get_mesh(composed.GetPrimAtPath(shape_path), load_uvs=True),
@@ -6752,9 +6754,10 @@ def Xform "Articulation" (
                 np.testing.assert_allclose(imported.uvs, coords)
 
             os.remove(os.path.join(source, "albedo.1003.png"))
-            with self.assertWarnsRegex(newton.NewtonWarning, r"albedo\.1003\.png"):
+            with self.assertLogs("newton", level="WARNING") as logs:
                 builder = newton.ModelBuilder()
                 result = builder.add_usd(composed)
+            self.assertTrue(any("albedo.1003.png" in line for line in logs.output))
             self.assertIsNone(builder.shape_source[result["path_shape_map"][shape_path]].texture)
             other_texture = builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture
             np.testing.assert_array_equal(other_texture[0, 0], (0, 0, 255, 127))

@@ -63,8 +63,14 @@ class _UdimTexture(NamedTuple):
         atlas = None
         missing = set()
         for column in columns:
-            pixels = load_texture(self.path.replace("<UDIM>", str(1001 + column)))
+            tile = self.path.replace("<UDIM>", str(1001 + column))
+            # A tile that fails to load is skipped asset content, so log it instead of warning.
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                pixels = load_texture(tile)
             if pixels is None:
+                reason = str(caught[-1].message) if caught else "unreadable image"
+                logger.warning("Skipping UDIM tile %s for meshes that sample it: %s", tile, reason)
                 missing.add(column)
                 continue
             if atlas is None:
