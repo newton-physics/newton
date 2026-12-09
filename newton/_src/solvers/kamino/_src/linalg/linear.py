@@ -532,11 +532,13 @@ class LLTSequentialSolver(DirectSolver[ScalarType, IndexType]):
         raise NotImplementedError("LLT matrix reconstruction is not yet implemented.")
 
     @override
-    def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType]) -> None:
-        # Solve the system L * y = b and L^T * x = y
+    def _solve_impl(
+        self, b: wp.array[ScalarType], x: wp.array[ScalarType], active_dim: wp.array[wp.int32] | None = None
+    ) -> None:
+        # Solve the system L * y = b and L^T * x = y, skipping the blocks with a zero active dimension
         factorize.llt_sequential_solve(
             num_blocks=self._operator.info.num_blocks,
-            dim=self._operator.info.dim,
+            dim=self._operator.info.dim if active_dim is None else active_dim,
             vio=self._operator.info.vio,
             L=self._L,
             b=b,
@@ -734,13 +736,15 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
         raise NotImplementedError("LLT matrix reconstruction is not yet implemented.")
 
     @override
-    def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType]) -> None:
-        # Solve the system L * y = b and L^T * x = y
+    def _solve_impl(
+        self, b: wp.array[ScalarType], x: wp.array[ScalarType], active_dim: wp.array[wp.int32] | None = None
+    ) -> None:
+        # Solve the system L * y = b and L^T * x = y, skipping the blocks with a zero active dimension
         factorize.llt_blocked_solve(
             kernel=self._solve_kernel,
             num_blocks=self._operator.info.num_blocks,
             block_dim=self._solve_block_dim,
-            dim=self._operator.info.dim,
+            dim=self._operator.info.dim if active_dim is None else active_dim,
             vio=self._operator.info.vio,
             L=self._L,
             b=b,
