@@ -535,12 +535,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 guess leaves out the part of the external acceleration ``a`` (gravity and external
                 forces) that contacts, springs and attachments carried in the previous step: a particle
                 that rests on a support starts at ``x + dt v`` instead of ``dt^2 |a|`` inside the
-                support, while a falling, swinging, or elastically held particle starts at the
-                inertial target as before. The minimizer of the step does not change; with a finite
+                support, while a falling or swinging particle, or one held only by triangle or
+                tetrahedron elasticity, starts at the inertial target as before. The minimizer of the step does not change; with a finite
                 iteration count the result gets closer to it when particles rest or slide on supports
                 with friction, for example cloth stacks that otherwise jitter at rest. Particles held
-                only by the surrounding cloth count as unsupported. The first step, and the first step
-                after :meth:`reset`, start at the inertial target.
+                only by the surrounding cloth count as unsupported. The first step, the first step
+                after :meth:`reset`, and steps with zero ``iterations`` start at the inertial target.
             particle_enable_self_contact: Whether to enable self-contact detection for particles.
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
@@ -2904,10 +2904,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if residual_history is not None and world_residual is not None and self.iterations > 0:
             wp.copy(world_residual, residual_history[self.iterations - 1])
 
-        if self._particle_support_force is not None and self.iterations > 0:
-            # Contact, spring and attachment forces of the last iteration: the support of the next
-            # step's adaptive initial guess.
-            wp.copy(self._particle_support_force, self.particle_forces)
+        if self._particle_support_force is not None:
+            if self.iterations > 0:
+                # Contact, spring and attachment forces of the last iteration: the support of the
+                # next step's adaptive initial guess.
+                wp.copy(self._particle_support_force, self.particle_forces)
+            else:
+                # Without iterations no support was measured; the next step starts at the inertial target.
+                self._particle_support_force.zero_()
 
         update_tendon_diagnostics = self.tendon_segment_lambda is not None and self._solves_tendon_material
         if update_tendon_diagnostics:
@@ -3655,7 +3659,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.model.particle_inv_mass,
                 state_in.particle_f,
                 self.model.particle_flags,
-                self.particle_adaptive_initialization,
+                # Without iterations the initial guess is the result, so keep the inertial target.
+                self.particle_adaptive_initialization and self.iterations > 0,
             ],
             outputs=[
                 self.inertia,

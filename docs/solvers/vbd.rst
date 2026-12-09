@@ -405,14 +405,15 @@ the force :math:`\mathbf{f}` that contacts, springs and attachments applied to
 the particle in the last iteration of the previous step:
 :math:`s = \operatorname{clamp}(1 + \mathbf{f} \cdot \mathbf{a} /
 (m\,|\mathbf{a}|^2),\ 0,\ 1)`. A particle that rests on a support gets
-:math:`s = 0`; a falling, swinging, or elastically held particle gets
-:math:`s = 1` and starts at :math:`\mathbf{y}` as before. The VBD paper's
+:math:`s = 0`; a falling or swinging particle, or one held only by triangle or
+tetrahedron elasticity, gets :math:`s = 1` and starts at :math:`\mathbf{y}` as
+before. Explicit springs count as support, like contacts. The VBD paper's
 adaptive initialization estimates :math:`s` from the acceleration of the
 previous step instead; with a truncated solve that estimate feeds back into the
 next guess, and a particle released from rest keeps starting without gravity
 and stalls. The iteration also starts at :math:`\mathbf{y}` when
-:math:`\mathbf{a}` is zero, on the first step, and on the first step after
-:meth:`~newton.solvers.SolverVBD.reset`; a coupled solver that repeats a step
+:math:`\mathbf{a}` is zero, on the first step, on the first step after
+:meth:`~newton.solvers.SolverVBD.reset`, and with zero ``iterations``; a coupled solver that repeats a step
 restores the support of the first pass. Particles held only by the surrounding
 cloth, for example between the contacts of a folded layer, count as unsupported.
 The objective, and with it the minimizer, is unchanged.

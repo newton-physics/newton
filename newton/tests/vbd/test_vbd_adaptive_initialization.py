@@ -94,6 +94,28 @@ def test_adaptive_initialization_restarts_after_reset(test, device):
     np.testing.assert_array_equal(state_out.particle_q.numpy(), ref_out.particle_q.numpy())
 
 
+def test_adaptive_initialization_without_iterations(test, device):
+    """Steps with zero iterations keep the inertial start and forget the support.
+
+    The sheet rests on the ground, then steps without contacts and without iterations, where the
+    initial guess is the result; then with iterations again. A stale support would keep gravity out
+    of every zero-iteration step and of the first step after them.
+    """
+    model, solver, _pipeline, _contacts, state_in, state_out = _resting_sheet(device, iterations=1)
+    reference = newton.solvers.SolverVBD(model, iterations=1)
+    ref_in, ref_out = model.state(), model.state()
+    ref_in.particle_q.assign(state_in.particle_q)
+    ref_in.particle_qd.assign(state_in.particle_qd)
+    for iterations in (0, 0, 0, 1, 1):
+        solver.iterations = iterations
+        reference.iterations = iterations
+        solver.step(state_in, state_out, None, None, _DT)
+        reference.step(ref_in, ref_out, None, None, _DT)
+        state_in, state_out = state_out, state_in
+        ref_in, ref_out = ref_out, ref_in
+    np.testing.assert_array_equal(state_in.particle_q.numpy(), ref_in.particle_q.numpy())
+
+
 def test_adaptive_initialization_releases_resting_sheet(test, device):
     """A resting sheet falls freely once its support is removed.
 
@@ -281,6 +303,7 @@ class TestVBDAdaptiveInitialization(NewtonTestCase):
 for fn in (
     test_adaptive_initialization_keeps_free_fall_exact,
     test_adaptive_initialization_restarts_after_reset,
+    test_adaptive_initialization_without_iterations,
     test_adaptive_initialization_releases_resting_sheet,
     test_adaptive_initialization_matches_inertial_start_without_support,
     test_adaptive_initialization_follows_time_step_changes,

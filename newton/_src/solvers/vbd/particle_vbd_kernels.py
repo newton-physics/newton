@@ -1148,8 +1148,9 @@ def forward_step(
     ``support_force`` holds the force ``f`` that contacts, springs and attachments applied to the
     particle in the last iteration of the previous step, and ``c = -dot(f, a) / (m |a|^2)`` is the
     fraction of ``a`` it carried. A particle that rests on a support has ``c = 1`` and does not start
-    the iteration ``dt^2 |a|`` inside its support; a falling, swinging, or elastically held particle
-    has ``c = 0`` and starts at ``y``. The paper instead estimates ``s`` from the acceleration of the
+    the iteration ``dt^2 |a|`` inside its support; a falling or swinging particle, or one held only by
+    triangle or tetrahedron elasticity, has ``c = 0`` and starts at ``y``. Explicit springs count as
+    support, like contacts. The paper instead estimates ``s`` from the acceleration of the
     previous step, which a truncated solve feeds back into the next guess: a released particle then
     keeps starting without gravity and stalls. A zero ``support_force`` (first step, after
     :meth:`reset`) and a zero ``a`` start at ``y``. The minimizer of the step does not change.
