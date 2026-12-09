@@ -249,7 +249,9 @@ def test_separated_hulls_no_false_penetration(test, device):
             with test.subTest(device=str(device), frame=name, split=split):
                 model, state = _build_pair(device, a, pa, b, pb)
                 with _force_split_gjk_mpr() if split else contextlib.nullcontext():
-                    pipeline = newton.CollisionPipeline(model, reduce_contacts=False)
+                    pipeline = newton.CollisionPipeline(
+                        model, reduce_contacts=False, include_static_kinematic_pairs=True
+                    )
                 test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
                 gap = _min_signed_gap(model, state, pipeline)
                 # Gap and margin are zero, so any contact between these separated hulls is false.
