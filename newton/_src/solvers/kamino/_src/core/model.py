@@ -566,7 +566,6 @@ class ModelKamino:
 
     def data(
         self,
-        joint_wrenches: bool = False,
         requires_grad: bool = False,
         device: wp.DeviceLike = None,
     ) -> DataKamino:
@@ -574,7 +573,6 @@ class ModelKamino:
         Creates a model data container with the initial state of the model entities.
 
         Args:
-            joint_wrenches: Whether to include joint wrenches in the model data. Defaults to ``False``.
             requires_grad: Whether the model data should require gradients. Defaults to ``False``.
             device: The device to create the model data on. If not specified, the model's device is used.
         """
@@ -657,21 +655,6 @@ class ModelKamino:
                 q_j_ref=wp.clone(self.joints.q_j_0, requires_grad=requires_grad),
                 dq_j_ref=wp.clone(self.joints.dq_j_0, requires_grad=requires_grad),
                 tau_j_ref=wp.zeros(shape=njdofs, dtype=wp.float32, requires_grad=requires_grad),
-                j_w_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
-                j_w_c_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
-                j_w_f_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
-                j_w_a_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
-                j_w_l_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
             )
 
             # Construct the geometries data from the model's initial state

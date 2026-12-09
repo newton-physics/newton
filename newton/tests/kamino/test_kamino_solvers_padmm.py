@@ -1567,6 +1567,14 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                     solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
                     detection = solver._redundant_joints
 
+                    # Check that the checks use the buffers of a blocked Cholesky Delassus factorization
+                    if update == "checked" and not sparse:
+                        delassus = test.problem.delassus.solver
+                        shares_factor = linear_solver in (LLTBlockedSolver, LLTBlockedRCMSolver)
+                        shares_block = linear_solver is LLTBlockedRCMSolver
+                        self.assertEqual(detection._factor is getattr(delassus, "L", None), shares_factor)
+                        self.assertEqual(detection._ordered_block is getattr(delassus, "A_hat", None), shares_block)
+
                     # Detect the redundant rows before or at the first solve, and reuse them at the second one
                     if update == "once":
                         test.build()

@@ -3146,9 +3146,11 @@ def parse_usd(
 
     # Parse Newton actuator prims from the USD stage.
     from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
+    from ..actuators.motor_dc import MotorDC  # noqa: PLC0415
     from ..actuators.sensors.base import ActuatorSensorBase  # noqa: PLC0415
-    from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
+    from ..actuators.usd_parser import _parse_actuator_prim, _parse_power_supply_prim  # noqa: PLC0415
 
+    power_supply_actuators: dict[str, list[int]] = {}
     actuator_count = 0
     add_actuator_params = set(inspect.signature(builder.add_actuator).parameters) - {"kwargs"}
     path_to_dof = {
@@ -3194,6 +3196,7 @@ def parse_usd(
         command_interface_spec = None
         clamping_specs = []
         sensor_spec = None
+        motor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
             if issubclass(comp_class, ActuatorSensorBase):
                 sensor_kwargs = dict(comp_kwargs)
@@ -3215,22 +3218,47 @@ def parse_usd(
                         f"({command_interface_spec[0].__name__} and {comp_class.__name__}); an actuator has at most one"
                     )
                 command_interface_spec = (comp_class, dict(comp_kwargs))
+            elif issubclass(comp_class, MotorDC):
+                motor_spec = (comp_class, comp_kwargs)
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
-        drive_kwargs = {name: value for name, value in parsed.drive_kwargs.items() if name not in add_actuator_params}
-        builder.add_actuator(
-            parsed.drive_class,
-            index=dof_index,
-            clamping=clamping_specs if clamping_specs else None,
-            pos_index=pos_index,
-            command_interface=command_interface_spec,
-            sensor=sensor_spec,
-            **drive_kwargs,
-        )
+        control_kwargs = {
+            name: value for name, value in parsed.control_kwargs.items() if name not in add_actuator_params
+        }
+        try:
+            if motor_spec is not None:
+                motor_class, motor_kwargs = motor_spec
+                resolved_motor = motor_class.resolve_arguments(motor_kwargs)
+                motor_spec = (motor_class, {k: v for k, v in motor_kwargs.items() if k in resolved_motor})
+            actuator = builder.add_actuator(
+                parsed.control_class,
+                index=dof_index,
+                clamping=clamping_specs if clamping_specs else None,
+                pos_index=pos_index,
+                command_interface=command_interface_spec,
+                motor=motor_spec,
+                sensor=sensor_spec,
+                **control_kwargs,
+            )
+        except ValueError as exc:
+            raise ValueError(f"Actuator prim '{prim.GetPath()}': {exc}") from exc
+        if parsed.power_supply_path is not None:
+            power_supply_actuators.setdefault(parsed.power_supply_path, []).append(actuator)
         actuator_count += 1
     if verbose and actuator_count > 0:
         logger.info("Added %s actuator(s) from USD", actuator_count)
+    for power_supply_path, actuators in power_supply_actuators.items():
+        if any(re.match(pattern, power_supply_path) for pattern in ignore_paths):
+            raise ValueError(
+                f"Actuators draw from power supply '{power_supply_path}', which matches ignore_paths; "
+                "ignore the actuators too, or stop ignoring the power supply"
+            )
+        power_supply_class, power_supply_kwargs = _parse_power_supply_prim(stage.GetPrimAtPath(power_supply_path))
+        try:
+            builder.add_power_supply(power_supply_class, actuators, **power_supply_kwargs)
+        except ValueError as exc:
+            raise ValueError(f"Power supply prim '{power_supply_path}': {exc}") from exc
 
     result = {
         "fps": stage.GetFramesPerSecond(),

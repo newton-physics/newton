@@ -401,10 +401,6 @@ class _UsdVisuals:
         length = usd.get_float(prim, "length", 0.0) * length_scale
         return width, length
 
-    def has_visual_material_properties(self, material_props: dict[str, Any]) -> bool:
-        # Require PBR-like material cues to avoid promoting generic displayColor-only colliders.
-        return any(material_props.get(key) is not None for key in ("texture", "roughness", "metallic"))
-
     def is_effectively_visible(self, prim: Usd.Prim) -> bool:
         """Return whether ``prim`` is effectively visible in USD.
 
