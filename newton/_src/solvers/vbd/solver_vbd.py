@@ -3075,22 +3075,23 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     )
                 particle_qd = state.particle_qd
             # The velocity history of the adaptive initial guess is cleared regardless of flags.
-            if self.particle_qd_prev_step is not None:
-                self._particle_dt_prev = None
-            wp.launch(
-                kernel=reset_particle_state,
-                dim=model.particle_count,
-                inputs=[
-                    world_mask,
-                    world_mask is None,
-                    model.world_count,
-                    model.particle_world,
-                    model.particle_q,
-                    model.particle_qd,
-                ],
-                outputs=[particle_q, particle_qd, self.particle_qd_prev_step],
-                device=self.device,
-            )
+            # NaN history makes reset particles start at the inertial target, so the previous
+            # time step stays valid for the worlds that are not reset.
+            if particle_q is not None or particle_qd is not None or self.particle_qd_prev_step is not None:
+                wp.launch(
+                    kernel=reset_particle_state,
+                    dim=model.particle_count,
+                    inputs=[
+                        world_mask,
+                        world_mask is None,
+                        model.world_count,
+                        model.particle_world,
+                        model.particle_q,
+                        model.particle_qd,
+                    ],
+                    outputs=[particle_q, particle_qd, self.particle_qd_prev_step],
+                    device=self.device,
+                )
 
         self._reset_tendon_state(state, world_mask)
 
