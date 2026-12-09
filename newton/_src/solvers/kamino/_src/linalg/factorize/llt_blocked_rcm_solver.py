@@ -252,6 +252,13 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
         return self._L
 
     @property
+    def A_hat(self) -> wp.array:
+        """The permuted copies of the matrices factorized by the last :meth:`compute`."""
+        if self._A_hat is None:
+            raise ValueError("The permuted matrix array has not been allocated!")
+        return self._A_hat
+
+    @property
     def y(self) -> wp.array:
         if self._y is None:
             raise ValueError("The intermediate result array has not been allocated!")
