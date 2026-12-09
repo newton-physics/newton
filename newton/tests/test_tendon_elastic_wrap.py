@@ -1023,8 +1023,9 @@ def test_warp_material_projection(test, device):
                     np.testing.assert_allclose(force, ref_force, atol=2e-4, rtol=0)
                     np.testing.assert_allclose(material, ref_material, atol=2e-7, rtol=0)
                 else:
-                    np.testing.assert_array_equal(force, ref_force)
-                    np.testing.assert_array_equal(material, ref_material)
+                    # Cooperative and serial CUDA arithmetic can differ by a few float32 ULPs.
+                    np.testing.assert_allclose(force, ref_force, rtol=4 * np.finfo(np.float32).eps, atol=0)
+                    np.testing.assert_allclose(material, ref_material, rtol=4 * np.finfo(np.float32).eps, atol=0)
                     np.testing.assert_array_equal(count, ref_count)
                     np.testing.assert_array_equal(count, 8)
 

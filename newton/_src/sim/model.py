@@ -1434,7 +1434,7 @@ class Model:
         self._tendon_wrap_log_split_ratio: wp.array[wp.float64] | None = None
         self._tendon_wrap_boundary_count: int = 0
         self._tendon_wrap_capacity: np.ndarray | None = None
-        self._tendon_wrap_layout = b""
+        self._tendon_wrap_layout = ""
         self.tendon_guide_initial_wraps: wp.array[wp.int32] | None = None
         """Initial extra roller turns (-1 for the signed short arc), shape [tendon_guide_count]."""
         self.tendon_guide_mu: wp.array[wp.float32] | None = None
@@ -2891,7 +2891,7 @@ class Model:
         if count >= 2**31:
             raise ValueError("Too many tendon wrap boundaries for int32 indexing")
         self._tendon_wrap_boundary_count = count
-        self._tendon_wrap_layout = np.packbits(resolved).tobytes() if count else b""
+        self._tendon_wrap_layout = np.packbits(resolved).tobytes().hex() if count else ""
 
     def _allocate_tendon_wrap_state(self, state: State) -> None:
         state._tendon_wrap_layout = self._tendon_wrap_layout

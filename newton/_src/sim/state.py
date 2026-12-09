@@ -86,7 +86,7 @@ class State:
         """Signed wrap [rad] for active rollers, zero otherwise, shape (tendon_guide_count,)."""
         # Initialization/reset bookkeeping is copied by assign() along with physical history.
         self._tendon_wrap_material_prefix: wp.array[wp.float64] | None = None
-        self._tendon_wrap_layout = b""
+        self._tendon_wrap_layout = ""
         self._tendon_wrap_split_count: wp.array[wp.int32] | None = None
         self._tendon_initialized: wp.array[wp.bool] | None = None
         self._tendon_rebaseline: wp.array[wp.bool] | None = None

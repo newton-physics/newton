@@ -520,7 +520,7 @@ class TendonStateMixin:
         self._wrap_material = None
         self._wrap_configured = None
         self._wrap_resolved = None
-        self._wrap_layout = b""
+        self._wrap_layout = ""
         self._tendon_segment_world = None
         self._tendon_guide_world = None
         self._tendon_world = None
