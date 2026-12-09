@@ -84,19 +84,19 @@ class AcceleratedSupportMapDataProvider:
 
 
 @wp.func
-def pack_mesh_ptr(ptr: wp.uint64) -> wp.vec3:
-    """Pack a 64-bit pointer into 3 floats using 22 bits per component"""
-    # Extract 22-bit chunks from the pointer
-    chunk1 = float(ptr & wp.uint64(0x3FFFFF))  # bits 0-21
-    chunk2 = float((ptr >> wp.uint64(22)) & wp.uint64(0x3FFFFF))  # bits 22-43
-    chunk3 = float((ptr >> wp.uint64(44)) & wp.uint64(0xFFFFF))  # bits 44-63 (20 bits)
+def pack_mesh_ptr(ptr: wp.handle) -> wp.vec3:
+    """Pack a mesh handle into three floats using up to 22 bits per component."""
+    bits = wp.uint64(ptr)
+    chunk1 = float(bits & wp.uint64(0x3FFFFF))  # bits 0-21
+    chunk2 = float((bits >> wp.uint64(22)) & wp.uint64(0x3FFFFF))  # bits 22-43
+    chunk3 = float((bits >> wp.uint64(44)) & wp.uint64(0xFFFFF))  # bits 44-63 (20 bits)
 
     return wp.vec3(chunk1, chunk2, chunk3)
 
 
 @wp.func
-def unpack_mesh_ptr(arr: wp.vec3) -> wp.uint64:
-    """Unpack 3 floats back into a 64-bit pointer"""
+def unpack_mesh_ptr(arr: wp.vec3) -> wp.handle:
+    """Unpack a mesh handle from three floats."""
     # Convert floats back to integers and combine
     chunk1 = wp.uint64(arr[0]) & wp.uint64(0x3FFFFF)
     chunk2 = (wp.uint64(arr[1]) & wp.uint64(0x3FFFFF)) << wp.uint64(22)
@@ -808,7 +808,7 @@ def extract_shape_data(
     shape_transform: wp.array[wp.transform],
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],  # scale (xyz), margin_offset (w) or other data
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
 ):
     """
     Extract shape data from the narrow phase API arrays.

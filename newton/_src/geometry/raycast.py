@@ -646,7 +646,7 @@ def _make_ray_intersect_mesh(compute_normal: bool):
         ray_origin: wp.vec3,
         ray_direction: wp.vec3,
         size: wp.vec3,
-        mesh_id: wp.uint64,
+        mesh_id: wp.handle,
         enable_backface_culling: bool,
         max_t: float,
         root: int = -1,
@@ -666,7 +666,7 @@ def _make_ray_intersect_mesh(compute_normal: bool):
         Returns:
             Tuple ``(distance, normal, u, v, face_index)``. The distance along the ray and the local-space normal of the intersection point (a zero vector in the ``no_normal`` variant), or -1.0 and a zero vector if there is no intersection; on miss, ``u`` and ``v`` are ``0.0`` and ``face_index`` is -1.
         """
-        if mesh_id == wp.uint64(0):
+        if not mesh_id:
             return -1.0, wp.vec3(0.0), 0.0, 0.0, -1
 
         query = wp.mesh_query_ray(mesh_id, ray_origin, ray_direction, max_t, root)
@@ -691,7 +691,7 @@ ray_intersect_mesh_no_normal = _make_ray_intersect_mesh(False)
 def ray_intersect_mesh_anyhit(
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     max_t: float,
     root: int = -1,
 ) -> float:
@@ -711,7 +711,7 @@ def ray_intersect_mesh_anyhit(
     Returns:
         ``0.0`` if the ray hits the mesh within ``max_t``, otherwise ``-1.0``.
     """
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return -1.0
 
     hit = wp.mesh_query_ray_anyhit(mesh_id, ray_origin, ray_direction, max_t, root)
@@ -813,7 +813,7 @@ def raycast_kernel(
     shape_transform: wp.array[wp.transform],
     geom_type: wp.array[int],
     geom_size: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     # Ray
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
@@ -842,7 +842,7 @@ def raycast_kernel(
         shape_transform: Array of local shape transforms.
         geom_type: Array of geometry types for each geometry.
         geom_size: Array of sizes for each geometry.
-        shape_source_ptr: Array of mesh IDs for MESH, CONVEX_MESH, and HFIELD geometries (wp.uint64).
+        shape_source_ptr: Array of mesh IDs for MESH, CONVEX_MESH, and HFIELD geometries (wp.handle).
         ray_origin: The origin of the ray.
         ray_direction: The direction of the ray.
         lock: Lock array used for synchronization. Expected to be initialized to 0.
@@ -1020,13 +1020,13 @@ def intersect_ray(
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
-        bvh_id: wp.uint64,
+        bvh_id: wp.handle,
         bvh_shapes_group_roots: wp.array[wp.int32],
         bvh_shape_enabled: wp.array[wp.uint32],
         shape_transform_world: wp.array[wp.transform],
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         ray_origin: wp.array[wp.vec3],
         ray_direction: wp.array[wp.vec3],
         ray_world: wp.array[wp.int32],

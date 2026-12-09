@@ -382,7 +382,7 @@ def _mesh_surface_velocity(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
 ) -> wp.vec3:
     """Interpolate a mesh shape's local surface velocity at a world-space point."""
@@ -390,7 +390,7 @@ def _mesh_surface_velocity(
         return wp.vec3(0.0)
 
     mesh_id = shape_source_ptr[shape]
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return wp.vec3(0.0)
 
     scale = shape_scale[shape]
@@ -416,7 +416,7 @@ def eval_rigid_contact_surface_velocities(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
 ):
@@ -479,7 +479,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
         shape_collision_radius: wp.array[float],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_margin: wp.array[float],
         shape_gap: wp.array[float],
         shape_collision_aabb_lower: wp.array[wp.vec3],

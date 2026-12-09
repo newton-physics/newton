@@ -766,6 +766,16 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
         if attr_name.startswith("_"):
             continue
 
+        if (
+            target_is_model
+            and attr_name == "shape_source_ptr"
+            and isinstance(source_value, wp.array)
+            and source_value.dtype is wp.uint64
+        ):
+            # Older recordings stored the geometry handles as unsigned integers.
+            target_obj.shape_source_ptr = source_value.view(wp.handle)
+            continue
+
         target_value = getattr(target_obj, attr_name, _MISSING)
 
         # Source carries a reconstructed AttributeNamespace (e.g. ``model.mujoco``).

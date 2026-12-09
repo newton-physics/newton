@@ -144,12 +144,12 @@ class SDFData:
     """
 
     # Sparse (narrow band) SDF - high resolution near surface
-    sparse_sdf_ptr: wp.uint64
+    sparse_sdf_ptr: wp.handle
     sparse_voxel_size: wp.vec3
     sparse_voxel_radius: wp.float32
 
     # Coarse (background) SDF - 8x8x8 covering entire volume
-    coarse_sdf_ptr: wp.uint64
+    coarse_sdf_ptr: wp.handle
     coarse_voxel_size: wp.vec3
 
     # Shared extents (same for both volumes)
@@ -895,10 +895,10 @@ def create_empty_sdf_data() -> SDFData:
         An SDFData struct with zeroed pointers and extents.
     """
     sdf_data = SDFData()
-    sdf_data.sparse_sdf_ptr = wp.uint64(0)
+    sdf_data.sparse_sdf_ptr = wp.handle(0)
     sdf_data.sparse_voxel_size = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.sparse_voxel_radius = 0.0
-    sdf_data.coarse_sdf_ptr = wp.uint64(0)
+    sdf_data.coarse_sdf_ptr = wp.handle(0)
     sdf_data.coarse_voxel_size = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.center = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.half_extents = wp.vec3(0.0, 0.0, 0.0)
@@ -930,7 +930,7 @@ def compute_mesh_signed_volume(points: wp.array, indices: wp.array) -> float:
 
 
 @wp.func
-def get_distance_to_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32, winding_threshold: wp.float32):
+def get_distance_to_mesh(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32, winding_threshold: wp.float32):
     res = wp.mesh_query_point_sign_winding_number(mesh, point, max_dist, 2.0, winding_threshold)
     if res.result:
         closest = wp.mesh_eval_position(mesh, res.face, res.u, res.v)
@@ -945,7 +945,7 @@ def get_distance_to_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32, 
 
 
 @wp.func
-def get_distance_to_mesh_parity(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32):
+def get_distance_to_mesh_parity(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32):
     """Signed distance using parity-based ray-cast for inside/outside classification.
 
     Cheaper than :func:`get_distance_to_mesh` (no winding-number accumulation)
@@ -959,7 +959,7 @@ def get_distance_to_mesh_parity(mesh: wp.uint64, point: wp.vec3, max_dist: wp.fl
 
 
 @wp.func
-def get_distance_to_mesh_normal(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32):
+def get_distance_to_mesh_normal(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32):
     """Signed distance using the angle-weighted pseudo-normal for the sign.
 
     Gives a stable local side-of-surface classification for open
@@ -975,8 +975,8 @@ def get_distance_to_mesh_normal(mesh: wp.uint64, point: wp.vec3, max_dist: wp.fl
 
 @wp.kernel
 def sdf_from_mesh_kernel(
-    mesh: wp.uint64,
-    sdf: wp.uint64,
+    mesh: wp.handle,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     shape_margin: wp.float32,
     winding_threshold: wp.float32,
@@ -1003,7 +1003,7 @@ def sdf_from_mesh_kernel(
 def sdf_from_primitive_kernel(
     shape_type: wp.int32,
     shape_scale: wp.vec3,
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     shape_margin: wp.float32,
 ):
@@ -1038,7 +1038,7 @@ def sdf_from_primitive_kernel(
 
 @wp.kernel
 def check_tile_occupied_mesh_kernel(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     tile_points: wp.array[wp.vec3f],
     threshold: wp.vec2f,
     winding_threshold: wp.float32,
@@ -1582,7 +1582,7 @@ def compute_offset_mesh(
 
 @wp.kernel(enable_backward=False)
 def count_isomesh_faces_kernel(
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     tri_range_table: wp.array[wp.int32],
     corner_offsets_table: wp.array[wp.vec3ub],
@@ -1623,7 +1623,7 @@ def count_isomesh_faces_kernel(
 
 @wp.kernel(enable_backward=False)
 def generate_isomesh_kernel(
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     tri_range_table: wp.array[wp.int32],
     flat_edge_verts_table: wp.array[wp.vec2ub],

@@ -3063,7 +3063,7 @@ def mesh_triangle_contacts_to_reducer_kernel(
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],
     shape_transform: wp.array[wp.transform],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     shape_support_data: wp.array[wp.vec4i],
     support_lut: wp.array[int],
     support_vertex_offsets: wp.array[int],

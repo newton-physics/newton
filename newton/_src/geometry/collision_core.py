@@ -798,7 +798,7 @@ def transform_normal_with_scale(
 
 
 @wp.func
-def convex_mesh_interior_point(mesh_id: wp.uint64, scale: wp.vec3) -> wp.vec3:
+def convex_mesh_interior_point(mesh_id: wp.handle, scale: wp.vec3) -> wp.vec3:
     """Return the scaled volume centroid of a convex hull, which lies inside it.
 
     Unlike the vertex mean, the centroid does not depend on how densely each region
@@ -862,7 +862,7 @@ def _compute_mesh_vs_convex_query_aabb(
     X_ws: wp.transform,
     shape_type: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     non_mesh_center: wp.vec3,
 ) -> tuple[wp.vec3, wp.vec3, wp.vec3]:
@@ -897,7 +897,7 @@ def _compute_mesh_vs_convex_query_aabb(
 
 @wp.func
 def _mesh_triangle_is_front_facing_local(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     center_in_bvh: wp.vec3,
     tri_idx: int,
 ) -> bool:
@@ -922,7 +922,7 @@ def _compute_mesh_vs_hull_query_aabb_tiled(
     X_mesh_ws: wp.transform,
     X_ws: wp.transform,
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     hull_center: wp.vec3,
     lane: int,
@@ -962,10 +962,10 @@ def mesh_vs_convex_midphase(
     non_mesh_shape: int,
     X_mesh_ws: wp.transform,
     X_ws: wp.transform,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     shape_type: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     non_mesh_center: wp.vec3,
     triangle_pairs: wp.array[wp.vec3i],
@@ -1059,7 +1059,7 @@ def mesh_vs_convex_midphase(
 
 @wp.func
 def get_triangle_shape_from_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     mesh_scale: wp.vec3,
     X_mesh_ws: wp.transform,
     tri_idx: int,

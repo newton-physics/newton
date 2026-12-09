@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 @wp.kernel
 def _query_bounds(
-    resource: wp.uint64, mesh: bool, group: int, query_count: int, indices: wp.array[int], count: wp.array[int]
+    resource: wp.handle, mesh: bool, group: int, query_count: int, indices: wp.array[int], count: wp.array[int]
 ) -> None:
     query_index = wp.tid()
     # When detail is limited, give each world its own traversal and quota so

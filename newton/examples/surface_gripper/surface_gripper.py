@@ -273,7 +273,7 @@ def _attach_seal_kernel(
     hold_pose_body_b: wp.array[
         wp.transform
     ],  # GB0 per body: raw body_q (attach_seal) or the fitted seated pose (attach_seal_seated)
-    shape_mesh_id: wp.array[wp.uint64],  # shape_id -> SDF mesh id
+    shape_mesh_id: wp.array[wp.handle],  # shape_id -> SDF mesh id
     shape_transform: wp.array[wp.transform],  # shape_transform[shape_b] = T_bs for the gripped shape
     pad_perimeter_local: wp.array[wp.vec3],  # layout: see SurfaceGripperModel
     pad_perimeter_start: wp.array[int],  # layout: see SurfaceGripperModel
@@ -492,7 +492,7 @@ def _solve6(a: _mat66, b: _vec6) -> _vec6:
 
 
 @wp.func
-def _sdf_grad(mesh_id: wp.uint64, q: wp.vec3, max_dist: float, h: float) -> wp.vec3:
+def _sdf_grad(mesh_id: wp.handle, q: wp.vec3, max_dist: float, h: float) -> wp.vec3:
     """Central-difference gradient of :func:`newton.geometry.sdf_mesh` at ``q`` (object frame)."""
     gx = sdf_mesh(mesh_id, q + wp.vec3(h, 0.0, 0.0), max_dist) - sdf_mesh(mesh_id, q - wp.vec3(h, 0.0, 0.0), max_dist)
     gy = sdf_mesh(mesh_id, q + wp.vec3(0.0, h, 0.0), max_dist) - sdf_mesh(mesh_id, q - wp.vec3(0.0, h, 0.0), max_dist)
@@ -513,7 +513,7 @@ def _seat_body_pose(
     body_q: wp.array[wp.transform],
     shape_transform: wp.array[wp.transform],  # shape_transform[shape_b] = T_bs for the gripped shape
     shape_b: int,  # global shape ID of the gripped shape (indexes shape_transform)
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     pad_perimeter_local: wp.array[wp.vec3],  # layout: see SurfaceGripperModel
     pad_perimeter_start: wp.array[int],  # layout: see SurfaceGripperModel
     max_dist: float,
@@ -604,7 +604,7 @@ def _attach_seal_seated_kernel(
     pad_gripper: wp.array[int],
     pad_xform: wp.array[wp.transform],
     body_q: wp.array[wp.transform],
-    shape_mesh_id: wp.array[wp.uint64],  # shape_id -> SDF mesh id (for the inline seat fit)
+    shape_mesh_id: wp.array[wp.handle],  # shape_id -> SDF mesh id (for the inline seat fit)
     shape_transform: wp.array[wp.transform],  # shape_transform[shape_b] = T_bs for the gripped shape
     pad_world: wp.array[int],  # world of each pad (see SurfaceGripperModel)
     pad_world_start: wp.array[
@@ -675,7 +675,7 @@ def _seal_quality_kernel(
     pad_gripper: wp.array[int],
     pad_xform: wp.array[wp.transform],
     body_q: wp.array[wp.transform],
-    shape_mesh_id: wp.array[wp.uint64],  # shape_id -> SDF mesh id
+    shape_mesh_id: wp.array[wp.handle],  # shape_id -> SDF mesh id
     shape_transform: wp.array[wp.transform],  # shape_transform[shape_b] = T_bs for the gripped shape
     pad_world: wp.array[int],
     pad_world_start: wp.array[int],
@@ -1108,7 +1108,7 @@ def attach_seal(
     gripper_state_input_prev: SurfaceGripperStateInput,
     gripper_state_output: SurfaceGripperStateOutput,
     gripper_state_input_curr: SurfaceGripperStateInput,
-    shape_mesh_id: wp.array[wp.uint64],
+    shape_mesh_id: wp.array[wp.handle],
     max_dist: float = 1.0,
 ) -> None:
     """Latch ``pad_anchor_b`` for pads that just engaged, then commit the seal state.
@@ -1171,7 +1171,7 @@ def attach_seal_seated(
     gripper_state_input_prev: SurfaceGripperStateInput,
     gripper_state_output: SurfaceGripperStateOutput,
     gripper_state_input_curr: SurfaceGripperStateInput,
-    shape_mesh_id: wp.array[wp.uint64],
+    shape_mesh_id: wp.array[wp.handle],
     max_dist: float = 1.0,
     grad_h: float = 1.0e-4,
     damping: float = 1.0e-3,
@@ -1319,7 +1319,7 @@ def evaluate_seal_quality(
     gripper_model: SurfaceGripperModel,
     gripper_state_input: SurfaceGripperStateInput,
     gripper_state_output: SurfaceGripperStateOutput,
-    shape_mesh_id: wp.array[wp.uint64],
+    shape_mesh_id: wp.array[wp.handle],
     max_dist: float = 1.0,
     grad_h: float = 1.0e-4,
     damping: float = 1.0e-3,

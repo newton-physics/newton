@@ -854,7 +854,7 @@ class Example:
             for lb, mesh in self.sdf_meshes.items():
                 global_shape_id = world_shape_offset + w * env_shape_count + env_body_to_shape_id[lb]
                 shape_mesh_id[global_shape_id] = mesh.id
-        self.shape_mesh_id_wp = wp.array(shape_mesh_id, dtype=wp.uint64, device=self.model.device)
+        self.shape_mesh_id_wp = wp.array(shape_mesh_id, dtype=wp.handle, device=self.model.device)
 
         # Note: Newton's collision pipeline is used in this example so set use_mujoco_contacts=False
         self.solver = newton.solvers.SolverMuJoCo(

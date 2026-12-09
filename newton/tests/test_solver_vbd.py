@@ -9966,7 +9966,7 @@ def _run_vt_dat_row(
                 device=device,
             ),
             wp.array([[1.0, 1.0, 1.0]], dtype=wp.vec3, device=device),
-            wp.array([rigid_mesh.id], dtype=wp.uint64, device=device),
+            wp.array([rigid_mesh.id], dtype=wp.handle, device=device),
             wp.array(
                 [[world_origin, world_origin, world_origin + particle_z]],
                 dtype=wp.vec3,
@@ -10023,7 +10023,7 @@ def test_bvh_dat_uses_geometric_separator_for_back_facing_ee(test, device):
                 wp.array([-1], dtype=wp.int32, device=device),
                 wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
                 wp.array([[1.0, 1.0, 1.0]], dtype=wp.vec3, device=device),
-                wp.array([rigid_mesh.id], dtype=wp.uint64, device=device),
+                wp.array([rigid_mesh.id], dtype=wp.handle, device=device),
                 wp.array([pair_delta, pair_delta + np.array([0.0, 0.002, 0.0])], dtype=wp.vec3, device=device),
                 wp.array([displacement, displacement], dtype=wp.vec3, device=device),
                 wp.empty(0, dtype=wp.transform, device=device),

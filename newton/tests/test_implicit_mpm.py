@@ -3233,7 +3233,7 @@ def test_collision_triangle_pseudonormal(test, device):
 
 @wp.kernel
 def _query_average_face_normal(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     positions: wp.array[wp.vec3],
     normals: wp.array[wp.vec3],
 ):

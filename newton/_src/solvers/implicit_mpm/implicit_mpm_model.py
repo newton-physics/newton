@@ -1038,7 +1038,7 @@ class ImplicitMPMModel:
             self.collider.collider_body_index = wp.array(packed_body_ids, dtype=int)
             self.collider.collider_particle_offsets = wp.array(collider_particle_offsets, dtype=int)
             self.collider.collider_particle_ids = wp.array(flat_collider_particle_ids, dtype=int)
-            self.collider.collider_mesh = wp.array([collider.id for collider in collider_meshes], dtype=wp.uint64)
+            self.collider.collider_mesh = wp.array([collider.id for collider in collider_meshes], dtype=wp.handle)
             # Custom meshes keep the average-normal sign unless built with winding-number support
             self.collider.collider_winding_number = wp.array(
                 [
