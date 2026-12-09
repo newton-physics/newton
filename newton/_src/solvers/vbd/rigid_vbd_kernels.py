@@ -5189,10 +5189,16 @@ def create_accumulate_body_body_contacts_per_body():
         body_idx_in_group = tid // _NUM_CONTACT_THREADS_PER_BODY
         thread_id_within_body = tid % _NUM_CONTACT_THREADS_PER_BODY
 
-        if body_idx_in_group >= color_group.shape[0]:
+        contact_count = rigid_contact_count[0]
+        if contact_count == 0 or body_idx_in_group >= color_group.shape[0]:
             return
 
         body_id = color_group[body_idx_in_group]
+        if thread_id_within_body >= body_contact_buffer_pre_alloc:
+            return
+        # Each row has fixed capacity, so the first index can be prefetched before its count arrives.
+        row_base = body_id * body_contact_buffer_pre_alloc
+        staged_contact_idx = body_contact_indices[row_base + thread_id_within_body]
         # Contacts are listed only under dynamic bodies: an immovable body has a zero count and returns below.
         num_contacts = body_contact_counts[body_id]
         if num_contacts > body_contact_buffer_pre_alloc:
@@ -5200,8 +5206,7 @@ def create_accumulate_body_body_contacts_per_body():
         if thread_id_within_body >= num_contacts:
             return
 
-        contact_count = rigid_contact_count[0]
-
+        contributed = bool(False)
         force_acc = wp.vec3(0.0)
         torque_acc = wp.vec3(0.0)
         h_ll_acc = wp.mat33(0.0)
@@ -5211,11 +5216,12 @@ def create_accumulate_body_body_contacts_per_body():
         i = thread_id_within_body
         while i < num_contacts:
             # The list entry carries the contact's two bodies and the same-color flag.
-            slot = body_id * body_contact_buffer_pre_alloc + i
-            contact_idx = body_contact_indices[slot]
-            bodies = body_contact_bodies[slot]
+            contact_idx = staged_contact_idx
+            bodies = body_contact_bodies[row_base + i]
+            i += _NUM_CONTACT_THREADS_PER_BODY
+            if i < num_contacts:
+                staged_contact_idx = body_contact_indices[row_base + i]
             if contact_idx >= contact_count:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
 
             s0 = rigid_contact_shape0[contact_idx]
@@ -5223,22 +5229,28 @@ def create_accumulate_body_body_contacts_per_body():
             b0 = bodies[0]
             b1 = bodies[1]
 
-            slot = _recovery_slot(
-                recovery, contact_generation, s0, s1, b0, b1, body_q, rigid_contact_normal[contact_idx]
-            )
+            contact_normal = rigid_contact_normal[contact_idx]
+            slot = _recovery_slot(recovery, contact_generation, s0, s1, b0, b1, body_q, contact_normal)
             if (b0 != body_id and b1 != body_id) or slot < -1:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
 
             cp0_local = rigid_contact_point0[contact_idx]
             cp1_local = rigid_contact_point1[contact_idx]
-            contact_normal = rigid_contact_normal[contact_idx]
+            cp0_offset_local = rigid_contact_offset0[contact_idx]
+            cp1_offset_local = rigid_contact_offset1[contact_idx]
             margin0 = rigid_contact_margin0[contact_idx]
             margin1 = rigid_contact_margin1[contact_idx]
             normal_solve_weight = contact_normal_rho[contact_idx]
             material_k = _normal_material(contact_material_ke[contact_idx], slot)
             lam_vec = contact_lambda[contact_idx]
             C0_vec = contact_C0[contact_idx]
+            tangent_rho = contact_tangent_rho[contact_idx]
+            contact_kd = contact_material_kd[contact_idx]
+            # One friction record per contact: (sliding, torsional, rolling).
+            friction_mu = contact_material_mu[contact_idx]
+            surface_velocity = wp.vec3(0.0)
+            if rigid_contact_surface_velocity:
+                surface_velocity = rigid_contact_surface_velocity[contact_idx]
 
             X_wa = body_q[b0] if b0 >= 0 else wp.transform_identity()
             X_wb = body_q[b1] if b1 >= 0 else wp.transform_identity()
@@ -5260,7 +5272,6 @@ def create_accumulate_body_body_contacts_per_body():
             friction_c0 = (1.0 - stab_alpha) * (C0_vec - contact_normal * C0_n)
 
             if C_n <= _SMALL_LENGTH_EPS and lam_n <= 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
 
             # Normal law and activity rule of evaluate_rigid_contact_normal_sliding; keep the two in step.
@@ -5269,24 +5280,15 @@ def create_accumulate_body_body_contacts_per_body():
             )
             lam_n_eff = wp.dot(contact_lam_eff, contact_normal)
             if C_eff <= _SMALL_LENGTH_EPS and lam_n_eff <= 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
             f_n = normal_primal_k * C_eff + lam_n_eff
             if normal_primal_k <= 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
             f_n = wp.max(f_n, 0.0)
             if f_n == 0.0:
-                i += _NUM_CONTACT_THREADS_PER_BODY
                 continue
 
-            surface_velocity = wp.vec3(0.0)
-            if rigid_contact_surface_velocity:
-                surface_velocity = rigid_contact_surface_velocity[contact_idx]
-
             is_body_a = body_id == b0
-            # One friction record per contact: (sliding, torsional, rolling).
-            friction_mu = contact_material_mu[contact_idx]
             mu_torsional = friction_mu[1]
             mu_rolling = friction_mu[2]
             force_own, torque_own, h_ll_own, h_al_own, h_aa_own = _evaluate_rigid_contact_for_body(
@@ -5298,15 +5300,15 @@ def create_accumulate_body_body_contacts_per_body():
                 cp0_local,
                 cp1_local,
                 surface_velocity,
-                rigid_contact_offset0[contact_idx],
-                rigid_contact_offset1[contact_idx],
+                cp0_offset_local,
+                cp1_offset_local,
                 contact_normal,
                 normal_primal_k,
                 f_n,
                 lam_n_eff,
                 contact_lam_eff,
-                contact_tangent_rho[contact_idx],
-                contact_material_kd[contact_idx],
+                tangent_rho,
+                contact_kd,
                 friction_mu[0],
                 dt,
                 friction_c0,
@@ -5337,14 +5339,15 @@ def create_accumulate_body_body_contacts_per_body():
                 # ||u-v||_K^2 <= 2 ||u||_K^2 + 2 ||v||_K^2 for PSD K.
                 pair_hessian_scale = 2.0
 
+            contributed = True
             force_acc += force_own
             torque_acc += torque_own
             h_ll_acc += pair_hessian_scale * h_ll_own
             h_al_acc += pair_hessian_scale * h_al_own
             h_aa_acc += pair_hessian_scale * h_aa_own
 
-            i += _NUM_CONTACT_THREADS_PER_BODY
-
+        if not contributed:
+            return
         wp.atomic_add(body_forces, body_id, force_acc)
         wp.atomic_add(body_torques, body_id, torque_acc)
         wp.atomic_add(body_hessian_ll, body_id, h_ll_acc)
