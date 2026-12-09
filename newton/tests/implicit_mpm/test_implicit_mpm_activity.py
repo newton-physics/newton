@@ -708,6 +708,13 @@ def test_cached_streaming_restores_left_sand(test, device):
         y = positions.numpy()[:, 1]
         test.assertFalse(np.any((np.abs(x - 2.0 * tile) < tile) & (np.abs(y) < tile)))
         test.assertIs(pool.solver.particle_streaming, pool)
+        # the sixteen tiles under the pool and the eight it left hold sand
+        tiles = pool.sand_tiles(0)
+        test.assertEqual(tiles.shape, (24, 2))
+        test.assertEqual((int(tiles[:, 0].min()), int(tiles[:, 0].max())), (-2, 3))
+        test.assertEqual((int(tiles[:, 1].min()), int(tiles[:, 1].max())), (-2, 1))
+        # the template's top layer is 0.025 m below the surface, and a particle is 0.025 m in radius
+        test.assertAlmostEqual(pool.untouched_sand_height, 0.0, delta=0.01)
     test.assertFalse((marked & window()).any())
     move(0.0)
     marked = np.isclose(state.mpm.particle_Jp.numpy(), 0.7)

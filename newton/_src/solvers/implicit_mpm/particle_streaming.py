@@ -717,6 +717,34 @@ class CachedParticleStreaming:
         """
         return int(self.cache.revision.numpy()[0])
 
+    @property
+    def untouched_sand_height(self) -> float:
+        """Height [m] of the top of sand that no pool has reached yet, relative to the surface it is placed on.
+
+        It is the top of the settled tile template: negative for a layer below the surface, positive for a layer
+        resting on it. Reads from the device.
+        """
+        cache = self.cache
+        heights = cache.templates.q[: cache.template_count].numpy()[:, 2]
+        layers = max(1, round(self.terrain.particle_depth / (2.0 * self.tile_radius)))
+        top = max(1, round(len(heights) / layers))
+        return float(np.partition(heights, -top)[-top:].mean()) + self.tile_radius
+
+    def sand_tiles(self, world: int) -> np.ndarray:
+        """Return the tiles of a world that hold sand: those under its pools and those with saved sand.
+
+        Tile ``(i, j)`` covers ``[i, i + 1) * tile_size`` along X and ``[j, j + 1) * tile_size`` along Y in world
+        coordinates. The set only changes when :attr:`resting_revision` advances. Reads from the device.
+
+        Args:
+            world: Index of the world.
+
+        Returns:
+            Tile indices, shape ``(count, 2)``.
+        """
+        tiles = set(self.cache.loaded[world]) | set(self.cache.pages[world].keys())
+        return np.array(sorted(tiles), dtype=np.int64).reshape(-1, 2)
+
     def resting_particles(self, world: int) -> tuple[wp.array[wp.vec3], wp.array[float]]:
         """Return the sand of a world that is not being simulated, for example to draw it.
 
