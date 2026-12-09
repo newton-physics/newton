@@ -5832,7 +5832,7 @@ class ModelBuilder:
                 into ``joint_target_kd``; absent values use ``default_joint_cfg.target_kd``.
                 In drive mode, passive damping uses ``default_joint_cfg.damping``
                 for revolute, prismatic, and planar joints.
-                XPBD/VBD do not consume passive joint damping.
+                VBD does not consume passive joint damping.
         """
         from ..utils.import_urdf import parse_urdf  # noqa: PLC0415
 
