@@ -1918,18 +1918,21 @@ def compute_shape_interior_points_kernel(
 
 
 @lru_cache
-def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
+def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool = False):
     """Create the mesh/heightfield-vs-convex midphase kernel.
 
     The wide kernel (``narrow_ratio == 0``) runs a tile block per query while
     there are at most as many queries as blocks. Beyond that, BVH traversal
     latency bounds the midphase, and a kernel with one thread per query
     (``narrow_ratio > 0``, launched with ``narrow_ratio`` times the wide
-    kernel's blocks) runs instead.
+    kernel's blocks) runs instead. That kernel defers queries that overlap
+    many triangles, which one thread would walk serially, to
+    ``deferred_pairs``; the ``deferred`` kernel then runs each of them on a
+    one-warp block.
     """
-    per_thread = narrow_ratio > 0
+    per_thread = narrow_ratio > 0 and not deferred
 
-    kernel_module = f"narrow_phase_mesh_overlaps_{narrow_ratio}"
+    kernel_module = f"narrow_phase_mesh_overlaps_{narrow_ratio}_{int(deferred)}"
     wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
 
     @wp.kernel(enable_backward=False, module=kernel_module)
@@ -1949,6 +1952,9 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
         shape_pairs_mesh: wp.array[wp.vec2i],
         shape_pairs_mesh_count: wp.array[int],
         total_num_threads: int,
+        # Mesh pair indices the per-thread kernel leaves for the deferred kernel
+        deferred_pairs: wp.array[int],
+        deferred_pairs_count: wp.array[int],
         # outputs
         triangle_pairs: wp.array[wp.vec3i],  # (shape_a, shape_b, triangle_idx)
         triangle_pairs_count: wp.array[int],
@@ -1968,7 +1974,10 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
             stride = total_num_threads * wp.block_dim()
 
         num_mesh_pairs = shape_pairs_mesh_count[0]
-        if wp.static(narrow_ratio == 0):
+        if wp.static(deferred):
+            # Only the per-thread kernel defers pairs, and only when it runs.
+            num_mesh_pairs = wp.min(deferred_pairs_count[0], deferred_pairs.shape[0])
+        elif wp.static(narrow_ratio == 0):
             # The wide GPU launch gives each query a block; past one query per
             # block, the per-thread launch takes over all of them.
             if wp.block_dim() > _MIDPHASE_NARROW_TILE_SIZE and num_mesh_pairs > total_num_threads:
@@ -1977,7 +1986,10 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
             return
 
         # Strided loop over mesh pairs
-        for i in range(tid, num_mesh_pairs, stride):
+        for k in range(tid, num_mesh_pairs, stride):
+            i = k
+            if wp.static(deferred):
+                i = deferred_pairs[k]
             pair = shape_pairs_mesh[i]
             shape_a = pair[0]
             shape_b = pair[1]
@@ -2048,7 +2060,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
             contact_threshold = gap_sum + margin_non_mesh + margin_mesh
 
             if wp.static(per_thread):
-                mesh_vs_convex_midphase_thread(
+                if mesh_vs_convex_midphase_thread(
                     mesh_shape,
                     non_mesh_shape,
                     X_mesh_ws,
@@ -2061,7 +2073,10 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                     shape_interior_point[non_mesh_shape],
                     triangle_pairs,
                     triangle_pairs_count,
-                )
+                ):
+                    slot = wp.atomic_add(deferred_pairs_count, 0, 1)
+                    if slot < deferred_pairs.shape[0]:
+                        deferred_pairs[slot] = i
             else:
                 # Call mesh_vs_convex_midphase with the shape_data and pair contact threshold.
                 mesh_vs_convex_midphase(
@@ -3135,7 +3150,7 @@ class NarrowPhase:
             sdf_sdf_idx = n
             n += 1
             mesh_like_idx = n if has_mesh_like else None
-            n += 2 if has_mesh_like else 0  # mesh_like pairs, triangle pairs
+            n += 3 if has_mesh_like else 0  # mesh_like pairs, triangle pairs, deferred midphase pairs
             mesh_only_idx = n if has_meshes else None
             n += 3 if has_meshes else 0  # mesh_plane, mesh_plane_vtx, mesh_mesh
             mesh_weight_idx = n if has_meshes and self.reduce_contacts else None
@@ -3156,6 +3171,7 @@ class NarrowPhase:
             self.shape_pairs_sdf_sdf_count = c[sdf_sdf_idx : sdf_sdf_idx + 1]
             self.shape_pairs_mesh_count = c[mesh_like_idx : mesh_like_idx + 1] if has_mesh_like else None
             self.triangle_pairs_count = c[mesh_like_idx + 1 : mesh_like_idx + 2] if has_mesh_like else None
+            self._midphase_deferred_count = c[mesh_like_idx + 2 : mesh_like_idx + 3] if has_mesh_like else None
             self.shape_pairs_mesh_plane_count = c[mesh_only_idx : mesh_only_idx + 1] if has_meshes else None
             self.mesh_plane_vertex_total_count = c[mesh_only_idx + 1 : mesh_only_idx + 2] if has_meshes else None
             self.mesh_plane_total_weight = (
@@ -3193,6 +3209,12 @@ class NarrowPhase:
             self._convex_events = (wp.Event(device), wp.Event(device)) if overlap_convex else None
             self.shape_pairs_mesh = (
                 wp.zeros(max_candidate_pairs, dtype=wp.vec2i, device=device) if has_mesh_like else None
+            )
+            # Mesh pair indices whose midphase query runs on a warp, not a thread.
+            self._midphase_deferred_pairs = (
+                wp.zeros(max_candidate_pairs if has_meshes else 0, dtype=wp.int32, device=device)
+                if has_mesh_like
+                else None
             )
             self.triangle_pairs = (
                 wp.zeros(max_triangle_pairs, dtype=wp.vec3i, device=device) if has_meshes or has_heightfields else None
@@ -3280,6 +3302,11 @@ class NarrowPhase:
         self._midphase_narrow_kernel = (
             _create_find_mesh_triangle_overlaps_kernel(self._midphase_narrow_ratio)
             if self.tile_size_mesh_convex > _MIDPHASE_NARROW_TILE_SIZE and (has_meshes or has_heightfields)
+            else None
+        )
+        self._midphase_deferred_kernel = (
+            _create_find_mesh_triangle_overlaps_kernel(self._midphase_narrow_ratio, True)
+            if self._midphase_narrow_kernel is not None and has_meshes
             else None
         )
         # Split-convex blocks distribute independent serial pair queries across
@@ -3894,6 +3921,8 @@ class NarrowPhase:
                     self.shape_pairs_mesh,
                     self.shape_pairs_mesh_count,
                     self.num_tile_blocks,
+                    self._midphase_deferred_pairs,
+                    self._midphase_deferred_count,
                 ]
             wp.launch(
                 kernel=midphase_kernel,
@@ -3908,21 +3937,27 @@ class NarrowPhase:
                 record_tape=False,
             )
             if not self._heightfield_packed_pairs and self._midphase_narrow_kernel is not None:
-                # Many queries: one warp each, so more of them hide BVH latency.
+                # Many queries: one thread each hides BVH latency; queries that
+                # overlap many triangles then run on one warp each.
                 narrow_blocks = self.num_tile_blocks * self._midphase_narrow_ratio
-                midphase_inputs[-1] = narrow_blocks
-                wp.launch(
-                    kernel=self._midphase_narrow_kernel,
-                    dim=[narrow_blocks, _MIDPHASE_NARROW_TILE_SIZE],
-                    inputs=midphase_inputs,
-                    outputs=[
-                        self.triangle_pairs,
-                        self.triangle_pairs_count,
-                    ],
-                    device=device,
-                    block_dim=_MIDPHASE_NARROW_TILE_SIZE,
-                    record_tape=False,
-                )
+                midphase_inputs[-3] = narrow_blocks
+                narrow_kernels = [self._midphase_narrow_kernel]
+                if self._midphase_deferred_kernel is not None:
+                    # Queries the per-thread kernel deferred: one warp each.
+                    narrow_kernels.append(self._midphase_deferred_kernel)
+                for narrow_kernel in narrow_kernels:
+                    wp.launch(
+                        kernel=narrow_kernel,
+                        dim=[narrow_blocks, _MIDPHASE_NARROW_TILE_SIZE],
+                        inputs=midphase_inputs,
+                        outputs=[
+                            self.triangle_pairs,
+                            self.triangle_pairs_count,
+                        ],
+                        device=device,
+                        block_dim=_MIDPHASE_NARROW_TILE_SIZE,
+                        record_tape=False,
+                    )
 
             # Launch contact processing for triangle pairs
             if self.reduce_contacts:

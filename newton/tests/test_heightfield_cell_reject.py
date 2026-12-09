@@ -40,6 +40,8 @@ def _create_heightfield_midphase(*, upstream_default):
         shape_pairs_mesh: wp.array[wp.vec2i],
         shape_pairs_mesh_count: wp.array[int],
         total_num_threads: int,
+        deferred_pairs: wp.array[int],
+        deferred_pairs_count: wp.array[int],
         triangle_pairs: wp.array[wp.vec3i],
         triangle_pairs_count: wp.array[int],
     ):

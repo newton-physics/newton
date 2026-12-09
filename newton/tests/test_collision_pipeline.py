@@ -4202,9 +4202,12 @@ def test_mesh_convex_midphase_per_thread_matches_tiled(test, device):
             builder.add_shape_cylinder(body, radius=0.03, half_height=0.04, cfg=cfg)
         else:
             builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+    # A slab over much of the plate overlaps too many triangles for one thread.
+    slab = builder.add_body(xform=wp.transform((0.0, 0.0, 0.03), wp.quat_identity()))
+    builder.add_shape_box(slab, hx=0.8, hy=0.8, hz=0.01, cfg=cfg)
     model = builder.finalize(device=device)
     state = model.state()
-    pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=4096)
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=8192)
     narrow = pipeline.narrow_phase
     contacts = pipeline.contacts()
 
@@ -4219,8 +4222,11 @@ def test_mesh_convex_midphase_per_thread_matches_tiled(test, device):
 
     blocks = 2
     pair_count, per_thread = triangles(blocks)
-    # Past one query per block, the per-thread kernel runs.
+    # Past one query per block, the per-thread kernel runs and defers the slab to a warp.
     test.assertGreater(pair_count, blocks)
+    deferred = int(narrow._midphase_deferred_count.numpy()[0])
+    test.assertGreater(deferred, 0)
+    test.assertLess(deferred, pair_count)
     tiled_pair_count, tiled = triangles(pair_count)
     test.assertEqual(tiled_pair_count, pair_count)
     test.assertGreater(len(per_thread), 0)

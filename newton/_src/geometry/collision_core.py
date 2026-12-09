@@ -961,6 +961,13 @@ def _compute_mesh_vs_hull_query_aabb_tiled(
     return _query_aabb_to_bvh(lower, upper, X_mesh_shape, shape_data[mesh_shape], contact_threshold, hull_center)
 
 
+MIDPHASE_THREAD_TRIANGLE_LIMIT = 32
+"""Overlapped triangles one thread buffers before its midphase query moves to a warp."""
+MIDPHASE_THREAD_VISIT_LIMIT = wp.constant(64)
+"""Triangles one thread visits before its midphase query moves to a warp."""
+_midphase_triangle_buffer = wp.types.vector(length=MIDPHASE_THREAD_TRIANGLE_LIMIT, dtype=wp.int32)
+
+
 @wp.func
 def mesh_vs_convex_midphase_thread(
     mesh_shape: int,
@@ -975,11 +982,18 @@ def mesh_vs_convex_midphase_thread(
     non_mesh_center: wp.vec3,
     triangle_pairs: wp.array[wp.vec3i],
     triangle_pairs_count: wp.array[int],
-):
+) -> bool:
     """Find the triangles of :func:`mesh_vs_convex_midphase` with one thread per pair.
 
     Many queries that each overlap few triangles are bound by BVH traversal
     latency, so independent per-thread queries outpace one tiled query per warp.
+    A query that overlaps many triangles would walk them serially on one thread
+    instead, so the thread buffers what it finds and gives up once the query
+    exceeds :data:`MIDPHASE_THREAD_VISIT_LIMIT` triangles or the buffer fills.
+    The caller then runs the pair with :func:`mesh_vs_convex_midphase`.
+
+    Returns:
+        Whether the pair was deferred without emitting triangles.
     """
     # The serial bounds equal the tiled ones (min and max are order independent).
     aabb_lower, aabb_upper, center_in_bvh = _compute_mesh_vs_convex_query_aabb(
@@ -993,13 +1007,26 @@ def mesh_vs_convex_midphase_thread(
         contact_threshold,
         non_mesh_center,
     )
+    found = _midphase_triangle_buffer()
+    found_count = int(0)
+    visited = int(0)
     query = wp.mesh_query_aabb(mesh_id, aabb_lower, aabb_upper)
     tri_index = wp.int32(0)
     while wp.mesh_query_aabb_next(query, tri_index):
+        visited += 1
+        if visited > MIDPHASE_THREAD_VISIT_LIMIT:
+            return True
         if _mesh_triangle_is_front_facing_local(mesh_id, center_in_bvh, tri_index):
-            out_idx = wp.atomic_add(triangle_pairs_count, 0, 1)
-            if out_idx < triangle_pairs.shape[0]:
-                triangle_pairs[out_idx] = wp.vec3i(mesh_shape, non_mesh_shape, tri_index)
+            if found_count == wp.static(MIDPHASE_THREAD_TRIANGLE_LIMIT):
+                return True
+            found[found_count] = tri_index
+            found_count += 1
+    if found_count > 0:
+        start = wp.atomic_add(triangle_pairs_count, 0, found_count)
+        for k in range(found_count):
+            if start + k < triangle_pairs.shape[0]:
+                triangle_pairs[start + k] = wp.vec3i(mesh_shape, non_mesh_shape, found[k])
+    return False
 
 
 @wp.func
