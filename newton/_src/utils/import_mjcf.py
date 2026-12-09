@@ -2752,20 +2752,23 @@ def parse_mjcf(
             unscaled transform of the enclosing frames relative to the body (``None`` for direct children).
         """
         found = []
-        stack = [(body, None, defaults, childclass)]
-        while stack:
-            node, node_xform, node_defaults, node_class = stack.pop(0)
+
+        def visit(node, node_xform, node_defaults, node_class):
+            # Walk children in document order so joints keep their authored order across frame boundaries.
             for child in node:
                 if child.tag in tags:
                     found.append((child, node_xform, node_defaults))
-            nested = []
-            for frame in node.findall("frame"):
-                frame_class = frame.get("childclass") or node_class
-                frame_defaults = resolve_class_defaults(frame_class, node_defaults) if frame_class else node_defaults
-                local = wp.transform(parse_vec(frame.attrib, "pos", (0.0, 0.0, 0.0)), parse_orientation(frame.attrib))
-                frame_xform = local if node_xform is None else node_xform * local
-                nested.append((frame, frame_xform, frame_defaults, frame_class))
-            stack = nested + stack
+                elif child.tag == "frame":
+                    frame_class = child.get("childclass") or node_class
+                    frame_defaults = (
+                        resolve_class_defaults(frame_class, node_defaults) if frame_class else node_defaults
+                    )
+                    local = wp.transform(
+                        parse_vec(child.attrib, "pos", (0.0, 0.0, 0.0)), parse_orientation(child.attrib)
+                    )
+                    visit(child, local if node_xform is None else node_xform * local, frame_defaults, frame_class)
+
+        visit(body, None, defaults, childclass)
         return found
 
     def parse_body(
