@@ -54,9 +54,9 @@ An actuator is composed of six building blocks, applied in this order:
 .. code-block:: text
 
    Actuator
-   ├── Sensor        (optional: measures the positions and velocities in transmission space, joints or bodies, or in actuator space)
+   ├── Sensor        (optional: measures the joint or body positions and velocities, e.g. behind a backlash joint)
    │   └── SensorEncoder           (encoder behind a passive output joint)
-   ├── Transmission  (maps the joints or body onto one actuator coordinate; only with StateSpace.TRANSMISSION)
+   ├── Transmission  (maps the joints or body onto one actuator coordinate, and the effort back)
    │   ├── TransmissionDirect      (default: one joint, effort applied without scaling)
    │   ├── TransmissionFixed       (constant gear ratio and efficiency per joint)
    │   └── TransmissionSite        (wrench at a site on a body)
@@ -76,20 +76,15 @@ An actuator is composed of six building blocks, applied in this order:
    └── Transmission  (maps the actuator effort back onto the joints or body; the same object as above)
 
 **Sensor**
-   Measures the positions and velocities the actuator reads, in their own
-   space.  With :attr:`StateSpace.TRANSMISSION` (the default) that is the
-   space the effort is written to, joints or bodies, measured before the
-   transmission maps it, e.g. an encoder behind a passive backlash joint, so
-   the transmission turns the measurement into actuator units.  With
-   :attr:`StateSpace.ACTUATOR` it is the actuator state, which the control
-   reads directly.  The control reads the measurement; the clamps and the
-   motor read the simulated actuator velocity.  At most one sensor per
-   actuator.
+   Measures the joint or body positions and velocities before the
+   transmission maps them, e.g. an encoder behind a passive backlash joint, so
+   the transmission turns the measurement into actuator units.  The control
+   reads the measurement; the clamps and the motor read the simulated
+   actuator velocity.  At most one sensor per actuator.
 
 **Transmission**
    Maps the state at the start of each step, after the sensor, and the
-   effort at its end.  With :attr:`StateSpace.ACTUATOR` the state is already
-   in actuator coordinates, so it maps only the effort.  It maps the joints of the actuator
+   effort at its end.  It maps the joints of the actuator
    (:attr:`Actuator.indices`) onto one **actuator coordinate**, e.g. the motor
    angle behind a gearbox or the mean finger position of a gripper, and maps
    the actuator effort onto the joints in :attr:`Actuator.effort_indices`, by
@@ -364,31 +359,26 @@ simulator or test harness:
    actuator.step(sim_state, sim_control, dt=0.01)
 
 
-Actuator state space
---------------------
+Actuator state
+--------------
 
-By default, :class:`Actuator` reads the joint or body state named by
+:attr:`Actuator.indices`, :attr:`Actuator.pos_indices` and
+:attr:`Actuator.effort_indices` always name the joints or bodies the
+transmission connects.  The actuator reads their state from
 ``state_pos_attr`` and ``state_vel_attr``, and the transmission maps it onto
-the actuator position and velocity.  With
-``state_space=StateSpace.ACTUATOR``, the state is already in actuator
-coordinates: ``state_pos_attr`` and ``state_vel_attr`` name arrays with one
-entry per actuator, read through ``actuator_indices``.  The transmission
-then only maps the effort.  Targets and feedforward are per actuator, as with
-any transmission other than :class:`TransmissionDirect`.  A sensor measures
-the actuator state if its :attr:`ActuatorSensorBase.STATE_SPACES` includes
-:attr:`StateSpace.ACTUATOR`.  Implicit mode does not support
-:attr:`StateSpace.ACTUATOR`.
+the actuator position and velocity and uses it to map the effort, e.g. the
+body poses for :class:`TransmissionSite`.
+
+``actuator_pos_attr`` and ``actuator_vel_attr`` name arrays with one entry
+per actuator, read through ``actuator_indices``, that replace the mapped
+actuator position or velocity, e.g. a rotor speed the body state does not
+contain.  Targets and feedforward are then per actuator, as with any
+transmission other than :class:`TransmissionDirect`.  They do not combine
+with a sensor or with implicit mode.
 
 Setting ``state_pos_attr`` or ``state_vel_attr`` to ``None`` reads zero
 actuator positions or velocities, e.g. for an actuator driven by feedforward
 alone.
-
-A transmission that needs extra arrays from ``sim_state``, such as the body
-poses :class:`TransmissionSite` reads, lists their names in
-:attr:`TransmissionBase.custom_state_inputs`.  The actuator reads them in both
-state spaces and passes them to :meth:`TransmissionBase.compute`.  Unlike
-:ref:`custom control inputs <custom-control-inputs>`, they are not registered:
-the arrays must already exist on the state.
 
 
 .. _stateful-actuators:

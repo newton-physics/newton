@@ -51,7 +51,6 @@ construction.
    PowerSupplyBattery
    PowerSupplyDCSource
    SchemaNames
-   StateSpace
    TransmissionBase
    TransmissionDirect
    TransmissionFixed

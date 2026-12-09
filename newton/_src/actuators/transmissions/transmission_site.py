@@ -11,6 +11,7 @@ import warp as wp
 from .base import TransmissionBase
 
 if TYPE_CHECKING:
+    from ...sim.builder import ModelBuilder
     from ...sim.model import Model
 
 
@@ -23,9 +24,9 @@ def _site_world(
 ):
     """Return the site's world rotation and its offset from the body's center of mass."""
     body_pose = body_q[body]
-    site = wp.transform_multiply(body_pose, pose)
-    lever = wp.transform_get_translation(site) - wp.transform_point(body_pose, body_com[body])
-    return wp.transform_get_rotation(site), lever
+    rot = wp.transform_get_rotation(body_pose) * wp.transform_get_rotation(pose)
+    lever = wp.transform_vector(body_pose, wp.transform_get_translation(pose) - body_com[body])
+    return rot, lever
 
 
 @wp.kernel
@@ -107,11 +108,9 @@ class TransmissionSite(TransmissionBase):
     The transmission reads and writes per-body arrays, indexed by the body
     indices the actuator gets as *indices*:
 
-    - *body_q_attr*: body poses, ``wp.array[wp.transform]``, the body
-      frame in the world frame, read from ``sim_state`` as a custom state input.
-    - *state_pos_attr* and *state_vel_attr*: with
-      :attr:`StateSpace.TRANSMISSION <newton.actuators.StateSpace.TRANSMISSION>`,
-      the body poses and the body velocities, ``wp.array[wp.spatial_vector]``,
+    - *state_pos_attr*: body poses, ``wp.array[wp.transform]``, the body
+      frame in the world frame. :meth:`compute` needs them.
+    - *state_vel_attr*: body velocities, ``wp.array[wp.spatial_vector]``,
       ``(linear, angular)`` in the world frame with the linear velocity of
       the center of mass.
     - *control_output_attr*: body wrenches, ``wp.array[wp.spatial_vector]``,
@@ -135,14 +134,13 @@ class TransmissionSite(TransmissionBase):
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
         if "gear" not in args:
             raise ValueError("TransmissionSite requires gear")
-        return {name: args[name] for name in ("pose", "gear", "body_com", "body_q_attr") if name in args}
+        return {name: args[name] for name in ("pose", "gear", "body_com") if name in args}
 
     def __init__(
         self,
         pose: wp.array[wp.transform],
         gear: wp.array[wp.spatial_vector],
         body_com: wp.array[wp.vec3],
-        body_q_attr: str = "body_q",
     ):
         """Initialize a site transmission.
 
@@ -155,7 +153,6 @@ class TransmissionSite(TransmissionBase):
             body_com: Center of mass of every body in its body frame [m],
                 e.g. :attr:`Model.body_com <newton.Model.body_com>`. The
                 transmission keeps the reference, so it sees later changes.
-            body_q_attr: Attribute on ``sim_state`` holding the body poses.
 
         Raises:
             ValueError: *pose* or *gear* is not a 1-D array of the right dtype.
@@ -169,17 +166,85 @@ class TransmissionSite(TransmissionBase):
         """Force and moment per unit actuator effort in the site frame, shape ``(N,)``."""
         self.body_com = body_com
         """Center of mass of every body in its body frame [m]."""
-        self.body_q_attr = body_q_attr
-        """Attribute on ``sim_state`` holding the body poses."""
-        self.custom_state_inputs = (body_q_attr,)
 
     @classmethod
-    def attribute_frequencies(
-        cls,
-    ) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency, Model.AttributeFrequency]:
+    def attribute_frequencies(cls) -> TransmissionBase.Frequencies:
         from ...sim.model import Model  # noqa: PLC0415
 
-        return (Model.AttributeFrequency.BODY,) * 3
+        return cls.Frequencies(*(Model.AttributeFrequency.BODY,) * 3)
+
+    @classmethod
+    def _builder_index_frequencies(cls) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency]:
+        from ...sim.model import Model  # noqa: PLC0415
+
+        return Model.AttributeFrequency.SHAPE, Model.AttributeFrequency.SHAPE
+
+    @classmethod
+    def _resolve_builder_target(
+        cls, builder: ModelBuilder, index: Any, pos_index: Any, args: dict[str, Any]
+    ) -> tuple[Any, Any, dict[str, Any]]:
+        from ...geometry import ShapeFlags  # noqa: PLC0415
+
+        name = cls.__name__
+        if index is not None or pos_index is not None:
+            raise ValueError(f"add_actuator: {name} takes its body from 'site'; omit index and pos_index")
+        args = dict(args)
+        site = args.pop("site", None)
+        if site is None:
+            raise ValueError(f"add_actuator: {name} requires 'site', a site index or label")
+        if isinstance(site, str):
+            world = builder.current_world
+            matches = [
+                i
+                for i, label in enumerate(builder.shape_label)
+                if label == site and builder.shape_world[i] in (-1, world)
+            ]
+            if len(matches) != 1:
+                problem = "unknown" if not matches else f"ambiguous ({len(matches)} shapes with this)"
+                raise ValueError(f"add_actuator: {name} 'site' references {problem} label '{site}'")
+            site = matches[0]
+        if not 0 <= site < builder.shape_count or not builder.shape_flags[site] & ShapeFlags.SITE:
+            raise ValueError(f"add_actuator: {name} 'site' {site} is not a site")
+        if builder.shape_body[site] < 0:
+            raise ValueError(f"add_actuator: site {site} is not attached to a body")
+        return site, None, args
+
+    @classmethod
+    def _resolve_builder_args(
+        cls, args: dict[str, Any], joint_count: int
+    ) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+        resolved = cls.resolve_arguments(args)
+        unrecognized = set(args) - (set(resolved) - {"pose", "body_com"})
+        if unrecognized:
+            raise ValueError(
+                f"add_actuator: {cls.__name__} got unknown parameter(s): {', '.join(sorted(unrecognized))}"
+            )
+        gear = tuple(float(v) for v in np.asarray(resolved.pop("gear"), dtype=np.float64).reshape(-1))
+        if len(gear) != 6:
+            raise ValueError(f"add_actuator: {cls.__name__} 'gear' has {len(gear)} values, expected 6")
+        shared = {name: value for name, value in resolved.items() if name not in ("pose", "body_com")}
+        return shared, {"gear": [gear]}
+
+    @classmethod
+    def _from_builder(
+        cls, builder: ModelBuilder, model: Model, entry: Any, device: wp.Device, requires_grad: bool
+    ) -> tuple[TransmissionBase, list[Any], list[Any], dict[str, Any]]:
+        bodies = [builder.shape_body[site] for site in entry.indices]
+        for actuator, body in zip(entry.actuator_indices, bodies, strict=False):
+            if body < 0:
+                raise ValueError(f"Actuator {actuator}: its site is not attached to a body")
+        transmission = cls(
+            pose=wp.array([builder.shape_transform[site] for site in entry.indices], dtype=wp.transform, device=device),
+            gear=wp.array(
+                [args["gear"][0] for args in entry.transmission_args],
+                dtype=wp.spatial_vector,
+                device=device,
+                requires_grad=requires_grad,
+            ),
+            body_com=model.body_com,
+            **entry.transmission_shared_kwargs,
+        )
+        return transmission, bodies, bodies, cls._builder_state_attrs()
 
     def finalize(self, device: wp.Device, num_actuators: int, num_joints: int, requires_grad: bool = False) -> None:
         if num_joints != 1:
@@ -204,16 +269,14 @@ class TransmissionSite(TransmissionBase):
         output: wp.array[wp.spatial_vector],
         computed_output: wp.array[wp.spatial_vector] | None,
         device: wp.Device | None = None,
-        custom_state_inputs: dict[str, Any] | None = None,
     ) -> None:
-        body_q = (custom_state_inputs or {}).get(self.body_q_attr)
-        if body_q is None:
-            raise ValueError(f"TransmissionSite reads the body poses; pass them in sim_state as {self.body_q_attr!r}")
+        if positions is None:
+            raise ValueError("TransmissionSite reads the body poses; set state_pos_attr")
         wp.launch(
             kernel=_transmission_site_kernel,
             dim=forces.shape[0],
             inputs=[
-                body_q,
+                positions,
                 self.body_com,
                 forces,
                 computed_forces,
@@ -227,6 +290,8 @@ class TransmissionSite(TransmissionBase):
         )
 
     def _launch_state(self, positions, velocities, pos_indices, dof_indices, out_positions, out_velocities, device):
+        if positions is None and velocities is not None:
+            raise ValueError("TransmissionSite maps the body velocities through the body poses; pass both")
         wp.launch(
             kernel=_transmission_site_state_kernel,
             dim=out_velocities.shape[0],
@@ -243,8 +308,6 @@ class TransmissionSite(TransmissionBase):
         dof_indices: wp.array2d[wp.uint32],
         device: wp.Device | None = None,
     ) -> tuple[wp.array[float], wp.array[wp.uint32], wp.array[float], wp.array[wp.uint32]]:
-        if positions is None and velocities is not None:
-            raise ValueError("TransmissionSite maps the body velocities through the body poses; pass both")
         out_positions, out_velocities = self._positions, self._velocities
         if self._positions.requires_grad:
             out_positions, out_velocities = wp.empty_like(out_positions), wp.empty_like(out_velocities)
