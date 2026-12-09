@@ -124,7 +124,7 @@ if TYPE_CHECKING:
 
     from ..actuators.clamping.base import ClampingBase
     from ..actuators.command_interfaces.base import CommandInterfaceBase
-    from ..actuators.drives.base import DriveBase
+    from ..actuators.controls.base import ActuatorControlBase
     from ..actuators.motor_dc import MotorDC
     from ..actuators.power_supplies.base import PowerSupplyBase
     from ..actuators.sensors.base import ActuatorSensorBase
@@ -242,6 +242,9 @@ def _broadcast_triangle_opacities(value: Any, triangle_count: int) -> np.ndarray
 _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
     "ModelBuilder.add_actuator(delay_steps=...) is deprecated in Newton 1.9; "
     "use command_interface=(CommandInterfaceDelay, {'delay_steps': ...}) instead."
+)
+_ACTUATOR_DRIVE_CLASS_DEPRECATION_MSG = (
+    "ModelBuilder.add_actuator(drive_class=...) is deprecated in Newton 1.9; use control_class=... instead."
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
@@ -1088,14 +1091,14 @@ class ModelBuilder:
         Each element in ``indices`` and ``pos_indices`` is
         the DOF index of the actuator's joint, or a tuple holding one DOF index
         per driven joint when the actuator drives several.  The entry key is
-        ``(drive_class, command_interface_key, clamping_key, drive_shared_key, motor_key,
+        ``(control_class, command_interface_key, clamping_key, control_shared_key, motor_key,
         sensor_key, transmission_key, joint_count)``
         where shared params (e.g. ``model_path``, lookup tables) must
         be identical across all actuators in a group.  Per-actuator params
         such as delay step values may differ within a group.
         """
 
-        drive_class: type  # DriveBase subclass (e.g. DrivePD)
+        drive_class: type  # ActuatorControlBase subclass (e.g. ActuatorControlPD)
         clamping_classes: tuple  # Tuple of Clamping subclass types (in order)
         clamping_shared_kwargs: tuple  # Tuple of dicts: shared kwargs per clamping class
         drive_shared_kwargs: dict  # Shared drive kwargs (e.g. model_path)
@@ -3001,7 +3004,7 @@ class ModelBuilder:
         """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
         self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
-        """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
+        """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by control class and shared params."""
         self._power_supply_entries: dict[type, ModelBuilder._PowerSupplyEntry] = {}
         """Power supply entry groups accumulated from :meth:`add_power_supply`, keyed by power supply class."""
 
@@ -3858,7 +3861,7 @@ class ModelBuilder:
 
     def add_actuator(
         self,
-        drive_class: type[DriveBase] | None = None,
+        control_class: type[ActuatorControlBase] | None = None,
         index: int | Sequence[int] | None = None,
         clamping: list[tuple[type[ClampingBase], dict[str, Any]]] | None = None,
         delay_steps: int | None = None,
@@ -3868,12 +3871,13 @@ class ModelBuilder:
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
         sensor: tuple[type[ActuatorSensorBase], dict[str, Any]] | None = None,
         transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
+        drive_class: type[ActuatorControlBase] | None = None,
         **kwargs: Any,
     ) -> int:
         """Add an external actuator.
 
         External actuators apply forces computed outside the physics engine.
-        Multiple calls with the same *drive_class*, *clamping*, *command_interface*,
+        Multiple calls with the same *control_class*, *clamping*, *command_interface*,
         *motor*, *sensor* and *transmission* types, the same number of driven
         joints, and identical shared parameters are
         accumulated into one
@@ -3882,7 +3886,7 @@ class ModelBuilder:
         such as delay step values, may differ within the same group.
 
         Args:
-            drive_class: Drive class (e.g. :class:`~newton.actuators.DrivePD`).
+            control_class: Control class (e.g. :class:`~newton.actuators.ActuatorControlPD`).
             index: DOF index of the driven joint into ``joint_qd``-shaped
                 arrays (velocities; also velocity targets and feedforward with
                 the default transmission, and forces), or a sequence with one DOF per driven joint. With more
@@ -3890,8 +3894,8 @@ class ModelBuilder:
                 :class:`~newton.actuators.TransmissionDirect` must map them
                 onto one actuator coordinate.
             clamping: Optional list of ``(ClampingClass, kwargs)`` tuples applied
-                post-drive. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
-                Clamps must accept the drive output space. DUTY clamps run
+                post-control. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
+                Clamps must accept the control output space. DUTY clamps run
                 before the motor; EFFORT clamps require an actuator without a motor.
             delay_steps: Deprecated in Newton 1.9; use
                 ``command_interface=(CommandInterfaceDelay, {"delay_steps": ...})`` instead.
@@ -3902,7 +3906,7 @@ class ModelBuilder:
                 where ``joint_q`` and ``joint_qd`` have different layouts. Takes
                 one index per driven joint, like *index*.
             command_interface: Optional ``(CommandInterfaceClass, kwargs)`` tuple that
-                transforms the targets and feedforward before the drive.
+                transforms the targets and feedforward before the control.
                 E.g. ``(CommandInterfaceDelay, {"delay_steps": 3})``.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
                 clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
@@ -3923,9 +3927,10 @@ class ModelBuilder:
                 feedforward are per actuator, in
                 ``Control.actuator_target_pos``, ``actuator_target_vel`` and
                 ``actuator_feedforward``, which :meth:`finalize` registers;
-                drive gains, targets and clamp limits are then in actuator
+                control gains, targets and clamp limits are then in actuator
                 units.
-            **kwargs: Per-actuator drive parameters (e.g. ``kp``, ``kd``).
+            drive_class: Deprecated in Newton 1.9; use *control_class* instead.
+            **kwargs: Per-actuator control parameters (e.g. ``kp``, ``kd``).
 
         Returns:
             The index of the actuator in per-actuator arrays, e.g. for
@@ -3941,11 +3946,16 @@ class ModelBuilder:
                 value per driven joint; a joint parameter of the sensor
                 does not name a single-DOF joint of the current
                 world or a global joint, of the type of the first joint of
-                *index*; or the drive and clamps do not match the modeling
+                *index*; or the control and clamps do not match the modeling
                 path: DUTY with a motor, EFFORT without one.
         """
-        if drive_class is None:
-            raise TypeError("add_actuator() requires 'drive_class'")
+        if drive_class is not None:
+            if control_class is not None:
+                raise TypeError("add_actuator: specify only one of 'control_class' and deprecated 'drive_class'")
+            warnings.warn(_ACTUATOR_DRIVE_CLASS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            control_class = drive_class
+        if control_class is None:
+            raise TypeError("add_actuator() requires 'control_class'")
 
         if index is None:
             raise TypeError("add_actuator() missing required argument: 'index'")
@@ -4020,19 +4030,24 @@ class ModelBuilder:
             warnings.warn(_ACTUATOR_DELAY_STEPS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
             command_interface = (CommandInterfaceDelay, {"delay_steps": delay_steps})
 
-        # --- Resolve drive kwargs and separate shared from per-DOF ---
-        resolved_drive = drive_class.resolve_arguments(kwargs)
-        unrecognized = set(kwargs) - set(resolved_drive)
+        # --- Resolve control kwargs and separate shared from per-DOF ---
+        resolved_control = control_class.resolve_arguments(kwargs)
+        unrecognized = set(kwargs) - set(resolved_control)
+        from ..actuators.controls.control_pd import ActuatorControlPD  # noqa: PLC0415
+        from ..actuators.controls.control_pid import ActuatorControlPID  # noqa: PLC0415
+
+        if issubclass(control_class, (ActuatorControlPD, ActuatorControlPID)):
+            unrecognized.discard("const_effort")
         if unrecognized:
             warnings.warn(
-                f"add_actuator: {drive_class.__name__} ignoring "
+                f"add_actuator: {control_class.__name__} ignoring "
                 f"unrecognized parameter(s): {', '.join(sorted(unrecognized))}",
                 NewtonWarning,
                 stacklevel=2,
             )
-        drive_shared_names = getattr(drive_class, "SHARED_PARAMS", set())
-        drive_shared = {k: resolved_drive[k] for k in drive_shared_names if k in resolved_drive}
-        drive_array_params = {k: v for k, v in resolved_drive.items() if k not in drive_shared_names}
+        control_shared_names = getattr(control_class, "SHARED_PARAMS", set())
+        control_shared = {k: resolved_control[k] for k in control_shared_names if k in resolved_control}
+        control_array_params = {k: v for k, v in resolved_control.items() if k not in control_shared_names}
 
         # --- Resolve per-clamping kwargs and separate shared from per-DOF ---
         clamping_classes = tuple(cc for cc, _ in clamping)
@@ -4120,14 +4135,14 @@ class ModelBuilder:
         from ..actuators.space import _validate_spaces  # noqa: PLC0415
 
         _validate_spaces(
-            resolved_drive.get("output_space", drive_class.output_space),
+            resolved_control.get("output_space", control_class.output_space),
             (cc.input_space for cc in clamping_classes),
             motor is not None,
         )
 
         # --- Build entry key: identifies a group of compatible actuators ---
-        # Groups differ when drive class, command interface type/shared-params,
-        # clamping types/shared-params, drive shared params, motor
+        # Groups differ when control class, command interface type/shared-params,
+        # clamping types/shared-params, control shared params, motor
         # type/shared-params, sensor type/shared-params, transmission
         # type/shared-params or the number of driven joints differ.
         def _make_hashable(v: Any) -> Any:
@@ -4135,7 +4150,7 @@ class ModelBuilder:
                 return tuple(v)
             return v
 
-        drive_shared_key = tuple(sorted((k, _make_hashable(v)) for k, v in drive_shared.items()))
+        control_shared_key = tuple(sorted((k, _make_hashable(v)) for k, v in control_shared.items()))
         clamping_key = tuple(
             (cc, tuple(sorted((k, _make_hashable(v)) for k, v in shared.items())))
             for cc, shared in zip(clamping_classes, clamping_shared_list, strict=True)
@@ -4151,10 +4166,10 @@ class ModelBuilder:
             tuple(sorted((k, _make_hashable(v)) for k, v in transmission_shared.items())),
         )
         entry_key = (
-            drive_class,
+            control_class,
             command_interface_key,
             clamping_key,
-            drive_shared_key,
+            control_shared_key,
             motor_key,
             sensor_key,
             transmission_key,
@@ -4164,10 +4179,10 @@ class ModelBuilder:
         entry = self._actuator_entries.setdefault(
             entry_key,
             ModelBuilder._ActuatorEntry(
-                drive_class=drive_class,
+                drive_class=control_class,
                 clamping_classes=clamping_classes,
                 clamping_shared_kwargs=clamping_shared_kwargs,
-                drive_shared_kwargs=drive_shared,
+                drive_shared_kwargs=control_shared,
                 indices=[],
                 pos_indices=[],
                 drive_args=[],
@@ -4188,7 +4203,7 @@ class ModelBuilder:
         self.actuator_count += 1
         entry.indices.append(_entry_index(input_dofs))
         entry.pos_indices.append(_entry_index(input_pos))
-        entry.drive_args.append(drive_array_params)
+        entry.drive_args.append(control_array_params)
         entry.clamping_args.append(clamping_array_params_list)
         if command_interface_class is not None:
             entry.command_interface_args.append(command_interface_array_params)
@@ -18053,9 +18068,11 @@ class ModelBuilder:
                 if entry.pos_indices != entry.indices:
                     pos_indices_arg = self._build_joint_index_array(entry.pos_indices, device)
 
-                # Build drive from stacked per-DOF arrays + shared kwargs
-                drive_arrays = self._stack_args_to_arrays(entry.drive_args, device=device, requires_grad=requires_grad)
-                drive = entry.drive_class(**drive_arrays, **entry.drive_shared_kwargs)
+                # Build control from stacked per-DOF arrays + shared kwargs
+                control_arrays = self._stack_args_to_arrays(
+                    entry.drive_args, device=device, requires_grad=requires_grad
+                )
+                control = entry.drive_class(**control_arrays, **entry.drive_shared_kwargs)
 
                 # Build the command interface from per-DOF arrays + shared kwargs
                 command_interface_obj = None
@@ -18143,7 +18160,7 @@ class ModelBuilder:
                 has_rows = len(entry.actuator_indices) == len(entry.indices)
                 actuator = Actuator(
                     indices=indices,
-                    drive=drive,
+                    control=control,
                     clamping=clamping_objs if clamping_objs else None,
                     pos_indices=pos_indices_arg,
                     requires_grad=requires_grad,
