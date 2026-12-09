@@ -12,7 +12,7 @@ import warp as wp
 
 import newton
 from newton._src.solvers.vbd.particle_vbd_kernels import (
-    accumulate_self_contact_force_and_hessian,
+    make_accumulate_self_contact_force_and_hessian,
     same_color_contact_hessian_scales,
 )
 from newton.tests.unittest_utils import NewtonTestCase, add_function_test, get_test_devices
@@ -195,9 +195,10 @@ def _first_self_contact_response(solver, state_in, state_out, dt):
     """
     responses = []
     launch = wp.launch
+    kernel = make_accumulate_self_contact_force_and_hessian(solver.particle_self_contact_hessian_scaling)
 
     def record(*args, **kwargs):
-        if kwargs.get("kernel") is not accumulate_self_contact_force_and_hessian or responses:
+        if kwargs.get("kernel") is not kernel or responses:
             return launch(*args, **kwargs)
         before = [output.numpy().copy() for output in kwargs["outputs"]]
         result = launch(*args, **kwargs)

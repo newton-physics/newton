@@ -56,7 +56,6 @@ from .particle_vbd_kernels import (
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
     # Topological filtering helper functions
     accumulate_body_particle_attachment_force_and_hessian,
-    accumulate_self_contact_force_and_hessian,
     accumulate_spring_force_and_hessian,
     # Planar DAT (Divide and Truncate) kernels
     apply_planar_truncation_parallel_by_collision,
@@ -65,6 +64,7 @@ from .particle_vbd_kernels import (
     # Solver kernels (particle VBD)
     forward_step,
     gather_particle_body_contact_force_and_hessian,
+    make_accumulate_self_contact_force_and_hessian,
     make_solve_elasticity_tile,
     reset_particle_state,
     scatter_particle_body_contact_force_and_hessian,
@@ -1036,6 +1036,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.iterations = iterations
         self.friction_epsilon = friction_epsilon
         self.particle_self_contact_hessian_scaling = bool(particle_self_contact_hessian_scaling)
+        if particle_enable_self_contact:
+            # Register the kernel variant before the first launch or graph capture loads the module.
+            make_accumulate_self_contact_force_and_hessian(self.particle_self_contact_hessian_scaling)
         self.rigid_soft_contact_use_log_barrier = bool(rigid_soft_contact_use_log_barrier)
 
         self.tendon_max_sweeps = tendon_max_sweeps
@@ -4333,7 +4336,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
             if self.particle_enable_self_contact:
                 wp.launch(
-                    kernel=accumulate_self_contact_force_and_hessian,
+                    kernel=make_accumulate_self_contact_force_and_hessian(self.particle_self_contact_hessian_scaling),
                     dim=self.particle_self_contact_evaluation_kernel_launch_size,
                     inputs=[
                         dt,
@@ -4351,7 +4354,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.soft_contact_mu,
                         self.friction_epsilon,
                         self._self_contact_edge_edge_parallel_epsilon,
-                        self.particle_self_contact_hessian_scaling,
                         self.model.particle_flags,
                         self.model.particle_mass,
                     ],

@@ -1603,7 +1603,6 @@ def test_edge_topology_reciprocity(test, device):
                         1.5,
                         0.001,
                         1.0e-5,
-                        False,
                         model.particle_flags,
                         model.particle_mass,
                     ],
