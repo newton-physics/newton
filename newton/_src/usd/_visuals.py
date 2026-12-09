@@ -17,7 +17,7 @@ import warp as wp
 from ..core.types import Axis
 from ..geometry import Mesh
 from . import utils as usd
-from ._mesh_loading import _UdimTexture
+from ._mesh_loading import _UNMATERIALED_VISUAL_COLOR, _UdimTexture
 
 if TYPE_CHECKING:
     from pxr import Usd
@@ -59,6 +59,19 @@ def _freeze(value: Any) -> Any:
 def _material_key(material_props: dict[str, Any]) -> tuple:
     """Return a hashable key identifying a resolved material."""
     return _freeze(material_props)
+
+
+def _set_udim_display_color(meshes: list[Mesh], textured: set[int]) -> None:
+    """Give UDIM meshes the importer's display color once the atlas pass has decided their texture.
+
+    A textured mesh gets white so the texture is not tinted. Another keeps its material color, or
+    the unmaterialed grey if it has none.
+    """
+    for mesh in meshes:
+        if id(mesh) in textured:
+            mesh.color = (1.0, 1.0, 1.0)
+        elif mesh.color is None:
+            mesh.color = _UNMATERIALED_VISUAL_COLOR
 
 
 class _UsdVisuals:
@@ -138,7 +151,7 @@ class _UsdVisuals:
         if udim is not None:
             if self._udim_resolved:
                 # Registered after the shared atlases were built: give this mesh its own.
-                udim.apply_to([mesh])
+                _set_udim_display_color([mesh], udim.apply_to([mesh]))
             else:
                 self._udim_meshes.setdefault(udim, []).append(mesh)
 
@@ -153,7 +166,7 @@ class _UsdVisuals:
         """
         meshes = {id(mesh) for group in self._udim_meshes.values() for mesh in group}
         for texture, group in self._udim_meshes.items():
-            texture.apply_to(group)
+            _set_udim_display_color(group, texture.apply_to(group))
         self._udim_meshes.clear()
         self._udim_resolved = True
         if meshes:

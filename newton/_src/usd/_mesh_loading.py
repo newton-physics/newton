@@ -35,8 +35,10 @@ except ImportError:
 # would render an unmaterialed scene in colours the asset never authored. Display-encoded to
 # match the colours that are resolved from a material.
 _UNMATERIALED_VISUAL_COLOR = color_linear_to_srgb((0.18, 0.18, 0.18))
-# Slack for UVs authored on a tile border or with small exporter overshoot, such as -1e-5.
+# Slack for UVs that overshoot the outer tile bounds slightly, such as u = -1e-5 from an exporter.
 _UDIM_UV_TOLERANCE = 1.0e-4
+# Roundoff slack when choosing tiles, so UVs inside a tile near its edge never select a neighbor.
+_UDIM_TILE_EPSILON = 1.0e-6
 
 
 class _UdimTexture(NamedTuple):
@@ -45,26 +47,32 @@ class _UdimTexture(NamedTuple):
     path: str
     color_space: ColorSpace
 
-    def apply_to(self, meshes: Sequence[Mesh]) -> None:
+    def apply_to(self, meshes: Sequence[Mesh], sample_uvs: Sequence[np.ndarray | None] | None = None) -> set[int]:
         """Pack the tiles sampled by these meshes once and compose each mesh's existing UV transform.
 
-        A mesh that receives the atlas gets white so the texture is not tinted. A mesh the atlas
-        cannot cover keeps its material color, or the unmaterialed grey if it has none.
+        Args:
+            meshes: Meshes whose material uses this texture.
+            sample_uvs: Per-mesh UVs that choose the tiles for a mesh carrying no UVs, for example
+                because the caller did not request them, or ``None``.
+
+        Returns:
+            The ``id`` of each mesh that received the atlas. The others keep no texture.
         """
-        tol = _UDIM_UV_TOLERANCE
+        tol, eps = _UDIM_UV_TOLERANCE, _UDIM_TILE_EPSILON
         spans = []
-        for mesh in meshes:
-            if mesh.uvs is None or len(mesh.uvs) == 0:
+        for index, mesh in enumerate(meshes):
+            uvs = mesh.uvs if mesh.uvs is not None or sample_uvs is None else sample_uvs[index]
+            if uvs is None or len(uvs) == 0:
                 continue
             matrix = np.asarray(mesh.texture_transform)
-            uv = mesh.uvs @ matrix[:, :2].T + matrix[:, 2]
+            uv = np.asarray(uvs, dtype=np.float64).reshape(-1, 2) @ matrix[:, :2].T + matrix[:, 2]
             lower, upper = uv.min(axis=0), uv.max(axis=0)
             if not (np.all(lower >= -tol) and upper[0] <= 10 + tol and upper[1] <= 1 + tol):
                 logger.warning("Skipping UDIM texture %s: mesh UVs extend outside tiles 1001-1010.", self.path)
                 continue
             # A right edge exactly on an integer still belongs to the tile on its left.
-            left = min(9, math.floor(lower[0] + tol))
-            right = max(left, math.ceil(upper[0] - tol) - 1)
+            left = min(9, max(0, math.floor(lower[0] + eps)))
+            right = max(left, min(9, math.ceil(upper[0] - eps) - 1))
             spans.append((mesh, range(left, right + 1)))
 
         textured = set()
@@ -79,11 +87,8 @@ class _UdimTexture(NamedTuple):
                         matrix[0] /= count
                         mesh.texture_transform = matrix
                         mesh.texture = image
-                        mesh.color = (1.0, 1.0, 1.0)
                         textured.add(id(mesh))
-        for mesh in meshes:
-            if id(mesh) not in textured and mesh.color is None:
-                mesh.color = _UNMATERIALED_VISUAL_COLOR
+        return textured
 
     def _build_atlas(self, columns: list[int]) -> tuple[np.ndarray, int, int, set[int]] | None:
         """Load the given tile columns into one read-only horizontal image.
@@ -889,7 +894,13 @@ def get_mesh(
         else material_props["texture_transform"],
     )
     if isinstance(texture, _UdimTexture):
-        texture.apply_to([mesh_out])
+        sample_uvs = None
+        if uvs is None and not load_uvs:
+            # The tiles depend on the material's UVs even when the caller does not request them.
+            uv_primvar = _find_uv_primvar(prim)
+            values = uv_primvar.ComputeFlattened() if uv_primvar else None
+            sample_uvs = [None if values is None else np.asarray(values)]
+        texture.apply_to([mesh_out], sample_uvs)
     if compute_inertia and visual_topology:
         from ..geometry.inertia import compute_inertia_mesh  # noqa: PLC0415
 
