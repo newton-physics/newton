@@ -1361,7 +1361,7 @@ def make_convert_contacts_newton_to_kamino(
     return _convert_contacts_newton_to_kamino
 
 
-# In its own module, without Warp's deterministic mode: the integer scan and sum are already exact.
+# Without Warp's deterministic mode: the integer scan and sum are already exact.
 @wp.kernel(
     enable_backward=False,
     module="unique",
@@ -1817,16 +1817,11 @@ def convert_contacts_newton_to_kamino(
         reach_scale: The safety factor on the approach velocity of the contact points.
         reach_speed: The approach velocity margin [m/s].
         deterministic:
-            If ``True``, output slots do not depend on the order in which GPU threads
-            reach the contact counters, so identically ordered ``contacts_in`` give identically ordered
-            ``contacts_out``. One block of threads per world ranks that world's contacts with a prefix
-            sum. Model slots are grouped by world, and a full world or model keeps its first contacts.
-            Expects ``contacts_in`` sorted by ``(shape0, shape1)``, as a :class:`~newton.CollisionPipeline` with
-            ``deterministic=wp.DeterministicMode.RUN_TO_RUN`` delivers it; world slots then follow the source index. Other input orders stay correct and
-            repeatable but can be slow. Passes over the source contacts twice, and scratch grows with
-            ``world_count * (colliding global shape count + 1)``. The first call reads ``model.shape_world`` back from
-            the device; call :func:`prepare_deterministic_contact_slots` beforehand if that first call runs
-            inside CUDA graph capture. Defaults to ``False``.
+            If ``True``, identically ordered ``contacts_in`` give identically ordered ``contacts_out``,
+            grouped by world. A full world or model keeps its first contacts. Inputs sorted by
+            ``(shape0, shape1)`` keep their order within each world. Call
+            :func:`prepare_deterministic_contact_slots` first if the first call runs inside CUDA graph
+            capture. Defaults to ``False``.
     """
     # Skip conversion if there are no contacts to convert or no capacity to store them.
     if contacts_out.model_max_contacts_host == 0 or contacts_in.rigid_contact_max == 0:

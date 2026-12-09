@@ -426,20 +426,10 @@ class SolverKamino(SolverBase, CouplingInterface):
 
         deterministic: wp.DeterministicMode | None = field(default=None, kw_only=True)
         """
-        Makes repeated runs on one device give bitwise identical results, provided the contacts passed
-        to :meth:`SolverKamino.step` arrive in the same order each run, e.g. from
-        ``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)``.\n
-        Supported only with ``dynamics_solver="padmm"``, ``sparse_dynamics=False`` and
-        ``use_collision_detector=False``, and not with the ``"CRF"`` linear solver or the
-        ``rcm_max_bfs_iters`` linear solver option.\n
-        Pass ``wp.DeterministicMode.RUN_TO_RUN`` to enable determinism or
-        ``wp.DeterministicMode.NOT_GUARANTEED`` to disable it. ``None`` (default)
-        inherits ``wp.config.deterministic`` when the solver is constructed. Unsupported
-        configurations raise :class:`ValueError` for an explicit request, or warn
-        and run ``NOT_GUARANTEED`` for an inherited request. Explicit ``GPU_TO_GPU`` raises
-        :class:`ValueError`; an inherited request warns and selects ``RUN_TO_RUN`` before
-        checking configuration support. Resets through the forward-kinematics solver are
-        outside the guarantee. See :ref:`kamino-determinism`.
+        ``RUN_TO_RUN`` makes repeated runs on one device bitwise identical, given contacts in the same
+        order each run. ``NOT_GUARANTEED`` disables it. ``None`` (default) inherits
+        ``wp.config.deterministic``. Supported only with PADMM and dense dynamics; see
+        :ref:`kamino-determinism`.
         """
 
         @staticmethod
@@ -647,7 +637,7 @@ class SolverKamino(SolverBase, CouplingInterface):
                     "Must be in the range [0.0, 1.0]."
                 )
 
-            # The solver repeats this check on its final settings; an explicit request fails early here.
+            # Only an explicit request fails here; the solver resolves an inherited one.
             if (
                 self.deterministic is not None
                 and self._requested_deterministic_mode() != wp.DeterministicMode.NOT_GUARANTEED
@@ -1017,15 +1007,12 @@ class SolverKamino(SolverBase, CouplingInterface):
             # Validate the user-provided config. Protects against modifying the config after initialization.
             config.validate()
         config, legacy_spatial_friction = self._resolve_spatial_friction(model, config)
+        self._config = config
         if config.use_collision_detector and collision_pipeline is not None:
             raise ValueError("SolverKamino cannot own a collision pipeline when use_collision_detector=True.")
         self._deterministic = self._supported_deterministic_mode(
             config, config._requested_deterministic_mode(), config.deterministic is None
         )
-        # A copy, so that the caller's config keeps its requested mode.
-        self._config = replace(config)
-        config = self._config
-        config.deterministic = self._deterministic
         self._configure_determinism()
         if config.use_collision_detector and model._has_body_variants:
             raise NotImplementedError(
@@ -1156,9 +1143,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         )
 
         if self._deterministic == wp.DeterministicMode.RUN_TO_RUN and self._contacts_kamino is not None:
-            # Reads the model back from the device, which a first step inside CUDA graph capture cannot do.
             from ._src.geometry.contacts import prepare_deterministic_contact_slots  # noqa: PLC0415
 
+            # Copies shape_flags and shape_world to the CPU, which a first step inside graph capture cannot do.
             prepare_deterministic_contact_slots(model, self._contacts_kamino, rigid_contact_max)
 
         # Initialize the internal Kamino control wrapper

@@ -661,17 +661,10 @@ def _atomic_update_metric_max(
     argmax_key: Any,
     select_argmax: wp.bool,
 ):
-    """Atomically updates a per-world metric maximum or its argmax key, one per launch.
+    """Track world ``wid``'s maximum and its argmax without depending on thread order.
 
-    Generic over ``wp.int32`` and ``wp.int64`` argmax keys: ``metric_argmax`` and
-    ``argmax_key`` must use the same concrete type at each call site.
-
-    A kernel is launched twice on the same inputs. The first launch (``select_argmax=False``)
-    stores the finite maximum, or marks ``metric[wid]`` as NaN and sets ``metric_argmax[wid]``
-    to ``-1`` if ``value`` is NaN. The second launch (``select_argmax=True``) reads the final
-    maximum and stores the largest ``argmax_key`` among the values equal to it, so the key
-    does not depend on thread order. Expects ``metric_argmax[wid]`` to be ``-1`` before the
-    first launch.
+    Call with ``select_argmax=False`` for every value first, then with ``True``: the second pass
+    keeps the largest ``argmax_key`` whose value equals the maximum. ``metric_argmax`` starts at ``-1``.
     """
     if select_argmax:
         # A NaN maximum equals no value, which leaves the key at -1.
