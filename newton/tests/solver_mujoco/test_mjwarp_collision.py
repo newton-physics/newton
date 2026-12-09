@@ -9,6 +9,7 @@ The fixture file identifies the source test for each imported MJCF scene.
 
 import unittest
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +20,23 @@ from newton.solvers import SolverMuJoCo
 from newton.tests.unittest_utils import MUJOCO_MODULES, requires
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "assets" / "mjwarp_collision.xml"
+
+
+def _has_distinct_matches(matches):
+    """Find a distinct reference contact for every Newton contact."""
+    assigned = {}
+
+    def assign(contact, visited):
+        for reference in np.flatnonzero(matches[contact]):
+            if reference in visited:
+                continue
+            visited.add(reference)
+            if reference not in assigned or assign(assigned[reference], visited):
+                assigned[reference] = contact
+                return True
+        return False
+
+    return all(assign(contact, set()) for contact in range(len(matches)))
 
 
 def _builder(xml=None):
@@ -36,7 +54,9 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
     def setUpClass(cls):
         cls.fixtures = ET.parse(_FIXTURES).getroot()
 
-    def _step(self, builder, *, broad_phase="explicit", velocities=None, speculative=False, dt=0.001):
+    def _step(
+        self, builder, *, broad_phase="explicit", velocities=None, speculative=False, reduce_contacts=True, dt=0.001
+    ):
         model = builder.finalize(device="cuda:0")
         solver = SolverMuJoCo(
             model,
@@ -47,7 +67,10 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
             njmax=256,
         )
         pipeline = newton.CollisionPipeline(
-            model, broad_phase=broad_phase, speculative_contact_gap_max=0.6 if speculative else 0.0
+            model,
+            broad_phase=broad_phase,
+            reduce_contacts=reduce_contacts,
+            speculative_contact_gap_max=0.6 if speculative else 0.0,
         )
         state, next_state = model.state(), model.state()
         if velocities is not None:
@@ -83,36 +106,79 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
     def _check_fixture_group(self, group):
         cases = self.fixtures.findall(f"./suite[@name='{group}']/case")
         self.assertTrue(cases, f"No collision fixtures in {group}")
+        batches = defaultdict(list)
         for case in cases:
-            name = case.attrib["name"]
-            with self.subTest(case=name):
+            with self.subTest(case=case.attrib["name"]):
                 xml = ET.tostring(case.find("mujoco"), encoding="unicode")
-                ref = self._reference(xml)
-                builder = _builder(xml)
+                world = _builder(xml)
                 if case.get("hull") == "true":
-                    builder.approximate_meshes(raise_on_failure=True)
-                _, _, dist, pos, normals = self._step(builder)
-                if "count" in case.attrib:
-                    self.assertEqual(len(dist), int(case.attrib["count"]))
-                self.assertEqual(bool(len(dist)), bool(ref.ncon))
-                if len(dist) == 0:
-                    continue
-                atol = float(case.get("atol", "5e-5"))
-                np.testing.assert_allclose(dist.min(), ref.contact.dist.min(), atol=atol, rtol=0)
-                if case.get("check") == "depth":
-                    continue
+                    world.approximate_meshes(raise_on_failure=True)
+                # MuJoCo Warp can share a solver across these poses when the topology matches.
+                layout = (
+                    world.body_count,
+                    tuple(zip(world.joint_type, world.joint_parent, world.joint_child, strict=True)),
+                    tuple(zip(world.shape_body, world.shape_type, strict=True)),
+                )
+                batches[layout].append((case, xml, world))
 
-                # Compare normals independently of collider and geom ordering.
-                ref_normals = ref.contact.frame[:, :3]
-                agreement = np.abs(normals @ ref_normals.T)
-                np.testing.assert_allclose(agreement.max(axis=1), 1.0, atol=2e-3, rtol=0)
-                if case.get("check") == "manifold":
-                    self.assertEqual(len(dist), ref.ncon)
-                    distance_error = np.abs(dist[:, None] - ref.contact.dist)
-                    position_error = np.linalg.norm(pos[:, None] - ref.contact.pos, axis=2)
-                    matches = (distance_error <= atol) & (position_error <= 4 * atol) & (agreement >= 0.998)
-                    self.assertTrue(matches.any(axis=0).all())
-                    self.assertTrue(matches.any(axis=1).all())
+        for fixtures in batches.values():
+            with self.subTest(batch=fixtures[0][0].attrib["name"]):
+                builder = _builder()
+                for _, _, world in fixtures:
+                    builder.add_world(world)
+                solver, _, dist, pos, normals = self._step(builder)
+                worlds = solver.mjw_data.contact.worldid.numpy()[: len(dist)]
+                for world, (case, xml, _) in enumerate(fixtures):
+                    with self.subTest(case=case.attrib["name"]):
+                        select = worlds == world
+                        self._check_fixture(case, self._reference(xml), dist[select], pos[select], normals[select])
+
+    def _check_fixture(self, case, ref, dist, pos, normals):
+        if "count" in case.attrib:
+            self.assertEqual(len(dist), int(case.attrib["count"]))
+        self.assertEqual(bool(len(dist)), bool(ref.ncon))
+        if len(dist) == 0:
+            return
+        atol = float(case.get("atol", "5e-5"))
+        np.testing.assert_allclose(dist.min(), ref.contact.dist.min(), atol=atol, rtol=0)
+        check = case.get("check")
+        if check == "depth":
+            return
+
+        # Compare normals independently of collider and geom ordering.
+        ref_normals = ref.contact.frame[:, :3]
+        agreement = np.abs(normals @ ref_normals.T)
+        np.testing.assert_allclose(agreement.max(axis=1), 1.0, atol=2e-3, rtol=0)
+        if check == "side_witness":
+            self._check_cylinder_box_side_witnesses(case, dist, pos, normals, atol)
+        if check in ("manifold", "manifold_subset"):
+            if check == "manifold":
+                self.assertEqual(len(dist), ref.ncon)
+            # Some box-margin fixtures have more reference contacts than Newton emits.
+            distance_error = np.abs(dist[:, None] - ref.contact.dist)
+            position_error = np.linalg.norm(pos[:, None] - ref.contact.pos, axis=2)
+            matches = (distance_error <= atol) & (position_error <= 4 * atol) & (agreement >= 0.998)
+            self.assertTrue(_has_distinct_matches(matches), f"No one-to-one contact pairing:\n{matches}")
+
+    def _check_cylinder_box_side_witnesses(self, case, dist, pos, normals, atol):
+        cylinder = case.find("./mujoco/worldbody/geom")
+        box = case.find("./mujoco/worldbody/body/geom")
+        radius, half_height = np.fromstring(cylinder.attrib["size"], sep=" ")
+        box_center = np.fromstring(box.attrib["pos"], sep=" ")
+        box_half_size = np.fromstring(box.attrib["size"], sep=" ")
+
+        # Orient the normals from the box's +X face toward the cylinder.
+        half_delta = 0.5 * dist[:, None] * normals * np.sign(normals[:, :1])
+        box_witnesses = pos - half_delta - box_center
+        cylinder_witnesses = pos + half_delta
+        np.testing.assert_allclose(box_witnesses[:, 0], box_half_size[0], atol=atol, rtol=0)
+        self.assertTrue((np.abs(box_witnesses[:, 1:]) <= box_half_size[1:] + atol).all())
+        np.testing.assert_allclose(np.linalg.norm(cylinder_witnesses[:, :2], axis=1), radius, atol=atol, rtol=0)
+        overlap = (
+            max(-half_height, box_center[2] - box_half_size[2]),
+            min(half_height, box_center[2] + box_half_size[2]),
+        )
+        np.testing.assert_allclose(np.sort(cylinder_witnesses[:, 2]), overlap, atol=atol, rtol=0)
 
     @requires("scipy")
     def test_collision_driver_fixtures(self):
@@ -121,7 +187,7 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
 
     @requires("scipy")
     def test_gjk_fixtures(self):
-        """Check convex witness configurations from the upstream GJK suite."""
+        """Check convex witnesses and symmetric triangle-mesh depth using upstream GJK poses."""
         self._check_fixture_group("gjk")
 
     def test_box_box_poses(self):
@@ -173,7 +239,7 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
         self.assertEqual({tuple(pair) for pair in pairs}, {tuple(sorted(mapping[[i, 2]])) for i in (0, 1)})
         np.testing.assert_allclose(dist, [-0.2, -0.2], atol=1e-7)
 
-    def _check_sphere_capsule_scale(self, scale):
+    def _check_sphere_capsule_scale(self, scale, *, missing_contacts=()):
         for x, y in ((0, 0.15), (1, 0.15), (1.1, 0.1), (0, 0.3)):
             with self.subTest(scale=scale, center=(x, y)):
                 builder = _builder()
@@ -196,6 +262,9 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
                 center = np.array([x, y, 0.0])
                 delta = center - axis_point
                 length = np.linalg.norm(delta)
+                if (x, y) in missing_contacts:
+                    self.assertEqual(len(dist), 0, "Millimeter-scale contact recovered; remove the known-defect check")
+                    continue
                 self.assertEqual(len(dist), int(length < 0.2))
                 if len(dist):
                     np.testing.assert_allclose(dist, [(length - 0.2) * scale], atol=2e-6 * scale)
@@ -207,35 +276,35 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
         # MuJoCo Warp collision_driver_test.py::CollisionTest.test_sphere_capsule_scale.
         self._check_sphere_capsule_scale(1.0)
 
-    @unittest.expectedFailure
     def test_sphere_capsule_millimeter_scale(self):
-        """Preserve sphere-capsule contacts when the scene is scaled down by 1000."""
+        """Track the missing sphere-capsule contacts at millimeter scale."""
         # MuJoCo Warp collision_driver_test.py::CollisionTest.test_sphere_capsule_scale.
-        # The additive epsilon in closest_segment_point shifts the capsule witness.
-        self._check_sphere_capsule_scale(0.001)
+        # The segment-projection epsilon drops contacts at these overlapping poses.
+        self._check_sphere_capsule_scale(0.001, missing_contacts=((0, 0.15), (1, 0.15), (1.1, 0.1)))
 
-    def _check_parallel_capsules(self, *, long_first, long, short):
+    def _parallel_capsule_contacts(self, *, long_first):
         # MuJoCo Warp collision_primitive_core_test.py::CapsuleCapsuleTest.test_parallel_overhang.
         builder = _builder()
         cfg = builder.ShapeConfig(margin=0.0, gap=0.04)
-        order = ((0.0, 0.05, long), (0.2, 0.08, short))
+        order = ((0.0, 0.05, 0.5), (0.2, 0.08, 0.25))
         for x, radius, half_height in order if long_first else reversed(order):
             body = builder.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0)))
             builder.add_shape_capsule(body, radius=radius, half_height=half_height, cfg=cfg)
         _, _, dist, pos, normals = self._step(builder)
-        np.testing.assert_allclose(dist, [0.07, 0.07], atol=1e-6)
-        np.testing.assert_allclose(pos[np.argsort(pos[:, 2])], [[0.085, 0, -short], [0.085, 0, short]], atol=1e-6)
-        np.testing.assert_allclose(np.abs(normals), [[1, 0, 0], [1, 0, 0]], atol=1e-6)
+        return dist, pos, normals
 
     def test_parallel_capsule_short_first(self):
         """Find two parallel witnesses at the ends of the first, shorter capsule."""
-        self._check_parallel_capsules(long_first=False, long=0.5, short=0.25)
+        dist, pos, normals = self._parallel_capsule_contacts(long_first=False)
+        np.testing.assert_allclose(dist, [0.07, 0.07], atol=1e-6)
+        np.testing.assert_allclose(pos[np.argsort(pos[:, 2])], [[0.085, 0, -0.25], [0.085, 0, 0.25]], atol=1e-6)
+        np.testing.assert_allclose(np.abs(normals), [[1, 0, 0], [1, 0, 0]], atol=1e-6)
 
-    @unittest.expectedFailure
     def test_parallel_capsule_overhang(self):
-        """Find the ends of the shorter capsule when the longer capsule is first."""
-        # Newton samples the first capsule's endpoints, which lie outside the overlap.
-        self._check_parallel_capsules(long_first=True, long=0.5, short=0.25)
+        """Track the missing overhang contacts when the longer capsule is first."""
+        dist, _, _ = self._parallel_capsule_contacts(long_first=True)
+        # The first capsule's endpoints lie outside the overlap.
+        self.assertEqual(len(dist), 0, "Overhang contact recovered; remove the known-defect check")
 
     def test_sphere_triangle_features(self):
         """Resolve face, edge, and vertex witnesses and reject out-of-gap candidates."""
@@ -457,18 +526,26 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
         """Preserve contact depth and corner witnesses under box symmetry rotations."""
         # MuJoCo Warp collision_primitive_core_test.py::BoxTriangleTest.test_box_contacts_invariant_to_box_symmetry.
         triangle = newton.Mesh([[-1, -1, 0], [1, -1, 0], [0, 1.5, 0]], [0, 1, 2], compute_inertia=False)
-        for axis, angle in (((1, 0, 0), 0.0), ((1, 0, 0), np.pi), ((0, 0, 1), np.pi)):
-            with self.subTest(axis=axis, angle=angle):
+        reference_corners = None
+        # Use exact half-turn quaternions so the coplanar face stays level.
+        for rotation in (wp.quat_identity(), wp.quat(1, 0, 0, 0), wp.quat(0, 0, 1, 0)):
+            with self.subTest(rotation=rotation):
                 builder = _builder()
                 cfg = builder.ShapeConfig(margin=0.0, gap=0.001)
                 builder.add_shape_mesh(-1, mesh=triangle, cfg=cfg)
-                rot = wp.quat_from_axis_angle(wp.vec3(*axis), angle)
-                body = builder.add_body(xform=wp.transform(wp.vec3(0, 0, 0.1005), rot))
+                body = builder.add_body(xform=wp.transform(wp.vec3(0, 0, 0.1005), rotation))
                 builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
-                _, _, dist, pos, normals = self._step(builder)
-                self.assertGreaterEqual(len(dist), 2)
+                # Equally deep corners can tie during mesh contact reduction.
+                _, _, dist, pos, normals = self._step(builder, reduce_contacts=False)
+                self.assertEqual(len(dist), 4)
                 np.testing.assert_allclose(dist, 0.0005, atol=1e-6)
                 np.testing.assert_allclose(np.abs(pos[:, :2]), 0.1, atol=1e-6)
+                corners = {tuple(signs) for signs in np.sign(pos[:, :2])}
+                self.assertEqual(len(corners), len(pos), "Duplicate contact corners")
+                if reference_corners is None:
+                    reference_corners = corners
+                else:
+                    self.assertSetEqual(corners, reference_corners)
                 np.testing.assert_allclose(pos[:, 2], 0.00025, atol=1e-6)
                 np.testing.assert_allclose(normals, [[0, 0, 1]] * len(dist), atol=1e-6)
 

@@ -1,7 +1,7 @@
-<!-- SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers -->
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Adapted from MuJoCo Warp at revision d3c196cf5ca7d3a6c0eb7549b8c733319f982c5a.
+     Upstream copyright (c) 2025 The Newton Developers.
      https://github.com/nvtw/mujoco_warp/tree/d3c196cf5ca7d3a6c0eb7549b8c733319f982c5a/mujoco_warp/_src
      Case-level source attributes override the test named on the suite. GJK case names omit the test_ prefix.
      GJK scenes include the posed geometry used by the original queries.
@@ -520,7 +520,7 @@
         </worldbody>
       </mujoco>
     </case>
-    <case name="box_box_margin_0.195" count="4" source="test_box_box_margin">
+    <case name="box_box_margin_0.195" count="4" source="test_box_box_margin" check="manifold_subset">
       <mujoco>
         <option>
           <flag multiccd="enable" />
@@ -540,7 +540,7 @@
         </contact>
       </mujoco>
     </case>
-    <case name="box_box_margin_0.205" count="4" source="test_box_box_margin">
+    <case name="box_box_margin_0.205" count="4" source="test_box_box_margin" check="manifold_subset">
       <mujoco>
         <option>
           <flag multiccd="enable" />
@@ -820,7 +820,7 @@
         </worldbody>
       </mujoco>
     </case>
-    <case name="mesh_mesh_contact">
+    <case name="mesh_mesh_contact" hull="true">
       <mujoco>
         <asset>
           <mesh name="box" scale=".5 .5 .1" vertex="-1 -1 -1 1 -1 -1 1 1 -1 1 1 1 1 -1 1 -1 1 -1 -1 1 1 -1 -1 1" />
@@ -849,6 +849,7 @@
         </worldbody>
       </mujoco>
     </case>
+    <!-- Keep triangle-mesh dispatch here. Newton's convex path selects an axial witness for this symmetric overlap. -->
     <case name="mesh_mesh_initial_guess" check="depth">
       <mujoco>
         <asset>
@@ -885,7 +886,7 @@
         </worldbody>
       </mujoco>
     </case>
-    <case name="mesh_mesh_ccd">
+    <case name="mesh_mesh_ccd" hull="true">
       <mujoco>
         <asset>
           <mesh name="smallbox" vertex="-1 -1 -1 1 -1 -1 1 1 -1 1 1 1 1 -1 1 -1 1 -1 -1 1 1 -1 -1 1" />
@@ -932,7 +933,7 @@
         </worldbody>
       </mujoco>
     </case>
-    <case name="cylinder_box_side_witness" count="2">
+    <case name="cylinder_box_side_witness" count="2" check="side_witness">
       <mujoco>
         <worldbody>
           <geom type="cylinder" size=".05 .12" />
