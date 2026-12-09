@@ -1913,6 +1913,14 @@ def _resolve_asset_path(
                 spec = None
             if spec is not None:
                 source_layer = getattr(spec, "layer", None)
+        if source_layer is None:
+            # The strongest authored opinion's layer, e.g. a referenced asset, anchors relative paths.
+            try:
+                property_stack = asset_attr.GetPropertyStack()
+            except Exception:
+                property_stack = ()
+            if property_stack:
+                source_layer = property_stack[0].layer
 
     root_layer = prim.GetStage().GetRootLayer()
     base_layer = source_layer or root_layer
@@ -2061,9 +2069,12 @@ def _resolve_color_texture_asset(
         "Color texture",
         asset_attr.GetPath() if asset_attr is not None else prim.GetPath(),
     )
-    # A UDIM path names no single file until a mesh's UVs select its tile, so it stays lazy.
-    if color_space == ColorSpace.SRGB or _UDIM_TOKEN in texture:
+    if color_space == ColorSpace.SRGB:
         return texture
+    if _UDIM_TOKEN in texture:
+        # Conversion needs decoded pixels, but each mesh's UVs choose the tile only later.
+        logger.warning("UDIM texture %s is linear-space, which Newton does not support; skipping it.", texture)
+        return None
 
     pixels = load_texture(texture)
     if pixels is None:

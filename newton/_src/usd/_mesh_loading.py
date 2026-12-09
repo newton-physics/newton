@@ -28,7 +28,6 @@ except ImportError:
     UsdShade = None
 
 _UDIM_TOKEN = "<UDIM>"
-_UDIM_FIRST_TILE = "1001"
 # Slack for UVs authored exactly on a tile border, such as 1.0000001.
 _UDIM_UV_TOLERANCE = 1.0e-4
 
@@ -66,7 +65,7 @@ def _resolve_udim_texture(
                 texture,
             )
             return None
-    return texture.replace(_UDIM_TOKEN, _UDIM_FIRST_TILE)
+    return texture.replace(_UDIM_TOKEN, "1001")
 
 
 def _create_mesh(source=None, *, prim=None, **kwargs) -> Mesh:

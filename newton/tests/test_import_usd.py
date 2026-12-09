@@ -32,7 +32,6 @@ from newton._src.solvers.mujoco.constants import (
 from newton._src.solvers.mujoco.utils import MjcEqualityTargetKind
 from newton._src.usd import utils as usd_utils
 from newton._src.utils.color import color_linear_to_srgb
-from newton._src.utils.texture import load_texture
 from newton.math import quat_between_axes
 from newton.solvers import SolverMuJoCo
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
@@ -6656,65 +6655,85 @@ def Xform "Articulation" (
 
     @staticmethod
     def _import_udim_textured_quad(tmpdir: str, uvs):
-        """Import a visual quad whose albedo is a UDIM texture with only tile 1001 on disk."""
+        """Import a visual quad from a referenced layer whose albedo is a UDIM texture with only tile 1001 on disk."""
         from PIL import Image
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-        os.makedirs(os.path.join(tmpdir, "textures"))
+        asset_dir = os.path.join(tmpdir, "robot")
+        os.makedirs(os.path.join(asset_dir, "textures"))
         Image.fromarray(np.full((2, 2, 4), 255, dtype=np.uint8)).save(
-            os.path.join(tmpdir, "textures", "albedo.1001.png")
+            os.path.join(asset_dir, "textures", "albedo.1001.png")
         )
 
-        stage = Usd.Stage.CreateNew(os.path.join(tmpdir, "udim.usda"))
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdPhysics.Scene.Define(stage, "/physicsScene")
-        body = UsdGeom.Xform.Define(stage, "/Body")
+        # The texture path is relative to the referenced asset layer, not the root layer.
+        asset = Usd.Stage.CreateNew(os.path.join(asset_dir, "robot.usda"))
+        UsdGeom.SetStageUpAxis(asset, UsdGeom.Tokens.z)
+        body = UsdGeom.Xform.Define(asset, "/Body")
         UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+        asset.SetDefaultPrim(body.GetPrim())
 
-        mesh = UsdGeom.Mesh.Define(stage, "/Body/VisualMesh")
+        mesh = UsdGeom.Mesh.Define(asset, "/Body/VisualMesh")
         mesh.CreatePointsAttr().Set([(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)])
         mesh.CreateFaceVertexCountsAttr().Set([3, 3])
         mesh.CreateFaceVertexIndicesAttr().Set([0, 1, 2, 0, 2, 3])
         st = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
         st.Set(uvs)
 
-        material = UsdShade.Material.Define(stage, "/Materials/Tex")
-        shader = UsdShade.Shader.Define(stage, "/Materials/Tex/PreviewSurface")
+        material = UsdShade.Material.Define(asset, "/Body/Materials/Tex")
+        shader = UsdShade.Shader.Define(asset, "/Body/Materials/Tex/PreviewSurface")
         shader.CreateIdAttr("UsdPreviewSurface")
-        albedo = UsdShade.Shader.Define(stage, "/Materials/Tex/Albedo")
+        albedo = UsdShade.Shader.Define(asset, "/Body/Materials/Tex/Albedo")
         albedo.CreateIdAttr("UsdUVTexture")
         albedo.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath("./textures/albedo.<UDIM>.png"))
         albedo.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
         shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(albedo.ConnectableAPI(), "rgb")
         material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+        asset.Save()
+
+        stage = Usd.Stage.CreateNew(os.path.join(tmpdir, "scene.usda"))
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+        stage.DefinePrim("/Robot").GetReferences().AddReference("./robot/robot.usda")
         stage.Save()
 
         builder = newton.ModelBuilder()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             result = builder.add_usd(stage)
-        return builder.shape_source[result["path_shape_map"]["/Body/VisualMesh"]], caught
+        shape = result["path_shape_map"]["/Robot/VisualMesh"]
+        return builder, shape, caught
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "PIL")
     def test_udim_texture_within_first_tile_loads_tile_1001(self):
-        """A UDIM texture whose mesh UVs stay in [0, 1] resolves to its 1001 tile."""
+        """Resolve a UDIM texture to tile 1001 when the mesh UVs stay in [0, 1]."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            mesh, caught = self._import_udim_textured_quad(tmpdir, [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+            builder, shape, caught = self._import_udim_textured_quad(
+                tmpdir, [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            )
 
-            self.assertIsInstance(mesh.texture, str)
-            self.assertEqual(os.path.basename(mesh.texture), "albedo.1001.png")
-            self.assertIsNotNone(load_texture(mesh.texture))
+            texture = builder.shape_source[shape].texture
+            self.assertIsInstance(texture, str)
+            self.assertEqual(
+                os.path.realpath(texture),
+                os.path.realpath(os.path.join(tmpdir, "robot", "textures", "albedo.1001.png")),
+            )
         self.assertFalse([w for w in caught if "texture" in str(w.message)])
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "PIL")
     def test_udim_texture_spanning_tiles_is_skipped(self):
-        """A UDIM texture whose mesh UVs span several tiles imports untextured with one warning."""
+        """Skip a UDIM texture with one warning when the mesh UVs span several tiles."""
         with tempfile.TemporaryDirectory() as tmpdir:
             with self.assertLogs("newton", level=logging.WARNING) as log_ctx:
-                mesh, caught = self._import_udim_textured_quad(tmpdir, [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)])
+                builder, shape, caught = self._import_udim_textured_quad(
+                    tmpdir, [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)]
+                )
 
-        self.assertIsNone(mesh.texture)
+        self.assertIsNone(builder.shape_source[shape].texture)
+        # The untextured mesh gets the unmaterialed mid-grey, not a palette color.
+        np.testing.assert_allclose(
+            np.array(builder.shape_color[shape]), np.array(color_linear_to_srgb((0.18, 0.18, 0.18))), atol=1e-6
+        )
         messages = [record.getMessage() for record in log_ctx.records if "UDIM" in record.getMessage()]
         self.assertEqual(len(messages), 1)
         self.assertIn("spans multiple tiles", messages[0])

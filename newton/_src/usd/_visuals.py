@@ -126,6 +126,12 @@ class _UsdVisuals:
             mesh.color = (1.0, 1.0, 1.0)
         elif material_props.get("color") is not None:
             mesh.color = material_props["color"]
+        elif material_props.get("texture") is not None:
+            # A skipped UDIM texture leaves the mesh unmaterialed; the importer did not
+            # assign it the unmaterialed grey because the material resolved a texture.
+            from ..utils.import_usd import _UNMATERIALED_VISUAL_COLOR  # noqa: PLC0415
+
+            mesh.color = _UNMATERIALED_VISUAL_COLOR
 
         for key in ("opacity", "roughness", "metallic", "texture_transform"):
             value = material_props.get(key)
