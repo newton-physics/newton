@@ -561,9 +561,8 @@ and selects ``RUN_TO_RUN`` before checking configuration support.
 enabled. The read-only ``solver.deterministic`` property reports the effective
 mode. Construct a new solver to change it.
 
-Contacts sorted by ``(shape0, shape1)``, as the pipeline delivers them, keep
-their order within each world, and a full world or model keeps the first ones.
-Other orders give repeatable slots.
+Contacts keep their order within each world, and a full world or model keeps
+the first ones.
 Resets through the forward-kinematics solver (``use_fk_solver=True``) are
 outside the determinism guarantee.
 

@@ -1145,7 +1145,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         if self._deterministic == wp.DeterministicMode.RUN_TO_RUN and self._contacts_kamino is not None:
             from ._src.geometry.contacts import prepare_deterministic_contact_slots  # noqa: PLC0415
 
-            # Copies shape_flags and shape_world to the CPU, which a first step inside graph capture cannot do.
+            # Allocations in a captured first step would exist only once its graph runs.
             prepare_deterministic_contact_slots(model, self._contacts_kamino, rigid_contact_max)
 
         # Initialize the internal Kamino control wrapper

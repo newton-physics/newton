@@ -2018,6 +2018,14 @@ class TestGeometryContactConversions(NewtonTestCase):
         convert_contacts_newton_to_kamino(model, state, contacts, out, deterministic=True)
         np.testing.assert_array_equal(out.remap.numpy()[:count], np.arange(count))
 
+        # No input slot is left empty, so no rejected contact sorts after the world's range.
+        full = newton.CollisionPipeline(model, rigid_contact_max=count, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        full_contacts = full.contacts()
+        full.collide(state, full_contacts)
+        self.assertEqual(int(full_contacts.rigid_contact_count.numpy()[0]), count)
+        convert_contacts_newton_to_kamino(model, state, full_contacts, out, deterministic=True)
+        self.assertEqual(int(out.model_active_contacts.numpy()[0]), count)
+
         expect_contact_capacity_warning(self)
         clipped = ContactsKamino(capacity=[1], device=self.default_device, remappable=True)
         with self.assertLogs(level="WARNING"):
@@ -2025,7 +2033,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         np.testing.assert_array_equal(clipped.remap.numpy()[:1], [0])
 
     def test_18_deterministic_slots_ignore_visual_shapes(self):
-        """Global shapes without collision add no work to the deterministic conversion."""
+        """Global shapes without collision leave the deterministic slots in source order."""
         box = ModelBuilder()
         body = box.add_link(xform=wp.transform(p=wp.vec3(0.0, 0.0, 0.25), q=wp.quat_identity()))
         box.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25, cfg=ModelBuilder.ShapeConfig(gap=0.0))
@@ -2050,8 +2058,6 @@ class TestGeometryContactConversions(NewtonTestCase):
 
         out = ContactsKamino(capacity=[16] * num_worlds, device=self.default_device, remappable=True)
         convert_contacts_newton_to_kamino(model, state, contacts, out, deterministic=True)
-        # One range for the ground plane and one for a world's own shapes.
-        self.assertEqual(out._rank_scratch.num_ranges, 2)
         count = int(out.model_active_contacts.numpy()[0])
         self.assertEqual(count, int(contacts.rigid_contact_count.numpy()[0]))
         np.testing.assert_array_equal(out.remap.numpy()[:count], np.arange(count))

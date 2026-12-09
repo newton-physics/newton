@@ -31,10 +31,8 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Literal
 
-import numpy as np
 import warp as wp
 
-from .....geometry.flags import ShapeFlags
 from .....geometry.materials import MaterialPairTable, material_pair_value, resolve_material_pair
 from .....math import safe_div
 from .....sim.contacts import Contacts, contact_surface_point, contact_surface_separation
@@ -1024,10 +1022,10 @@ def make_convert_contacts_newton_to_kamino(
             see :func:`is_immovable_for_kamino`.
         use_material_pairs: Whether to use authored material pair overrides.
         slot_mode: How a converted contact obtains its output slot. ``"atomic"`` reserves it from
-            the atomic counters, in thread-arrival order. ``"group"`` writes no contact: it
-            records each accepted contact's ``(world, range)`` group in ``contact_group`` and the
-            first and last source index of every group in ``range_bounds``. ``"ranked"`` reads the
-            world slot from ``contact_rank`` and adds ``world_model_start`` for the model slot.
+            the atomic counters, in thread-arrival order. ``"group"`` writes no contact: it writes
+            each source contact's world, or the world count if it is rejected, to ``sort_keys`` and
+            its source index to ``sort_values``. ``"ranked"`` reads the world slot from
+            ``contact_rank`` and adds ``world_model_start`` for the model slot.
 
     Returns:
         A kernel function that converts Newton contacts to the Kamino format.
@@ -1083,8 +1081,6 @@ def make_convert_contacts_newton_to_kamino(
         reach_speed: wp.float32,
         contact_rank: wp.array[wp.int32],
         world_model_start: wp.array[wp.int32],
-        shape_globals_below: wp.array[wp.int32],
-        num_ranges: wp.int32,
         # Outputs:
         kamino_model_active: wp.array[wp.int32],
         kamino_world_active: wp.array[wp.int32],
@@ -1104,8 +1100,8 @@ def make_convert_contacts_newton_to_kamino(
         kamino_key: wp.array[wp.uint64],
         kamino_reaction: wp.array[wp.vec3f],
         kamino_remap: wp.array[wp.int32],
-        contact_group: wp.array[wp.int32],
-        range_bounds: wp.array[wp.int32],
+        sort_keys: wp.array[wp.int32],
+        sort_values: wp.array[wp.int32],
     ):
         """
         Convert Newton :class:`Contacts` to Kamino's :class:`ContactsKamino` format.
@@ -1131,11 +1127,12 @@ def make_convert_contacts_newton_to_kamino(
         cid = wp.tid()
 
         if wp.static(slot_mode == "group"):
-            # Inactive and rejected contacts belong to no group.
-            contact_group[cid] = -1
+            # Inactive and rejected contacts sort after every world.
+            sort_keys[cid] = num_worlds
+            sort_values[cid] = cid
         if wp.static(slot_mode == "ranked"):
             # Reuse the group pass's decision; repeating its float filters could disagree on a borderline contact.
-            if contact_group[cid] < 0:
+            if contact_rank[cid] < 0:
                 return
 
         # Skip conversion if this contact index exceeds the number
@@ -1269,18 +1266,7 @@ def make_convert_contacts_newton_to_kamino(
         q_frame = wp.quat_from_matrix(make_contact_frame_znorm(normal))
 
         if wp.static(slot_mode == "group"):
-            # With contacts sorted by (shape0, shape1), a world's contacts form one contiguous range
-            # per global shape0, plus one for its own shapes. Ranges are numbered in source order.
-            range_index = shape_globals_below[sid_0]
-            if wid_0 < 0 and sid_0 > sid_1:
-                range_index += 1
-            # A single world has one range, so its contacts keep their source order.
-            range_index = wp.min(range_index, num_ranges - 1)
-            group = wid * num_ranges + range_index
-            contact_group[cid] = group
-            # Integer minima do not depend on thread order. The last index is stored negated.
-            wp.atomic_min(range_bounds, 2 * group, cid)
-            wp.atomic_min(range_bounds, 2 * group + 1, -cid)
+            sort_keys[cid] = wid
             return
 
         wcid = wp.int32(-1)
@@ -1361,52 +1347,49 @@ def make_convert_contacts_newton_to_kamino(
     return _convert_contacts_newton_to_kamino
 
 
-# Without Warp's deterministic mode: the integer scan and sum are already exact.
-@wp.kernel(
-    enable_backward=False,
-    module="unique",
-    module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED},
-)
-def _rank_world_contacts(
+@wp.kernel(enable_backward=False)
+def _find_world_ranges(
     # Inputs:
-    num_ranges: wp.int32,
+    count: wp.int32,
+    sort_keys: wp.array[wp.int32],
     world_max_contacts: wp.array[wp.int32],
-    contact_group: wp.array[wp.int32],
-    range_bounds: wp.array[wp.int32],
     # Outputs:
-    contact_rank: wp.array[wp.int32],
+    world_sorted_start: wp.array[wp.int32],
     world_count: wp.array[wp.int32],
     world_count_clamped: wp.array[wp.int32],
 ):
-    """Rank the accepted contacts of one world. One block of threads per world.
+    """Find each world's range in the contacts sorted by world."""
+    wid = wp.tid()
+    start = wp.lower_bound(sort_keys, 0, count, wid)
+    end = wp.lower_bound(sort_keys, 0, count, wid + 1)
+    # wp.lower_bound returns count - 1 when every key is smaller.
+    if sort_keys[start] < wid:
+        start = count
+    if sort_keys[end] < wid + 1:
+        end = count
+    num = end - start
+    world_sorted_start[wid] = start
+    world_count[wid] = num
+    world_count_clamped[wid] = wp.min(num, world_max_contacts[wid])
 
-    The block walks the world's source ranges in order, one block width at a time. Each thread
-    flags whether its source contact belongs to the range, and an exclusive scan of the flags
-    gives each kept contact its world slot. Slots follow ``(range, source index)``.
-    """
-    wid, lane = wp.tid()
-    block_dim = wp.block_dim()
-    count = int(0)
-    for r in range(num_ranges):
-        group = wid * num_ranges + r
-        first = range_bounds[2 * group]
-        last = -range_bounds[2 * group + 1]
-        start = first
-        while start <= last:
-            i = start + lane
-            keep = int(0)
-            if i <= last:
-                if contact_group[i] == group:
-                    keep = 1
-            flags = wp.tile(keep)
-            rank = wp.untile(wp.tile_scan_exclusive(flags))
-            if keep == 1:
-                contact_rank[i] = count + rank
-            count += wp.tile_extract(wp.tile_sum(flags), 0)
-            start += block_dim
-    if lane == 0:
-        world_count[wid] = count
-        world_count_clamped[wid] = wp.min(count, world_max_contacts[wid])
+
+@wp.kernel(enable_backward=False)
+def _rank_sorted_contacts(
+    # Inputs:
+    num_worlds: wp.int32,
+    sort_keys: wp.array[wp.int32],
+    sort_values: wp.array[wp.int32],
+    world_sorted_start: wp.array[wp.int32],
+    # Outputs:
+    contact_rank: wp.array[wp.int32],
+):
+    """Give each source contact its position within its world, or ``-1`` if it was rejected."""
+    i = wp.tid()
+    wid = sort_keys[i]
+    rank = wp.int32(-1)
+    if wid < num_worlds:
+        rank = i - world_sorted_start[wid]
+    contact_rank[sort_values[i]] = rank
 
 
 @wp.kernel(enable_backward=False)
@@ -1421,7 +1404,7 @@ def _write_assigned_contact_counts(
     model_active_contacts: wp.array[wp.int32],
     world_active_contacts: wp.array[wp.int32],
 ):
-    """Write the active contact counts that match the slots of :func:`_rank_world_contacts`."""
+    """Write the active contact counts that match the slots of :func:`_rank_sorted_contacts`."""
     wid = wp.tid()
     model_max = model_max_contacts[0]
     kept = wp.max(wp.min(world_count_clamped[wid], model_max - world_model_start[wid]), 0)
@@ -1689,25 +1672,13 @@ def _rebase_newton_contacts(
 ###
 
 
-_INT32_MAX = 2**31 - 1
-
-
-#: Threads per world in :func:`_rank_world_contacts`.
-_CONTACT_RANK_BLOCK_DIM = 256
-
-
 class _ContactRankScratch:
     """Buffers for the deterministic slot assignment of :func:`convert_contacts_newton_to_kamino`."""
 
-    def __init__(self, capacity: int, num_worlds: int, shape_world: np.ndarray, shape_collides: np.ndarray, device):
+    def __init__(self, capacity: int, num_worlds: int, device):
         self.device = device
         self.num_worlds = num_worlds
-        self.shape_count = shape_world.shape[0]
-        is_global = ((shape_world < 0) & shape_collides & (num_worlds > 1)).astype(np.int32)
-        # One source range per colliding global shape, plus one for the world's own shapes.
-        self.num_ranges = int(is_global.sum()) + 1
-        self.shape_globals_below = wp.array(np.cumsum(is_global) - is_global, dtype=wp.int32, device=device)
-        self.range_bounds = wp.zeros(2 * num_worlds * self.num_ranges, dtype=wp.int32, device=device)
+        self.world_sorted_start = wp.zeros(num_worlds, dtype=wp.int32, device=device)
         self.world_count = wp.zeros(num_worlds, dtype=wp.int32, device=device)
         self.world_count_clamped = wp.zeros(num_worlds, dtype=wp.int32, device=device)
         self.world_model_start = wp.zeros(num_worlds, dtype=wp.int32, device=device)
@@ -1721,8 +1692,10 @@ class _ContactRankScratch:
         self.resize(capacity)
 
     def resize(self, capacity: int) -> None:
-        """Allocate the per-source-contact buffers. Reads nothing back from the device."""
-        self.contact_group = wp.zeros(capacity, dtype=wp.int32, device=self.device)
+        """Allocate the per-source-contact buffers."""
+        # radix_sort_pairs uses the second half of both arrays as scratch.
+        self.sort_keys = wp.empty(2 * capacity, dtype=wp.int32, device=self.device)
+        self.sort_values = wp.empty(2 * capacity, dtype=wp.int32, device=self.device)
         self.contact_rank = wp.zeros(capacity, dtype=wp.int32, device=self.device)
         self.capacity = capacity
 
@@ -1730,18 +1703,24 @@ class _ContactRankScratch:
 def prepare_deterministic_contact_slots(model: Model, contacts_out: ContactsKamino, rigid_contact_max: int) -> None:
     """Allocate the buffers that :func:`convert_contacts_newton_to_kamino` needs with ``deterministic=True``.
 
-    Reads model arrays back from the device, so call it outside of CUDA graph capture. Without this
-    call, the first deterministic conversion into ``contacts_out`` does the same work.
+    Call it outside of CUDA graph capture, whose allocations exist only once the graph runs. Without
+    this call, the first deterministic conversion into ``contacts_out`` does the same work.
 
     Args:
         model: The model the converted contacts belong to.
         contacts_out: The conversion target that keeps the buffers.
         rigid_contact_max: The expected capacity of the Newton contacts that will be converted.
     """
-    shape_collides = (model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0
-    contacts_out._rank_scratch = _ContactRankScratch(
-        rigid_contact_max, model.world_count, model.shape_world.numpy(), shape_collides, model.device
-    )
+    old = getattr(contacts_out, "_rank_scratch", None)
+    if old is not None and old.num_worlds == model.world_count:
+        if old.capacity < rigid_contact_max:
+            old.resize(max(rigid_contact_max, 2 * old.capacity))
+        return
+    scratch = _ContactRankScratch(rigid_contact_max, model.world_count, model.device)
+    if old is not None:
+        # Graphs captured with the old scratch still use its arrays.
+        scratch._retained.add(old)
+    contacts_out._rank_scratch = scratch
 
 
 def convert_contacts_newton_to_kamino(
@@ -1823,10 +1802,9 @@ def convert_contacts_newton_to_kamino(
         reach_speed: The approach velocity margin [m/s].
         deterministic:
             If ``True``, identically ordered ``contacts_in`` give identically ordered ``contacts_out``,
-            grouped by world. A full world or model keeps its first contacts. Inputs sorted by
-            ``(shape0, shape1)`` keep their order within each world. Call
-            :func:`prepare_deterministic_contact_slots` first if the first call runs inside CUDA graph
-            capture. Defaults to ``False``.
+            grouped by world, with each world's contacts in source order. A full world or model keeps
+            its first contacts. Call :func:`prepare_deterministic_contact_slots` first if the first call
+            runs inside CUDA graph capture. Defaults to ``False``.
     """
     # Skip conversion if there are no contacts to convert or no capacity to store them.
     if contacts_out.model_max_contacts_host == 0 or contacts_in.rigid_contact_max == 0:
@@ -1868,15 +1846,7 @@ def convert_contacts_newton_to_kamino(
     # counts and reset contact data to sentinel values.
     contacts_out.clear()
 
-    def launch_conversion(
-        slot_mode,
-        contact_rank=None,
-        world_model_start=None,
-        shape_globals_below=None,
-        num_ranges=0,
-        contact_group=None,
-        range_bounds=None,
-    ):
+    def launch_conversion(slot_mode, contact_rank=None, world_model_start=None, sort_keys=None, sort_values=None):
         kernel = make_convert_contacts_newton_to_kamino(
             friction_mix_mode=MaterialMixMode.from_string(friction_mix_mode),
             restitution_mix_mode=MaterialMixMode.from_string(restitution_mix_mode),
@@ -1928,8 +1898,6 @@ def convert_contacts_newton_to_kamino(
                 reach_speed,
                 contact_rank,
                 world_model_start,
-                shape_globals_below,
-                wp.int32(num_ranges),
             ],
             outputs=[
                 contacts_out.model_active_contacts,
@@ -1950,8 +1918,8 @@ def convert_contacts_newton_to_kamino(
                 contacts_out.key,
                 contacts_out.reaction,
                 contacts_out.remap,
-                contact_group,
-                range_bounds,
+                sort_keys,
+                sort_values,
             ],
             device=model.device,
         )
@@ -1962,38 +1930,35 @@ def convert_contacts_newton_to_kamino(
         return
 
     num_worlds = model.world_count
-    # Pass 1 finds the accepted contacts and each world's source ranges, one block of threads
-    # per world ranks that world's contacts, and pass 2 writes each one to the slot of its rank.
+    # Pass 1 keys the accepted contacts by world, a stable sort groups them by world in source
+    # order, and pass 2 writes each one to the slot of its position within its world.
     ranks = getattr(contacts_out, "_rank_scratch", None)
-    if ranks is None or ranks.num_worlds != num_worlds or ranks.shape_count != model.shape_count:
-        prepare_deterministic_contact_slots(model, contacts_out, max_converted_contacts)
-        ranks = contacts_out._rank_scratch
-    contact_group, contact_rank = ranks.contact_group, ranks.contact_rank
-    if ranks.capacity < max_converted_contacts:
+    if ranks is None or ranks.num_worlds != num_worlds or ranks.capacity < max_converted_contacts:
         if wp.get_device(model.device).is_capturing:
             # Arrays allocated during graph capture exist only once that graph runs, so the graph
-            # gets its own and the scratch keeps the arrays that calls outside the graph can use.
-            contact_group = wp.zeros(max_converted_contacts, dtype=wp.int32, device=model.device)
-            contact_rank = wp.zeros(max_converted_contacts, dtype=wp.int32, device=model.device)
+            # gets its own and the cache keeps the arrays that calls outside the graph can use.
+            ranks = _ContactRankScratch(max_converted_contacts, num_worlds, model.device)
         else:
-            ranks.resize(max(max_converted_contacts, 2 * ranks.capacity))
-            contact_group, contact_rank = ranks.contact_group, ranks.contact_rank
+            prepare_deterministic_contact_slots(model, contacts_out, max_converted_contacts)
+            ranks = contacts_out._rank_scratch
     elif wp.get_device(model.device).is_capturing:
-        ranks._retained.update((contact_group, contact_rank))
-    ranks.range_bounds.fill_(_INT32_MAX)
-    launch_conversion(
-        "group",
-        shape_globals_below=ranks.shape_globals_below,
-        num_ranges=ranks.num_ranges,
-        contact_group=contact_group,
-        range_bounds=ranks.range_bounds,
+        ranks._retained.update((ranks.sort_keys, ranks.sort_values, ranks.contact_rank))
+    launch_conversion("group", sort_keys=ranks.sort_keys, sort_values=ranks.sort_values)
+    wp.utils.radix_sort_pairs(
+        ranks.sort_keys, ranks.sort_values, max_converted_contacts, end_bit=num_worlds.bit_length()
     )
-    wp.launch_tiled(
-        _rank_world_contacts,
+    wp.launch(
+        _find_world_ranges,
         dim=num_worlds,
-        inputs=[ranks.num_ranges, contacts_out.world_max_contacts, contact_group, ranks.range_bounds],
-        outputs=[contact_rank, ranks.world_count, ranks.world_count_clamped],
-        block_dim=_CONTACT_RANK_BLOCK_DIM,
+        inputs=[max_converted_contacts, ranks.sort_keys, contacts_out.world_max_contacts],
+        outputs=[ranks.world_sorted_start, ranks.world_count, ranks.world_count_clamped],
+        device=model.device,
+    )
+    wp.launch(
+        _rank_sorted_contacts,
+        dim=max_converted_contacts,
+        inputs=[num_worlds, ranks.sort_keys, ranks.sort_values, ranks.world_sorted_start],
+        outputs=[ranks.contact_rank],
         device=model.device,
     )
     wp.utils.array_scan(ranks.world_count_clamped, ranks.world_model_start, inclusive=False, **ranks.scan_kwargs)
@@ -2013,12 +1978,7 @@ def convert_contacts_newton_to_kamino(
         ],
         device=model.device,
     )
-    launch_conversion(
-        "ranked",
-        contact_rank=contact_rank,
-        world_model_start=ranks.world_model_start,
-        contact_group=contact_group,
-    )
+    launch_conversion("ranked", contact_rank=ranks.contact_rank, world_model_start=ranks.world_model_start)
     apply_contact_friction_modes(contacts_out, geom_friction_mode)
 
 
