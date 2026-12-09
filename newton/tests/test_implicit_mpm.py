@@ -1769,7 +1769,7 @@ def test_shape_adhesion_attribute(test, device):
     builder = _make_mpm_particle_builder()
     shape_attributes = (
         (-1.0, {"mpm:collider_adhesion": 0.0}),
-        (1.0, {"mpm:collider_adhesion": 250.0, "mpm:collider_projection_threshold": 0.02}),
+        (1.0, {"mpm:collider_adhesion": 250.0, "mpm:collider_projection_threshold": 0.02, "mpm:collider_margin": 0.03}),
     )
     for x, attributes in shape_attributes:
         builder.add_shape_box(
@@ -1783,6 +1783,8 @@ def test_shape_adhesion_attribute(test, device):
     model = builder.finalize(device=device)
     solver = SolverImplicitMPM(model, _make_mpm_config())
 
+    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), [0.0, 0.03])
+    np.testing.assert_allclose(model.shape_margin.numpy(), [0.0, 0.0])
     np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [0.0, 250.0])
 
     # a negative (default) threshold keeps the solver default, a set one is used as is

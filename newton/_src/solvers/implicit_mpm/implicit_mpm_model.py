@@ -275,6 +275,11 @@ def _get_shape_collision_materials(model: newton.Model, shape_ids: list[int]):
 
     # Adhesion and projection threshold are optional ``mpm:*`` shape attributes
     mpm_attributes = getattr(model, "mpm", None)
+    shape_margin = getattr(mpm_attributes, "collider_margin", None)
+    if shape_margin is not None:
+        mpm_margin = shape_margin.numpy()[shape_ids]
+        thicknesses = np.where(mpm_margin >= 0.0, mpm_margin, thicknesses)
+
     shape_adhesion = getattr(mpm_attributes, "collider_adhesion", None)
     if shape_adhesion is None:
         adhesion = np.full(len(shape_ids), _DEFAULT_ADHESION)

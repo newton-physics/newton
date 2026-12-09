@@ -1571,6 +1571,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             - ``mpm:viscosity``: Viscosity for plasticity [Pa·s]
 
         Attributes registered on Model (per-shape):
+            - ``mpm:collider_margin``: Collider margin in m; a negative value (default) uses the shape margin
             - ``mpm:collider_adhesion``: Collider adhesion in Pa, used when the shape is a collider
               (see :meth:`setup_collider`)
             - ``mpm:collider_projection_threshold``: Collider projection threshold in m; a negative value (default)
@@ -1718,6 +1719,16 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         )
 
         # Per-shape collider material
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_margin",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=-1.0,
+                namespace="mpm",
+            )
+        )
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="collider_adhesion",
