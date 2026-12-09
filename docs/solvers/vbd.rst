@@ -750,7 +750,8 @@ their bodies and :math:`t_0, t_1` the effective thicknesses (shape radius plus
 The material is the pair average of the shape values:
 :math:`k = \tfrac{1}{2}(\mathtt{ke}_0 + \mathtt{ke}_1)`,
 :math:`k_d = \tfrac{1}{2}(\mathtt{kd}_0 + \mathtt{kd}_1)` and
-:math:`\mu = \sqrt{\mathtt{mu}_0\,\mathtt{mu}_1}`. The normal force is
+:math:`\mu = \sqrt{\mathtt{mu}_0\,\mathtt{mu}_1}`. Without coupled damping,
+the elastic normal force is
 
 .. math::
 
@@ -760,14 +761,29 @@ The material is the pair average of the shape values:
 
 where :math:`\lambda_n` is the multiplier of the row and :math:`\rho_n` is an
 internal metric that the solver sets every step from the pair's inverse
-Delassus support over :math:`h^2` plus structural stiffness; the user does not set :math:`\rho_n`. The
-force acts along :math:`\mathbf{n}` at the support points with the matching
+Delassus support over :math:`h^2`: the two bodies in series, where each body's
+approximate response includes the stiffness of its joints with the neighboring bodies held. A
+joint's rows, drives and mimic couplings stiffen the contact only along the directions
+and rotations they hold. A joint limit adds elastic stiffness along its coordinate when
+the available limit multiplier is nonzero; this is a lagged estimate of support.
+Structural joint damping is not counted.
+For a body with positive joint stiffness, another penetrating contact whose normal
+pushes it the opposite way adds support, with its stiffness in series with the
+inertial stiffness of its other body. This is a conditioning approximation, not a contact
+law: contacts that push the same way, or that hold the body only through a lever arm, are
+not counted.
+Support is estimated at contact setup; in-step collision refreshes reevaluate it using
+the state then available. This estimate can lag a change in support. Check convergence
+at the intended iteration budget when a light supported body is driven into a heavier
+load or loses support.
+The user does not set :math:`\rho_n`. The force acts along :math:`\mathbf{n}`
+at the support points with the matching
 torques, and the row adds :math:`k_{\text{eff}}\,\mathbf{n}\mathbf{n}^{\mathsf T}`
 to the body Hessians (``accumulate_body_body_contacts_per_body``). For a
 contact between two dynamic bodies of the same color, the body solve doubles
 every Hessian block of the contact (normal, damping and friction) and leaves
-its forces unchanged, which bounds the two simultaneous corrections. After every
-iteration the multiplier is advanced by the relaxed ascent
+its forces unchanged, which bounds the two simultaneous corrections. For the uncoupled
+row, each iteration advances the multiplier by the relaxed ascent
 :math:`\lambda_n \leftarrow \max\big(s\,(\lambda_n + \rho_n C),\ 0\big)`
 (``update_duals_body_body_contacts``). At
 the fixed point :math:`\lambda_n = k\,C` and :math:`f_n = k\,C`: a converged
@@ -780,7 +796,7 @@ For a verified thin-wall mesh recovery contact, VBD temporarily treats positive
 normal stiffness as infinite. The hard constraint carries the load while
 limiting outward correction per step. Its normal force comes from the hard
 constraint solve, so the finite-stiffness relation :math:`f_n = k\,C` does
-not apply during recovery. The pair-averaged material stiffness applies again
+not apply during recovery. Hard recovery rows omit damping. The pair-averaged material stiffness applies again
 when collision detection returns the ordinary SDF manifold.
 
 Friction is a Coulomb bound, not a smooth law: the tangential
@@ -790,8 +806,8 @@ points and :math:`\rho_t` the tangent metric, a 2D response matrix in the
 contact plane, is projected onto the disk
 :math:`\lVert\mathbf{f}_t\rVert \le \mu f_n` in the inverse response metric,
 and :math:`\boldsymbol{\lambda}_t` is advanced and projected onto the disk of
-radius :math:`\mu\lambda_n` in the same dual step. Torsional and rolling
-friction are two further Coulomb bounds on the relative rotation of the two
+radius :math:`\mu f_n^+`, using the updated normal reaction in the same dual
+step. Torsional and rolling friction are two further Coulomb bounds on the relative rotation of the two
 bodies: the torque about the normal is clamped to
 :math:`\mu_{\text{tor}} f_n` and the torque in the contact plane is projected
 onto the disk of radius :math:`\mu_{\text{roll}} f_n`, with the pair's
@@ -799,12 +815,31 @@ onto the disk of radius :math:`\mu_{\text{roll}} f_n`, with the pair's
 :attr:`~newton.ModelBuilder.ShapeConfig.mu_rolling` [m], each the geometric
 mean of the two shapes' values, so a zero on either shape removes that
 resistance for the pair. Each bound only acts on contacts whose
-:class:`~newton.ShapeFrictionMode` enables it. Damping is
-:math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}` while the row
-carries load and the bodies approach.
-The multipliers start from zero in
-every step unless ``rigid_contact_history=True`` warm-starts them from the
-matched contacts of the previous step.
+:class:`~newton.ShapeFrictionMode` enables it.
+
+Normal damping resists only compression gained after contact:
+with :math:`\Delta C` the step's increase of penetration along :math:`\mathbf{n}`,
+the closing increment is :math:`\Delta C_+ = \max\!\big(\min(\Delta C,\, C),\ 0\big)`
+(bounded by both the raw and stabilized penetrations when stabilized) and the
+damping reaction at the fixed point is :math:`f_d = (k_d / h)\,\Delta C_+`,
+excluding travel across an initial gap. For finite normal stiffness, the
+unilateral spring and closing damper are solved together in the normal ALM row
+while the row carries load, placing :math:`k + k_d / h` inside the ALM
+elimination. The stored normal multiplier retains only the elastic reaction,
+while sliding, torsional and rolling friction are bounded by the total
+compressive reaction, including the closing damper. At finite iterations, the
+loading branch is selected by the eliminated auxiliary deformation, which need
+not yet match the geometric
+penetration; the closing-only material law holds at convergence.
+
+Freshly initialized contact multipliers default to zero. With
+``rigid_contact_history=True``, matched contacts can reuse the previous step's
+multipliers. For a closing-damped row, the solver divides any retained normal
+multiplier in excess of the spring force at the stabilized step-start
+compression by :math:`1 + k_d/(h\,k)` before the solve.
+At step start, contact setup bounds retained friction by the retained normal multiplier
+before rescaling the damped seed. During an in-step refresh of a finite closing-damped row,
+it uses the current total normal reaction.
 
 **Particle-body attachments** are compliant augmented-Lagrangian rows of the
 same form as the joint rows (:ref:`vbd-rigid-joints`). With :math:`C =
@@ -894,8 +929,9 @@ Examples
 :ref:`Empirical parameter combinations <vbd-empirical-table>` on the tuning
 page lists one shipped example per scenario, from cloth drape to a gripper on
 a soft pad, and says what each one demonstrates; copy the values from the
-example file. For cables, see the
-:ref:`cable example table <vbd-cable-examples>`.
+example file. For cables and rigid contacts, see the
+:ref:`cable example table <vbd-cable-examples>` and the
+:ref:`rigid-contact example table <vbd-rigid-contact-examples>`.
 
 Runnable examples using :class:`~newton.solvers.SolverVBD` on GitHub:
 

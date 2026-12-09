@@ -1,0 +1,1 @@
+Improve `SolverVBD` normal-contact conditioning on jointed bodies by counting joint constraints, drives, and mimic couplings only along the directions and rotations they hold, and by including support from opposing contacts and loaded joint limits. Recheck convergence at the iteration and substep counts used by existing jointed scenes.

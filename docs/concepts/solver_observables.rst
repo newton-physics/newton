@@ -655,15 +655,15 @@ static shape) by the soft feature; its last three entries are the torque [N·m] 
 the body's center of mass, or about the world origin for a static shape. The force acts at the
 shape-side contact point (``soft_contact_body_pos`` mapped to world space). Negate the force to get
 the force on the soft contact point, and distribute it to the record's particles with
-``soft_contact_barycentric``. All values are the solver's own contact law evaluated once at the
-final configuration of the step -- the forces the last iteration balanced -- not time-step
-averages; records without penetration are zero.
+``soft_contact_barycentric``. Soft-contact values evaluate the contact law at the final
+configuration, rather than averaging over the step; records without penetration are zero.
 
 For soft contacts this is the penalty law at the contact's mixed material stiffness, damping
 on the normal gap rate while the contact point approaches the surface, and regularized Coulomb
-friction on the step's slip, bounded by the elastic normal load. Body-body contacts use the
-compliant ALM contact law with its multipliers. Both evaluations retain the step-start pose history used
-by the iterations.
+friction on the step's slip, bounded by the elastic normal load. Body-body normal and sliding
+forces reevaluate the compliant ALM law with the final multipliers; angular friction reports
+the stored solved couple. At finite iterations, that couple can exceed a limit recomputed
+from the reported normal force. Both evaluations retain the pose history used by the iterations.
 
 Soft self-contact forces are not exported. :class:`~newton.sensors.SensorContact` reads the
 rigid-contact rows, so it reports VBD's body-body contacts, but it does not read the soft rows.
