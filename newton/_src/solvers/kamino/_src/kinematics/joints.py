@@ -5,8 +5,6 @@
 KAMINO: Kinematics: Joints
 """
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp

@@ -3,8 +3,6 @@
 
 """Unit-test utilities for generating random linear system and factorization problems."""
 
-from __future__ import annotations
-
 import numpy as np
 import warp as wp
 

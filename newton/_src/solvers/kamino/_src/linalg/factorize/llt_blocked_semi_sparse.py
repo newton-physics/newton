@@ -3,8 +3,6 @@
 
 """KAMINO: Linear Algebra: Blocked Semi-Sparse LLT (i.e. Cholesky) factorization using Warp's Tile API."""
 
-from __future__ import annotations
-
 from functools import cache
 
 import numpy as np

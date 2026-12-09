@@ -5,8 +5,6 @@
 KAMINO: Detection and removal of the numerically redundant rows of batched symmetric positive semi-definite matrices
 """
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp

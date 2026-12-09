@@ -5,8 +5,6 @@
 Provides an implementation of a Semi-Implicit Euler time-integrator.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 
 import warp as wp

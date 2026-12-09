@@ -12,8 +12,6 @@ joystick polling at fixed rates.  OpenGL must stay on the thread that created
 the context, so rendering always happens on the main thread.
 """
 
-from __future__ import annotations
-
 # Python
 import threading
 import time

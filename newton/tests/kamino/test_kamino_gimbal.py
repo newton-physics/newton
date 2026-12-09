@@ -3,8 +3,6 @@
 
 """Regression tests for Kamino intrinsic-Euler D6 joints."""
 
-from __future__ import annotations
-
 import unittest
 from dataclasses import dataclass
 from itertools import product

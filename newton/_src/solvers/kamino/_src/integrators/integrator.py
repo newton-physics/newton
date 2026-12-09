@@ -5,8 +5,6 @@
 Defines the base class for time-integrators.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 
 import warp as wp
