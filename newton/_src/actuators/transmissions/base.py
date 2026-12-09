@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import warp as wp
+
+if TYPE_CHECKING:
+    from ...sim.model import Model
 
 
 def _row0(rows: wp.array2d[wp.uint32]) -> wp.array[wp.uint32]:
@@ -74,6 +77,20 @@ class TransmissionBase:
             Complete arguments with defaults filled in.
         """
         raise NotImplementedError(f"{cls.__name__} must implement resolve_arguments")
+
+    def attribute_frequencies(
+        self,
+    ) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency, Model.AttributeFrequency]:
+        """Return the frequencies of the positions and velocities the transmission reads and of its output.
+
+        Returns:
+            The frequencies of *positions*, *velocities* and *output*,
+            per joint by default.
+        """
+        from ...sim.model import Model  # noqa: PLC0415
+
+        frequency = Model.AttributeFrequency
+        return frequency.JOINT_COORD, frequency.JOINT_DOF, frequency.JOINT_DOF
 
     def finalize(self, device: wp.Device, num_actuators: int, num_joints: int, requires_grad: bool = False) -> None:
         """Called by :class:`~newton.actuators.Actuator` after construction.

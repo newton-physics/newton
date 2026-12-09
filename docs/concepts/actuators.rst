@@ -54,7 +54,7 @@ An actuator is composed of six building blocks, applied in this order:
 .. code-block:: text
 
    Actuator
-   ├── Sensor        (optional: measures the joint or actuator positions and velocities, e.g. behind a backlash joint)
+   ├── Sensor        (optional: measures the positions and velocities in transmission space, joints or bodies, or in actuator space)
    │   └── SensorEncoder           (encoder behind a passive output joint)
    ├── Transmission  (maps the joints or body onto one actuator coordinate; only with StateSpace.TRANSMISSION)
    │   ├── TransmissionDirect      (default: one joint, effort applied without scaling)

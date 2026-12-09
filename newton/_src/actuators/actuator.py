@@ -27,7 +27,6 @@ from .sensors.base import ActuatorSensorBase
 from .space import StateSpace, _validate_spaces
 from .transmissions.base import TransmissionBase, _row0
 from .transmissions.transmission_direct import TransmissionDirect
-from .transmissions.transmission_site import TransmissionSite
 
 if TYPE_CHECKING:
     from ..sim.builder import ModelBuilder
@@ -970,14 +969,7 @@ class Actuator:
             if self._uses_power_supply
             else []
         )
-        if isinstance(self.transmission, TransmissionSite):
-            pos_frequency, vel_frequency, output_frequency = (frequency.BODY,) * 3
-        else:
-            pos_frequency, vel_frequency, output_frequency = (
-                frequency.JOINT_COORD,
-                frequency.JOINT_DOF,
-                frequency.JOINT_DOF,
-            )
+        pos_frequency, vel_frequency, output_frequency = self.transmission.attribute_frequencies()
         if self.state_space is StateSpace.ACTUATOR:
             state_attrs = [(self.state_pos_attr, frequency.ACTUATOR), (self.state_vel_attr, frequency.ACTUATOR)]
         else:

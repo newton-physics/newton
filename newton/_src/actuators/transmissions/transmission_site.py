@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
 
 from .base import TransmissionBase
+
+if TYPE_CHECKING:
+    from ...sim.model import Model
 
 
 @wp.func
@@ -112,6 +115,10 @@ class TransmissionSite(TransmissionBase):
       ``(force, moment)`` in the world frame with the moment about the
       center of mass. The transmission adds to it, so the caller clears it.
 
+    A sensor in front of this transmission must return the measured body
+    state at the body indices, since the transmission also uses them to look
+    up *body_com*.
+
     With Newton, pass :attr:`State.body_q <newton.State.body_q>` and
     :attr:`State.body_qd <newton.State.body_qd>`, re-pointed whenever the
     states swap, :attr:`Control.body_f <newton.Control.body_f>` as the
@@ -162,6 +169,13 @@ class TransmissionSite(TransmissionBase):
         self.body_q_attr = body_q_attr
         """Attribute on ``sim_state`` holding the body poses."""
         self.custom_inputs = (body_q_attr,)
+
+    def attribute_frequencies(
+        self,
+    ) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency, Model.AttributeFrequency]:
+        from ...sim.model import Model  # noqa: PLC0415
+
+        return (Model.AttributeFrequency.BODY,) * 3
 
     def finalize(self, device: wp.Device, num_actuators: int, num_joints: int, requires_grad: bool = False) -> None:
         if num_joints != 1:
