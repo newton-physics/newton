@@ -101,12 +101,13 @@ class TransmissionSite(TransmissionBase):
     The transmission reads and writes per-body arrays, indexed by the body
     indices the actuator gets as *indices*:
 
-    - *state_pos_attr*: body poses, ``wp.array[wp.transform]``, the body
-      frame in the world frame.
-    - *state_vel_attr*: body velocities, ``wp.array[wp.spatial_vector]``,
+    - *body_q_attr*: body poses, ``wp.array[wp.transform]``, the body
+      frame in the world frame, read from ``sim_state`` as a custom input.
+    - *state_pos_attr* and *state_vel_attr*: with
+      :attr:`StateSpace.TRANSMISSION <newton.actuators.StateSpace.TRANSMISSION>`,
+      the body poses and the body velocities, ``wp.array[wp.spatial_vector]``,
       ``(linear, angular)`` in the world frame with the linear velocity of
-      the center of mass. Read only with
-      :attr:`StateSpace.TRANSMISSION <newton.actuators.StateSpace.TRANSMISSION>`.
+      the center of mass.
     - *control_output_attr*: body wrenches, ``wp.array[wp.spatial_vector]``,
       ``(force, moment)`` in the world frame with the moment about the
       center of mass. The transmission adds to it, so the caller clears it.
@@ -131,6 +132,7 @@ class TransmissionSite(TransmissionBase):
         pose: wp.array[wp.transform],
         gear: wp.array[wp.spatial_vector],
         body_com: wp.array[wp.vec3],
+        body_q_attr: str = "body_q",
     ):
         """Initialize a site transmission.
 
@@ -143,6 +145,7 @@ class TransmissionSite(TransmissionBase):
             body_com: Center of mass of every body in its body frame [m],
                 e.g. :attr:`Model.body_com <newton.Model.body_com>`. The
                 transmission keeps the reference, so it sees later changes.
+            body_q_attr: Attribute on ``sim_state`` holding the body poses.
 
         Raises:
             ValueError: *pose* or *gear* is not a 1-D array of the right dtype.
@@ -156,6 +159,9 @@ class TransmissionSite(TransmissionBase):
         """Force and moment per unit actuator effort in the site frame, shape ``(N,)``."""
         self.body_com = body_com
         """Center of mass of every body in its body frame [m]."""
+        self.body_q_attr = body_q_attr
+        """Attribute on ``sim_state`` holding the body poses."""
+        self.custom_inputs = (body_q_attr,)
 
     def finalize(self, device: wp.Device, num_actuators: int, num_joints: int, requires_grad: bool = False) -> None:
         if num_joints != 1:
@@ -170,7 +176,7 @@ class TransmissionSite(TransmissionBase):
 
     def compute(
         self,
-        positions: wp.array[wp.transform],
+        positions: wp.array[wp.transform] | None,
         velocities: wp.array[wp.spatial_vector] | None,
         pos_indices: wp.array2d[wp.uint32],
         dof_indices: wp.array2d[wp.uint32],
@@ -180,14 +186,16 @@ class TransmissionSite(TransmissionBase):
         output: wp.array[wp.spatial_vector],
         computed_output: wp.array[wp.spatial_vector] | None,
         device: wp.Device | None = None,
+        custom_inputs: dict[str, Any] | None = None,
     ) -> None:
-        if positions is None:
-            raise ValueError("TransmissionSite reads the body poses; pass them in sim_state as state_pos_attr")
+        body_q = (custom_inputs or {}).get(self.body_q_attr)
+        if body_q is None:
+            raise ValueError(f"TransmissionSite reads the body poses; pass them in sim_state as {self.body_q_attr!r}")
         wp.launch(
             kernel=_transmission_site_kernel,
             dim=forces.shape[0],
             inputs=[
-                positions,
+                body_q,
                 self.body_com,
                 forces,
                 computed_forces,

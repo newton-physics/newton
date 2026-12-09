@@ -2769,7 +2769,7 @@ class TestViewerProperties(unittest.TestCase):
         self.assertTrue(inspector._collect(Assignment.MODEL))
         ws.selected = ("body", body)
         inspector._contexts()
-        self.assertFalse(inspector._collect(Assignment.CONTROL))
+        self.assertTrue(inspector._collect(Assignment.CONTROL))
         self.assertTrue(inspector._collect(Assignment.STATE))
         inspector.clear()
         inspector._contexts()

@@ -6634,27 +6634,28 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-            wp.launch(
-                apply_mjc_qfrc_kernel,
-                dim=(nworld, joints_per_world),
-                inputs=[
-                    control.joint_f,
-                    state.joint_q,
-                    model.joint_type,
-                    model.joint_child,
-                    model.body_flags,
-                    model.joint_q_start,
-                    model.joint_qd_start,
-                    model.joint_dof_dim,
-                    model.joint_X_c,
-                    joints_per_world,
-                    self.mj_qd_start,
-                ],
-                outputs=[
-                    qfrc,
-                ],
-                device=model.device,
-            )
+            if control.joint_f is not None:
+                wp.launch(
+                    apply_mjc_qfrc_kernel,
+                    dim=(nworld, joints_per_world),
+                    inputs=[
+                        control.joint_f,
+                        state.joint_q,
+                        model.joint_type,
+                        model.joint_child,
+                        model.body_flags,
+                        model.joint_q_start,
+                        model.joint_qd_start,
+                        model.joint_dof_dim,
+                        model.joint_X_c,
+                        joints_per_world,
+                        self.mj_qd_start,
+                    ],
+                    outputs=[
+                        qfrc,
+                    ],
+                    device=model.device,
+                )
 
         # Runs every step, also without body forces: the free-joint kernel below adds to xfrc_applied.
         nbody = self.mjc_body_to_newton.shape[1]

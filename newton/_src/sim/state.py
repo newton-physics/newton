@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import warp as wp
 
 from ..utils.deprecation import warn_deprecation
@@ -58,6 +60,8 @@ class State:
     State objects are typically created via :meth:`newton.Model.state()` and are used to
     store and update the simulation's current configuration and derived data.
     """
+
+    _DEPRECATED_ATTRIBUTES: ClassVar[frozenset[str]] = frozenset({"body_f"})
 
     def __init__(self) -> None:
         """

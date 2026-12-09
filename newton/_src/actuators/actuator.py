@@ -177,11 +177,11 @@ def _require_array(source: Any, name: str) -> Any:
 
 
 def _collect_custom_inputs(
-    sim_control: Any,
+    source: Any,
     declared: tuple[str, ...],
 ) -> dict[str, Any]:
-    """Read declared Control values without validating them, keyed by attribute."""
-    return {attribute: _get_attribute(sim_control, attribute, None) for attribute in declared}
+    """Read declared values from *source* without validating them, keyed by attribute."""
+    return {attribute: _get_attribute(source, attribute, None) for attribute in declared}
 
 
 @functools.cache
@@ -380,8 +380,8 @@ class Actuator:
         pos_indices: wp.array[wp.uint32] | wp.array2d[wp.uint32] | None = None,
         target_pos_indices: wp.array[wp.uint32] | None = None,
         effort_indices: wp.array[wp.uint32] | wp.array2d[wp.uint32] | None = None,
-        state_pos_attr: str = "joint_q",
-        state_vel_attr: str = "joint_qd",
+        state_pos_attr: str | None = "joint_q",
+        state_vel_attr: str | None = "joint_qd",
         control_target_pos_attr: str | None = "joint_target_q",
         control_target_vel_attr: str | None = "joint_target_qd",
         control_feedforward_attr: str | None = "joint_act",
@@ -399,8 +399,6 @@ class Actuator:
         control_supply_current_attr: str = "actuator_supply_current",
         control_supply_conductance_attr: str = "actuator_supply_conductance",
         state_space: StateSpace | str = StateSpace.TRANSMISSION,
-        actuator_pos_attr: str | None = "actuator_pos",
-        actuator_vel_attr: str | None = "actuator_vel",
     ):
         """Initialize actuator.
 
@@ -433,8 +431,12 @@ class Actuator:
                 as *indices*; the *transmission* writes the effort through
                 them. A 1-D array is the single-joint case. Defaults to
                 *indices*.
-            state_pos_attr: Attribute on sim_state for positions.
-            state_vel_attr: Attribute on sim_state for velocities.
+            state_pos_attr: Attribute on sim_state for positions. With
+                :attr:`StateSpace.ACTUATOR`, the per-actuator positions read
+                through *actuator_indices*, or ``None`` to read zeros.
+            state_vel_attr: Attribute on sim_state for velocities. With
+                :attr:`StateSpace.ACTUATOR`, the per-actuator velocities read
+                through *actuator_indices*, or ``None`` to read zeros.
             control_target_pos_attr: Attribute on sim_control for target positions.
                 ``None`` selects the default ``"joint_target_q"``.
             control_target_vel_attr: Attribute on sim_control for target velocities.
@@ -490,16 +492,10 @@ class Actuator:
                 joint or body state named by *state_pos_attr* and
                 *state_vel_attr*, which the *transmission* maps onto the
                 actuator coordinate. :attr:`StateSpace.ACTUATOR` reads the
-                actuator coordinate directly from *actuator_pos_attr* and
-                *actuator_vel_attr* through *actuator_indices*, and skips
+                actuator coordinate directly from *state_pos_attr* and
+                *state_vel_attr* through *actuator_indices*, and skips
                 mapping the state through the *transmission*, which then
                 only maps the effort.
-            actuator_pos_attr: Attribute on sim_state for the per-actuator
-                positions with :attr:`StateSpace.ACTUATOR`. ``None`` reads
-                zeros.
-            actuator_vel_attr: Attribute on sim_state for the per-actuator
-                velocities with :attr:`StateSpace.ACTUATOR`. ``None`` reads
-                zeros.
         """
         if drive is not None:
             if control is not None:
@@ -577,8 +573,15 @@ class Actuator:
             )
         self.state_space = StateSpace(state_space)
         """Space of the positions and velocities the actuator reads."""
-        self.actuator_pos_attr = actuator_pos_attr
-        self.actuator_vel_attr = actuator_vel_attr
+        if self.state_space is StateSpace.TRANSMISSION and (state_pos_attr is None or state_vel_attr is None):
+            raise ValueError("state_pos_attr and state_vel_attr may be None only with StateSpace.ACTUATOR")
+        if self.state_space is StateSpace.ACTUATOR and (
+            {state_pos_attr, state_vel_attr} & {"joint_q", "joint_qd", *self.transmission.custom_inputs}
+        ):
+            raise ValueError(
+                "With StateSpace.ACTUATOR, state_pos_attr and state_vel_attr name per-actuator arrays or None, "
+                f"got {state_pos_attr!r} and {state_vel_attr!r}"
+            )
         if sensor is not None and self.state_space not in sensor.STATE_SPACES:
             raise NotImplementedError(f"{type(sensor).__name__} does not support {self.state_space!r}")
         self.control = control
@@ -652,7 +655,7 @@ class Actuator:
         if self.state_space is StateSpace.ACTUATOR:
             self._actuator_rows = _as_rows(actuator_indices, "actuator_indices")
             self._sequential_rows = _as_rows(self._sequential_indices, "actuator_indices")
-            if actuator_pos_attr is None or actuator_vel_attr is None:
+            if state_pos_attr is None or state_vel_attr is None:
                 self._zero_state = wp.zeros(self.num_actuators, dtype=wp.float32, device=self.device)
         if command_interface is not None:
             command_interface.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
@@ -975,14 +978,19 @@ class Actuator:
             if self._uses_power_supply
             else []
         )
-        if self.state_space is StateSpace.ACTUATOR:
-            state_attrs = [
-                (self.state_pos_attr, frequency.JOINT_COORD),
-                (self.actuator_pos_attr, frequency.ACTUATOR),
-                (self.actuator_vel_attr, frequency.ACTUATOR),
-            ]
+        if isinstance(self.transmission, TransmissionSite):
+            pos_frequency, vel_frequency, output_frequency = (frequency.BODY,) * 3
         else:
-            state_attrs = [(self.state_pos_attr, frequency.JOINT_COORD), (self.state_vel_attr, frequency.JOINT_DOF)]
+            pos_frequency, vel_frequency, output_frequency = (
+                frequency.JOINT_COORD,
+                frequency.JOINT_DOF,
+                frequency.JOINT_DOF,
+            )
+        if self.state_space is StateSpace.ACTUATOR:
+            state_attrs = [(self.state_pos_attr, frequency.ACTUATOR), (self.state_vel_attr, frequency.ACTUATOR)]
+        else:
+            state_attrs = [(self.state_pos_attr, pos_frequency), (self.state_vel_attr, vel_frequency)]
+        state_attrs += [(name, pos_frequency) for name in self.transmission.custom_inputs]
         target_frequencies = (
             (frequency.ACTUATOR,) * 3
             if self._actuator_space_targets
@@ -992,8 +1000,8 @@ class Actuator:
             (self.control_target_pos_attr, target_frequencies[0]),
             (self.control_target_vel_attr, target_frequencies[1]),
             (self.control_feedforward_attr, target_frequencies[2]),
-            (self.control_output_attr, frequency.JOINT_DOF),
-            (self.control_computed_output_attr, frequency.JOINT_DOF),
+            (self.control_output_attr, output_frequency),
+            (self.control_computed_output_attr, output_frequency),
             *((name, frequency.JOINT_DOF) for name in self.control.custom_inputs),
             *power_supply_attrs,
         ]
@@ -1004,7 +1012,7 @@ class Actuator:
     def _read_actuator_state(self, sim_state: Any) -> tuple[Any, Any, Any, Any]:
         """Return the per-actuator positions and velocities and their ``(1, N)`` index rows."""
         result = []
-        for name in (self.actuator_pos_attr, self.actuator_vel_attr):
+        for name in (self.state_pos_attr, self.state_vel_attr):
             if name is None:
                 result += [self._zero_state, self._sequential_rows]
             else:
@@ -1053,7 +1061,8 @@ class Actuator:
 
         Args:
             sim_state: Object or mapping carrying the arrays named by
-                :attr:`state_pos_attr` and :attr:`state_vel_attr`. Build one
+                :attr:`state_pos_attr` and :attr:`state_vel_attr`, plus the
+                transmission's custom inputs. Build one
                 with :meth:`sim_state`.
             sim_control: Object or mapping carrying the target and output
                 arrays, plus the control's custom inputs and the power supply arrays
@@ -1082,10 +1091,8 @@ class Actuator:
                 "Stateful actuator requires both current_act_state and next_act_state; create them via actuator.state()"
             )
 
-        if self.state_space is StateSpace.ACTUATOR:
-            positions = _get_attribute(sim_state, self.state_pos_attr, None)
-            velocities = _get_attribute(sim_state, self.state_vel_attr, None)
-        else:
+        positions = velocities = None
+        if self.state_space is StateSpace.TRANSMISSION:
             positions = _require_array(sim_state, self.state_pos_attr)
             velocities = _require_array(sim_state, self.state_vel_attr)
 
@@ -1217,6 +1224,9 @@ class Actuator:
             and self.control_computed_output_attr != self.control_output_attr
         ):
             computed_output = _require_array(sim_control, self.control_computed_output_attr)
+        transmission_kwargs = {}
+        if self.transmission.custom_inputs:
+            transmission_kwargs["custom_inputs"] = _collect_custom_inputs(sim_state, self.transmission.custom_inputs)
         self.transmission.compute(
             positions,
             velocities,
@@ -1228,6 +1238,7 @@ class Actuator:
             applied_output,
             computed_output,
             device=self.device,
+            **transmission_kwargs,
         )
 
         # --- 7. State updates (write to next_state) ---

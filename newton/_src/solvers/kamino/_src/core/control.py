@@ -92,6 +92,8 @@ class ControlKamino:
         if self.tau_j is None or other.tau_j is None:
             raise ValueError("Error copying from/to uninitialized ControlKamino")
         wp.copy(other.tau_j, self.tau_j)
+        if other.w_i_e is not None and self.w_i_e is not None:
+            wp.copy(other.w_i_e, self.w_i_e)
 
     def copy_from(self, other: ControlKamino) -> None:
         """
@@ -103,6 +105,8 @@ class ControlKamino:
         if self.tau_j is None or other.tau_j is None:
             raise ValueError("Error copying from/to uninitialized ControlKamino")
         wp.copy(self.tau_j, other.tau_j)
+        if self.w_i_e is not None and other.w_i_e is not None:
+            wp.copy(self.w_i_e, other.w_i_e)
 
     def from_newton(self, control: Control) -> None:
         """Alias arrays from a :class:`newton.Control`.

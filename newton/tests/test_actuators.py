@@ -3757,10 +3757,8 @@ def _quadrotor_actuator(
             body_com=body_com,
         ),
         actuator_indices=wp.array(np.asarray(actuator_indices), dtype=wp.uint32),
-        state_pos_attr="body_q",
-        state_vel_attr="body_qd",
         control_output_attr="body_f",
-        **kwargs,
+        **{"state_pos_attr": "body_q", "state_vel_attr": "body_qd", **kwargs},
     )
 
 
@@ -3868,12 +3866,15 @@ class TestTransmissionSite(unittest.TestCase):
             kd=kd,
             actuator_indices=[3, 1, 4, 0],
             state_space=StateSpace.ACTUATOR,
-            actuator_pos_attr=None,
+            state_pos_attr=None,
+            state_vel_attr="actuator_vel",
             sensor=_ScaledVelocitySensor(),
         )
         self.assertEqual(set(actuator.sim_state().__slots__), {"body_q", "actuator_vel"})
         with self.assertRaisesRegex(NotImplementedError, "StateSpace.ACTUATOR"):
             actuator.set_effort_mode_implicit(None)
+        with self.assertRaisesRegex(ValueError, "per-actuator arrays"):
+            _quadrotor_actuator(body=0, body_com=body_com, state_space=StateSpace.ACTUATOR)
 
         indices = [3, 1, 4, 0]
         speed = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
@@ -3920,8 +3921,8 @@ class TestTransmissionSite(unittest.TestCase):
             body=body,
             body_com=model.body_com,
             state_space=StateSpace.ACTUATOR,
-            actuator_pos_attr=None,
-            actuator_vel_attr=None,
+            state_pos_attr=None,
+            state_vel_attr=None,
         )
         allocation = np.vstack([np.ones(4), _ROTOR_POSITIONS[:, 1], -_ROTOR_POSITIONS[:, 0], _ROTOR_DRAG * _ROTOR_SPIN])
         thrust = np.linalg.solve(allocation, [mass * gravity, 0.0, 0.0, yaw_torque])

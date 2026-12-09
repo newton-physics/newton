@@ -47,6 +47,17 @@ class TransmissionBase:
 
     SHARED_PARAMS: ClassVar[set[str]] = set()
 
+    custom_inputs: tuple[str, ...] = ()
+    """Names of extra ``sim_state`` arrays :meth:`compute` reads.
+
+    :class:`~newton.actuators.Actuator` reads the same-named arrays from
+    ``sim_state`` and passes them to :meth:`compute` as ``custom_inputs``,
+    a dict keyed by name, also with
+    :attr:`StateSpace.ACTUATOR <newton.actuators.StateSpace.ACTUATOR>`,
+    where *positions* and *velocities* are ``None``. They are indexed like
+    the positions in :meth:`compute_state`.
+    """
+
     @classmethod
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
         """Resolve user-provided arguments with defaults.
