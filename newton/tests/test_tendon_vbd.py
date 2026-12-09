@@ -140,26 +140,31 @@ def test_vbd_spin_reaction_matches_capstan_projection(test, device):
         (2.0, [4, 3], np.pi / 4, 0.0, 1.0),
         (2.0, [0.004, 0.003], 0.0, 0.0, 1.0e-6),
     ]
-    cases = [(*case, [0, 0], [0, 0]) for case in cases]
+    cases = [(*case, [0, 0], [0, 0], 0.0) for case in cases]
     # Neighbor damping can change either side from sliding to sticking.
     cases.extend(
         [
-            (2.0, [9, 1], 0.0, 0.0, 1.0, [0, 4], [0, 1]),
-            (2.0, [1, 9], 0.0, 0.0, 1.0, [4, 0], [1, 0]),
-            (2.0, [9, 5], 0.0, 0.0, 1.0, [0, 4], [0, -1]),
+            (2.0, [9, 1], 0.0, 0.0, 1.0, [0, 4], [0, 1], 0.0),
+            (2.0, [1, 9], 0.0, 0.0, 1.0, [4, 0], [1, 0], 0.0),
+            (2.0, [9, 5], 0.0, 0.0, 1.0, [0, 4], [0, -1], 0.0),
+            # Slip stretches the stationary left segment at 1.5 m/s; the moving right anchor supplies only 1 m/s.
+            (2.0, [4, 12], 0.0, 0.0, 1.0, [4, 4], [0, 1], 1.5),
         ]
     )
-    for rho, material, angle_l, angle_r, radius, damping, length_rates in cases:
+    for rho, material, angle_l, angle_r, radius, damping, length_rates, transfer_to_right in cases:
         with test.subTest(rho=rho, material=material, angle_l=angle_l, angle_r=angle_r, radius=radius, damping=damping):
             center = np.array([0.5, 0, 0]) if radius > 1.0e-4 else np.zeros(3)
             contact_l, contact_r = center + np.array([0, radius, 0]), center + np.array([radius, 0, 0])
             direction_l = np.array([np.cos(angle_l), np.sin(angle_l), 0])
             direction_r = np.array([np.sin(angle_r), -np.cos(angle_r), 0])
             rest = 1.0 - 0.01 * np.array(material, dtype=np.float32)
-            # With fixed rest lengths, the previous extension follows from each anchor's motion.
-            start_extension = 1.0 - rest - np.asarray(length_rates) / 60.0
+            elongation_rates = np.asarray(length_rates) + np.array([transfer_to_right, -transfer_to_right])
+            start_extension = 1.0 - rest - elongation_rates / 60.0
             other_rates = [(min(rate, 0.0), max(rate, 0.0)) for rate in reversed(length_rates)]
-            tensions = np.maximum(np.array(material) + np.array(damping) * length_rates, 0.0)
+            damping_rates = np.clip(
+                elongation_rates, np.minimum(length_rates, 0.0).sum(), np.maximum(length_rates, 0.0).sum()
+            )
+            tensions = np.maximum(np.array(material) + np.array(damping) * damping_rates, 0.0)
             poses = [wp.transform_identity()]
             previous_poses = [wp.transform(wp.vec3(0.03, -0.04, 0.0))]
             guide_bodies = [-1, 0, -1]

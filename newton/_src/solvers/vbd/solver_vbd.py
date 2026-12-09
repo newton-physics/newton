@@ -730,7 +730,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 floating-point rounding level. Ignored on CPU.
             tendon_max_sweeps: Maximum capstan material-relaxation sweeps per VBD iteration.
             tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
-                Checked before float32 rest-length writeback; stored forces may differ by rounding.
+                Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
             tendon_settle_atol: Absolute projected capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.

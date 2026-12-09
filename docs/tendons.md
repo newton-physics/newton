@@ -144,10 +144,11 @@ Both tendon-capable solvers expose these controls:
   rollers. The default is `2.0e-3`.
 
 The sweep tolerances apply before segment rest lengths are stored as float32.
-Rounding the stored rest length by half a floating-point increment changes the
-reconstructed tension by that length error divided by compliance. In a stiff
-segment this can exceed the sweep tolerance; increasing the sweep budget
-cannot recover precision lost on writeback.
+For a taut segment, a rest-length rounding error changes the reconstructed
+elastic tension by the length error divided by compliance. When damping is
+within its stroke limits, the tension error also includes the length error
+times `damping / dt`. On stiff segments the stored forces can miss the sweep
+tolerance even after the projected forces have converged.
 
 XPBD solves tendon stretch and rolling slip as constraint rows. VBD evaluates
 the same routed material state as body force and positive-semidefinite local
