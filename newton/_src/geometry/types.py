@@ -844,7 +844,7 @@ class Mesh:
             uvs=self.uvs.copy() if self.uvs is not None else None,
             color=self.color,
             opacity=self.opacity,
-            # A read-only texture (flag "W" unset), such as a shared UDIM atlas, cannot change, so copies share it.
+            # Share a read-only texture (flag "W" unset), such as a UDIM atlas that owns its pixels.
             texture=self._texture
             if self._texture is None or isinstance(self._texture, str) or not self._texture.flags["W"]
             else self._texture.copy(),

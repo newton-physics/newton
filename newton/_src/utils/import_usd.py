@@ -42,6 +42,7 @@ from ..solvers.mujoco.utils import (
 from ..usd import require_newton_usd_schemas
 from ..usd import utils as usd
 from ..usd._asset_download import resolve_usd_from_url  # noqa: F401
+from ..usd._mesh_loading import _UNMATERIALED_VISUAL_COLOR
 from ..usd._resolution_policy import (
     _PhysicsMaterial,
     _resolve_physics_material,
@@ -50,7 +51,6 @@ from ..usd._resolution_policy import (
 from ..usd.particles import find_particle_prims, import_particles
 from ..usd.schema_resolver import PrimType, SchemaResolver, SchemaResolverManager
 from ..usd.schemas import SchemaResolverNewton
-from .color import color_linear_to_srgb
 from .deprecation import warn_deprecation
 from .import_usd_deformable_attachments import (
     _deformable_import_attachments,
@@ -75,13 +75,6 @@ from .import_usd_deformable_volume import _deformable_import_volume
 logger = logging.getLogger(__name__)
 
 AttributeFrequency = Model.AttributeFrequency
-
-
-# `UsdPreviewSurface`'s schema default for `diffuseColor`. A visual shape whose prim binds no
-# material is given this rather than left for ModelBuilder's per-shape debug palette, which
-# would render an unmaterialed scene in colours the asset never authored. Display-encoded to
-# match the colours that are resolved from a material.
-_UNMATERIALED_VISUAL_COLOR = color_linear_to_srgb((0.18, 0.18, 0.18))
 
 
 def _is_uniform_scale(scale, rel_tol: float = 1.0e-6) -> bool:

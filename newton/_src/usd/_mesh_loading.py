@@ -16,8 +16,8 @@ import numpy as np
 
 from ..exceptions import NewtonWarning
 from ..geometry import Mesh
-from ..utils.color import ColorSpace
-from ..utils.texture import linear_texture_to_srgb, load_texture
+from ..utils.color import ColorSpace, color_linear_to_srgb
+from ..utils.texture import _read_texture_file, _TextureLoadError, linear_texture_to_srgb
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,15 @@ except ImportError:
     UsdShade = None
 
 
+# `UsdPreviewSurface`'s schema default for `diffuseColor`. A visual shape whose prim binds no
+# material is given this rather than left for ModelBuilder's per-shape debug palette, which
+# would render an unmaterialed scene in colours the asset never authored. Display-encoded to
+# match the colours that are resolved from a material.
+_UNMATERIALED_VISUAL_COLOR = color_linear_to_srgb((0.18, 0.18, 0.18))
+# Slack for UVs authored on a tile border or with small exporter overshoot, such as -1e-5.
+_UDIM_UV_TOLERANCE = 1.0e-4
+
+
 class _UdimTexture(NamedTuple):
     """An authored texture whose concrete files depend on the mesh's transformed UVs."""
 
@@ -37,7 +46,12 @@ class _UdimTexture(NamedTuple):
     color_space: ColorSpace
 
     def apply_to(self, meshes: Sequence[Mesh]) -> None:
-        """Pack the tiles sampled by these meshes once and compose each mesh's existing UV transform."""
+        """Pack the tiles sampled by these meshes once and compose each mesh's existing UV transform.
+
+        A mesh that receives the atlas gets white so the texture is not tinted. A mesh the atlas
+        cannot cover keeps its material color, or the unmaterialed grey if it has none.
+        """
+        tol = _UDIM_UV_TOLERANCE
         spans = []
         for mesh in meshes:
             if mesh.uvs is None or len(mesh.uvs) == 0:
@@ -45,8 +59,6 @@ class _UdimTexture(NamedTuple):
             matrix = np.asarray(mesh.texture_transform)
             uv = mesh.uvs @ matrix[:, :2].T + matrix[:, 2]
             lower, upper = uv.min(axis=0), uv.max(axis=0)
-            # Allow roundoff at tile edges after an authored scale or rotation.
-            tol = 1e-6
             if not (np.all(lower >= -tol) and upper[0] <= 10 + tol and upper[1] <= 1 + tol):
                 logger.warning("Skipping UDIM texture %s: mesh UVs extend outside tiles 1001-1010.", self.path)
                 continue
@@ -54,31 +66,46 @@ class _UdimTexture(NamedTuple):
             left = min(9, math.floor(lower[0] + tol))
             right = max(left, math.ceil(upper[0] - tol) - 1)
             spans.append((mesh, range(left, right + 1)))
-        if not spans:
-            return
 
-        columns = sorted({column for _, span in spans for column in span})
+        textured = set()
+        if spans:
+            atlas = self._build_atlas(sorted({column for _, span in spans for column in span}))
+            if atlas is not None:
+                image, first, count, missing = atlas
+                for mesh, span in spans:
+                    if missing.isdisjoint(span):
+                        matrix = np.array(mesh.texture_transform)
+                        matrix[0, 2] -= first
+                        matrix[0] /= count
+                        mesh.texture_transform = matrix
+                        mesh.texture = image
+                        mesh.color = (1.0, 1.0, 1.0)
+                        textured.add(id(mesh))
+        for mesh in meshes:
+            if id(mesh) not in textured and mesh.color is None:
+                mesh.color = _UNMATERIALED_VISUAL_COLOR
+
+    def _build_atlas(self, columns: list[int]) -> tuple[np.ndarray, int, int, set[int]] | None:
+        """Load the given tile columns into one read-only horizontal image.
+
+        Returns:
+            The image, its first column, its column count, and the columns that failed to load,
+            or ``None`` if no tile loaded.
+        """
         first = columns[0]
         count = columns[-1] - first + 1
         atlas = None
         missing = set()
         mismatched = []
         for column in columns:
-            tile = self.path.replace("<UDIM>", str(1001 + column))
-            failure = None
-            # A tile that fails to load is skipped asset content, so log it instead of warning.
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                pixels = load_texture(tile)
-            if pixels is None and caught:
-                # The last record is load_texture()'s failure warning; log that one.
-                failure = caught.pop()
-            # Re-emit every other warning so the caller's filters still apply to it.
-            for record in caught:
-                warnings.warn_explicit(record.message, record.category, record.filename, record.lineno)
+            tile = UsdShade.UdimUtils.ReplaceUdimPattern(self.path, str(1001 + column))
+            # A tile that fails to load is skipped asset content, so it is logged rather than warned.
+            try:
+                pixels = _read_texture_file(tile)
+            except _TextureLoadError as exc:
+                logger.warning("Skipping UDIM tile for meshes that sample it: %s", exc)
+                pixels = None
             if pixels is None:
-                reason = str(failure.message) if failure is not None else "unreadable image"
-                logger.warning("Skipping UDIM tile %s for meshes that sample it: %s", tile, reason)
                 missing.add(column)
                 continue
             if atlas is None:
@@ -105,15 +132,10 @@ class _UdimTexture(NamedTuple):
                 width,
                 height,
             )
-        if atlas is not None:
-            atlas.setflags(write=False)
-            for mesh, span in spans:
-                if missing.isdisjoint(span):
-                    matrix = np.array(mesh.texture_transform)
-                    matrix[0, 2] -= first
-                    matrix[0] /= count
-                    mesh.texture_transform = matrix
-                    mesh.texture = atlas
+        if atlas is None:
+            return None
+        atlas.setflags(write=False)
+        return atlas, first, count, missing
 
 
 def _create_mesh(source=None, *, prim=None, **kwargs) -> Mesh:

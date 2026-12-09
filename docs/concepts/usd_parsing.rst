@@ -752,13 +752,14 @@ attribute has no color-space metadata or ``auto``.
 
 For a mesh whose transformed UVs use a contiguous span of UDIM tiles in the
 first row (1001 through 1010), Newton packs that span into one horizontal
-base-color texture, shared by meshes using the same tile pattern and color
+base-color texture, shared by meshes using the same UDIM texture and color
 space in a USD import. It composes the atlas mapping with the authored
 ``UsdTransform2d`` and preserves the mesh UVs. Each atlas side is limited to
 4096 pixels, and tiles that differ in size from the first loaded tile are
 resampled to its size with a warning. Texture filtering can blend adjacent
 tiles at their edges.
-A mesh that requires another row or a missing tile imports without the texture.
+A mesh that requires another row or a missing tile imports without the texture
+and keeps its material color, or the mid-grey default if it has none.
 
 Gaussian splat spherical-harmonics radiance uses the color space of its
 coefficient attribute only (``radiance:sphericalHarmonicsCoefficients``, or its

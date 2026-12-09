@@ -1,0 +1,1 @@
+`Mesh.copy()` now shares a read-only texture array with the copy instead of duplicating it. Writable texture arrays are still copied; pass `np.array(mesh.texture)` to the copy's `texture` if it needs its own writable image.

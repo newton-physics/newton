@@ -6758,9 +6758,14 @@ def Xform "Articulation" (
                 builder = newton.ModelBuilder()
                 result = builder.add_usd(composed)
             self.assertTrue(any("albedo.1003.png" in line for line in logs.output))
-            self.assertIsNone(builder.shape_source[result["path_shape_map"][shape_path]].texture)
-            other_texture = builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture
-            np.testing.assert_array_equal(other_texture[0, 0], (0, 0, 255, 127))
+            skipped = result["path_shape_map"][shape_path]
+            other = result["path_shape_map"]["/Body/Other"]
+            self.assertIsNone(builder.shape_source[skipped].texture)
+            np.testing.assert_array_equal(builder.shape_source[other].texture[0, 0], (0, 0, 255, 127))
+            # Shapes take their color from the atlas pass: the material's base color without the texture,
+            # white with it.
+            np.testing.assert_allclose(builder.shape_color[skipped], color_linear_to_srgb((0.25, 0.5, 0.75)), rtol=1e-6)
+            np.testing.assert_allclose(builder.shape_color[other], (1.0, 1.0, 1.0))
 
     @requires("pxr.Usd", "PIL")
     def test_horizontal_udim_http_subset(self):

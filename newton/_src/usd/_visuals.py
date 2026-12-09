@@ -22,6 +22,8 @@ from ._mesh_loading import _UdimTexture
 if TYPE_CHECKING:
     from pxr import Usd
 
+    from ..sim.builder import ModelBuilder
+
 logger = logging.getLogger(__name__)
 
 
@@ -65,6 +67,7 @@ class _UsdVisuals:
     def __init__(self, stage: Usd.Stage):
         self.stage = stage
         self._udim_meshes: dict[_UdimTexture, list[Mesh]] = {}
+        self._udim_resolved = False
         self.material_props_cache: dict[str, dict[str, Any]] = {}
         self.mesh_cache: dict[tuple[str, bool, bool], Mesh] = {}
         self.material_mesh_cache: dict[tuple[str | None, ...], Mesh] = {}
@@ -117,11 +120,10 @@ class _UsdVisuals:
     def apply_visual_material(self, mesh: Mesh, material_props: dict[str, Any]) -> None:
         """Apply one resolved USD visual material to its owning mesh."""
         texture = material_props.get("texture")
-        if isinstance(texture, _UdimTexture):
-            self._udim_meshes.setdefault(texture, []).append(mesh)
-        elif texture is not None:
+        udim = texture if isinstance(texture, _UdimTexture) else None
+        if texture is not None and udim is None:
             mesh.texture = texture
-        if texture is not None or mesh.texture is not None:
+        if mesh.texture is not None:
             # Textures provide albedo; do not tint them with the shape palette.
             mesh.color = (1.0, 1.0, 1.0)
         elif material_props.get("color") is not None:
@@ -132,11 +134,36 @@ class _UsdVisuals:
             if value is not None:
                 setattr(mesh, key, value)
 
-    def resolve_udim_textures(self) -> None:
-        """Share one atlas across the meshes using each tile pattern and color space in this import."""
-        for texture, meshes in self._udim_meshes.items():
-            texture.apply_to(meshes)
+        # The atlas sets the final texture, transform, and color once all meshes sharing it are known.
+        if udim is not None:
+            if self._udim_resolved:
+                # Registered after the shared atlases were built: give this mesh its own.
+                udim.apply_to([mesh])
+            else:
+                self._udim_meshes.setdefault(udim, []).append(mesh)
+
+    def resolve_udim_textures(self, builder: ModelBuilder) -> None:
+        """Share one atlas across the meshes using each UDIM texture and color space in this import.
+
+        Shapes copy their color from their mesh when added, so the shapes of these meshes take the
+        color the atlas pass settles on. Meshes registered afterwards are resolved immediately.
+
+        Args:
+            builder: Builder holding the shapes added so far in this import.
+        """
+        meshes = {id(mesh) for group in self._udim_meshes.values() for mesh in group}
+        for texture, group in self._udim_meshes.items():
+            texture.apply_to(group)
         self._udim_meshes.clear()
+        self._udim_resolved = True
+        if meshes:
+            for shape, source in enumerate(builder.shape_source):
+                if id(source) in meshes:
+                    builder.shape_color[shape] = (
+                        float(source.color[0]),
+                        float(source.color[1]),
+                        float(source.color[2]),
+                    )
 
     def get_mesh_with_material(
         self,

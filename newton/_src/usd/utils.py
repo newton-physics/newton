@@ -1889,7 +1889,7 @@ def _resolve_asset_path(
     if os.path.isabs(asset_path):
         return asset_path
 
-    if "<UDIM>" in asset_path and asset_attr is not None:
+    if asset_attr is not None and UsdShade.UdimUtils.IsUdimIdentifier(asset_path):
         # A relative pattern is anchored at the layer that supplied its value, including through references.
         layer = next(
             (spec.layer for spec in asset_attr.GetPropertyStack() if spec.HasDefaultValue()),
@@ -2071,7 +2071,7 @@ def _resolve_color_texture_asset(
         "Color texture",
         asset_attr.GetPath() if asset_attr is not None else prim.GetPath(),
     )
-    if "<UDIM>" in texture:
+    if UsdShade.UdimUtils.IsUdimIdentifier(texture):
         return _UdimTexture(texture, color_space)
     if color_space == ColorSpace.SRGB:
         return texture
