@@ -709,6 +709,13 @@ def _make_check_kernel():
 ###
 
 
+def _overlap(a: wp.array, b: wp.array) -> bool:
+    """Whether the memory spans of two arrays overlap, which empty arrays never do."""
+    if a.capacity == 0 or b.capacity == 0:
+        return False
+    return a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
+
+
 class RedundantRowShift:
     """
     Drops the numerically redundant rows of a diagonal block of batched symmetric positive semi-definite matrices.
@@ -746,6 +753,12 @@ class RedundantRowShift:
         block_dim: The number of threads per world of the elimination. Must be a power of two of at least 32.
         check: Whether to allocate the scratch of :meth:`check`.
         sparse: Whether to allocate the blocks assembled by :meth:`assemble`.
+        factor_scratch: An array of shape ``(num_worlds, size)`` with ``size >= max_rows**2`` holding the factors
+            of :meth:`check` instead of an allocated one, only with ``check``, e.g. the factors of a matrix factorized after each
+            :meth:`detect`. Its content is overwritten by :meth:`detect` and :meth:`check`, so it must not overlap
+            the matrices loaded with :meth:`load`.
+        block_scratch: An array like ``factor_scratch``, not overlapping it, holding the blocks factorized by
+            :meth:`check`.
         device: The device on which to allocate the scratch memory.
     """
 
@@ -757,12 +770,18 @@ class RedundantRowShift:
         block_dim: int = 512,
         check: bool = False,
         sparse: bool = False,
+        factor_scratch: wp.array2d[wp.float32] | None = None,
+        block_scratch: wp.array2d[wp.float32] | None = None,
         device: wp.DeviceLike = None,
     ):
         if not 0.0 <= threshold < 1.0:
             raise ValueError(f"Invalid threshold: {threshold}. Must be in the range [0, 1).")
         if block_dim < 32 or block_dim & (block_dim - 1):
             raise ValueError(f"Invalid block dimension: {block_dim}. Must be a power of two of at least 32.")
+        if not check and (factor_scratch is not None or block_scratch is not None):
+            raise ValueError("The scratch arrays of the checks require `check`.")
+        if factor_scratch is not None and block_scratch is not None and _overlap(factor_scratch, block_scratch):
+            raise ValueError("The factor and block scratch arrays must not overlap.")
         device = wp.get_device(device)
         self.threshold = threshold
         self.block_dim = block_dim
@@ -810,8 +829,8 @@ class RedundantRowShift:
         # Allocate the scratch of the checks
         self._factor = None
         if check:
-            self._factor = wp.zeros((num_worlds, rows * rows), dtype=wp.float32, device=device)
-            self._ordered_block = wp.zeros((num_worlds, rows * rows), dtype=wp.float32, device=device)
+            self._factor = self._scratch(factor_scratch, "factor_scratch", rows, device)
+            self._ordered_block = self._scratch(block_scratch, "block_scratch", rows, device)
             self._factor_dim = wp.zeros(num_worlds, dtype=wp.int32, device=device)
             self._num_kept = wp.zeros(num_worlds, dtype=wp.int32, device=device)
             self._position = wp.zeros((num_worlds, rows), dtype=wp.int32, device=device)
@@ -857,6 +876,24 @@ class RedundantRowShift:
         self._num_rows: wp.array[wp.int32] | None = None
         self._shift_matrix = False
 
+    def _scratch(self, array: wp.array | None, name: str, rows: int, device: wp.Device) -> wp.array2d[wp.float32]:
+        """Validate a scratch array of the checks provided by the caller, or allocate one if ``None``."""
+        if array is None:
+            return wp.zeros((self.num_worlds, rows * rows), dtype=wp.float32, device=device)
+        if (
+            array.dtype != wp.float32
+            or array.ndim != 2
+            or array.shape[0] != self.num_worlds
+            or array.shape[1] < rows * rows
+            or not array.is_contiguous
+            or array.device != device
+        ):
+            raise ValueError(
+                f"Invalid `{name}`: expected a contiguous float32 array of shape ({self.num_worlds}, >= {rows * rows}) "
+                f"on {device}, got {array.dtype.__name__} of shape {array.shape} on {array.device}."
+            )
+        return array
+
     def reset(self, world_mask: wp.array[wp.bool] | None = None):
         """
         Clears the shifted rows of all worlds, or of the worlds selected by ``world_mask``,
@@ -899,6 +936,8 @@ class RedundantRowShift:
             shift_matrix: Whether :meth:`detect` and :meth:`update_shifts` add :attr:`shifts` to the
                 diagonal of ``D``.
         """
+        if self._factor is not None and (_overlap(D, self._factor) or _overlap(D, self._ordered_block)):
+            raise ValueError("The matrices must not overlap the scratch of the checks.")
         self._source = (dim, row_offset, D)
         self._num_rows = num_rows
         self._shift_matrix = shift_matrix

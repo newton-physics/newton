@@ -105,10 +105,8 @@ class _VariantOptions:
     """
 
     shape_count: int
-    row_shapes: np.ndarray
-    """Variant row of each option."""
-    variant_shapes: np.ndarray
-    """Variant shape of each option."""
+    set_options: list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+    """Per variant set, its bodies' first rows and each option's row offset and variant shape."""
     variant_types: np.ndarray
     """Shape type of each variant shape."""
     variant_collides: np.ndarray
@@ -119,7 +117,8 @@ class _VariantOptions:
     def any(self, variant_mask: np.ndarray) -> np.ndarray:
         """Per shape, whether it is a variant row that can hold a variant shape in ``variant_mask``."""
         mask = np.zeros(self.shape_count, dtype=bool)
-        mask[self.row_shapes[variant_mask[self.variant_shapes]]] = True
+        for row_starts, offsets, options in self.set_options:
+            mask[row_starts[:, None] + np.unique(offsets[variant_mask[options]])] = True
         return mask
 
     def may_be(self, shape_types: np.ndarray, types: tuple[int, ...], colliding_only: bool = True) -> np.ndarray:
@@ -132,18 +131,23 @@ class _VariantOptions:
     def reachable(self, shape_mask: np.ndarray) -> np.ndarray:
         """Per variant shape, whether a variant row in ``shape_mask`` can hold it."""
         mask = np.zeros(len(self.variant_types), dtype=bool)
-        mask[self.variant_shapes[shape_mask[self.row_shapes]]] = True
+        for row_starts, offsets, options in self.set_options:
+            offset_values, option_offset = np.unique(offsets, return_inverse=True)
+            offset_in_mask = shape_mask[row_starts[:, None] + offset_values].any(axis=0)
+            mask[options[offset_in_mask[option_offset]]] = True
         return mask
 
     def type_bits(self) -> tuple[np.ndarray, np.ndarray]:
         """Variant rows and, for each, a bit per type of the colliding variant shapes it can hold."""
         bits = np.zeros(self.shape_count, dtype=np.int64)
-        option_bits = np.where(
-            self.variant_collides[self.variant_shapes],
-            np.left_shift(1, self.variant_types[self.variant_shapes].astype(np.int64)),
-            0,
-        )
-        np.bitwise_or.at(bits, self.row_shapes, option_bits)
+        for row_starts, offsets, options in self.set_options:
+            option_bits = np.where(
+                self.variant_collides[options], np.left_shift(1, self.variant_types[options].astype(np.int64)), 0
+            )
+            offset_values, option_offset = np.unique(offsets, return_inverse=True)
+            offset_bits = np.zeros(len(offset_values), dtype=np.int64)
+            np.bitwise_or.at(offset_bits, option_offset, option_bits)
+            bits[row_starts[:, None] + offset_values] |= offset_bits
         rows = np.flatnonzero(self.row_mask)
         return rows, bits[rows]
 
@@ -152,14 +156,14 @@ def _variant_options(model: Model) -> _VariantOptions | None:
     """The variant shapes the model's variant rows can hold, or ``None`` without variant rows."""
     if not model._has_variant_rows:
         return None
-    row_shapes, variant_shapes = model._variant_row_options()
+    set_options = model._variant_set_options()
     row_mask = np.zeros(model.shape_count, dtype=bool)
-    row_mask[row_shapes] = True
+    for row_starts, offsets, _options in set_options:
+        row_mask[row_starts[:, None] + np.unique(offsets)] = True
     geometry = model._variant_shape_geometry
     return _VariantOptions(
         shape_count=model.shape_count,
-        row_shapes=row_shapes,
-        variant_shapes=variant_shapes,
+        set_options=set_options,
         variant_types=geometry["shape_type"].numpy(),
         variant_collides=(geometry["shape_flags"].numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0,
         row_mask=row_mask,
