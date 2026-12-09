@@ -192,7 +192,11 @@ def test_adaptive_initialization_follows_time_step_changes(test, device):
 
 
 def test_adaptive_initialization_restores_support_on_coupling_restart(test, device):
-    """A coupling iteration that repeats a step starts from the support force of its first pass."""
+    """A coupling iteration that repeats a step starts from the support force of its first pass.
+
+    Between the passes, a force-only proxy notification (as a coupled solver sends for a particle
+    proxy) must not replace the support that the restart restores.
+    """
     _model, solver, pipeline, contacts, state_in, state_out = _resting_sheet(device, iterations=1)
     q_start = wp.clone(state_in.particle_q)
     qd_start = wp.clone(state_in.particle_qd)
@@ -206,6 +210,7 @@ def test_adaptive_initialization_restores_support_on_coupling_restart(test, devi
         pipeline.collide(state_in, contacts)
         solver.step(state_in, state_out, None, contacts, _DT)
         results.append(state_out.particle_q.numpy().astype(np.float64))
+        solver.coupling_notify_input_state_update(state_in, newton.StateFlags.PARTICLE_F, dt=_DT)
     np.testing.assert_array_equal(results[1], results[0])
 
 
