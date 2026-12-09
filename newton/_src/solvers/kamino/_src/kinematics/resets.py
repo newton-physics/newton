@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import warp as wp
 
-from ..core.joints import D6JointAxes, JointCorrectionMode, JointDoFType
+from ..core.joints import JointCorrectionMode, JointDoFType
 from ..core.model import ModelKamino
 from ..core.state import StateKamino
 from ..kinematics.joints import (
@@ -224,7 +224,7 @@ def _reset_joints_state_from_bodies_state(
     rotation_correction: int,
     joint_world_id: wp.array[wp.int32],
     joint_dof_type: wp.array[wp.int32],
-    joint_d6_axes: wp.array[D6JointAxes],
+    joint_d6_layout: wp.array[wp.int32],
     joint_coords_offset: wp.array[wp.int32],
     joint_dofs_offset: wp.array[wp.int32],
     joint_kinematic_cts_offset: wp.array[wp.int32],
@@ -235,6 +235,7 @@ def _reset_joints_state_from_bodies_state(
     joint_X_Bj: wp.array[wp.mat33f],
     joint_X_Fj: wp.array[wp.mat33f],
     joint_q_0: wp.array[wp.float32],
+    angular_q_ref: wp.array[wp.float32],
     body_q: wp.array[wp.transformf],
     body_u: wp.array[wp.spatial_vectorf],
     world_mask: wp.array[wp.bool],  # None also supported
@@ -287,16 +288,17 @@ def _reset_joints_state_from_bodies_state(
     # Evaluate joint coordinates/velocity from relative motion
     if dof_type == JointDoFType.D6:
         write_d6_joint_motion(
-            joint_d6_axes[jid],
+            joint_d6_layout[jid],
             rotation_correction,
             dofs_offset,
             coords_offset,
             r_j,
             q_j,
             u_j,
-            joint_q_0,
+            angular_q_ref if angular_q_ref else joint_q_0,
             joint_q,
             joint_u,
+            True,
         )
     else:
         _compute_and_write_joint_coords_and_vel(
@@ -707,6 +709,7 @@ def reset_joints_state_from_bodies_state(
     world_mask: wp.array[wp.bool] | None = None,
     *,
     rotation_correction: int = JointCorrectionMode.CONTINUOUS,
+    angular_q_ref: wp.array[wp.float32] | None = None,
 ):
     """
     Reset joint-based components of the state given body poses and velocities, inferring consistent
@@ -716,7 +719,8 @@ def reset_joints_state_from_bodies_state(
         model: Kamino model.
         state: Kamino state.
         world_mask: Per-world boolean mask. If provided, indicates in which worlds to perform the operation.
-        rotation_correction: Angular coordinate correction mode for general D6 joints.
+        rotation_correction: Angular coordinate correction mode for D6 joints.
+        angular_q_ref: Joint coordinates used to select equivalent angles. Defaults to the model coordinates.
     """
     wp.launch(
         _reset_joints_state_from_bodies_state,
@@ -725,7 +729,7 @@ def reset_joints_state_from_bodies_state(
             rotation_correction,
             model.joints.wid,
             model.joints.dof_type,
-            model.joints.d6_axes,
+            model.joints.d6_layout,
             model.joints.coords_offset,
             model.joints.dofs_offset,
             model.joints.kinematic_cts_offset,
@@ -736,6 +740,7 @@ def reset_joints_state_from_bodies_state(
             model.joints.X_Bj,
             model.joints.X_Fj,
             model.joints.q_j_0,
+            angular_q_ref,
             state.q_i,
             state.u_i,
             world_mask,

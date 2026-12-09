@@ -15,7 +15,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.kamino._src.core.joints import JointActuationType, JointDoFType
+from newton._src.solvers.kamino._src.core.joints import JointActuationType, JointDoFType, d6_layout_counts
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton.tests import get_kamino_testing_asset
 
@@ -174,7 +174,7 @@ def actuator_coords_from_units(
     """Helper generating actuator coords for a model, given one value to use per type of physical unit."""
     coords = []
     joint_dof_type_np = model.joints.dof_type.numpy()
-    joint_d6_axes = model.joints.d6_axes.numpy()
+    linear_counts, angular_counts = d6_layout_counts(model.joints.d6_layout.numpy())
     joint_act_type_np = model.joints.act_type.numpy()
     if use_fk_actuators and model.joints.fk_act_flag is not None:
         fk_act_flags = model.joints.fk_act_flag.numpy()
@@ -187,9 +187,8 @@ def actuator_coords_from_units(
             continue
         dof_type = joint_dof_type_np[jid]
         if dof_type == JointDoFType.D6:
-            axes = joint_d6_axes[jid]
-            coords.extend([pos_val] * axes["linear_count"])
-            coords.extend([angle_val] * axes["angular_count"])
+            coords.extend([pos_val] * linear_counts[jid])
+            coords.extend([angle_val] * angular_counts[jid])
         elif dof_type == JointDoFType.FREE:
             coords.extend([pos_val, pos_val, pos_val, quat_val, quat_val, quat_val, quat_val])
         elif dof_type == JointDoFType.SPHERICAL:
@@ -206,7 +205,7 @@ def actuator_dofs_from_units(
     """Helper generating actuator dofs for a model, given one value to use per type of physical unit."""
     dofs = []
     joint_dof_type_np = model.joints.dof_type.numpy()
-    joint_d6_axes = model.joints.d6_axes.numpy()
+    linear_counts, angular_counts = d6_layout_counts(model.joints.d6_layout.numpy())
     joint_act_type_np = model.joints.act_type.numpy()
     if use_fk_actuators and model.joints.fk_act_flag is not None:
         fk_act_flags = model.joints.fk_act_flag.numpy()
@@ -219,9 +218,8 @@ def actuator_dofs_from_units(
             continue
         dof_type = joint_dof_type_np[jid]
         if dof_type == JointDoFType.D6:
-            axes = joint_d6_axes[jid]
-            dofs.extend([lin_vel_val] * axes["linear_count"])
-            dofs.extend([ang_vel_val] * axes["angular_count"])
+            dofs.extend([lin_vel_val] * linear_counts[jid])
+            dofs.extend([ang_vel_val] * angular_counts[jid])
         elif dof_type == JointDoFType.FREE:
             dofs.extend([lin_vel_val, lin_vel_val, lin_vel_val, ang_vel_val, ang_vel_val, ang_vel_val])
         elif dof_type == JointDoFType.SPHERICAL:

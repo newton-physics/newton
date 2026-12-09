@@ -264,7 +264,7 @@ class TestGimbal(NewtonTestCase):
         solver = SolverKamino(model)
         joints = solver._model_kamino.joints
         self.assertEqual(joints.dof_type.numpy()[d6], JointDoFType.D6)
-        self.assertEqual(joints.d6_axes.numpy()["third_axis_sign"][d6], 1.0)
+        self.assertEqual(bool(joints.d6_layout.numpy()[d6] & 16), False)
 
     def test_left_handed_d6_dynamics_layout(self):
         """Store a left-handed rotational D6 dynamics layout."""
@@ -272,7 +272,7 @@ class TestGimbal(NewtonTestCase):
         solver = SolverKamino(model)
         joints = solver._model_kamino.joints
         self.assertEqual(joints.dof_type.numpy()[d6], JointDoFType.D6)
-        self.assertEqual(joints.d6_axes.numpy()["third_axis_sign"][d6], -1.0)
+        self.assertEqual(bool(joints.d6_layout.numpy()[d6] & 16), True)
 
     def test_gimbal_rejects_nonorthogonal_axes(self):
         """Reject a gimbal whose axes are not an orthonormal basis."""

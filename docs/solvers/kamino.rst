@@ -505,9 +505,12 @@ must consist of unit-length, mutually orthogonal axes. Both families must
 use the same orthonormal frame, so every linear axis must be parallel or
 perpendicular to every angular axis. Either direction along a frame axis
 is allowed. Omitted degrees of freedom are locked.
-Fixed, prismatic, and revolute joints use the same internal layout as D6.
-If an initial pose violates a joint constraint, the shared residuals can
-change its recovery trajectory.
+Fixed, prismatic, revolute, cylindrical, universal, gimbal, and Cartesian
+joints use the same internal layout. Kamino folds the angular basis into both
+joint frames and stores the linear axis order and signs in a packed layout
+shared by dynamics and forward kinematics. The coordinates, rates, and efforts
+remain in the authored axis order. If an initial pose violates a joint
+constraint, the shared residuals can change its recovery trajectory.
 On models with D6 joints, issue ``ModelFlags.JOINT_PROPERTIES`` notifications
 outside CUDA graph capture so Kamino can validate axis updates.
 
@@ -518,16 +521,20 @@ order about successive rotated axes. Two angular axes give universal-joint
 rotation and three give gimbal rotation.
 
 Each active axis supports position limits, direct effort, implicit drives,
-effort limits, armature, damping, and Coulomb friction. With three angular
-axes, individual Euler rates become indeterminate at gimbal lock. Kamino
-uses the minimum-norm rate split at float32 rank loss and the exact coordinate
-derivative at regular poses.
+effort limits, armature, damping, and Coulomb friction. Kamino's optional
+forward kinematics solver supports D6 joints in closed loops.
 
-Set ``use_fk_solver=True`` to initialize a model with Kamino's optional
-forward kinematics solver, including D6 joints in closed loops. A joint
-participates as either passive or actuated. For an actuated D6 joint, supply
-all its enabled coordinates and, when solving velocities, their rates.
-Newton's :func:`newton.eval_fk` can also initialize articulated D6 body states.
+A gimbal joint allows the same rotational motion as a ball joint in dynamics
+and forward kinematics. The gimbal joint uses Euler angles, while the ball
+joint uses a quaternion. To model a physical gimbal whose motion is affected
+by gimbal lock, use three revolute joints in series.
+
+When reconstructing angles during a reset, Kamino uses the requested joint
+or actuator coordinates to select among equivalent angle sets. When keeping
+the body poses, it uses ``state.joint_q``. Joints without a supplied reference
+use the model's initial coordinates. At gimbal lock, Kamino adjusts the
+outer-angle split when needed to represent the body angular velocity and uses
+the minimum-norm split for the indeterminate Euler rates.
 
 .. _kamino-rod-joints:
 

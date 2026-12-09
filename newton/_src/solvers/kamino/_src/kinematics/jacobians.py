@@ -14,7 +14,12 @@ import warp as wp
 
 from ....rod_kernels import measure_rod_bend_twist_z, rod_bend_twist_jacobian_z_from_measure
 from ..core.data import DataKamino
-from ..core.joints import D6JointAxes, JointDoFType
+from ..core.joints import (
+    JointDoFType,
+    d6_layout_angular_count,
+    d6_layout_linear_count,
+    d6_linear_frame,
+)
 from ..core.math import (
     FLOAT32_MAX,
     FLOAT32_MIN,
@@ -108,7 +113,7 @@ def build_full_joint_jacobian(
     model_joints_X_Bj: wp.array[wp.mat33f],
     model_joints_X_Fj: wp.array[wp.mat33f],
     model_joints_F_r_Fj: wp.array[wp.vec3f],
-    model_joints_d6_axes: wp.array[D6JointAxes],
+    model_joints_d6_layout: wp.array[wp.int32],
     model_joints_coords_offset: wp.array[wp.int32],
     state_joints_p: wp.array[wp.transformf],
     state_bodies_q: wp.array[wp.transformf],
@@ -131,24 +136,24 @@ def build_full_joint_jacobian(
     r_F_j = wp.transform_get_translation(T_F_j)
 
     if dof_type == JointDoFType.D6:
-        axes = model_joints_d6_axes[joint_id]
+        layout = model_joints_d6_layout[joint_id]
         follower_anchor = wp.transform_point(T_F_j, model_joints_F_r_Fj[joint_id])
         rel_q = compute_joint_relative_quaternion(
             T_B_j, T_F_j, model_joints_X_Bj[joint_id], model_joints_X_Fj[joint_id]
         )
-        reference = d6_angular_reference(axes, model_joints_coords_offset[joint_id], state_joints_q)
-        _, angular = d6_angular_coordinates(axes, rel_q, reference, True)
-        linear = R_X_j @ axes.linear
+        reference = d6_angular_reference(layout, model_joints_coords_offset[joint_id], state_joints_q)
+        _, angular = d6_angular_coordinates(layout, rel_q, reference, True)
+        linear = d6_linear_frame(layout, R_X_j)
         angular = R_X_j @ angular
-        count = axes.linear_count + axes.angular_count
+        count = d6_layout_linear_count(layout) + d6_layout_angular_count(layout)
         JT_B_j = mat66f(0.0)
         JT_F_j = mat66f(0.0)
         for column in range(6):
             axis = int(0)
             if column < count:
-                axis = d6_dof_axis(axes.linear_count, column)
+                axis = d6_dof_axis(d6_layout_linear_count(layout), column)
             else:
-                axis = d6_locked_axis(axes.linear_count, axes.angular_count, column - count)
+                axis = d6_locked_axis(d6_layout_linear_count(layout), d6_layout_angular_count(layout), column - count)
             if axis < 3:
                 direction = wp.vec3f(linear[:, axis])
                 torque_B = wp.cross(follower_anchor - r_B_j, direction)
@@ -519,7 +524,7 @@ def _build_joint_jacobians_dense(
     model_joints_X_Bj: wp.array[wp.mat33f],
     model_joints_X_Fj: wp.array[wp.mat33f],
     model_joints_F_r_Fj: wp.array[wp.vec3f],
-    model_joints_d6_axes: wp.array[D6JointAxes],
+    model_joints_d6_layout: wp.array[wp.int32],
     state_joints_p: wp.array[wp.transformf],
     state_bodies_q: wp.array[wp.transformf],
     state_joints_q: wp.array[wp.float32],
@@ -581,7 +586,7 @@ def _build_joint_jacobians_dense(
         model_joints_X_Bj,
         model_joints_X_Fj,
         model_joints_F_r_Fj,
-        model_joints_d6_axes,
+        model_joints_d6_layout,
         model_joints_coords_offset,
         state_joints_p,
         state_bodies_q,
@@ -679,7 +684,7 @@ def _build_joint_jacobians_sparse(
     model_joints_X_Bj: wp.array[wp.mat33f],
     model_joints_X_Fj: wp.array[wp.mat33f],
     model_joints_F_r_Fj: wp.array[wp.vec3f],
-    model_joints_d6_axes: wp.array[D6JointAxes],
+    model_joints_d6_layout: wp.array[wp.int32],
     model_joints_dynamic_cts_offset: wp.array[wp.int32],
     model_joints_friction_cts_offset: wp.array[wp.int32],
     model_joints_effort_cts_offset: wp.array[wp.int32],
@@ -719,7 +724,7 @@ def _build_joint_jacobians_sparse(
         model_joints_X_Bj,
         model_joints_X_Fj,
         model_joints_F_r_Fj,
-        model_joints_d6_axes,
+        model_joints_d6_layout,
         model_joints_coords_offset,
         state_joints_p,
         state_bodies_q,
@@ -741,8 +746,8 @@ def _build_joint_jacobians_sparse(
         nzb_offset += num_dyn_cts * nzb_advance
 
     if dof_type == JointDoFType.D6:
-        axes = model_joints_d6_axes[jid]
-        count = axes.linear_count + axes.angular_count
+        layout = model_joints_d6_layout[jid]
+        count = d6_layout_linear_count(layout) + d6_layout_angular_count(layout)
         for row in range(num_kin_cts):
             store_joint_dof_jacobian_sparse(
                 dof_type, count + row, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_kin_cts, jacobian_cts_nzb_values
@@ -1552,7 +1557,7 @@ class DenseSystemJacobians:
                     model.joints.X_Bj,
                     model.joints.X_Fj,
                     model.joints.F_r_Fj,
-                    model.joints.d6_axes,
+                    model.joints.d6_layout,
                     data.joints.p_j,
                     data.bodies.q_i,
                     data.joints.q_j,
@@ -1983,7 +1988,7 @@ class SparseSystemJacobians:
                     model.joints.X_Bj,
                     model.joints.X_Fj,
                     model.joints.F_r_Fj,
-                    model.joints.d6_axes,
+                    model.joints.d6_layout,
                     model.joints.dynamic_cts_offset,
                     model.joints.friction_cts_offset,
                     model.joints.effort_cts_offset,

@@ -384,9 +384,8 @@ class TestModelConversions(NewtonTestCase):
 
         # Recover the revolute axis (the second joint) in both body frames.
         joints = model_kamino_converted.joints
-        axis = joints.d6_axes.numpy()["angular"][1].reshape(3, 3)[:, 0]
-        axis_B = joints.X_Bj.numpy()[1] @ axis
-        axis_F = joints.X_Fj.numpy()[1] @ axis
+        axis_B = joints.X_Bj.numpy()[1, :, 0]
+        axis_F = joints.X_Fj.numpy()[1, :, 0]
         expected_ax = np.array([1.0, 1.0, 0.0])
         expected_ax = expected_ax / np.linalg.norm(expected_ax)
         np.testing.assert_allclose(axis_B, expected_ax, atol=1e-6)

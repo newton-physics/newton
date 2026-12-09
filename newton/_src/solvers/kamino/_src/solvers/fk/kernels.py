@@ -9,7 +9,15 @@ from functools import cache
 
 import warp as wp
 
-from ...core.joints import D6JointAxes, JointActuationType, JointDoFType
+from ...core.joints import (
+    JointActuationType,
+    JointDoFType,
+    d6_layout_angular_count,
+    d6_layout_linear_count,
+    d6_layout_third_axis_sign,
+    d6_linear_components,
+    d6_linear_frame,
+)
 from ...core.math import (
     G_of,
     quat_left_jacobian_inverse,
@@ -209,41 +217,29 @@ def _eval_passive_universal_jacobian_blocks(
 
 
 @wp.func
-def _fk_translation_frame_transpose(X_B: wp.mat33f, dof_type: int, d6_axes: wp.array[D6JointAxes], joint: int):
+def _fk_translation_frame_transpose(X_B: wp.mat33f, dof_type: int, d6_layout: wp.array[wp.int32], joint: int):
     if dof_type == FKJointDoFType.D6:
-        return wp.transpose(X_B @ d6_axes[joint].linear)
-    return wp.transpose(X_B)
-
-
-@wp.func
-def _fk_rotation_frame_transpose(
-    X_B: wp.mat33f, dof_type: int, act_type: int, d6_axes: wp.array[D6JointAxes], joint: int
-):
-    if dof_type == FKJointDoFType.D6 and act_type == JointActuationType.PASSIVE:
-        return wp.transpose(X_B @ d6_axes[joint].angular)
+        return wp.transpose(d6_linear_frame(d6_layout[joint], X_B))
     return wp.transpose(X_B)
 
 
 @wp.func
 def _fk_passive_universal_axes(
-    X_B: wp.mat33f, X_F: wp.mat33f, dof_type: int, act_type: int, d6_axes: wp.array[D6JointAxes], joint: int
+    X_B: wp.mat33f, X_F: wp.mat33f, dof_type: int, act_type: int, d6_layout: wp.array[wp.int32], joint: int
 ):
-    if act_type == JointActuationType.PASSIVE:
-        if dof_type == FKJointDoFType.D6:
-            axes = d6_axes[joint]
-            if axes.angular_count == 2:
-                return True, X_B @ wp.vec3f(axes.angular[:, 0]), X_F @ wp.vec3f(axes.angular[:, 2])
+    if act_type == JointActuationType.PASSIVE and dof_type == FKJointDoFType.D6:
+        if d6_layout_angular_count(d6_layout[joint]) == 2:
+            return True, wp.vec3f(X_B[:, 0]), wp.vec3f(X_F[:, 2])
     return False, wp.vec3f(0.0), wp.vec3f(0.0)
 
 
 @wp.func
-def _fk_d6_angular_axis(axes: D6JointAxes, index: int) -> wp.vec3f:
+def _fk_d6_angular_axis(layout: int, index: int) -> wp.vec3f:
     column = index
-    if axes.angular_count == 2 and index == 1:
+    if d6_layout_angular_count(layout) == 2 and index == 1:
         column = 2
-    axis = wp.vec3f(axes.angular[:, column])
-    if axes.angular_count == 3 and index == 2:
-        axis *= axes.third_axis_sign
+    axis = wp.vec3f(0.0)
+    axis[column] = d6_layout_third_axis_sign(layout) if index == 2 else 1.0
     return axis
 
 
@@ -308,13 +304,13 @@ def _compute_fk_joint_frames(
     model_X_Bj: wp.array[wp.mat33f],
     model_X_Fj: wp.array[wp.mat33f],
     fk_dof_type: wp.array[wp.int32],
-    model_d6_axes: wp.array[D6JointAxes],
+    model_d6_layout: wp.array[wp.int32],
     # Outputs
     fk_B_r_Bj: wp.array[wp.vec3f],
     fk_F_r_Fj: wp.array[wp.vec3f],
     fk_X_Bj: wp.array[wp.mat33f],
     fk_X_Fj: wp.array[wp.mat33f],
-    fk_d6_axes: wp.array[D6JointAxes],
+    fk_d6_layout: wp.array[wp.int32],
 ):
     """Compute FK joint frames from the current model data."""
     fk_joint = wp.tid()
@@ -326,7 +322,7 @@ def _compute_fk_joint_frames(
         fk_X_Bj[fk_joint] = model_X_Bj[model_joint]
         fk_X_Fj[fk_joint] = model_X_Fj[model_joint]
         if fk_dof_type[fk_joint] == FKJointDoFType.D6:
-            fk_d6_axes[fk_joint] = model_d6_axes[model_joint]
+            fk_d6_layout[fk_joint] = model_d6_layout[model_joint]
     else:
         # FK-added base and axis joints start at identity; axis orientations are
         # overwritten by _compute_fk_axis_joint_frames.
@@ -359,7 +355,7 @@ def _compute_fk_axis_joint_frames(
     joint_1 = axis_joint_1[axis_joint]
     body_q = model_body_q_0[body_id]
 
-    # Locate both spherical-joint anchors in the tie-rod body frame.
+    # Locate both joint anchors in the tie-rod body frame.
     local_0 = model_joint_F_r_Fj[joint_0]
     if model_joint_bid_B[joint_0] == body_id:
         local_0 = model_joint_B_r_Bj[joint_0]
@@ -568,7 +564,7 @@ def _eval_actuator_coords(
     num_joints: wp.array[wp.int32],
     joints_offset: wp.array[wp.int32],
     joint_dof_type: wp.array[wp.int32],
-    joint_d6_axes: wp.array[D6JointAxes],
+    joint_d6_layout: wp.array[wp.int32],
     joint_bid_B: wp.array[wp.int32],
     joint_bid_F: wp.array[wp.int32],
     joint_X_Bj: wp.array[wp.mat33f],
@@ -634,19 +630,19 @@ def _eval_actuator_coords(
 
     # Extract joint coordinates from relative pose
     if dof_type == FKJointDoFType.D6:
-        axes = joint_d6_axes[jt_id]
-        linear = wp.transpose(axes.linear) @ pos_rel
+        layout = joint_d6_layout[jt_id]
+        linear = d6_linear_components(layout, pos_rel)
         reference = wp.vec3f(0.0)
-        for i in range(axes.linear_count):
+        for i in range(d6_layout_linear_count(layout)):
             actuator_q[coord_id + i] = linear[i]
-        ang_offset = coord_id + axes.linear_count
+        ang_offset = coord_id + d6_layout_linear_count(layout)
         use_reference = False
         if actuator_q_ref:
             use_reference = True
-            for i in range(axes.angular_count):
+            for i in range(d6_layout_angular_count(layout)):
                 reference[i] = actuator_q_ref[ang_offset + i]
-        angles, _ = d6_angular_coordinates(axes, q_rel, reference, use_reference)
-        for i in range(axes.angular_count):
+        angles, _ = d6_angular_coordinates(layout, q_rel, reference, use_reference)
+        for i in range(d6_layout_angular_count(layout)):
             actuator_q[ang_offset + i] = angles[i]
     else:
         _joint_transform_to_coords(dof_type, pos_rel, q_rel, coord_id, actuator_q)
@@ -844,7 +840,7 @@ def _initialize_jacobian_update_masks(
 def _eval_target_relative_transformations(
     # Inputs
     joint_dof_type: wp.array[wp.int32],
-    joint_d6_axes: wp.array[D6JointAxes],
+    joint_d6_layout: wp.array[wp.int32],
     joint_act_type: wp.array[wp.int32],
     actuated_coords_offset: wp.array[wp.int32],
     joint_X_Bj: wp.array[wp.mat33f],
@@ -914,23 +910,27 @@ def _eval_target_relative_transformations(
             q_loc = read_quat_from_array(actuator_q, offset_q_j, normalize_quaternions)
             q = q_X_B * q_loc * wp.quat_inverse(q_X_B)
         elif dof_type_j == FKJointDoFType.D6:
-            layout = joint_d6_axes[jt_id]
-            for i in range(layout.linear_count):
+            layout = joint_d6_layout[jt_id]
+            for i in range(d6_layout_linear_count(layout)):
                 t[i] = actuator_q[offset_q_j + i]
-            for i in range(layout.angular_count):
-                axis = X_B @ _fk_d6_angular_axis(layout, i)
-                q = q * wp.quat_from_axis_angle(axis, actuator_q[offset_q_j + layout.linear_count + i])
+            for i in range(d6_layout_angular_count(layout)):
+                axis = _fk_d6_angular_axis(layout, i)
+                q = q * wp.quat_from_axis_angle(axis, actuator_q[offset_q_j + d6_layout_linear_count(layout) + i])
         else:
             assert False, "Unexpected actuator dof type"  # noqa: B011
 
-    # If X_B != X_F, absorb the offset in q_rel so downstream kernels can keep using ``q_F = q_B * q_rel``
-    any_diff = wp.bool(False)
-    for r in range(3):
-        for c in range(3):
-            if X_B[r, c] != X_F[r, c]:
-                any_diff = wp.bool(True)
-    if any_diff:
-        q = q * wp.quat_from_matrix(X_B) * wp.quat_inverse(wp.quat_from_matrix(X_F))
+    if dof_type_j == FKJointDoFType.D6:
+        # The target rotation is still in the folded joint frame.
+        q = wp.quat_from_matrix(X_B) * q * wp.quat_inverse(wp.quat_from_matrix(X_F))
+    else:
+        # The target rotation is already in the base body's frame.
+        any_diff = wp.bool(False)
+        for r in range(3):
+            for c in range(3):
+                if X_B[r, c] != X_F[r, c]:
+                    any_diff = wp.bool(True)
+        if any_diff:
+            q = q * wp.quat_from_matrix(X_B) * wp.quat_inverse(wp.quat_from_matrix(X_F))
 
     # Write out transformation
     target_rel_transforms[jt_id] = wp.transformf(t, q)
@@ -985,7 +985,7 @@ def make_eval_joint_constraints_kernel(has_universal_joints: bool):
         num_joints: wp.array[wp.int32],
         joints_offset: wp.array[wp.int32],
         joint_dof_type: wp.array[wp.int32],
-        joint_d6_axes: wp.array[D6JointAxes],
+        joint_d6_layout: wp.array[wp.int32],
         joint_act_type: wp.array[wp.int32],
         joint_bid_B: wp.array[wp.int32],
         joint_bid_F: wp.array[wp.int32],
@@ -1045,8 +1045,8 @@ def make_eval_joint_constraints_kernel(has_universal_joints: bool):
         dof_type = joint_dof_type[jt_id_tot]
         act_type = joint_act_type[jt_id_tot]
         X_B = joint_X_Bj[jt_id_tot]
-        X_linear_T = _fk_translation_frame_transpose(X_B, dof_type, joint_d6_axes, jt_id_tot)
-        X_angular_T = _fk_rotation_frame_transpose(X_B, dof_type, act_type, joint_d6_axes, jt_id_tot)
+        X_linear_T = _fk_translation_frame_transpose(X_B, dof_type, joint_d6_layout, jt_id_tot)
+        X_angular_T = wp.transpose(X_B)
 
         # Get base and follower transformations
         base_id = joint_bid_B[jt_id_tot]
@@ -1080,7 +1080,7 @@ def make_eval_joint_constraints_kernel(has_universal_joints: bool):
         if wp.static(has_universal_joints):
             # Check for a passive universal joint
             is_universal, a_x, a_y = _fk_passive_universal_axes(
-                X_B, joint_X_Fj[jt_id_tot], dof_type, act_type, joint_d6_axes, jt_id_tot
+                X_B, joint_X_Fj[jt_id_tot], dof_type, act_type, joint_d6_layout, jt_id_tot
             )
             if not is_universal:
                 return
@@ -1192,7 +1192,7 @@ def make_eval_joint_constraints_jacobian_kernel(has_universal_joints: bool):
         joints_offset: wp.array[wp.int32],
         bodies_offset: wp.array[wp.int32],
         joint_dof_type: wp.array[wp.int32],
-        joint_d6_axes: wp.array[D6JointAxes],
+        joint_d6_layout: wp.array[wp.int32],
         joint_act_type: wp.array[wp.int32],
         joint_bid_B: wp.array[wp.int32],
         joint_bid_F: wp.array[wp.int32],
@@ -1248,8 +1248,8 @@ def make_eval_joint_constraints_jacobian_kernel(has_universal_joints: bool):
         dof_type = joint_dof_type[jt_id_tot]
         act_type = joint_act_type[jt_id_tot]
         X_B = joint_X_Bj[jt_id_tot]
-        X_linear_T = _fk_translation_frame_transpose(X_B, dof_type, joint_d6_axes, jt_id_tot)
-        X_angular_T = _fk_rotation_frame_transpose(X_B, dof_type, act_type, joint_d6_axes, jt_id_tot)
+        X_linear_T = _fk_translation_frame_transpose(X_B, dof_type, joint_d6_layout, jt_id_tot)
+        X_angular_T = wp.transpose(X_B)
 
         # Get base and follower transformations
         base_id_tot = joint_bid_B[jt_id_tot]
@@ -1300,7 +1300,7 @@ def make_eval_joint_constraints_jacobian_kernel(has_universal_joints: bool):
         if wp.static(has_universal_joints):
             # Check for a passive universal joint
             is_universal, a_x, a_y = _fk_passive_universal_axes(
-                X_B, joint_X_Fj[jt_id_tot], dof_type, act_type, joint_d6_axes, jt_id_tot
+                X_B, joint_X_Fj[jt_id_tot], dof_type, act_type, joint_d6_layout, jt_id_tot
             )
             if not is_universal:
                 return
@@ -1335,7 +1335,7 @@ def make_eval_joint_constraints_sparse_jacobian_kernel(has_universal_joints: boo
         joints_offset: wp.array[wp.int32],
         bodies_offset: wp.array[wp.int32],
         joint_dof_type: wp.array[wp.int32],
-        joint_d6_axes: wp.array[D6JointAxes],
+        joint_d6_layout: wp.array[wp.int32],
         joint_act_type: wp.array[wp.int32],
         joint_bid_B: wp.array[wp.int32],
         joint_bid_F: wp.array[wp.int32],
@@ -1396,8 +1396,8 @@ def make_eval_joint_constraints_sparse_jacobian_kernel(has_universal_joints: boo
         dof_type = joint_dof_type[jt_id_tot]
         act_type = joint_act_type[jt_id_tot]
         X_B = joint_X_Bj[jt_id_tot]
-        X_linear_T = _fk_translation_frame_transpose(X_B, dof_type, joint_d6_axes, jt_id_tot)
-        X_angular_T = _fk_rotation_frame_transpose(X_B, dof_type, act_type, joint_d6_axes, jt_id_tot)
+        X_linear_T = _fk_translation_frame_transpose(X_B, dof_type, joint_d6_layout, jt_id_tot)
+        X_angular_T = wp.transpose(X_B)
 
         # Get base and follower transformations
         base_id = joint_bid_B[jt_id_tot]
@@ -1452,7 +1452,7 @@ def make_eval_joint_constraints_sparse_jacobian_kernel(has_universal_joints: boo
         if wp.static(has_universal_joints):
             # Check for a passive universal joint
             is_universal, a_x, a_y = _fk_passive_universal_axes(
-                X_B, joint_X_Fj[jt_id_tot], dof_type, act_type, joint_d6_axes, jt_id_tot
+                X_B, joint_X_Fj[jt_id_tot], dof_type, act_type, joint_d6_layout, jt_id_tot
             )
             if not is_universal:
                 return
@@ -2087,7 +2087,7 @@ def _eval_target_constraint_velocities(
     num_joints: wp.array[wp.int32],
     joints_offset: wp.array[wp.int32],
     joint_dof_type: wp.array[wp.int32],
-    joint_d6_axes: wp.array[D6JointAxes],
+    joint_d6_layout: wp.array[wp.int32],
     joint_act_type: wp.array[wp.int32],
     actuated_coords_offset: wp.array[wp.int32],
     actuated_dofs_offset: wp.array[wp.int32],
@@ -2138,13 +2138,13 @@ def _eval_target_constraint_velocities(
         for i in range(3):
             target_cts_u[wd_id, offset_cts_j + 3 + i, batch_id] = actuator_u[batch_id, offset_u_j + i]
     elif dof_type_j == FKJointDoFType.D6:
-        layout = joint_d6_axes[jt_id_tot]
-        for i in range(layout.linear_count):
+        layout = joint_d6_layout[jt_id_tot]
+        for i in range(d6_layout_linear_count(layout)):
             target_cts_u[wd_id, offset_cts_j + i, batch_id] = actuator_u[batch_id, offset_u_j + i]
         omega = wp.vec3f(0.0)
         q = wp.quat_identity(dtype=wp.float32)
-        for i in range(layout.angular_count):
-            idx = layout.linear_count + i
+        for i in range(d6_layout_angular_count(layout)):
+            idx = d6_layout_linear_count(layout) + i
             axis = _fk_d6_angular_axis(layout, i)
             omega += wp.quat_rotate(q, axis) * actuator_u[batch_id, offset_u_j + idx]
             q = q * wp.quat_from_axis_angle(axis, actuator_q[offset_q_j + idx])

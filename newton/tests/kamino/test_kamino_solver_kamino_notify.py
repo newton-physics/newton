@@ -318,18 +318,17 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         R_child = np.array(wp.quat_to_matrix(child_rotation)).reshape(3, 3)
         X_Bj = joints.X_Bj.numpy()[0]
         X_Fj = joints.X_Fj.numpy()[0]
-        hinge_axis = joints.d6_axes.numpy()["angular"][0].reshape(3, 3)[:, 0]
 
         np.testing.assert_allclose(joints.B_r_Bj.numpy()[0], parent_position, atol=1e-6)
         np.testing.assert_allclose(joints.F_r_Fj.numpy()[0], child_position - body_com, atol=1e-6)
         np.testing.assert_allclose(
-            X_Bj @ hinge_axis,
+            X_Bj[:, 0],
             R_parent @ axis,
             atol=1e-6,
             err_msg="Parent-side hinge axis must equal R(q_pj) * joint axis",
         )
         np.testing.assert_allclose(
-            X_Fj @ hinge_axis,
+            X_Fj[:, 0],
             R_child @ axis,
             atol=1e-6,
             err_msg="Child-side hinge axis must equal R(q_cj) * joint axis",
@@ -781,7 +780,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         model.joint_axis.assign(axes)
 
         solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
-        self.assertEqual(solver._model_kamino.joints.d6_axes.numpy()["third_axis_sign"][gimbal], -1.0)
+        self.assertTrue(solver._model_kamino.joints.d6_layout.numpy()[gimbal] & 16)
 
     def test_actuation_mode_change_raises(self):
         """Actuation type changes between active and passive raise under either relevant model flag."""

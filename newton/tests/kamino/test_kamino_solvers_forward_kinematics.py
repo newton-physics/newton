@@ -14,7 +14,12 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.kamino._src.core.joints import JointActuationType, JointCorrectionMode, JointDoFType
+from newton._src.solvers.kamino._src.core.joints import (
+    JointActuationType,
+    JointCorrectionMode,
+    JointDoFType,
+    d6_layout_counts,
+)
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.kinematics.joints import compute_joints_data
 from newton._src.solvers.kamino._src.solvers.fk import ForwardKinematicsSolver
@@ -97,8 +102,9 @@ def compute_actuated_coords_and_dofs_data(model: ModelKamino):
     actuator_dof_types = joint_dof_types[joint_is_actuator]
 
     angular_counts = np.zeros_like(joint_num_dofs)
-    if model.joints.d6_axes.size:
-        angular_counts[:] = model.joints.d6_axes.numpy()["angular_count"]
+    if model.joints.d6_layout.size:
+        is_d6 = joint_dof_types == JointDoFType.D6
+        _, angular_counts[is_d6] = d6_layout_counts(model.joints.d6_layout.numpy()[is_d6])
     return (
         actuated_coord_offsets,
         actuated_coords_sizes,
@@ -521,10 +527,9 @@ class TestPassiveUniversalJointFrame(NewtonTestCase):
     def test_follower_joint_frame(self):
         """Test kinematic constraints and jacobian for a passive universal joint.
 
-        The follower joint frame is rotated relative to the base joint frame,
-        while the follower body is counter-rotated so both joint frames coincide
-        in world coordinates. The base-frame X axis and follower-frame Y axis
-        are therefore orthogonal, as required by a universal joint.
+        Rotate about both free axes with nonmatching body-local joint frames.
+        The transported hinge axes must remain orthogonal even when the
+        relative rotation vector leaves the plane of the authored axes.
         """
         # Build a single body attached to the world and make both rotational
         # degrees of freedom passive.
@@ -535,21 +540,25 @@ class TestPassiveUniversalJointFrame(NewtonTestCase):
 
         # Rotate the follower-local joint frame by 90 degrees about Z without
         # changing the base-local joint frame.
-        q_X_F = wp.quat_from_axis_angle(wp.vec3f(0.0, 0.0, 1.0), 0.5 * wp.pi)
+        offset = wp.quat_from_axis_angle(wp.vec3f(0.0, 0.0, 1.0), 0.5 * wp.pi)
+        X_Bj = model.joints.X_Bj.numpy()[0]
         X_Fj = model.joints.X_Fj.numpy()
-        X_Fj[0] = np.asarray(wp.quat_to_matrix(q_X_F), dtype=np.float32).reshape(3, 3)
+        X_Fj[0] = np.asarray(wp.quat_to_matrix(offset), dtype=np.float32).reshape(3, 3) @ X_Bj
         model.joints.X_Fj.assign(X_Fj)
 
-        # Counter-rotate and translate the follower body so its joint frame has
-        # the same world-space pose as the base joint frame.
-        q_F = wp.quat_inverse(q_X_F)
+        # The folded chart has free X and Z rotations and a locked middle angle.
+        chart_q = wp.quat_from_axis_angle(wp.vec3f(1.0, 0.0, 0.0), 0.4) * wp.quat_from_axis_angle(
+            wp.vec3f(0.0, 0.0, 1.0), -0.6
+        )
+        q_X_B = wp.quat_from_matrix(wp.mat33f(X_Bj))
+        q_X_F = offset * q_X_B
+        q_F = q_X_B * chart_q * wp.quat_inverse(q_X_F)
         B_r_Bj = wp.vec3f(model.joints.B_r_Bj.numpy()[0])
         F_r_Fj = wp.vec3f(model.joints.F_r_Fj.numpy()[0])
         r_F = B_r_Bj - wp.quat_rotate(q_F, F_r_Fj)
         body_q = wp.array([wp.transformf(r_F, q_F)], dtype=wp.transformf, device=self.default_device)
 
-        # Coincident joint frames satisfy all three anchor constraints and the
-        # universal joint's rotational orthogonality constraint.
+        # Coincident anchors and perpendicular hinge axes satisfy every constraint.
         solver = ForwardKinematicsSolver(model)
         actuator_q = wp.empty(0, dtype=wp.float32, device=self.default_device)
         target_transforms = solver.eval_target_relative_transforms(actuator_q, None)

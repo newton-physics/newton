@@ -15,7 +15,7 @@ import warp as wp
 from newton import BodyFlags, Model
 from newton._src.solvers.kamino._src.core.bodies import convert_body_com_to_origin
 from newton._src.solvers.kamino._src.core.control import ControlKamino
-from newton._src.solvers.kamino._src.core.joints import JointActuationType, JointDoFType
+from newton._src.solvers.kamino._src.core.joints import JointActuationType, JointDoFType, d6_layout_counts
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.core.state import StateKamino
 
@@ -337,14 +337,16 @@ def _assert_model_joints_conversion_consistency(
                 err_msg="JointsModel.F_r_Fj does not recover Model.joint_X_c's translation.",
             )
 
-    # Compare authored DoF axes in each body's frame. Scalar joints store the
-    # anchor rotations and their DoF bases separately.
+    # Recover the authored DoF axes from each folded frame and the packed layout.
     if "X_Bj" not in excluded or "X_Fj" not in excluded:
         joint_axis = model_newton.joint_axis.numpy()
         joint_qd_start = model_newton.joint_qd_start.numpy()
         num_dofs = joints.num_dofs.numpy()
         dof_types = joints.dof_type.numpy()
-        d6_axes = joints.d6_axes.numpy()
+        d6_layouts = joints.d6_layout.numpy()
+        linear_counts, angular_counts = d6_layout_counts(d6_layouts)
+        permutations = ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))
+        basis = np.eye(3)
         joint_X_p = model_newton.joint_X_p.numpy()
         joint_X_c = model_newton.joint_X_c.numpy()
         X_Bj = joints.X_Bj.numpy()
@@ -354,17 +356,15 @@ def _assert_model_joints_conversion_consistency(
             q_p = wp.quatf(*joint_X_p[j, 3:7])
             q_c = wp.quatf(*joint_X_c[j, 3:7])
             if dof_types[j] == JointDoFType.D6:
-                layout = d6_axes[j]
-                linear_count = int(layout["linear_count"])
-                angular_count = int(layout["angular_count"])
-                linear = layout["linear"].reshape(3, 3)[:, :linear_count]
-                angular_basis = layout["angular"].reshape(3, 3)
-                if angular_count == 2:
-                    angular = angular_basis[:, (0, 2)]
-                else:
-                    angular = angular_basis[:, :angular_count].copy()
-                    if angular_count == 3:
-                        angular[:, 2] *= layout["third_axis_sign"]
+                layout = int(d6_layouts[j])
+                linear_count = int(linear_counts[j])
+                angular_count = int(angular_counts[j])
+                indices = permutations[(layout >> 5) & 7]
+                signs = [(-1 if layout & (1 << (8 + i)) else 1) for i in range(linear_count)]
+                linear = basis[:, indices[:linear_count]] * signs
+                angular = basis[:, (0, 2)] if angular_count == 2 else basis[:, :angular_count].copy()
+                if angular_count == 3 and layout & 16:
+                    angular[:, 2] *= -1
                 local_axes = np.concatenate((linear, angular), axis=1)
                 parent_axes = X_Bj[j] @ local_axes
                 child_axes = X_Fj[j] @ local_axes

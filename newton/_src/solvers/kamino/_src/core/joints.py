@@ -945,15 +945,71 @@ class JointDoFType(IntEnum):
 ###
 
 
-@wp.struct
-class D6JointAxes:
-    """D6 axis counts and bases in the authored parent anchor frame."""
+# D6 layout bits, low to high: linear count (2), angular count (2),
+# negative third angular axis (1), linear permutation (3), linear signs (3).
+@wp.func
+def d6_layout_linear_count(layout: int) -> int:
+    return layout & 3
 
-    linear_count: wp.int32
-    angular_count: wp.int32
-    linear: wp.mat33f
-    angular: wp.mat33f
-    third_axis_sign: wp.float32
+
+@wp.func
+def d6_layout_angular_count(layout: int) -> int:
+    return (layout >> 2) & 3
+
+
+@wp.func
+def d6_layout_third_axis_sign(layout: int) -> float:
+    return -1.0 if (layout & 16) != 0 else 1.0
+
+
+def d6_layout_counts(layouts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Decode both axis counts for host-side setup."""
+    return layouts & 3, (layouts >> 2) & 3
+
+
+@wp.func
+def pack_d6_layout(linear_count: int, angular_count: int, left_handed: bool, linear: wp.mat33f) -> int:
+    first = int(wp.argmax(wp.abs(wp.vec3f(linear[:, 0]))))
+    second = int(wp.argmax(wp.abs(wp.vec3f(linear[:, 1]))))
+    third = 3 - first - second
+    permutation = 2 * first + int(second > third)
+    signs = int(linear[first, 0] < 0.0) | (int(linear[second, 1] < 0.0) << 1) | (int(linear[third, 2] < 0.0) << 2)
+    return linear_count | (angular_count << 2) | (int(left_handed) << 4) | (permutation << 5) | (signs << 8)
+
+
+@wp.func
+def _d6_linear_permutation(layout: int) -> wp.vec3i:
+    permutation = (layout >> 5) & 7
+    first = permutation >> 1
+    lower = int(first == 0)
+    higher = 2 - int(first == 2)
+    second = higher if (permutation & 1) != 0 else lower
+    return wp.vec3i(first, second, 3 - first - second)
+
+
+@wp.func
+def d6_linear_components(layout: int, value: wp.vec3f) -> wp.vec3f:
+    """Express a folded-frame vector along the completed linear axes."""
+    indices = _d6_linear_permutation(layout)
+    result = wp.vec3f(0.0)
+    for i in range(3):
+        component = value[indices[i]]
+        result[i] = -component if ((layout >> (8 + i)) & 1) != 0 else component
+    return result
+
+
+@wp.func
+def d6_linear_frame(layout: int, frame: wp.mat33f) -> wp.mat33f:
+    """Reorder and sign the folded frame's columns for the linear rows."""
+    indices = _d6_linear_permutation(layout)
+    result = wp.mat33f(0.0)
+    for i in range(3):
+        column = wp.vec3f(frame[:, indices[i]])
+        if ((layout >> (8 + i)) & 1) != 0:
+            column = -column
+        for row in range(3):
+            result[row, i] = column[row]
+    return result
 
 
 @dataclass
@@ -1073,8 +1129,8 @@ class JointsModel:
     Shape of ``(num_joints,)``.
     """
 
-    d6_axes: wp.array[D6JointAxes] | None = None
-    """Completed bases for general D6 joints, indexed by joint."""
+    d6_layout: wp.array[wp.int32] | None = None
+    """Packed D6 layouts indexed by joint. Empty when the model has no D6 joints."""
 
     ###
     # Limits

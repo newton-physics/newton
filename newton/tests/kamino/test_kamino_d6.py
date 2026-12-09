@@ -10,10 +10,11 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.kamino._src.core.joints import D6JointAxes, JointCorrectionMode, JointDoFType
+from newton._src.solvers.kamino._src.core.joints import JointCorrectionMode, JointDoFType, pack_d6_layout
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.kinematics.joints import d6_angular_coordinates, write_d6_joint_motion
 from newton._src.solvers.kamino._src.solvers.fk import ForwardKinematicsSolver
+from newton._src.solvers.kamino._src.solvers.fk.types import FKJointDoFType
 from newton.solvers import SolverKamino
 from newton.tests.kamino import setup_tests, test_context
 from newton.tests.kamino.utils.extract import extract_cts_jacobians, extract_dofs_jacobians
@@ -26,20 +27,17 @@ _INERTIA = wp.mat33f(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
 @wp.kernel
 def _measure_angular_derivatives(analytic: wp.array[wp.vec3f], finite_difference: wp.array[wp.vec3f]):
-    axes = D6JointAxes()
     count = wp.tid()
-    axes.angular_count = count
-    axes.angular = wp.identity(3, dtype=wp.float32)
-    axes.third_axis_sign = -1.0
+    layout = pack_d6_layout(0, count, True, wp.identity(3, dtype=wp.float32))
     orientation = wp.quat_from_axis_angle(wp.normalize(wp.vec3f(1.0, -2.0, 3.0)), 0.8)
     direction = wp.normalize(wp.vec3f(-3.0, 1.0, 2.0))
     epsilon = 1.0e-3
     minus = wp.quat_from_axis_angle(direction, -epsilon) * orientation
     plus = wp.quat_from_axis_angle(direction, epsilon) * orientation
     reference = wp.vec3f(0.0)
-    _angles, covectors = d6_angular_coordinates(axes, orientation, reference, False)
-    values_minus, _covectors_minus = d6_angular_coordinates(axes, minus, reference, False)
-    values_plus, _covectors_plus = d6_angular_coordinates(axes, plus, reference, False)
+    _angles, covectors = d6_angular_coordinates(layout, orientation, reference, False)
+    values_minus, _covectors_minus = d6_angular_coordinates(layout, minus, reference, False)
+    values_plus, _covectors_plus = d6_angular_coordinates(layout, plus, reference, False)
     analytic[count] = wp.transpose(covectors) @ direction
     finite_difference[count] = (values_plus - values_minus) / (2.0 * epsilon)
 
@@ -48,13 +46,9 @@ def _measure_angular_derivatives(analytic: wp.array[wp.vec3f], finite_difference
 def _measure_wrapped_angles(
     correction: int, reference: wp.array[float], result: wp.array[float], rates: wp.array[float]
 ):
-    axes = D6JointAxes()
-    axes.linear = wp.identity(3, dtype=wp.float32)
-    axes.angular = wp.identity(3, dtype=wp.float32)
-    axes.angular_count = 3
-    axes.third_axis_sign = 1.0
+    layout = pack_d6_layout(0, 3, False, wp.identity(3, dtype=wp.float32))
     write_d6_joint_motion(
-        axes,
+        layout,
         correction,
         0,
         0,
@@ -76,9 +70,13 @@ class TestKaminoD6(unittest.TestCase):
     def test_fk_general_d6_pose_and_twist(self):
         """Match Newton FK for driven D6 joints with different angular layouts."""
         builder = newton.ModelBuilder()
-        SolverKamino.register_custom_attributes(builder, fk_actuation_flags={0: 1, 1: 1})
+        SolverKamino.register_custom_attributes(builder, fk_actuation_flags={0: 1, 1: 1, 2: 1})
         cfg = builder.JointDofConfig
-        for angular_axes in (((1, 0, 0), (0, 1, 0)), ((1, 0, 0), (0, 0, 1), (0, 1, 0))):
+        for angular_axes in (
+            ((1, 0, 0), (0, 1, 0)),
+            ((1, 0, 0), (0, 0, 1), (0, 1, 0)),
+            ((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+        ):
             builder.begin_world()
             child = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
             joint = builder.add_joint_d6(
@@ -93,8 +91,12 @@ class TestKaminoD6(unittest.TestCase):
             builder.end_world()
         model = builder.finalize(device=self.device)
         # The second joint uses a left-handed chart outside its principal branch.
-        q = wp.array([0.13, 0.4, -0.3, -0.08, 0.2, 1.9, -0.4], dtype=wp.float32, device=self.device)
-        qd = wp.array([0.27, -0.43, 0.39, -0.2, 0.1, 0.6, -0.4], dtype=wp.float32, device=self.device)
+        # The third joint is at gimbal lock, where only the sum of its outer angles is
+        # determined by the pose, but the outer angles still set the angular velocity.
+        q = np.array([0.13, 0.4, -0.3, -0.08, 0.2, 1.9, -0.4, 0.05, 0.7, np.pi / 2, -0.7], dtype=np.float32)
+        qd = np.array([0.27, -0.43, 0.39, -0.2, 0.1, 0.6, -0.4, 0.1, 0.0, 1.0, 0.0], dtype=np.float32)
+        q = wp.array(q, dtype=wp.float32, device=self.device)
+        qd = wp.array(qd, dtype=wp.float32, device=self.device)
         expected = model.state()
         newton.eval_fk(model, q, qd, expected)
         for sparse in (False, True):
@@ -117,6 +119,37 @@ class TestKaminoD6(unittest.TestCase):
                 np.testing.assert_allclose(np.abs(alignment), 1.0, atol=2.0e-6, rtol=0.0)
                 np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0)
 
+                # Recover joint motion from the locked body pose with a different chart reference.
+                state.joint_q.zero_()
+                solver.reset(
+                    state,
+                    config=SolverKamino.ResetConfig(
+                        body_poses=SolverKamino.ResetConfig.Preserve(),
+                        body_velocities=SolverKamino.ResetConfig.Preserve(),
+                    ),
+                )
+                round_trip = model.state()
+                newton.eval_fk(model, state.joint_q, state.joint_qd, round_trip)
+                np.testing.assert_allclose(round_trip.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0)
+
+                for velocity_source in (SolverKamino.ResetConfig.FromJointU, SolverKamino.ResetConfig.FromActuatorU):
+                    with self.subTest(velocity_source=velocity_source.__name__):
+                        state.joint_q.assign(q)
+                        state.body_qd.zero_()
+                        solver.reset(
+                            state,
+                            config=SolverKamino.ResetConfig(
+                                body_poses=SolverKamino.ResetConfig.Preserve(),
+                                body_velocities=velocity_source(qd),
+                            ),
+                        )
+                        np.testing.assert_array_equal(state.body_q.numpy(), actual_q)
+                        np.testing.assert_allclose(
+                            state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0
+                        )
+                        np.testing.assert_allclose(state.joint_q.numpy()[-3:], q.numpy()[-3:], atol=2.0e-5, rtol=0.0)
+                        np.testing.assert_allclose(state.joint_qd.numpy()[-3:], qd.numpy()[-3:], atol=2.0e-5, rtol=0.0)
+
                 if sparse:
                     axes = model.joint_axis.numpy()
                     axes[0] *= -1.0
@@ -127,6 +160,100 @@ class TestKaminoD6(unittest.TestCase):
                     self.assertTrue(success.numpy().all())
                     np.testing.assert_allclose(state.body_q.numpy()[:, :3], expected.body_q.numpy()[:, :3], atol=2.0e-5)
                     np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5)
+
+    def test_fk_reset_uses_body_pose_coordinate_reference(self):
+        """Select angle branches from the body-pose source in mixed FK packing."""
+        builder = newton.ModelBuilder()
+        fk_flags = {}
+        cfg = builder.JointDofConfig
+        layouts = (
+            ((0,), (0,), (0.1, 4.0)),
+            ((), (0, 1), (4.1, -4.2)),
+            ((0, 1), (2,), (0.1, -0.1, 4.3)),
+            ((2,), (0, 1), (0.1, -4.4, 4.5)),
+            ((), (0, 1, 2), (2.5, 2.0, 2.5)),
+            ((2,), (0, 1, 2), (0.1, 2.5, 2.0, 2.5)),
+        )
+        coords = []
+        actuator_ids = []
+        passive_ids = []
+        for _ in range(2):
+            builder.begin_world()
+            base = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+            joints = [builder.add_joint_free(base)]
+            coords.extend((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+            for driven in (False, True):
+                child = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+                joint = builder.add_joint_revolute(base, child, axis=(1, 0, 0))
+                joint_ids = actuator_ids if driven else passive_ids
+                joint_ids.append(len(coords))
+                coords.append(4.0 if driven else 2.0 * np.pi)
+                fk_flags[joint] = int(driven)
+                joints.append(joint)
+            for linear, angular, target in layouts:
+                child = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+                joint = builder.add_joint_d6(
+                    base,
+                    child,
+                    linear_axes=[cfg(axis=_LINEAR[i]) for i in linear],
+                    angular_axes=[cfg(axis=_LINEAR[i]) for i in angular],
+                )
+                actuator_ids.extend(range(len(coords), len(coords) + len(target)))
+                coords.extend(target)
+                fk_flags[joint] = 1
+                joints.append(joint)
+            builder.add_articulation(joints)
+            builder.end_world()
+        SolverKamino.register_custom_attributes(builder, fk_actuation_flags=fk_flags)
+        model = builder.finalize(device=self.device)
+        # The passive revolute joint leaves an unconstrained rotation in FK.
+        fk = ForwardKinematicsSolver.Config(
+            use_regularization=True, regularization_weight=2.0e-6, tolerance=1.0e-5, use_incremental_solve=False
+        )
+        solver = SolverKamino(model, SolverKamino.Config(use_fk_solver=True, fk=fk, rotation_correction="continuous"))
+        state, expected = model.state(), model.state()
+        cfg = SolverKamino.ResetConfig
+        target_q = np.array(coords, dtype=np.float32)
+        packed_q = wp.array(target_q[actuator_ids], dtype=wp.float32, device=self.device)
+        base_q = wp.clone(model.joint_q)
+        base_q[0:1].fill_(0.25)
+        q_per_world = len(target_q) // 2
+        bodies_per_world = model.body_count // 2
+        mask = wp.array([True, False, False], dtype=wp.bool, device=self.device)
+        success = wp.zeros(2, dtype=wp.bool, device=self.device)
+
+        for source in (cfg.FromActuatorQ(packed_q), cfg.FromJointQ(), cfg.Preserve()):
+            with self.subTest(source=type(source).__name__):
+                solver.reset(state)
+                original_q = state.joint_q.numpy()
+                source_q = target_q.copy()
+                source_q[q_per_world:] = original_q[q_per_world:]
+                if isinstance(source, cfg.FromActuatorQ):
+                    source_q[passive_ids[0]] = original_q[passive_ids[0]]
+                state.joint_q.assign(original_q if isinstance(source, cfg.FromActuatorQ) else source_q)
+                wanted_q = source_q.copy()
+                if isinstance(source, cfg.Preserve):
+                    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                    original_body_q = state.body_q.numpy()
+                    reset = cfg(body_poses=source, body_velocities=cfg.Preserve())
+                else:
+                    original_body_q = state.body_q.numpy()
+                    wanted_q[0] = 0.25
+                    reset = cfg(body_poses=source, base_pose=cfg.FromJointQ(base_q))
+                solver.reset(state, config=reset, world_mask=mask, success_mask=success)
+                self.assertTrue(success.numpy()[0])
+                np.testing.assert_allclose(state.joint_q.numpy(), wanted_q, atol=3.0e-5, rtol=0.0)
+                newton.eval_fk(model, wp.array(wanted_q, device=self.device), model.joint_qd, expected)
+                body_q = state.body_q.numpy()
+                expected_q = expected.body_q.numpy()
+                np.testing.assert_array_equal(body_q[bodies_per_world:], original_body_q[bodies_per_world:])
+                np.testing.assert_allclose(body_q[:, :3], expected_q[:, :3], atol=3.0e-5, rtol=0.0)
+                alignment = np.sum(body_q[:, 3:] * expected_q[:, 3:], axis=1)
+                np.testing.assert_allclose(np.abs(alignment), 1.0, atol=2.0e-6, rtol=0.0)
+                np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=1.0e-6, rtol=0.0)
+
+        solver.reset(state)
+        np.testing.assert_allclose(state.joint_q.numpy(), model.joint_q.numpy(), atol=1.0e-6, rtol=0.0)
 
     def test_angular_jacobians_differentiate_coordinates(self):
         """Match angular velocity covectors to finite differences away from the chart singularities."""
@@ -193,11 +320,13 @@ class TestKaminoD6(unittest.TestCase):
         dt = 0.01
         expected_twists = []
         expected_rates = []
+        rotation = np.array(wp.quat_to_matrix(wp.quat_rpy(0.27, -0.62, 0.39)), dtype=np.float32).reshape(3, 3)
+        linear_basis = _LINEAR[[1, 0, 2]] @ rotation.T
         for joint_type, linear_count, angular_count in layouts:
             builder.begin_world()
             body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
-            linear = _LINEAR[:linear_count]
-            angular = _ANGULAR[:angular_count]
+            linear = linear_basis[:linear_count]
+            angular = (_ANGULAR @ rotation.T)[:angular_count]
             if joint_type == newton.JointType.FIXED:
                 joint = builder.add_joint_fixed(-1, body)
             elif joint_type == newton.JointType.PRISMATIC:
@@ -223,7 +352,11 @@ class TestKaminoD6(unittest.TestCase):
         for backend in ("scc", "lox", "padmm"):
             with self.subTest(backend=backend):
                 solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend, use_collision_detector=False))
-                np.testing.assert_array_equal(solver._model_kamino.joints.dof_type.numpy(), JointDoFType.D6)
+                joints = solver._model_kamino.joints
+                np.testing.assert_array_equal(joints.dof_type.numpy(), JointDoFType.D6)
+                packed = joints.d6_layout.numpy()
+                self.assertEqual(packed.nbytes, 4 * len(layouts))
+                self.assertTrue(np.all((0 <= packed) & (packed < 2**11)))
                 state, result = model.state(), model.state()
                 state.body_f.assign(np.tile(wrench, (len(layouts), 1)))
                 solver.step(state, result, control, contacts=None, dt=dt)
@@ -300,6 +433,44 @@ class TestKaminoD6(unittest.TestCase):
                     follower_axis = wp.quat_rotate(wp.quatf(*quat), wp.vec3f(0, 0, 1))
                     self.assertGreater(follower_axis[2], -0.9999)
 
+    def test_fk_tie_rod_axis_requires_passive_nonfree_ends(self):
+        """Add a twist constraint only to tie rods with two eligible passive ends."""
+        builder = newton.ModelBuilder()
+        cfg = builder.JointDofConfig
+        fk_flags = {}
+        for linear_count, driven, ball_driven in (
+            (1, False, False),
+            (1, True, False),
+            (3, False, False),
+            (1, False, True),
+        ):
+            builder.begin_world()
+            rod = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+            end = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_identity())
+            support = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+            ball = builder.add_joint_ball(-1, rod)
+            d6 = builder.add_joint_d6(
+                rod,
+                support,
+                parent_xform=end,
+                child_xform=end,
+                linear_axes=[cfg(axis=axis) for axis in _LINEAR[:linear_count]],
+                angular_axes=[cfg(axis=axis) for axis in _LINEAR],
+            )
+            builder.add_articulation([ball, d6])
+            fk_flags[ball] = int(ball_driven)
+            fk_flags[d6] = int(driven)
+            builder.end_world()
+        SolverKamino.register_custom_attributes(builder, fk_actuation_flags=fk_flags)
+        model = builder.finalize(device=self.device)
+        kamino = ModelKamino.from_newton(model)
+        fk = ForwardKinematicsSolver(kamino, config=ForwardKinematicsSolver.Config(add_axis_joints=True))
+        axis_ids = np.flatnonzero(fk.data.joints.dof_type.numpy() == FKJointDoFType.AXIS)
+        self.assertEqual(len(axis_ids), 1)
+        np.testing.assert_array_equal(fk.data.joints.axis_body_id.numpy(), [0])
+        frame = fk.data.joints.X_Bj.numpy()[axis_ids[0]]
+        np.testing.assert_allclose(frame[:, 0], (1.0, 0.0, 0.0), atol=1.0e-6, rtol=0.0)
+
     def test_d6_closes_a_kinematic_loop(self):
         """Couple two world sliders through a D6 loop and constrain only the locked motion."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -312,7 +483,7 @@ class TestKaminoD6(unittest.TestCase):
             parent,
             child,
             linear_axes=[builder.JointDofConfig(axis=axis) for axis in _LINEAR[1:]],
-            angular_axes=[builder.JointDofConfig(axis=axis) for axis in _ANGULAR[:2]],
+            angular_axes=[builder.JointDofConfig(axis=axis) for axis in _ANGULAR],
         )
         model = builder.finalize(device=self.device, skip_validation_joints=True)
         # The driven slider fixes y while the passive D6 closes the loop in x.

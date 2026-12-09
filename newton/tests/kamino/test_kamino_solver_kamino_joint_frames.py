@@ -159,18 +159,18 @@ class TestKaminoNonAlignedJointFrames(NewtonTestCase):
         )
 
     def test_kamino_joint_X_Bj_matches_newton_joint_frame(self):
-        """Store the authored parent frame and hinge axis in separate fields."""
+        """Fold the authored hinge axis into the parent frame."""
         angle_pj = 0.4
         model = _build_revolute_with_offset(angle_pj=angle_pj, angle_cj=-0.3)
         kamino = ModelKamino.from_newton(model)
 
         X_Bj = kamino.joints.X_Bj.numpy()[0]
-        hinge_axis = kamino.joints.d6_axes.numpy()["angular"][0].reshape(3, 3)[:, 0]
         q_pj = wp.quat_from_axis_angle(wp.vec3f(0.0, 0.0, 1.0), angle_pj)
         R_q_pj = np.array(wp.quat_to_matrix(q_pj)).reshape(3, 3)
 
-        np.testing.assert_allclose(X_Bj, R_q_pj, atol=1e-6)
-        np.testing.assert_allclose(hinge_axis, (0.0, 1.0, 0.0), atol=1e-6)
+        np.testing.assert_allclose(X_Bj[:, 0], R_q_pj[:, 1], atol=1e-6)
+        np.testing.assert_allclose(X_Bj.T @ X_Bj, np.eye(3), atol=1e-6)
+        self.assertAlmostEqual(float(np.linalg.det(X_Bj)), 1.0, delta=1e-6)
 
     def test_step_runs_without_nan_on_non_aligned_joint(self):
         """A full ``solver.step`` on a non-aligned-joint model must produce finite poses.

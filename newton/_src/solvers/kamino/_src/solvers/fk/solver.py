@@ -16,7 +16,7 @@ import warp as wp
 
 from ......sim import ModelFlags
 from ....config import ForwardKinematicsSolverConfig
-from ...core.joints import D6JointAxes, JointActuationType, JointDoFType
+from ...core.joints import JointActuationType, JointDoFType, d6_layout_counts
 from ...core.model import ModelKamino
 from ...core.types import assign_to_warp_int32_array, to_warp_int32_array, vec7f
 from ...kinematics.resets import get_base_q_from_joint_q_and_body_q
@@ -264,7 +264,7 @@ class ForwardKinematicsSolver:
             actuated_dofs_offset_prev = np.concatenate(([0], num_act_dofs.cumsum()))
 
         # Determine which worlds are equivalent for FK (at least discrete data)
-        d6_layouts = self.model.joints.d6_axes.numpy() if self.model.joints.d6_axes.size else None
+        d6_layouts = self.model.joints.d6_layout.numpy() if self.model.joints.d6_layout.size else None
         classes = compute_fk_equivalence_classes(self.model, d6_layouts)
         num_classes = len(classes)
 
@@ -282,8 +282,7 @@ class ForwardKinematicsSolver:
         angular_counts = np.zeros_like(linear_counts)
         if d6_layouts is not None:
             general = joint_dof_type_prev == JointDoFType.D6
-            linear_counts[general] = d6_layouts["linear_count"][general]
-            angular_counts[general] = d6_layouts["angular_count"][general]
+            linear_counts[general], angular_counts[general] = d6_layout_counts(d6_layouts[general])
         joint_dof_type = []
         joint_act_type = []
         joint_bid_B = []
@@ -339,22 +338,25 @@ class ForwardKinematicsSolver:
 
             # Add axis joints as needed
             if self.config.add_axis_joints:
-                # Find all bodies incident to two pure 3-DoF rotation joints.
+                # Find tie rods with two passive ends that allow three rotational DoFs.
                 num_joints_per_body = np.zeros(dtype=np.int32, shape=num_bodies[wd_id])
                 rotation_joints_per_body = [[] for _ in range(num_bodies[wd_id])]
                 for jt_id_prev in world_joint_ids:
-                    is_rotation = joint_dof_type_prev[jt_id_prev] == JointDoFType.SPHERICAL or (
-                        angular_counts[jt_id_prev] == 3 and linear_counts[jt_id_prev] == 0
+                    allows_rotation = joint_dof_type_prev[jt_id_prev] == JointDoFType.SPHERICAL or (
+                        angular_counts[jt_id_prev] == 3 and linear_counts[jt_id_prev] < 3
+                    )
+                    is_passive_rotation = (
+                        allows_rotation and joint_act_type_prev[jt_id_prev] == JointActuationType.PASSIVE
                     )
                     bid_B = joint_bid_B_prev[jt_id_prev]
                     if bid_B >= 0:
                         bid_B -= bodies_offset[wd_id]
                         num_joints_per_body[bid_B] += 1
-                        if is_rotation:
+                        if is_passive_rotation:
                             rotation_joints_per_body[bid_B].append(jt_id_prev)
                     bid_F = joint_bid_F_prev[jt_id_prev] - bodies_offset[wd_id]
                     num_joints_per_body[bid_F] += 1
-                    if is_rotation:
+                    if is_passive_rotation:
                         rotation_joints_per_body[bid_F].append(jt_id_prev)
 
                 # Add an axis joint for each such body
@@ -463,9 +465,9 @@ class ForwardKinematicsSolver:
                             constraint_full_to_red_map[6 * jt_id + i] = ct_count + i
                         ct_count += 3
                     elif dof_type == FKJointDoFType.D6:
-                        layout = d6_layouts[joints_source_id[jt_id]]
-                        linear_count = int(layout["linear_count"])
-                        angular_count = int(layout["angular_count"])
+                        source_joint = joints_source_id[jt_id]
+                        linear_count = int(linear_counts[source_joint])
+                        angular_count = int(angular_counts[source_joint])
                         for i in (*range(linear_count, 3), *range(3 + angular_count, 6)):
                             constraint_full_to_red_map[6 * jt_id + i] = ct_count
                             ct_count += 1
@@ -506,7 +508,7 @@ class ForwardKinematicsSolver:
                         for i in range(4):
                             delta_q_max[coord_id + i] = max_step_quat
                     elif dof_type == FKJointDoFType.D6:
-                        count = int(d6_layouts[joints_source_id[jt_id]]["linear_count"])
+                        count = int(linear_counts[joints_source_id[jt_id]])
                         stop = coord_id + joints_num_actuated_coords[jt_id]
                         delta_q_max[coord_id : coord_id + count] = max_step_linear
                         delta_q_max[coord_id + count : stop] = max_step_angular
@@ -567,7 +569,18 @@ class ForwardKinematicsSolver:
             self.data.joints.built_actuated = to_warp_int32_array(built_fk_actuated)
             self.data.joints.actuation_violations = wp.empty(2, dtype=wp.int32)
 
+            if self.model.joints.fk_act_flag is None:
+                self.source_actuated_coords_offset = self.model.joints.actuated_coords_offset
+                self.source_actuated_dofs_offset = self.model.joints.actuated_dofs_offset
+            else:
+                self.source_actuated_coords_offset = to_warp_int32_array(actuated_coords_offset_prev)
+                self.source_actuated_dofs_offset = to_warp_int32_array(actuated_dofs_offset_prev)
+
             # Joints — FK joints model
+            self.has_actuated_d6 = any(
+                count > 0 and dof_type == FKJointDoFType.D6
+                for count, dof_type in zip(joints_num_actuated_coords, joint_dof_type, strict=True)
+            )
             self.data.joints.dof_type = to_warp_int32_array(joint_dof_type)
             self.data.joints.act_type = to_warp_int32_array(joint_act_type)
             self.data.joints.bid_B = to_warp_int32_array(joint_bid_B)
@@ -576,8 +589,8 @@ class ForwardKinematicsSolver:
             self.data.joints.F_r_Fj = wp.empty(self.data.dimensions.num_joints_tot, dtype=wp.vec3f)
             self.data.joints.X_Bj = wp.empty(self.data.dimensions.num_joints_tot, dtype=wp.mat33f)
             self.data.joints.X_Fj = wp.empty(self.data.dimensions.num_joints_tot, dtype=wp.mat33f)
-            self.data.joints.d6_axes = wp.empty(
-                self.data.dimensions.num_joints_tot if d6_layouts is not None else 0, dtype=D6JointAxes
+            self.data.joints.d6_layout = wp.empty(
+                self.data.dimensions.num_joints_tot if d6_layouts is not None else 0, dtype=wp.int32
             )
             self.data.joints.source_id = to_warp_int32_array(joints_source_id)
             self.data.joints.world_id = to_warp_int32_array(joint_world_id)
@@ -1061,12 +1074,12 @@ class ForwardKinematicsSolver:
                 self.model.joints.X_Bj,
                 self.model.joints.X_Fj,
                 self.data.joints.dof_type,
-                self.model.joints.d6_axes,
+                self.model.joints.d6_layout,
                 self.data.joints.B_r_Bj,
                 self.data.joints.F_r_Fj,
                 self.data.joints.X_Bj,
                 self.data.joints.X_Fj,
-                self.data.joints.d6_axes,
+                self.data.joints.d6_layout,
             ],
             device=self.device,
         )
@@ -1178,7 +1191,7 @@ class ForwardKinematicsSolver:
                 self.data.dimensions.num_joints,
                 self.data.dimensions.joints_offset,
                 self.data.joints.dof_type,
-                self.data.joints.d6_axes,
+                self.data.joints.d6_layout,
                 self.data.joints.bid_B,
                 self.data.joints.bid_F,
                 self.data.joints.X_Bj,
@@ -1303,7 +1316,7 @@ class ForwardKinematicsSolver:
             dim=(self.data.dimensions.num_joints_tot,),
             inputs=[
                 self.data.joints.dof_type,
-                self.data.joints.d6_axes,
+                self.data.joints.d6_layout,
                 self.data.joints.act_type,
                 self.data.dimensions.actuated_coords_offset,
                 self.data.joints.X_Bj,
@@ -1343,7 +1356,7 @@ class ForwardKinematicsSolver:
                 self.data.dimensions.num_joints,
                 self.data.dimensions.joints_offset,
                 self.data.joints.dof_type,
-                self.data.joints.d6_axes,
+                self.data.joints.d6_layout,
                 self.data.joints.act_type,
                 self.data.joints.bid_B,
                 self.data.joints.bid_F,
@@ -1426,7 +1439,7 @@ class ForwardKinematicsSolver:
                 self.data.dimensions.joints_offset,
                 self.model.info.bodies_offset,
                 self.data.joints.dof_type,
-                self.data.joints.d6_axes,
+                self.data.joints.d6_layout,
                 self.data.joints.act_type,
                 self.data.joints.bid_B,
                 self.data.joints.bid_F,
@@ -1480,7 +1493,7 @@ class ForwardKinematicsSolver:
                 self.data.dimensions.joints_offset,
                 self.model.info.bodies_offset,
                 self.data.joints.dof_type,
-                self.data.joints.d6_axes,
+                self.data.joints.d6_layout,
                 self.data.joints.act_type,
                 self.data.joints.bid_B,
                 self.data.joints.bid_F,
@@ -2003,7 +2016,7 @@ class ForwardKinematicsSolver:
                 self.data.dimensions.num_joints,
                 self.data.dimensions.joints_offset,
                 self.data.joints.dof_type,
-                self.data.joints.d6_axes,
+                self.data.joints.d6_layout,
                 self.data.joints.act_type,
                 self.data.dimensions.actuated_coords_offset,
                 self.data.dimensions.actuated_dofs_offset,
@@ -2264,6 +2277,8 @@ class ForwardKinematicsSolver:
         base_u: wp.array[wp.spatial_vectorf] | wp.array2d[wp.spatial_vectorf] | None = None,
         target_rel_transforms: wp.array[wp.transformf] | None = None,
         world_mask: wp.array[wp.bool] | None = None,
+        *,
+        actuator_q_ref: wp.array[wp.float32] | None = None,
     ):
         """
         Graph-capturable function solving for body velocities as a post-processing to the FK solve.
@@ -2287,6 +2302,8 @@ class ForwardKinematicsSolver:
                 base pose. Shape of ``(num_fk_joints,)``. If not provided, inferred from ``body_q``.
             world_mask: Per-world boolean flags selecting which worlds to process, shape ``(num_worlds,)``.
                 Defaults to all worlds.
+            actuator_q_ref: Reference coordinates in the main model's FK actuator order, used to select
+                the angular chart for D6 joint rates. If omitted, use the principal chart.
 
         Raises:
             ValueError: If ``batch_size`` was not requested beforehand, if any input array is not on this
@@ -2299,6 +2316,7 @@ class ForwardKinematicsSolver:
             ("base_u", base_u),
             ("target_rel_transforms", target_rel_transforms),
             ("world_mask", world_mask),
+            ("actuator_q_ref", actuator_q_ref),
         ):
             if arr is not None and arr.device != self.device:
                 raise ValueError(f"{name} must be on the solver's device")
@@ -2325,16 +2343,24 @@ class ForwardKinematicsSolver:
         # Use default mask with all worlds if not provided
         world_mask = self.data.dimensions.all_worlds_mask if world_mask is None else world_mask
 
+        fk_q_ref = None
+        if actuator_q_ref is not None:
+            expected_shape = (self.model.size.sum_of_num_fk_actuated_joint_coords,)
+            if actuator_q_ref.shape != expected_shape:
+                raise ValueError(f"actuator_q_ref must have shape {expected_shape}")
+            fk_q_ref = self.data.problem.actuator_q_next
+            self._eval_target_actuator_q(self.data.problem.base_q_default, actuator_q_ref, fk_q_ref)
+
         # Extract target relative transformations from state if not provided
         if target_rel_transforms is None:
-            self._eval_actuator_coords(body_q, self.data.problem.actuator_q_next)
+            self._eval_actuator_coords(body_q, self.data.problem.actuator_q_next, fk_q_ref)
             self._eval_target_relative_transformations(
                 self.data.problem.actuator_q_next, self.data.problem.target_rel_transforms, world_mask
             )
             target_rel_transforms = self.data.problem.target_rel_transforms
 
         # Compute velocities
-        self._solve_for_body_velocities(target_rel_transforms, base_u, actuator_u, body_q, body_u, world_mask)
+        self._solve_for_body_velocities(target_rel_transforms, base_u, actuator_u, body_q, body_u, world_mask, fk_q_ref)
 
     def run_fk_solve(
         self,
@@ -2461,7 +2487,7 @@ class ForwardKinematicsSolver:
                 body_q,
                 body_u.reshape((1, body_u.shape[0])),
                 self.data.gauss_newton.success,
-                actuator_q_ref=self.data.problem.actuator_q_next if self.data.joints.d6_axes.size else None,
+                actuator_q_ref=self.data.problem.actuator_q_next if self.has_actuated_d6 else None,
             )
 
     def solve_fk(
@@ -2613,13 +2639,14 @@ def compute_fk_equivalence_classes(model: ModelKamino, d6_layouts: np.ndarray | 
         sig_base_joint,
     ]
 
-    if d6_layouts is None and model.joints.d6_axes.size:
-        d6_layouts = model.joints.d6_axes.numpy()
+    if d6_layouts is None and model.joints.d6_layout.size:
+        d6_layouts = model.joints.d6_layout.numpy()
     if d6_layouts is not None:
         # Unlike specialized joint types, D6 does not encode the row layout.
         layouts = np.zeros(len(d6_layouts), dtype=np.int32)
         is_d6 = model.joints.dof_type.numpy() == JointDoFType.D6
-        layouts[is_d6] = 4 * d6_layouts["linear_count"][is_d6] + d6_layouts["angular_count"][is_d6]
+        linear_counts, angular_counts = d6_layout_counts(d6_layouts[is_d6])
+        layouts[is_d6] = 4 * linear_counts + angular_counts
         signatures.append(
             DiscreteSignature(
                 num_worlds=model.size.num_worlds,

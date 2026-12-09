@@ -2049,9 +2049,9 @@ class ForwardKinematicsSolverConfig:
 
     add_axis_joints: bool = True
     """
-    Whether to automatically add axis joints to take out superfluous DoFs at tie rods (i.e. bodies
-    between two passive spherical or gimbal joints, that may rotate freely about the connecting axis),
-    that otherwise render the FK problem ill-posed.
+    Whether to add axis joints that remove free rotation about the anchor line of a tie rod.
+    Both ends must have three rotational DoFs and be passive in FK. Free joints and D6 joints
+    with all six DoFs are excluded.
     Defaults to `True`.
     """
 
