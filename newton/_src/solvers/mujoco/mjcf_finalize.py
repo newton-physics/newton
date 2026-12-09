@@ -241,7 +241,7 @@ def _finalize_native_tendon_spring_lengths(builder: ModelBuilder, model: Model) 
         return
     starts, counts = attrs.tendon_joint_adr.numpy(), attrs.tendon_joint_num.numpy()
     joints, coefficients = attrs.tendon_joint.numpy(), attrs.tendon_coef.numpy()
-    dofs = attrs.native_tendon_joint_dof.numpy()
+    dofs = attrs.tendon_joint_dof.numpy()
     q_starts, qd_starts = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
     rest, refs = model.joint_rest_q.numpy(), attrs.dof_ref.numpy()
     for row in rows:

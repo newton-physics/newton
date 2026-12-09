@@ -567,11 +567,6 @@ class ViewerGL(ViewerBase):
         return point_mesh
 
     @override
-    def _arrow_scale(self) -> float:
-        """Contact-arrow length multiplier, sourced from the GL renderer."""
-        return self.renderer.arrow_length_scale
-
-    @override
     def _joint_scale(self) -> float:
         """Joint-axis length multiplier, sourced from the GL renderer."""
         return self.renderer.joint_scale

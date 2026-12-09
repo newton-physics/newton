@@ -12,7 +12,7 @@ from .base import ClampingBase
 
 
 @wp.func
-def _evaluate_dc_motor_clamp(
+def _evaluate_effort_speed_clamp(
     value: wp.float64,
     q: wp.float64,
     qd: wp.float64,
@@ -42,7 +42,7 @@ def _evaluate_dc_motor_clamp(
 
 
 @wp.kernel
-def _clamp_dc_motor_kernel(
+def _clamp_effort_speed_kernel(
     current_vel: wp.array[float],
     state_indices: wp.array[wp.uint32],
     saturation_effort: wp.array[float],
@@ -51,7 +51,7 @@ def _clamp_dc_motor_kernel(
     src: wp.array[float],
     dst: wp.array[float],
 ):
-    """DC motor four-quadrant effort-speed saturation: read src, write to dst.
+    """Four-quadrant effort clamp from the effort-speed characteristic: read src, write to dst.
 
     effort_max(vel) = min(saturation_effort * (1 - vel / velocity_limit),  max_motor_effort)
     effort_min(vel) = max(saturation_effort * (-1 - vel / velocity_limit), -max_motor_effort)
@@ -75,10 +75,10 @@ def _clamp_dc_motor_kernel(
     dst[i] = wp.clamp(src[i], effort_min, effort_max)
 
 
-class ClampingDCMotor(ClampingBase):
-    r"""DC motor four-quadrant effort-speed saturation.
+class ClampingEffortSpeed(ClampingBase):
+    r"""Four-quadrant effort clamp from the effort-speed characteristic.
 
-    Clips drive output using the linear effort-speed characteristic::
+    Clips control output using the linear effort-speed characteristic::
 
         effort_max(vel) = min(saturation_effort * (1 - vel / velocity_limit),  max_motor_effort)
         effort_min(vel) = max(saturation_effort * (-1 - vel / velocity_limit), -max_motor_effort)
@@ -120,7 +120,7 @@ class ClampingDCMotor(ClampingBase):
         velocity_limit: wp.array[float],
         max_motor_effort: wp.array[float],
     ):
-        """Initialize DC motor saturation.
+        """Initialize the effort-speed clamp.
 
         Args:
             saturation_effort: Peak motor effort at stall [N·m or N]. Shape ``(N,)``.
@@ -143,7 +143,7 @@ class ClampingDCMotor(ClampingBase):
         self.velocity_limit = velocity_limit
         self.max_motor_effort = max_motor_effort
 
-    evaluate_clamp = _evaluate_dc_motor_clamp
+    evaluate_clamp = _evaluate_effort_speed_clamp
 
     def param_width(self) -> int:
         return 3
@@ -167,7 +167,7 @@ class ClampingDCMotor(ClampingBase):
         device: wp.Device | None = None,
     ) -> None:
         wp.launch(
-            kernel=_clamp_dc_motor_kernel,
+            kernel=_clamp_effort_speed_kernel,
             dim=len(src_forces),
             inputs=[
                 velocities,

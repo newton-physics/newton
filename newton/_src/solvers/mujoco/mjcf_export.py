@@ -81,7 +81,7 @@ def _validate_native_tendon_paths(model, tendon_rows):
         return
     starts, counts = attrs.tendon_joint_adr.numpy(), attrs.tendon_joint_num.numpy()
     joints, coefs = attrs.tendon_joint.numpy(), attrs.tendon_coef.numpy()
-    dofs = attrs.native_tendon_joint_dof.numpy()
+    dofs = attrs.tendon_joint_dof.numpy()
     dofs = np.where(dofs >= 0, dofs, model.joint_qd_start.numpy()[joints])
     per_world = model.joint_dof_count // len(tendon_rows)
     for tendon, rows in enumerate(tendon_rows.T):

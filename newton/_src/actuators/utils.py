@@ -16,11 +16,11 @@ from ..utils.onnx import load_onnx_runtime, require_onnx
 _METADATA_FILE = "metadata.json"
 
 _TORCH_CHECKPOINT_DEPRECATION_MSG = (
-    "Torch neural-drive checkpoints (.pt2, .pt, .pth) are deprecated in Newton 1.8 and will be removed "
+    "Torch neural-control checkpoints (.pt2, .pt, .pth) are deprecated in Newton 1.8 and will be removed "
     "in a future release; export the network to ONNX (.onnx) instead."
 )
 _ALLOW_UNSAFE_TORCH_CHECKPOINTS_DEPRECATION_MSG = (
-    "allow_unsafe_torch_checkpoints is deprecated in Newton 1.8 together with Torch neural-drive checkpoints "
+    "allow_unsafe_torch_checkpoints is deprecated in Newton 1.8 together with Torch neural-control checkpoints "
     "and will be removed in a future release; export the network to ONNX (.onnx) instead."
 )
 
@@ -144,7 +144,7 @@ def _require_torch():
         import torch
     except ImportError as exc:
         raise ImportError(
-            "Loading .pt/.pth neural-drive checkpoints requires PyTorch. "
+            "Loading .pt/.pth neural-control checkpoints requires PyTorch. "
             "Install it with `pip install newton[torch-cu12]` or `pip install newton[torch-cu13]`."
         ) from exc
     return torch

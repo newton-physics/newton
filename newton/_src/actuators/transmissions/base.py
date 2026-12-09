@@ -26,7 +26,7 @@ class TransmissionBase:
     :attr:`Actuator.indices <newton.actuators.Actuator.indices>`), measured
     by the sensor if the actuator has one, onto one actuator position and
     velocity, e.g. the motor angle behind a gearbox or the mean finger
-    position of a gripper. The drive, clamps and motor all
+    position of a gripper. The control, clamps and motor all
     work with these actuator coordinates. With a sensor,
     :meth:`compute_velocity` also maps the simulated joint state onto the
     actuator velocity that the clamps and the motor read, e.g. the motor
@@ -152,7 +152,7 @@ class TransmissionBase:
         Called only for actuators with a sensor, after :meth:`compute_state`
         in the same step, which then receives the measured joint state. The
         transmission must not write into the arrays :meth:`compute_state`
-        returned, which the drive reads afterwards.
+        returned, which the control reads afterwards.
 
         Args:
             positions: Joint positions [m or rad].

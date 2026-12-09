@@ -11504,6 +11504,83 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
         biasprm = model.mujoco.actuator_biasprm.numpy()[0]
         self.assertAlmostEqual(biasprm[1], -1.0, places=5, msg="class without kp must still default to -1")
 
+    def test_actuator_gain_text_reads_like_mujoco(self):
+        """Read empty, hex and nan(...) actuator gains the way MuJoCo does.
+
+        MuJoCo treats an empty or whitespace-only gain as unset, so the class default applies, and reads
+        numbers with C's strtod, which also accepts hex floats and nan(...).
+        """
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <default>
+        <default class="pos_kp">
+            <position kp="7"/>
+            <default class="pos_kp_child">
+                <position kp=""/>
+            </default>
+        </default>
+        <default class="pos_kv">
+            <position kp="7" kv="3"/>
+        </default>
+        <default class="pos_dampratio">
+            <position kp="7" dampratio="0.5"/>
+        </default>
+        <default class="vel_kv">
+            <velocity kv="3"/>
+        </default>
+        <default class="intvel_kp">
+            <intvelocity kp="7" actrange="-1 1"/>
+        </default>
+        <default class="intvel_kv">
+            <intvelocity kp="7" kv="3" actrange="-1 1"/>
+        </default>
+        <default class="damper_kv">
+            <damper kv="3" ctrlrange="0 1"/>
+        </default>
+    </default>
+    <worldbody>
+        <body name="b">
+            <joint name="j" type="hinge" axis="0 1 0"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+    </worldbody>
+    <actuator>
+        {actuators}
+    </actuator>
+</mujoco>
+"""
+        nan = float("nan")
+        # Each actuator with its expected gainprm[:3] and biasprm[:3].
+        cases = [
+            ('<position class="pos_kp" joint="j" kp=""/>', [7, 0, 0, 0, -7, 0]),
+            ('<position class="pos_kv" joint="j" kv=" "/>', [7, 0, 0, 0, -7, -3]),
+            ('<position class="pos_dampratio" joint="j" dampratio="&#9;&#10;"/>', [7, 0, 0, 0, -7, 0.5]),
+            ('<velocity class="vel_kv" joint="j" kv=""/>', [3, 0, 0, 0, 0, -3]),
+            ('<intvelocity class="intvel_kp" joint="j" kp=" "/>', [7, 0, 0, 0, -7, 0]),
+            ('<intvelocity class="intvel_kv" joint="j" kv=""/>', [7, 0, 0, 0, -7, -3]),
+            ('<damper class="damper_kv" joint="j" kv=""/>', [0, 0, -3, 0, 0, 0]),
+            ('<position class="pos_kp_child" joint="j"/>', [7, 0, 0, 0, -7, 0]),
+            ('<position joint="j" kp=""/>', [1, 0, 0, 0, -1, 0]),
+            ('<position joint="j" kp=" 0X1P3 "/>', [8, 0, 0, 0, -8, 0]),
+            ('<position class="pos_kv" joint="j" kv="+0x1p1"/>', [7, 0, 0, 0, -7, -2]),
+            ('<position class="pos_kp" joint="j" dampratio="0x1p-1"/>', [7, 0, 0, 0, -7, 0.5]),
+            ('<position joint="j" kp="nan(1)"/>', [nan, 0, 0, 0, nan, 0]),
+        ]
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf.format(actuators="".join(actuator for actuator, _ in cases)), ctrl_direct=True)
+        model = builder.finalize()
+
+        gainprm = model.mujoco.actuator_gainprm.numpy()
+        biasprm = model.mujoco.actuator_biasprm.numpy()
+        for i, (actuator, expected) in enumerate(cases):
+            with self.subTest(actuator=actuator):
+                np.testing.assert_allclose(np.concatenate([gainprm[i, :3], biasprm[i, :3]]), expected, atol=1e-6)
+
+        # MuJoCo refuses a no-break space and text after a number, and so does Newton.
+        for text in ("&#160;", "0x1p3x"):
+            with self.subTest(kp=text), self.assertRaises(ValueError):
+                newton.ModelBuilder().add_mjcf(mjcf.format(actuators=f'<position joint="j" kp="{text}"/>'))
+
 
 class TestMjcfIncludeOptionMerge(unittest.TestCase):
     """Tests for <option> attribute merging across multiple elements after include expansion."""

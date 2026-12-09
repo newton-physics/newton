@@ -726,9 +726,7 @@ def _tendons(builder, spec, model, joints, dofs, geoms, sites, custom_values, *,
                         builder,
                         tendon_joint=joints[target],
                         tendon_coef=parameter,
-                        native_tendon_joint_dof=dofs[target]
-                        if builder.joint_type[joints[target]] == JointType.D6
-                        else -1,
+                        tendon_joint_dof=dofs[target] if builder.joint_type[joints[target]] == JointType.D6 else -1,
                     )
                 )
             elif kind == int(mujoco.mjtWrap.mjWRAP_SITE):

@@ -113,7 +113,6 @@ def _register_native_attributes(builder: ModelBuilder) -> None:
 
     for name, frequency, dtype, default, reference in (
         ("native_tendon_fixed", "mujoco:tendon", wp.bool, False, None),
-        ("native_tendon_joint_dof", "mujoco:tendon_joint", wp.int32, -1, "joint_dof"),
         ("native_tendon_stiffnesspoly", "mujoco:tendon", wp.vec2, tendon.stiffness[1:].tolist(), None),
         ("native_tendon_dampingpoly", "mujoco:tendon", wp.vec2, tendon.damping[1:].tolist(), None),
         ("native_equality_auto_relpose", "mujoco:equality_constraint", wp.bool, False, None),
