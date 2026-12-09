@@ -1553,8 +1553,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     def register_custom_attributes(cls, builder: newton.ModelBuilder) -> None:
         """Register MPM-specific custom attributes in the 'mpm' namespace.
 
-        This method registers per-particle material parameters and state variables
-        for the implicit MPM solver.
+        This method registers particle material parameters, state variables, and shape collider materials.
+        Register before :meth:`~newton.ModelBuilder.add_usd` to import the per-shape attributes as
+        ``newton:mpm:collider_*`` custom USD properties; see :ref:`mpm-collider-materials`.
 
         Attributes registered on Model (per-particle):
             - ``mpm:young_modulus``: Young's modulus in Pa
@@ -1721,46 +1722,22 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         )
 
         # Per-shape collider material
-        builder.add_custom_attribute(
-            newton.ModelBuilder.CustomAttribute(
-                name="collider_margin",
-                frequency=newton.Model.AttributeFrequency.SHAPE,
-                assignment=newton.Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=-1.0,
-                namespace="mpm",
+        for name, default in (
+            ("collider_margin", -1.0),
+            ("collider_friction", -1.0),
+            ("collider_adhesion", 0.0),
+            ("collider_projection_threshold", -1.0),
+        ):
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency=newton.Model.AttributeFrequency.SHAPE,
+                    assignment=newton.Model.AttributeAssignment.MODEL,
+                    dtype=wp.float32,
+                    default=default,
+                    namespace="mpm",
+                )
             )
-        )
-        builder.add_custom_attribute(
-            newton.ModelBuilder.CustomAttribute(
-                name="collider_friction",
-                frequency=newton.Model.AttributeFrequency.SHAPE,
-                assignment=newton.Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=-1.0,
-                namespace="mpm",
-            )
-        )
-        builder.add_custom_attribute(
-            newton.ModelBuilder.CustomAttribute(
-                name="collider_adhesion",
-                frequency=newton.Model.AttributeFrequency.SHAPE,
-                assignment=newton.Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=0.0,
-                namespace="mpm",
-            )
-        )
-        builder.add_custom_attribute(
-            newton.ModelBuilder.CustomAttribute(
-                name="collider_projection_threshold",
-                frequency=newton.Model.AttributeFrequency.SHAPE,
-                assignment=newton.Model.AttributeAssignment.MODEL,
-                dtype=wp.float32,
-                default=-1.0,
-                namespace="mpm",
-            )
-        )
 
         # Per-particle state attributes (attached to State objects)
         identity = wp.mat33(np.eye(3))

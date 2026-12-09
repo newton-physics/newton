@@ -6,6 +6,7 @@ For reviews, also read and apply the [review guidelines](REVIEW_GUIDELINES.rst) 
 - Create a feature branch on your fork before committing—never commit directly to `main`. Give the pull request a concise, descriptive title.
 - Use imperative mood in commit messages ("Fix X", not "Fixed X"), with a roughly 50-character subject and a body wrapped at 72 characters that explains what and why.
 - Verify regression tests fail without the fix before committing.
+- Resolve whole-model collider material arrays once per setup, then index them per collider. Do not download those arrays inside the collider loop.
 
 Run `uvx pre-commit run -a` to lint and format before committing. Use `uv` for all commands; fall back to `venv` or `conda` only if `uv` is unavailable.
 
