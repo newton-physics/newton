@@ -27,7 +27,7 @@ from .tendon_kernels import (
     tendon_damping_bounds,
     tendon_damping_tension,
 )
-from .tendon_material import TendonMaterialStatus, solve_tendon_material_component
+from .tendon_material import TendonMaterialStatus
 from .tendon_material_rigidity import RigidityLaw, project_rigidity_component
 
 _PUBLISHED_TENSION_RTOL = wp.constant(8.0 * float(np.finfo(np.float32).eps))
@@ -39,7 +39,6 @@ class _TendonMaterialWorkspace:
     previous_rest: wp.array[float]
     trial: wp.array[float]
     initial: wp.array[float]
-    compliance: wp.array[float]
     cap: wp.array[float]
     upper: wp.array[float]
     output: wp.array[float]
@@ -47,7 +46,6 @@ class _TendonMaterialWorkspace:
     status: wp.array[int]
     faces: wp.array[int]
     valid: wp.array[int]
-    pieces: wp.array[int]
     count: wp.array[int]
     ids: wp.array[int]
     edge_ids: wp.array[int]
@@ -98,14 +96,13 @@ def _allocate_tendon_material_workspace(starts, kinds, device, *, extended=False
         "previous_rest",
         "trial",
         "initial",
-        "compliance",
         "cap",
         "upper",
         "output",
     ):
         setattr(workspace, name, wp.zeros(segment_count, dtype=float, device=device))
     workspace.transfer = wp.zeros(segment_count, dtype=wp.float64, device=device)
-    for name in ("status", "faces", "valid", "pieces", "count", "next_guide", "incoming"):
+    for name in ("status", "faces", "valid", "count", "next_guide", "incoming"):
         setattr(workspace, name, wp.zeros(segment_count, dtype=int, device=device))
     for name in ("ids", "edge_ids"):
         setattr(workspace, name, wp.full(segment_count, -1, dtype=int, device=device))
@@ -127,27 +124,7 @@ def _project_component(
     if workspace.count[row] != count:
         workspace.valid[row] = 0
     workspace.count[row] = count
-    if law.ea > 0.0:
-        project_rigidity_component(workspace, law, row, count)
-    else:
-        # Fixed segment compliance is a kernel-level reference; inextensible model tendons go to sweeps.
-        solve_tendon_material_component(
-            workspace.initial,
-            workspace.compliance,
-            workspace.cap,
-            workspace.upper,
-            workspace.output,
-            workspace.transfer,
-            workspace.status,
-            workspace.faces,
-            workspace.valid,
-            workspace.pieces,
-            count,
-            1,
-            row,
-            1,
-            1,
-        )
+    project_rigidity_component(workspace, law, row, count)
     if workspace.status[row] < 0:
         workspace.failed_component[tendon] = row
         return False
@@ -169,15 +146,10 @@ def _project_tendon_material(
     cone_segment_r: wp.array[int],
     cap_ratio: wp.array[float],
     segment_active: wp.array[int],
-    raw_compliance: wp.array[float],
-    compliance: wp.array[float],
-    damping_force: wp.array[float],
-    length: wp.array[float],
     rolling_delta_l: wp.array[float],
     rolling_delta_r: wp.array[float],
     apply_rolling: int,
     apply_pinhole: int,
-    min_rest: float,
     stretch: wp.array[float],
     material_transfer: wp.array[float],
     law: RigidityLaw,
@@ -186,17 +158,12 @@ def _project_tendon_material(
     """Project a complete tendon, preserving outputs if any component is rejected.
 
     Stretch and rolling increments are measured from the same step snapshot.
-    Fixed compliance uses an affine force offset; axial rigidity uses the candidate rest length.
     Returned transfer is net sliding relative to the full no-slip rolling trial.
     The caller must inspect the result on the accepted pose, not just trial poses.
     """
     workspace.failed_component[tendon] = -1
     sweep_only = inextensible or (workspace.oversized[tendon] and workspace.long_t.shape[0] == 0)
     for seg in range(segment_start, segment_end):
-        if not wp.isfinite(raw_compliance[seg]) or raw_compliance[seg] < 0.0:
-            return _reject_material(workspace, tendon, segment_start, int(TendonMaterialStatus.BAD_INPUT))
-        if law.ea == 0.0 and raw_compliance[seg] < 1.0e-25:
-            sweep_only = True
         workspace.next_guide[seg] = -1
         workspace.incoming[seg] = -1
         workspace.trial[seg] = stretch[seg]
@@ -266,11 +233,6 @@ def _project_tendon_material(
         if workspace.ids[index] != seg:
             workspace.valid[row] = 0
         workspace.ids[index] = seg
-        if law.ea == 0.0:
-            offset = compliance[seg] * damping_force[seg]
-            workspace.initial[index] = workspace.trial[seg] + offset
-            workspace.compliance[index] = compliance[seg]
-            workspace.upper[index] = (length[seg] - min_rest) + offset
         if count > 0:
             edge = index - 1
             if workspace.edge_ids[edge] != guide:
@@ -324,7 +286,6 @@ def _accept_material_candidate(
     seg_active: wp.array[int],
     seg_stretch: wp.array[float],
     prepared_stretch: wp.array[float],
-    seg_active_compliance: wp.array[float],
     seg_damping_tension: wp.array[float],
     extension_start: wp.array[float],
     other_rates: wp.array[wp.vec2],
@@ -355,7 +316,6 @@ def _accept_material_candidate(
             guide,
             seg_stretch,
             law.length,
-            seg_active_compliance,
             seg_damping_tension,
             extension_start,
             other_rates,
@@ -416,7 +376,6 @@ def _project_prepared_material(
     other_rates: wp.array[wp.vec2],
     seg_damping_tension: wp.array[float],
     seg_active: wp.array[int],
-    seg_active_compliance: wp.array[float],
     seg_active_damping: wp.array[float],
     tendon_guide_active: wp.array[bool],
     tendon_guide_active_step: wp.array[bool],
@@ -451,7 +410,7 @@ def _project_prepared_material(
                 bounds = tendon_damping_bounds(seg_damping_tension[seg], b, other_rates[seg])
                 slope = float(0.0)
                 if bounds[0] != bounds[1]:
-                    slope = (viscosity if law.strain_damping else b) / dt
+                    slope = viscosity / dt
                 law.damping[seg] = wp.vec4(extension_start[seg], slope, bounds[0], bounds[1])
         valid = _project_tendon_material(
             workspace,
@@ -467,15 +426,10 @@ def _project_prepared_material(
             tendon_guide_cone_seg_r,
             tendon_guide_cap_ratio,
             seg_active,
-            seg_active_compliance,
-            seg_active_compliance,
-            seg_damping_tension,
-            seg_length,
             seg_rolling_delta_l,
             seg_rolling_delta_r,
             apply_rolling_transfer,
             apply_pinhole_slip,
-            1.0e-6,
             seg_stretch,
             guide_material_transfer,
             law,
@@ -491,7 +445,6 @@ def _project_prepared_material(
                 seg_active,
                 seg_stretch,
                 workspace.output,
-                seg_active_compliance,
                 seg_damping_tension,
                 extension_start,
                 other_rates,
@@ -524,7 +477,6 @@ def _project_prepared_material(
             for seg in range(segment_start, segment_end):
                 if seg_active[seg] != 0:
                     finite = finite and wp.isfinite(workspace.trial[seg]) and wp.isfinite(seg_length[seg])
-                    finite = finite and wp.isfinite(seg_active_compliance[seg]) and seg_active_compliance[seg] >= 0.0
                     finite = finite and wp.isfinite(seg_damping_tension[seg])
                     # A different anchor component cannot lend this one material.
                     spare += wp.float64(seg_length[seg]) - wp.float64(workspace.trial[seg]) - wp.float64(1.0e-6)
@@ -552,7 +504,6 @@ def _project_prepared_material(
                     other_rates,
                     seg_damping_tension,
                     seg_active,
-                    seg_active_compliance,
                     seg_active_damping,
                     dt,
                     tendon_guide_type,
@@ -585,7 +536,6 @@ def _project_prepared_material(
                         c = _compliance_at_rest(
                             seg_rest_length[seg],
                             law.ea,
-                            seg_active_compliance[seg],
                             _segment_floor(law.body_segment, seg, compliance_floor),
                         )
                         tension = seg_stretch[seg] / wp.max(c, _MIN_POSITIVE_COMPLIANCE)
@@ -647,7 +597,6 @@ def solve_tendon_material_direct(
     seg_active: wp.array[int],
     seg_active_guide_l: wp.array[int],
     seg_active_guide_r: wp.array[int],
-    seg_active_compliance: wp.array[float],
     seg_active_damping: wp.array[float],
     tendon_guide_active: wp.array[bool],
     tendon_guide_active_step: wp.array[bool],
@@ -687,7 +636,6 @@ def solve_tendon_material_direct(
     law = RigidityLaw()
     law.ea = _rigidity(elasticity, tendon_id)
     viscosity = _material_damping(elasticity, segment_start)
-    law.strain_damping = viscosity > 0.0
     law.floor = wp.max(compliance_floor, _MIN_POSITIVE_COMPLIANCE) if law.ea > 0.0 else compliance_floor
     law.length = seg_length
     law.damping = workspace.rigidity_damping
@@ -750,7 +698,6 @@ def solve_tendon_material_direct(
         other_rates,
         seg_damping_tension,
         seg_active,
-        seg_active_compliance,
         seg_active_damping,
         tendon_guide_active,
         tendon_guide_active_step,

@@ -126,7 +126,6 @@ class _Mesh:
     rate: wp.array[float]
     damping: wp.array[float]
     damping_force: wp.array[float]
-    compliance: wp.array[float]
     zero: wp.array[float]
     initial_free_length: wp.array[float]
     cells: wp.array[int]
@@ -332,7 +331,6 @@ def _accept_parallel(
             e,
             trial,
             mesh.length,
-            mesh.compliance,
             mesh.damping_force,
             mesh.previous_strain,
             mesh.others,
@@ -632,7 +630,6 @@ def _elastic_wrap_material(
         start_c = int(first)
         rates = wp.vec2()
         for c in range(first + lane, end, stride):
-            mesh.compliance[c] = wp.max(mesh.rest[c], 1.0e-6) * mesh.law.compliance[t]
             if not mesh.body_segment[c]:
                 mesh.damping[c] = eta / wp.max(mesh.rest[c], 1.0e-6) if mesh.active[c] != 0 else 0.0
             mesh.damping_force[c] = mesh.damping[c] * mesh.rate[c]
@@ -676,7 +673,6 @@ def _elastic_wrap_material(
         law = RigidityLaw()
         law.ea = ea
         law.body_segment = mesh.body_segment
-        law.strain_damping = eta > 0.0
         law.floor = wp.max(floor, _MIN_POSITIVE_COMPLIANCE) if ea > 0.0 else floor
         law.length = mesh.length
         law.damping = workspace.rigidity_damping
@@ -699,7 +695,6 @@ def _elastic_wrap_material(
             mesh.others,
             mesh.damping_force,
             mesh.active,
-            mesh.compliance,
             mesh.damping,
             mesh.on,
             mesh.on,
@@ -741,7 +736,6 @@ def _elastic_wrap_material(
             mesh.others,
             mesh.damping_force,
             mesh.active,
-            mesh.compliance,
             mesh.damping,
             dt,
             mesh.kinds,
@@ -939,7 +933,6 @@ class WrapMaterial:
             "previous_strain",
             "damping",
             "damping_force",
-            "compliance",
             "zero",
         ):
             setattr(mesh, name, wp.zeros(len(ids), dtype=float, device=model.device))
@@ -984,7 +977,6 @@ class WrapMaterial:
         law = TendonElasticity()
         law.compliance = model.tendon_compliance
         law.damping = model.tendon_damping
-        law.fixed = mesh.zero
         law.body_segment = mesh.body_segment
         law.segment_tendon = array(ids, int)
         mesh.law = law
