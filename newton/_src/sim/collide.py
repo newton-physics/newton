@@ -696,7 +696,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             shape_data.auxiliary = wp.vec3(0.0, 0.0, 0.0)
             shape_data.center = wp.vec3(0.0, 0.0, 0.0)
 
-            # For CONVEX_MESH, pack the mesh pointer
+            # For CONVEX_MESH, pack the mesh ID.
             if geo_type == GeoType.CONVEX_MESH:
                 shape_data.auxiliary = pack_mesh_ptr(shape_source_ptr[shape_id])
 

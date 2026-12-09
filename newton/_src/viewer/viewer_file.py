@@ -772,7 +772,7 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
             and isinstance(source_value, wp.array)
             and source_value.dtype is wp.uint64
         ):
-            # Older recordings stored the geometry handles as unsigned integers.
+            # Older recordings stored geometry source IDs in wp.uint64 arrays.
             target_obj.shape_source_ptr = source_value.view(wp.handle)
             continue
 

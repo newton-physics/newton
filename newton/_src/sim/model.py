@@ -1173,10 +1173,11 @@ class Model:
         Body variant rows keep the source they were finalized with; :meth:`select_body_variants`
         updates :attr:`shape_type` and :attr:`shape_source_ptr` on the device only."""
         self.shape_source_ptr: wp.array[wp.handle] | None = None
-        """Geometry source IDs, shape [shape_count].
+        """Geometry source IDs in a ``wp.handle`` array of shape ``[shape_count]``.
 
-        Mesh-backed shapes store Warp mesh handles, see :meth:`newton.Mesh.finalize`.
+        Mesh-backed shapes store Warp mesh IDs. See :meth:`newton.Mesh.finalize`.
         Gaussian shapes store indices into :attr:`gaussians_data`.
+        Shapes without a geometry source store zero.
         """
 
         self._shape_support_data: wp.array[wp.vec4i] | None = None

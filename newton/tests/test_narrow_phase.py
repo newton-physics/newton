@@ -294,7 +294,7 @@ class _NarrowPhaseSetupMixin:
             - type: GeoType value
             - transform: (position, quaternion) tuple
             - data: scale/size as vec3, thickness as float
-            - source: mesh pointer (default 0)
+            - source: Warp mesh ID (default 0)
             - cutoff: contact margin (default 0.0)
 
         Returns:

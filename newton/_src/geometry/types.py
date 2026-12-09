@@ -1672,6 +1672,8 @@ class Mesh:
         """
         Construct a simulation-ready Warp Mesh object from the mesh data and return its ID.
 
+        Declare a ``wp.handle`` parameter when passing the returned ID to a Warp kernel.
+
         The Warp Mesh is cached per device, so repeated calls (e.g. when the same
         geometry object is shared by several builders through
         :meth:`ModelBuilder.replicate` or :meth:`ModelBuilder.add_builder`) return

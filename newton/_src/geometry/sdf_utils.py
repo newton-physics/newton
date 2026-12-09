@@ -139,8 +139,8 @@ def _load_sdf_file(filename: str | os.PathLike[str]) -> dict[str, np.ndarray]:
 class SDFData:
     """Encapsulates all data needed for SDF-based collision detection.
 
-    Contains both sparse (narrow band) and coarse (background) SDF volumes
-    with the same spatial extents but different resolutions.
+    Stores the IDs of the sparse (narrow-band) and coarse (background) Warp volumes.
+    The volumes share spatial extents and have different resolutions.
     """
 
     # Sparse (narrow band) SDF - high resolution near surface
@@ -332,7 +332,7 @@ class SDF:
         return int(self.data.sparse_sdf_ptr) == 0 and int(self.data.coarse_sdf_ptr) == 0 and self.texture_data is None
 
     def validate(self) -> None:
-        """Validate consistency of kernel pointers and owned volumes."""
+        """Validate consistency of volume IDs and owned volumes."""
         if int(self.data.sparse_sdf_ptr) == 0 and self.sparse_volume is not None:
             raise ValueError("SDFData sparse pointer is empty but sparse_volume is set.")
         if int(self.data.coarse_sdf_ptr) == 0 and self.coarse_volume is not None:
@@ -892,7 +892,7 @@ def create_empty_sdf_data() -> SDFData:
     """Create an empty SDFData struct for shapes that don't need SDF collision.
 
     Returns:
-        An SDFData struct with zeroed pointers and extents.
+        An SDFData struct with volume IDs and extents set to zero.
     """
     sdf_data = SDFData()
     sdf_data.sparse_sdf_ptr = wp.handle(0)
@@ -1163,7 +1163,7 @@ def _compute_sdf_from_shape_impl(
 
     Returns:
         Tuple of (sdf_data, sparse_volume, coarse_volume, block_coords) where:
-        - sdf_data: SDFData struct with pointers and extents
+        - sdf_data: SDFData struct with volume IDs and extents
         - sparse_volume: wp.Volume object for sparse SDF (keep alive for reference counting)
         - coarse_volume: wp.Volume object for coarse SDF (keep alive for reference counting)
         - block_coords: List of wp.vec3us tile coordinates for allocated blocks in the sparse volume

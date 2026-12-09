@@ -273,7 +273,7 @@ def _attach_seal_kernel(
     hold_pose_body_b: wp.array[
         wp.transform
     ],  # GB0 per body: raw body_q (attach_seal) or the fitted seated pose (attach_seal_seated)
-    shape_mesh_id: wp.array[wp.handle],  # shape_id -> SDF mesh id
+    shape_mesh_id: wp.array[wp.handle],  # Per-shape SDF mesh IDs.
     shape_transform: wp.array[wp.transform],  # shape_transform[shape_b] = T_bs for the gripped shape
     pad_perimeter_local: wp.array[wp.vec3],  # layout: see SurfaceGripperModel
     pad_perimeter_start: wp.array[int],  # layout: see SurfaceGripperModel
@@ -604,7 +604,7 @@ def _attach_seal_seated_kernel(
     pad_gripper: wp.array[int],
     pad_xform: wp.array[wp.transform],
     body_q: wp.array[wp.transform],
-    shape_mesh_id: wp.array[wp.handle],  # shape_id -> SDF mesh id (for the inline seat fit)
+    shape_mesh_id: wp.array[wp.handle],  # Per-shape SDF mesh IDs for the inline seat fit.
     shape_transform: wp.array[wp.transform],  # shape_transform[shape_b] = T_bs for the gripped shape
     pad_world: wp.array[int],  # world of each pad (see SurfaceGripperModel)
     pad_world_start: wp.array[
@@ -675,7 +675,7 @@ def _seal_quality_kernel(
     pad_gripper: wp.array[int],
     pad_xform: wp.array[wp.transform],
     body_q: wp.array[wp.transform],
-    shape_mesh_id: wp.array[wp.handle],  # shape_id -> SDF mesh id
+    shape_mesh_id: wp.array[wp.handle],  # Per-shape SDF mesh IDs.
     shape_transform: wp.array[wp.transform],  # shape_transform[shape_b] = T_bs for the gripped shape
     pad_world: wp.array[int],
     pad_world_start: wp.array[int],
@@ -1134,7 +1134,7 @@ def attach_seal(
         gripper_state_input_curr: Current sub-step's input state; ``pad_engaged_bs[..][0]``
             (>= 0 = engaged this step) detects the rising edge and identifies the target body,
             while ``[..][1]`` identifies the gripped collision shape. Cleared for a pad that is out of range.
-        shape_mesh_id: shape id -> SDF mesh id (:class:`warp.Mesh`), shape [n_shapes].
+        shape_mesh_id: Per-shape SDF mesh IDs from :class:`warp.Mesh`, shape [n_shapes].
         max_dist: SDF search radius [m].
     """
     n_pads = gripper_model.pad_xform.shape[0]
@@ -1201,7 +1201,7 @@ def attach_seal_seated(
             (>= 0 = engaged this step) detects the rising edge and identifies the body for the
             seat fit, while ``[..][1]`` identifies the gripped collision shape. Every pad engaging
             the same body is fitted together, so they seat flush simultaneously.
-        shape_mesh_id: shape id -> SDF mesh id (:class:`warp.Mesh`), shape [n_shapes].
+        shape_mesh_id: Per-shape SDF mesh IDs from :class:`warp.Mesh`, shape [n_shapes].
         max_dist: SDF search radius [m].
         grad_h: SDF central-difference step [m] for gradient estimation.
         damping: Stabiliser for the Gauss-Newton fit; prevents drift in unconstrained directions.
@@ -1354,7 +1354,7 @@ def evaluate_seal_quality(
             identifies the gripped collision shape.
         gripper_state_output: Per-pad output state; ``pad_perimeter_sdf0`` provides the cached
             seated baseline; ``pad_seal_quality_rms`` receives the result.
-        shape_mesh_id: shape id -> gripped-object SDF mesh id, shape [n_shapes].
+        shape_mesh_id: Per-shape SDF mesh IDs for the gripped objects, shape [n_shapes].
         max_dist: SDF search radius [m].
         grad_h: SDF central-difference step [m] for the seat fit in preparing mode.
         damping: Stabiliser for the seat fit (prevents drift in unconstrained directions).

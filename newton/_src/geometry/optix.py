@@ -53,7 +53,7 @@ class OptixShapes:
     shape_radii: wp.array[wp.float32]
     """Bounding sphere radius of each shape about its origin [m], shape ``[shape_count]``."""
     shape_traversables: wp.array[wp.uint64]
-    """OptiX traversable IDs passed to warp-optix, shape ``[shape_count]``."""
+    """OptiX traversable IDs in the ``wp.uint64`` type required by warp-optix, shape ``[shape_count]``."""
     instance_shapes: wp.array[wp.int32]
     """Shape index of each instance."""
     instances: wp.array[wo.Instance]

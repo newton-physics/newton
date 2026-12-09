@@ -842,7 +842,7 @@ def raycast_kernel(
         shape_transform: Array of local shape transforms.
         geom_type: Array of geometry types for each geometry.
         geom_size: Array of sizes for each geometry.
-        shape_source_ptr: Array of mesh IDs for MESH, CONVEX_MESH, and HFIELD geometries (wp.handle).
+        shape_source_ptr: Per-shape Warp mesh IDs for ``MESH``, ``CONVEX_MESH``, and ``HFIELD`` geometries.
         ray_origin: The origin of the ray.
         ray_direction: The direction of the ray.
         lock: Lock array used for synchronization. Expected to be initialized to 0.

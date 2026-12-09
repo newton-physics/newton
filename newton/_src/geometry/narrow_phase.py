@@ -2018,7 +2018,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                 # Mesh-mesh collision not supported in this path
                 continue
 
-            # Get mesh BVH ID and mesh transform
+            # Skip shapes without a backing mesh.
             mesh_id = shape_source[mesh_shape]
             if not mesh_id:
                 continue
@@ -3442,7 +3442,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.handle],  # Geometry resource handle for each shape
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -3489,7 +3489,7 @@ class NarrowPhase:
             shape_types: Array of geometry types for all shapes
             shape_data: Array of vec4 containing scale (xyz) and margin (w) for each shape
             shape_transform: Array of world-space transforms for each shape
-            shape_source: Array of source pointers (mesh IDs, etc.) for each shape
+            shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
             shape_support_data: Optional per-shape ``wp.vec4i`` metadata containing
                 packed support-LUT, vertex-offset, and ``support_neighbors`` block starts
                 plus the LUT resolution. The block start is also set for verified hulls
@@ -3597,7 +3597,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.handle],  # Geometry resource handle for each shape
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -4369,7 +4369,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.handle],  # Geometry resource handle for each shape
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -4412,7 +4412,7 @@ class NarrowPhase:
             shape_types: Array of geometry types for all shapes
             shape_data: Array of vec4 containing scale (xyz) and margin (w) for each shape
             shape_transform: Array of world-space transforms for each shape
-            shape_source: Array of source pointers (mesh IDs, etc.) for each shape
+            shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
             shape_support_data: Optional per-shape ``wp.vec4i`` metadata containing
                 packed support-LUT, vertex-offset, and ``support_neighbors`` block starts
                 plus the LUT resolution. The block start is also set for verified hulls

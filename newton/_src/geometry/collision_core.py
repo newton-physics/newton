@@ -984,10 +984,10 @@ def mesh_vs_convex_midphase(
         non_mesh_shape: Index of the non-mesh (convex) shape
         X_mesh_ws: Mesh world-space transform
         X_ws: Non-mesh shape world-space transform
-        mesh_id: Mesh BVH ID
+        mesh_id: Warp mesh ID for the mesh shape
         shape_type: Array of shape types
         shape_data: Array of shape data (vec4: scale.xyz, margin.w)
-        shape_source_ptr: Array of mesh/SDF source pointers
+        shape_source_ptr: Per-shape geometry source IDs, including convex mesh IDs
         contact_threshold: Contact candidate distance [m], including margin and gap
         non_mesh_center: Interior point of the convex shape in its scaled local frame [m]
         triangle_pairs: Output array for triangle pairs (mesh_shape, non_mesh_shape, tri_index)
@@ -1072,7 +1072,7 @@ def get_triangle_shape_from_mesh(
     vertex A as the origin.
 
     Args:
-        mesh_id: The mesh ID (use wp.mesh_get to retrieve the mesh object)
+        mesh_id: Warp mesh ID passed to ``wp.mesh_get``
         mesh_scale: Scale to apply to mesh vertices
         X_mesh_ws: Mesh world-space transform
         tri_idx: Triangle index in the mesh
