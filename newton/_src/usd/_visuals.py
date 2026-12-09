@@ -17,7 +17,7 @@ import warp as wp
 from ..core.types import Axis
 from ..geometry import Mesh
 from . import utils as usd
-from ._mesh_loading import _UNMATERIALED_VISUAL_COLOR, _UdimTexture
+from ._mesh_loading import _UNMATERIALED_VISUAL_COLOR, _udim_sample_uvs, _UdimTexture
 
 if TYPE_CHECKING:
     from pxr import Usd
@@ -79,7 +79,8 @@ class _UsdVisuals:
 
     def __init__(self, stage: Usd.Stage):
         self.stage = stage
-        self._udim_meshes: dict[_UdimTexture, list[Mesh]] = {}
+        # Meshes waiting for each shared atlas, with the UVs that choose their tiles if they carry none.
+        self._udim_meshes: dict[_UdimTexture, list[tuple[Mesh, np.ndarray | None]]] = {}
         self._udim_resolved = False
         self.material_props_cache: dict[str, dict[str, Any]] = {}
         self.mesh_cache: dict[tuple[str, bool, bool], Mesh] = {}
@@ -130,8 +131,16 @@ class _UsdVisuals:
         self.mesh_cache[key] = mesh
         return mesh
 
-    def apply_visual_material(self, mesh: Mesh, material_props: dict[str, Any]) -> None:
-        """Apply one resolved USD visual material to its owning mesh."""
+    def apply_visual_material(
+        self, mesh: Mesh, material_props: dict[str, Any], *, sample_uvs: np.ndarray | None = None
+    ) -> None:
+        """Apply one resolved USD visual material to its owning mesh.
+
+        Args:
+            mesh: Mesh to receive the material.
+            material_props: Resolved material properties.
+            sample_uvs: UVs that choose a UDIM texture's tiles when ``mesh`` carries none, or ``None``.
+        """
         texture = material_props.get("texture")
         udim = texture if isinstance(texture, _UdimTexture) else None
         if texture is not None and udim is None:
@@ -151,9 +160,9 @@ class _UsdVisuals:
         if udim is not None:
             if self._udim_resolved:
                 # Registered after the shared atlases were built: give this mesh its own.
-                _set_udim_display_color([mesh], udim.apply_to([mesh]))
+                _set_udim_display_color([mesh], udim.apply_to([mesh], [sample_uvs]))
             else:
-                self._udim_meshes.setdefault(udim, []).append(mesh)
+                self._udim_meshes.setdefault(udim, []).append((mesh, sample_uvs))
 
     def resolve_udim_textures(self, builder: ModelBuilder) -> None:
         """Share one atlas across the meshes using each UDIM texture and color space in this import.
@@ -164,9 +173,11 @@ class _UsdVisuals:
         Args:
             builder: Builder holding the shapes added so far in this import.
         """
-        meshes = {id(mesh) for group in self._udim_meshes.values() for mesh in group}
+        meshes = {id(mesh) for group in self._udim_meshes.values() for mesh, _ in group}
         for texture, group in self._udim_meshes.items():
-            _set_udim_display_color(group, texture.apply_to(group))
+            group_meshes = [mesh for mesh, _ in group]
+            textured = texture.apply_to(group_meshes, [sample_uvs for _, sample_uvs in group])
+            _set_udim_display_color(group_meshes, textured)
         self._udim_meshes.clear()
         self._udim_resolved = True
         if meshes:
@@ -204,7 +215,11 @@ class _UsdVisuals:
         mesh = self.material_mesh_cache.get(key)
         if mesh is None:
             mesh = self.get_mesh_cached(prim, load_uvs=load_uvs, load_normals=load_normals).copy()
-            self.apply_visual_material(mesh, material_props)
+            sample_uvs = None
+            if not load_uvs and isinstance(material_props.get("texture"), _UdimTexture):
+                # Choose the tiles from the material's UVs without unwelding the collision geometry.
+                sample_uvs = _udim_sample_uvs(prim)
+            self.apply_visual_material(mesh, material_props, sample_uvs=sample_uvs)
             if maxhullvert is not None:
                 mesh.maxhullvert = maxhullvert
             self.material_mesh_cache[key] = mesh

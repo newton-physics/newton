@@ -34,7 +34,8 @@ from newton._src.solvers.mujoco.constants import (
 )
 from newton._src.solvers.mujoco.utils import MjcEqualityTargetKind
 from newton._src.usd import utils as usd_utils
-from newton._src.utils.color import color_linear_to_srgb
+from newton._src.usd._mesh_loading import _UdimTexture
+from newton._src.utils.color import ColorSpace, color_linear_to_srgb
 from newton.math import quat_between_axes
 from newton.solvers import SolverMuJoCo
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
@@ -6743,15 +6744,33 @@ def Xform "Articulation" (
             self.assertIs(full.texture, builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture)
             # Mesh approximation copies meshes; the read-only atlas must stay shared.
             self.assertIs(full.copy().texture, full.texture)
-            for imported in (
-                full,
-                usd.get_mesh(composed.GetPrimAtPath(shape_path), load_uvs=True),
+            prim = composed.GetPrimAtPath(shape_path)
+            material_color = color_linear_to_srgb((0.25, 0.5, 0.75))
+            # get_mesh() chooses the tiles from the material's UVs even when it does not return them, and
+            # keeps the material's color instead of the importer's white display color.
+            for imported, expected_uvs, expected_color in (
+                (full, coords, (1.0, 1.0, 1.0)),
+                (usd.get_mesh(prim, load_uvs=True), coords, material_color),
+                (usd.get_mesh(prim), None, material_color),
             ):
                 self.assertIsInstance(imported.texture, np.ndarray)
                 self.assertEqual(imported.texture.shape, (2, 8, 4))
                 np.testing.assert_array_equal(imported.texture[0, [1, 5]], [[0, 0, 255, 127], [188, 0, 255, 127]])
                 np.testing.assert_allclose(imported.texture_transform, ((0, -1, 1), (0.5, 0, 0.25)), atol=1e-7)
-                np.testing.assert_allclose(imported.uvs, coords)
+                if expected_uvs is None:
+                    self.assertIsNone(imported.uvs)
+                else:
+                    np.testing.assert_allclose(imported.uvs, expected_uvs)
+                np.testing.assert_allclose(imported.color, expected_color, rtol=1e-6)
+
+            # UVs just inside a tile's right edge select that tile, and small outer overshoot is admitted.
+            Image.new("RGBA", (2, 2), (255, 0, 0, 255)).save(os.path.join(source, "edge.1001.png"))
+            edge = _UdimTexture(os.path.join(source, "edge.<UDIM>.png"), ColorSpace.SRGB)
+            for edge_uvs in ([(0.99992, 0), (0.99994, 0), (0.99994, 1)], [(-1e-5, 0), (1, 0), (1, 1)]):
+                triangle = newton.Mesh(
+                    np.eye(3, dtype=np.float32), np.array([0, 1, 2]), uvs=np.array(edge_uvs), compute_inertia=False
+                )
+                self.assertEqual(edge.apply_to([triangle]), {id(triangle)}, edge_uvs)
 
             os.remove(os.path.join(source, "albedo.1003.png"))
             with self.assertLogs("newton", level="WARNING") as logs:

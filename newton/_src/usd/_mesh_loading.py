@@ -63,6 +63,7 @@ class _UdimTexture(NamedTuple):
         for index, mesh in enumerate(meshes):
             uvs = mesh.uvs if mesh.uvs is not None or sample_uvs is None else sample_uvs[index]
             if uvs is None or len(uvs) == 0:
+                logger.debug("Skipping UDIM texture %s for a mesh without UVs.", self.path)
                 continue
             matrix = np.asarray(mesh.texture_transform)
             uv = np.asarray(uvs, dtype=np.float64).reshape(-1, 2) @ matrix[:, :2].T + matrix[:, 2]
@@ -894,12 +895,8 @@ def get_mesh(
         else material_props["texture_transform"],
     )
     if isinstance(texture, _UdimTexture):
-        sample_uvs = None
-        if uvs is None and not load_uvs:
-            # The tiles depend on the material's UVs even when the caller does not request them.
-            uv_primvar = _find_uv_primvar(prim)
-            values = uv_primvar.ComputeFlattened() if uv_primvar else None
-            sample_uvs = [None if values is None else np.asarray(values)]
+        # The tiles depend on the material's UVs even when the caller does not request them.
+        sample_uvs = [_udim_sample_uvs(prim)] if uvs is None and not load_uvs else None
         texture.apply_to([mesh_out], sample_uvs)
     if compute_inertia and visual_topology:
         from ..geometry.inertia import compute_inertia_mesh  # noqa: PLC0415
@@ -1667,6 +1664,31 @@ def _resolve_material_uv_primvar_name(prim: Usd.Prim) -> str | None:
         if name:
             return name
     return None
+
+
+def _udim_sample_uvs(prim: Usd.Prim) -> np.ndarray | None:
+    """Return the material-selected UVs that the mesh's faces reference, without loading them onto a mesh.
+
+    UDIM tile selection uses these when the caller does not load UVs. Per-point UVs that no face
+    references are dropped, as UV loading drops them, so they cannot widen the tile span.
+
+    Args:
+        prim: Mesh prim whose UVs choose the tiles.
+
+    Returns:
+        UV coordinates with shape (N, 2), or ``None`` if the mesh has no UV primvar.
+    """
+    primvar = _find_uv_primvar(prim)
+    values = primvar.ComputeFlattened() if primvar else None
+    if values is None:
+        return None
+    uvs = np.asarray(values, dtype=np.float64).reshape(-1, 2)
+    if primvar.GetInterpolation() in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying):
+        indices = UsdGeom.Mesh(prim).GetFaceVertexIndicesAttr().Get()
+        if indices is not None and len(indices) > 0:
+            indices = np.asarray(indices)
+            uvs = uvs[np.unique(indices[(indices >= 0) & (indices < len(uvs))])]
+    return uvs
 
 
 def _find_uv_primvar(prim: Usd.Prim):
