@@ -197,10 +197,15 @@ class SettledTemplates:
         }
         mass = float(patch.particle_dynamic_mass.numpy()[0])
         plastic = float(patch.initial_particle_plastic_volume_ratio.numpy()[0])
+        # Settle a block of three by three tiles and keep the middle one. A tile settled alone slumps toward
+        # the walls of its box, which leaves a mound in every generated tile.
+        count = len(positions)
+        offsets = [(i * cfg.tile_size, j * cfg.tile_size, 0.0) for i in range(3) for j in range(3)]
+        block = np.concatenate([positions + offset for offset in offsets]).astype(np.float32)
         with wp.ScopedDevice(patch.model.device):
             result = settle_template(
-                positions,
-                cfg.tile_size,
+                block,
+                3.0 * cfg.tile_size,
                 patch.terrain.particle_depth,
                 material,
                 mass,
@@ -210,6 +215,10 @@ class SettledTemplates:
                 cfg,
                 patch.model.device,
             )
+        middle = slice(4 * count, 5 * count)
+        for name in ("q", "elastic", "transform", "stress", "plastic"):
+            result[name] = result[name][middle]
+        result["q"] = result["q"] - np.array(offsets[4], dtype=np.float32)
         world_count = patch.model.world_count
         key = (*material.items(), mass, plastic)
         self.keys = [key] * world_count
