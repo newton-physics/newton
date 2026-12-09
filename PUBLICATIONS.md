@@ -56,6 +56,8 @@ published citation when available and retain an accessible preprint link.
 
 - **RoboSimStudio: An Interactive Toolkit for Rapid Real2Sim of Robot Manipulation Tasks**. *K. Chen, S. Xie, U. Yoo, X. Zhu, C. Magner, A. Zhu, D. Kim, E. Heiden, E. Coumans, M. Macklin, S. Huang, K. Goldberg*. October 2026. [arXiv:2610.18835](https://arxiv.org/abs/2610.18835)
 
+- **Anchor4D: Geodesic-Aware Attention for Video-Driven Mesh Animation**. *T. Cheng, S. Wang*. December 2026. [arXiv:2612.01125](https://arxiv.org/abs/2612.01125)
+
 - **Same Action, Different Outcome: Variability in Dynamic Cloth Manipulation**. *M. Dadgostar, G. Alenyà, J. Borràs*. October 2026. [arXiv:2610.10801](https://arxiv.org/abs/2610.10801)
 
 - **Trust What Repeats: Capped World-Model Policy Gradients for Humanoid Motion Tracking**. *X. Dang, S. Edelkamp*. November 2026. [arXiv:2611.27648](https://arxiv.org/abs/2611.27648)
