@@ -1052,7 +1052,7 @@ def test_rigid_contact_linear_system(test, device):
                     (initial[4] + dt * velocity[:3], np.array(wp.quat_to_matrix(next_rotation)).reshape(3, 3).T)
                 )
                 np.testing.assert_allclose(target[4:], predicted, atol=2e-6)
-                current[4:] = predicted
+                current[4:] = target[4:]
             expected_rhs = (mass @ (target - initial).reshape(-1)).reshape(8, 3)
             hessian = np.zeros((24, 24))
             coupling = np.zeros_like(hessian)

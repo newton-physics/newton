@@ -230,11 +230,14 @@ class Example:
     def test_final(self):
         self.sphere_pos[2] = 0.5
         sphere_q = wp.transform(self.sphere_pos, wp.quat_identity())
+        # Contact leaves the sphere's orientation free, and Style3D's
+        # fixed-iteration linear solve lets GPU roundoff rotate it slightly.
+        sphere_atol = 1e-3 if self.solver_type == "style3d" else 2e-4
         newton.examples.test_body_state(
             self.model,
             self.state_0,
             "sphere at rest pose",
-            lambda q, qd: newton.math.vec_allclose(q, sphere_q, atol=2e-4),
+            lambda q, qd: newton.math.vec_allclose(q, sphere_q, atol=sphere_atol),
             [0],
         )
         # Ellipsoid with a=b=0.5, c=0.25 is stable (flat disk), rests at z=0.25

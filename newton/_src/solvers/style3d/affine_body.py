@@ -170,8 +170,12 @@ def body_to_affine_kernel(
         # Prescribed motion depends only on the input twist, regardless of mass or forces.
         velocity = body_qd[body]
         rotation = wp.transform_get_rotation(pose)
+        angular = wp.spatial_bottom(velocity)
         next_center = center + wp.spatial_top(velocity) * dt
-        next_rotation = wp.normalize(rotation + wp.quat(wp.spatial_bottom(velocity), 0.0) * rotation * (0.5 * dt))
+        # Skip renormalization without spin so roundoff cannot create contact velocity.
+        next_rotation = rotation
+        if wp.length_sq(angular) > 0.0:
+            next_rotation = wp.normalize(rotation + wp.quat(angular, 0.0) * rotation * (0.5 * dt))
     else:
         next_pose, _ = integrate_rigid_body(
             pose,
