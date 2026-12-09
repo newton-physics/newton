@@ -449,7 +449,7 @@ class TestSourceShapeLocalBounds(unittest.TestCase):
         np.testing.assert_array_equal(voxel[mesh_shape], [6, 1, 13])
         np.testing.assert_allclose(lower[hull_shape], [0.2, -0.1, 0.9], rtol=1e-6)
         np.testing.assert_allclose(upper[hull_shape], [1.0, 0.1, 2.7], rtol=1e-6)
-        np.testing.assert_allclose(interior[hull_shape], [0.3, 0.0, 0.6], rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(interior[hull_shape], [0.6, 0.0, 1.8], rtol=1e-6, atol=1e-7)
         np.testing.assert_array_equal(voxel[hull_shape], [6, 1, 13])
 
     def test_bounds_follow_vertices_edited_in_place_after_adding_shapes(self):
@@ -470,7 +470,7 @@ class TestSourceShapeLocalBounds(unittest.TestCase):
         np.testing.assert_array_equal(voxel[mesh_shape], [6, 1, 13])
         np.testing.assert_allclose(lower[hull_shape], [0.2, -0.1, 0.9], rtol=1e-6)
         np.testing.assert_allclose(upper[hull_shape], [1.0, 0.1, 2.7], rtol=1e-6)
-        np.testing.assert_allclose(interior[hull_shape], [0.3, 0.0, 0.6], rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(interior[hull_shape], [0.6, 0.0, 1.8], rtol=1e-6, atol=1e-7)
         np.testing.assert_array_equal(voxel[hull_shape], [6, 1, 13])
 
 

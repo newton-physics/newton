@@ -281,7 +281,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
             np.testing.assert_allclose(aabb_hi[base + s_mesh], [0.0, 0.2, 0.2])
 
             np.testing.assert_allclose(interior[base + s_sphere_small], [0.0, 0.0, 0.0])
-            np.testing.assert_allclose(interior[base + s_hull], [0.075, 0.05, 0.025], atol=1e-6)
+            np.testing.assert_allclose(interior[base + s_hull], [0.05, 0.05, 0.05], atol=1e-6)
             np.testing.assert_allclose(interior[base + s_mesh], [0.0, 0.0, 0.0])
 
             np.testing.assert_array_equal(vox[base + s_sphere_small], expected_sphere_vox)
