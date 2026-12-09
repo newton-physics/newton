@@ -93,6 +93,10 @@ keeps besides the positions, for example ``["particle_qd", "particle_stress"]``.
 A property that is left out takes no memory in the store, and returning sand
 gets its default material state for that property. By default all are kept.
 
+To draw or inspect the sand that a cached pool keeps but does not simulate,
+read ``resting_particles(world)`` from the pool: the saved tiles and the
+kinematic ring. It only changes when ``resting_revision`` advances.
+
 The surface on which a pool places new sand is either ``surface_mesh``, one
 mesh or one per world, or ``surface_shapes``, the collision shapes that form
 it. Shapes that belong to worlds give each world its own surface, such as a

@@ -2563,6 +2563,16 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """
         return None if self._particle_working_set is None else self._particle_working_set.count
 
+    @property
+    def particle_streaming(self) -> ParticleStreaming | CachedParticleStreaming | None:
+        """Streaming particle pool configured by :meth:`set_particle_streaming`, or None.
+
+        .. experimental::
+
+            Runtime-only pool management. The interface may change.
+        """
+        return self._particle_streaming
+
     def set_particle_streaming(
         self,
         state: newton.State,

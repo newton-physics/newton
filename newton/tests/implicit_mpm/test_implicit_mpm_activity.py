@@ -692,9 +692,22 @@ def test_cached_streaming_restores_left_sand(test, device):
 
     # mark the window's sand, move so that half of it leaves the pool, and come back
     state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
+    revision = pool.resting_revision
     move(2.0 * tile)
     marked = np.isclose(state.mpm.particle_Jp.numpy(), 0.7)
     test.assertEqual(int((marked & loaded()).sum()), 2 * len(template))
+    with test.subTest("sand that is not simulated"):
+        # the eight tiles the pool left are saved, and twelve tiles form the ring around the window
+        test.assertGreater(pool.resting_revision, revision)
+        positions, radii = pool.resting_particles(0)
+        test.assertEqual(positions.shape[0], (8 + 12) * len(template))
+        test.assertEqual(radii.shape[0], positions.shape[0])
+        x = positions.numpy()[:, 0]
+        test.assertTrue(np.all((x > -2.0 * tile) & (x < 4.0 * tile)))
+        # none of it lies in the dynamic window, which is now centered two tiles along x
+        y = positions.numpy()[:, 1]
+        test.assertFalse(np.any((np.abs(x - 2.0 * tile) < tile) & (np.abs(y) < tile)))
+        test.assertIs(pool.solver.particle_streaming, pool)
     test.assertFalse((marked & window()).any())
     move(0.0)
     marked = np.isclose(state.mpm.particle_Jp.numpy(), 0.7)

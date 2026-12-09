@@ -708,6 +708,41 @@ class CachedParticleStreaming:
         """Snapped pool centers [m], shape ``(world_count, anchors)``."""
         return self.patch_centers
 
+    @property
+    def resting_revision(self) -> int:
+        """Counter that advances whenever the sand outside the dynamic windows changes.
+
+        Compare it with the value of an earlier call to learn whether :meth:`resting_particles` has to be read
+        again. Reads one value from the device.
+        """
+        return int(self.cache.revision.numpy()[0])
+
+    def resting_particles(self, world: int) -> tuple[wp.array[wp.vec3], wp.array[float]]:
+        """Return the sand of a world that is not being simulated, for example to draw it.
+
+        This is the sand of the tiles saved outside the world's pools and of the kinematic ring around its
+        dynamic windows. It only changes when :attr:`resting_revision` advances. Reads from the device.
+
+        Args:
+            world: Index of the world.
+
+        Returns:
+            Positions [m] and radii [m] of the particles, as new arrays on the particle device.
+        """
+        cache = self.cache
+        pages = cache.pages[world]
+        saved = np.fromiter((record for tile in pages for record in pages[tile]), dtype=np.int32)
+        ring = np.flatnonzero((cache.layers.numpy() == 2) & (cache.worlds == world)).astype(np.int32)
+        device = self.model.device
+        positions = wp.empty(len(saved) + len(ring), dtype=wp.vec3, device=device)
+        radii = wp.empty(len(saved) + len(ring), dtype=float, device=device)
+        for source, indices, begin in ((cache.saved, saved, 0), (cache.frozen, ring, len(saved))):
+            if len(indices):
+                index = wp.array(indices, dtype=int, device=device)
+                wp.copy(positions, wp.indexedarray(source.q, [index]).contiguous(), dest_offset=begin)
+                wp.copy(radii, wp.indexedarray(source.radius, [index]).contiguous(), dest_offset=begin)
+        return positions, radii
+
     def update(self, state: newton.State) -> None:
         """Move the pools to their anchors and page tiles before one solver step.
 
