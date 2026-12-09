@@ -1563,7 +1563,6 @@ def _extract_joints_state_from_actuators(
     # Inputs:
     world_mask: wp.array[wp.bool],
     model_joint_wid: wp.array[wp.int32],
-    model_joint_act_type: wp.array[wp.int32],
     model_joint_coords_offset: wp.array[wp.int32],
     model_joint_dofs_offset: wp.array[wp.int32],
     model_joint_actuated_coords_offset: wp.array[wp.int32],
@@ -1577,32 +1576,22 @@ def _extract_joints_state_from_actuators(
     # Retrieve the joint index from the thread grid
     jid = wp.tid()
 
-    # Retrieve the world index and actuation type of the joint
     wid = model_joint_wid[jid]
-    act_type = model_joint_act_type[jid]
-
-    # Early exit the operation if the joint's world is flagged as skipped or if the joint is not actuated
-    if not world_mask[wid] or act_type == JointActuationType.PASSIVE:
+    if world_mask and not world_mask[wid]:
         return
 
-    # Retrieve the joint model data
     jq_start = model_joint_coords_offset[jid]
-    num_coords = model_joint_coords_offset[jid + 1] - jq_start
-    jd_start = model_joint_dofs_offset[jid]
-    num_dofs = model_joint_dofs_offset[jid + 1] - jd_start
     aq_start = model_joint_actuated_coords_offset[jid]
-    ad_start = model_joint_actuated_dofs_offset[jid]
-
-    # TODO: Change to use array slice assignment when supported in Warp
-    # # Store the actuated joint coordinates and velocities
-    # joint_q[jq_start : jq_start + num_coords] = actuator_q[aq_start : aq_start + num_coords]
-    # joint_u[jd_start : jd_start + num_dofs] = actuator_u[ad_start : ad_start + num_dofs]
-
-    # Store the actuated joint coordinates and velocities
+    # Passive joints have empty blocks in the packed layout.
+    num_coords = model_joint_actuated_coords_offset[jid + 1] - aq_start
     for j in range(num_coords):
         joint_q[jq_start + j] = actuator_q[aq_start + j]
-    for j in range(num_dofs):
-        joint_u[jd_start + j] = actuator_u[ad_start + j]
+    if joint_u:
+        jd_start = model_joint_dofs_offset[jid]
+        ad_start = model_joint_actuated_dofs_offset[jid]
+        num_dofs = model_joint_actuated_dofs_offset[jid + 1] - ad_start
+        for j in range(num_dofs):
+            joint_u[jd_start + j] = actuator_u[ad_start + j]
 
 
 ###
@@ -1745,14 +1734,17 @@ def extract_actuators_state_from_joints(
 
 def extract_joints_state_from_actuators(
     model: ModelKamino,
-    world_mask: wp.array[wp.bool],
+    world_mask: wp.array[wp.bool] | None,
     actuator_q: wp.array[wp.float32],
-    actuator_u: wp.array[wp.float32],
+    actuator_u: wp.array[wp.float32] | None,
     joint_q: wp.array[wp.float32],
-    joint_u: wp.array[wp.float32],
+    joint_u: wp.array[wp.float32] | None,
+    *,
+    actuated_coords_offset: wp.array[wp.int32] | None = None,
+    actuated_dofs_offset: wp.array[wp.int32] | None = None,
 ):
     """
-    Extracts the states of the actuated joints from the full joint state arrays.
+    Scatter packed actuator coordinates and optional velocities into joint state arrays.
 
     Only joints that are marked as actuated and belong to worlds
     that are not masked will have their states extracted.
@@ -1761,14 +1753,16 @@ def extract_joints_state_from_actuators(
         model: The model container holding the time-invariant data of the simulation.
         joint_q: The full array of joint coordinates.
             Shape of ``(sum_of_num_joint_coords,)``.
-        joint_u: The full array of joint velocities.
+        joint_u: The full array of joint velocities, or None to skip velocities.
             Shape of ``(sum_of_num_joint_dofs,)``.
         actuator_q: The output array to store the actuated joint coordinates.
             Shape of ``(sum_of_num_actuated_joint_coords,)``.
-        actuator_u: The output array to store the actuated joint velocities.
+        actuator_u: The packed actuator velocities, or None if joint_u is None.
             Shape of ``(sum_of_actuated_joint_dofs,)``.
         world_mask: An array indicating which worlds are active (True) or skipped (False).
             Shape of ``(num_worlds,)``.
+        actuated_coords_offset: Packed coordinate offsets. Defaults to the dynamics layout.
+        actuated_dofs_offset: Packed DoF offsets. Defaults to the dynamics layout.
     """
     wp.launch(
         _extract_joints_state_from_actuators,
@@ -1776,11 +1770,10 @@ def extract_joints_state_from_actuators(
         inputs=[
             world_mask,
             model.joints.wid,
-            model.joints.act_type,
             model.joints.coords_offset,
             model.joints.dofs_offset,
-            model.joints.actuated_coords_offset,
-            model.joints.actuated_dofs_offset,
+            model.joints.actuated_coords_offset if actuated_coords_offset is None else actuated_coords_offset,
+            model.joints.actuated_dofs_offset if actuated_dofs_offset is None else actuated_dofs_offset,
             actuator_q,
             actuator_u,
         ],

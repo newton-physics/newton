@@ -365,7 +365,7 @@ def _compute_fk_axis_joint_frames(
     joint_1 = axis_joint_1[axis_joint]
     body_q = model_body_q_0[body_id]
 
-    # Locate both spherical-joint anchors in the tie-rod body frame.
+    # Locate both joint anchors in the tie-rod body frame.
     local_0 = model_joint_F_r_Fj[joint_0]
     if model_joint_bid_B[joint_0] == body_id:
         local_0 = model_joint_B_r_Bj[joint_0]

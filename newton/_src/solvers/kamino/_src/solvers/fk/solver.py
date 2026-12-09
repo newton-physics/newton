@@ -334,20 +334,28 @@ class ForwardKinematicsSolver:
 
             # Add axis joints as needed
             if self.config.add_axis_joints:
-                # Find all bodies incident to two pure 3-DoF rotation joints.
+                # Find tie rods joined at both ends by passive, non-free joints
+                # that allow three rotational DoFs.
                 num_joints_per_body = np.zeros(dtype=np.int32, shape=num_bodies[wd_id])
                 rotation_joints_per_body = [[] for _ in range(num_bodies[wd_id])]
                 for jt_id_prev in world_joint_ids:
-                    is_rotation = JointDoFType(joint_dof_type_prev[jt_id_prev]).is_pure_three_dof_rotation
+                    dof_type = JointDoFType(joint_dof_type_prev[jt_id_prev])
+                    allows_rotation = dof_type.is_pure_three_dof_rotation
+                    if dof_type == JointDoFType.D6:
+                        layout = d6_layouts[jt_id_prev]
+                        allows_rotation = layout["angular_count"] == 3 and layout["linear_count"] < 3
+                    is_passive_rotation = (
+                        allows_rotation and joint_act_type_prev[jt_id_prev] == JointActuationType.PASSIVE
+                    )
                     bid_B = joint_bid_B_prev[jt_id_prev]
                     if bid_B >= 0:
                         bid_B -= bodies_offset[wd_id]
                         num_joints_per_body[bid_B] += 1
-                        if is_rotation:
+                        if is_passive_rotation:
                             rotation_joints_per_body[bid_B].append(jt_id_prev)
                     bid_F = joint_bid_F_prev[jt_id_prev] - bodies_offset[wd_id]
                     num_joints_per_body[bid_F] += 1
-                    if is_rotation:
+                    if is_passive_rotation:
                         rotation_joints_per_body[bid_F].append(jt_id_prev)
 
                 # Add an axis joint for each such body

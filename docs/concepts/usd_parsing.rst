@@ -68,9 +68,7 @@ The importer reverses a swapped D6 joint, or single-axis joints merged into one
 D6 joint, the same way when the joint has no rotational axis, or one rotational
 axis with every translational axis parallel to it. Negating three translational
 axes flips their handedness, so a swapped D6 joint with X, Y, and Z translational
-axes gets a left-handed axis set. :class:`~newton.solvers.SolverKamino` supports
-this layout as a general D6 joint, with or without its optional forward-kinematics
-solver (see :ref:`kamino-d6-joints`).
+axes gets a left-handed axis set.
 Newton cannot reverse any other swapped D6 or merged joint. It keeps
 the authored axes and emits a :class:`~newton.NewtonWarning`, because
 any limits, drives, or initial state may act in the mirrored direction. Author

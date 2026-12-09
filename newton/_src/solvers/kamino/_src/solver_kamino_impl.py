@@ -46,6 +46,7 @@ from .kinematics.jacobians import DenseSystemJacobians, SparseSystemJacobians
 from .kinematics.joints import (
     compute_joints_data,
     extract_actuators_state_from_joints,
+    extract_joints_state_from_actuators,
 )
 from .kinematics.limits import LimitsKamino
 from .kinematics.resets import (
@@ -369,6 +370,7 @@ class SolverKaminoImpl(SolverBase):
                 shape=(self._model.size.sum_of_num_fk_actuated_joint_coords,), dtype=wp.float32
             )
             self._actuators_u = wp.zeros(shape=(self._model.size.sum_of_num_fk_actuated_joint_dofs,), dtype=wp.float32)
+            self._reset_joint_q_ref = wp.empty_like(self._model.joints.q_j_0)
 
         # Allocate the contacts warmstarter if enabled
         self._ws_limits: WarmstarterLimits | None = None
@@ -690,11 +692,10 @@ class SolverKaminoImpl(SolverBase):
                 base_q = self._base_q
         elif isinstance(config.base_pose, SolverKamino.ResetConfig.FromJointQ):
             # Extract base pose from provided joint_q (defaulting to extraction from body_q_0 if no base joint)
-            joint_q = config.base_pose.joint_q
-            joint_q = state.q_j if joint_q is None else joint_q
+            base_joint_q = config.base_pose.joint_q
             get_base_q_from_joint_q_and_body_q(
                 model=self._model,
-                joint_q=joint_q,
+                joint_q=state.q_j if base_joint_q is None else base_joint_q,
                 body_q=self._model.bodies.q_i_0,
                 base_q=self._base_q,
                 world_mask=world_mask,
@@ -786,16 +787,33 @@ class SolverKaminoImpl(SolverBase):
                 relative_base_u=relative_base_u,
             )
 
-        # Fill/reset remaining state components based on body poses and velocities
-        angular_q_ref = joint_q
+        # Snapshot the pose reference before reconstructing joint coordinates in place.
+        joint_q_ref = joint_q
         if isinstance(config.body_poses, SolverKamino.ResetConfig.Preserve):
-            angular_q_ref = state.q_j
+            joint_q_ref = state.q_j
+        if joint_q_ref is not None:
+            wp.copy(self._reset_joint_q_ref, joint_q_ref)
+            joint_q_ref = self._reset_joint_q_ref
+        elif isinstance(config.body_poses, SolverKamino.ResetConfig.FromActuatorQ):
+            joint_q_ref = self._reset_joint_q_ref
+            wp.copy(joint_q_ref, self._model.joints.q_j_0)
+            extract_joints_state_from_actuators(
+                model=self._model,
+                world_mask=world_mask,
+                actuator_q=config.body_poses.actuator_q,
+                actuator_u=None,
+                joint_q=joint_q_ref,
+                joint_u=None,
+                actuated_coords_offset=self._solver_fk.source_actuated_coords_offset,
+            )
+
+        # Fill/reset remaining state components based on body poses and velocities.
         reset_joints_state_from_bodies_state(
             self._model,
             state,
             world_mask,
             rotation_correction=self._rotation_correction,
-            angular_q_ref=angular_q_ref,
+            angular_q_ref=joint_q_ref,
         )
         reset_body_wrenches(self._model, state, world_mask)
 
