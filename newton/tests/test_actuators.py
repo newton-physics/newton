@@ -3943,6 +3943,23 @@ class TestTransmissionSite(unittest.TestCase):
             )
         np.testing.assert_allclose(control.body_f.numpy(), expected.numpy(), rtol=1e-5, atol=1e-5)
 
+    def test_builder_site_follows_collapsed_fixed_joint(self):
+        """Move a site actuator to the body a fixed joint welds its body to, with the site's pose in that body."""
+        builder = newton.ModelBuilder()
+        inertia = wp.mat33(np.eye(3) * 0.01)
+        base = builder.add_body(mass=1.0, inertia=inertia)
+        prop = builder.add_link(mass=1.0, inertia=inertia)
+        builder.add_joint_fixed(base, prop, parent_xform=wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_identity()))
+        builder.add_site(prop, label="rotor")
+        builder.add_actuator(
+            ActuatorControlPD, kp=0.0, kd=0.0, transmission=(TransmissionSite, {"site": "rotor", "gear": [0.0] * 6})
+        )
+        builder.add_body(mass=1.0, inertia=inertia)
+        builder.collapse_fixed_joints()
+        (actuator,) = builder.finalize().actuators
+        np.testing.assert_array_equal(actuator.indices.numpy(), [base])
+        np.testing.assert_allclose(actuator.transmission.pose.numpy()[0, :3], [1.0, 0.0, 0.0], atol=1e-6)
+
     def test_actuator_state_space_reads_rotor_speed(self):
         """Read the rotor speeds per actuator instead of the body velocity, through a sensor in actuator space.
 

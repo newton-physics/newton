@@ -296,8 +296,8 @@ def _offset_entry_indices(values: list[Any], offset: int) -> list[int | tuple[in
     return [_entry_index(tuple(i + offset for i in _joint_tuple(value))) for value in values]
 
 
-def _actuator_entry_on_bodies(entry: Any) -> bool:
-    """Return whether the actuators of an ActuatorEntry drive bodies instead of joints."""
+def _actuator_entry_on_sites(entry: Any) -> bool:
+    """Return whether the actuators of an ActuatorEntry act at sites, indexed by shape, instead of on joints."""
     transmission = entry.transmission_class
     return transmission is not None and transmission.attribute_frequencies()[2] == Model.AttributeFrequency.BODY
 
@@ -3984,14 +3984,12 @@ class ModelBuilder:
         from ..actuators.transmissions.transmission_direct import TransmissionDirect  # noqa: PLC0415
         from ..actuators.transmissions.transmission_site import TransmissionSite  # noqa: PLC0415
 
-        site_pose = None
-        if transmission is not None and issubclass(transmission[0], TransmissionSite):
+        on_site = transmission is not None and issubclass(transmission[0], TransmissionSite)
+        if on_site:
             if index is not None or pos_index is not None:
                 raise ValueError("add_actuator: TransmissionSite takes its body from 'site'; omit index and pos_index")
             site_kwargs = dict(transmission[1])
-            site = self._resolve_actuator_site(site_kwargs.pop("site", None))
-            index = self.shape_body[site]
-            site_pose = tuple(float(v) for v in self.shape_transform[site])
+            index = self._resolve_actuator_site(site_kwargs.pop("site", None))
             transmission = (transmission[0], site_kwargs)
             if sensor is not None and sensor[0].JOINT_PARAMS:
                 raise ValueError(f"add_actuator: TransmissionSite does not support {sensor[0].__name__}")
@@ -4009,7 +4007,7 @@ class ModelBuilder:
                 raise ValueError(
                     f"add_actuator: pos_index has {len(input_pos)} indices for {len(input_dofs)} joint(s) of index"
                 )
-        for dof in input_dofs if site_pose is None else ():
+        for dof in () if on_site else input_dofs:
             if 0 <= dof < self.joint_dof_count:
                 dof_world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
                 if dof_world not in (-1, self.current_world):
@@ -4165,7 +4163,7 @@ class ModelBuilder:
             sensor_shared = {k: resolved_sensor[k] for k in sensor_shared_names if k in resolved_sensor}
             sensor_array_params = {k: v for k, v in resolved_sensor.items() if k not in sensor_shared_names}
         # --- Resolve transmission kwargs into shared and per-joint params ---
-        if site_pose is None:
+        if not on_site:
             transmission_class, transmission_shared, transmission_joint_params = _resolve_transmission(
                 transmission, len(input_dofs)
             )
@@ -4180,7 +4178,7 @@ class ModelBuilder:
             if len(gear) != 6:
                 raise ValueError(f"add_actuator: TransmissionSite 'gear' has {len(gear)} values, expected 6")
             transmission_class, transmission_shared = TransmissionSite, {}
-            transmission_joint_params = {"pose": [site_pose], "gear": [gear]}
+            transmission_joint_params = {"gear": [gear]}
 
         from ..actuators.space import _validate_spaces  # noqa: PLC0415
 
@@ -4301,7 +4299,7 @@ class ModelBuilder:
             raise ValueError("add_power_supply: an actuator is listed more than once")
         with_power_supply = self._actuators_with_power_supply()
         rows = {
-            row: (dof, entry.motor_args[i] if entry.motor_args else {})
+            row: (dof, _actuator_entry_on_sites(entry), entry.motor_args[i] if entry.motor_args else {})
             for entry in self._actuator_entries.values()
             for i, (row, (dof, *_)) in enumerate(
                 zip(entry.actuator_indices, map(_joint_tuple, entry.indices), strict=False)
@@ -4310,9 +4308,12 @@ class ModelBuilder:
         for actuator in actuators:
             if not 0 <= actuator < self.actuator_count:
                 raise ValueError(f"add_power_supply: actuator {actuator} does not exist")
-            dof, motor_args = rows.get(actuator, (None, {}))
+            dof, on_site, motor_args = rows.get(actuator, (None, False, {}))
             if dof is not None:
-                world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
+                if on_site:
+                    world = self.shape_world[dof]
+                else:
+                    world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
                 if world != self.current_world:
                     raise ValueError(f"add_power_supply: actuator {actuator} belongs to world {world}")
             if not motor_args.get("use_power_supply"):
@@ -5307,7 +5308,7 @@ class ModelBuilder:
             )
             if has_actuators or has_power_supplies:
                 actuator_starts = starts("actuator").tolist()
-                body_starts = starts("body").tolist()
+                shape_starts = starts("shape").tolist()
                 joint_dof_starts_list = joint_dof_starts.tolist()
                 joint_coord_starts_list = joint_coord_starts.tolist()
                 for copy_index, world in enumerate(worlds.tolist()):
@@ -5318,7 +5319,7 @@ class ModelBuilder:
                             joint_dof_starts_list[copy_index],
                             joint_coord_starts_list[copy_index],
                             act_offset,
-                            body_starts[copy_index],
+                            shape_starts[copy_index],
                         )
                     if has_power_supplies:
                         self._merge_builder_power_supplies(builder, act_offset, world)
@@ -5336,7 +5337,7 @@ class ModelBuilder:
                         int(joint_dof_starts[copy_index]),
                         int(joint_coord_starts[copy_index]),
                         entity_offsets["actuator"],
-                        entity_offsets["body"],
+                        entity_offsets["shape"],
                     )
                 if has_power_supplies:
                     self._merge_builder_power_supplies(builder, entity_offsets["actuator"], world)
@@ -7346,7 +7347,7 @@ class ModelBuilder:
         joint_dof_offset: int,
         joint_coord_offset: int,
         actuator_offset: int,
-        body_offset: int,
+        shape_offset: int,
     ) -> None:
         for entry_key, sub_entry in builder._actuator_entries.items():
             entry = self._actuator_entries.setdefault(
@@ -7371,10 +7372,10 @@ class ModelBuilder:
                     _internal=True,
                 ),
             )
-            if _actuator_entry_on_bodies(sub_entry):
+            if _actuator_entry_on_sites(sub_entry):
                 ranges = (
-                    ("index", sub_entry.indices, builder.body_count, "bodies", body_offset),
-                    ("pos_index", sub_entry.pos_indices, builder.body_count, "bodies", body_offset),
+                    ("index", sub_entry.indices, builder.shape_count, "shapes", shape_offset),
+                    ("pos_index", sub_entry.pos_indices, builder.shape_count, "shapes", shape_offset),
                 )
             else:
                 ranges = (
@@ -18273,11 +18274,11 @@ class ModelBuilder:
                             f"ActuatorEntry of {entry.drive_class.__name__}: {name} has {len(values)} entries "
                             f"for {num_entry_actuators} actuators"
                         )
-                on_bodies = _actuator_entry_on_bodies(entry)
-                if on_bodies:
+                on_sites = _actuator_entry_on_sites(entry)
+                if on_sites:
                     ranges = (
-                        ("index", entry.indices, self.body_count, "bodies"),
-                        ("pos_index", entry.pos_indices, self.body_count, "bodies"),
+                        ("index", entry.indices, self.shape_count, "shapes"),
+                        ("pos_index", entry.pos_indices, self.shape_count, "shapes"),
                     )
                 else:
                     ranges = (
@@ -18286,7 +18287,14 @@ class ModelBuilder:
                     )
                 for name, values, count, kind in ranges:
                     _check_actuator_index_range(name, values, count, kind, entry.actuator_indices)
-                indices = self._build_joint_index_array(entry.indices, device)
+                if on_sites:
+                    site_bodies = [self.shape_body[site] for site in entry.indices]
+                    for actuator_index, body in zip(entry.actuator_indices, site_bodies, strict=False):
+                        if body < 0:
+                            raise ValueError(f"Actuator {actuator_index}: its site is not attached to a body")
+                    indices = self._build_joint_index_array(site_bodies, device)
+                else:
+                    indices = self._build_joint_index_array(entry.indices, device)
 
                 pos_indices_arg = None
                 if entry.pos_indices != entry.indices:
@@ -18371,10 +18379,10 @@ class ModelBuilder:
 
                 transmission_obj = None
                 state_attrs = {}
-                if on_bodies:
+                if on_sites:
                     transmission_obj = entry.transmission_class(
                         pose=wp.array(
-                            [args["pose"][0] for args in entry.transmission_args], dtype=wp.transform, device=device
+                            [self.shape_transform[site] for site in entry.indices], dtype=wp.transform, device=device
                         ),
                         gear=wp.array(
                             [args["gear"][0] for args in entry.transmission_args],
