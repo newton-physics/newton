@@ -15,29 +15,46 @@ _DT = 1.0 / 600.0
 _GRAVITY = 9.81
 
 
-def _sheet(builder, height):
-    """Add a 4 x 4 cell cloth sheet of 16 cm with stiff membrane and 1 g particles."""
+def _sheet(builder, height, cells=4, tri_ke=1.0e3):
+    """Add a square cloth sheet of 16 cm and 25 g with ``cells`` x ``cells`` cells."""
     builder.add_cloth_grid(
         pos=wp.vec3(-0.08, -0.08, height),
         rot=wp.quat_identity(),
         vel=wp.vec3(0.0),
-        dim_x=4,
-        dim_y=4,
-        cell_x=0.04,
-        cell_y=0.04,
-        mass=0.001,
-        tri_ke=1.0e3,
-        tri_ka=1.0e3,
+        dim_x=cells,
+        dim_y=cells,
+        cell_x=0.16 / cells,
+        cell_y=0.16 / cells,
+        mass=0.025 / (cells + 1) ** 2,
+        tri_ke=tri_ke,
+        tri_ka=tri_ke,
         tri_kd=1.0e-3,
         particle_radius=0.003,
     )
 
 
-def test_adaptive_initialization_keeps_free_fall_exact(test, device):
-    """With two iterations a stiff sheet still falls exactly like the implicit-Euler point mass.
+def _resting_sheet(device, iterations):
+    """Return a sheet that rests on a ground plane, with its solver and contacts, after 200 steps."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+    _sheet(builder, 0.0031)
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, ke=1.0e4, kd=0.0))
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=iterations, particle_adaptive_initialization=True)
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
+    contacts = pipeline.contacts()
+    state_in, state_out = model.state(), model.state()
+    for _ in range(200):
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, _DT)
+        state_in, state_out = state_out, state_in
+    return model, solver, pipeline, contacts, state_in, state_out
 
-    The first step has no velocity history and starts at the inertial target; every later step of a
-    free fall carries the full gravity, so the adaptive guess equals the inertial target, which is the
+
+def test_adaptive_initialization_keeps_free_fall_exact(test, device):
+    """With two iterations a sheet still falls exactly like the implicit-Euler point mass.
+
+    Nothing supports a falling sheet, so every step starts at the inertial target, which is the
     minimizer of a rigid translation.
     """
     # Start at zero height: float32 positions near 1 m would round the step-to-step velocities.
@@ -45,8 +62,8 @@ def test_adaptive_initialization_keeps_free_fall_exact(test, device):
     _sheet(builder, 0.0)
     builder.color()
     model = builder.finalize(device=device)
-    # Disabled (the default), the solver keeps no velocity history.
-    test.assertIsNone(newton.solvers.SolverVBD(model, iterations=2).particle_qd_prev_step)
+    # Disabled (the default), the solver keeps no support force.
+    test.assertIsNone(newton.solvers.SolverVBD(model, iterations=2)._particle_support_force)
     solver = newton.solvers.SolverVBD(model, iterations=2, particle_adaptive_initialization=True)
     state_in, state_out = model.state(), model.state()
     steps = 60
@@ -59,37 +76,84 @@ def test_adaptive_initialization_keeps_free_fall_exact(test, device):
 
 
 def test_adaptive_initialization_restarts_after_reset(test, device):
-    """After ``reset()`` the first step starts at the inertial target, not from stale history.
+    """After ``reset()`` the first step starts at the inertial target, not from a stale support.
 
-    The sheet rests weightless, which leaves a history with no acceleration. Gravity is then switched
-    on. Without a reset of the history, the first step would start without the new gravity and, with
-    one iteration, fall short of the inertial target.
+    The sheet rests on the ground, so its support carries all of gravity. The ground is then removed
+    and the solver reset; its first step must match a solver without the option. With the stale
+    support, the first unsupported step would start without gravity and fall short.
     """
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    _sheet(builder, 0.0)
-    builder.color()
-    model = builder.finalize(device=device)
-    solver = newton.solvers.SolverVBD(model, iterations=1, particle_adaptive_initialization=True)
-    state_in, state_out = model.state(), model.state()
-    for _ in range(5):
-        solver.step(state_in, state_out, None, None, _DT)
-        state_in, state_out = state_out, state_in
-    z_rest = state_in.particle_q.numpy()[:, 2].astype(np.float64)
-    np.testing.assert_allclose(z_rest, 0.0, atol=1.0e-9)
+    model, solver, _pipeline, _contacts, state_in, state_out = _resting_sheet(device, iterations=1)
+    reference = newton.solvers.SolverVBD(model, iterations=1)
+    ref_in, ref_out = model.state(), model.state()
+    ref_in.particle_q.assign(state_in.particle_q)
+    ref_in.particle_qd.assign(state_in.particle_qd)
+    reference.step(ref_in, ref_out, None, None, _DT)
 
-    model.set_gravity((0.0, 0.0, -_GRAVITY))
     solver.reset(state_in, flags=0)
     solver.step(state_in, state_out, None, None, _DT)
-    z = state_out.particle_q.numpy()[:, 2].astype(np.float64)
-    np.testing.assert_allclose(z, -_GRAVITY * _DT * _DT, rtol=1.0e-5)
+    np.testing.assert_array_equal(state_out.particle_q.numpy(), ref_out.particle_q.numpy())
+
+
+def test_adaptive_initialization_releases_resting_sheet(test, device):
+    """A resting sheet falls freely once its support is removed.
+
+    An initial guess estimated from the previous step's acceleration starts a resting particle without
+    gravity; a truncated solve then recovers only part of it, and the next estimate is just as small,
+    so the released sheet stalls (0.85 of the free-fall distance here, about none for a 33 x 33
+    sheet). The support force goes to zero with the support, so the sheet starts falling one step later.
+    """
+    _model, solver, _pipeline, _contacts, state_in, state_out = _resting_sheet(device, iterations=5)
+    z_start = state_in.particle_q.numpy()[:, 2].astype(np.float64).mean()
+    steps = 150
+    for _ in range(steps):
+        solver.step(state_in, state_out, None, None, _DT)
+        state_in, state_out = state_out, state_in
+    fall = z_start - state_in.particle_q.numpy()[:, 2].astype(np.float64).mean()
+    free_fall = _GRAVITY * _DT * _DT * steps * (steps + 1) / 2
+    test.assertGreater(fall / free_fall, 0.98)
+    test.assertLess(fall / free_fall, 1.0)
+
+
+def test_adaptive_initialization_matches_inertial_start_without_support(test, device):
+    """Without contacts the option changes nothing: a pinned sheet released, and a swinging sheet.
+
+    A sheet hangs from two pinned corners and is released; another, pinned along one edge, swings down
+    from horizontal. Their elastic forces hold them, which is no support, so every step starts at the
+    inertial target exactly as with the option off. An estimate from the previous acceleration instead
+    slowed the released sheet to 0.6 of its fall and let the swinging sheet rise 15 cm above its start.
+    """
+    results = {}
+    for adaptive in (False, True):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+        _sheet(builder, 0.0, cells=8, tri_ke=1.0e5)
+        _sheet(builder, 0.5, cells=8, tri_ke=1.0e4)
+        builder.color()
+        model = builder.finalize(device=device)
+        mass, inv_mass = model.particle_mass.numpy(), model.particle_inv_mass.numpy()
+        released = [0, 8]  # two corners of the first sheet
+        edge = list(range(81, 90))  # first row of the second sheet stays pinned
+        pinned_mass, pinned_inv_mass = mass.copy(), inv_mass.copy()
+        pinned_mass[released + edge] = 0.0
+        pinned_inv_mass[released + edge] = 0.0
+        model.particle_mass.assign(pinned_mass)
+        model.particle_inv_mass.assign(pinned_inv_mass)
+        solver = newton.solvers.SolverVBD(model, iterations=5, particle_adaptive_initialization=adaptive)
+        state_in, state_out = model.state(), model.state()
+        trajectory = []
+        for step in range(600):
+            if step == 300:
+                mass[edge], inv_mass[edge] = 0.0, 0.0
+                model.particle_mass.assign(mass)
+                model.particle_inv_mass.assign(inv_mass)
+            solver.step(state_in, state_out, None, None, _DT)
+            state_in, state_out = state_out, state_in
+            trajectory.append(state_in.particle_q.numpy().astype(np.float64))
+        results[adaptive] = np.stack(trajectory)
+    np.testing.assert_allclose(results[True], results[False], rtol=0.0, atol=1.0e-6)
 
 
 def test_adaptive_initialization_follows_time_step_changes(test, device):
-    """A falling sheet stays on the implicit-Euler trajectory when the time step changes.
-
-    The previous acceleration is measured over the previous time step. Measured over the new one, a
-    doubled step would see half the gravity and start the iteration short of the inertial target.
-    """
+    """A falling sheet stays on the implicit-Euler trajectory when the time step changes."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     _sheet(builder, 0.0)
     builder.color()
@@ -105,18 +169,9 @@ def test_adaptive_initialization_follows_time_step_changes(test, device):
     np.testing.assert_allclose(state_in.particle_q.numpy()[:, 2].astype(np.float64), z, rtol=1.0e-4)
 
 
-def test_adaptive_initialization_restores_history_on_coupling_restart(test, device):
-    """A coupling iteration that repeats a step starts from the velocity history of its first pass."""
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
-    _sheet(builder, 0.0)
-    builder.color()
-    model = builder.finalize(device=device)
-    solver = newton.solvers.SolverVBD(model, iterations=1, particle_adaptive_initialization=True)
-    state_in, state_out = model.state(), model.state()
-    for _ in range(5):
-        solver.step(state_in, state_out, None, None, _DT)
-        state_in, state_out = state_out, state_in
-
+def test_adaptive_initialization_restores_support_on_coupling_restart(test, device):
+    """A coupling iteration that repeats a step starts from the support force of its first pass."""
+    _model, solver, pipeline, contacts, state_in, state_out = _resting_sheet(device, iterations=1)
     q_start = wp.clone(state_in.particle_q)
     qd_start = wp.clone(state_in.particle_qd)
     results = []
@@ -126,20 +181,14 @@ def test_adaptive_initialization_restores_history_on_coupling_restart(test, devi
         solver.coupling_notify_input_state_update(
             state_in, newton.StateFlags.PARTICLE_Q | newton.StateFlags.PARTICLE_QD, iteration_restart=restart, dt=_DT
         )
-        solver.step(state_in, state_out, None, None, _DT)
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, _DT)
         results.append(state_out.particle_q.numpy().astype(np.float64))
     np.testing.assert_array_equal(results[1], results[0])
-    # Both passes start at the inertial target: the sheet falls by the full gravity step.
-    expected = q_start.numpy()[:, 2] + qd_start.numpy()[:, 2] * _DT - _GRAVITY * _DT * _DT
-    np.testing.assert_allclose(results[1][:, 2], expected, rtol=0.0, atol=1.0e-7)
 
 
 def test_adaptive_initialization_replays_time_step_in_graph(test, device):
-    """A captured step pairs the velocity history with its own time step on every replay.
-
-    The sheet falls at ``dt``, then a step at ``dt / 2`` is captured and replayed. A time step kept on
-    the host would stay at the capture-time ``dt`` and start the second replay short of the target.
-    """
+    """A falling sheet stays on the implicit-Euler trajectory in a captured graph with a new time step."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     _sheet(builder, 0.0)
     builder.color()
@@ -176,9 +225,9 @@ def test_adaptive_initialization_rejects_late_enable_during_capture(test, device
     with test.assertRaisesRegex(RuntimeError, "before graph capture"):
         with wp.ScopedCapture(device=device):
             solver.step(state_0, state_1, None, None, _DT)
-    # An uncaptured step allocates the history; later steps can be captured.
+    # An uncaptured step allocates the support force; later steps can be captured.
     solver.step(state_0, state_1, None, None, _DT)
-    test.assertIsNotNone(solver.particle_qd_prev_step)
+    test.assertIsNotNone(solver._particle_support_force)
 
 
 def test_adaptive_initialization_resolves_friction_creep(test, device):
@@ -232,8 +281,10 @@ class TestVBDAdaptiveInitialization(NewtonTestCase):
 for fn in (
     test_adaptive_initialization_keeps_free_fall_exact,
     test_adaptive_initialization_restarts_after_reset,
+    test_adaptive_initialization_releases_resting_sheet,
+    test_adaptive_initialization_matches_inertial_start_without_support,
     test_adaptive_initialization_follows_time_step_changes,
-    test_adaptive_initialization_restores_history_on_coupling_restart,
+    test_adaptive_initialization_restores_support_on_coupling_restart,
     test_adaptive_initialization_resolves_friction_creep,
 ):
     add_function_test(TestVBDAdaptiveInitialization, fn.__name__, fn, devices=get_test_devices())

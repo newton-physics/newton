@@ -115,12 +115,13 @@ can inherit ``model.vbd`` settings.
      - Values near 1 leave no safety for detection error.
    * - ``particle_adaptive_initialization`` (False)
      - Starting point of each step's particle iteration: the inertial target,
-       or, when enabled, a guess that keeps only the part of gravity and
-       external acceleration the particle carried in the previous step.
+       or, when enabled, a guess that leaves out the part of gravity and
+       external acceleration that contacts, springs and attachments carried in
+       the previous step.
      - Cloth resting or sliding on supports with friction jitters or creeps
        too slowly at low iterations; see :ref:`vbd-jitter-pipeline`.
-     - Keeps one velocity per particle across steps. The first step, and the
-       first step after ``reset()``, start at the inertial target.
+     - Keeps one force per particle across steps. Particles held only by the
+       surrounding cloth still start at the inertial target.
    * - ``particle_enable_self_contact`` (False)
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.

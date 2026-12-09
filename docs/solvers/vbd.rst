@@ -398,27 +398,24 @@ iterations must lift it back; where the support is inclined, as on a fold or a
 slope, this lift has a tangential part that friction resists. With stiff
 friction the iterations then end with slips in arbitrary directions, which show
 as jitter and as wrong creep speeds.
-``particle_adaptive_initialization=True`` uses the adaptive initialization of
-the VBD paper instead: the iteration starts at
-:math:`\mathbf{x} + h\,\mathbf{v} + h^2 s\,\mathbf{a}`, where :math:`s` is the
-part of :math:`\mathbf{a}` that the particle carried in the previous step,
-:math:`r = (\mathbf{v} - \mathbf{v}_{\text{prev}}) \cdot \mathbf{a} /
-(h_{\text{prev}}\,|\mathbf{a}|^2)` with the previous time step
-:math:`h_{\text{prev}}`. A falling particle has :math:`r = 1` and starts at
-:math:`\mathbf{y}` as before; a resting particle has :math:`r = 0`. The
-iteration also starts at :math:`\mathbf{y}` when :math:`\mathbf{a}` is zero
-and when there is no previous velocity: on the first step and on the first step
-after :meth:`~newton.solvers.SolverVBD.reset`. A coupled solver that repeats a
-step restores the history of the first pass. Because the previous step was not
-converged either, :math:`r` of a resting particle carries solver noise. When
-``friction_epsilon`` is small against :math:`h\,|\mathbf{a}|`, a sag of a few
-percent of :math:`h^2 |\mathbf{a}|` already exceeds the friction smoothing
-length ``friction_epsilon`` x :math:`h` and feeds that noise back; in
-``cloth_franka`` (centimeter units, ``friction_epsilon`` 1e-2, :math:`h` =
-1/600 s) a 5 % sag is eight times the smoothing length. The solver therefore
-treats :math:`r` below 5 % as noise:
-:math:`s = \operatorname{clamp}((r - 0.05) / 0.95,\ 0,\ 1)`. The objective,
-and with it the minimizer, is unchanged.
+``particle_adaptive_initialization=True`` starts the iteration at
+:math:`\mathbf{x} + h\,\mathbf{v} + h^2 s\,\mathbf{a}` instead, where
+:math:`s` is the part of :math:`\mathbf{a}` that nothing supports. The support is
+the force :math:`\mathbf{f}` that contacts, springs and attachments applied to
+the particle in the last iteration of the previous step:
+:math:`s = \operatorname{clamp}(1 + \mathbf{f} \cdot \mathbf{a} /
+(m\,|\mathbf{a}|^2),\ 0,\ 1)`. A particle that rests on a support gets
+:math:`s = 0`; a falling, swinging, or elastically held particle gets
+:math:`s = 1` and starts at :math:`\mathbf{y}` as before. The VBD paper's
+adaptive initialization estimates :math:`s` from the acceleration of the
+previous step instead; with a truncated solve that estimate feeds back into the
+next guess, and a particle released from rest keeps starting without gravity
+and stalls. The iteration also starts at :math:`\mathbf{y}` when
+:math:`\mathbf{a}` is zero, on the first step, and on the first step after
+:meth:`~newton.solvers.SolverVBD.reset`; a coupled solver that repeats a step
+restores the support of the first pass. Particles held only by the surrounding
+cloth, for example between the contacts of a folded layer, count as unsupported.
+The objective, and with it the minimizer, is unchanged.
 
 The real call tree, with the control flow written out:
 

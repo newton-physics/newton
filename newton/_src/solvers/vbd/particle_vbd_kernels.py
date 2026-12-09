@@ -1084,7 +1084,7 @@ def reset_particle_state(
     model_particle_qd: wp.array[wp.vec3],
     particle_q: wp.array[wp.vec3],
     particle_qd: wp.array[wp.vec3],
-    vel_prev_step: wp.array[wp.vec4],
+    support_force: wp.array[wp.vec3],
 ):
     """Copy model-default particle state into selected worlds' particles.
 
@@ -1092,8 +1092,8 @@ def reset_particle_state(
     reset that field. The shared ``_reset_world_selected()`` predicate applies
     the same per-world masking as the rigid reset, mapping global particles
     (``particle_world == -1``) to the mask's final slot. A non-null
-    ``vel_prev_step`` is cleared to NaN, so the next step starts its iteration at
-    the inertial target.
+    ``support_force`` is cleared, so the next step of these particles starts its
+    iteration at the inertial target.
     """
     tid = wp.tid()
     if not _reset_world_selected(particle_world[tid], world_mask, reset_all, world_count):
@@ -1102,8 +1102,8 @@ def reset_particle_state(
         particle_q[tid] = model_particle_q[tid]
     if particle_qd:
         particle_qd[tid] = model_particle_qd[tid]
-    if vel_prev_step:
-        vel_prev_step[tid] = wp.vec4(wp.nan)
+    if support_force:
+        support_force[tid] = wp.vec3(0.0)
 
 
 @wp.func
@@ -1124,11 +1124,6 @@ def vbd_apply_particle_kinematic_targets(
         pos[particle] = target_q[particle]
 
 
-ADAPTIVE_INITIALIZATION_DEADBAND = wp.constant(0.05)
-"""Fraction of the external acceleration below which the adaptive initial guess treats the previous
-step's acceleration as solver noise (see :func:`forward_step`)."""
-
-
 @wp.kernel
 def forward_step(
     dt: float,
@@ -1142,27 +1137,22 @@ def forward_step(
     adaptive_initialization: bool,
     inertia_out: wp.array[wp.vec3],
     displacements_out: wp.array[wp.vec3],
-    vel_prev_step: wp.array[wp.vec4],
+    support_force: wp.array[wp.vec3],
 ):
     """Compute the inertial target ``y = x + dt v + dt^2 a`` and the initial guess of the VBD iteration.
 
     ``a`` is the external acceleration (gravity plus external force over mass). Without
     ``adaptive_initialization`` the iteration starts at ``y``. With it, the iteration starts at
-    ``x + dt v + dt^2 s a`` (the adaptive initialization of Vertex Block Descent, Chen et al.
-    2024), where ``s`` in [0, 1] is the component of the acceleration of the previous step along
-    ``a``, divided by ``|a|``: ``r = dot(v - v_prev, a) / (dt_prev |a|^2)``, where ``dt_prev`` is
-    the time step that took ``v_prev`` to ``v``. A particle in free fall has ``r = 1``; a particle
-    at rest on a support has ``r = 0`` and does not start the iteration ``dt^2 |a|`` inside its
-    support. The velocities come from the previous, unconverged step, so ``r`` of a resting
-    particle carries solver noise. When ``friction_epsilon`` is small against ``dt |a|``, a sag of a
-    few percent of ``dt^2 |a|`` already exceeds the friction smoothing length
-    ``friction_epsilon dt`` and feeds that noise back. A deadband of
-    :data:`ADAPTIVE_INITIALIZATION_DEADBAND` absorbs it, ``s = clamp((r - d) / (1 - d), 0, 1)``,
-    and keeps ``s = 1`` for free fall. The minimizer of the step, ``y`` included, does not change.
-    ``vel_prev_step`` holds the step-start velocity of the previous step in ``xyz`` and that step's
-    time step ``dt_prev`` in ``w``, NaN when there is none; then, and when ``a`` is zero, the
-    iteration starts at ``y``. Keeping both on the device lets a captured graph advance them
-    together. This kernel overwrites ``vel_prev_step`` with the current velocity and ``dt``.
+    ``x + dt v + dt^2 s a``, an adaptive initialization in the spirit of Vertex Block Descent
+    (Chen et al. 2024): ``s = clamp(1 - c, 0, 1)`` is the part of ``a`` that nothing supports.
+    ``support_force`` holds the force ``f`` that contacts, springs and attachments applied to the
+    particle in the last iteration of the previous step, and ``c = -dot(f, a) / (m |a|^2)`` is the
+    fraction of ``a`` it carried. A particle that rests on a support has ``c = 1`` and does not start
+    the iteration ``dt^2 |a|`` inside its support; a falling, swinging, or elastically held particle
+    has ``c = 0`` and starts at ``y``. The paper instead estimates ``s`` from the acceleration of the
+    previous step, which a truncated solve feeds back into the next guess: a released particle then
+    keeps starting without gravity and stalls. A zero ``support_force`` (first step, after
+    :meth:`reset`) and a zero ``a`` start at ``y``. The minimizer of the step does not change.
     """
     particle = wp.tid()
 
@@ -1171,9 +1161,6 @@ def forward_step(
         inertia_out[particle] = pos[particle]
         if displacements_out:
             displacements_out[particle] = wp.vec3(0.0, 0.0, 0.0)
-        if vel_prev_step:
-            v = vel[particle]
-            vel_prev_step[particle] = wp.vec4(v[0], v[1], v[2], dt)
         return
     world_idx = particle_world[particle]
     acceleration = gravity[world_idx] + external_force[particle] * inv_mass[particle]
@@ -1182,21 +1169,15 @@ def forward_step(
     inertia_out[particle] = inertia
     if displacements_out:
         displacement = vel_new * dt
-        if adaptive_initialization and vel_prev_step:
-            history = vel_prev_step[particle]
-            v_prev = wp.vec3(history[0], history[1], history[2])
-            dt_prev = history[3]
+        if adaptive_initialization and support_force:
             acceleration_sq = wp.dot(acceleration, acceleration)
-            if acceleration_sq > 0.0 and dt_prev > 0.0 and wp.isfinite(history):
-                scale = wp.dot(vel[particle] - v_prev, acceleration) / (dt_prev * acceleration_sq)
-                scale = wp.clamp(
-                    (scale - ADAPTIVE_INITIALIZATION_DEADBAND) / (1.0 - ADAPTIVE_INITIALIZATION_DEADBAND), 0.0, 1.0
-                )
-                displacement = vel[particle] * dt + acceleration * (scale * dt * dt)
+            if acceleration_sq > 0.0:
+                carried = -wp.dot(support_force[particle], acceleration) * inv_mass[particle] / acceleration_sq
+                # An unsupported particle keeps the inertial start bit for bit.
+                if carried > 0.0:
+                    scale = wp.clamp(1.0 - carried, 0.0, 1.0)
+                    displacement = vel[particle] * dt + acceleration * (scale * dt * dt)
         displacements_out[particle] = displacement
-    if vel_prev_step:
-        v = vel[particle]
-        vel_prev_step[particle] = wp.vec4(v[0], v[1], v[2], dt)
 
 
 @wp.kernel
