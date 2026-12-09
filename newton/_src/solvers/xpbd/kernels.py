@@ -914,6 +914,23 @@ def apply_joint_forces(
 
 
 @wp.func
+def _hinge_angle_in_limit_window(angle: float, lower: float, upper: float) -> float:
+    """Unwrap a hinge angle measured in ``[-pi, pi]`` into the ``2 * pi`` window centered on its limits.
+
+    A hinge's angle is only known modulo ``2 * pi`` from the two bodies' orientations. When the limits reach past
+    ``+-pi``, such as ``[-0.0175, 3.7525]``, an angle of 3.4 rad is measured as about -2.9 rad and would read as a
+    large violation of the lower limit. Within the window centered on the limits, every allowed angle has one
+    representation, and an angle outside the limits is measured toward the nearer limit. Ranges of ``2 * pi`` or
+    more are returned unchanged.
+    """
+    if upper - lower >= 2.0 * wp.pi:
+        return angle
+    center = 0.5 * (lower + upper)
+    offset = angle - center
+    return center + offset - 2.0 * wp.pi * wp.floor((offset + wp.pi) / (2.0 * wp.pi))
+
+
+@wp.func
 def update_joint_axis_limits(axis: wp.vec3, limit_lower: float, limit_upper: float, input_limits: wp.spatial_vector):
     # update the 3D linear/angular limits (spatial_vector [lower, upper]) given the axis vector and limits
     lo_temp = axis * limit_lower
@@ -1498,6 +1515,9 @@ def solve_body_joints(
             # consider joint limits irrespective of mode
             lower = axis_limits_lower[dim]
             upper = axis_limits_upper[dim]
+            if dim == 0 and ang_axis_count == 1:
+                # the hinge angle comes from the relative orientation, so it is only known modulo 2 * pi
+                e = _hinge_angle_in_limit_window(e, lower, upper)
             if e < lower:
                 err = e - lower
             elif e > upper:

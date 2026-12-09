@@ -431,6 +431,54 @@ def test_revolute_joint_frame_axis_does_not_change_motion(test, device):
             np.testing.assert_allclose(last_q, body_q[1][0], atol=1.0e-4, err_msg="Arm moved unlike the X-axis arm")
 
 
+def test_revolute_joint_limits_past_pi(test, device):
+    """Turn a hinge through +-pi inside limits that reach past it, as Menagerie's Panda joint6 ([-0.0175, 3.7525]).
+
+    The hinge angle comes from the bodies' orientations, so it is only known modulo 2 * pi. Read in [-pi, pi], an
+    allowed angle just past pi looks like a large violation of the other limit.
+    """
+    cases = {
+        "upper_past_pi": (-0.1, 3.75, 2.8, 2.0),
+        "lower_past_pi": (-3.75, 0.1, -2.8, -2.0),
+    }
+    for name, (lower, upper, q0, qd0) in cases.items():
+        with test.subTest(case=name):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            body = builder.add_link(
+                mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01), com=wp.vec3(0.0, 0.0, -0.3), lock_inertia=True
+            )
+            joint = builder.add_joint_revolute(
+                parent=-1, child=body, axis=newton.Axis.X, limit_lower=lower, limit_upper=upper
+            )
+            builder.add_articulation([joint])
+            builder.joint_q[0] = q0
+            builder.joint_qd[0] = qd0
+            model = builder.finalize(device=device)
+
+            solver = newton.solvers.SolverXPBD(model)
+            state0, state1, control = model.state(), model.state(), model.control()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+
+            angles, speeds = [], []
+            for _ in range(600):
+                solver.step(state0, state1, control, None, 1.0 / 960.0)
+                state0, state1 = state1, state0
+                qx, qw = state0.body_q.numpy()[0, [3, 6]]
+                angles.append(2.0 * np.arctan2(qx, qw))
+                speeds.append(state0.body_qd.numpy()[0, 3])
+            # unwrap from the start angle: the hinge turns less than pi per step
+            angles = np.unwrap(np.concatenate(([q0], angles)))[1:]
+            speeds = np.array(speeds)
+
+            # it crosses pi at 0.17 s and reaches its limit at 0.475 s, turning at its initial speed until then
+            free = slice(0, 440)
+            np.testing.assert_allclose(speeds[free], qd0, atol=1.0e-2, err_msg="Hinge was pushed while within limits")
+            np.testing.assert_allclose(angles[free], q0 + qd0 * np.arange(1, 441) / 960.0, atol=1.0e-2)
+            # the limit then stops it without adding energy
+            test.assertLess(np.abs(speeds).max(), abs(qd0) + 1.0e-2)
+            test.assertTrue(np.all(angles >= lower - 1.0e-2) and np.all(angles <= upper + 1.0e-2))
+
+
 def test_optional_control_and_contacts(test, device):
     """Test that XPBD accepts omitted control and contact data.
 
@@ -2920,6 +2968,14 @@ add_function_test(
     TestSolverXPBD,
     "test_particle_particle_friction_uses_relative_velocity",
     test_particle_particle_friction_uses_relative_velocity,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_revolute_joint_limits_past_pi",
+    test_revolute_joint_limits_past_pi,
     devices=devices,
     check_output=False,
 )
