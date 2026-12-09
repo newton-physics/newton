@@ -440,6 +440,7 @@ class TestViewerUI(unittest.TestCase):
         self.ui.io.add_mouse_button_event(0, False)
         draw(editable=True)
 
+    @requires("pyglet")
     def test_orientation_projection_reuse(self) -> None:
         """Reuse idle geometry, but reproject immediately after orbit, layout, or font changes."""
         ui = self.ui.imgui
@@ -478,7 +479,7 @@ class TestViewerUI(unittest.TestCase):
                 elif change == "scale":
                     workspace.widgets.scale = 1.5
                 elif change == "up_axis":
-                    camera.up_axis = 1
+                    camera.up_axis = Axis.Y
                 else:
                     ui.get_style().font_scale_main = 1.2
                 draw()
