@@ -14,6 +14,25 @@ from newton._src.solvers.coupled.model_view import ModelView
 
 
 class TestTendonBuilder(unittest.TestCase):
+    def test_initial_wraps(self):
+        """Validate roller winding and preserve it when replicating tendons."""
+        guide = newton.TendonGuide
+        builder = newton.ModelBuilder()
+        anchor = guide(body=-1, offset=(0.0, 0.0, -1.0))
+        roller = {"body": -1, "guide_type": newton.TendonGuideType.ROLLER, "radius": 0.1}
+        for invalid in (-1, 0.5, True, 2**31):
+            with self.subTest(turns=invalid), self.assertRaisesRegex(ValueError, "initial_wraps"):
+                builder.add_tendon([anchor, guide(**roller, initial_wraps=invalid), anchor])
+        with self.assertRaisesRegex(ValueError, "initial_wraps"):
+            builder.add_tendon([anchor, guide(body=-1, initial_wraps=0), anchor])
+        with self.assertRaisesRegex(ValueError, "first guide.*ANCHOR"):
+            builder.add_tendon([guide(**roller, initial_wraps=0), anchor])
+        builder.add_tendon([anchor, guide(**roller, initial_wraps=np.int32(2)), anchor])
+        copies = newton.ModelBuilder()
+        copies.replicate(builder, 2)
+        model = copies.finalize(device="cpu")
+        np.testing.assert_array_equal(model.tendon_guide_initial_wraps.numpy(), [-1, 2, -1, -1, 2, -1])
+
     def test_world_guide_composition(self):
         """Transform world guides once while preserving local frames and simulation-world ownership."""
         source = newton.ModelBuilder()

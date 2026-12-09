@@ -292,7 +292,7 @@ def solve_tendon_slip(
     tendon_guide_body: wp.array[int],
     tendon_guide_type: wp.array[int],
     tendon_guide_radius: wp.array[float],
-    tendon_guide_mu: wp.array[float],
+    tendon_guide_cap_ratio: wp.array[float],
     tendon_guide_active: wp.array[bool],
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
@@ -333,21 +333,7 @@ def solve_tendon_slip(
     center = wp.transform_point(pose, tendon_guide_offset[guide_idx])
     normal = wp.transform_vector(pose, tendon_guide_axis[guide_idx])
 
-    pt_left = seg_attachment_r[seg_left]
-    pt_right = seg_attachment_l[seg_right]
-    r_left = pt_left - center
-    r_right = pt_right - center
-    r_left = r_left - wp.dot(r_left, normal) * normal
-    r_right = r_right - wp.dot(r_right, normal) * normal
-    len_rl = wp.length(r_left)
-    len_rr = wp.length(r_right)
-    theta = wp.pi
-    if len_rl > 1.0e-8 and len_rr > 1.0e-8:
-        u_left = r_left / len_rl
-        u_right = r_right / len_rr
-        theta = wp.abs(wp.atan2(wp.dot(wp.cross(u_left, u_right), normal), wp.dot(u_left, u_right)))
-
-    cap_ratio = wp.exp(wp.min(wp.max(tendon_guide_mu[guide_idx], 0.0) * theta, 20.0))
+    cap_ratio = tendon_guide_cap_ratio[guide_idx]
     beta = (cap_ratio - 1.0) / (cap_ratio + 1.0)
 
     # Match the stretch row's constitutive tension and add its damping component.

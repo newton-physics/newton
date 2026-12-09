@@ -9,45 +9,57 @@ import warp as wp
 import newton
 
 
-def get_tendon_attachment_worlds(solver, model, state):
-    """Return current world-space tendon segment attachment points."""
-    att_l = solver.tendon_segment_attachment_l.numpy()
-    att_r = solver.tendon_segment_attachment_r.numpy()
-    if not hasattr(solver, "tendon_segment_attachment_l_local") or solver.tendon_segment_attachment_l_local is None:
-        return att_l, att_r
+def _tendon_geometry(solver, model, state):
+    """Read route geometry from the trajectory, using the authored route for uninitialized tendons."""
+    initialized = state._tendon_initialized.numpy()
+    counts = np.diff(model.tendon_start.numpy())
 
-    local_l = solver.tendon_segment_attachment_l_local.numpy()
-    local_r = solver.tendon_segment_attachment_r_local.numpy()
-    seg_guide_l = getattr(solver, "tendon_segment_active_guide_l", solver.tendon_segment_guide_l).numpy()
-    seg_guide_r = getattr(solver, "tendon_segment_active_guide_r", None)
-    seg_guide_r = seg_guide_r.numpy() if seg_guide_r is not None else seg_guide_l + 1
-    seg_active = getattr(solver, "tendon_segment_active", None)
-    seg_active = seg_active.numpy() if seg_active is not None else np.ones(len(seg_guide_l), dtype=np.int32)
+    def history(name, rows):
+        if initialized.all():
+            return getattr(state, name).numpy()
+        initial = solver._tendon_initial_state[name].numpy()
+        if not initialized.any():
+            return initial
+        value = getattr(state, name).numpy()
+        ready = np.repeat(initialized, rows)
+        return np.where(ready if value.ndim == 1 else ready[:, None], value, initial)
+
+    guide_active = history("tendon_guide_active", counts)
+    wrap = history("tendon_guide_wrap_angle", counts)
+    local_l = history("tendon_segment_attachment_l_local", counts - 1)
+    local_r = history("tendon_segment_attachment_r_local", counts - 1)
+    seg_guide_l = solver.tendon_segment_guide_l.numpy()
+    seg_guide_r = seg_guide_l + 1
+    # A bypass skips one isolated dynamic guide and leaves its outgoing segment unused.
+    seg_guide_r += ~guide_active[seg_guide_r]
     guide_body = model.tendon_guide_body.numpy()
     body_q = state.body_q.numpy() if state.body_q is not None else None
 
-    att_l_world = np.empty_like(att_l)
-    att_r_world = np.empty_like(att_r)
+    att_l_world = np.zeros_like(local_l)
+    att_r_world = np.zeros_like(local_r)
     for seg, (guide_l, guide_r) in enumerate(zip(seg_guide_l, seg_guide_r, strict=True)):
-        if seg_active[seg] == 0:
-            att_l_world[seg] = att_l[seg]
-            att_r_world[seg] = att_r[seg]
+        if not guide_active[guide_l]:
             continue
         body_l, body_r = guide_body[guide_l], guide_body[guide_r]
         att_l_world[seg] = _transform_point_np(body_q[body_l], local_l[seg]) if body_l >= 0 else local_l[seg]
         att_r_world[seg] = _transform_point_np(body_q[body_r], local_r[seg]) if body_r >= 0 else local_r[seg]
 
-    return att_l_world, att_r_world
+    return att_l_world, att_r_world, seg_guide_l, seg_guide_r, guide_active, wrap
+
+
+def get_tendon_attachment_worlds(solver, model, state):
+    """Return the state's world-space tendon segment attachment points."""
+    return _tendon_geometry(solver, model, state)[:2]
 
 
 def get_tendon_cable_lines(solver, model, state):
     """Build line-segment arrays for tendon visualization including arc wraps."""
-    att_l, att_r = get_tendon_attachment_worlds(solver, model, state)
+    att_l, att_r, seg_guide_l, seg_guide_r, guide_active, wrap_angles = _tendon_geometry(solver, model, state)
 
     starts_list = []
     ends_list = []
-    seg_active = getattr(solver, "tendon_segment_active", None)
-    seg_active = seg_active.numpy() if seg_active is not None else np.ones(model.tendon_segment_count, dtype=np.int32)
+    orientations = model.tendon_guide_orientation.numpy()
+    seg_active = guide_active[seg_guide_l]
     for i in range(model.tendon_segment_count):
         if seg_active[i] == 0:
             continue
@@ -59,13 +71,6 @@ def get_tendon_cable_lines(solver, model, state):
     guide_body = model.tendon_guide_body.numpy()
     guide_offset = model.tendon_guide_offset.numpy()
     guide_axis = model.tendon_guide_axis.numpy()
-    guide_active = getattr(solver, "tendon_guide_active", None)
-    guide_active = (
-        guide_active.numpy() if guide_active is not None else np.ones(model.tendon_guide_count, dtype=np.int32)
-    )
-    seg_guide_l = getattr(solver, "tendon_segment_active_guide_l", solver.tendon_segment_guide_l).numpy()
-    seg_guide_r = getattr(solver, "tendon_segment_active_guide_r", None)
-    seg_guide_r = seg_guide_r.numpy() if seg_guide_r is not None else seg_guide_l + 1
     body_q = state.body_q.numpy() if state.body_q is not None else None
 
     seg = 0
@@ -102,10 +107,10 @@ def get_tendon_cable_lines(solver, model, state):
                     continue
 
                 r_dep = pt_dep - center
-                r_arr = pt_arr - center
-                cross_val = np.dot(np.cross(r_dep, r_arr), normal)
-                dot_val = np.dot(r_dep, r_arr)
-                total_angle = np.arctan2(cross_val, dot_val)
+                total_angle = wrap_angles[i] * orientations[i]
+                # Full turns overlap on a planar roller; draw only one plus the remainder.
+                if abs(total_angle) > 2.0 * np.pi:
+                    total_angle = np.copysign(2.0 * np.pi + abs(total_angle) % (2.0 * np.pi), total_angle)
                 if np.isnan(total_angle):
                     continue
 
@@ -136,40 +141,17 @@ def _transform_point_np(pose, point):
     return p + point + q[3] * t + np.cross(q[:3], t)
 
 
-def _transform_vector_np(pose, vector):
-    q = pose[3:]
-    t = 2.0 * np.cross(q[:3], vector)
-    return vector + q[3] * t + np.cross(q[:3], t)
-
-
 def get_tendon_total_lengths(solver, model, state):
-    """Return geometric total cable length for each tendon.
-
-    The total includes straight spans, unsigned fixed-roller arcs, and signed
-    dynamic-roller arcs, matching ``solver.tendon_total_cable``.
-    """
+    """Return each tendon's geometric length, including wrapped arcs [m]."""
     if model.tendon_count == 0:
         return np.zeros(0, dtype=np.float32)
 
-    att_l, att_r = get_tendon_attachment_worlds(solver, model, state)
+    att_l, att_r, seg_guide_l, _, guide_active, wrap_angles = _tendon_geometry(solver, model, state)
     tendon_start = model.tendon_start.numpy()
     guide_type = model.tendon_guide_type.numpy()
-    guide_body = model.tendon_guide_body.numpy()
-    guide_offset = model.tendon_guide_offset.numpy()
-    guide_axis = model.tendon_guide_axis.numpy()
     guide_radius = model.tendon_guide_radius.numpy()
-    guide_orientation = model.tendon_guide_orientation.numpy()
     guide_flags = model.tendon_guide_flags.numpy()
-    guide_active = getattr(solver, "tendon_guide_active", None)
-    guide_active = (
-        guide_active.numpy() if guide_active is not None else np.ones(model.tendon_guide_count, dtype=np.int32)
-    )
-    seg_active = getattr(solver, "tendon_segment_active", None)
-    seg_active = seg_active.numpy() if seg_active is not None else np.ones(model.tendon_segment_count, dtype=np.int32)
-    seg_guide_l = getattr(solver, "tendon_segment_active_guide_l", solver.tendon_segment_guide_l).numpy()
-    seg_guide_r = getattr(solver, "tendon_segment_active_guide_r", None)
-    seg_guide_r = seg_guide_r.numpy() if seg_guide_r is not None else seg_guide_l + 1
-    body_q = state.body_q.numpy() if state.body_q is not None else None
+    seg_active = guide_active[seg_guide_l]
 
     lengths = np.zeros(model.tendon_count, dtype=np.float32)
     seg = 0
@@ -190,30 +172,8 @@ def get_tendon_total_lengths(solver, model, state):
             if guide_active[i] == 0:
                 continue
 
-            pose = body_q[guide_body[i]] if guide_body[i] >= 0 else np.asarray(wp.transform_identity())
-            center = _transform_point_np(pose, guide_offset[i])
-            normal = _transform_vector_np(pose, guide_axis[i])
-            pt_left = None
-            pt_right = None
-            for s in range(num_guides - 1):
-                seg_idx = seg_base + s
-                if seg_active[seg_idx] == 0:
-                    continue
-                if seg_guide_r[seg_idx] == i:
-                    pt_left = att_r[seg_idx]
-                if seg_guide_l[seg_idx] == i:
-                    pt_right = att_l[seg_idx]
-            if pt_left is None or pt_right is None:
-                continue
-
-            r_left = pt_left - center
-            r_right = pt_right - center
-            cross_val = np.dot(np.cross(r_left, r_right), normal)
-            dot_val = np.dot(r_left, r_right)
-            theta = float(np.arctan2(cross_val, dot_val))
-            if (guide_flags[i] & int(newton.TendonGuideFlags.DYNAMIC)) != 0:
-                theta *= float(guide_orientation[i])
-            else:
+            theta = wrap_angles[i]
+            if (guide_flags[i] & int(newton.TendonGuideFlags.DYNAMIC)) == 0:
                 theta = abs(theta)
             total += theta * guide_radius[i]
 
