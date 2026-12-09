@@ -543,7 +543,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 blocks make each iteration more conservative, so a scene can need more ``iterations``
                 to reach the same contact force balance, and the scaling also enlarges the contact
                 damping term, which can increase jitter when ``Model.soft_contact_kd / dt`` is larger
-                than ``Model.soft_contact_ke``. Rigid-soft contacts are not affected.
+                than ``Model.soft_contact_ke``. Rigid-soft contacts are not affected. Only used when
+                ``particle_enable_self_contact`` is ``True``.
             particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
                 ``particle_self_contact_gap`` instead. When set, the legacy interpretation applies
                 exactly: radius = interaction distance and ``particle_self_contact_margin`` = detection
