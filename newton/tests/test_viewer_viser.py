@@ -729,14 +729,14 @@ class TestViewerViserInteraction(unittest.TestCase):
                     self.viewer.apply_forces(state)
                 else:
                     wp.capture_launch(graph)
-                force = state.body_f.numpy()
+                force = state._body_f.numpy()
                 self.assertGreater(np.linalg.norm(force[0]), 0.0)
                 np.testing.assert_array_equal(force[1], 0.0)
                 self.send("TransformControlsDragEndMessage", name=handle.name)
                 self.wait_for(lambda: not self.viewer.picking.is_picking())
                 state.clear_forces()
                 self.viewer.apply_forces(state)
-                np.testing.assert_array_equal(state.body_f.numpy(), 0.0)
+                np.testing.assert_array_equal(state._body_f.numpy(), 0.0)
 
     def test_example_callbacks_run_once_per_frame(self):
         """Run example callbacks once per rendered frame, including paused frames."""
@@ -818,8 +818,8 @@ class TestViewerViserInteraction(unittest.TestCase):
                 self.viewer.apply_forces(state)
             else:
                 wp.capture_launch(graph)
-        self.assertGreater(np.linalg.norm(layers[0][1].body_f.numpy()), 0.0)
-        np.testing.assert_array_equal(layers[1][1].body_f.numpy(), 0.0)
+        self.assertGreater(np.linalg.norm(layers[0][1]._body_f.numpy()), 0.0)
+        np.testing.assert_array_equal(layers[1][1]._body_f.numpy(), 0.0)
         self.viewer.picking_enabled = False
         name, state, graph = layers[0]
         self.viewer.activate(name)
@@ -828,7 +828,7 @@ class TestViewerViserInteraction(unittest.TestCase):
             self.viewer.apply_forces(state)
         else:
             wp.capture_launch(graph)
-        np.testing.assert_array_equal(state.body_f.numpy(), 0.0)
+        np.testing.assert_array_equal(state._body_f.numpy(), 0.0)
 
     def test_stale_gizmo_does_not_mutate_replacement(self):
         """Discard queued drag events after replacing a same-named gizmo."""

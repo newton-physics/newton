@@ -2488,7 +2488,7 @@ def test_mujoco_hydroelastic_penetration_depth(test, device):
     precomputed_forces = wp.array(forces_np.reshape(model.body_count, 6), dtype=wp.spatial_vector, device=device)
 
     for _ in range(total_steps):
-        wp.copy(state_0.body_f, precomputed_forces)
+        wp.copy(control.body_f, precomputed_forces)
         collision_pipeline.collide(state_0, contacts)
         solver.step(state_0, state_1, control, contacts, sim_dt / substeps)
         state_0, state_1 = state_1, state_0

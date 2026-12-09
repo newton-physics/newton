@@ -528,8 +528,9 @@ def test_vbd_rolling_chain_tension_matches_accepted_pose(test, device):
         direction /= np.linalg.norm(direction)
         body_f = np.zeros((model.body_count, 6), dtype=np.float32)
         body_f[slider, :3] = 10.0 * direction
-        state_0.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector))
-        solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+        control = model.control()
+        control.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector))
+        solver.step(state_0, state_1, control, None, 1.0 / 60.0)
 
         lengths = np.linalg.norm(
             solver.tendon_segment_attachment_r.numpy() - solver.tendon_segment_attachment_l.numpy(), axis=1

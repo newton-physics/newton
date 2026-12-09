@@ -799,6 +799,7 @@ def test_penalty_friction_force_and_gradient(test, device, deterministic):
     test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
     seed = wp.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=wp.spatial_vector, device=device)
     direction = np.array([0.6, 0.8])
+    body_f = wp.zeros_like(state.body_qd, requires_grad=True)
 
     # Reuse one contact for both branches, damping, and disabled friction.
     cases = [(speed, 0.5, 1000.0, 0.0) for speed in (0.0, 1.0e-8, 0.01, 0.049, 0.051, 0.5, 5.0)]
@@ -812,16 +813,16 @@ def test_penalty_friction_force_and_gradient(test, device, deterministic):
             velocity[0, :2] = speed * direction
             velocity[0, 2] = normal_speed
             state.body_qd.assign(velocity)
-            state.clear_forces()
+            body_f.zero_()
             with wp.Tape() as tape:
-                eval_body_contact_forces(model, state, contacts, deterministic=deterministic)
-            force = state.body_f.numpy()[0].copy()
+                eval_body_contact_forces(model, state, contacts, body_f_out=body_f, deterministic=deterministic)
+            force = body_f.numpy()[0].copy()
             limit = mu * force[2]
             test.assertGreater(force[2], 0.0)
             np.testing.assert_allclose(force[:2], -direction * min(kf * speed, limit), atol=2.0e-5, rtol=2.0e-5)
             test.assertLessEqual(np.linalg.norm(force[:2]), limit + 2.0e-5)
 
-            tape.backward(grads={state.body_f: seed})
+            tape.backward(grads={body_f: seed})
             gradient = state.body_qd.grad.numpy()[0, :2].copy()
             if mu == 0.0 or kf == 0.0:
                 expected_gradient = np.zeros(2)
@@ -846,9 +847,9 @@ def test_penalty_friction_force_and_gradient(test, device, deterministic):
                     perturbed = velocity.copy()
                     perturbed[0, axis] += sign * epsilon
                     state.body_qd.assign(perturbed)
-                    state.clear_forces()
-                    eval_body_contact_forces(model, state, contacts, deterministic=deterministic)
-                    forces.append(float(state.body_f.numpy()[0, 0]))
+                    body_f.zero_()
+                    eval_body_contact_forces(model, state, contacts, body_f_out=body_f, deterministic=deterministic)
+                    forces.append(float(body_f.numpy()[0, 0]))
                 finite_difference[axis] = (forces[1] - forces[0]) / (2.0 * epsilon)
             np.testing.assert_allclose(gradient, finite_difference, atol=0.1, rtol=3.0e-3)
 

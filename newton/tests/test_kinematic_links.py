@@ -142,8 +142,8 @@ class TestKinematicLinks(unittest.TestCase):
         )
 
         state_0, state_1 = model.state(), model.state()
-        state_0.clear_forces()
-        solver.step(state_0, state_1, None, None, sim_dt)
+        control = model.control()
+        solver.step(state_0, state_1, control, None, sim_dt)
         state_0, state_1 = state_1, state_0
 
         flags = model.body_flags.numpy()
@@ -151,9 +151,8 @@ class TestKinematicLinks(unittest.TestCase):
         model.body_flags.assign(flags)
         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
 
-        state_0.clear_forces()
-        _set_body_wrench(state_0, body, applied_wrench)
-        solver.step(state_0, state_1, None, None, sim_dt)
+        _set_body_wrench(control, body, applied_wrench)
+        solver.step(state_0, state_1, control, None, sim_dt)
 
         pos_after_toggle = state_1.body_q.numpy()[body, :3]
         self.assertGreater(
@@ -331,10 +330,10 @@ def _find_joint_for_child(model: newton.Model, child: int) -> int:
     return int(indices[0])
 
 
-def _set_body_wrench(state: newton.State, body_index: int, wrench: np.ndarray) -> None:
-    body_f = state.body_f.numpy()
+def _set_body_wrench(control: newton.Control, body_index: int, wrench: np.ndarray) -> None:
+    body_f = control.body_f.numpy()
     body_f[body_index] = wrench
-    state.body_f.assign(body_f)
+    control.body_f.assign(body_f)
 
 
 def _assert_quat_close(test: unittest.TestCase, qa: np.ndarray, qb: np.ndarray, min_dot: float = 0.999) -> None:
@@ -528,6 +527,7 @@ def test_kinematic_free_base_prescribed_motion(
         solver = solver_fn(model)
         collision_pipeline, contacts = _create_contacts(model, solver)
         state_0, state_1 = model.state(), model.state()
+        control = model.control()
 
         q_start = int(model.joint_q_start.numpy()[kinematic_joint])
         qd_start = int(model.joint_qd_start.numpy()[kinematic_joint])
@@ -548,14 +548,14 @@ def test_kinematic_free_base_prescribed_motion(
                 model, state_0.joint_q, state_0.joint_qd, state_0, body_flag_filter=newton.BodyFlags.KINEMATIC
             )
 
-            state_0.clear_forces()
+            control.body_f.zero_()
             if apply_force:
-                _set_body_wrench(state_0, kinematic_body, KINEMATIC_TEST_WRENCH)
+                _set_body_wrench(control, kinematic_body, KINEMATIC_TEST_WRENCH)
 
             if contacts is not None:
                 collision_pipeline.collide(state_0, contacts)
 
-            solver.step(state_0, state_1, None, contacts, sim_dt)
+            solver.step(state_0, state_1, control, contacts, sim_dt)
             state_0, state_1 = state_1, state_0
 
             probe_speed = float(np.linalg.norm(state_0.body_qd.numpy()[probe_body, :3]))
@@ -651,6 +651,7 @@ def test_kinematic_revolute_root_pendulum_prescribed_motion(
         solver = solver_fn(model)
         collision_pipeline, contacts = _create_contacts(model, solver)
         state_0, state_1 = model.state(), model.state()
+        control = model.control()
 
         root_q_start = int(model.joint_q_start.numpy()[root_joint])
         root_qd_start = int(model.joint_qd_start.numpy()[root_joint])
@@ -682,14 +683,14 @@ def test_kinematic_revolute_root_pendulum_prescribed_motion(
                 state_0.joint_qd.assign(joint_qd)
                 newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
 
-            state_0.clear_forces()
+            control.body_f.zero_()
             if apply_force:
-                _set_body_wrench(state_0, root_body, KINEMATIC_TEST_WRENCH)
+                _set_body_wrench(control, root_body, KINEMATIC_TEST_WRENCH)
 
             if contacts is not None:
                 collision_pipeline.collide(state_0, contacts)
 
-            solver.step(state_0, state_1, None, contacts, sim_dt)
+            solver.step(state_0, state_1, control, contacts, sim_dt)
             state_0, state_1 = state_1, state_0
 
             body_qd = state_0.body_qd.numpy()
@@ -744,6 +745,7 @@ def test_kinematic_fixed_root_static_force_immune(
         solver = solver_fn(model)
         collision_pipeline, contacts = _create_contacts(model, solver)
         state_0, state_1 = model.state(), model.state()
+        control = model.control()
 
         probe_qd_start = int(model.joint_qd_start.numpy()[probe_joint])
         joint_qd = state_0.joint_qd.numpy()
@@ -754,14 +756,14 @@ def test_kinematic_fixed_root_static_force_immune(
         initial_static_q = state_0.body_q.numpy()[static_body].copy()
 
         for _ in range(steps):
-            state_0.clear_forces()
+            control.body_f.zero_()
             if apply_force:
-                _set_body_wrench(state_0, static_body, KINEMATIC_TEST_WRENCH)
+                _set_body_wrench(control, static_body, KINEMATIC_TEST_WRENCH)
 
             if contacts is not None:
                 collision_pipeline.collide(state_0, contacts)
 
-            solver.step(state_0, state_1, None, contacts, sim_dt)
+            solver.step(state_0, state_1, control, contacts, sim_dt)
             state_0, state_1 = state_1, state_0
 
         body_q = state_0.body_q.numpy()
@@ -816,15 +818,16 @@ def test_kinematic_runtime_toggle(
     collision_pipeline, contacts = _create_contacts(model, solver)
 
     state_0, state_1 = model.state(), model.state()
+    control = model.control()
     applied_wrench = np.array([10.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
 
     # Phase 1: body is kinematic — should not move under applied force.
     for _ in range(phase_steps):
-        state_0.clear_forces()
-        _set_body_wrench(state_0, body, applied_wrench)
+        control.body_f.zero_()
+        _set_body_wrench(control, body, applied_wrench)
         if contacts is not None:
             collision_pipeline.collide(state_0, contacts)
-        solver.step(state_0, state_1, None, contacts, sim_dt)
+        solver.step(state_0, state_1, control, contacts, sim_dt)
         state_0, state_1 = state_1, state_0
 
     pos_after_kinematic = state_0.body_q.numpy()[body, :3].copy()
@@ -838,11 +841,11 @@ def test_kinematic_runtime_toggle(
 
     # Phase 2: body is now dynamic — should move under applied force.
     for _ in range(phase_steps):
-        state_0.clear_forces()
-        _set_body_wrench(state_0, body, applied_wrench)
+        control.body_f.zero_()
+        _set_body_wrench(control, body, applied_wrench)
         if contacts is not None:
             collision_pipeline.collide(state_0, contacts)
-        solver.step(state_0, state_1, None, contacts, sim_dt)
+        solver.step(state_0, state_1, control, contacts, sim_dt)
         state_0, state_1 = state_1, state_0
 
     pos_after_dynamic = state_0.body_q.numpy()[body, :3].copy()
@@ -858,11 +861,11 @@ def test_kinematic_runtime_toggle(
 
     # Phase 3: body is kinematic again — should not move further.
     for _ in range(phase_steps):
-        state_0.clear_forces()
-        _set_body_wrench(state_0, body, applied_wrench)
+        control.body_f.zero_()
+        _set_body_wrench(control, body, applied_wrench)
         if contacts is not None:
             collision_pipeline.collide(state_0, contacts)
-        solver.step(state_0, state_1, None, contacts, sim_dt)
+        solver.step(state_0, state_1, control, contacts, sim_dt)
         state_0, state_1 = state_1, state_0
 
     pos_after_rekinematic = state_0.body_q.numpy()[body, :3].copy()

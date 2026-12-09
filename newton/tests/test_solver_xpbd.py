@@ -944,15 +944,16 @@ def test_rigid_restitution_uses_integrated_velocity(test, device):
 
     state_in = model.state()
     state_out = model.state()
+    control = model.control()
     mass = float(model.body_mass.numpy()[body])
     body_f = np.zeros((model.body_count, 6), dtype=np.float32)
     body_f[body, 2] = -10.0 * mass
-    state_in.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector, device=device))
+    control.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector, device=device))
 
     collision_pipeline = newton.CollisionPipeline(model)
     contacts = collision_pipeline.contacts()
     collision_pipeline.collide(state_in, contacts)
-    solver.step(state_in, state_out, None, contacts, 1.0 / 60.0)
+    solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
 
     vz = float(state_out.body_qd.numpy()[body, 2])
     test.assertGreater(vz, 0.1, f"Restitution should reflect the force-integrated impact velocity, got {vz:.4f} m/s")
@@ -972,15 +973,16 @@ def test_rigid_restitution_can_be_enabled_after_construction(test, device):
 
     state_in = model.state()
     state_out = model.state()
+    control = model.control()
     mass = float(model.body_mass.numpy()[body])
     body_f = np.zeros((model.body_count, 6), dtype=np.float32)
     body_f[body, 2] = -10.0 * mass
-    state_in.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector, device=device))
+    control.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector, device=device))
 
     collision_pipeline = newton.CollisionPipeline(model)
     contacts = collision_pipeline.contacts()
     collision_pipeline.collide(state_in, contacts)
-    solver.step(state_in, state_out, None, contacts, 1.0 / 60.0)
+    solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
 
     vz = float(state_out.body_qd.numpy()[body, 2])
     test.assertGreater(vz, 0.1, f"Restitution enabled after construction should reflect the impact, got {vz:.4f} m/s")
@@ -2834,13 +2836,14 @@ def test_xpbd_material_pairs_per_world(test, device):
     np.testing.assert_array_equal(model.material_pair_values.numpy()["mu"][:, column], 0.0)
 
     state_in, state_out = model.state(), model.state()
+    control = model.control()
     forces = np.zeros((2, 6), dtype=np.float32)
     forces[:, 2] = -10.0 * model.body_mass.numpy()
-    state_in.body_f.assign(forces)
+    control.body_f.assign(forces)
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
     pipeline.collide(state_in, contacts)
-    solver.step(state_in, state_out, None, contacts, 1.0 / 60.0)
+    solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
 
     vz = state_out.body_qd.numpy()[:, 2]
     np.testing.assert_allclose(vz, sampled_restitution / 6.0, atol=5.0e-4)

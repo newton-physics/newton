@@ -199,14 +199,15 @@ def test_apply_body_f(test, device, solver_fn, atol=0.0):
     # Creates torque about X (non-compliant, since joint axis is Y)
     with test.subTest(case="linear_force"):
         state_0, state_1 = model.state(), model.state()
+        control = model.control()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
         F_y = 10.0
         body_f = np.zeros((2, 6), dtype=np.float32)
         body_f[1, 1] = F_y
-        state_0.body_f.assign(body_f.flatten())
+        control.body_f.assign(body_f.flatten())
 
-        solver.step(state_0, state_1, None, None, dt, observables=observables)
+        solver.step(state_0, state_1, control, None, dt, observables=observables)
 
         parent_f = observables.body_parent_f.numpy()[0]
         # Linear: joint counters external force (-F_y) and supports weight (+Z)
@@ -217,14 +218,15 @@ def test_apply_body_f(test, device, solver_fn, atol=0.0):
     # Subtest: Apply torque about X to link1 (non-compliant direction)
     with test.subTest(case="torque"):
         state_0, state_1 = model.state(), model.state()
+        control = model.control()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
         T_x = 5.0
         body_f = np.zeros((2, 6), dtype=np.float32)
         body_f[1, 3] = T_x
-        state_0.body_f.assign(body_f.flatten())
+        control.body_f.assign(body_f.flatten())
 
-        solver.step(state_0, state_1, None, None, dt, observables=observables)
+        solver.step(state_0, state_1, control, None, dt, observables=observables)
 
         parent_f = observables.body_parent_f.numpy()[0]
         # Linear: just weight (no external linear force)

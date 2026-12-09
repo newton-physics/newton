@@ -1390,6 +1390,8 @@ class ViewerFile(ViewerBase):
 
         state_data = self.history[frame_id]
         for name, value_wp in state_data.items():
+            if name == "body_f":
+                name = "_body_f"
             if hasattr(state, name):
                 setattr(state, name, value_wp)
 

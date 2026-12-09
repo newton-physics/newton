@@ -289,7 +289,7 @@ class _AffineBodyForceSourceSolver(SolverBase, CouplingInterface):
         del control, contacts, dt
         wp.copy(state_out.body_q, state_in.body_q)
         body_qd = state_in.body_qd.numpy().copy()
-        body_qd[:, 0] = state_in.body_f.numpy()[:, 0]
+        body_qd[:, 0] = state_in._body_f.numpy()[:, 0]
         state_out.body_qd.assign(body_qd)
 
 
@@ -684,7 +684,7 @@ class TestModelView(unittest.TestCase):
 
         np.testing.assert_allclose(state.body_qd.numpy()[1, 0], 3.0)
         self.assertIsNot(state.body_qd, view.body_qd)
-        np.testing.assert_allclose(state.body_f.numpy(), np.zeros_like(body_qd))
+        np.testing.assert_allclose(state._body_f.numpy(), np.zeros_like(body_qd))
 
     def test_state_creation_respects_view_count_overrides(self):
         """view.state() should size state arrays from view-local counts."""
@@ -695,7 +695,7 @@ class TestModelView(unittest.TestCase):
 
         self.assertEqual(state.body_count, 1)
         self.assertEqual(state.body_qd.shape[0], 1)
-        self.assertEqual(state.body_f.shape[0], 1)
+        self.assertEqual(state._body_f.shape[0], 1)
 
     def test_state_creation_respects_view_zero_count(self):
         """view.state() should clear state fields hidden by view-local counts."""
@@ -706,7 +706,7 @@ class TestModelView(unittest.TestCase):
 
         self.assertIsNone(state.body_q)
         self.assertIsNone(state.body_qd)
-        self.assertIsNone(state.body_f)
+        self.assertIsNone(state._body_f)
 
     def test_set_body_mass_rejects_static_to_dynamic_without_inertia(self):
         """set_body_mass should not create finite mass with zero inertia."""
@@ -943,16 +943,16 @@ class TestSolverCoupledResetMask(unittest.TestCase):
 
                 parent = model.state()
                 parent.body_qd.assign(spatial((10.0, 20.0, 30.0)))
-                parent.body_f.assign(spatial((11.0, 21.0, 31.0)))
+                parent._body_f.assign(spatial((11.0, 21.0, 31.0)))
                 entry_states = (entry.state_0, entry.state_1, entry.state_tmp)
                 before = {}
                 for index, entry_state in enumerate(entry_states, start=1):
                     entry_state.body_qd.assign(spatial((100 * index + 1, 100 * index + 2, 100 * index + 3)))
-                    entry_state.body_f.assign(spatial((100 * index + 4, 100 * index + 5, 100 * index + 6)))
+                    entry_state._body_f.assign(spatial((100 * index + 4, 100 * index + 5, 100 * index + 6)))
                     before[entry_state] = {
-                        name: getattr(entry_state, name).numpy().copy() for name in ("body_qd", "body_f")
+                        name: getattr(entry_state, name).numpy().copy() for name in ("body_qd", "_body_f")
                     }
-                parent_before = {name: getattr(parent, name).numpy().copy() for name in ("body_qd", "body_f")}
+                parent_before = {name: getattr(parent, name).numpy().copy() for name in ("body_qd", "_body_f")}
                 coupled._entry_output_state_valid = True
                 world_mask = wp.array(mask_values, dtype=wp.bool, device=model.device)
 
@@ -967,7 +967,7 @@ class TestSolverCoupledResetMask(unittest.TestCase):
                     expected_qd = before[entry_state]["body_qd"].copy()
                     expected_qd[list(selected_rows)] = parent_before["body_qd"][list(selected_rows)]
                     np.testing.assert_array_equal(entry_state.body_qd.numpy(), expected_qd)
-                    for name in ("body_f",):
+                    for name in ("_body_f",):
                         expected = before[entry_state][name].copy()
                         expected[list(selected_rows)] = 0.0
                         np.testing.assert_array_equal(getattr(entry_state, name).numpy(), expected)
