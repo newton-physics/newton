@@ -8506,12 +8506,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     supported_site_types = {GeoType.SPHERE, GeoType.CAPSULE, GeoType.CYLINDER, GeoType.BOX}
                     site_geom_type = stype if stype in supported_site_types else GeoType.SPHERE
 
-                    tf = wp.transform(*shape_transform[shape])
+                    st = shape_transform[shape]
                     site_params = {
                         "type": geom_type_mapping[site_geom_type],
                         "name": name,
-                        "pos": tf.p,
-                        "quat": quat_to_mjc(tf.q),
+                        "pos": st[:3],
+                        "quat": quat_to_mjc(st[3:]),
                     }
 
                     size = shape_size[shape]
@@ -8538,7 +8538,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "type": geom_type_mapping[stype],
                     "name": name,
                 }
-                tf = wp.transform(*shape_transform[shape])
+                st = shape_transform[shape]
+                pos, quat = st[:3], quat_to_mjc(st[3:])
                 if stype == GeoType.HFIELD:
                     # Retrieve heightfield source
                     hfield_src = model.shape_source[shape]
@@ -8553,13 +8554,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     # Shift geom origin so data=0 maps to min_z, along the
                     # heightfield's own z axis. update_geom_properties_kernel
                     # re-applies the same shift whenever geom poses are synced.
-                    tf = tf * wp.transform(wp.vec3(0.0, 0.0, hfield_src.min_z * hfield_scale[2]), wp.quat_identity())
+                    tf = wp.transform(*st) * wp.transform(
+                        wp.vec3(0.0, 0.0, hfield_src.min_z * hfield_scale[2]), wp.quat_identity()
+                    )
+                    pos, quat = tf.p, quat_to_mjc(tf.q)
                 elif stype == GeoType.CONE:
                     geom_params["meshname"] = add_cone_asset(shape)
                 elif stype == GeoType.MESH or stype == GeoType.CONVEX_MESH:
                     geom_params["meshname"] = add_mesh_asset(shape)
-                geom_params["pos"] = tf.p
-                geom_params["quat"] = quat_to_mjc(tf.q)
+                geom_params["pos"] = pos
+                geom_params["quat"] = quat
                 size = shape_size[shape]
                 if np.any(size > 0.0):
                     # duplicate nonzero entries at places where size is 0
