@@ -80,8 +80,9 @@ class TransmissionBase:
         """
         raise NotImplementedError(f"{cls.__name__} must implement resolve_arguments")
 
+    @classmethod
     def attribute_frequencies(
-        self,
+        cls,
     ) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency, Model.AttributeFrequency]:
         """Return the frequencies of the positions and velocities the transmission reads and of its output.
 

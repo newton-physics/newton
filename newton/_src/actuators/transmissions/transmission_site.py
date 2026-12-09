@@ -126,16 +126,16 @@ class TransmissionSite(TransmissionBase):
     :attr:`State.body_qd <newton.State.body_qd>`, re-pointed whenever the
     states swap, :attr:`Control.body_f <newton.Control.body_f>` as the
     control output (``control_output_attr="body_f"``), and
-    :attr:`Model.body_com <newton.Model.body_com>` as *body_com*. :meth:`~newton.ModelBuilder.add_actuator` does not support
-    this transmission yet.
+    :attr:`Model.body_com <newton.Model.body_com>` as *body_com*.
+    :meth:`~newton.ModelBuilder.add_actuator` does this for a site, e.g.
+    ``add_actuator(ActuatorControlPD, transmission=(TransmissionSite, {"site": "rotor", "gear": [0, 0, 1, 0, 0, 0.01]}))``.
     """
 
     @classmethod
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
-        missing = {"pose", "gear", "body_com"} - set(args)
-        if missing:
-            raise ValueError(f"TransmissionSite requires {', '.join(sorted(missing))}")
-        return {"pose": args["pose"], "gear": args["gear"], "body_com": args["body_com"]}
+        if "gear" not in args:
+            raise ValueError("TransmissionSite requires gear")
+        return {name: args[name] for name in ("pose", "gear", "body_com", "body_q_attr") if name in args}
 
     def __init__(
         self,
@@ -173,8 +173,9 @@ class TransmissionSite(TransmissionBase):
         """Attribute on ``sim_state`` holding the body poses."""
         self.custom_state_inputs = (body_q_attr,)
 
+    @classmethod
     def attribute_frequencies(
-        self,
+        cls,
     ) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency, Model.AttributeFrequency]:
         from ...sim.model import Model  # noqa: PLC0415
 

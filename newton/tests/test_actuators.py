@@ -3895,10 +3895,53 @@ class TestTransmissionSite(unittest.TestCase):
 
         with self.assertRaisesRegex(NotImplementedError, "TransmissionSite"):
             actuator.set_effort_mode_implicit(None)
+
+    def test_builder_sites_match_direct_actuator(self):
+        """Add the rotors with add_actuator at sites of two copied worlds, like an actuator built by hand.
+
+        The builder takes each rotor's body and pose from its site, offsets
+        the bodies per world and reads ``body_q``, ``body_qd`` and writes
+        ``body_f``. Both worlds receive the wrenches of hand-built actuators
+        on their bodies.
+        """
+        kd, com = 0.5, (0.05, -0.02, 0.01)
+        quadrotor = newton.ModelBuilder()
+        body = quadrotor.add_body(mass=1.0, com=wp.vec3(*com), inertia=wp.mat33(np.eye(3) * 0.01))
+        for i, position in enumerate(_ROTOR_POSITIONS):
+            quadrotor.add_site(body, xform=wp.transform(wp.vec3(*position), wp.quat_identity()), label=f"rotor{i}")
+            gear = [0.0, 0.0, 1.0, 0.0, 0.0, _ROTOR_DRAG * _ROTOR_SPIN[i]]
+            quadrotor.add_actuator(
+                ActuatorControlPD, kp=0.0, kd=kd, transmission=(TransmissionSite, {"site": f"rotor{i}", "gear": gear})
+            )
+        with self.assertRaisesRegex(ValueError, "omit index"):
+            quadrotor.add_actuator(ActuatorControlPD, index=0, transmission=(TransmissionSite, {"site": "rotor0"}))
         builder = newton.ModelBuilder()
-        builder.add_body(mass=1.0)
-        with self.assertRaisesRegex(NotImplementedError, "TransmissionSite"):
-            builder.add_actuator(ActuatorControlPD, index=0, transmission=(TransmissionSite, {}))
+        builder.replicate(quadrotor, 2)
+        model = builder.finalize()
+        (actuator,) = model.actuators
+        np.testing.assert_array_equal(actuator.indices.numpy(), [0, 0, 0, 0, 1, 1, 1, 1])
+
+        state, control = model.state(), model.control()
+        quat = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.4)
+        state.body_q.assign([wp.transform_identity(), wp.transform(wp.vec3(0.5, 0.0, 1.0), quat)])
+        state.body_qd.assign([[0.1, 0.2, 0.3, 0.4, -0.5, 0.6], [-0.2, 0.1, 0.0, 0.3, 0.2, -0.1]])
+        thrust = np.arange(1.0, 9.0)
+        control.actuator_feedforward.assign(thrust)
+        actuator.step(state, control, dt=0.01)
+
+        expected = wp.zeros(2, dtype=wp.spatial_vector)
+        for world in range(2):
+            _quadrotor_actuator(body=world, body_com=model.body_com, kd=kd).step(
+                state,
+                {
+                    "actuator_target_pos": wp.zeros(4, dtype=float),
+                    "actuator_target_vel": wp.zeros(4, dtype=float),
+                    "actuator_feedforward": wp.array(thrust[4 * world : 4 * world + 4], dtype=float),
+                    "body_f": expected,
+                },
+                dt=0.01,
+            )
+        np.testing.assert_allclose(control.body_f.numpy(), expected.numpy(), rtol=1e-5, atol=1e-5)
 
     def test_actuator_state_space_reads_rotor_speed(self):
         """Read the rotor speeds per actuator instead of the body velocity, through a sensor in actuator space.

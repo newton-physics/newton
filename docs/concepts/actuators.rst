@@ -1001,9 +1001,12 @@ Transmissions
   site, a frame fixed to a body, scaled by a per-actuator ``gear`` of force
   and moment in the site frame.  It writes per-body wrenches about the
   center of mass, e.g. into :attr:`Control.body_f <newton.Control.body_f>`, and reads the
-  body poses as a custom state input.  Not supported in implicit mode or by
-  :meth:`~newton.ModelBuilder.add_actuator`; construct an :class:`Actuator`
-  directly.
+  body poses as a custom state input.  With
+  :meth:`~newton.ModelBuilder.add_actuator`, pass the site instead of
+  *index*, e.g.
+  ``add_actuator(ActuatorControlPD, transmission=(TransmissionSite, {"site": "rotor", "gear": [0, 0, 1, 0, 0, 0.01]}))``;
+  the actuator takes its body and pose from the site.  Not supported in
+  implicit mode.
 
 Motors
 ^^^^^^
