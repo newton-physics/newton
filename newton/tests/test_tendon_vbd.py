@@ -421,37 +421,6 @@ def run_vbd_motorized_model(test, model, drive_joint, target=2.0, num_frames=70,
     return state_0, solver
 
 
-def _run_dynamic_pulley(test, mu, device, num_frames=40):
-    model, left_idx, right_idx, pulley_idx = build_dynamic_pulley_atwood(mu=mu)
-    _set_serial_body_coloring(model)
-
-    solver = _make_tendon_vbd_solver(model)
-    state_0 = model.state()
-    state_1 = model.state()
-    control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
-    contacts = collision_pipeline.contacts()
-
-    substeps = 12
-    dt = 1.0 / 60.0 / substeps
-    last_angle = _hinge_y_angle(state_0.body_q.numpy(), pulley_idx)
-    theta = 0.0
-
-    for _ in range(num_frames):
-        for _ in range(substeps):
-            state_0.clear_forces()
-            collision_pipeline.collide(state_0, contacts)
-            solver.step(state_0, state_1, control, contacts, dt)
-            state_0, state_1 = state_1, state_0
-
-        angle = _hinge_y_angle(state_0.body_q.numpy(), pulley_idx)
-        theta += float((angle - last_angle + np.pi) % (2.0 * np.pi) - np.pi)
-        last_angle = angle
-
-    body_q = state_0.body_q.numpy()
-    return body_q, left_idx, right_idx, theta
-
-
 def _dynamic_capstan_metrics(test, device, mu, num_frames=40):
     model, left_idx, right_idx, pulley_idx = build_dynamic_pulley_atwood(mu=mu)
     _set_serial_body_coloring(model)
