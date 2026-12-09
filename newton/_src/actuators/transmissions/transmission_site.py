@@ -105,7 +105,7 @@ class TransmissionSite(TransmissionBase):
     indices the actuator gets as *indices*:
 
     - *body_q_attr*: body poses, ``wp.array[wp.transform]``, the body
-      frame in the world frame, read from ``sim_state`` as a custom input.
+      frame in the world frame, read from ``sim_state`` as a custom state input.
     - *state_pos_attr* and *state_vel_attr*: with
       :attr:`StateSpace.TRANSMISSION <newton.actuators.StateSpace.TRANSMISSION>`,
       the body poses and the body velocities, ``wp.array[wp.spatial_vector]``,
@@ -168,7 +168,7 @@ class TransmissionSite(TransmissionBase):
         """Center of mass of every body in its body frame [m]."""
         self.body_q_attr = body_q_attr
         """Attribute on ``sim_state`` holding the body poses."""
-        self.custom_inputs = (body_q_attr,)
+        self.custom_state_inputs = (body_q_attr,)
 
     def attribute_frequencies(
         self,
@@ -200,9 +200,9 @@ class TransmissionSite(TransmissionBase):
         output: wp.array[wp.spatial_vector],
         computed_output: wp.array[wp.spatial_vector] | None,
         device: wp.Device | None = None,
-        custom_inputs: dict[str, Any] | None = None,
+        custom_state_inputs: dict[str, Any] | None = None,
     ) -> None:
-        body_q = (custom_inputs or {}).get(self.body_q_attr)
+        body_q = (custom_state_inputs or {}).get(self.body_q_attr)
         if body_q is None:
             raise ValueError(f"TransmissionSite reads the body poses; pass them in sim_state as {self.body_q_attr!r}")
         wp.launch(

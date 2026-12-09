@@ -567,7 +567,7 @@ class Actuator:
         if self.state_space is StateSpace.TRANSMISSION and (state_pos_attr is None or state_vel_attr is None):
             raise ValueError("state_pos_attr and state_vel_attr may be None only with StateSpace.ACTUATOR")
         if self.state_space is StateSpace.ACTUATOR and (
-            {state_pos_attr, state_vel_attr} & {"joint_q", "joint_qd", *self.transmission.custom_inputs}
+            {state_pos_attr, state_vel_attr} & {"joint_q", "joint_qd", *self.transmission.custom_state_inputs}
         ):
             raise ValueError(
                 "With StateSpace.ACTUATOR, state_pos_attr and state_vel_attr name per-actuator arrays or None, "
@@ -974,7 +974,7 @@ class Actuator:
             state_attrs = [(self.state_pos_attr, frequency.ACTUATOR), (self.state_vel_attr, frequency.ACTUATOR)]
         else:
             state_attrs = [(self.state_pos_attr, pos_frequency), (self.state_vel_attr, vel_frequency)]
-        state_attrs += [(name, pos_frequency) for name in self.transmission.custom_inputs]
+        state_attrs += [(name, pos_frequency) for name in self.transmission.custom_state_inputs]
         target_frequencies = (
             (frequency.ACTUATOR,) * 3
             if self._actuator_space_targets
@@ -1046,7 +1046,7 @@ class Actuator:
         Args:
             sim_state: Object or mapping carrying the arrays named by
                 :attr:`state_pos_attr` and :attr:`state_vel_attr`, plus the
-                transmission's custom inputs. Build one
+                transmission's custom state inputs. Build one
                 with :meth:`sim_state`.
             sim_control: Object or mapping carrying the target and output
                 arrays, plus the control's custom inputs and the power supply arrays
@@ -1209,8 +1209,10 @@ class Actuator:
         ):
             computed_output = _require_array(sim_control, self.control_computed_output_attr)
         transmission_kwargs = {}
-        if self.transmission.custom_inputs:
-            transmission_kwargs["custom_inputs"] = _collect_custom_inputs(sim_state, self.transmission.custom_inputs)
+        if self.transmission.custom_state_inputs:
+            transmission_kwargs["custom_state_inputs"] = _collect_custom_inputs(
+                sim_state, self.transmission.custom_state_inputs
+            )
         self.transmission.compute(
             positions,
             velocities,

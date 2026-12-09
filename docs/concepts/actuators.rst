@@ -382,8 +382,10 @@ the actuator state if its :attr:`ActuatorSensorBase.STATE_SPACES` includes
 
 A transmission that needs extra arrays from ``sim_state``, such as the body
 poses :class:`TransmissionSite` reads, lists their names in
-:attr:`TransmissionBase.custom_inputs`.  The actuator reads them in both
-state spaces and passes them to :meth:`TransmissionBase.compute`.
+:attr:`TransmissionBase.custom_state_inputs`.  The actuator reads them in both
+state spaces and passes them to :meth:`TransmissionBase.compute`.  Unlike
+:ref:`custom control inputs <custom-control-inputs>`, they are not registered:
+the arrays must already exist on the state.
 
 
 .. _stateful-actuators:
@@ -996,7 +998,7 @@ Transmissions
   site, a frame fixed to a body, scaled by a per-actuator ``gear`` of force
   and moment in the site frame.  It writes per-body wrenches about the
   center of mass, e.g. into :attr:`Control.body_f <newton.Control.body_f>`, and reads the
-  body poses as a custom input.  Not supported in implicit mode or by
+  body poses as a custom state input.  Not supported in implicit mode or by
   :meth:`~newton.ModelBuilder.add_actuator`; construct an :class:`Actuator`
   directly.
 

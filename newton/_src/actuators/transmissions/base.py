@@ -50,15 +50,17 @@ class TransmissionBase:
 
     SHARED_PARAMS: ClassVar[set[str]] = set()
 
-    custom_inputs: tuple[str, ...] = ()
+    custom_state_inputs: tuple[str, ...] = ()
     """Names of extra ``sim_state`` arrays :meth:`compute` reads.
 
     :class:`~newton.actuators.Actuator` reads the same-named arrays from
-    ``sim_state`` and passes them to :meth:`compute` as ``custom_inputs``,
+    ``sim_state`` and passes them to :meth:`compute` as ``custom_state_inputs``,
     a dict keyed by name, also with
     :attr:`StateSpace.ACTUATOR <newton.actuators.StateSpace.ACTUATOR>`,
     where *positions* and *velocities* are ``None``. They are indexed like
-    the positions in :meth:`compute_state`.
+    the positions in :meth:`compute_state`. Unlike the custom inputs of a
+    control, they are not registered: the arrays must already exist on the
+    state.
     """
 
     @classmethod
