@@ -1084,7 +1084,7 @@ def reset_particle_state(
     model_particle_qd: wp.array[wp.vec3],
     particle_q: wp.array[wp.vec3],
     particle_qd: wp.array[wp.vec3],
-    vel_prev_step: wp.array[wp.vec3],
+    vel_prev_step: wp.array[wp.vec4],
 ):
     """Copy model-default particle state into selected worlds' particles.
 
@@ -1103,7 +1103,7 @@ def reset_particle_state(
     if particle_qd:
         particle_qd[tid] = model_particle_qd[tid]
     if vel_prev_step:
-        vel_prev_step[tid] = wp.vec3(wp.nan)
+        vel_prev_step[tid] = wp.vec4(wp.nan)
 
 
 @wp.func
@@ -1140,10 +1140,9 @@ def forward_step(
     external_force: wp.array[wp.vec3],
     particle_flags: wp.array[wp.int32],
     adaptive_initialization: bool,
-    dt_prev: float,
     inertia_out: wp.array[wp.vec3],
     displacements_out: wp.array[wp.vec3],
-    vel_prev_step: wp.array[wp.vec3],
+    vel_prev_step: wp.array[wp.vec4],
 ):
     """Compute the inertial target ``y = x + dt v + dt^2 a`` and the initial guess of the VBD iteration.
 
@@ -1160,9 +1159,10 @@ def forward_step(
     ``friction_epsilon dt`` and feeds that noise back. A deadband of
     :data:`ADAPTIVE_INITIALIZATION_DEADBAND` absorbs it, ``s = clamp((r - d) / (1 - d), 0, 1)``,
     and keeps ``s = 1`` for free fall. The minimizer of the step, ``y`` included, does not change.
-    ``vel_prev_step`` holds the step-start velocity of the previous step, NaN when there is none;
-    then, and when ``a`` is zero, the iteration starts at ``y``. This kernel overwrites
-    ``vel_prev_step`` with the current velocity.
+    ``vel_prev_step`` holds the step-start velocity of the previous step in ``xyz`` and that step's
+    time step ``dt_prev`` in ``w``, NaN when there is none; then, and when ``a`` is zero, the
+    iteration starts at ``y``. Keeping both on the device lets a captured graph advance them
+    together. This kernel overwrites ``vel_prev_step`` with the current velocity and ``dt``.
     """
     particle = wp.tid()
 
@@ -1172,7 +1172,8 @@ def forward_step(
         if displacements_out:
             displacements_out[particle] = wp.vec3(0.0, 0.0, 0.0)
         if vel_prev_step:
-            vel_prev_step[particle] = vel[particle]
+            v = vel[particle]
+            vel_prev_step[particle] = wp.vec4(v[0], v[1], v[2], dt)
         return
     world_idx = particle_world[particle]
     acceleration = gravity[world_idx] + external_force[particle] * inv_mass[particle]
@@ -1182,9 +1183,11 @@ def forward_step(
     if displacements_out:
         displacement = vel_new * dt
         if adaptive_initialization and vel_prev_step:
-            v_prev = vel_prev_step[particle]
+            history = vel_prev_step[particle]
+            v_prev = wp.vec3(history[0], history[1], history[2])
+            dt_prev = history[3]
             acceleration_sq = wp.dot(acceleration, acceleration)
-            if acceleration_sq > 0.0 and wp.isfinite(v_prev):
+            if acceleration_sq > 0.0 and dt_prev > 0.0 and wp.isfinite(history):
                 scale = wp.dot(vel[particle] - v_prev, acceleration) / (dt_prev * acceleration_sq)
                 scale = wp.clamp(
                     (scale - ADAPTIVE_INITIALIZATION_DEADBAND) / (1.0 - ADAPTIVE_INITIALIZATION_DEADBAND), 0.0, 1.0
@@ -1192,7 +1195,8 @@ def forward_step(
                 displacement = vel[particle] * dt + acceleration * (scale * dt * dt)
         displacements_out[particle] = displacement
     if vel_prev_step:
-        vel_prev_step[particle] = vel[particle]
+        v = vel[particle]
+        vel_prev_step[particle] = wp.vec4(v[0], v[1], v[2], dt)
 
 
 @wp.kernel

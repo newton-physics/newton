@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.tests.unittest_utils import NewtonTestCase, add_function_test, get_test_devices
+from newton.tests.unittest_utils import NewtonTestCase, add_function_test, get_cuda_test_devices, get_test_devices
 
 _DT = 1.0 / 600.0
 _GRAVITY = 9.81
@@ -134,6 +134,53 @@ def test_adaptive_initialization_restores_history_on_coupling_restart(test, devi
     np.testing.assert_allclose(results[1][:, 2], expected, rtol=0.0, atol=1.0e-7)
 
 
+def test_adaptive_initialization_replays_time_step_in_graph(test, device):
+    """A captured step pairs the velocity history with its own time step on every replay.
+
+    The sheet falls at ``dt``, then a step at ``dt / 2`` is captured and replayed. A time step kept on
+    the host would stay at the capture-time ``dt`` and start the second replay short of the target.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+    _sheet(builder, 0.0)
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=1, particle_adaptive_initialization=True)
+    state_0, state_1 = model.state(), model.state()
+    z, vz = 0.0, 0.0
+    for _ in range(10):
+        solver.step(state_0, state_1, None, None, _DT)
+        state_0, state_1 = state_1, state_0
+        vz -= _GRAVITY * _DT
+        z += vz * _DT
+    half = 0.5 * _DT
+    with wp.ScopedCapture(device=device) as capture:
+        solver.step(state_0, state_1, None, None, half)
+        solver.step(state_1, state_0, None, None, half)
+    for _ in range(5):
+        wp.capture_launch(capture.graph)
+        for _ in range(2):
+            vz -= _GRAVITY * half
+            z += vz * half
+    np.testing.assert_allclose(state_0.particle_q.numpy()[:, 2].astype(np.float64), z, rtol=1.0e-4)
+
+
+def test_adaptive_initialization_rejects_late_enable_during_capture(test, device):
+    """Enabling the option after construction requires an uncaptured step before graph capture."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+    _sheet(builder, 0.0)
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=1)
+    solver.particle_adaptive_initialization = True
+    state_0, state_1 = model.state(), model.state()
+    with test.assertRaisesRegex(RuntimeError, "before graph capture"):
+        with wp.ScopedCapture(device=device):
+            solver.step(state_0, state_1, None, None, _DT)
+    # An uncaptured step allocates the history; later steps can be captured.
+    solver.step(state_0, state_1, None, None, _DT)
+    test.assertIsNotNone(solver.particle_qd_prev_step)
+
+
 def test_adaptive_initialization_resolves_friction_creep(test, device):
     """A sheet on an incline creeps at the speed of the regularized friction law with five iterations.
 
@@ -190,6 +237,12 @@ for fn in (
     test_adaptive_initialization_resolves_friction_creep,
 ):
     add_function_test(TestVBDAdaptiveInitialization, fn.__name__, fn, devices=get_test_devices())
+
+for fn in (
+    test_adaptive_initialization_replays_time_step_in_graph,
+    test_adaptive_initialization_rejects_late_enable_during_capture,
+):
+    add_function_test(TestVBDAdaptiveInitialization, fn.__name__, fn, devices=get_cuda_test_devices())
 
 
 if __name__ == "__main__":

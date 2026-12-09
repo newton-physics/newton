@@ -1188,10 +1188,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Velocity history of the adaptive initial guess, allocated only when the option is on.
         self.particle_qd_prev_step = None
         self._coupling_particle_qd_prev_step_snapshot = None
-        # Time step that took particle_qd_prev_step to the next step-start velocity; None before the
-        # first step. A host value, like dt, so a captured graph replays it with dt.
-        self._particle_dt_prev = None
-        self._coupling_particle_dt_prev_snapshot = None
 
         # Early exit if no particles
         if model.particle_count == 0:
@@ -1289,15 +1285,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
     def _allocate_particle_velocity_history(self) -> None:
         """Allocate the velocity history of the adaptive initial guess.
 
-        ``particle_qd_prev_step`` holds each particle's step-start velocity of the previous step;
-        NaN marks a particle without history, whose next step starts at the inertial target. The
-        snapshot holds the history of pass 0 for restarted coupling iterations.
+        ``particle_qd_prev_step`` holds each particle's step-start velocity of the previous step
+        (``xyz``) and that step's time step (``w``); NaN marks a particle without history, whose next
+        step starts at the inertial target. The snapshot holds the history of pass 0 for restarted
+        coupling iterations.
         """
         count = self.model.particle_count
-        self.particle_qd_prev_step = wp.full(count, wp.vec3(wp.nan), dtype=wp.vec3, device=self.device)
+        self.particle_qd_prev_step = wp.full(count, wp.vec4(wp.nan), dtype=wp.vec4, device=self.device)
         self._coupling_particle_qd_prev_step_snapshot = wp.clone(self.particle_qd_prev_step)
-        self._particle_dt_prev = None
-        self._coupling_particle_dt_prev_snapshot = None
 
     def _init_rigid_system(
         self,
@@ -1727,10 +1722,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             # starts from the history of pass 0, like the body pose history below.
             if iteration_restart:
                 wp.copy(dest=self.particle_qd_prev_step, src=self._coupling_particle_qd_prev_step_snapshot)
-                self._particle_dt_prev = self._coupling_particle_dt_prev_snapshot
             else:
                 wp.copy(dest=self._coupling_particle_qd_prev_step_snapshot, src=self.particle_qd_prev_step)
-                self._coupling_particle_dt_prev_snapshot = self._particle_dt_prev
 
         if (
             not (flags & StateFlags.BODY_Q)
@@ -3074,9 +3067,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         f"expected solver device {self.device}."
                     )
                 particle_qd = state.particle_qd
-            # The velocity history of the adaptive initial guess is cleared regardless of flags.
-            # NaN history makes reset particles start at the inertial target, so the previous
-            # time step stays valid for the worlds that are not reset.
+            # The velocity history of the adaptive initial guess is cleared regardless of flags;
+            # NaN history makes the reset particles start at the inertial target.
             if particle_q is not None or particle_qd is not None or self.particle_qd_prev_step is not None:
                 wp.launch(
                     kernel=reset_particle_state,
@@ -3638,7 +3630,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self.particle_displacements.zero_()
 
         if self.particle_adaptive_initialization and self.particle_qd_prev_step is None:
-            # Enabled after construction: start without history, at the inertial target.
+            # Enabled after construction. A captured graph would replay the initialization of the
+            # history every step, so the history must exist before capture.
+            if self.device.is_capturing:
+                raise RuntimeError(
+                    "particle_adaptive_initialization was enabled after construction; pass it to the "
+                    "SolverVBD constructor or run one step before graph capture."
+                )
             self._allocate_particle_velocity_history()
 
         wp.launch(
@@ -3653,7 +3651,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 state_in.particle_f,
                 self.model.particle_flags,
                 self.particle_adaptive_initialization,
-                dt if self._particle_dt_prev is None else self._particle_dt_prev,
             ],
             outputs=[
                 self.inertia,
@@ -3663,9 +3660,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             dim=self.model.particle_count,
             device=self.device,
         )
-
-        if self.particle_qd_prev_step is not None:
-            self._particle_dt_prev = dt
 
         self._penetration_free_truncation(state_in, contacts)
 
