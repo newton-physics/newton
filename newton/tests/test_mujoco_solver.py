@@ -3238,11 +3238,11 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
             builder.add_shape_box(plate_body, xform=plate_xform, hx=1.0, hy=0.8, hz=0.05, cfg=cfg)
             cfg = cfg.copy()
             cfg.density = 1000.0
+            start = np.array((0.0, 0.0, 0.15) if motion == "twist" else (0.3, 0.0, 0.15))
+            body = builder.add_body(xform=wp.transform(start, wp.quat_identity()))
             if motion == "twist":
-                body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.15), wp.quat_identity()))
                 builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
             else:
-                body = builder.add_body(xform=wp.transform((0.3, 0.0, 0.15), wp.quat_identity()))
                 builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
             model = builder.finalize()
             solver = SolverMuJoCo(
@@ -3257,8 +3257,14 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
             state_0, state_1, control = model.state(), model.state(), model.control()
             linear, angular = (np.array(v) for v in motions[motion])
             com = model.body_com.numpy()[platform]
-            # With MuJoCo's contacts the box rocks for longer after the abrupt start.
-            for i in range(50 if pipeline else 100):
+            if root == "hinge":
+                # The hinge at the world origin only turns the platform.
+                linear, com = np.zeros(3), np.zeros(3)
+            # The body starts with the platform's velocity, which only friction that sees it preserves.
+            qd = state_0.joint_qd.numpy()
+            qd[-6:] = (*(linear + np.cross(angular, start - com)), *angular)
+            state_0.joint_qd.assign(qd)
+            for i in range(50):
                 t = i * dt
                 q = state_0.joint_q.numpy()
                 qd = state_0.joint_qd.numpy()
@@ -3294,10 +3300,10 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
             with self.subTest(**case):
                 weld_q, weld_qd = run(mode="weld", **case)
                 mocap_q, mocap_qd = mocap[tuple(case.values())] = run(mode="mocap", **case)
-                # The body moves with the platform, which a mocap body without velocity cannot make it do.
+                # Friction against a platform without velocity would have stopped the body.
                 self.assertGreater(np.linalg.norm(weld_qd), 0.4)
-                np.testing.assert_allclose(mocap_qd, weld_qd, atol=2.0e-2)
-                np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-3)
+                np.testing.assert_allclose(mocap_qd, weld_qd, atol=1.0e-3)
+                np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-4)
 
         with self.subTest("the root's mass does not matter"):
             massless_q, massless_qd = run("carry", "mocap", platform_density=0.0)
@@ -3308,8 +3314,8 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         with self.subTest("substeps between collision passes"):
             weld_q, weld_qd = run("carry", "weld", substeps=4)
             mocap_q, mocap_qd = run("carry", "mocap", substeps=4)
-            np.testing.assert_allclose(mocap_qd, weld_qd, atol=2.0e-2)
-            np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-3)
+            np.testing.assert_allclose(mocap_qd, weld_qd, atol=1.0e-3)
+            np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-4)
 
     def test_kinematic_root_with_massive_fixed_descendant_is_welded(self):
         """A massless root takes the mass of bodies welded to it, so it stays switchable to dynamic."""
