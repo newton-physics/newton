@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 import warp as wp
 
 from ...utils.deprecation import warn_deprecation
-from ..space import DriveOutputSpace
+from ..space import OutputSpace
 from ..utils import (
     _TORCH_CHECKPOINT_DEPRECATION_MSG,
     _looks_like_torch_checkpoint,
@@ -24,7 +24,7 @@ from ._linearization import (
     _gather_slot_state_kernel,
     _linear_force,
 )
-from .base import DriveBase
+from .base import ActuatorControlBase
 
 if typing.TYPE_CHECKING:
     import torch
@@ -155,8 +155,8 @@ def _lstm_output_grads_kernel(
     dtau_dqd[i] = in_grad[0, i, 1] * vel_scale * effort_scale
 
 
-class DriveNeuralLSTM(DriveBase):
-    """LSTM-based neural network actuator drive.
+class ActuatorControlNeuralLSTM(ActuatorControlBase):
+    """LSTM-based neural network actuator control.
 
     Uses a pre-trained LSTM network to compute joint effort from position
     error and joint velocity. Hidden and cell state are maintained across
@@ -173,7 +173,7 @@ class DriveNeuralLSTM(DriveBase):
     ``.onnx`` checkpoints use Warp-NN. The exported ONNX model must have three
     inputs (input, initial hidden, and initial cell) and three graph outputs
     (effort, hidden output, and cell output). Metadata properties map those
-    names to drive roles. ONNX checkpoints currently support one LSTM layer.
+    names to control roles. ONNX checkpoints currently support one LSTM layer.
 
     ONNX checkpoints support the implicit effort mode through a per-step
     linearization of the network; Torch checkpoints do not and must use the
@@ -183,7 +183,7 @@ class DriveNeuralLSTM(DriveBase):
     SHARED_PARAMS: ClassVar[set[str]] = {"model_path", "output_space"}
 
     @dataclass
-    class State(DriveBase.State):
+    class State(ActuatorControlBase.State):
         """LSTM hidden and cell state."""
 
         hidden: torch.Tensor | wp.array3d[float] | None = None
@@ -222,17 +222,17 @@ class DriveNeuralLSTM(DriveBase):
     @classmethod
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
         if "model_path" not in args:
-            raise ValueError("DriveNeuralLSTM requires 'model_path' argument")
+            raise ValueError("ActuatorControlNeuralLSTM requires 'model_path' argument")
         model_path = args["model_path"]
         if not model_path:
-            raise ValueError("DriveNeuralLSTM requires a non-empty 'model_path'")
+            raise ValueError("ActuatorControlNeuralLSTM requires a non-empty 'model_path'")
         return {
             "model_path": model_path,
-            "output_space": DriveOutputSpace(args.get("output_space", DriveOutputSpace.EFFORT)),
+            "output_space": OutputSpace(args.get("output_space", OutputSpace.EFFORT)),
         }
 
-    def __init__(self, model_path: str, *, output_space: DriveOutputSpace = DriveOutputSpace.EFFORT):
-        """Initialize the LSTM drive from a checkpoint file.
+    def __init__(self, model_path: str, *, output_space: OutputSpace = OutputSpace.EFFORT):
+        """Initialize the LSTM control from a checkpoint file.
 
         Args:
             model_path: Path to the ``.onnx`` checkpoint or the pt2 archive
@@ -241,7 +241,7 @@ class DriveNeuralLSTM(DriveBase):
             output_space: Interpretation of checkpoint outputs, EFFORT or DUTY.
                 The checkpoint must be trained for these units.
         """
-        self.output_space = DriveOutputSpace(output_space)
+        self.output_space = OutputSpace(output_space)
         self.model_path = model_path
 
         self._is_torch_checkpoint = _looks_like_torch_checkpoint(model_path)
@@ -347,7 +347,7 @@ class DriveNeuralLSTM(DriveBase):
         out_shape = outputs[self._output_name].shape
         if out_shape != (num_actuators, 1):
             raise ValueError(
-                f"DriveNeuralLSTM: ONNX output '{self._output_name}' has shape {out_shape}, "
+                f"ActuatorControlNeuralLSTM: ONNX output '{self._output_name}' has shape {out_shape}, "
                 f"expected {(num_actuators, 1)} (one scalar effort per actuator)"
             )
 
@@ -356,7 +356,7 @@ class DriveNeuralLSTM(DriveBase):
             expected_state_shape = (self._num_layers, num_actuators, self._hidden_size)
             if tuple(state_shape) != expected_state_shape:
                 raise ValueError(
-                    f"DriveNeuralLSTM: ONNX output '{name}' has shape {tuple(state_shape)}, "
+                    f"ActuatorControlNeuralLSTM: ONNX output '{name}' has shape {tuple(state_shape)}, "
                     f"expected {expected_state_shape} (num_layers, num_actuators, hidden_size)"
                 )
 
@@ -378,7 +378,7 @@ class DriveNeuralLSTM(DriveBase):
         return not self._is_torch_checkpoint
 
     #: The network enters the general implicit solve as a per-step-linearized
-    #: in-kernel law (see :meth:`prepare_implicit`), like any other drive.
+    #: in-kernel law (see :meth:`prepare_implicit`), like any other control.
     evaluate_force = _linear_force
 
     def _implicit_supported(self) -> bool:
@@ -402,7 +402,7 @@ class DriveNeuralLSTM(DriveBase):
         vel_indices: wp.array[wp.uint32],
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
-        drive_state: DriveNeuralLSTM.State | None,
+        control_state: ActuatorControlNeuralLSTM.State | None,
         dt: float,
         inv_mass: wp.array[float] | None = None,
         device: wp.Device | None = None,
@@ -416,8 +416,8 @@ class DriveNeuralLSTM(DriveBase):
         d(tau)/dqd``, packed as ``[tau0, a, b, q0, qd0]`` into :meth:`bind_params`. The
         forward also advances hidden/cell for :meth:`update_state`.
         """
-        if drive_state is None:
-            raise RuntimeError("Implicit DriveNeuralLSTM requires drive state (hidden/cell)")
+        if control_state is None:
+            raise RuntimeError("Implicit ActuatorControlNeuralLSTM requires control state (hidden/cell)")
         device = device or self._device
         n = self._num_actuators
         wp.launch(
@@ -441,8 +441,8 @@ class DriveNeuralLSTM(DriveBase):
             self._qd0,
             self._tq0,
             self._tqd0,
-            drive_state.hidden,
-            drive_state.cell,
+            control_state.hidden,
+            control_state.cell,
             self._tau0,
             self._dtau_dq,
             self._dtau_dqd,
@@ -501,15 +501,15 @@ class DriveNeuralLSTM(DriveBase):
         wp.copy(self._next_hidden, out[self._hidden_out_name].reshape((self._num_layers, n, self._hidden_size)))
         wp.copy(self._next_cell, out[self._cell_out_name].reshape((self._num_layers, n, self._hidden_size)))
 
-    def state(self, num_actuators: int, device: wp.Device) -> DriveNeuralLSTM.State:
+    def state(self, num_actuators: int, device: wp.Device) -> ActuatorControlNeuralLSTM.State:
         if self._is_torch_checkpoint:
             import torch
 
-            return DriveNeuralLSTM.State(
+            return ActuatorControlNeuralLSTM.State(
                 hidden=torch.zeros(self._num_layers, num_actuators, self._hidden_size, device=self._torch_device),
                 cell=torch.zeros(self._num_layers, num_actuators, self._hidden_size, device=self._torch_device),
             )
-        return DriveNeuralLSTM.State(
+        return ActuatorControlNeuralLSTM.State(
             hidden=wp.zeros((self._num_layers, num_actuators, self._hidden_size), dtype=wp.float32, device=device),
             cell=wp.zeros((self._num_layers, num_actuators, self._hidden_size), dtype=wp.float32, device=device),
         )
@@ -526,7 +526,7 @@ class DriveNeuralLSTM(DriveBase):
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
         output: wp.array[float],
-        state: DriveNeuralLSTM.State,
+        state: ActuatorControlNeuralLSTM.State,
         dt: float,
         device: wp.Device | None = None,
         *,
@@ -588,8 +588,8 @@ class DriveNeuralLSTM(DriveBase):
 
     def update_state(
         self,
-        current_state: DriveNeuralLSTM.State,
-        next_state: DriveNeuralLSTM.State,
+        current_state: ActuatorControlNeuralLSTM.State,
+        next_state: ActuatorControlNeuralLSTM.State,
     ) -> None:
         if next_state is None:
             return
@@ -609,7 +609,7 @@ class DriveNeuralLSTM(DriveBase):
         vel_indices: wp.array[wp.uint32],
         target_pos_indices: wp.array[wp.uint32],
         forces: wp.array[float],
-        state: DriveNeuralLSTM.State,
+        state: ActuatorControlNeuralLSTM.State,
     ) -> None:
         import torch
 

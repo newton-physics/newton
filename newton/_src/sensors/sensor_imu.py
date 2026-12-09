@@ -5,9 +5,11 @@
 
 import logging
 import re
+import warnings
 
 import warp as wp
 
+from ..exceptions import NewtonDeprecationWarning
 from ..geometry.flags import ShapeFlags
 from ..sim.model import Model
 from ..sim.state import State
@@ -134,6 +136,7 @@ class SensorIMU:
         sites: str | list[str] | re.Pattern[str] | list[int],
         *,
         verbose: bool | None = None,
+        request_state_attributes: bool | None = None,
     ):
         """Initialize SensorIMU.
 
@@ -144,9 +147,31 @@ class SensorIMU:
                 expressions use full matching.
             verbose: If True, log details. If False, suppress details. If None, log details when
                 ``wp.config.log_level`` is configured for debug logging.
+            request_state_attributes: Has no effect; omit it.
+
+                .. deprecated:: 1.9
+                    Passing ``False`` emits a :class:`~newton.NewtonDeprecationWarning`.
+                    ``True`` requested ``State.body_qdd``, which Newton 1.9 removes, and
+                    now raises :class:`ValueError`.
+
         Raises:
-            ValueError: If no labels match or invalid sites are passed.
+            ValueError: If no labels match or invalid sites are passed, or if
+                ``request_state_attributes`` is True.
         """
+        if request_state_attributes is not None:
+            if request_state_attributes:
+                raise ValueError(
+                    "SensorIMU(request_state_attributes=True) is no longer supported because State.body_qdd was "
+                    "removed in Newton 1.9. Allocate SolverBase.Observables with "
+                    "solver.observables(kinds=sensor.solver_observable_kinds), pass them to "
+                    "solver.step(observables=...), and pass them to update(..., observables=...)."
+                )
+            warnings.warn(
+                "SensorIMU(request_state_attributes=False) is deprecated and has no effect; "
+                "remove the argument. It will be removed in a future release.",
+                NewtonDeprecationWarning,
+                stacklevel=2,
+            )
 
         self.model = model
         self.verbose = verbose if verbose is not None else wp.config.log_level <= wp.LOG_DEBUG

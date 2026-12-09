@@ -12,7 +12,7 @@ import warp as wp
 from newton import Axis, Mesh, Model, ModelBuilder, NewtonDeprecationWarning, NewtonWarning, Rod
 from newton._src.geometry.contact_reduction import NUM_VOXEL_DEPTH_SLOTS, compute_voxel_resolution_from_aabb
 from newton._src.sim.builder import _ARRAY_BACKED_ATTRIBUTE_DTYPES, _materialize_array_backed_list
-from newton.actuators import DriveOutputSpace, DrivePD, MotorDC, PowerSupplyDCSource
+from newton.actuators import ActuatorControlPD, MotorDC, OutputSpace, PowerSupplyDCSource
 from newton.tests.unittest_utils import HOST_TRANSFORMS_BIT_EXACT, add_function_test, get_test_devices
 from newton.utils import compute_world_offsets
 
@@ -135,7 +135,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         )
         builder.add_custom_values(**{"test:ref_body": child, "test:world": -1})
         builder.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=builder.joint_qd_start[child_joint],
             pos_index=builder.joint_q_start[child_joint],
             kp=100.0,
@@ -1399,14 +1399,14 @@ class TestModelBuilderReplicate(unittest.TestCase):
             dof = builder.joint_qd_start[joint]
             if with_power_supply:
                 actuator = builder.add_actuator(
-                    DrivePD,
-                    output_space=DriveOutputSpace.DUTY,
+                    ActuatorControlPD,
+                    output_space=OutputSpace.DUTY,
                     index=dof,
                     motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "use_power_supply": True}),
                 )
                 builder.add_power_supply(PowerSupplyDCSource, [actuator], nominal_voltage=12.0, resistance=0.5)
             else:
-                builder.add_actuator(DrivePD, index=dof, kp=1.0)
+                builder.add_actuator(ActuatorControlPD, index=dof, kp=1.0)
             return builder
 
         builder = ModelBuilder()

@@ -17,6 +17,7 @@ import newton.viewer
 from newton._src.viewer import viewer_gl
 from newton._src.viewer.gl import opengl
 from newton._src.viewer.gl.opengl import RendererGL
+from newton._src.viewer.gui.viewer_gui import ViewerGui
 from newton._src.viewer.gui.viewport import ViewportControls
 from newton._src.viewer.gui.workspace import ViewerWorkspace
 from newton._src.viewer.kernels import compact
@@ -847,15 +848,14 @@ class TestViewerGLGetFrame(unittest.TestCase):
                 self.skipTest(f"ViewerGL display/backend not available: {exc}")
             raise
         self.addCleanup(viewer.close)
-        # The docked and full-window captures differ in which ground triangles
-        # the software renderer drops behind the camera.
-        _skip_on_software_renderer(self)
+        # No sky, which Apple's software renderer draws with holes; the close box shows the framing instead.
+        viewer.renderer.draw_sky = False
         viewer.gui.ui.io.set_ini_filename("")
         viewer.gui.ui.refresh_dpi(1.0)
         model = _make_box_model("cpu")
         viewer.set_model(model)
         state = model.state()
-        viewer.set_camera(wp.vec3(4.0, -4.0, 3.0), pitch=-25.0, yaw=135.0)
+        viewer.set_camera(wp.vec3(0.76, -0.76, 0.57), pitch=-30.0, yaw=135.0)
 
         def frame() -> None:
             viewer.begin_frame(0.0)
@@ -1952,6 +1952,50 @@ class TestViewerGLGetFrame(unittest.TestCase):
             np.testing.assert_array_equal(viewer.get_frame().numpy(), image)
         finally:
             viewer.close()
+
+    @requires("imgui_bundle")
+    def test_heatmap_cells_are_sharp(self):
+        """Draw each heatmap cell in one color, without blending its neighbors."""
+        with wp.ScopedDevice("cpu"):
+            viewer = _make_headless_viewer_gl_or_skip(self, width=640, height=480)
+        self.addCleanup(viewer.close)
+        # Headless viewers have no GUI of their own.
+        viewer.gui = ViewerGui(viewer, viewer.renderer.window)
+        viewer.gui.ui.io.set_ini_filename("")
+        # At a HiDPI host's scale the heatmap would not fit the window.
+        viewer.gui.ui.refresh_dpi(1.0)
+        viewer.begin_frame(0.0)
+        # 4x7 cells give the heatmap a fractional height.
+        board = np.indices((4, 7)).sum(axis=0) % 2
+        viewer.log_array("board", board)
+        viewer.end_frame()
+        frame = viewer.get_frame(render_ui=True).numpy()
+
+        colors = viewer._plot_logger._heatmap_color_lut[:, :3]
+        low, high = (np.all(frame == color, axis=-1) for color in (colors[0], colors[-1]))
+        rows, cols = np.nonzero(high)
+        # Bright cells touch all four edges, so their bounding box is the heatmap.
+        box = np.s_[rows.min() : rows.max() + 1, cols.min() : cols.max() + 1]
+        bright = high[box]
+        self.assertGreater(bright.size, 10000)
+        self.assertTrue((low | high)[box].all())
+        centers = [(2 * np.arange(n) + 1) * size // (2 * n) for n, size in zip(board.shape, bright.shape, strict=True)]
+        np.testing.assert_array_equal(bright[np.ix_(*centers)], board)
+
+    @requires("imgui_bundle")
+    def test_gui_survives_dpi_change_after_first_frame(self):
+        """Keep drawing the GUI when the DPI scale changes the default font size early on."""
+        with wp.ScopedDevice("cpu"):
+            viewer = _make_headless_viewer_gl_or_skip(self)
+        self.addCleanup(viewer.close)
+        viewer.gui = ViewerGui(viewer, viewer.renderer.window)
+        viewer.gui.ui.io.set_ini_filename("")
+        # Start with the bitmap font on HiDPI hosts too, so the change selects the other font.
+        viewer.gui.ui.refresh_dpi(1.0)
+        for _ in range(3):
+            viewer.begin_frame(0.0)
+            viewer.end_frame()
+            viewer.gui.ui.refresh_dpi(1.5)
 
     def test_recreated_viewer_renders_frame(self):
         """Verify a viewer renders after a previous viewer was closed."""
