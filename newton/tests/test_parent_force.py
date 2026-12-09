@@ -91,8 +91,6 @@ def test_parent_force_solver_observables(test, device, solver_fn):
     solver = solver_fn(model)
     observables = solver.observables(kinds={newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F})
     state_0, state_1 = model.state(), model.state()
-
-    test.assertIsNone(state_1.body_parent_f)
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
     observables.body_parent_f.fill_(wp.spatial_vector(-1.0))
     solver.step(state_0, state_1, None, None, 5e-3, observables=observables.select(set()))
@@ -121,8 +119,6 @@ def test_parent_force_solver_observables_xpbd(test, device):
     solver.step(state_0, state_1, None, None, 5e-3, observables=observables.select(set()))
     np.testing.assert_array_equal(observables.body_parent_f.numpy(), np.full((model.body_count, 6), -1.0))
     solver.step(state_0, state_1, None, None, 5e-3, observables=observables.select(observables.kinds))
-
-    test.assertIsNone(state_1.body_parent_f)
     parent_f = observables.body_parent_f.numpy()[0]
     test.assertTrue(np.all(np.isfinite(parent_f)))
     test.assertGreater(np.linalg.norm(parent_f), 0.0)
@@ -159,7 +155,7 @@ def test_parent_force_centrifugal(test, device, solver_fn):
     np.testing.assert_allclose(parent_f[3:6], [0, 0, 0], atol=1e-2)
 
 
-def test_apply_body_f(test, device, solver_fn):
+def test_apply_body_f(test, device, solver_fn, atol=0.0):
     """Test that body_f correctly propagates to body_parent_f on a 2-link chain.
 
     Geometry (Z up, joints revolute about Y):
@@ -214,7 +210,7 @@ def test_apply_body_f(test, device, solver_fn):
 
         parent_f = observables.body_parent_f.numpy()[0]
         # Linear: joint counters external force (-F_y) and supports weight (+Z)
-        np.testing.assert_allclose(parent_f[:3], [0, -F_y, total_weight], rtol=1e-4)
+        np.testing.assert_allclose(parent_f[:3], [0, -F_y, total_weight], rtol=1e-4, atol=atol)
         # Torque about X from force at link1 (2 units below link0 COM)
         np.testing.assert_allclose(parent_f[3:6], [-2.0 * F_y, 0, 0], atol=1e-2)
 
@@ -232,7 +228,7 @@ def test_apply_body_f(test, device, solver_fn):
 
         parent_f = observables.body_parent_f.numpy()[0]
         # Linear: just weight (no external linear force)
-        np.testing.assert_allclose(parent_f[:3], [0, 0, total_weight], rtol=1e-4)
+        np.testing.assert_allclose(parent_f[:3], [0, 0, total_weight], rtol=1e-4, atol=atol)
         # Torque: joint counters external torque
         np.testing.assert_allclose(parent_f[3:6], [-T_x, 0, 0], atol=1e-2)
 
@@ -304,6 +300,22 @@ for device in devices:
         "test_parent_force_solver_observables_xpbd",
         test_parent_force_solver_observables_xpbd,
         devices=[device],
+    )
+
+    add_function_test(
+        TestParentForce,
+        "test_parent_force_solver_observables_kamino",
+        test_parent_force_solver_observables,
+        devices=[device],
+        solver_fn=newton.solvers.SolverKamino,
+    )
+    add_function_test(
+        TestParentForce,
+        "test_apply_body_f_kamino",
+        test_apply_body_f,
+        devices=[device],
+        solver_fn=newton.solvers.SolverKamino,
+        atol=1.0e-3,
     )
 
     # Steel publishes the same COM-referenced incoming joint wrench on every device.

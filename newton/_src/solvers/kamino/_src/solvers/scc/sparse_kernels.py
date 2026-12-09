@@ -14,12 +14,13 @@ from ...core.types import vec6f
 from ...geometry.keying import build_pair_key2, uint64_sentinel_value
 from ...linalg.factorize._array_ptr import get_float32_array_offset_ptr
 from ...linalg.factorize.llt_blocked import make_llt_blocked_solve_func
+from .decoupling import coupled_rows_entry, coupled_rows_product
 from .kernels import (
     _FUSED_BILATERAL_BLOCK,
     _FUSED_INEQUALITY_BLOCK,
-    BILATERAL_DIAGONAL_FLOOR,
     _compact_schur_fits,
     _sync_threads,
+    bilateral_diagonal_shift,
 )
 from .projections import (
     contact_friction_normal_load as _contact_friction_normal_load,
@@ -224,6 +225,11 @@ def _sparse_bilateral_gemv(
     lambdas: wp.array[float32],
     # Mask:
     world_mask: wp.array[bool],
+    # Joint-space couplings of decoupled joint rows:
+    has_coupled_rows: wp.bool,
+    coupled_row: wp.array2d[int32],
+    coupled_coef: wp.array2d[float32],
+    jacobian_row_scale: wp.array[float32],
 ):
     wid, block_idx = wp.tid()
 
@@ -237,7 +243,12 @@ def _sparse_bilateral_gemv(
         row = block_idx
         if row < njc:
             vec_idx = row_start[wid] + row
-            wp.atomic_add(y, vec_idx, eta[vec_idx] * lambdas[vec_idx])
+            value = eta[vec_idx] * lambdas[vec_idx]
+            if has_coupled_rows:
+                value += coupled_rows_product(
+                    vec_idx, row_start[wid], coupled_row, coupled_coef, jacobian_row_scale, lambdas
+                )
+            wp.atomic_add(y, vec_idx, value)
 
     if block_idx >= num_nzb[wid]:
         return
@@ -509,6 +520,7 @@ def _color_compact_contact_groups(
     sorted_to_unsorted_map: wp.array[int32],
     contacts_cid: wp.array[int32],
     inequality_bodies: wp.array[wp.vec2i],
+    body_color_nodes: wp.array[int32],
     body_color_masks: wp.array[wp.uint64],
     compact_group_starts: wp.array[int32],
     group_colors: wp.array[int32],
@@ -541,22 +553,9 @@ def _color_compact_contact_groups(
         contact_id = sorted_to_unsorted_map[compact_group_starts[group]]
         pair = inequality_bodies[uio + contacts_cid[contact_id]]
         cached_group_pairs[group] = pair
-        forbidden = wp.uint64(0)
-        if pair[0] >= int32(0):
-            forbidden |= body_color_masks[pair[0]]
-        if pair[1] >= int32(0):
-            forbidden |= body_color_masks[pair[1]]
-        color = _lowest_set_color(wp.int64(forbidden) ^ wp.int64(-1))
-        if color < int32(0):
-            color = num_colors
+        color = _greedy_color(pair, body_color_nodes, body_color_masks, num_colors)
         group_colors[group] = color
         num_colors = wp.max(num_colors, color + int32(1))
-        if color < int32(64):
-            color_bit = wp.uint64(1) << wp.uint64(color)
-            if pair[0] >= int32(0):
-                body_color_masks[pair[0]] |= color_bit
-            if pair[1] >= int32(0):
-                body_color_masks[pair[1]] |= color_bit
     inequality_num_colors[0] = num_colors
     for color in range(num_colors + int32(1)):
         inequality_color_starts[uio + color] = int32(0)
@@ -644,6 +643,40 @@ def _lowest_set_color(mask: wp.int64) -> wp.int32:
     ...
 
 
+@wp.func
+def _greedy_color(
+    pair: wp.vec2i,
+    body_color_nodes: wp.array[int32],
+    body_color_masks: wp.array[wp.uint64],
+    num_colors: int32,
+) -> int32:
+    """Return the lowest color free at both nodes of ``pair`` and claim it.
+
+    Negative body ids (the world) impose no constraint. When all 64 mask colors
+    are taken, ``num_colors`` is returned: a fresh color is always conflict-free
+    and avoids a superlinear search in dense manifolds that share a body.
+    """
+    node_a = int32(-1)
+    node_b = int32(-1)
+    forbidden = wp.uint64(0)
+    if pair[0] >= int32(0):
+        node_a = body_color_nodes[pair[0]]
+        forbidden |= body_color_masks[node_a]
+    if pair[1] >= int32(0):
+        node_b = body_color_nodes[pair[1]]
+        forbidden |= body_color_masks[node_b]
+    color = _lowest_set_color(wp.int64(forbidden) ^ wp.int64(-1))
+    if color < int32(0):
+        color = num_colors
+    if color < int32(64):
+        color_bit = wp.uint64(1) << wp.uint64(color)
+        if node_a >= int32(0):
+            body_color_masks[node_a] |= color_bit
+        if node_b >= int32(0):
+            body_color_masks[node_b] |= color_bit
+    return color
+
+
 @wp.kernel
 def _color_mapped_scc_inequalities(
     problem_nbc: wp.array[int32],
@@ -651,6 +684,7 @@ def _color_mapped_scc_inequalities(
     problem_nc: wp.array[int32],
     problem_uio: wp.array[int32],
     inequality_bodies: wp.array[wp.vec2i],
+    body_color_nodes: wp.array[int32],
     body_color_masks: wp.array[wp.uint64],
     inequality_colors: wp.array[int32],
     inequality_num_colors: wp.array[int32],
@@ -662,6 +696,11 @@ def _color_mapped_scc_inequalities(
     This favors the many-small-world workload. Unusually high-degree graphs
     that exhaust 64 colors assign fresh colors without a color cap. The same
     pass emits compact color ranges shared by dense and sparse PGS.
+
+    ``body_color_nodes`` maps each body to the graph node it colors against.
+    Distinct nodes per body give body coloring; mapping every body of an
+    articulation to one node keeps same-color inequalities decoupled in the
+    bilateral Schur complement.
     """
     wid = wp.tid()
     nu = problem_nbc[wid] + problem_nl[wid] + problem_nc[wid]
@@ -669,25 +708,9 @@ def _color_mapped_scc_inequalities(
     num_colors = int32(0)
     for uid in range(nu):
         pair = inequality_bodies[uio + uid]
-        forbidden = wp.uint64(0)
-        if pair[0] >= int32(0):
-            forbidden |= body_color_masks[pair[0]]
-        if pair[1] >= int32(0):
-            forbidden |= body_color_masks[pair[1]]
-
-        color = _lowest_set_color(wp.int64(forbidden) ^ wp.int64(-1))
-        if color < int32(0):
-            # A fresh color is always conflict-free and avoids a superlinear
-            # search in dense manifolds that share a body.
-            color = num_colors
+        color = _greedy_color(pair, body_color_nodes, body_color_masks, num_colors)
         inequality_colors[uio + uid] = color
         num_colors = wp.max(num_colors, color + int32(1))
-        if color < int32(64):
-            color_bit = wp.uint64(1) << wp.uint64(color)
-            if pair[0] >= int32(0):
-                body_color_masks[pair[0]] |= color_bit
-            if pair[1] >= int32(0):
-                body_color_masks[pair[1]] |= color_bit
 
     inequality_num_colors[wid] = num_colors
 
@@ -718,6 +741,7 @@ def _group_mapped_scc_inequalities(
     problem_nc: wp.array[int32],
     problem_uio: wp.array[int32],
     inequality_bodies: wp.array[wp.vec2i],
+    body_color_nodes: wp.array[int32],
     body_color_masks: wp.array[wp.uint64],
     inequality_colors: wp.array[int32],
     inequality_num_colors: wp.array[int32],
@@ -727,7 +751,12 @@ def _group_mapped_scc_inequalities(
     inequality_order: wp.array[int32],
     use_contact_order: wp.bool,
 ):
-    """Color consecutive contact groups and emit group ranges for sparse PGS."""
+    """Color consecutive contact groups and emit group ranges for sparse PGS.
+
+    Groups share a body pair; colors are assigned over ``body_color_nodes``
+    as in :func:`_color_mapped_scc_inequalities`, because the general sparse
+    PGS kernel updates the groups of one color in parallel.
+    """
     wid = wp.tid()
     nbc = problem_nbc[wid]
     nl = problem_nl[wid]
@@ -746,21 +775,8 @@ def _group_mapped_scc_inequalities(
         grouped = ordered_id > contact_uid_start and pair[0] == previous_pair[0] and pair[1] == previous_pair[1]
         color = previous_color
         if not grouped:
-            forbidden = wp.uint64(0)
-            if pair[0] >= int32(0):
-                forbidden |= body_color_masks[pair[0]]
-            if pair[1] >= int32(0):
-                forbidden |= body_color_masks[pair[1]]
-            color = _lowest_set_color(wp.int64(forbidden) ^ wp.int64(-1))
-            if color < int32(0):
-                color = num_colors
+            color = _greedy_color(pair, body_color_nodes, body_color_masks, num_colors)
             num_colors = wp.max(num_colors, color + int32(1))
-            if color < int32(64):
-                color_bit = wp.uint64(1) << wp.uint64(color)
-                if pair[0] >= int32(0):
-                    body_color_masks[pair[0]] |= color_bit
-                if pair[1] >= int32(0):
-                    body_color_masks[pair[1]] |= color_bit
         inequality_colors[uio + uid] = color
         previous_color = color
         previous_pair = pair
@@ -845,6 +861,10 @@ def _assemble_sparse_bilateral_unilateral_coupling(
     coupling: wp.array[float32],
     row_groups: int32,
     compact_layout: wp.bool,
+    has_coupled_rows: wp.bool,
+    coupled_row: wp.array2d[int32],
+    coupled_coef: wp.array2d[float32],
+    jacobian_row_scale: wp.array[float32],
 ):
     """Assemble the bilateral-unilateral coupling with one thread per column and row group.
 
@@ -924,7 +944,12 @@ def _assemble_sparse_bilateral_unilateral_coupling(
             if col_block_1 >= int32(0) and body_1 == row_body:
                 for component in range(6):
                     value += mass_weighted[component] * jacobian_1[component]
-        coupling[offset + row * stride + unilateral] = value * scale
+        value *= scale
+        if has_coupled_rows and unilateral < nbc:
+            value += coupled_rows_entry(
+                problem_vio[wid] + row, problem_vio[wid], col, coupled_row, coupled_coef, jacobian_row_scale
+            )
+        coupling[offset + row * stride + unilateral] = value
 
 
 @wp.kernel
@@ -1332,6 +1357,10 @@ def _solve_scc_sparse_inequalities_pgs(
     transpose_max_cols: wp.array[int32],
     transpose_column_major: bool,
     world_start: int32,
+    has_coupled_rows: wp.bool,
+    coupled_row: wp.array2d[int32],
+    coupled_coef: wp.array2d[float32],
+    jacobian_row_scale: wp.array[float32],
 ):
     """Apply one conflict-free sparse PGS schedule to every inequality."""
     tid = wp.tid()
@@ -1416,6 +1445,12 @@ def _solve_scc_sparse_inequalities_pgs(
                     color = num_colors - int32(1) - color_index
                 group_start = inequality_color_starts[schedule_offset + color]
                 group_end = inequality_color_starts[schedule_offset + color + int32(1)]
+                # Each color lists scalar rows before contacts, so a color whose
+                # last inequality is no contact has no tangent rows. The whole
+                # block skips it and its barrier.
+                color_slot_end = inequality_group_starts[group_schedule_offset + group_end]
+                if phase == int32(1) and inequality_ids_by_color[uio + color_slot_end - int32(1)] < nbc + nl:
+                    continue
                 group = group_start + lane
                 while group < group_end:
                     color_start = inequality_group_starts[group_schedule_offset + group]
@@ -1485,7 +1520,12 @@ def _solve_scc_sparse_inequalities_pgs(
                                         bilateral_coupling[coupling_index] * bilateral_delta[bvio + bilateral_row]
                                     )
                                 bound_value += problem_v_f[vec_idx]
-                                P_bound = problem_P[vec_idx]
+                                if has_coupled_rows:
+                                    bound_value += coupled_rows_product(
+                                        vec_idx, vio, coupled_row, coupled_coef, jacobian_row_scale, solution_lambdas
+                                    )
+                                # The body impulse of a decoupled joint row includes its body share
+                                P_bound = jacobian_row_scale[vec_idx]
                                 diagonal_raw = projected_diag[vec_idx]
                                 lambda_bound_old = solution_lambdas[vec_idx]
                                 lambda_bound_new = _project_box_update(
@@ -2034,15 +2074,22 @@ def _cooperative_sparse_bounded_update(
     bounded_nzb_offsets: wp.array[wp.vec2i],
     problem_bound_lower: wp.array[float32],
     problem_bound_upper: wp.array[float32],
-    problem_P: wp.array[float32],
+    jacobian_row_scale: wp.array[float32],
     problem_v_f: wp.array[float32],
     projected_diag: wp.array[float32],
     eta: wp.array[float32],
     body_space: wp.array[float32],
     solution_lambdas: wp.array[float32],
+    has_coupled_rows: wp.bool,
+    coupled_row: wp.array2d[int32],
+    coupled_coef: wp.array2d[float32],
 ) -> float32:
     offsets = bounded_nzb_offsets[bounded_id]
     value = eta[row_start + row] * solution_lambdas[vec_idx] + bilateral_value
+    if has_coupled_rows:
+        value += coupled_rows_product(
+            vec_idx, vec_idx - row, coupled_row, coupled_coef, jacobian_row_scale, solution_lambdas
+        )
     for k in range(2):
         nzb_idx = offsets[k]
         if nzb_idx >= int32(0) and nzb_idx < matrix_end and bsm_nzb_coords[nzb_idx, 0] == row:
@@ -2063,7 +2110,7 @@ def _cooperative_sparse_bounded_update(
     )
     lambda_delta = new_lambda - old_lambda
     solution_lambdas[vec_idx] = new_lambda
-    body_delta = problem_P[vec_idx] * lambda_delta
+    body_delta = jacobian_row_scale[vec_idx] * lambda_delta
     for k in range(2):
         nzb_idx = offsets[k]
         if nzb_idx >= int32(0) and nzb_idx < matrix_end and bsm_nzb_coords[nzb_idx, 0] == row:
@@ -2312,6 +2359,10 @@ def _prepare_full_sparse_unilateral_schur(
     body_space: wp.array[float32],
     solution_lambdas: wp.array[float32],
     workers_per_world: int32,
+    has_coupled_rows: wp.bool,
+    coupled_row: wp.array2d[int32],
+    coupled_coef: wp.array2d[float32],
+    jacobian_row_scale: wp.array[float32],
 ):
     """Build the full compact operator with parallel rows and matrix entries."""
     tid = wp.tid()
@@ -2364,6 +2415,10 @@ def _prepare_full_sparse_unilateral_schur(
                 body = col_start + bsm_nzb_coords[idx, 1]
                 for component in range(6):
                     value += block[component] * body_space[body + component]
+        if has_coupled_rows and unilateral < nbc:
+            value += coupled_rows_product(
+                vio + row, vio, coupled_row, coupled_coef, jacobian_row_scale, solution_lambdas
+            )
         compact_q[vio + row] = value + problem_v_f[vio + row]
     for entry in range(lane, num_unilateral_rows * num_unilateral_rows, workers_per_world):
         column = entry / num_unilateral_rows
@@ -2415,6 +2470,10 @@ def _prepare_full_sparse_unilateral_schur(
         value *= problem_P[vio + njc + column]
         if row == column:
             value += eta[row_start + njc + row]
+        elif has_coupled_rows and row < nbc and column < nbc:
+            value += coupled_rows_entry(
+                vio + njc + row, vio, njc + column, coupled_row, coupled_coef, jacobian_row_scale
+            )
         compact_schur[response_offset + column * num_unilateral_rows + row] -= value
 
 
@@ -2472,6 +2531,10 @@ def _solve_scc_sparse_inequalities_pgs_cooperative(
     solver_status: wp.array[SCCStatus],
     body_space: wp.array[float32],
     solution_lambdas: wp.array[float32],
+    has_coupled_rows: wp.bool,
+    coupled_row: wp.array2d[int32],
+    coupled_coef: wp.array2d[float32],
+    jacobian_row_scale: wp.array[float32],
 ):
     """Apply sparse PGS with one warp cooperating on each articulated world.
 
@@ -2737,12 +2800,16 @@ def _solve_scc_sparse_inequalities_pgs_cooperative(
                                             bounded_nzb_offsets,
                                             problem_bound_lower,
                                             problem_bound_upper,
-                                            problem_P,
+                                            # The body impulse of a decoupled joint row includes its body share
+                                            jacobian_row_scale,
                                             problem_v_f,
                                             projected_diag,
                                             eta,
                                             body_space,
                                             solution_lambdas,
+                                            has_coupled_rows,
+                                            coupled_row,
+                                            coupled_coef,
                                         )
                                 elif uid < scalar_count:
                                     if phase == int32(0):
@@ -3409,6 +3476,10 @@ def make_sparse_bilateral_inverse_kernel(body_capacity: int):
         bsm_nzb_coords: wp.array2d[int32],
         bsm_nzb_values: wp.array[vec6f],
         world_start: int32,
+        has_coupled_rows: wp.bool,
+        coupled_row: wp.array2d[int32],
+        coupled_coef: wp.array2d[float32],
+        jacobian_row_scale: wp.array[float32],
     ):
         wid, lane = wp.tid()
         wid += world_start
@@ -3451,6 +3522,11 @@ def make_sparse_bilateral_inverse_kernel(body_capacity: int):
                     for component in range(6):
                         contribution += block[component] * workspace[col + component]
                     value += contribution
+                if has_coupled_rows:
+                    # The couplings of joint rows only reach unilateral rows
+                    value += coupled_rows_product(
+                        pvio + row, pvio, coupled_row, coupled_coef, jacobian_row_scale, solution_lambdas
+                    )
                 value = -bilateral_P[bvio + row] * (value + problem_v_f[pvio + row])
                 bilateral_rhs[bvio + row] = value
                 workspace[body_capacity + row] = value
@@ -3527,6 +3603,8 @@ def _set_sparse_bilateral_diagonal(
     bilateral_ld: wp.array[int32],
     bilateral_vio: wp.array[int32],
     problem_diag: wp.array[float32],
+    kinematic_cts_offset: wp.array[int32],
+    redundant_shifts: wp.array2d[float32],
     # Outputs:
     bilateral_D_storage: wp.array2d[float32],
     bilateral_P: wp.array[float32],
@@ -3550,10 +3628,11 @@ def _set_sparse_bilateral_diagonal(
     diag = wp.abs(problem_diag[pvio + row])
     p = wp.sqrt(1.0 / (diag + FLOAT32_EPS))
     bilateral_P[bvio + row] = p
+    shift = bilateral_diagonal_shift(wid, row, kinematic_cts_offset, redundant_shifts)
     if use_permutation:
         row = inverse_permutation[bvio + row]
     diagonal_index = bilateral_ld[wid] * row + row
-    bilateral_D[diagonal_index] = p * diag * p + float32(BILATERAL_DIAGONAL_FLOOR)
+    bilateral_D[diagonal_index] = p * diag * p + shift
 
 
 @wp.kernel

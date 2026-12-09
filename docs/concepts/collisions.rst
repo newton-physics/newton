@@ -726,6 +726,11 @@ Filter pairs are automatically populated in several cases:
   joints with two explicit bodies, ``physics:collisionEnabled`` controls this filter with
   inverse polarity; joints to world do not create a body-pair filter. Also applies to
   max-coordinate jointed bodies.
+- **Builder joints to the world**: A joint with ``parent=-1`` and ``collision_filter_parent=True``
+  filters its child's shapes against static shapes (``body=-1``). Both shapes must have shape
+  collision and parent filtering enabled. Their worlds must match unless either shape is global
+  (world ``-1``). For joints to the world, :class:`~newton.ModelBuilder` enables this filter by default
+  for fixed joints only. The same rule applies when copying a builder into a scene.
 - **Disabled self-collision**: All shape pairs within an articulation when ``enable_self_collisions=False``
 - **USD filtered pairs**: Pairs defined by ``physics:filteredPairs`` relationships in USD files
 - **USD collision disabled**: Shapes with ``physics:collisionEnabled=false`` (filtered against all other shapes)
@@ -774,10 +779,18 @@ without enumerating pairs. The explicit pair array,
 :attr:`Model.shape_contact_pairs`, is constructed and cached on first
 access, normally when creating an explicit collision pipeline. SAP and NxN do
 not request this array. Hydroelastic setup uses the pipeline's explicit pairs
-when supplied; otherwise, it constructs only its hydroelastic subset.
+when supplied; otherwise, it constructs only the hydroelastic subset of the
+pairs SAP and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
 editing model arrays does not change them. Assigning ``None`` to
-``model.shape_contact_pairs`` disables the model's shape-contact pairs.
+``model.shape_contact_pairs`` disables the model's shape-contact pairs for
+explicit pipelines.
+
+SAP and NxN pipelines do not read an assigned ``model.shape_contact_pairs``:
+they still generate contacts, including hydroelastic contacts, for every pair
+that collision groups and filter pairs allow. Automatic ``rigid_contact_max``
+estimates do follow the assigned array, so pass ``rigid_contact_max`` explicitly
+when combining an assigned array with SAP or NxN.
 When using the pair array directly in CUDA graph capture, access it once before
 capture to initialize its storage.
 
@@ -1108,6 +1121,41 @@ Two approaches available:
 2. **SDF-based** (recommended): Uses precomputed signed distance fields for fast queries.
    For mesh shapes, call ``mesh.build_sdf(...)`` once and reuse the mesh.
 
+When a rounded, closed mesh probe straddles a thin wall, Newton can publish a
+single contact on the shorter exit path. Both shapes need texture SDFs and
+the probe surface must be connected. A mesh query verifies the two locally
+planar wall faces and the swept probe footprint.
+Each collision update uses the current geometry. Once the overlap is shallow,
+the ordinary SDF contacts take over.
+Between updates, translation and rotation may reuse a recovery contact only
+while the entire swept probe remains inside the verified corridor.
+Broad contact patches, ambiguous exits, and nearby features that intrude on the
+footprint use the ordinary manifold. The same fallback applies when the probe
+has more than 4,096 vertices or the swept query visits more than 128 wall
+triangles. The default recovery table can also fall back after 32 hash probes.
+With ``deterministic=wp.DeterministicMode.RUN_TO_RUN``, the table reserves space for all eligible pairs
+and probes until it finds a slot. This keeps recovery contact selection
+repeatable within the collision buffer capacities. A complete crossing can
+leave the shapes separated, so no discrete overlap remains to recover.
+
+Solvers and :class:`~sensors.SensorContact` read the same two surface witnesses
+and separation normal from the contact buffer. XPBD and VBD bound positional
+correction while the probe is deeply embedded. XPBD skips restitution on the
+recovery contact. VBD can support an external load while limiting the outward
+correction per step using a temporary hard normal constraint. Steel bounds
+the penetration used for its corrective velocity and skips restitution on
+recovery contacts. The semi-implicit and Featherstone solvers use a bounded
+penetration depth for the elastic contact force.
+MuJoCo Warp with Newton contacts temporarily
+uses recovery stiffness and damping to limit its separation speed, then resumes
+the ordinary contact material response. Hydroelastic pairs follow the
+pressure-based contact model.
+
+When capturing a solver-only CUDA graph, allocate the contact buffer with
+:meth:`~CollisionPipeline.contacts` or run the pipeline once on a manually
+allocated buffer before capture. Recapture the graph if switching pipelines
+replaces the buffer's recovery storage.
+
 .. warning::
    If SDF is not precomputed, mesh-mesh contacts fall back to on-the-fly BVH distance queries
    which are **significantly slower**. For production use with complex meshes, precompute and
@@ -1205,6 +1253,27 @@ Entries are content-addressed by mesh data and build parameters; changing any of
 produces a fresh entry automatically. ``shape_margin`` is applied at sample time and is
 not part of the cache key. The on-disk format is internal and may change between Newton
 versions — caches are invalidated and re-cooked transparently.
+
+**Saving and loading an SDF.** To reuse an SDF without rebuilding it, or to attach the SDF
+of a detailed mesh to a simpler collider, save it to a file and load it back. Like building
+a texture SDF, loading one requires a CUDA device; pass ``device`` when the current Warp
+device is not a CUDA device:
+
+.. code-block:: python
+
+    sdf = newton.SDF.create_from_mesh(detailed_mesh, max_resolution=64)
+    sdf.save("detailed_sdf.npz")
+
+    sdf = newton.SDF.create_from_file("detailed_sdf.npz")  # exactly as saved, nothing rebuilt
+    collider = newton.Mesh(vertices, indices, sdf=sdf)
+
+The loaded SDF samples exactly like the saved one. The file format has its own version,
+independent of the ``cache_dir`` cache, so saved files stay loadable when the cache format
+changes. The collider must use the frame and scale the SDF was built for. Broad-phase bounds
+come from the collider's vertices, so the collider must enclose the SDF surface; contacts on
+parts of the surface outside those bounds can be missed. SDF-based mesh-mesh contacts and
+hydroelastic contacts use the attached SDF; mesh-plane contacts, for example, use the
+collider's own vertices.
 
 .. note::
    **Watertight meshes are preferred.** An SDF works best on a closed
@@ -1340,7 +1409,7 @@ over all its contacts and up to six more over its touching contacts only, so
 speculative contacts cannot displace the support polygon. Mesh and
 heightfield contacts keep their per-shape-pair reduction. Only the kept
 contacts are written, and if a group cannot be registered in the table, the
-frame keeps every primitive and convex contact. It is an
+frame writes its primitive and convex contacts unreduced. It is an
 approximation: support is sampled, not exact, and keeping
 rim points can strengthen torsional friction. Selection is memoryless, so on
 curved or mesh supports the kept set can change between steps.
@@ -1357,9 +1426,10 @@ distribution. An explicit ``cell_size`` selects the previous projected grid
 without the automatic depth-variation safeguard.
 
 Shapes on one body share a group only when their ``shape_material_*`` values
-and their per-shape custom attributes match;
-``BodyPairReductionConfig.material_attributes`` narrows
-the attributes that count. Call
+match and, by default, their per-shape custom array attributes match too.
+``BodyPairReductionConfig.material_attributes`` replaces that default with
+exactly the attributes it names; string attributes, such as shape names, split
+groups only when named there. Call
 :meth:`~CollisionPipeline.refresh_body_pair_reduction_groups` after changing
 them or the local collider transforms or margins at runtime; this also refreshes
 the fixed coverage bounds, including shape margins.
@@ -1380,8 +1450,14 @@ Body-pair reduction doesn't support ``contact_matching="sticky"`` or
 hydroelastic contacts. Keep it off when it doesn't reduce the end-to-end step time.
 To check, compare the step time and :attr:`~Contacts.rigid_contact_count` with it
 on and off: a count that stays near its unreduced value means little was reduced,
-or the group table was too small and frames kept every contact (raise
-``BodyPairReductionConfig.hashtable_size_factor``).
+or the group table was too small and frames skipped reduction. Such a pass sets
+:attr:`~Contacts.body_pair_reduction_fallback` and prints a warning once; raise
+``BodyPairReductionConfig.hashtable_size_factor`` to fit the table, and read
+:meth:`~CollisionPipeline.body_pair_reduction_stats` for how close it runs to full.
+With automatic coverage the table reserves several entries per body pair (one
+per budgeted normal bin, voxel and depth layer); lower ``hashtable_size_factor``
+when :meth:`~CollisionPipeline.body_pair_reduction_stats` shows a table far
+larger than ``max_hashtable_entries``.
 
 This body-pair reduction API is experimental and may change without prior notice.
 
@@ -1428,9 +1504,6 @@ For hydroelastic and SDF-based contacts, use :class:`~geometry.HydroelasticSDF.C
    * - ``anchor_contact``
      - Adds an anchor contact at the center of pressure for each normal bin to better preserve moments.
        Default: False.
-   * - ``margin_contact_area``
-     - Deprecated area used for speculative-contact activation stiffness.
-       It remains effective during the deprecation period. Default: 0.01.
 
 .. _Shape Configuration:
 
@@ -2001,6 +2074,20 @@ and is consumed by the solver :meth:`~solvers.SolverBase.step` method for contac
 
 .. note::
 
+   :class:`~solvers.SolverSteel` with sleeping and ``sleep_skip_constraints=True`` skips
+   the rows of sleeping islands and reports each of their contacts' force from the
+   previous solver step. The force carries only on the same contacts buffer, when every
+   solver step requests ``CONTACT_F`` and the contact set is either unchanged since the
+   preceding solver step or comes from one collision pass matched to that step's recorded
+   contact set (``contact_matching="latest"``). Each step records the forces it reports,
+   carried ones included, so the force carries across consecutive sleeping steps. A second
+   collision pass between solver steps or a new contacts buffer drops those contacts to zero
+   until their island wakes. With ``sleep_skip_constraints=False``
+   the rows are solved and the forces are reported directly. See
+   :ref:`steel_sleep_observable`.
+
+.. note::
+
    :class:`~solvers.SolverXPBD` with ``rigid_contact_con_weighting`` enabled
    (the default) does not conserve momentum at contacts.  The per-contact
    forces written to ``SolverBase.Observables.contact_f`` are
@@ -2229,8 +2316,8 @@ Hydroelastic contacts use the same three margin-and-gap bands described in
 
 Contacts in the gap region are speculative. Their separation is nonnegative,
 so they do not produce force in the current state. Newton assigns them a contact
-stiffness using the two materials' hydroelastic stiffness and the deprecated
-``margin_contact_area`` compatibility setting.
+stiffness from the two materials' hydroelastic stiffness and a fixed
+activation area of 0.01 m\ :sup:`2`.
 
 To recover the closest equivalent of the earlier geometric-surface behavior,
 set both ``margin=0.0`` and ``gap=0.0`` on the participating shapes. This is a
@@ -2249,6 +2336,50 @@ needed.
 The ``kh`` parameter on each shape controls area-dependent contact stiffness.
 For a pair, the material slope is the series combination
 ``k_eff = k_a * k_b / (k_a + k_b)``. Tune this for desired penetration behavior.
+
+.. _hydroelastic-contact-damping:
+
+**Hydroelastic damping:**
+
+Hydroelastic contacts generate zero damping by default. MuJoCo normally
+selects damping automatically; its opted-in :ref:`mujoco-hydroelastic-patch-response`
+preserves zero damping. SemiImplicit and Featherstone use the shape damping.
+Opt in when constructing the pipeline:
+
+.. code-block:: python
+
+    from newton.geometry import HydroelasticSDF
+
+    pipeline = newton.CollisionPipeline(
+        model,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(generate_damping=True),
+    )
+
+This experimental option applies to all hydroelastic pairs in the pipeline.
+It is a runtime pipeline setting; shape gains can still be authored in USD.
+Rebuild the pipeline to change the option.
+
+When enabled, the pipeline writes damping to :attr:`Contacts.rigid_contact_damping`
+for penetrating hydroelastic contacts. Each shape contributes
+``tau = max(kd, 0) / ke`` when ``ke > 0``, or zero otherwise. The two times add,
+and each contact receives its stiffness times that sum. Separated speculative
+contacts receive zero damping. Ordinary contacts are unaffected.
+
+The default ``ke=2500`` and ``kd=100`` give a pair time of 0.08 s. Tune ``kh``
+for stiffness and ``kd / ke`` for damping. Custom pressure laws and reduced
+contacts use their exported stiffness; this does not establish their solver
+convergence or preserve all damping moments after reduction.
+
+Outside the :ref:`mujoco-hydroelastic-patch-response`, MuJoCo's Euler, RK4,
+implicit, and implicitfast paths cap excessive damping when ``refsafe`` is
+enabled, preserving stiffness when the timestep can resolve it. Contacts that
+are too stiff for the timestep can still soften. See
+:ref:`mujoco-contact-solref-conversion` for details.
+
+SemiImplicit and Featherstone apply the generated damping explicitly. Large
+coefficients can cause excessive rebound unless the timestep is reduced.
+Leaving ``generate_damping=False`` preserves their previous shape-damping
+fallback without changing ``kd``. Solver-specific overrides still apply.
 
 **Custom pressure laws:**
 
@@ -2302,8 +2433,8 @@ same pressure law on the hydroelastic faces; no separate linear stiffness law is
 applied to reduced penetrating contacts. The evaluated pressure is stored once
 per buffered face because the pair separation does not contain either shape's
 individual SDF depth. Speculative contacts do not use this stored pressure;
-their activation stiffness uses the declared ``kh`` values and the deprecated
-``margin_contact_area`` compatibility setting.
+their activation stiffness uses the declared ``kh`` values and a fixed
+activation area of 0.01 m\ :sup:`2`.
 
 See :github:`newton/examples/contacts/example_nut_bolt_hydro.py` for a worked
 example.
@@ -2354,9 +2485,9 @@ Shape material properties control contact resolution. Configure via :class:`~Mod
      - :attr:`~ModelBuilder.ShapeConfig.mu`
      - :attr:`~Model.shape_material_mu`
    * - ``mu_static``
-     - Coefficient of static (break-away) friction; ``None`` keeps a single
-       coefficient (``mu``), and a value below ``mu`` is rejected. Not used by
-       any built-in solver yet.
+     - Coefficient of static (break-away) friction. ``None`` uses ``mu``, and a
+       value below ``mu`` is rejected. Built-in solvers use ``mu`` for per-shape
+       friction. XPBD supports static friction through :ref:`Material pair friction`.
      - None
      - :attr:`~ModelBuilder.ShapeConfig.mu_static`
      - :attr:`~Model.shape_material_mu_static`
@@ -2385,6 +2516,11 @@ Shape material properties control contact resolution. Configure via :class:`~Mod
      - 0.0
      - :attr:`~ModelBuilder.ShapeConfig.restitution`
      - :attr:`~Model.shape_material_restitution`
+   * - ``friction_mode``
+     - Friction components the shape's contacts enable
+     - ``SLIDING``
+     - :attr:`~ModelBuilder.ShapeConfig.friction_mode`
+     - :attr:`~Model.shape_material_friction_mode`
    * - ``mu_torsional``
      - Resistance to spinning at contact
      - 0.005
@@ -2411,6 +2547,32 @@ Shape material properties control contact resolution. Configure via :class:`~Mod
    :class:`~newton.solvers.SolverXPBD` requires ``enable_restitution=True`` on
    the solver constructor before ``restitution`` takes effect.
 
+:class:`~newton.ShapeFrictionMode` selects which friction components a
+contact applies: ``NONE`` (frictionless), ``SLIDING`` (``mu`` only),
+``SLIDING_TORSIONAL`` (adds ``mu_torsional``), ``SLIDING_ROLLING`` (adds
+``mu_rolling``), or ``SLIDING_TORSIONAL_ROLLING`` (adds both).
+A contact enables the components that either of its shapes enables (in
+:class:`~newton.solvers.SolverMuJoCo`, a higher ``mujoco:geom_priority`` or an
+explicit contact pair decides instead) and then combines the coefficients of
+both shapes by the solver's usual rule, so torsional and rolling coefficients
+take effect only in contacts where a shape's mode enables them. A
+``SLIDING_ROLLING`` ball on a ``SLIDING`` ground, for example, gets rolling
+resistance but no torsional friction, whatever the ground's ``mu_torsional``
+(for :class:`~newton.solvers.SolverMuJoCo`, see :ref:`mujoco-friction-modes`).
+A rigid contact is only frictionless
+when both shapes are ``NONE``. Particles have no mode and count as ``NONE``,
+so particle contacts follow the shape's mode, and torsional and rolling
+friction do not act on them because particles do not rotate
+(:class:`~newton.solvers.SolverMuJoCo` flexes keep sliding friction, see
+:ref:`mujoco-flexes`). Solvers and the collision pipeline may read the modes
+only when they are constructed, so changing a mode afterwards is not supported. See :ref:`Contact material support` for the modes each solver
+supports.
+
+Torsional friction matters most for contacts that touch at a single point,
+such as spheres, capsules, and edges, for example on fingertips. Contacts
+with several points or a hydroelastic patch already resist spinning through
+their distributed sliding friction.
+
 Example:
 
 .. testcode:: material-config
@@ -2422,6 +2584,89 @@ Example:
         kd=1000.0,        # Damping
         restitution=0.5,  # Bouncy where supported
     )
+
+.. _Material pair friction:
+
+Material pair friction
+^^^^^^^^^^^^^^^^^^^^^^
+
+.. experimental::
+
+   The material-pair APIs may change without prior notice. This includes
+   :meth:`~ModelBuilder.add_material`, :meth:`~ModelBuilder.set_material_pair`,
+   :attr:`~ModelBuilder.ShapeConfig.material_id`, :attr:`~ModelBuilder.shape_material_id`,
+   the ``material_pairs_per_world`` option of :meth:`~ModelBuilder.finalize`,
+   :attr:`~Model.shape_material_id`, :attr:`~Model.material_names`,
+   :attr:`~Model.material_pair_values`, :meth:`~Model.get_material_pair_index`,
+   and :class:`~newton.geometry.MaterialPairProperties`.
+
+Configure material-pair overrides in Python. USD schema and importer support
+is deferred until the feature has been validated and graduates from
+experimental status.
+
+Assign a material ID to each participating shape and set one or more coefficients
+for the pair before finalizing the model. Omitted coefficients use the solver's
+usual contact behavior. :class:`~newton.solvers.SolverXPBD` uses pair overrides for
+Coulomb, static, torsional, and rolling friction, and for restitution when
+``enable_restitution=True``. A static friction override sets the threshold for
+sticking. Author the static coefficient at or above the Coulomb coefficient
+when setting both. XPBD uses the effective Coulomb coefficient as a lower
+bound on the static threshold, including when runtime updates or shape
+fallback determine the Coulomb coefficient. Beyond the static threshold XPBD
+applies its Coulomb friction limit.
+:class:`~newton.solvers.SolverKamino` uses the Coulomb friction and restitution
+overrides, and consumes torsional and rolling friction in its spatial friction mode.
+
+.. testcode:: material-config
+
+    rubber = builder.add_material("rubber")
+    steel = builder.add_material("steel")
+    builder.set_material_pair(rubber, steel, mu=0.9)
+
+    rubber_cfg = builder.ShapeConfig(material_id=rubber, mu=0.7)
+    steel_cfg = builder.ShapeConfig(material_id=steel, mu=0.4)
+
+Pairs are unordered and can refer to the same material twice. A coefficient
+of zero explicitly sets the pair coefficient. Pair coefficients take precedence
+over individual shape coefficients. Materials are identified by name across
+:meth:`~ModelBuilder.add_builder`, :meth:`~ModelBuilder.add_world`,
+:meth:`~ModelBuilder.replicate`, and :meth:`~ModelBuilder.add_body_variants`.
+Registering an existing name returns its existing ID. This also shares identities
+when each world is constructed from a fresh builder, keeping the pair count
+independent of the number of copies. Material names are global identities, so
+qualify names that could clash across assets.
+Incoming configured pairs replace existing settings for the same
+named pair, with a :class:`~newton.NewtonWarning` when the coefficients differ;
+unmentioned pairs keep their settings. A shape whose material name matches a
+pair configured only by another asset also receives that pair's overrides.
+Configure scene-wide overrides after merging.
+
+Integer IDs are local to their builder or finalized model and may change on merge.
+Use names to configure pairs across builders or to look up a finalized pair:
+
+.. code-block:: python
+
+    builder.set_material_pair("rubber", "steel", mu=0.9)
+
+All worlds share one row of pair coefficients by default. To assign values
+independently across worlds, finalize with ``material_pairs_per_world=True``.
+This allocates five float32 coefficients for each configured pair in each
+world. Look up the pair's column with :meth:`~Model.get_material_pair_index`
+and update :attr:`~Model.material_pair_values` in place. Applications choose
+the sampling distribution and correlations between worlds and coefficients:
+
+.. code-block:: python
+
+    import numpy as np
+
+    model = builder.finalize(material_pairs_per_world=True)
+    column = model.get_material_pair_index("rubber", "steel")
+    rng = np.random.default_rng(123)
+    values = model.material_pair_values.numpy()
+    values["mu"][:, column] = rng.uniform(0.5, 1.0, model.world_count)
+    values["restitution"][:, column] = rng.uniform(0.0, 0.2, model.world_count)
+    model.material_pair_values.assign(values)
+
 
 .. _Contact friction gain and adhesion:
 
@@ -2465,13 +2710,6 @@ The viscous branch evaluates :math:`k_f v_t` directly, so its velocity
 derivative remains well-defined at rest without a separate smoothing
 parameter. The force is continuous at the Coulomb limit, where its derivative
 changes between the viscous and capped branches.
-
-The solver argument and attribute ``friction_smoothing`` are deprecated in
-Newton 1.8 and have no effect on friction. Explicit constructor values and
-attribute reads or assignments emit a deprecation warning. Constructor calls
-and attribute access remain supported, and the attribute retains its last
-assigned value; all values use the corrected force law above. Remove its use
-and configure ``kf`` for the low-speed slope and ``mu`` for the Coulomb limit.
 
 - Larger ``kf`` gives less creep but stiffens the friction force. With these
   explicit solvers, keep :math:`N k_f \, \Delta t / m_\text{eff}` well below 1,
@@ -2530,7 +2768,15 @@ respectively.
 
 Extends ``PhysicsMaterialAPI`` with torsional/rolling friction
 (``newton:torsionalFriction``, ``newton:rollingFriction``) and contact response
-attributes. The contact response attributes map to :class:`~ModelBuilder.ShapeConfig`
+attributes. Authoring a torsional or rolling coefficient raises the
+:attr:`~ModelBuilder.ShapeConfig.friction_mode` of the shapes bound to the
+material to enable that component (``SLIDING_TORSIONAL``, ``SLIDING_ROLLING``,
+or ``SLIDING_TORSIONAL_ROLLING``). Colliders that apply
+``MjcCollisionAPI`` select friction components through ``mjc:condim`` alone.
+A positive PhysX ``physxCollision:minTorsionalPatchRadius`` ``r`` [m] enables
+torsional friction with ``mu_torsional = mu * r``, unless the material authors
+Newton torsional friction; Newton does not model PhysX's depth-scaled
+``physxCollision:torsionalPatchRadius``. The contact response attributes map to :class:`~ModelBuilder.ShapeConfig`
 fields as follows: ``newton:contactStiffness`` → ``ke``,
 ``newton:contactDamping`` → ``kd``, ``newton:contactFrictionGain`` → ``kf``,
 ``newton:contactAdhesion`` → ``ka``. A value of ``-inf`` means "use the engine's
@@ -2588,13 +2834,15 @@ Deterministic Contact Ordering
 ------------------------------
 
 GPU thread scheduling is non-deterministic, so the order in which contacts are
-written to the output buffer can vary between runs.  Pass ``deterministic=True``
-to :class:`~newton.CollisionPipeline` (or :class:`~newton.geometry.NarrowPhase`) to guarantee
-a reproducible contact order:
+written to the output buffer can vary between runs.  Pass
+``deterministic=wp.DeterministicMode.RUN_TO_RUN`` to :class:`~newton.CollisionPipeline`
+(or :class:`~newton.geometry.NarrowPhase`) to guarantee a reproducible order of rigid contacts.
+Soft (particle-shape) contacts are not sorted, so their order can still vary. Omitting
+``deterministic`` inherits ``wp.config.deterministic``, and passing a ``bool`` is deprecated:
 
 .. code-block:: python
 
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
 This enables two mechanisms:
 
@@ -2614,12 +2862,15 @@ The key keeps bit 63 clear, so the two shape indices and the sub-key share 63
 bits.  Models with only primitive and convex shapes use a 3-bit sub-key, which
 leaves room for ``2**30`` shapes.  Models with meshes, heightfields,
 hydroelastic shapes or primitive shapes with an SDF use a 23-bit sub-key and
-fit at most ``2**20`` shapes;
-above that, deterministic mode and contact matching raise ``ValueError`` at
-construction.  A deterministic :class:`~newton.geometry.NarrowPhase` built
-without ``shape_aabb_lower``/``shape_aabb_upper`` doesn't know the shape count,
-so it uses 20-bit shape fields and raises at launch for more than ``2**20``
-shapes.
+fit at most ``2**20`` shapes in one key.  Above that, the key holds only the
+sub-key and the sort adds a second stable radix pass on a ``(shape_a, shape_b)``
+pair key, which gives the same contact order for one more radix sort per
+frame; contact matching then searches pair ranges on the pair key and breaks
+ties by sorted row index, following sub-key order within each pair. A
+deterministic :class:`~newton.geometry.NarrowPhase`
+built without ``shape_aabb_lower``/``shape_aabb_upper`` doesn't know the shape
+count, so it uses 20-bit shape fields and raises at launch for more than
+``2**20`` shapes.
 
 Hydroelastic contacts are covered by the same two mechanisms, using the
 marching-cubes voxel and face index as the fingerprint.  They additionally need
@@ -2643,7 +2894,7 @@ in contact-buffer order when constructed with
 
 .. code-block:: python
 
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
 See :doc:`determinism` for which solvers support deterministic mode and
@@ -2687,7 +2938,7 @@ argument on :class:`~CollisionPipeline` selects one of three modes:
      The way sticky contacts are updated across frames may change without prior
      notice.
 
-Any non-disabled mode implies ``deterministic=True``.
+Any non-disabled mode implies ``deterministic=wp.DeterministicMode.RUN_TO_RUN``.
 
 .. testsetup:: contact-matching
 
@@ -2861,6 +3112,9 @@ captured region so it is replayed each frame:
 
         # Each frame:
         wp.capture_launch(graph)
+
+This loop assumes an even ``sim_substeps``. For odd counts, see
+:ref:`performance-odd-substeps`.
 
 .. _Solver Integration:
 

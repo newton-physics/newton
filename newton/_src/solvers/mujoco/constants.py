@@ -24,11 +24,17 @@ constants.
 Larger ratios make kinematic roots more rigid but slow the convergence of iterative solvers on their weld and
 contact rows."""
 
+MJ_MINIMP = 0.0001
+"""MuJoCo's minimum constraint impedance."""
+
+MJ_MAXIMP = 0.9999
+"""MuJoCo's maximum constraint impedance."""
+
 MJ_MINMU = 1.0e-5
 """MuJoCo's minimum friction coefficient clamp."""
 
-MJ_MINVAL = 2.220446049250313e-16
-"""MuJoCo's minimum positive scalar guard value."""
+FLOAT64_EPS = 2.220446049250313e-16
+"""Double-precision epsilon used by Newton's solver guards."""
 
 SOLREF_MODE_FORCE_SPACE = 0
 """Interpret joint-limit gains as Newton force-space ``joint_limit_ke``/``joint_limit_kd``."""

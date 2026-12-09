@@ -21,7 +21,7 @@ from ...core.math import FLOAT32_EPS
 from ...core.types import vec6f
 from ...linalg.factorize.llt_blocked_rcm import _sync_threads
 from .coupling import PackedCoupling, _count_bits
-from .kernels import BILATERAL_DIAGONAL_FLOOR, _compact_schur_fits
+from .kernels import _compact_schur_fits, bilateral_diagonal_shift
 from .sparse_kernels import _shuffle_lane_32, _sync_warp_32, _unilateral_nzb_offsets
 
 if TYPE_CHECKING:
@@ -461,6 +461,8 @@ def _assemble_diagonal(
     problem_vio: wp.array[wp.int32],
     bilateral_vio: wp.array[wp.int32],
     problem_diag: wp.array[wp.float32],
+    kinematic_cts_offset: wp.array[wp.int32],
+    redundant_shifts: wp.array2d[wp.float32],
     scale: wp.array[wp.float32],
     row_diagonal: wp.array[wp.int32],
     matrix: wp.array[wp.float32],
@@ -472,7 +474,8 @@ def _assemble_diagonal(
     diag = wp.abs(problem_diag[problem_vio[world] + row])
     p = wp.sqrt(1.0 / (diag + FLOAT32_EPS))
     scale[bilateral_vio[world] + row] = p
-    matrix[world * num_blocks * 36 + row_diagonal[row]] = p * diag * p + wp.float32(BILATERAL_DIAGONAL_FLOOR)
+    value = p * diag * p + bilateral_diagonal_shift(world, row, kinematic_cts_offset, redundant_shifts)
+    matrix[world * num_blocks * 36 + row_diagonal[row]] = value
 
 
 @cache
@@ -956,6 +959,8 @@ class JointBlockSolver:
                 problem.data.vio,
                 self._info.vio,
                 state.scratch,
+                state.kinematic_cts_offset,
+                state.redundant_shifts,
                 state.bilateral_preconditioner,
                 self._row_diagonal,
                 self._matrix,

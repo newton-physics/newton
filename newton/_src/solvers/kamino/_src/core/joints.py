@@ -20,7 +20,6 @@ from .types import (
     vec1f,
     vec1i,
     vec5i,
-    vec6f,
     vec6i,
     vec7f,
 )
@@ -66,6 +65,24 @@ Sentinel matching the Newton ``ModelBuilder`` default ``effort_limit``.
 
 Values at or above this threshold are treated as unbounded for implicit-PD
 effort-row allocation (equivalent to ``inf`` for :func:`_has_effort_cts`).
+"""
+
+JOINT_MIN_INERTIA = wp.constant(wp.float32(1.0e-18))
+"""
+Lower bound on the effective inertia of joint dynamic and effort rows [kg or kg·m²].
+
+It only keeps the compliance ``1 / m`` and its square finite in float32. The dual problem
+bounds the compliance further with :data:`JOINT_MIN_RELATIVE_INERTIA`.
+"""
+
+JOINT_MIN_RELATIVE_INERTIA = wp.constant(wp.float32(1.0e-4))
+"""
+Lower bound on the effective inertia ``m`` of joint dynamic and effort rows in the dual
+problem, relative to the inertia ``1 / d`` that the bodies present along the row, where ``d``
+is the diagonal entry of ``J M^-1 J^T``.
+
+Bounding the compliance ``1 / m`` by ``d / JOINT_MIN_RELATIVE_INERTIA`` keeps the body term
+``d`` resolved in float32 Delassus entries ``d + 1 / m``.
 """
 
 
@@ -667,6 +684,9 @@ class JointDoFType(IntEnum):
         None
     """
 
+    D6 = 11
+    """A D6 layout with model-defined linear and angular axis counts."""
+
     ###
     # Operations
     ###
@@ -819,6 +839,9 @@ class JointDoFType(IntEnum):
             return wp.constant(wp.vec3i(0, 1, 2))
         elif self.value == self.FIXED:
             return []  # Empty vector (TODO: wp.constant(vec0i()))
+        elif self.value == self.D6:
+            # D6 Jacobian columns are packed with the authored DoFs first.
+            return wp.constant(vec6i(0, 1, 2, 3, 4, 5))
         else:
             raise ValueError(f"Unknown joint DoF type: {self.value}")
 
@@ -965,6 +988,7 @@ class JointDoFType(IntEnum):
             JointDoFType.CARTESIAN: JointType.D6,
             JointDoFType.CYLINDRICAL: JointType.D6,
             JointDoFType.UNIVERSAL: JointType.D6,
+            JointDoFType.D6: JointType.D6,
         }
         joint_type = _MAP_TO_NEWTON.get(dof_type, None)
         if joint_type is None:
@@ -978,8 +1002,6 @@ class JointDoFType(IntEnum):
         q_count: int,
         qd_count: int,
         dof_dim: wp.vec2i,
-        limit_lower: vec6f,
-        limit_upper: vec6f,
         dof_axes: mat63f,
     ) -> wp.int32:
         """
@@ -990,9 +1012,7 @@ class JointDoFType(IntEnum):
             q_count: The Newton coordinates count for this joint.
             qd_count: The Newton dofs count for this joint.
             dof_dim: The Newton dof dimension (linear/angular dof counts) for this joint.
-            limit_lower: The lower position limits from Newton for this joint (in dof space).
-            limit_upper: The upper position limits from Newton for this joint (in dof space).
-            dof_axes: The Newton joint axes, used to distinguish gimbal handedness.
+            dof_axes: The Newton joint axes, used to select equivalent specialized layouts.
 
         Returns:
             The corresponding joint DoF type, or -1 if the joint type is not
@@ -1014,35 +1034,38 @@ class JointDoFType(IntEnum):
                 return JointDoFType.ROD
             return -1
 
-        # If the type is not directly supported, attempt to infer the DoF type based
-        # on the dimensions of the joint and number of DoFs.
-        if q_count == 0 and qd_count == 0 and dof_dim == wp.vec2i(0, 0):
+        linear_count = dof_dim[0]
+        angular_count = dof_dim[1]
+        if (
+            joint_type != JointType.D6
+            or q_count != qd_count
+            or qd_count != linear_count + angular_count
+            or linear_count < 0
+            or linear_count > 3
+            or angular_count < 0
+            or angular_count > 3
+        ):
+            return -1
+
+        # Keep specialized layouts when they represent the authored axes.
+        if dof_dim == wp.vec2i(0, 0):
             return JointDoFType.FIXED
-        elif q_count == 1 and qd_count == 1 and dof_dim == wp.vec2i(1, 0):
+        elif dof_dim == wp.vec2i(1, 0):
             return JointDoFType.PRISMATIC
-        elif q_count == 1 and qd_count == 1 and dof_dim == wp.vec2i(0, 1):
+        elif dof_dim == wp.vec2i(0, 1):
             return JointDoFType.REVOLUTE
-        elif q_count == 2 and qd_count == 2 and dof_dim == wp.vec2i(0, 2):
+        elif dof_dim == wp.vec2i(0, 2):
             return JointDoFType.UNIVERSAL
-        elif q_count == 2 and qd_count == 2 and dof_dim == wp.vec2i(1, 1):
+        elif dof_dim == wp.vec2i(1, 1) and wp.length_sq(dof_axes[0] - dof_axes[1]) <= 1.0e-12:
             return JointDoFType.CYLINDRICAL
-        elif q_count == 3 and qd_count == 3 and dof_dim == wp.vec2i(3, 0):
-            return JointDoFType.CARTESIAN
-        elif q_count == 3 and qd_count == 3 and dof_dim == wp.vec2i(0, 3):
+        elif dof_dim == wp.vec2i(3, 0):
+            if wp.dot(wp.cross(dof_axes[0], dof_axes[1]), dof_axes[2]) >= 0.0:
+                return JointDoFType.CARTESIAN
+        elif dof_dim == wp.vec2i(0, 3):
             if wp.dot(wp.cross(dof_axes[0], dof_axes[1]), dof_axes[2]) < 0.0:
                 return JointDoFType.GIMBAL_LEFT_HANDED
             return JointDoFType.GIMBAL
-        elif q_count == 4 and qd_count == 3 and dof_dim == wp.vec2i(0, 3):
-            return JointDoFType.SPHERICAL
-        elif q_count == 7 and qd_count == 6:
-            for i in range(qd_count):
-                if limit_lower[i] <= JOINT_QMIN or limit_upper[i] >= JOINT_QMAX:
-                    return JointDoFType.FREE
-            # Unsupported joint type with 7 coordinates and 6 DoFs but unrecognized limits
-            return -1
-
-        # Return invalid DoF type
-        return -1
+        return JointDoFType.D6
 
     @staticmethod
     @wp.func
@@ -1165,7 +1188,7 @@ class JointDoFType(IntEnum):
         Returns:
             Spatial twist component index in ``[0, 5]``.
         """
-        if dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
+        if dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD or dof_type == JointDoFType.D6:
             return axis
         if dof_type == JointDoFType.REVOLUTE:
             return 3
@@ -1241,6 +1264,17 @@ class JointDoFType(IntEnum):
 ###
 # Containers
 ###
+
+
+@wp.struct
+class D6JointAxes:
+    """D6 axis counts and bases in the authored parent anchor frame."""
+
+    linear_count: wp.int32
+    angular_count: wp.int32
+    linear: wp.mat33f
+    angular: wp.mat33f
+    third_axis_sign: wp.float32
 
 
 @dataclass
@@ -1359,6 +1393,9 @@ class JointsModel:
     Orientation of the joint frame on the follower body, expressed in the follower body coordinate frame.
     Shape of ``(num_joints,)``.
     """
+
+    d6_axes: wp.array[D6JointAxes] | None = None
+    """Completed bases for general D6 joints, indexed by joint."""
 
     ###
     # Limits
@@ -1873,21 +1910,28 @@ class JointsData:
     Joint dynamics sharing an axis with an effort-limit implicit-PD constraint are passive and
     use ``m_j := m_j_0``.
 
-    A non-zero minimum mass is enforced to avoid a
-    division-by-zero failure.
+    ``m_j`` is bounded below by :data:`JOINT_MIN_INERTIA` only to keep its reciprocal finite.
+
+    Shape of ``(sum_of_num_dynamic_joint_cts,)``.
+    """
+
+    h_j: wp.array[wp.float32] | None = None
+    """
+    Momentum of each joint dynamic constraint (as flat array), see :attr:`dq_b_j`.
 
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
 
     inv_m_j: wp.array[wp.float32] | None = None
     """
-    Internal effective inverse inertia of each joint (as flat
-    array), used for implicit integration of joint dynamics.
+    Compliance of each joint dynamic constraint (as flat array).
 
-    ``inv_m_j := 1 / m_j``, computed element-wise.
+    ``inv_m_j := 1 / m_j``, computed element-wise and bounded by ``d / JOINT_MIN_RELATIVE_INERTIA``,
+    where ``d`` is the diagonal entry of ``J M^-1 J^T`` of the constraint
+    (see :data:`JOINT_MIN_RELATIVE_INERTIA`).
 
-    Note that all ``inv_m_j>0`` due to a minimum non-zero mass
-    being enforced.
+    Written with :attr:`dq_b_j` when the dual problem is built, since ``d`` depends on the
+    constraint Jacobian, whereas :attr:`m_j` and :attr:`h_j` are written with the joint states.
 
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
@@ -1922,6 +1966,14 @@ class JointsData:
     h_j := a_j * dq_j^{-} + dt * tau_j_tot
     dq_b_j := inv_m_j * h_j
     ```
+    When the dual problem bounds ``inv_m_j`` below ``1 / m_j``, it adds the momentum of the
+    extra inertia at the pre-step constraint velocity ``J_q_j * u^{-}``, so that the bound adds
+    inertia to the constraint but no damping:
+    ```
+    dq_b_j := inv_m_j * (h_j + (1 / inv_m_j - m_j) * J_q_j * u^{-})
+    ```
+    The stored :attr:`h_j` remains the physical momentum.
+
     For DoFs with armature, viscous damping or unbounded implicit PD, this path
     assembles ``tau_j_tot`` as follows according to the actuation type:
 
@@ -1943,15 +1995,32 @@ class JointsData:
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
 
+    m_a: wp.array[wp.float32] | None = None
+    """
+    Effective actuator inertia of each effort-limit implicit-PD row [N·s, N·m·s].
+
+    ``m_a := dt * k_d_j`` for ``VELOCITY`` actuation and ``m_a := dt * k_d_j + dt^2 * k_p_j``
+    otherwise, bounded below by :data:`JOINT_MIN_INERTIA` only to keep its reciprocal finite.
+
+    Shape of ``(sum_of_num_effort_cts,)``.
+    """
+
+    h_a: wp.array[wp.float32] | None = None
+    """
+    Actuator impulse of each effort-limit implicit-PD row [N·s, N·m·s].
+
+    ``h_a := dt * tau_j_tot``, where ``tau_j_tot`` includes ``tau_j``, the feed-forward
+    command when selected, and the position and velocity reference terms for the DoF
+    actuation type.
+
+    Shape of ``(sum_of_num_effort_cts,)``.
+    """
+
     inv_m_a: wp.array[wp.float32] | None = None
     """
-    Inverse effective actuator inertia of each effort-limit implicit-PD row
-    [1/(N·s), 1/(N·m·s)].
+    Compliance of each effort-limit implicit-PD row [1/(N·s), 1/(N·m·s)].
 
-    ``inv_m_a := 1 / m_a`` with ``m_a = dt * k_d_j`` for
-    ``VELOCITY`` actuation and ``m_a = dt * k_d_j + dt^2 * k_p_j``
-    otherwise. A non-zero minimum ``m_a`` is enforced to avoid
-    division by zero.
+    ``inv_m_a := 1 / m_a``, bounded and written with :attr:`dq_b_a` like :attr:`inv_m_j`.
 
     Shape of ``(sum_of_num_effort_cts,)``.
     """
@@ -1960,9 +2029,8 @@ class JointsData:
     """
     Velocity bias of each effort-limit implicit-PD row [m/s, rad/s].
 
-    ``dq_b_a := inv_m_a * dt * tau_j_tot``, where ``tau_j_tot`` includes
-    ``tau_j``, the feed-forward command when selected, and the position and
-    velocity reference terms for the DoF actuation type.
+    ``dq_b_a := inv_m_a * h_a``, or ``dq_b_a := inv_m_a * (h_a + (1 / inv_m_a - m_a) * J_a * u^{-})``
+    when the dual problem bounds ``inv_m_a`` below ``1 / m_a``, as for :attr:`dq_b_j`.
 
     Shape of ``(sum_of_num_effort_cts,)``.
     """
@@ -1997,62 +2065,6 @@ class JointsData:
     """
     Array of reference feed-forward generalized joint forces for implicit PD control.
     Shape of ``(sum_of_num_joint_dofs,)``.
-    """
-
-    ###
-    # Per-Body Wrenches
-    ###
-
-    j_w_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Total wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction follows the convention that
-    joints act on the follower by the base body.
-    This is the sum of :attr:`j_w_a_j`, :attr:`j_w_c_j`,
-    :attr:`j_w_f_j`, and :attr:`j_w_l_j`.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_a_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Actuation wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_c_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Bilateral constraint wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    This includes the dynamic and kinematic constraint reactions only.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_f_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Joint friction wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_l_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Joint-limit wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
     """
 
     ###
@@ -2132,23 +2144,11 @@ class JointsData:
         """
         self.tau_j.zero_()
 
-    def clear_wrenches(self):
-        """
-        Resets all joint wrenches to zero.
-        """
-        if self.j_w_j is not None:
-            self.j_w_j.zero_()
-            self.j_w_c_j.zero_()
-            self.j_w_f_j.zero_()
-            self.j_w_a_j.zero_()
-            self.j_w_l_j.zero_()
-
     def clear_all(self):
         """
         Resets all joint state variables, constraint reactions,
-        actuation forces, and wrenches to zero.
+        and actuation forces to zero.
         """
         self.clear_residuals()
         self.clear_constraint_reactions()
         self.clear_actuation_forces()
-        self.clear_wrenches()

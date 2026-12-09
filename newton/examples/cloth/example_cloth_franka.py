@@ -253,6 +253,13 @@ class Example:
         scale_np *= self.viz_scale
         self.viz_shape_scale = wp.array(scale_np, dtype=wp.vec3, device=self.model.device)
 
+        # Camera framing (F key) reads the local shape bounds, which include the shape scale.
+        self.sim_shape_aabb = (self.model.shape_collision_aabb_lower, self.model.shape_collision_aabb_upper)
+        self.viz_shape_aabb = tuple(
+            wp.array(aabb.numpy() * self.viz_scale, dtype=wp.vec3, device=self.model.device)
+            for aabb in self.sim_shape_aabb
+        )
+
         # Scale particle radii from cm to meters for visualization
         self.sim_particle_radius = self.model.particle_radius
         if self.model.particle_radius is not None:
@@ -476,8 +483,6 @@ class Example:
                 # Just update the forward kinematics to get body positions from joint coordinates
                 self.robot_solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
 
-                self.state_0.particle_f.zero_()
-
                 # restore original settings
                 self.model.particle_count = particle_count
                 self.model.gravity.assign(self.gravity_earth)
@@ -522,6 +527,7 @@ class Example:
         self.model.shape_transform = self.viz_shape_transform
         self.model.shape_scale = self.viz_shape_scale
         self.model.particle_radius = self.viz_particle_radius
+        self.model.shape_collision_aabb_lower, self.model.shape_collision_aabb_upper = self.viz_shape_aabb
         try:
             yield
         finally:
@@ -529,6 +535,7 @@ class Example:
             self.model.shape_transform = self.sim_shape_transform
             self.model.shape_scale = self.sim_shape_scale
             self.model.particle_radius = self.sim_particle_radius
+            self.model.shape_collision_aabb_lower, self.model.shape_collision_aabb_upper = self.sim_shape_aabb
 
     def test_final(self):
         p_lower = wp.vec3(-36.0, -95.0, -5.0)

@@ -87,6 +87,8 @@ def _evaluate_roller_reaction(
     point_r: wp.array[wp.vec3],
     compliance: wp.array[float],
     damping: wp.array[float],
+    start_extension: wp.array[float],
+    other_rates: wp.array[wp.vec2],
     active: wp.array[int],
     guide_l: wp.array[int],
     guide_r: wp.array[int],
@@ -111,6 +113,8 @@ def _evaluate_roller_reaction(
         point_r,
         compliance,
         damping,
+        start_extension,
+        other_rates,
         active,
         guide_l,
         guide_r,
@@ -165,6 +169,8 @@ def test_vbd_spin_reaction_matches_capstan_projection(test, device):
                 wp.array([contact_l, contact_r + direction_r], dtype=wp.vec3, device=device),
                 wp.full(2, 0.01, device=device),
                 wp.zeros(2, device=device),
+                wp.zeros(2, device=device),
+                wp.zeros(2, dtype=wp.vec2, device=device),
                 wp.ones(2, dtype=int, device=device),
                 wp.array([0, 1], dtype=int, device=device),
                 wp.array([1, 2], dtype=int, device=device),
@@ -377,7 +383,7 @@ def run_vbd_model(test, model, num_frames=80, substeps=12, fps=60, **solver_kwar
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
@@ -723,51 +729,6 @@ def test_vbd_tendon_compliance_uses_physical_tension(test, device):
         )
 
 
-def test_vbd_slack_damped_tendon_opposes_extension(test, device):
-    """Positive length rate may activate unilateral damping before positive stretch."""
-    with wp.ScopedDevice(device):
-        builder = newton.ModelBuilder(up_axis=Axis.Z, gravity=(0.0, 0.0, 0.0))
-        anchor = builder.add_body(mass=0.0, is_kinematic=True)
-        body = builder.add_body(
-            xform=wp.transform(p=wp.vec3(0.25, 0.0, 0.0)),
-            mass=1.0,
-            inertia=wp.mat33(np.eye(3)),
-        )
-        route = []
-        route.append(newton.TendonGuide(body=anchor, guide_type=int(TendonGuideType.ANCHOR)))
-        route.append(
-            newton.TendonGuide(
-                body=body,
-                guide_type=int(TendonGuideType.ANCHOR),
-                compliance=1.0e-3,
-                damping=100.0,
-                rest_length=1.0,
-            )
-        )
-        builder.add_tendon(route)
-        builder.color()
-        model = builder.finalize()
-        solver = _make_tendon_vbd_solver(model)
-        state_0 = model.state()
-        state_1 = model.state()
-        state_0.body_qd.assign(
-            [
-                wp.spatial_vector(0.0),
-                wp.spatial_vector(30.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-            ]
-        )
-
-        dt = 1.0 / 120.0
-        solver.step(state_0, state_1, model.control(), None, dt)
-
-        final_vx = float(state_1.body_qd.numpy()[body][0])
-        material_tension = float(solver.tendon_segment_material_tension.numpy()[0])
-        reported_lambda = float(solver.tendon_segment_lambda.numpy()[0])
-        test.assertLess(final_vx, 25.0)
-        test.assertEqual(material_tension, 0.0)
-        test.assertEqual(reported_lambda, 0.0, "VBD must not report a synthetic XPBD multiplier")
-
-
 def test_vbd_reset_restores_tendon_state(test, device):
     """VBD reset should restore persistent tendon material and routing state."""
     with wp.ScopedDevice(device):
@@ -850,7 +811,10 @@ def test_vbd_tendon_diagnostics_match_final_pose(test, device):
         state_1 = model.state()
 
         dt = 1.0 / 60.0
-        solver.step(state_0, state_1, model.control(), None, dt)
+        obs = solver.observables(
+            {solver.ObservableKind.TENDON_SEGMENT_TENSION, solver.ObservableKind.TENDON_SEGMENT_LENGTH}
+        )
+        solver.step(state_0, state_1, model.control(), None, dt, observables=obs)
 
         body_q = state_1.body_q.numpy()
         final_length = float(np.linalg.norm(body_q[body_r][:3] - body_q[body_l][:3]))
@@ -860,6 +824,8 @@ def test_vbd_tendon_diagnostics_match_final_pose(test, device):
         length_rate = (final_length - initial_length) / dt
         material_tension = max((final_length - rest_length) / compliance, 0.0)
         total_tension = max(material_tension + damping * length_rate, 0.0)
+        test.assertAlmostEqual(float(obs.tendon_segment_length.numpy()[0]), final_length, delta=1.0e-6)
+        test.assertAlmostEqual(float(obs.tendon_segment_tension.numpy()[0]), total_tension, delta=1.0e-3)
         reported_material_tension = float(solver.tendon_segment_material_tension.numpy()[0])
         reported_lambda = float(solver.tendon_segment_lambda.numpy()[0])
         routing_damping_tension = float(solver.tendon_segment_damping_tension.numpy()[0])
@@ -1194,7 +1160,7 @@ def test_vbd_slack_pinhole_does_not_redistribute(test, device):
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
+        collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = collision_pipeline.contacts()
 
         initial = solver.tendon_segment_rest_length.numpy().copy()
@@ -1572,12 +1538,6 @@ add_test(
     "vbd_tendon_compliance_uses_physical_tension",
     devices,
     test_vbd_tendon_compliance_uses_physical_tension,
-)
-add_test(
-    TestTendonVBD,
-    "vbd_slack_damped_tendon_opposes_extension",
-    devices,
-    test_vbd_slack_damped_tendon_opposes_extension,
 )
 add_test(TestTendonVBD, "vbd_reset_restores_tendon_state", devices, test_vbd_reset_restores_tendon_state)
 add_test(

@@ -13,6 +13,16 @@ from .base import ClampingBase
 
 
 @wp.func
+def _interp_segment(x: Any, xs: wp.array[float], xs_off: int, n: int) -> int:
+    # Kept apart from the interpolation: Warp's gradients are wrong through a loop of runtime length.
+    segment = int(0)
+    for k in range(1, n - 1):
+        if x > type(x)(xs[xs_off + k]):
+            segment = k
+    return segment
+
+
+@wp.func
 def _interp_1d(
     x: Any,
     xs: wp.array[float],
@@ -32,18 +42,14 @@ def _interp_1d(
         return type(x)(0.0)
     if x <= type(x)(xs[xs_off]):
         return type(x)(ys[ys_off])
-    if x >= type(x)(xs[xs_off + n - 1]):
+    if not x < type(x)(xs[xs_off + n - 1]):  # also a NaN position
         return type(x)(ys[ys_off + n - 1])
-    for k in range(n - 1):
-        x1 = type(x)(xs[xs_off + k + 1])
-        if x1 >= x:
-            x0 = type(x)(xs[xs_off + k])
-            y0 = type(x)(ys[ys_off + k])
-            y1 = type(x)(ys[ys_off + k + 1])
-            if x1 == x0:
-                return y0
-            return y0 + (x - x0) / (x1 - x0) * (y1 - y0)
-    return type(x)(ys[ys_off + n - 1])
+    k = _interp_segment(x, xs, xs_off, n)
+    x0 = type(x)(xs[xs_off + k])
+    x1 = type(x)(xs[xs_off + k + 1])
+    y0 = type(x)(ys[ys_off + k])
+    y1 = type(x)(ys[ys_off + k + 1])
+    return y0 + (x - x0) / (x1 - x0) * (y1 - y0)
 
 
 @wp.func
@@ -87,7 +93,7 @@ class ClampingPositionBased(ClampingBase):
 
     Provides position-dependent effort limits interpolated from a
     lookup table to model actuators whose maximum output effort varies
-    with joint position.
+    with actuator position.
 
     The lookup table can be provided either as a file path
     (``lookup_table_path``) or as direct value lists
@@ -101,7 +107,7 @@ class ClampingPositionBased(ClampingBase):
     - Inputs at or above ``lookup_positions[-1]`` clamp to ``lookup_efforts[-1]``.
     - For rotational actuators, positions do not wrap periodically.
 
-    The lookup table is a shared parameter: all DOFs within one
+    The lookup table is a shared parameter: all actuators within one
     :class:`~newton.actuators.Actuator` group share the same table.
     """
 
@@ -165,7 +171,7 @@ class ClampingPositionBased(ClampingBase):
                 text file with two columns (position, effort).  Lines
                 starting with ``#`` are comments.  The file is read
                 in :meth:`finalize`.
-            lookup_positions: Sorted joint positions [rad or m] for the
+            lookup_positions: Sorted actuator positions [rad or m] for the
                 effort lookup table.  Shape ``(K,)``.
             lookup_efforts: Max output efforts [N·m or N] corresponding
                 to *lookup_positions*.  Shape ``(K,)``.
@@ -222,7 +228,7 @@ class ClampingPositionBased(ClampingBase):
 
         Args:
             device: Warp device to use.
-            num_actuators: Number of actuators (DOFs).
+            num_actuators: Number of actuators.
         """
         if self._lookup_table_path is not None:
             positions, efforts = self._read_lookup_table(self._lookup_table_path)
