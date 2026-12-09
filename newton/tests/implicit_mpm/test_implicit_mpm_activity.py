@@ -720,6 +720,23 @@ def test_cached_streaming_restores_left_sand(test, device):
     test.assertFalse(np.isclose(state.mpm.particle_Jp.numpy()[loaded()], 0.7).any())
     test.assertEqual(int(window().sum()), 4 * len(template))
 
+    with test.subTest("jump farther than the pool"):
+        # every tile of the pool leaves at once and a whole new pool is generated; jumping back restores it
+        model, state, pool = make_pool()
+        move(0.0)
+        state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
+        before = np.sort(state.particle_q.numpy()[window()], axis=0)
+        move(6.0 * tile)
+        test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
+        test.assertEqual(int(window().sum()), 4 * len(template))
+        test.assertFalse(np.isclose(state.mpm.particle_Jp.numpy()[loaded()], 0.7).any())
+        test.assertEqual(pool.cache.cached_particle_counts, (tiles_per_pool * len(template),))
+        np.testing.assert_allclose(state.particle_q.numpy()[loaded()][:, 0].mean(), 6.0 * tile, atol=1.0e-3)
+        move(0.0)
+        np.testing.assert_array_equal(np.isclose(state.mpm.particle_Jp.numpy(), 0.7) & loaded(), window())
+        np.testing.assert_allclose(np.sort(state.particle_q.numpy()[window()], axis=0), before, atol=1.0e-6)
+        test.assertEqual(pool.cache.cached_particle_counts, (tiles_per_pool * len(template),))
+
     with test.subTest("selected properties"):
         # only the stress is kept in the store: sand that left the pool returns with its stress and position,
         # and with the default plastic volume ratio
