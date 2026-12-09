@@ -790,12 +790,9 @@ def _dof_damping(joint_damping: wp.array[float], dof: int) -> float:
 
 
 @wp.func
-def _inverse_scaled(m: wp.mat33) -> wp.mat33:
-    """Inverse of ``m`` computed at unit scale, so that its float32 determinant cannot overflow or underflow."""
-    scale = wp.sqrt(wp.ddot(m, m))
-    if scale == 0.0:
-        return wp.inverse(m)
-    return wp.inverse(m * (1.0 / scale)) * (1.0 / scale)
+def _inverse_double(m: wp.mat33) -> wp.mat33:
+    """Inverse of ``m`` computed in float64, so that its determinant cannot overflow or underflow."""
+    return wp.mat33(wp.inverse(wp.mat33d(m)))
 
 
 @wp.func
@@ -838,8 +835,8 @@ def _implicit_joint_damping(
     M_ll = eye + dt * (A_ll * D_lin)
     M_la = dt * (A_la * D_ang)
     M_al = dt * (wp.transpose(A_la) * D_lin)
-    M_aa_inv = _inverse_scaled(eye + dt * (A_aa * D_ang))
-    y_lin = _inverse_scaled(M_ll - M_la * M_aa_inv * M_al) * (q_lin - M_la * (M_aa_inv * q_ang))
+    M_aa_inv = _inverse_double(eye + dt * (A_aa * D_ang))
+    y_lin = _inverse_double(M_ll - M_la * M_aa_inv * M_al) * (q_lin - M_la * (M_aa_inv * q_ang))
     y_ang = M_aa_inv * (q_ang - M_al * y_lin)
     return -wp.cw_mul(d_lin, y_lin), -wp.cw_mul(d_ang, y_ang)
 
@@ -850,11 +847,18 @@ def count_body_damped_joints(
     joint_enabled: wp.array[bool],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_damping: wp.array[float],
     body_damped_joint_count: wp.array[int],
 ):
-    """Count the enabled joints that passive damping acts through on each body (see :func:`apply_joint_forces`)."""
+    """Count the enabled joints with nonzero passive damping on each body (see :func:`apply_joint_forces`)."""
     tid = wp.tid()
     if not joint_enabled[tid]:
+        return
+    total_damping = float(0.0)
+    for dof in range(joint_qd_start[tid], joint_qd_start[tid + 1]):
+        total_damping += wp.abs(_dof_damping(joint_damping, dof))
+    if total_damping == 0.0:
         return
     type = joint_type[tid]
     if type == JointType.REVOLUTE or type == JointType.PRISMATIC or type == JointType.BALL or type == JointType.D6:

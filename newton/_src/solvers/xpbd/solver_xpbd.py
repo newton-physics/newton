@@ -257,7 +257,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._set_module_options(module_options, module=solve_joint_mimics.module)
 
         self._init_kinematic_state()
-        # number of enabled damped joints on each body, counted each step in case joint_enabled changes
+        # number of enabled damped joints on each body, counted each step in case joint_enabled or joint_damping changes
         self._body_damped_joint_count = (
             wp.zeros(model.body_count, dtype=wp.int32, device=model.device) if model.body_count else None
         )
@@ -672,7 +672,14 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     wp.launch(
                         kernel=count_body_damped_joints,
                         dim=model.joint_count,
-                        inputs=[model.joint_type, model.joint_enabled, model.joint_parent, model.joint_child],
+                        inputs=[
+                            model.joint_type,
+                            model.joint_enabled,
+                            model.joint_parent,
+                            model.joint_child,
+                            model.joint_qd_start,
+                            model.joint_damping,
+                        ],
                         outputs=[self._body_damped_joint_count],
                         device=model.device,
                     )

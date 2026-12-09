@@ -469,6 +469,29 @@ def test_xpbd_extreme_joint_damping_stops_a_tiny_body(test: TestJointDamping, de
     test.assertLess(speed, 1.0e-3)
 
 
+def test_xpbd_extreme_hinge_damping_stops_a_tiny_body(test: TestJointDamping, device):
+    """Damping 1e13 on a hinge of a body with inertia 1e-9 still stops it.
+
+    The solve's matrix is about diag(1e20, 1, 1): squaring its largest entry overflows float32, and normalizing by it
+    underflows the determinant.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-9), lock_inertia=True)
+    joint = builder.add_joint_revolute(parent=-1, child=body, axis=newton.Axis.Z, damping=1.0e13)
+    builder.add_articulation([joint])
+    builder.joint_qd[0] = 1.0
+    model = builder.finalize(device=device)
+    solver = _xpbd(model)
+
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    state_0, _ = _step(model, solver, state_0, state_1, control, 1)
+    speed = float(np.linalg.norm(state_0.body_qd.numpy()[0, 3:6]))
+    test.assertTrue(np.isfinite(speed))
+    test.assertLess(speed, 1.0e-3)
+
+
 def test_xpbd_joint_f_and_damping_on_offset_slider(test: TestJointDamping, device):
     """Push a D6 slider 1 m from its free parent's origin with joint_f against damping.
 
@@ -534,6 +557,35 @@ def test_xpbd_disabled_joint_does_not_change_damping(test: TestJointDamping, dev
         return state_0.body_qd.numpy()[0, 5]
 
     np.testing.assert_allclose(simulate(True), simulate(False), rtol=1.0e-4, atol=1.0e-7)
+
+
+def test_xpbd_undamped_joint_does_not_change_damping(test: TestJointDamping, device):
+    """A joint without damping must not weaken the damping of other joints on the same body."""
+
+    def simulate(with_free_d6):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+        inertia = wp.mat33(np.eye(3))
+        body = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+        joints = [builder.add_joint_revolute(parent=-1, child=body, axis=newton.Axis.Z, damping=1.0e3)]
+        if with_free_d6:
+            # six free DOFs, so the joint itself never pushes on the body
+            other = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            dofs = [
+                newton.ModelBuilder.JointDofConfig(axis=axis, damping=0.0, armature=0.0, friction=0.0)
+                for axis in (newton.Axis.X, newton.Axis.Y, newton.Axis.Z)
+            ]
+            joints.append(builder.add_joint_d6(parent=body, child=other, linear_axes=dofs, angular_axes=dofs))
+        builder.add_articulation(joints)
+        builder.joint_qd[0] = 1.0
+        model = builder.finalize(device=device)
+        solver = _xpbd(model)
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        state_0, _ = _step(model, solver, state_0, state_1, control, 1, dt=0.1)
+        return float(state_0.body_qd.numpy()[0, 5])
+
+    np.testing.assert_allclose(simulate(True), simulate(False), rtol=1.0e-3, atol=1.0e-6)
 
 
 def test_add_joint_ball_sets_passive_damping(test: TestJointDamping, device):
@@ -639,6 +691,12 @@ for device in devices:
     )
     add_function_test(
         TestJointDamping,
+        "test_xpbd_extreme_hinge_damping_stops_a_tiny_body",
+        test_xpbd_extreme_hinge_damping_stops_a_tiny_body,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
         "test_xpbd_joint_f_and_damping_on_offset_slider",
         test_xpbd_joint_f_and_damping_on_offset_slider,
         devices=[device],
@@ -647,6 +705,12 @@ for device in devices:
         TestJointDamping,
         "test_xpbd_disabled_joint_does_not_change_damping",
         test_xpbd_disabled_joint_does_not_change_damping,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_undamped_joint_does_not_change_damping",
+        test_xpbd_undamped_joint_does_not_change_damping,
         devices=[device],
     )
     add_function_test(
