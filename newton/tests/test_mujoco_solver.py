@@ -3256,10 +3256,11 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 state_0, state_1 = state_1, state_0
             return state_0.body_q.numpy()[body].copy(), state_0.body_qd.numpy()[body].copy()
 
+        mocap = {}
         for motion, cone in itertools.product(motions, ("pyramidal", "elliptic")):
             with self.subTest(motion=motion, cone=cone):
                 weld_q, weld_qd = run(motion, "weld", cone)
-                mocap_q, mocap_qd = run(motion, "mocap", cone)
+                mocap_q, mocap_qd = mocap[motion, cone] = run(motion, "mocap", cone)
                 # The body moves with the platform, which a mocap body without velocity cannot make it do.
                 self.assertGreater(np.linalg.norm(weld_qd), 0.4)
                 np.testing.assert_allclose(mocap_qd, weld_qd, atol=2.0e-2)
@@ -3267,7 +3268,7 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
 
         with self.subTest("the root's mass does not matter"):
             massless_q, massless_qd = run("carry", "mocap", "pyramidal", platform_density=0.0)
-            mocap_q, mocap_qd = run("carry", "mocap", "pyramidal")
+            mocap_q, mocap_qd = mocap["carry", "pyramidal"]
             np.testing.assert_allclose(massless_qd, mocap_qd, atol=1.0e-5)
             np.testing.assert_allclose(massless_q, mocap_q, atol=1.0e-5)
 
