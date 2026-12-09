@@ -750,9 +750,10 @@ Replace each removed API as follows:
      - ``solver.observables(kinds={...}, contacts=contacts)``
    * - Force export through ``solver.update_contacts()``
      - Pass contact observables to ``solver.step(..., observables=observables)``
-   * - ``SensorIMU(request_state_attributes=...)`` and
-       ``SensorContact(request_contact_attributes=...)``
-     - Omit the argument and pass ``observables=`` to the sensor's ``update()``
+   * - ``SensorIMU(request_state_attributes=True)`` and
+       ``SensorContact(request_contact_attributes=True)``
+     - Omit the argument and pass ``observables=`` to the sensor's ``update()``.
+       ``True`` raises ``ValueError``; ``False`` is deprecated and has no effect.
 
 MuJoCo and Kamino keep geometry-only ``update_contacts()`` for their native
 contact detection.

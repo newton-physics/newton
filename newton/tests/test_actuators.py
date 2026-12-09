@@ -29,23 +29,23 @@ from newton._src.actuators.utils import load_metadata
 from newton._src.utils.import_usd import parse_usd
 from newton.actuators import (
     Actuator,
+    ActuatorControlBase,
+    ActuatorControlNeuralGRU,
+    ActuatorControlNeuralLSTM,
+    ActuatorControlNeuralMLP,
+    ActuatorControlPD,
+    ActuatorControlPID,
     ActuatorParsed,
     ActuatorSensorEncoder,
     ClampingBase,
     ClampingCurrentDuty,
-    ClampingDCMotor,
+    ClampingEffortSpeed,
     ClampingMaxEffort,
     ClampingPositionBased,
     CommandInterfaceDelay,
-    DriveBase,
-    DriveNeuralGRU,
-    DriveNeuralLSTM,
-    DriveNeuralMLP,
-    DriveOutputSpace,
-    DrivePD,
-    DrivePID,
     JointSpaceResponse,
     MotorDC,
+    OutputSpace,
     PowerSupplyBattery,
     PowerSupplyDCSource,
     TransmissionFixed,
@@ -551,7 +551,7 @@ def _make_implicit_actuator(
     response = kwargs.setdefault("response", JointSpaceResponse(model))
     actuator = Actuator(
         indices=wp.array(_arm_dofs(model), dtype=wp.uint32, device=device),
-        drive=DrivePD(kp=kp, kd=kd),
+        control=ActuatorControlPD(kp=kp, kd=kd),
         clamping=clamping,
         control_target_pos_attr="joint_target_q",
         control_target_vel_attr="joint_target_qd",
@@ -573,12 +573,12 @@ def _refresh_and_step(
 
 
 # ---------------------------------------------------------------------------
-# 1. Drives
+# 1. Controls
 # ---------------------------------------------------------------------------
 
 
-class TestDrivePD(unittest.TestCase):
-    """PD drive: f = constant + act + kp*(target_pos - q) + kd*(target_vel - v)."""
+class TestActuatorControlPD(unittest.TestCase):
+    """PD control: f = constant + act + kp*(target_pos - q) + kd*(target_vel - v)."""
 
     def test_compute(self):
         """Construct drive directly and call compute() with all terms."""
@@ -596,7 +596,7 @@ class TestDrivePD(unittest.TestCase):
             return wp.array(vals, dtype=wp.float32)
 
         indices = wp.array(list(range(n)), dtype=wp.uint32)
-        ctrl = DrivePD(kp=_f(kp_vals), kd=_f(kd_vals), const_effort=_f(const_vals))
+        ctrl = ActuatorControlPD(kp=_f(kp_vals), kd=_f(kd_vals), bias=_f(const_vals))
         forces = wp.zeros(n, dtype=wp.float32)
 
         ctrl.compute(
@@ -620,8 +620,8 @@ class TestDrivePD(unittest.TestCase):
             self.assertAlmostEqual(result[i], expected, places=4, msg=f"DOF {i}")
 
 
-class TestDrivePID(unittest.TestCase):
-    """PID drive: f = const + act + kp*e + ki*integral + kd*de."""
+class TestActuatorControlPID(unittest.TestCase):
+    """PID control: f = const + act + kp*e + ki*integral + kd*de."""
 
     def test_compute(self):
         """Construct drive directly and call compute() over multiple steps."""
@@ -637,12 +637,12 @@ class TestDrivePID(unittest.TestCase):
             return wp.array(vals, dtype=wp.float32, device=device)
 
         indices = wp.array([0], dtype=wp.uint32, device=device)
-        ctrl = DrivePID(
+        ctrl = ActuatorControlPID(
             kp=_f([kp]),
             ki=_f([ki]),
             kd=_f([kd]),
             integral_max=_f([math.inf]),
-            const_effort=_f([const]),
+            bias=_f([const]),
         )
         ctrl.finalize(device, 1)
 
@@ -686,7 +686,9 @@ class TestDrivePID(unittest.TestCase):
         """
         device = wp.get_device()
         gains = [wp.full(1, v, dtype=float, device=device) for v in (2.0, 3.0, 0.0, math.inf)]
-        actuator = Actuator(wp.array([0], dtype=wp.uint32, device=device), drive=DrivePID(*gains), requires_grad=True)
+        actuator = Actuator(
+            wp.array([0], dtype=wp.uint32, device=device), control=ActuatorControlPID(*gains), requires_grad=True
+        )
         sim_state = {
             "joint_q": wp.zeros(1, dtype=float, device=device),
             "joint_qd": wp.zeros(1, dtype=float, device=device),
@@ -701,7 +703,7 @@ class TestDrivePID(unittest.TestCase):
             for t in targets
         ]
         act_states = [actuator.state() for _ in range(4)]
-        self.assertTrue(act_states[0].drive_state.integral.requires_grad)
+        self.assertTrue(act_states[0].control_state.integral.requires_grad)
         with wp.Tape() as tape:
             for k, control in enumerate(controls):
                 actuator.step(sim_state, control, act_states[k], act_states[k + 1], dt=0.1)
@@ -730,8 +732,8 @@ def _delay_state_of(actuator_state):
 
 
 @requires("onnx", "warp_nn")
-class TestDriveNeuralGRU(unittest.TestCase):
-    """DriveNeuralGRU ONNX loading and Warp-NN inference."""
+class TestActuatorControlNeuralGRU(unittest.TestCase):
+    """ActuatorControlNeuralGRU ONNX loading and Warp-NN inference."""
 
     FEATURES = ("position", "position_error", "velocity", "bias_force")
     ALL_FEATURES = (
@@ -848,7 +850,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
             indices=wp.array(indices, dtype=wp.uint32, device=self.device),
             pos_indices=wp.array(pos_indices, dtype=wp.uint32, device=self.device),
             target_pos_indices=wp.array(target_indices, dtype=wp.uint32, device=self.device),
-            drive=DriveNeuralGRU(model_path),
+            control=ActuatorControlNeuralGRU(model_path),
         )
         state = types.SimpleNamespace(
             joint_q=wp.array(position, dtype=wp.float32, device=self.device),
@@ -925,7 +927,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
     def _step(self, case):
         case.control.joint_f.zero_()
         case.actuator.step(case.state, case.control, case.state_a, case.state_b, dt=self.SAMPLE_DT)
-        return case.control.joint_f.numpy()[case.indices], case.state_b.drive_state.hidden.numpy()
+        return case.control.joint_f.numpy()[case.indices], case.state_b.control_state.hidden.numpy()
 
     def _compute_direct(self, case, state, dt=SAMPLE_DT, target_vel_indices=None, feedforward=None):
         forces = wp.zeros(len(case.indices), dtype=wp.float32, device=self.device)
@@ -934,7 +936,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
             target_vel_indices = case.actuator.indices
         elif not isinstance(target_vel_indices, wp.array):
             target_vel_indices = wp.array(target_vel_indices, dtype=wp.uint32, device=self.device)
-        case.actuator.drive.compute(
+        case.actuator.control.compute(
             case.state.joint_q,
             case.state.joint_qd,
             case.control.joint_target_q,
@@ -997,7 +999,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         case = self._make_case(path, 3)
         target_vel_indices = np.array([5, 0, 2], dtype=np.uint32)
 
-        forces = self._compute_direct(case, case.state_a.drive_state, target_vel_indices=target_vel_indices)
+        forces = self._compute_direct(case, case.state_a.control_state, target_vel_indices=target_vel_indices)
 
         expected, _ = self._expected(metadata, case, target_vel_indices=target_vel_indices)
         np.testing.assert_allclose(forces.numpy(), expected, rtol=1e-5, atol=1e-6)
@@ -1041,14 +1043,14 @@ class TestDriveNeuralGRU(unittest.TestCase):
         _, hidden_second = self._step(case)
         self.assertFalse(np.allclose(hidden_first, hidden_second))
 
-        hidden_before = case.state_b.drive_state.hidden.numpy().copy()
+        hidden_before = case.state_b.control_state.hidden.numpy().copy()
         case.state_b.reset(wp.array([False, True, False], dtype=wp.bool, device=self.device))
-        hidden_after = case.state_b.drive_state.hidden.numpy()
+        hidden_after = case.state_b.control_state.hidden.numpy()
         np.testing.assert_array_equal(hidden_after[:, 1, :], 0.0)
         np.testing.assert_array_equal(hidden_after[:, 0, :], hidden_before[:, 0, :])
         np.testing.assert_array_equal(hidden_after[:, 2, :], hidden_before[:, 2, :])
         case.state_b.reset()
-        np.testing.assert_array_equal(case.state_b.drive_state.hidden.numpy(), 0.0)
+        np.testing.assert_array_equal(case.state_b.control_state.hidden.numpy(), 0.0)
 
     def test_sim_state_swap_uses_current_supplied_arrays(self):
         """Read the bias written for the current step, not the previous one."""
@@ -1082,7 +1084,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
             indices=case.actuator.indices,
             pos_indices=case.actuator.pos_indices,
             target_pos_indices=case.actuator.target_pos_indices,
-            drive=DriveNeuralGRU(path),
+            control=ActuatorControlNeuralGRU(path),
             command_interface=CommandInterfaceDelay(
                 delay_steps=wp.full(3, 1, dtype=wp.int32, device=self.device),
                 max_delay=1,
@@ -1118,7 +1120,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         metadata = self._metadata(self.FEATURES[:-1])
         path = self._save_gru("no_bias.onnx", metadata, input_size=3)
         case = self._make_case(path, 2)
-        self.assertEqual(case.actuator.drive.custom_inputs, ())
+        self.assertEqual(case.actuator.control.custom_inputs, ())
 
         effort, _ = self._step(case)
 
@@ -1128,14 +1130,14 @@ class TestDriveNeuralGRU(unittest.TestCase):
         """Reject a reset mask shorter than the actuator count instead of reading past it."""
         case = self._make_case(self._save_gru("short_mask.onnx"), 3)
         with self.assertRaisesRegex(ValueError, "mask has length 1"):
-            case.state_a.drive_state.reset(wp.array([True], dtype=wp.bool, device=self.device))
+            case.state_a.control_state.reset(wp.array([True], dtype=wp.bool, device=self.device))
 
     def test_drive_rejects_a_second_actuator(self):
         """Refuse to finalize one drive instance for a second, differently sized actuator."""
-        drive = DriveNeuralGRU(self._save_gru("shared_drive.onnx"))
-        Actuator(indices=wp.array([3, 1, 5], dtype=wp.uint32, device=self.device), drive=drive)
+        drive = ActuatorControlNeuralGRU(self._save_gru("shared_drive.onnx"))
+        Actuator(indices=wp.array([3, 1, 5], dtype=wp.uint32, device=self.device), control=drive)
         with self.assertRaisesRegex(RuntimeError, "already finalized"):
-            Actuator(indices=wp.array([0, 2], dtype=wp.uint32, device=self.device), drive=drive)
+            Actuator(indices=wp.array([0, 2], dtype=wp.uint32, device=self.device), control=drive)
 
     def test_runtime_dt_and_state_contract(self):
         """Reject a runtime dt that disagrees with sample_dt_s, and a missing drive state."""
@@ -1160,13 +1162,13 @@ class TestDriveNeuralGRU(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "has length 2; expected 6"):
             case.actuator.step(case.state, short, case.state_a, case.state_b, dt=self.SAMPLE_DT)
         with self.assertRaisesRegex(RuntimeError, "no array was supplied"):
-            self._compute_direct(case, case.state_a.drive_state)
+            self._compute_direct(case, case.state_a.control_state)
         with self.assertRaisesRegex(RuntimeError, "compute must run"):
-            case.actuator.drive.update_state(case.state_a.drive_state, case.state_b.drive_state)
+            case.actuator.control.update_state(case.state_a.control_state, case.state_b.control_state)
 
         metadata = self._metadata(self.FEATURES[:-1])
         no_bias_case = self._make_case(self._save_gru("no_state.onnx", metadata, input_size=3), 1)
-        with self.assertRaisesRegex(ValueError, "current drive state"):
+        with self.assertRaisesRegex(ValueError, "current control state"):
             self._compute_direct(no_bias_case, None)
 
     def test_metadata_validation(self):
@@ -1178,12 +1180,12 @@ class TestDriveNeuralGRU(unittest.TestCase):
             metadata["input_columns"] = input_columns
             path = self._save_gru(f"bad_columns_{index}.onnx", metadata)
             with self.assertRaisesRegex(ValueError, "input_columns"):
-                DriveNeuralGRU(path)
+                ActuatorControlNeuralGRU(path)
 
         metadata = self._metadata(self.FEATURES[:-1])
         path = self._save_gru("bad_input_size.onnx", metadata, input_size=4)
         with self.assertRaisesRegex(ValueError, "input size.*input_columns"):
-            DriveNeuralGRU(path)
+            ActuatorControlNeuralGRU(path)
 
         for group, statistic, name, value in (
             ("inputs", "mean", "position", math.nan),
@@ -1195,31 +1197,31 @@ class TestDriveNeuralGRU(unittest.TestCase):
             metadata["normalization"][group][statistic][name] = value
             path = self._save_gru(f"bad_{group}_{statistic}_{name}.onnx", metadata)
             with self.assertRaisesRegex(ValueError, "normalization"):
-                DriveNeuralGRU(path)
+                ActuatorControlNeuralGRU(path)
 
     def test_checkpoint_and_network_validation(self):
         """Reject missing files, non-ONNX paths, and shape-inconsistent weights."""
         with self.assertRaisesRegex(ValueError, "model_path"):
-            DriveNeuralGRU.resolve_arguments({})
+            ActuatorControlNeuralGRU.resolve_arguments({})
         with self.assertRaisesRegex(ValueError, "non-empty"):
-            DriveNeuralGRU.resolve_arguments({"model_path": ""})
+            ActuatorControlNeuralGRU.resolve_arguments({"model_path": ""})
         with self.assertRaisesRegex(ValueError, "does not exist"):
-            DriveNeuralGRU(os.path.join(self._tmp_dir, "missing.onnx"))
+            ActuatorControlNeuralGRU(os.path.join(self._tmp_dir, "missing.onnx"))
 
         wrong_suffix = os.path.join(self._tmp_dir, "network.pt")
         with open(wrong_suffix, "w", encoding="utf-8"):
             pass
         with self.assertRaisesRegex(ValueError, "ONNX"):
-            DriveNeuralGRU(wrong_suffix)
+            ActuatorControlNeuralGRU(wrong_suffix)
 
         path = os.path.join(self._tmp_dir, "no_gru.onnx")
         _build_mlp_onnx(path, np.zeros((1, 4), np.float32), np.zeros(1, np.float32), self._metadata())
         with self.assertRaisesRegex(ValueError, "no GRU"):
-            DriveNeuralGRU(path)
+            ActuatorControlNeuralGRU(path)
         with self.assertRaisesRegex(ValueError, "linear_before_reset"):
-            DriveNeuralGRU(self._save_gru("bad_reset.onnx", linear_before_reset=0))
+            ActuatorControlNeuralGRU(self._save_gru("bad_reset.onnx", linear_before_reset=0))
         with self.assertRaisesRegex(ValueError, "one scalar|output head"):
-            DriveNeuralGRU(self._save_gru("vector_output.onnx", output_size=2))
+            ActuatorControlNeuralGRU(self._save_gru("vector_output.onnx", output_size=2))
 
     def test_rejects_unsupported_onnx_graphs(self):
         """Reject GRU graphs whose structure the drive cannot reconstruct faithfully."""
@@ -1378,7 +1380,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
             with self.subTest(filename=filename):
                 path = self._mutate_gru(source, filename, edit)
                 with self.assertRaisesRegex(ValueError, message):
-                    DriveNeuralGRU(path)
+                    ActuatorControlNeuralGRU(path)
 
     def test_accepts_identity_output_and_rejects_invalid_runtime_state(self):
         """Accept an Identity output tail and reject an unfinalized or mismatched state."""
@@ -1394,24 +1396,24 @@ class TestDriveNeuralGRU(unittest.TestCase):
         self._step(case)
 
         with self.assertRaisesRegex(ValueError, "device"):
-            case.actuator.drive.state(1, object())
+            case.actuator.control.state(1, object())
 
-        self._compute_direct(case, case.state_a.drive_state, feedforward=case.control.bias_force)
-        with self.assertRaisesRegex(ValueError, "next drive state"):
-            case.actuator.drive.update_state(case.state_a.drive_state, DriveNeuralGRU.State())
+        self._compute_direct(case, case.state_a.control_state, feedforward=case.control.bias_force)
+        with self.assertRaisesRegex(ValueError, "next control state"):
+            case.actuator.control.update_state(case.state_a.control_state, ActuatorControlNeuralGRU.State())
 
     def test_state_creation_rejects_unfinalized_and_empty_state(self):
         """Refuse to create state before finalize, and to reset a state with no hidden array."""
-        drive = DriveNeuralGRU(self._save_gru("state_contract.onnx"))
+        drive = ActuatorControlNeuralGRU(self._save_gru("state_contract.onnx"))
         with self.assertRaisesRegex(RuntimeError, "finalized"):
             drive.state(1, self.device)
         with self.assertRaisesRegex(ValueError, "no hidden"):
-            DriveNeuralGRU.State().reset()
+            ActuatorControlNeuralGRU.State().reset()
 
     def test_implicit_path_forwards_declared_custom_inputs(self):
         """Hand a drive's declared inputs to prepare_implicit, as the explicit path does."""
 
-        class _RecordingDrive(DrivePD):
+        class _RecordingDrive(ActuatorControlPD):
             custom_inputs = ("bias_force",)
             seen = None
             finalize_kwargs = None
@@ -1430,7 +1432,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         oracle = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array([0], dtype=wp.uint32, device=device),
-            drive=_RecordingDrive(
+            control=_RecordingDrive(
                 kp=wp.array([100.0], dtype=wp.float32, device=device),
                 kd=wp.array([10.0], dtype=wp.float32, device=device),
             ),
@@ -1455,7 +1457,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
     def test_implicit_drive_without_custom_inputs_keyword_remains_compatible(self):
         """Keep drives using the previous prepare_implicit signature working."""
 
-        class _LegacyDrive(DrivePD):
+        class _LegacyDrive(ActuatorControlPD):
             prepared = False
             finalized = False
 
@@ -1473,7 +1475,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array([0], dtype=wp.uint32, device=device),
-            drive=_LegacyDrive(
+            control=_LegacyDrive(
                 kp=wp.array([100.0], dtype=wp.float32, device=device),
                 kd=wp.array([10.0], dtype=wp.float32, device=device),
             ),
@@ -1493,7 +1495,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         metadata["normalization"]["inputs"]["mean"]["qfrc_bias"] = -2.0
         metadata["normalization"]["inputs"]["std"]["qfrc_bias"] = 5.0
         case = self._make_case(self._save_gru("named_custom.onnx", metadata, input_size=2), 2)
-        self.assertEqual(case.actuator.drive.custom_inputs, ("qfrc_bias",))
+        self.assertEqual(case.actuator.control.custom_inputs, ("qfrc_bias",))
 
         # The array is read under the name the checkpoint chose, not "bias_force".
         case.control.qfrc_bias = case.control.bias_force
@@ -1508,32 +1510,32 @@ class TestDriveNeuralGRU(unittest.TestCase):
         undeclared = self._metadata(("position", "mystery"))
         path = self._save_gru("undeclared.onnx", undeclared, input_size=2)
         with self.assertRaisesRegex(ValueError, "unsupported input_columns: mystery"):
-            DriveNeuralGRU(path)
+            ActuatorControlNeuralGRU(path)
 
         unselected = self._metadata(("position",))
         unselected["custom_inputs"] = ["bias_force"]
         path = self._save_gru("unselected_custom.onnx", unselected, input_size=1)
         with self.assertRaisesRegex(ValueError, "custom_inputs must name columns in input_columns: bias_force"):
-            DriveNeuralGRU(path)
+            ActuatorControlNeuralGRU(path)
 
         clashing = self._metadata(("position", "velocity"))
         clashing["custom_inputs"] = ["velocity"]
         path = self._save_gru("clashing.onnx", clashing, input_size=2)
         with self.assertRaisesRegex(ValueError, "may not reuse built-in feature names"):
-            DriveNeuralGRU(path)
+            ActuatorControlNeuralGRU(path)
 
         too_many = self._metadata(("position",))
         too_many["custom_inputs"] = ["a", "b"]
         path = self._save_gru("too_many.onnx", too_many, input_size=1)
         with self.assertRaisesRegex(ValueError, "at most one custom input"):
-            DriveNeuralGRU(path)
+            ActuatorControlNeuralGRU(path)
 
         for index, declared in enumerate(("bias_force", [1], [""], ["bias force"], ["class"])):
             malformed = self._metadata(("position",))
             malformed["custom_inputs"] = declared
             path = self._save_gru(f"malformed_{index}.onnx", malformed, input_size=1)
             with self.subTest(custom_inputs=declared), self.assertRaisesRegex(ValueError, "must be a list of valid"):
-                DriveNeuralGRU(path)
+                ActuatorControlNeuralGRU(path)
 
     def test_step_replays_under_cuda_graph_capture(self):
         """Capture a GRU step into a CUDA graph and reproduce the eager effort on replay."""
@@ -1638,7 +1640,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
             joint = builder.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z)
             builder.add_articulation([joint])
             builder.add_actuator(
-                DriveNeuralGRU,
+                ActuatorControlNeuralGRU,
                 index=builder.joint_qd_start[joint],
                 model_path=model_path,
             )
@@ -1646,7 +1648,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
 
         model = build_model(self._save_gru("declared_only.onnx"))
         actuator = model.actuators[0]
-        self.assertEqual(actuator.drive.custom_inputs, ("bias_force",))
+        self.assertEqual(actuator.control.custom_inputs, ("bias_force",))
         self.assertEqual(actuator.control_feedforward_attr, "joint_act")
 
         control = model.control()
@@ -1665,7 +1667,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
 
         metadata = self._metadata(("position", "target_velocity"))
         without_bias = build_model(self._save_gru("declared_none.onnx", metadata))
-        self.assertEqual(without_bias.actuators[0].drive.custom_inputs, ())
+        self.assertEqual(without_bias.actuators[0].control.custom_inputs, ())
 
     @requires("pxr.Usd")
     def test_model_builder_constructs_relative_onnx_usd_actuator(self):
@@ -1681,9 +1683,9 @@ class TestDriveNeuralGRU(unittest.TestCase):
         joint_index = builder.joint_label.index("/World/Robot/Joint")
         builder.add_articulation([joint_index], label="/World/Robot")
         model = builder.finalize(device=self.device)
-        self.assertIsInstance(model.actuators[0].drive, DriveNeuralGRU)
+        self.assertIsInstance(model.actuators[0].control, ActuatorControlNeuralGRU)
         self.assertEqual(model.actuators[0].control_feedforward_attr, "joint_act")
-        self.assertEqual(model.actuators[0].drive.custom_inputs, ("bias_force",))
+        self.assertEqual(model.actuators[0].control.custom_inputs, ("bias_force",))
         self.assertTrue(hasattr(model.control(), "bias_force"))
         self.assertFalse(hasattr(model.state(), "bias_force"))
 
@@ -1699,20 +1701,20 @@ class TestDriveNeuralGRU(unittest.TestCase):
         ]
         builder.add_articulation(joints)
         dofs = [builder.joint_qd_start[joint] for joint in joints]
-        builder.add_actuator(DriveNeuralGRU, index=dofs[0], model_path=shared_path)
-        builder.add_actuator(DriveNeuralGRU, index=dofs[1], model_path=shared_path)
-        builder.add_actuator(DriveNeuralGRU, index=dofs[2], model_path=distinct_path)
+        builder.add_actuator(ActuatorControlNeuralGRU, index=dofs[0], model_path=shared_path)
+        builder.add_actuator(ActuatorControlNeuralGRU, index=dofs[1], model_path=shared_path)
+        builder.add_actuator(ActuatorControlNeuralGRU, index=dofs[2], model_path=distinct_path)
 
         model = builder.finalize(device=self.device)
 
         self.assertEqual(len(model.actuators), 2)
-        by_path = {actuator.drive.model_path: actuator for actuator in model.actuators}
+        by_path = {actuator.control.model_path: actuator for actuator in model.actuators}
         self.assertEqual(by_path[shared_path].num_actuators, 2)
         self.assertEqual(by_path[distinct_path].num_actuators, 1)
 
     @requires("pxr.Usd")
     def test_usd_dispatches_onnx_asset_to_gru(self):
-        """Dispatch a USD actuator prim with gru model_type to DriveNeuralGRU."""
+        """Dispatch a USD actuator prim with gru model_type to ActuatorControlNeuralGRU."""
         from pxr import Sdf
 
         model_path = self._save_gru("usd_gru.onnx")
@@ -1732,8 +1734,8 @@ class TestDriveNeuralGRU(unittest.TestCase):
 
         parsed = parse_actuator_prim(prim)
 
-        self.assertEqual(parsed.drive_class, DriveNeuralGRU)
-        self.assertEqual(os.path.realpath(parsed.drive_kwargs["model_path"]), os.path.realpath(model_path))
+        self.assertEqual(parsed.control_class, ActuatorControlNeuralGRU)
+        self.assertEqual(os.path.realpath(parsed.control_kwargs["model_path"]), os.path.realpath(model_path))
 
     def test_gru_implicit_linearized(self):
         """Linearize a stacked GRU for the implicit solve across recurrent steps."""
@@ -1752,15 +1754,15 @@ class TestDriveNeuralGRU(unittest.TestCase):
         control.bias_force = wp.full(1, 0.7, dtype=wp.float32, device=device)
 
         path = self._save_gru("implicit_gru.onnx", metadata=metadata, layer_count=2)
-        drive = DriveNeuralGRU(path)
+        drive = ActuatorControlNeuralGRU(path)
         response = JointSpaceResponse(model)
-        actuator = Actuator(indices=wp.array([0], dtype=wp.uint32, device=device), drive=drive)
+        actuator = Actuator(indices=wp.array([0], dtype=wp.uint32, device=device), control=drive)
 
         self.assertIsNone(drive._lin_params)
         self.assertFalse(drive._net_input.requires_grad)
         actuator.set_effort_mode_implicit(response=response)
         # Reusing the same configuration must preserve the first solver's binding.
-        Actuator(indices=actuator.indices, drive=drive)
+        Actuator(indices=actuator.indices, control=drive)
         response.refresh(state)
         sa, sb = actuator.state(), actuator.state()
         reference = types.SimpleNamespace(
@@ -1777,7 +1779,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
         )
         alpha = _response_at_state(model, state)[0, 0]
         for step in range(2):
-            incoming_hidden = sa.drive_state.hidden.numpy()
+            incoming_hidden = sa.control_state.hidden.numpy()
             expected_tau0, expected_hidden = self._expected(metadata, reference, hidden=incoming_hidden)
             control.joint_f.zero_()
             actuator.step(state, control, sa, sb, dt=h)
@@ -1790,7 +1792,7 @@ class TestDriveNeuralGRU(unittest.TestCase):
                 self.assertAlmostEqual(tau0, float(expected_tau0[0]), delta=1e-5)
                 expected = (tau0 + a * h * pqd0) / (1.0 - alpha * h * (a * h + b))
                 self.assertAlmostEqual(float(control.joint_f.numpy()[0]), expected, delta=abs(expected) * 1e-3 + 1e-6)
-                np.testing.assert_allclose(sb.drive_state.hidden.numpy(), expected_hidden, rtol=1e-5, atol=1e-6)
+                np.testing.assert_allclose(sb.control_state.hidden.numpy(), expected_hidden, rtol=1e-5, atol=1e-6)
 
                 eps = 1e-3
                 for field, raw_slope, packed_slope in (
@@ -1813,8 +1815,8 @@ class TestDriveNeuralGRU(unittest.TestCase):
 
 
 @requires("onnx", "warp_nn")
-class TestDriveNeuralMLP(unittest.TestCase):
-    """DriveNeuralMLP - load via model_path, call compute() directly."""
+class TestActuatorControlNeuralMLP(unittest.TestCase):
+    """ActuatorControlNeuralMLP - load via model_path, call compute() directly."""
 
     def setUp(self):
         self.device = wp.get_device()
@@ -1841,7 +1843,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
         bias = np.array([42.0], dtype=np.float32)
         path = self._save_mlp(weights, bias)
         n = 1
-        ctrl = DriveNeuralMLP(model_path=path)
+        ctrl = ActuatorControlNeuralMLP(model_path=path)
         ctrl.finalize(self.device, n)
         state_a = ctrl.state(n, self.device)
         state_b = ctrl.state(n, self.device)
@@ -1884,7 +1886,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
         bias = np.zeros((1,), dtype=np.float32)
         path = self._save_mlp(weights, bias)
         n = 1
-        ctrl = DriveNeuralMLP(model_path=path)
+        ctrl = ActuatorControlNeuralMLP(model_path=path)
         ctrl.finalize(self.device, n)
         state_a = ctrl.state(n, self.device)
         state_b = ctrl.state(n, self.device)
@@ -1927,7 +1929,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
         path = self._save_mlp(weights, bias, metadata={"effort_scale": 3.0})
 
         n = 1
-        ctrl = DriveNeuralMLP(model_path=path)
+        ctrl = ActuatorControlNeuralMLP(model_path=path)
         self.assertAlmostEqual(ctrl.effort_scale, 3.0)
         ctrl.finalize(self.device, n)
         state_a = ctrl.state(n, self.device)
@@ -1963,7 +1965,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
         onnx_mod.save(model, path)
 
         with self.assertRaisesRegex(ValueError, "Invalid JSON.*metadata.*mlp.onnx"):
-            DriveNeuralMLP(model_path=path)
+            ActuatorControlNeuralMLP(model_path=path)
 
     def test_non_mapping_single_metadata_property_raises(self):
         weights = np.zeros((1, 2), dtype=np.float32)
@@ -1976,7 +1978,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
         onnx_mod.save(model, path)
 
         with self.assertRaisesRegex(ValueError, "mlp.onnx.*expected a JSON object"):
-            DriveNeuralMLP(model_path=path)
+            ActuatorControlNeuralMLP(model_path=path)
 
     def test_invalid_scale_metadata_names_key_and_path(self):
         weights = np.zeros((1, 2), dtype=np.float32)
@@ -1984,11 +1986,11 @@ class TestDriveNeuralMLP(unittest.TestCase):
         path = self._save_mlp(weights, bias, metadata={"effort_scale": None})
 
         with self.assertRaisesRegex(ValueError, "effort_scale.*mlp.onnx"):
-            DriveNeuralMLP(model_path=path)
+            ActuatorControlNeuralMLP(model_path=path)
 
         path = self._save_mlp(weights, bias, filename="zero_scale.onnx", metadata={"effort_scale": 0.0})
         with self.assertRaisesRegex(ValueError, "effort_scale.*zero_scale.onnx"):
-            DriveNeuralMLP(model_path=path)
+            ActuatorControlNeuralMLP(model_path=path)
 
     def test_finalize_fixed_batch_onnx_with_multiple_actuators(self):
         """Preserve inference when fixed export and actuator batch sizes differ."""
@@ -1999,7 +2001,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
                 with self.subTest(batch_dim=batch_dim, num_actuators=n):
                     path = self._save_mlp(weights, bias, filename="fixed_batch_mlp.onnx", batch_dim=batch_dim)
 
-                    ctrl = DriveNeuralMLP(model_path=path)
+                    ctrl = ActuatorControlNeuralMLP(model_path=path)
                     ctrl.finalize(self.device, n)
                     self.assertEqual(ctrl._net_input.shape, (n, 2))
                     self.assertEqual(
@@ -2045,7 +2047,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
         files = (Path(path), Path(self._tmp_dir) / "weights.bin")
         original = [file.read_bytes() for file in files]
 
-        drive = DriveNeuralMLP(model_path=path)
+        drive = ActuatorControlNeuralMLP(model_path=path)
         drive.finalize(self.device, 3)
         inputs = np.array([[1.0, 2.0], [-1.0, 0.5], [0.0, 4.0]], dtype=np.float32)
         drive._net_input.assign(inputs)
@@ -2081,11 +2083,11 @@ class TestDriveNeuralMLP(unittest.TestCase):
         path = self._save_mlp(
             np.array([[w0, w1]], dtype=np.float32), np.array([b], dtype=np.float32), filename="implicit_linear.onnx"
         )
-        drive = DriveNeuralMLP(model_path=path)
+        drive = ActuatorControlNeuralMLP(model_path=path)
         response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array([0], dtype=wp.uint32, device=device),
-            drive=drive,
+            control=drive,
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
         )
@@ -2105,10 +2107,10 @@ class TestDriveNeuralMLP(unittest.TestCase):
         # Same step under graph capture, with no warm-up: the per-step wp.Tape
         # backward and the network's gradient buffers must both be capture-safe.
         if device.is_cuda:
-            fresh = DriveNeuralMLP(model_path=path)
+            fresh = ActuatorControlNeuralMLP(model_path=path)
             captured = Actuator(
                 indices=wp.array([0], dtype=wp.uint32, device=device),
-                drive=fresh,
+                control=fresh,
                 control_target_pos_attr="joint_target_q",
                 control_target_vel_attr="joint_target_qd",
             )
@@ -2134,7 +2136,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
         device = wp.get_device()
         h = 0.01
         w0, w1, bias = 0.0, 400.0, 1.5
-        margin = DriveNeuralMLP.IMPLICIT_JACOBIAN_MARGIN
+        margin = ActuatorControlNeuralMLP.IMPLICIT_JACOBIAN_MARGIN
         q0 = np.array([0.0, 0.0], dtype=np.float32)
         qd0 = np.array([3.0, -2.0], dtype=np.float32)
 
@@ -2153,7 +2155,7 @@ class TestDriveNeuralMLP(unittest.TestCase):
         response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array([0, 1], dtype=wp.uint32, device=device),
-            drive=DriveNeuralMLP(model_path=path),
+            control=ActuatorControlNeuralMLP(model_path=path),
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
         )
@@ -2231,11 +2233,11 @@ class TestDriveNeuralMLP(unittest.TestCase):
 
         path = os.path.join(self._tmp_dir, "implicit_nonlinear.onnx")
         _build_elu_mlp_onnx(path, w1, b1, w2, b2)
-        drive = DriveNeuralMLP(model_path=path)
+        drive = ActuatorControlNeuralMLP(model_path=path)
         response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array([0], dtype=wp.uint32, device=device),
-            drive=drive,
+            control=drive,
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
         )
@@ -2248,8 +2250,8 @@ class TestDriveNeuralMLP(unittest.TestCase):
 
 
 @requires("onnx", "warp_nn")
-class TestDriveNeuralLSTM(unittest.TestCase):
-    """DriveNeuralLSTM - load via model_path, call compute() directly."""
+class TestActuatorControlNeuralLSTM(unittest.TestCase):
+    """ActuatorControlNeuralLSTM - load via model_path, call compute() directly."""
 
     def setUp(self):
         self.device = wp.get_device()
@@ -2276,9 +2278,9 @@ class TestDriveNeuralLSTM(unittest.TestCase):
             onnx_mod.save(model, path)
             for n in (1, 3):
                 with self.subTest(input_names=input_names, num_actuators=n):
-                    ctrl = DriveNeuralLSTM(model_path=path)
+                    ctrl = ActuatorControlNeuralLSTM(model_path=path)
                     ctrl.finalize(self.device, n)
-                    reference = DriveNeuralLSTM(model_path=dynamic_path)
+                    reference = ActuatorControlNeuralLSTM(model_path=dynamic_path)
                     reference.finalize(self.device, n)
                     inputs = {
                         "input": wp.ones((1, n, 2), dtype=wp.float32, device=self.device),
@@ -2304,7 +2306,7 @@ class TestDriveNeuralLSTM(unittest.TestCase):
         onnx_mod.save(model, path)
         original = Path(path).read_bytes()
 
-        ctrl = DriveNeuralLSTM(model_path=path)
+        ctrl = ActuatorControlNeuralLSTM(model_path=path)
         ctrl.finalize(self.device, 3)
         inputs = {
             "input": wp.ones((1, 3, 2), dtype=wp.float32, device=self.device),
@@ -2321,7 +2323,7 @@ class TestDriveNeuralLSTM(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(outputs["output"].numpy())))
         self.assertEqual(Path(path).read_bytes(), original)
 
-    def _run_lstm_compute(self, ctrl: DriveNeuralLSTM) -> None:
+    def _run_lstm_compute(self, ctrl: ActuatorControlNeuralLSTM) -> None:
         n = 1
         ctrl.finalize(self.device, n)
 
@@ -2359,14 +2361,14 @@ class TestDriveNeuralLSTM(unittest.TestCase):
 
     def test_compute(self):
         path = self._save_lstm()
-        ctrl = DriveNeuralLSTM(model_path=path)
+        ctrl = ActuatorControlNeuralLSTM(model_path=path)
         self._run_lstm_compute(ctrl)
 
     def test_metadata_scales(self):
         metadata = {"pos_scale": 2.0, "vel_scale": 0.5, "effort_scale": 10.0}
         path = self._save_lstm(metadata=metadata)
 
-        ctrl = DriveNeuralLSTM(model_path=path)
+        ctrl = ActuatorControlNeuralLSTM(model_path=path)
         self.assertAlmostEqual(ctrl.pos_scale, 2.0)
         self.assertAlmostEqual(ctrl.vel_scale, 0.5)
         self.assertAlmostEqual(ctrl.effort_scale, 10.0)
@@ -2377,7 +2379,7 @@ class TestDriveNeuralLSTM(unittest.TestCase):
         path = self._save_lstm(filename="invalid_lstm.onnx", metadata={"vel_scale": float("inf")})
 
         with self.assertRaisesRegex(ValueError, "vel_scale.*invalid_lstm.onnx"):
-            DriveNeuralLSTM(model_path=path)
+            ActuatorControlNeuralLSTM(model_path=path)
 
     def test_neural_lstm_implicit_linearized(self):
         """The LSTM enters the implicit solve as a per-step linearization.
@@ -2399,11 +2401,11 @@ class TestDriveNeuralLSTM(unittest.TestCase):
         control.joint_target_q.assign(np.array([target], dtype=np.float32))
 
         path = self._save_lstm(filename="implicit_lstm.onnx", metadata={"effort_scale": 10.0})
-        drive = DriveNeuralLSTM(model_path=path)
+        drive = ActuatorControlNeuralLSTM(model_path=path)
         response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array([0], dtype=wp.uint32, device=device),
-            drive=drive,
+            control=drive,
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
         )
@@ -2427,7 +2429,7 @@ class TestDriveNeuralLSTM(unittest.TestCase):
         tau = float(control.joint_f.numpy()[0])
         self.assertTrue(np.isfinite(tau))
         self.assertAlmostEqual(tau, expected, delta=abs(expected) * 1e-3 + 1e-6)
-        self.assertTrue(np.any(sb.drive_state.hidden.numpy() != 0.0))
+        self.assertTrue(np.any(sb.control_state.hidden.numpy() != 0.0))
 
         # Finite differences of the drive's own output pin the sign and the
         # scaling of the slopes. They are compared against the raw slopes, not
@@ -2463,7 +2465,7 @@ class _TorchCheckpointTestMixin:
         catcher = warnings.catch_warnings()
         catcher.__enter__()
         self.addCleanup(catcher.__exit__, None, None, None)
-        warnings.filterwarnings("ignore", "Torch neural-drive checkpoints", NewtonDeprecationWarning)
+        warnings.filterwarnings("ignore", "Torch neural-control checkpoints", NewtonDeprecationWarning)
 
     def tearDown(self):
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
@@ -2485,8 +2487,8 @@ class _TorchCheckpointTestMixin:
 
 
 @requires("torch")
-class TestDriveNeuralMLPTorchFormats(_TorchCheckpointTestMixin, unittest.TestCase):
-    """DriveNeuralMLP loading from pt2 checkpoints."""
+class TestActuatorControlNeuralMLPTorchFormats(_TorchCheckpointTestMixin, unittest.TestCase):
+    """ActuatorControlNeuralMLP loading from pt2 checkpoints."""
 
     def _make_mlp(self, bias: float = 0.0) -> Any:
         net = self.torch.nn.Sequential(self.torch.nn.Linear(2, 1, bias=True)).to(self._torch_dev)
@@ -2504,8 +2506,8 @@ class TestDriveNeuralMLPTorchFormats(_TorchCheckpointTestMixin, unittest.TestCas
         """Load MLP from a pt2 archive with metadata and run compute."""
         path = self._save_pt2(self._make_mlp(bias=7.0), metadata={"effort_scale": 2.0})
         n = 1
-        with self.assertWarnsRegex(NewtonDeprecationWarning, "Torch neural-drive checkpoints") as cm:
-            ctrl = DriveNeuralMLP(model_path=path)
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "Torch neural-control checkpoints") as cm:
+            ctrl = ActuatorControlNeuralMLP(model_path=path)
         self.assertEqual(cm.filename, __file__)
         self.assertAlmostEqual(ctrl.effort_scale, 2.0)
         ctrl.finalize(self.device, n)
@@ -2550,7 +2552,7 @@ class TestDriveNeuralMLPTorchFormats(_TorchCheckpointTestMixin, unittest.TestCas
         self.torch.manual_seed(0)
         net = self.torch.nn.Sequential(self.torch.nn.Linear(2, 1, bias=True)).to(self._torch_dev)
         path = self._save_pt2(net, metadata={"effort_scale": 1.0})
-        ctrl = DriveNeuralMLP(model_path=path)
+        ctrl = ActuatorControlNeuralMLP(model_path=path)
         n = 2
         ctrl.finalize(self.device, n)
         state_a = ctrl.state(n, self.device)
@@ -2592,8 +2594,8 @@ class TestDriveNeuralMLPTorchFormats(_TorchCheckpointTestMixin, unittest.TestCas
 
 
 @requires("torch")
-class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCase):
-    """DriveNeuralLSTM loading from pt2 checkpoints."""
+class TestActuatorControlNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCase):
+    """ActuatorControlNeuralLSTM loading from pt2 checkpoints."""
 
     def _make_lstm(self, hidden: int = 8, layers: int = 1, bidirectional: bool = False) -> Any:
         return _LSTMNet(hidden=hidden, layers=layers, bidirectional=bidirectional).to(self._torch_dev)
@@ -2608,7 +2610,7 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         dynamic_shapes = ({0: batch}, ({1: batch}, {1: batch}))
         return self._export_pt2(net, (x, (h, c)), dynamic_shapes, filename, metadata=metadata)
 
-    def _run_lstm_compute(self, ctrl: DriveNeuralLSTM) -> None:
+    def _run_lstm_compute(self, ctrl: ActuatorControlNeuralLSTM) -> None:
         n = 1
         ctrl.finalize(self.device, n)
 
@@ -2650,8 +2652,8 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         net = self._make_lstm(hidden=8, layers=2)
         net.lstm.weight_ih_l0.requires_grad_(False)
         path = self._save_pt2(net, metadata=metadata)
-        with self.assertWarnsRegex(NewtonDeprecationWarning, "Torch neural-drive checkpoints") as cm:
-            ctrl = DriveNeuralLSTM(model_path=path)
+        with self.assertWarnsRegex(NewtonDeprecationWarning, "Torch neural-control checkpoints") as cm:
+            ctrl = ActuatorControlNeuralLSTM(model_path=path)
         self.assertEqual(cm.filename, __file__)
         self.assertAlmostEqual(ctrl.effort_scale, 5.0)
         self.assertEqual(ctrl._num_layers, 2)
@@ -2703,13 +2705,13 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         """A pt2 checkpoint lacking num_layers/hidden_size fails with clear guidance."""
         path = self._save_pt2(self._make_lstm(hidden=8, layers=2), metadata={"effort_scale": 5.0})
         with self.assertRaisesRegex(ValueError, "num_layers.*hidden_size"):
-            DriveNeuralLSTM(model_path=path)
+            ActuatorControlNeuralLSTM(model_path=path)
 
     def test_pt2_metadata_config_coerced_to_int(self):
         """JSON floats for num_layers/hidden_size are coerced to int."""
         metadata = {"num_layers": 2.0, "hidden_size": 8.0}
         path = self._save_pt2(self._make_lstm(hidden=8, layers=2), metadata=metadata)
-        ctrl = DriveNeuralLSTM(model_path=path)
+        ctrl = ActuatorControlNeuralLSTM(model_path=path)
         self.assertIsInstance(ctrl._num_layers, int)
         self.assertIsInstance(ctrl._hidden_size, int)
         self.assertEqual(ctrl._num_layers, 2)
@@ -2726,10 +2728,10 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         path = self._save_pt2(self._make_lstm(hidden=4, layers=1), metadata=metadata)
 
         model = _build_pendulum(self.device)
-        drive = DriveNeuralLSTM(model_path=path)
+        drive = ActuatorControlNeuralLSTM(model_path=path)
         actuator = Actuator(
             indices=wp.array([0], dtype=wp.uint32, device=self.device),
-            drive=drive,
+            control=drive,
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
         )
@@ -2749,7 +2751,7 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         """
         net = self._make_lstm(hidden=4, layers=1)
         path = self._save_pt2(net, metadata={"effort_scale": 1.0, "num_layers": 1, "hidden_size": 4})
-        ctrl = DriveNeuralLSTM(model_path=path)
+        ctrl = ActuatorControlNeuralLSTM(model_path=path)
         n = 2
         ctrl.finalize(self.device, n)
         state_a = ctrl.state(n, self.device)
@@ -2802,7 +2804,7 @@ class TestDriveNeuralLSTMTorchFormats(_TorchCheckpointTestMixin, unittest.TestCa
         """
         net = self._make_lstm(hidden=4, layers=1)
         path = self._save_pt2(net, metadata={"effort_scale": 1.0, "num_layers": 1, "hidden_size": 4})
-        ctrl = DriveNeuralLSTM(model_path=path)
+        ctrl = ActuatorControlNeuralLSTM(model_path=path)
         n = 3
         ctrl.finalize(self.device, n)
         state_a = ctrl.state(n, self.device)
@@ -2866,10 +2868,10 @@ class TestMotorDC(unittest.TestCase):
                     joint = builder.add_joint_revolute(-1, link)
                     clamps = [(ClampingCurrentDuty, {"max_duty": 0.5})] if with_clamp else []
                     slot = builder.add_actuator(
-                        DrivePD,
+                        ActuatorControlPD,
                         index=builder.joint_qd_start[joint],
                         kp=1.0,
-                        output_space=DriveOutputSpace.DUTY,
+                        output_space=OutputSpace.DUTY,
                         clamping=clamps,
                         motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "use_power_supply": True}),
                     )
@@ -2893,7 +2895,9 @@ class TestMotorDC(unittest.TestCase):
                         np.testing.assert_allclose(control.raw_effort.numpy(), [3.0 * expected_duty])
                         np.testing.assert_allclose(control.actuator_supply_current.numpy(), [6.0 * expected_duty**2])
                         tape.backward(grads={control.joint_f: wp.ones_like(control.joint_f)})
-                        np.testing.assert_allclose(actuator.drive.kp.grad.numpy(), [0.75 if requested == 0.25 else 0.0])
+                        np.testing.assert_allclose(
+                            actuator.control.kp.grad.numpy(), [0.75 if requested == 0.25 else 0.0]
+                        )
                         tape.zero()
 
     def test_dc_source_feedback_gradient_over_three_steps(self):
@@ -2916,10 +2920,10 @@ class TestMotorDC(unittest.TestCase):
                 joint = builder.add_joint_revolute(-1, builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
                 builder.add_articulation([joint])
                 slot = builder.add_actuator(
-                    DrivePD,
+                    ActuatorControlPD,
                     index=0,
                     kp=1.0,
-                    output_space=DriveOutputSpace.DUTY,
+                    output_space=OutputSpace.DUTY,
                     motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "use_power_supply": True}),
                 )
                 builder.add_power_supply(PowerSupplyDCSource, [slot], nominal_voltage=10.0, resistance=1.0)
@@ -2935,7 +2939,7 @@ class TestMotorDC(unittest.TestCase):
                         supply.step(controls[k], next_control=controls[k + 1])
                 tape.backward(grads={controls[2].joint_f: wp.ones_like(controls[2].joint_f)})
                 np.testing.assert_allclose(controls[2].joint_f.numpy(), [4.0], rtol=1e-6)
-                np.testing.assert_allclose(actuator.drive.kp.grad.numpy(), [2.4], rtol=1e-6)
+                np.testing.assert_allclose(actuator.control.kp.grad.numpy(), [2.4], rtol=1e-6)
                 np.testing.assert_allclose(model.power_supplies[0].resistance.grad.numpy(), [-0.8], rtol=1e-6)
 
     def test_dc_source_resistance_gradient_with_fixed_nominal_voltage(self):
@@ -3087,7 +3091,7 @@ class TestMotorDC(unittest.TestCase):
         knee, ankle = template.joint_qd_start[joints[0]], template.joint_qd_start[joints[2]]
         servo = {
             "kp": kp,
-            "output_space": DriveOutputSpace.DUTY,
+            "output_space": OutputSpace.DUTY,
             "clamping": [(ClampingCurrentDuty, {"max_duty": max_duty})],
             "motor": (
                 MotorDC,
@@ -3095,12 +3099,12 @@ class TestMotorDC(unittest.TestCase):
             ),
         }
         knee_servo = template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=knee,
             sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
             **servo,
         )
-        ankle_servos = [template.add_actuator(DrivePD, index=ankle, **servo) for _ in range(2)]
+        ankle_servos = [template.add_actuator(ActuatorControlPD, index=ankle, **servo) for _ in range(2)]
         for servos, nominal in zip(([knee_servo, ankle_servos[0]], [ankle_servos[1]]), nominal_voltage, strict=True):
             template.add_power_supply(
                 PowerSupplyDCSource, servos, nominal_voltage=nominal, resistance=source_resistance
@@ -3250,7 +3254,12 @@ class TestPowerSupply(unittest.TestCase):
                     {**cells, **charging, "initial_state_of_charge": 0.5},
                     {**cells, **sagging, "initial_state_of_charge": 0.05},
                     {**cells, "resistance": 0.1, "max_voltage": 4.2, "initial_state_of_charge": 0.5},
-                    {"ocv_voltage": (3.0, 4.2), "series_cells": 6, "capacity": 1e-3, "initial_state_of_charge": 0.001},
+                    {
+                        "ocv_voltage": (3.0, 4.2),
+                        "series_cells": 6,
+                        "capacity": 1e-3,
+                        "initial_state_of_charge": 0.001,
+                    },
                     world_count=5,
                 )
                 states = [packs.state(), packs.state()]
@@ -3292,7 +3301,12 @@ class TestPowerSupply(unittest.TestCase):
 
                 # Loads that read 12 V and draw I = 6 V - 5 from a 12 V pack with R = 0.2: an explicit
                 # step would settle below 0 V and trip the cutoff; the solve gives the equilibrium.
-                stiff = {"ocv_voltage": (12.0, 12.0), "capacity_ah": 10.0, "resistance": 0.2, "min_voltage": 3.0}
+                stiff = {
+                    "ocv_voltage": (12.0, 12.0),
+                    "capacity_ah": 10.0,
+                    "resistance": 0.2,
+                    "min_voltage": 3.0,
+                }
                 stiff = _supplies(PowerSupplyBattery, stiff)
                 states = [stiff.state(), stiff.state()]
                 voltage = wp.full(1, 12.0, dtype=float)
@@ -3315,7 +3329,7 @@ class TestPowerSupply(unittest.TestCase):
             builder.add_articulation([joint])
             index = builder.joint_qd_start[joint]
             servos.append(
-                builder.add_actuator(DrivePD, index=index, kp=1.0, output_space=DriveOutputSpace.DUTY, motor=motor)
+                builder.add_actuator(ActuatorControlPD, index=index, kp=1.0, output_space=OutputSpace.DUTY, motor=motor)
             )
         pairs = {"polarization_resistance": (0.01, 0.005), "polarization_capacitance": (1000.0, 20000.0)}
         cells = {"ocv_voltage": _CELL_OCV, "series_cells": 6, "capacity_ah": 0.01, "resistance": 0.02}
@@ -3449,29 +3463,33 @@ class TestAddActuatorChecks(unittest.TestCase):
         builder.add_world(template)
         builder.begin_world()
         builder.add_builder(template)
-        builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 1}))
+        builder.add_actuator(ActuatorControlPD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 1}))
 
         with self.assertRaisesRegex(ValueError, "DOF index 0 belongs to world 0"):
-            builder.add_actuator(DrivePD, index=0, kp=1.0)
+            builder.add_actuator(ActuatorControlPD, index=0, kp=1.0)
         with self.assertRaisesRegex(ValueError, "joint index 0 belongs to world 0"):
-            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 0}))
+            builder.add_actuator(
+                ActuatorControlPD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 0})
+            )
         slider = builder.add_joint_prismatic(parent=-1, child=builder.add_link(), axis=newton.Axis.Z)
         with self.assertRaisesRegex(ValueError, "must have the type of the actuated joint"):
-            builder.add_actuator(DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": slider}))
+            builder.add_actuator(
+                ActuatorControlPD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": slider})
+            )
         with self.assertRaisesRegex(ValueError, "add a transmission"):
-            builder.add_actuator(DrivePD, index=[1, builder.joint_qd_start[slider]], kp=1.0)
+            builder.add_actuator(ActuatorControlPD, index=[1, builder.joint_qd_start[slider]], kp=1.0)
         with self.assertRaisesRegex(ValueError, "position index 0 belongs to world 0"):
-            builder.add_actuator(DrivePD, index=1, pos_index=0, kp=1.0)
+            builder.add_actuator(ActuatorControlPD, index=1, pos_index=0, kp=1.0)
         with self.assertRaisesRegex(ValueError, "TransmissionFixed got unknown parameter"):
-            builder.add_actuator(DrivePD, index=1, kp=1.0, transmission=(TransmissionFixed, {"ratio": 2.0}))
+            builder.add_actuator(ActuatorControlPD, index=1, kp=1.0, transmission=(TransmissionFixed, {"ratio": 2.0}))
         with self.assertRaisesRegex(ValueError, "ActuatorSensorEncoder got unknown parameter"):
             builder.add_actuator(
-                DrivePD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 1, "offset": 0.1})
+                ActuatorControlPD, index=1, kp=1.0, sensor=(ActuatorSensorEncoder, {"output_joint": 1, "offset": 0.1})
             )
 
         out_of_range = newton.ModelBuilder()
         out_of_range.add_joint_revolute(parent=-1, child=out_of_range.add_link(), axis=newton.Axis.Z)
-        out_of_range.add_actuator(DrivePD, index=5, kp=1.0)
+        out_of_range.add_actuator(ActuatorControlPD, index=5, kp=1.0)
         with self.assertRaisesRegex(ValueError, "index 5 is out of range"):
             out_of_range.finalize()
 
@@ -3495,7 +3513,7 @@ class TestSensors(unittest.TestCase):
         )
         template.add_articulation([j_base, j_motor, j_backlash])
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=template.joint_qd_start[j_motor],
             pos_index=template.joint_q_start[j_motor],
             kp=kp,
@@ -3553,7 +3571,7 @@ class TestSensors(unittest.TestCase):
         j_other = template.add_joint_revolute(parent=motor, child=other, axis=newton.Axis.Z)
         template.add_articulation([j_motor, j_backlash, j_other])
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=[template.joint_qd_start[j_motor], template.joint_qd_start[j_other]],
             kp=kp,
             kd=kd,
@@ -3581,7 +3599,7 @@ class TestSensors(unittest.TestCase):
         np.testing.assert_allclose(tau[0], 2.8, rtol=1e-5)
         np.testing.assert_allclose(control.joint_f.numpy(), expected.ravel(), rtol=1e-5, atol=1e-6)
 
-        # A ClampingDCMotor reads the simulated velocity, not the measured one: with gear 2, the motor joint
+        # A ClampingEffortSpeed reads the simulated velocity, not the measured one: with gear 2, the motor joint
         # at 1 rad/s and the backlash joint at 3 rad/s, the clamp sees 2 rad/s, not 8, and allows
         # 10 · (1 - 2 / 10) = 8 N·m, i.e. 16 N·m at the motor joint (4 N·m with the measured velocity).
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -3592,10 +3610,12 @@ class TestSensors(unittest.TestCase):
         )
         builder.add_articulation([j_motor, j_backlash])
         builder.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=builder.joint_qd_start[j_motor],
             kp=100.0,
-            clamping=[(ClampingDCMotor, {"saturation_effort": 10.0, "velocity_limit": 10.0, "max_motor_effort": 10.0})],
+            clamping=[
+                (ClampingEffortSpeed, {"saturation_effort": 10.0, "velocity_limit": 10.0, "max_motor_effort": 10.0})
+            ],
             sensor=(ActuatorSensorEncoder, {"output_joint": "backlash"}),
             transmission=(TransmissionFixed, {"gear": 2.0}),
         )
@@ -3619,7 +3639,7 @@ class TestTransmission(unittest.TestCase):
         """
         actuator = Actuator(
             indices=wp.array([[0], [2]], dtype=wp.uint32),
-            drive=DrivePD(kp=wp.full(1, 2.0, dtype=float), kd=wp.zeros(1, dtype=float)),
+            control=ActuatorControlPD(kp=wp.full(1, 2.0, dtype=float), kd=wp.zeros(1, dtype=float)),
             clamping=[ClampingMaxEffort(max_effort=wp.full(1, 1.0, dtype=float))],
             transmission=TransmissionFixed(
                 gear=wp.array([[3.0], [-0.5]], dtype=float), efficiency=wp.array([[0.5], [0.8]], dtype=float)
@@ -3662,7 +3682,7 @@ class TestTransmission(unittest.TestCase):
         coords = [builder.joint_q_start[j] for j in joints[1:]]
         for row in ([0.5, 0.5], [-0.5, 0.5]):
             builder.add_actuator(
-                DrivePD,
+                ActuatorControlPD,
                 index=dofs,
                 pos_index=coords,
                 kp=4.0,
@@ -3685,14 +3705,14 @@ class TestTransmission(unittest.TestCase):
             joints.append(template.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z))
         template.add_articulation(joints)
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=[1, 2],
             kp=2.0,
             transmission=(TransmissionFixed, {"gear": [0.5, -1.0], "efficiency": 0.5}),
         )
-        template.add_actuator(DrivePD, index=0, kp=1.0)
+        template.add_actuator(ActuatorControlPD, index=0, kp=1.0)
         with self.assertRaisesRegex(ValueError, "efficiency must be in"):
-            template.add_actuator(DrivePD, index=0, transmission=(TransmissionFixed, {"efficiency": 1.5}))
+            template.add_actuator(ActuatorControlPD, index=0, transmission=(TransmissionFixed, {"efficiency": 1.5}))
 
         builder = newton.ModelBuilder()
         builder.replicate(template, 2)
@@ -3779,12 +3799,12 @@ class TestClampingCurrentDuty(unittest.TestCase):
                     clamp = ClampingCurrentDuty(
                         max_current=array([1.0] * 5),
                         voltage_source=mode,
-                        nominal_voltage=array([10.0, 5.0, 20.0, 10.0, 10.0]) if mode is source.NOMINAL else None,
+                        voltage_estimate=array([10.0, 5.0, 20.0, 10.0, 10.0]) if mode is source.NOMINAL else None,
                     )
-                    drive = DrivePD(output_space=DriveOutputSpace.DUTY, kp=array([0.6] * 5), kd=array([0.0] * 5))
+                    drive = ActuatorControlPD(output_space=OutputSpace.DUTY, kp=array([0.6] * 5), kd=array([0.0] * 5))
                     actuator = Actuator(
                         indices=indices,
-                        drive=drive,
+                        control=drive,
                         clamping=[clamp],
                         motor=motor,
                         actuator_indices=indices,
@@ -3824,13 +3844,13 @@ class TestClampingCurrentDuty(unittest.TestCase):
         """Require the selected voltage source without silently using another source."""
         source = ClampingCurrentDuty.VoltageSource
         for invalid in (None, 0.0, -1.0, float("nan"), float("inf")):
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "nominal_voltage"):
-                ClampingCurrentDuty.resolve_arguments({"voltage_source": source.NOMINAL, "nominal_voltage": invalid})
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "voltage_estimate"):
+                ClampingCurrentDuty.resolve_arguments({"voltage_source": source.NOMINAL, "voltage_estimate": invalid})
         for invalid in (0.0, -1.0, float("nan"), float("inf")):
-            with self.subTest(min_voltage=invalid), self.assertRaisesRegex(ValueError, "min_voltage"):
-                ClampingCurrentDuty.resolve_arguments({"min_voltage": invalid})
-        with self.assertRaisesRegex(ValueError, "nominal_voltage"):
-            ClampingCurrentDuty.resolve_arguments({"voltage_source": source.INPUT, "nominal_voltage": 12.0})
+            with self.subTest(min_voltage_estimate=invalid), self.assertRaisesRegex(ValueError, "min_voltage_estimate"):
+                ClampingCurrentDuty.resolve_arguments({"min_voltage_estimate": invalid})
+        with self.assertRaisesRegex(ValueError, "voltage_estimate"):
+            ClampingCurrentDuty.resolve_arguments({"voltage_source": source.INPUT, "voltage_estimate": 12.0})
         with self.assertRaises(ValueError):
             ClampingCurrentDuty.resolve_arguments({"voltage_source": "unknown"})
 
@@ -3841,7 +3861,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
         indices = wp.array([0], dtype=wp.uint32)
         positions = array([0.0])
         command, result = array([0.8]), array([0.0])
-        nominal = ClampingCurrentDuty(**params, voltage_source=source.NOMINAL, nominal_voltage=array([10.0]))
+        nominal = ClampingCurrentDuty(**params, voltage_source=source.NOMINAL, voltage_estimate=array([10.0]))
         nominal.modify_forces(command, result, positions, positions, indices, indices)
         np.testing.assert_allclose(result.numpy(), [0.2])
         # Even a different supplied voltage must not override NOMINAL mode.
@@ -3856,7 +3876,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
         np.testing.assert_allclose(result.numpy(), [0.8])
         # Use back EMF to make the current window change duty even at low voltage.
         # At and below the threshold, only the fixed duty bound should apply.
-        threshold = ClampingCurrentDuty(**params, min_voltage=array([0.5]))
+        threshold = ClampingCurrentDuty(**params, min_voltage_estimate=array([0.5]))
         command.assign([-2.0])
         velocity = array([6.0])
         for voltage, expected in ((0.0, -1.0), (0.25, -1.0), (0.5, -1.0), (0.75, 1.0)):
@@ -3866,12 +3886,12 @@ class TestClampingCurrentDuty(unittest.TestCase):
                 )
                 np.testing.assert_allclose(result.numpy(), [expected])
         nominal_threshold = ClampingCurrentDuty(
-            **params, voltage_source=source.NOMINAL, nominal_voltage=array([0.25]), min_voltage=array([0.5])
+            **params, voltage_source=source.NOMINAL, voltage_estimate=array([0.25]), min_voltage_estimate=array([0.5])
         )
         nominal_threshold.modify_forces(command, result, positions, velocity, indices, indices)
         np.testing.assert_allclose(result.numpy(), [-1.0])
         with self.assertRaisesRegex(ValueError, "shape"):
-            ClampingCurrentDuty(**params, min_voltage=array([0.5, 0.5]))
+            ClampingCurrentDuty(**params, min_voltage_estimate=array([0.5, 0.5]))
         with self.assertRaisesRegex(ValueError, "shape"):
             live.modify_forces(
                 command, result, positions, positions, indices, indices, supply_voltage=array([5.0, 5.0])
@@ -3879,7 +3899,7 @@ class TestClampingCurrentDuty(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NOMINAL"):
             ClampingCurrentDuty(**params, voltage_source=source.NOMINAL)
         with self.assertRaisesRegex(ValueError, "NOMINAL"):
-            ClampingCurrentDuty(**params, nominal_voltage=array([10.0]))
+            ClampingCurrentDuty(**params, voltage_estimate=array([10.0]))
 
     def test_firmware_estimates(self):
         """Use firmware estimates that differ from the motor when computing limits and physical motor effort."""
@@ -3899,22 +3919,22 @@ class TestClampingCurrentDuty(unittest.TestCase):
                     "kt_estimate": 1.0,
                     "resistance_estimate": 4.0,
                     "voltage_source": ClampingCurrentDuty.VoltageSource.NOMINAL,
-                    "nominal_voltage": 12.0,
-                    "min_voltage": 0.5,
+                    "voltage_estimate": 12.0,
+                    "min_voltage_estimate": 0.5,
                 },
             )
         ]
-        with self.assertRaisesRegex(ValueError, "DUTY drive requires a motor"):
+        with self.assertRaisesRegex(ValueError, "DUTY control requires a motor"):
             builder.add_actuator(
-                DrivePD,
-                output_space=DriveOutputSpace.DUTY,
+                ActuatorControlPD,
+                output_space=OutputSpace.DUTY,
                 index=builder.joint_qd_start[joint],
                 kp=1.0,
                 clamping=clamping,
             )
         builder.add_actuator(
-            DrivePD,
-            output_space=DriveOutputSpace.DUTY,
+            ActuatorControlPD,
+            output_space=OutputSpace.DUTY,
             index=builder.joint_qd_start[joint],
             kp=1.0,
             clamping=clamping,
@@ -3927,8 +3947,8 @@ class TestClampingCurrentDuty(unittest.TestCase):
         np.testing.assert_array_equal(clamp.resistance_estimate.numpy(), [4.0])
         np.testing.assert_array_equal(actuator.motor.kt.numpy(), [0.5])
         np.testing.assert_array_equal(actuator.motor.resistance.numpy(), [2.0])
-        np.testing.assert_array_equal(clamp.nominal_voltage.numpy(), [12.0])
-        np.testing.assert_array_equal(clamp.min_voltage.numpy(), [0.5])
+        np.testing.assert_array_equal(clamp.voltage_estimate.numpy(), [12.0])
+        np.testing.assert_array_equal(clamp.min_voltage_estimate.numpy(), [0.5])
         state, control = model.state(), model.control()
         control.joint_target_q.fill_(1.0)
         state.joint_qd.fill_(2.0)
@@ -3965,13 +3985,13 @@ class TestClampingMaxEffort(unittest.TestCase):
             self.assertAlmostEqual(result[i], expected, places=5, msg=f"DOF {i}")
 
 
-class TestClampingDCMotor(unittest.TestCase):
+class TestClampingEffortSpeed(unittest.TestCase):
     """DC motor torque-speed curve: clamp = saturation * (1 - v/v_limit)."""
 
     def test_modify_forces(self):
         """Construct clamping directly and call modify_forces() at several velocity points."""
         sat, v_lim, max_f = 100.0, 10.0, 200.0
-        clamp = ClampingDCMotor(
+        clamp = ClampingEffortSpeed(
             saturation_effort=wp.array([sat], dtype=wp.float32),
             velocity_limit=wp.array([v_lim], dtype=wp.float32),
             max_motor_effort=wp.array([max_f], dtype=wp.float32),
@@ -4012,7 +4032,7 @@ class TestClampingDCMotor(unittest.TestCase):
             state.joint_qd.assign(np.array([qd0], dtype=np.float32))
             control = model.control()
             control.joint_target_q.assign(np.array([1.0], dtype=np.float32))
-            clamp = ClampingDCMotor(
+            clamp = ClampingEffortSpeed(
                 saturation_effort=wp.array([sat], dtype=float, device=device),
                 velocity_limit=wp.array([vel_lim], dtype=float, device=device),
                 max_motor_effort=wp.array([20.0], dtype=float, device=device),
@@ -4020,7 +4040,7 @@ class TestClampingDCMotor(unittest.TestCase):
             response = JointSpaceResponse(model)
             actuator = Actuator(
                 indices=wp.array([0], dtype=wp.uint32, device=device),
-                drive=DrivePD(
+                control=ActuatorControlPD(
                     kp=wp.array([5.0e4], dtype=float, device=device),
                     kd=wp.zeros(1, dtype=float, device=device),
                 ),
@@ -4053,7 +4073,7 @@ class TestClampingDCMotor(unittest.TestCase):
 
 
 def _dc_bounds(sat: float, vel_lim: float, max_e: float, qd: float) -> tuple[float, float]:
-    """DC-motor effort interval at velocity *qd*, mirroring ClampingDCMotor."""
+    """DC-motor effort interval at velocity *qd*, mirroring ClampingEffortSpeed."""
     corner = vel_lim * (1.0 + max_e / sat) if sat > 0.0 else vel_lim
     vel = float(np.clip(qd, -corner, corner))
     return (
@@ -4121,7 +4141,7 @@ def _pipeline_clamping(
 
     if clamp == "dc_motor":
         clamping = [
-            ClampingDCMotor(
+            ClampingEffortSpeed(
                 saturation_effort=_full(_DC_SATURATION),
                 velocity_limit=_full(_DC_VELOCITY_LIMIT),
                 max_motor_effort=_full(_DC_MAX_EFFORT),
@@ -4153,7 +4173,7 @@ def _pipeline_clamping(
         # A DC-motor clamp with bounds far outside anything the solve produces is
         # a no-op, so stacking it either side of the max-effort clamp must leave
         # the result unchanged.
-        open_clamp = ClampingDCMotor(
+        open_clamp = ClampingEffortSpeed(
             saturation_effort=_full(1.0e9),
             velocity_limit=_full(1.0e9),
             max_motor_effort=_full(1.0e9),
@@ -4204,7 +4224,7 @@ class TestActuatorStep(unittest.TestCase):
         self,
         device: wp.Device,
         *,
-        drive: str = "pd",
+        control_kind: str = "pd",
         clamp: str | None = None,
         implicit: bool = True,
         dofs: int = 1,
@@ -4225,7 +4245,7 @@ class TestActuatorStep(unittest.TestCase):
         actuated: Sequence[int] | None = None,
         bias_force: bool = False,
     ) -> None:
-        """Run the actuator pipeline for one drive / clamp / effort-mode combination.
+        """Run the actuator pipeline for one control / clamp / effort-mode combination.
 
         Each step follows the order a simulation uses: zero the forces, refresh
         the response at the step-start pose, step the actuator, then step
@@ -4243,7 +4263,7 @@ class TestActuatorStep(unittest.TestCase):
 
         Args:
             device: Device to build the model and actuator on.
-            drive: ``"pd"`` or ``"pid"``.
+            control_kind: ``"pd"`` or ``"pid"``.
             clamp: ``None``, ``"max_effort"``, ``"dc_motor"`` or ``"position"``.
                 Only the single-DOF model supports a clamp.
             implicit: Solve the control law against the predicted end-of-step state.
@@ -4304,17 +4324,17 @@ class TestActuatorStep(unittest.TestCase):
             """Per-actuator array: select the driven DOFs, then repeat per world."""
             return wp.array(_tiled(np.asarray(values)[act]), dtype=float, device=device)
 
-        if drive == "pd":
-            control_law = DrivePD(kp=_arr(kp), kd=_arr(kd))
-        elif drive == "pid":
-            control_law = DrivePID(kp=_arr(kp), ki=_arr(ki), kd=_arr(kd), integral_max=_arr(integral_max))
+        if control_kind == "pd":
+            control_law = ActuatorControlPD(kp=_arr(kp), kd=_arr(kd))
+        elif control_kind == "pid":
+            control_law = ActuatorControlPID(kp=_arr(kp), ki=_arr(ki), kd=_arr(kd), integral_max=_arr(integral_max))
         else:
-            raise ValueError(f"unknown drive kind: {drive}")
+            raise ValueError(f"unknown control kind: {control_kind}")
 
         response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array(act_all, dtype=wp.uint32, device=device),
-            drive=control_law,
+            control=control_law,
             clamping=clamping,
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
@@ -4336,7 +4356,7 @@ class TestActuatorStep(unittest.TestCase):
             Returns one value per model DOF; undriven DOFs are zero, since the
             actuator never writes them.
             """
-            feedforward = np.asarray(ki * integral if drive == "pid" else np.zeros(n), dtype=np.float64)
+            feedforward = np.asarray(ki * integral if control_kind == "pid" else np.zeros(n), dtype=np.float64)
             out = np.zeros(n, dtype=np.float64)
 
             if not implicit:
@@ -4409,8 +4429,8 @@ class TestActuatorStep(unittest.TestCase):
             # Module loading and lazy allocation have to happen before a capture.
             step_actuator()
             if stateful:
-                act_a.drive_state.integral.zero_()
-                act_b.drive_state.integral.zero_()
+                act_a.control_state.integral.zero_()
+                act_b.control_state.integral.zero_()
 
         def actuate():
             """Step the actuator, from a captured graph when possible.
@@ -4438,7 +4458,7 @@ class TestActuatorStep(unittest.TestCase):
             """Step once from the live state and compare the effort to the reference."""
             q = state_in.joint_q.numpy().astype(np.float64)[:n]
             qd = state_in.joint_qd.numpy().astype(np.float64)[:n]
-            if drive == "pid":
+            if control_kind == "pid":
                 integral[:] = np.clip(integral + (target - q) * dt, -integral_max, integral_max)
 
             actuate()
@@ -4455,10 +4475,10 @@ class TestActuatorStep(unittest.TestCase):
                     err_msg=f"{step_label}: q={q} qd={qd} integral={integral}",
                 )
                 _assert_worlds_match(self, model, control.joint_f)
-                if drive == "pid":
+                if control_kind == "pid":
                     # act_b holds the integral this step just advanced to.
                     np.testing.assert_allclose(
-                        act_b.drive_state.integral.numpy(),
+                        act_b.control_state.integral.numpy(),
                         _tiled(integral[act]),
                         rtol=1.0e-4,
                         atol=1.0e-9,
@@ -4483,9 +4503,9 @@ class TestActuatorStep(unittest.TestCase):
 
         if retune:
             kp_now, kd_now = (4.0 * kp).astype(np.float32), (4.0 * kd).astype(np.float32)
-            actuator.drive.kp.assign(_tiled(kp_now[act]))
-            actuator.drive.kd.assign(_tiled(kd_now[act]))
-            np.testing.assert_allclose(actuator.drive.kp.numpy(), _tiled(kp_now[act]), rtol=1e-6)
+            actuator.control.kp.assign(_tiled(kp_now[act]))
+            actuator.control.kd.assign(_tiled(kd_now[act]))
+            np.testing.assert_allclose(actuator.control.kp.numpy(), _tiled(kp_now[act]), rtol=1e-6)
             retuned = check_effort("retune", kp_now, kd_now, integral)
 
             if clamp == "max_effort":
@@ -4515,37 +4535,41 @@ class TestActuatorStep(unittest.TestCase):
 
     def test_pipeline_pd_implicit(self):
         """Verify the implicit PD solve against the Stable-PD reference."""
-        self.run_test_actuator_pipeline(drive="pd")
+        self.run_test_actuator_pipeline(control_kind="pd")
 
     def test_pipeline_pd_explicit(self):
         """Verify plain PD in explicit mode through the same pipeline."""
-        self.run_test_actuator_pipeline(drive="pd", implicit=False)
+        self.run_test_actuator_pipeline(control_kind="pd", implicit=False)
 
     def test_pipeline_pd_max_effort_implicit(self):
         """Verify a max-effort clamp bounds the implicit effort exactly."""
-        self.run_test_actuator_pipeline(drive="pd", clamp="max_effort")
+        self.run_test_actuator_pipeline(control_kind="pd", clamp="max_effort")
 
     def test_pipeline_pd_stacked_clamps_implicit(self):
         """Stacking an open clamp with a max-effort clamp gives the same bound in either order."""
         for order in ("max_effort_then_open", "open_then_max_effort"):
             with self.subTest(order=order):
-                self.run_test_actuator_pipeline(drive="pd", clamp=order)
+                self.run_test_actuator_pipeline(control_kind="pd", clamp=order)
 
     def test_pipeline_pd_dc_motor_implicit(self):
         """Verify the DC-motor envelope binds at the predicted end-of-step velocity."""
-        self.run_test_actuator_pipeline(drive="pd", clamp="dc_motor", kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0, worlds=2)
+        self.run_test_actuator_pipeline(
+            control_kind="pd", clamp="dc_motor", kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0, worlds=2
+        )
 
     def test_pipeline_pd_dc_motor_explicit(self):
         """Verify the DC-motor envelope binds at the current velocity in explicit mode."""
-        self.run_test_actuator_pipeline(drive="pd", clamp="dc_motor", implicit=False, kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0)
+        self.run_test_actuator_pipeline(
+            control_kind="pd", clamp="dc_motor", implicit=False, kp=5.0e4, kd=0.0, q0=0.0, qd0=1.0
+        )
 
     def test_pipeline_pd_position_implicit(self):
         """Verify the position-based limit is read at the predicted end-of-step position."""
-        self.run_test_actuator_pipeline(drive="pd", clamp="position", kp=5.0e4, kd=0.0, q0=0.2, target=2.0)
+        self.run_test_actuator_pipeline(control_kind="pd", clamp="position", kp=5.0e4, kd=0.0, q0=0.2, target=2.0)
 
     def test_pipeline_pd_high_gain_implicit(self):
         """Verify an extreme stiffness stays finite and matches the reference."""
-        self.run_test_actuator_pipeline(drive="pd", kp=1.0e8, kd=0.0, q0=0.0, target=0.5)
+        self.run_test_actuator_pipeline(control_kind="pd", kp=1.0e8, kd=0.0, q0=0.0, target=0.5)
 
     def test_pipeline_pid_antiwindup_implicit(self):
         """Verify a saturating integral bound feeds the implicit solve each step.
@@ -4554,7 +4578,7 @@ class TestActuatorStep(unittest.TestCase):
         per step and anti-windup binds on step 3 of 5.
         """
         self.run_test_actuator_pipeline(
-            drive="pid",
+            control_kind="pid",
             kp=400.0,
             ki=50.0,
             kd=6.0,
@@ -4567,7 +4591,7 @@ class TestActuatorStep(unittest.TestCase):
     def test_pipeline_pd_coupled_implicit(self):
         """Verify the implicit solve couples both DOFs of a two-link chain through inv(H)."""
         self.run_test_actuator_pipeline(
-            drive="pd",
+            control_kind="pd",
             dofs=2,
             kp=[4000.0, 3000.0],
             kd=[40.0, 30.0],
@@ -4603,7 +4627,7 @@ class TestActuatorStep(unittest.TestCase):
                 dofs = np.asarray(group)
                 actuator = Actuator(
                     indices=wp.array(dofs.astype(np.uint32), dtype=wp.uint32, device=device),
-                    drive=DrivePD(
+                    control=ActuatorControlPD(
                         kp=wp.array(kp[dofs], dtype=float, device=device),
                         kd=wp.array(kd[dofs], dtype=float, device=device),
                     ),
@@ -4641,7 +4665,7 @@ class TestActuatorStep(unittest.TestCase):
         for name, config in cases.items():
             with self.subTest(case=name):
                 self.run_test_actuator_pipeline(
-                    drive="pd", q0=0.3, qd0=1.5, target=0.6, steps=3, bias_force=True, **config
+                    control_kind="pd", q0=0.3, qd0=1.5, target=0.6, steps=3, bias_force=True, **config
                 )
 
         device = wp.get_device()
@@ -4685,7 +4709,7 @@ class TestActuatorStep(unittest.TestCase):
         response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array([6], dtype=wp.uint32, device=device),
-            drive=DrivePD(
+            control=ActuatorControlPD(
                 kp=wp.array([500.0], dtype=float, device=device), kd=wp.array([5.0], dtype=float, device=device)
             ),
             control_target_pos_attr="joint_target_q",
@@ -4710,7 +4734,7 @@ class TestActuatorStep(unittest.TestCase):
     def test_pipeline_pd_partially_actuated_implicit(self):
         """Drive only the tip joint of the two-link chain."""
         self.run_test_actuator_pipeline(
-            drive="pd",
+            control_kind="pd",
             dofs=2,
             actuated=[1],
             kp=[4000.0, 3000.0],
@@ -4722,7 +4746,7 @@ class TestActuatorStep(unittest.TestCase):
     def test_pipeline_pid_coupled_implicit(self):
         """Verify a stateful drive on the coupled chain over several steps."""
         self.run_test_actuator_pipeline(
-            drive="pid",
+            control_kind="pid",
             dofs=2,
             kp=[400.0, 300.0],
             ki=[50.0, 30.0],
@@ -4735,18 +4759,18 @@ class TestActuatorStep(unittest.TestCase):
 
     def test_pipeline_pd_implicit_retune(self):
         """Verify gain and clamp writes reach the installed implicit solve."""
-        self.run_test_actuator_pipeline(drive="pd", clamp="max_effort", retune=True, worlds=2)
+        self.run_test_actuator_pipeline(control_kind="pd", clamp="max_effort", retune=True, worlds=2)
 
     def test_pipeline_pd_stiff_implicit_converges(self):
         """Verify stiff gains converge to the target over a long implicit run."""
         self.run_test_actuator_pipeline(
-            drive="pd", kp=5.0e4, kd=300.0, q0=0.0, steps=300, expect="converge", check_forces=False
+            control_kind="pd", kp=5.0e4, kd=300.0, q0=0.0, steps=300, expect="converge", check_forces=False
         )
 
     def test_pipeline_pd_stiff_explicit_diverges(self):
         """Verify explicit mode blows up where implicit mode stays bounded."""
         self.run_test_actuator_pipeline(
-            drive="pd",
+            control_kind="pd",
             kp=5.0e4,
             kd=300.0,
             q0=0.0,
@@ -4781,20 +4805,20 @@ class TestActuatorStep(unittest.TestCase):
         dof_b = template.joint_qd_start[joint_b]
         dc_args = {"saturation_effort": sat, "velocity_limit": v_lim, "max_motor_effort": 1e6}
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=dof_a,
             kp=kp,
             kd=kd,
             command_interface=(CommandInterfaceDelay, {"delay_steps": delay_a}),
-            clamping=[(ClampingDCMotor, dc_args)],
+            clamping=[(ClampingEffortSpeed, dc_args)],
         )
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=dof_b,
             kp=kp,
             kd=kd,
             command_interface=(CommandInterfaceDelay, {"delay_steps": delay_b}),
-            clamping=[(ClampingDCMotor, dc_args)],
+            clamping=[(ClampingEffortSpeed, dc_args)],
         )
 
         builder = newton.ModelBuilder()
@@ -4917,32 +4941,32 @@ class TestActuatorStep(unittest.TestCase):
         """
         cases = (
             (
-                (DrivePD, {"command_interface": (CommandInterfaceDelay, {"delay_steps": 3})}),
+                (ActuatorControlPD, {"command_interface": (CommandInterfaceDelay, {"delay_steps": 3})}),
                 [20, 20, 20, 20, 40],
                 [8, 2, 0, 0, 0],
                 -10,
             ),
-            ((DrivePID, {"ki": 3.0}), [23, 49, 78, 110, 145], [3.5, 3.2, 2.9, 2.6, 2.3], -14.5),
+            ((ActuatorControlPID, {"ki": 3.0}), [23, 49, 78, 110, 145], [3.5, 3.2, 2.9, 2.6, 2.3], -14.5),
             (
-                (DrivePD, {"clamping": [(ClampingMaxEffort, {"max_effort": 50.0})]}),
+                (ActuatorControlPD, {"clamping": [(ClampingMaxEffort, {"max_effort": 50.0})]}),
                 [20, 40, 50, 50, 50],
                 [2, 2, 0, 0, 0],
                 -4,
             ),
             (
-                (DrivePD, {"sensor": (ActuatorSensorEncoder, {"output_joint": 0})}),
+                (ActuatorControlPD, {"sensor": (ActuatorSensorEncoder, {"output_joint": 0})}),
                 [20, 40, 60, 80, 100],
                 [2, 2, 2, 2, 2],
                 -20,
             ),
         )
         for device in get_test_devices():
-            for (drive_class, kwargs), efforts, target_grads, q_grad in cases:
+            for (control_class, kwargs), efforts, target_grads, q_grad in cases:
                 with self.subTest(device=device, case=efforts), wp.ScopedDevice(device):
                     builder = newton.ModelBuilder()
                     joint = builder.add_joint_revolute(-1, builder.add_link(mass=1.0, inertia=_POINT_MASS_INERTIA))
                     builder.add_articulation([joint])
-                    builder.add_actuator(drive_class, index=0, kp=2.0, **kwargs)
+                    builder.add_actuator(control_class, index=0, kp=2.0, **kwargs)
                     model = builder.finalize(device=device, requires_grad=True)
                     actuator, state = model.actuators[0], model.state()
                     controls = tuple(model.control() for _ in range(5))
@@ -4990,12 +5014,12 @@ class TestActuatorImplicit(unittest.TestCase):
             response = JointSpaceResponse(model)
             actuator = Actuator(
                 indices=wp.array(_arm_dofs(model), dtype=wp.uint32, device=device),
-                drive=DrivePD(
+                control=ActuatorControlPD(
                     kp=wp.full(n, 500.0, dtype=float, device=device),
                     kd=wp.full(n, 10.0, dtype=float, device=device),
                 ),
                 clamping=[
-                    ClampingDCMotor(
+                    ClampingEffortSpeed(
                         saturation_effort=wp.full(n, 40.0, dtype=float, device=device),
                         velocity_limit=wp.full(n, 3.0, dtype=float, device=device),
                         max_motor_effort=wp.full(n, 30.0, dtype=float, device=device),
@@ -5021,7 +5045,7 @@ class TestActuatorImplicit(unittest.TestCase):
         """A drive without evaluate_force is rejected at construction."""
         device = wp.get_device()
 
-        class _NoForceDriveBase(DriveBase):
+        class _NoForceControlBase(ActuatorControlBase):
             def is_stateful(self):
                 return False
 
@@ -5032,7 +5056,7 @@ class TestActuatorImplicit(unittest.TestCase):
         indices = wp.array(np.arange(model.joint_dof_count, dtype=np.uint32), device=device)
         actuator = Actuator(
             indices=indices,
-            drive=_NoForceDriveBase(),
+            control=_NoForceControlBase(),
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
         )
@@ -5049,7 +5073,7 @@ class TestActuatorImplicit(unittest.TestCase):
 
         actuator = Actuator(
             indices=indices,
-            drive=DrivePD(kp=kp, kd=kd),
+            control=ActuatorControlPD(kp=kp, kd=kd),
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",
         )
@@ -5226,7 +5250,7 @@ class TestActuatorImplicit(unittest.TestCase):
             n = model.joint_dof_count
             actuator = Actuator(
                 indices=wp.array(np.arange(n, dtype=np.uint32), device=device),
-                drive=DrivePD(
+                control=ActuatorControlPD(
                     kp=wp.array(np.full(n, 100.0, dtype=np.float32), dtype=float, device=device),
                     kd=wp.zeros(n, dtype=float, device=device),
                 ),
@@ -5271,12 +5295,12 @@ class TestActuatorImplicit(unittest.TestCase):
             response = JointSpaceResponse(model)
             actuator = Actuator(
                 indices=wp.array([0, 1], dtype=wp.uint32, device=device),
-                drive=DrivePD(
+                control=ActuatorControlPD(
                     kp=wp.array([kp, kp], dtype=float, device=device),
                     kd=wp.zeros(2, dtype=float, device=device),
                 ),
                 clamping=[
-                    ClampingDCMotor(
+                    ClampingEffortSpeed(
                         saturation_effort=wp.array([sat, sat], dtype=float, device=device),
                         velocity_limit=wp.array([vel_lim, vel_lim], dtype=float, device=device),
                         max_motor_effort=wp.array([max_e, max_e], dtype=float, device=device),
@@ -5331,12 +5355,12 @@ class TestActuatorImplicit(unittest.TestCase):
         def solve(ls_iterations: int) -> tuple[np.ndarray, np.ndarray]:
             actuator = Actuator(
                 indices=wp.array([0, 1], dtype=wp.uint32, device=device),
-                drive=DrivePD(
+                control=ActuatorControlPD(
                     kp=wp.full(2, kp, dtype=float, device=device),
                     kd=wp.full(2, kd, dtype=float, device=device),
                 ),
                 clamping=[
-                    ClampingDCMotor(
+                    ClampingEffortSpeed(
                         saturation_effort=wp.full(2, sat, dtype=float, device=device),
                         velocity_limit=wp.full(2, vel_lim, dtype=float, device=device),
                         max_motor_effort=wp.full(2, max_e, dtype=float, device=device),
@@ -5857,13 +5881,13 @@ class TestActuatorBuilder(unittest.TestCase):
         index = builder.joint_qd_start[joint]
         motor = (MotorDC, {"kt": 0.5, "resistance": 2.0, "supply_voltage": 12.0})
         invalid = [
-            ({"motor": motor}, "DUTY drive"),
-            ({"output_space": DriveOutputSpace.DUTY}, "requires a motor"),
+            ({"motor": motor}, "DUTY control"),
+            ({"output_space": OutputSpace.DUTY}, "requires a motor"),
             ({"clamping": [(ClampingCurrentDuty, {})]}, "DUTY clamp"),
             (
                 {
                     "motor": motor,
-                    "output_space": DriveOutputSpace.DUTY,
+                    "output_space": OutputSpace.DUTY,
                     "clamping": [(ClampingMaxEffort, {"max_effort": 1.0})],
                 },
                 "EFFORT clamps",
@@ -5871,17 +5895,19 @@ class TestActuatorBuilder(unittest.TestCase):
             (
                 {
                     "motor": motor,
-                    "output_space": DriveOutputSpace.DUTY,
-                    "clamping": [(ClampingDCMotor, {"saturation_effort": 1.0, "velocity_limit": 10.0})],
+                    "output_space": OutputSpace.DUTY,
+                    "clamping": [(ClampingEffortSpeed, {"saturation_effort": 1.0, "velocity_limit": 10.0})],
                 },
                 "EFFORT clamps",
             ),
         ]
         for kwargs, message in invalid:
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, message):
-                builder.add_actuator(DrivePD, index=index, kp=1.0, **kwargs)
-        builder.add_actuator(DrivePD, index=index, kp=1.0, clamping=[(ClampingMaxEffort, {"max_effort": 0.1})])
-        builder.add_actuator(DrivePD, index=index, kp=1.0, output_space=DriveOutputSpace.DUTY, motor=motor)
+                builder.add_actuator(ActuatorControlPD, index=index, kp=1.0, **kwargs)
+        builder.add_actuator(
+            ActuatorControlPD, index=index, kp=1.0, clamping=[(ClampingMaxEffort, {"max_effort": 0.1})]
+        )
+        builder.add_actuator(ActuatorControlPD, index=index, kp=1.0, output_space=OutputSpace.DUTY, motor=motor)
         model = builder.finalize()
         self.assertEqual(len(model.actuators), 2)
         state, control = model.state(), model.control()
@@ -5895,16 +5921,16 @@ class TestActuatorBuilder(unittest.TestCase):
             return wp.array([value], dtype=float)
 
         indices = wp.array([0], dtype=wp.uint32)
-        with self.assertRaisesRegex(ValueError, "DUTY drive"):
+        with self.assertRaisesRegex(ValueError, "DUTY control"):
             Actuator(
                 indices,
-                drive=DrivePD(array(1.0), array(0.0)),
+                control=ActuatorControlPD(array(1.0), array(0.0)),
                 motor=MotorDC(array(0.5), array(2.0), array(12.0), use_power_supply=array(0.0)),
             )
         with self.assertRaisesRegex(ValueError, "EFFORT clamps"):
             Actuator(
                 indices,
-                drive=DrivePD(array(1.0), array(0.0), output_space=DriveOutputSpace.DUTY),
+                control=ActuatorControlPD(array(1.0), array(0.0), output_space=OutputSpace.DUTY),
                 clamping=[ClampingMaxEffort(array(1.0))],
                 motor=MotorDC(array(0.5), array(2.0), array(12.0), use_power_supply=array(0.0)),
             )
@@ -5933,14 +5959,14 @@ class TestActuatorBuilder(unittest.TestCase):
         delayed = next(a for a in model.actuators if _delay_of(a) is not None)
 
         self.assertEqual(clamped.num_actuators, 1)
-        self.assertAlmostEqual(clamped.drive.kp.numpy()[0], 100.0, places=3)
-        self.assertAlmostEqual(clamped.drive.kd.numpy()[0], 10.0, places=3)
+        self.assertAlmostEqual(clamped.control.kp.numpy()[0], 100.0, places=3)
+        self.assertAlmostEqual(clamped.control.kd.numpy()[0], 10.0, places=3)
         self.assertIsInstance(clamped.clamping[0], ClampingMaxEffort)
         self.assertAlmostEqual(clamped.clamping[0].max_effort.numpy()[0], 50.0, places=3)
 
         self.assertEqual(delayed.num_actuators, 1)
-        self.assertAlmostEqual(delayed.drive.kp.numpy()[0], 200.0, places=3)
-        self.assertAlmostEqual(delayed.drive.kd.numpy()[0], 20.0, places=3)
+        self.assertAlmostEqual(delayed.control.kp.numpy()[0], 200.0, places=3)
+        self.assertAlmostEqual(delayed.control.kd.numpy()[0], 20.0, places=3)
         np.testing.assert_array_equal(_delay_of(delayed).delay_steps.numpy(), [5])
         self.assertEqual(_delay_of(delayed).buf_depth, 5)
 
@@ -5948,7 +5974,7 @@ class TestActuatorBuilder(unittest.TestCase):
         parsed = parse_actuator_prim(stage.GetPrimAtPath("/World/Robot/Joint1Actuator"))
         self.assertIsNotNone(parsed)
         self.assertIsInstance(parsed, ActuatorParsed)
-        self.assertEqual(parsed.drive_class, DrivePD)
+        self.assertEqual(parsed.control_class, ActuatorControlPD)
 
     @requires("pxr.Usd")
     def test_from_usd_ignore_paths(self):
@@ -5966,7 +5992,7 @@ class TestActuatorBuilder(unittest.TestCase):
 
     @requires("pxr.Usd", "newton_usd_schemas")
     def test_from_usd_instanceable(self):
-        """Actuators under instanceable prims import like the uninstanced asset."""
+        """Actuators and power supplies under instanceable prims import like the uninstanced asset."""
         from pxr import UsdPhysics
 
         test_dir = os.path.join(os.path.dirname(__file__), "assets")
@@ -5998,12 +6024,18 @@ class TestActuatorBuilder(unittest.TestCase):
                     self.assertEqual(builder.articulation_label[articulation], f"/World/Robot{i}")
                 robot_dofs.append([dof - dof_start[a] for dof, a in zip(dofs, articulations, strict=True)])
             self.assertEqual(robot_dofs[0], robot_dofs[1])
-            builder.finalize()
-            return result["actuator_count"], builder.joint_count, robot_dofs
+            model = builder.finalize()
+            loads = [supply.loads.numpy().tolist() for supply in model.power_supplies]
+            return result["actuator_count"], builder.joint_count, robot_dofs, loads
 
-        expected = load("actuator_test.usda", instanceable=False)
-        self.assertEqual(expected[0], 4)
-        self.assertEqual(load("actuator_test.usda", instanceable=True), expected)
+        for asset, actuator_count, loads in (
+            ("actuator_test.usda", 4, []),
+            ("actuator_bam_test.usda", 6, [[0, 1, 3, 4]]),
+        ):
+            with self.subTest(asset=asset):
+                expected = load(asset, instanceable=False)
+                self.assertEqual((expected[0], expected[3]), (actuator_count, loads))
+                self.assertEqual(load(asset, instanceable=True), expected)
 
     @requires("pxr.Usd")
     def test_from_usd_schema_plugin_not_loaded(self):
@@ -6027,9 +6059,9 @@ class TestActuatorBuilder(unittest.TestCase):
 
         self.assertIsNotNone(parsed)
         self.assertIsInstance(parsed, ActuatorParsed)
-        self.assertEqual(parsed.drive_class, DrivePD)
-        self.assertAlmostEqual(parsed.drive_kwargs["kp"], 100.0)
-        self.assertAlmostEqual(parsed.drive_kwargs["kd"], 10.0)
+        self.assertEqual(parsed.control_class, ActuatorControlPD)
+        self.assertAlmostEqual(parsed.control_kwargs["kp"], 100.0)
+        self.assertAlmostEqual(parsed.control_kwargs["kd"], 10.0)
 
     def test_programmatic(self):
         """Mixed drive types, clamping, and delays via add_actuator.
@@ -6046,48 +6078,50 @@ class TestActuatorBuilder(unittest.TestCase):
         builder.add_articulation(joints)
         dofs = [builder.joint_qd_start[j] for j in joints]
 
-        builder.add_actuator(DrivePD, index=dofs[0], kp=50.0, kd=5.0, const_effort=1.0)
+        builder.add_actuator(ActuatorControlPD, index=dofs[0], kp=50.0, kd=5.0, bias=1.0)
         builder.add_actuator(
-            DrivePID,
+            ActuatorControlPID,
             index=dofs[1],
             kp=100.0,
             ki=10.0,
             kd=20.0,
             clamping=[
-                (ClampingDCMotor, {"saturation_effort": 80.0, "velocity_limit": 15.0, "max_motor_effort": 200.0})
+                (ClampingEffortSpeed, {"saturation_effort": 80.0, "velocity_limit": 15.0, "max_motor_effort": 200.0})
             ],
         )
         builder.add_actuator(
-            DrivePD, index=dofs[2], kp=150.0, command_interface=(CommandInterfaceDelay, {"delay_steps": 4})
+            ActuatorControlPD, index=dofs[2], kp=150.0, command_interface=(CommandInterfaceDelay, {"delay_steps": 4})
         )
 
         model = builder.finalize()
         self.assertEqual(len(model.actuators), 3)
 
-        pd_plain = next(a for a in model.actuators if isinstance(a.drive, DrivePD) and _delay_of(a) is None)
-        pid_act = next(a for a in model.actuators if isinstance(a.drive, DrivePID))
-        pd_delay = next(a for a in model.actuators if isinstance(a.drive, DrivePD) and _delay_of(a) is not None)
+        pd_plain = next(a for a in model.actuators if isinstance(a.control, ActuatorControlPD) and _delay_of(a) is None)
+        pid_act = next(a for a in model.actuators if isinstance(a.control, ActuatorControlPID))
+        pd_delay = next(
+            a for a in model.actuators if isinstance(a.control, ActuatorControlPD) and _delay_of(a) is not None
+        )
 
         self.assertEqual(pd_plain.num_actuators, 1)
-        np.testing.assert_array_almost_equal(pd_plain.drive.kp.numpy(), [50.0])
-        np.testing.assert_array_almost_equal(pd_plain.drive.kd.numpy(), [5.0])
-        np.testing.assert_array_almost_equal(pd_plain.drive.const_effort.numpy(), [1.0])
+        np.testing.assert_array_almost_equal(pd_plain.control.kp.numpy(), [50.0])
+        np.testing.assert_array_almost_equal(pd_plain.control.kd.numpy(), [5.0])
+        np.testing.assert_array_almost_equal(pd_plain.control.bias.numpy(), [1.0])
         self.assertIsNone(pd_plain.state())
 
         self.assertEqual(pid_act.num_actuators, 1)
-        np.testing.assert_array_almost_equal(pid_act.drive.kp.numpy(), [100.0])
-        np.testing.assert_array_almost_equal(pid_act.drive.ki.numpy(), [10.0])
-        np.testing.assert_array_almost_equal(pid_act.drive.kd.numpy(), [20.0])
-        self.assertIsInstance(pid_act.clamping[0], ClampingDCMotor)
+        np.testing.assert_array_almost_equal(pid_act.control.kp.numpy(), [100.0])
+        np.testing.assert_array_almost_equal(pid_act.control.ki.numpy(), [10.0])
+        np.testing.assert_array_almost_equal(pid_act.control.kd.numpy(), [20.0])
+        self.assertIsInstance(pid_act.clamping[0], ClampingEffortSpeed)
         self.assertAlmostEqual(pid_act.clamping[0].saturation_effort.numpy()[0], 80.0, places=3)
         self.assertAlmostEqual(pid_act.clamping[0].max_motor_effort.numpy()[0], 200.0, places=3)
         pid_state = pid_act.state()
-        self.assertIsNotNone(pid_state.drive_state)
-        self.assertEqual(pid_state.drive_state.integral.shape, (1,))
-        np.testing.assert_array_equal(pid_state.drive_state.integral.numpy(), [0.0])
+        self.assertIsNotNone(pid_state.control_state)
+        self.assertEqual(pid_state.control_state.integral.shape, (1,))
+        np.testing.assert_array_equal(pid_state.control_state.integral.numpy(), [0.0])
 
         self.assertEqual(pd_delay.num_actuators, 1)
-        np.testing.assert_array_almost_equal(pd_delay.drive.kp.numpy(), [150.0])
+        np.testing.assert_array_almost_equal(pd_delay.control.kp.numpy(), [150.0])
         np.testing.assert_array_equal(_delay_of(pd_delay).delay_steps.numpy(), [4])
         self.assertEqual(_delay_of(pd_delay).buf_depth, 4)
         ds = _delay_state_of(pd_delay.state())
@@ -6118,7 +6152,7 @@ class TestActuatorBuilder(unittest.TestCase):
         dof2 = template.joint_qd_start[j2]
 
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=dof1,
             kp=100.0,
             kd=10.0,
@@ -6126,7 +6160,7 @@ class TestActuatorBuilder(unittest.TestCase):
             command_interface=(CommandInterfaceDelay, {"delay_steps": 2, "max_delay": 10}),
         )
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=dof2,
             kp=200.0,
             kd=20.0,
@@ -6150,8 +6184,8 @@ class TestActuatorBuilder(unittest.TestCase):
             "pos_indices should differ from indices for free-joint articulations",
         )
 
-        np.testing.assert_array_almost_equal(act.drive.kp.numpy(), [100.0, 200.0] * num_envs)
-        np.testing.assert_array_almost_equal(act.drive.kd.numpy(), [10.0, 20.0] * num_envs)
+        np.testing.assert_array_almost_equal(act.control.kp.numpy(), [100.0, 200.0] * num_envs)
+        np.testing.assert_array_almost_equal(act.control.kd.numpy(), [10.0, 20.0] * num_envs)
 
         np.testing.assert_array_equal(_delay_of(act).delay_steps.numpy(), [2, 3] * num_envs)
         self.assertEqual(_delay_of(act).buf_depth, 10)
@@ -6166,8 +6200,8 @@ class TestActuatorBuilder(unittest.TestCase):
         link = template.add_link()
         joint = template.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z)
         template.add_actuator(
-            DrivePD,
-            output_space=DriveOutputSpace.DUTY,
+            ActuatorControlPD,
+            output_space=OutputSpace.DUTY,
             index=template.joint_qd_start[joint],
             kp=1.0,
             motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "use_power_supply": True}),
@@ -6176,7 +6210,7 @@ class TestActuatorBuilder(unittest.TestCase):
         builder.add_world(template)
         builder.begin_world()
         builder.add_builder(template)
-        builder.add_actuator(DrivePD, index=builder.joint_qd_start[-1], kp=1.0)
+        builder.add_actuator(ActuatorControlPD, index=builder.joint_qd_start[-1], kp=1.0)
         builder.add_power_supply(PowerSupplyDCSource, [1], nominal_voltage=12.0, resistance=0.5)
 
         valid = {"nominal_voltage": 12.0, "resistance": 0.5, "capacitance": 1e-3}
@@ -6215,14 +6249,14 @@ class TestActuatorBuilder(unittest.TestCase):
         ]
         template.add_articulation(joints)
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=template.joint_qd_start[joints[0]],
             kp=1.0,
             clamping=[(ClampingMaxEffort, {"max_effort": 1.0})],
         )
         servo = template.add_actuator(
-            DrivePD,
-            output_space=DriveOutputSpace.DUTY,
+            ActuatorControlPD,
+            output_space=OutputSpace.DUTY,
             index=template.joint_qd_start[joints[1]],
             kp=1.0,
             motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "use_power_supply": True}),
@@ -6284,7 +6318,7 @@ def Xform "World"
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             parsed = parse_actuator_prim(stage.GetPrimAtPath("/World/Actuator"))
-        self.assertEqual(parsed.drive_class, DrivePD)
+        self.assertEqual(parsed.control_class, ActuatorControlPD)
         messages = [str(w.message) for w in caught if "actuator schema" in str(w.message)]
         self.assertEqual(len(messages), 1)
         self.assertIn("NewtonFooAPI", messages[0])
@@ -6325,6 +6359,226 @@ def Xform "World"
             load(None)
 
 
+@requires("pxr.Usd", "newton_usd_schemas")
+class TestActuatorUsdMotor(unittest.TestCase):
+    """USD import of motors, duty clamps, power supplies and the renamed schema attributes."""
+
+    _ASSET = os.path.join(os.path.dirname(__file__), "assets", "actuator_bam_test.usda")
+
+    def _stage(self) -> "Usd.Stage":
+        """Open the BAM asset with the session layer as edit target."""
+        stage = Usd.Stage.Open(self._ASSET)
+        stage.SetEditTarget(stage.GetSessionLayer())
+        return stage
+
+    @staticmethod
+    def _inline_stage(schemas: Sequence[str], attributes: str = "") -> "Usd.Stage":
+        """Return a stage with one revolute joint driven by an actuator with *schemas* and *attributes*."""
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(
+            f"""#usda 1.0
+def Xform "World"
+{{
+    def PhysicsRevoluteJoint "Joint"
+    {{
+    }}
+    def NewtonActuator "Actuator" (
+        prepend apiSchemas = {json.dumps(list(schemas))}
+    )
+    {{
+        rel newton:targets = </World/Joint>
+        {attributes}
+    }}
+}}
+"""
+        )
+        return stage
+
+    def test_motor_from_usd(self):
+        """Servos with a DC motor, duty clamps and a shared DC source, loaded from USD and replicated.
+
+        The knee and ankle servos draw from PowerSupply and estimate the
+        current from its voltage. The toe servo has a fixed 5 V supply and
+        estimates the current from a nominal 12 V with its own firmware
+        estimates of kt and resistance. SpareBattery has no actuators, so it
+        is not imported. Each servo computes the duty ``0.5 * error``,
+        bounded by the current window ``resistance_estimate * max_current /
+        voltage_estimate`` at rest and by ``max_duty``, and the source of
+        nominal voltage ``E`` and resistance ``R`` settles at
+        ``E / (1 + R * sum(duty**2 / resistance))`` for loads at rest.
+        """
+        template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        result = parse_usd(template, self._stage())
+        self.assertEqual(result["actuator_count"], 3)
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize()
+
+        self.assertEqual(len(model.actuators), 2)
+        knee_and_ankle = next(a for a in model.actuators if a.num_actuators == 4)
+        toe = next(a for a in model.actuators if a.num_actuators == 2)
+        np.testing.assert_allclose(knee_and_ankle.motor.kt.numpy(), [0.6] * 4)
+        np.testing.assert_allclose(knee_and_ankle.motor.resistance.numpy(), [2.0] * 4)
+        np.testing.assert_array_equal(knee_and_ankle.motor.use_power_supply.numpy(), [1.0] * 4)
+        np.testing.assert_allclose(toe.motor.supply_voltage.numpy(), [5.0] * 2)
+        np.testing.assert_array_equal(toe.motor.use_power_supply.numpy(), [0.0] * 2)
+        (clamp,) = toe.clamping
+        self.assertIsInstance(clamp, ClampingCurrentDuty)
+        self.assertIs(clamp.voltage_source, ClampingCurrentDuty.VoltageSource.NOMINAL)
+        for name, value in {
+            "max_current": 1.0,
+            "max_duty": 0.3,
+            "kt_estimate": 0.8,
+            "resistance_estimate": 3.0,
+            "voltage_estimate": 12.0,
+            "min_voltage_estimate": 0.5,
+        }.items():
+            np.testing.assert_allclose(getattr(clamp, name).numpy(), [value] * 2, rtol=1e-6, err_msg=name)
+        self.assertIs(knee_and_ankle.clamping[0].voltage_source, ClampingCurrentDuty.VoltageSource.INPUT)
+        np.testing.assert_array_equal(_delay_of(toe).delay_steps.numpy(), [2, 2])
+        (sources,) = model.power_supplies
+        self.assertIsInstance(sources, PowerSupplyDCSource)
+        np.testing.assert_allclose(sources.nominal_voltage.numpy(), [6.0, 6.0])
+        np.testing.assert_allclose(sources.resistance.numpy(), [0.5, 0.5])
+        np.testing.assert_allclose(sources.bus_time_constant.numpy(), [0.0, 0.0])
+        np.testing.assert_array_equal(sources.load_start.numpy(), [0, 2, 4])
+        np.testing.assert_array_equal(sources.loads.numpy(), [0, 1, 3, 4])
+        np.testing.assert_array_equal(sources.world.numpy(), [0, 1])
+
+        coords = [
+            template.joint_q_start[template.joint_label.index(f"/World/Robot/{n}")] for n in ("knee", "ankle", "toe")
+        ]
+        q = np.zeros(model.joint_coord_count, dtype=np.float32)
+        for world, values in enumerate(([0.3, -0.1, 0.2], [-0.2, 0.4, -0.3])):
+            q[np.array(coords) + world * template.joint_coord_count] = values
+        state, control = model.state(), model.control()
+        state.joint_q.assign(q)
+        control.joint_target_q.fill_(1.0)
+        dof = _actuator_dofs(model)
+        duty_request = 0.5 * (1.0 - q[dof])
+        on_source = np.tile([True, True, False], 2)
+        source = np.repeat([0, 1], 3)
+        kt, resistance = 0.6, 2.0
+        resistance_estimate, max_duty = np.tile([2.0, 2.0, 3.0], 2), np.tile([1.0, 1.0, 0.3], 2)
+        source_voltage = np.array([6.0, 6.0])
+        states = [(actuator, actuator.state(), actuator.state()) for actuator in model.actuators]
+        for step in range(2):
+            voltage = np.where(on_source, source_voltage[source], 5.0)
+            window = resistance_estimate * 1.0 / np.where(on_source, voltage, 12.0)
+            duty = np.clip(np.clip(duty_request, -window, window), -max_duty, max_duty)
+            control.joint_f.zero_()
+            for actuator, current, nxt in states:
+                actuator.step(state, control, current, nxt, dt=0.01)
+            states = [(actuator, nxt, current) for actuator, current, nxt in states]
+            sources.step(control)
+            applied = np.zeros(model.joint_dof_count)
+            applied[dof] = kt * duty * voltage / resistance
+            np.testing.assert_allclose(control.joint_f.numpy(), applied, rtol=1e-5, err_msg=f"step {step}")
+            conductance = np.bincount(source[on_source], (duty**2 / resistance)[on_source], minlength=2)
+            source_voltage = 6.0 / (1.0 + 0.5 * conductance)
+        self.assertTrue(np.all(source_voltage < 6.0))
+
+    def test_power_supply_prims(self):
+        """Power supply prims parse to their class and authored parameters, which the class accepts."""
+        from newton._src.actuators.usd_parser import _parse_power_supply_prim  # noqa: PLC0415
+
+        stage = self._stage()
+        cls, kwargs = _parse_power_supply_prim(stage.GetPrimAtPath("/World/Robot/PowerSupply"))
+        self.assertIs(cls, PowerSupplyDCSource)
+        self.assertEqual(kwargs, {"nominal_voltage": 6.0, "resistance": 0.5})
+        cls, kwargs = _parse_power_supply_prim(stage.GetPrimAtPath("/World/Robot/SpareBattery"))
+        self.assertIs(cls, PowerSupplyBattery)
+        resolved = cls.resolve_arguments(kwargs)
+        for name, value in {
+            "capacity": 7200.0,
+            "ocv_voltage": (18.0, 22.2, 25.2),
+            "ocv_state_of_charge": (0.0, 0.2, 1.0),
+            "resistance": 0.1,
+            "polarization_resistance": (0.02,),
+            "polarization_time_constant": (30.0,),
+            "min_voltage": 18.0,
+            "initial_state_of_charge": 0.8,
+            "coulombic_efficiency": 1.0,
+        }.items():
+            np.testing.assert_allclose(resolved[name], value, rtol=1e-6, err_msg=name)
+        self.assertIsNone(_parse_power_supply_prim(stage.GetPrimAtPath("/World/Robot/knee")))
+
+    def test_bias_and_deprecated_const_effort(self):
+        """newton:bias maps to bias; the deprecated newton:constEffort is used, with a warning, only without it."""
+        for bias, const_effort, expected in ((0.25, None, 0.25), (None, 0.5, 0.5), (0.25, 0.5, 0.25)):
+            with self.subTest(bias=bias, const_effort=const_effort):
+                stage = self._stage()
+                prim = stage.GetPrimAtPath("/World/Robot/knee_actuator")
+                for name, value in (("newton:bias", bias), ("newton:constEffort", const_effort)):
+                    if value is not None:
+                        prim.GetAttribute(name).Set(value)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    parsed = parse_actuator_prim(prim)
+                self.assertEqual(parsed.control_kwargs["bias"], expected)
+                self.assertNotIn("const_effort", parsed.control_kwargs)
+                deprecations = [str(w.message) for w in caught if issubclass(w.category, NewtonDeprecationWarning)]
+                if bias is None:
+                    self.assertEqual(len(deprecations), 1)
+                    self.assertIn("/World/Robot/knee_actuator", deprecations[0])
+                else:
+                    self.assertEqual(deprecations, [])
+                builder = newton.ModelBuilder()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", NewtonDeprecationWarning)
+                    parse_usd(builder, stage)
+                model = builder.finalize()
+                knee_and_ankle = next(a for a in model.actuators if a.num_actuators == 2)
+                np.testing.assert_allclose(knee_and_ankle.control.bias.numpy(), [expected, 0.0])
+
+    def test_effort_speed_clamping(self):
+        """NewtonEffortSpeedClampingAPI and the deprecated NewtonDCMotorClampingAPI map to ClampingEffortSpeed."""
+        attributes = "float newton:saturationEffort = 8.0\n        float newton:velocityLimit = 4.0"
+        for schema, deprecated in (("NewtonEffortSpeedClampingAPI", False), ("NewtonDCMotorClampingAPI", True)):
+            with self.subTest(schema=schema), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                stage = self._inline_stage(["NewtonPDControlAPI", schema], attributes)
+                parsed = parse_actuator_prim(stage.GetPrimAtPath("/World/Actuator"))
+                self.assertEqual(
+                    parsed.component_specs,
+                    [(ClampingEffortSpeed, {"saturation_effort": 8.0, "velocity_limit": 4.0})],
+                )
+                deprecations = [str(w.message) for w in caught if issubclass(w.category, NewtonDeprecationWarning)]
+                self.assertEqual(len(deprecations), int(deprecated))
+                if deprecated:
+                    self.assertIn("NewtonEffortSpeedClampingAPI", deprecations[0])
+        stage = self._inline_stage(
+            ["NewtonPDControlAPI", "NewtonEffortSpeedClampingAPI", "NewtonDCMotorClampingAPI"], attributes
+        )
+        with self.assertRaisesRegex(ValueError, "/World/Actuator.*applies both"):
+            parse_actuator_prim(stage.GetPrimAtPath("/World/Actuator"))
+
+    def test_parse_errors(self):
+        """Invalid motor, duty and power supply setups raise errors that name the actuator prim."""
+        newton.actuators.register_actuator_component("TestMotorAPI", MotorDC, newton.actuators.ComponentKind.MOTOR)
+        from newton._src.actuators.usd_parser import _SCHEMA_REGISTRY  # noqa: PLC0415
+
+        self.addCleanup(_SCHEMA_REGISTRY.pop, "TestMotorAPI")
+        cases = {
+            "multiple motors": lambda prim: prim.AddAppliedSchema("TestMotorAPI"),
+            "EFFORT clamps cannot be combined with a motor": lambda prim: prim.AddAppliedSchema(
+                "NewtonMaxEffortClampingAPI"
+            ),
+            "A DUTY control requires a motor": lambda prim: prim.RemoveAppliedSchema("NewtonDCMotorAPI"),
+            "not a power supply prim": lambda prim: prim.CreateRelationship("newton:powerSupply").SetTargets(
+                ["/World/Robot/knee"]
+            ),
+            r"missing parameter\(s\): kt": lambda prim: prim.GetAttribute("newton:kt").Block(),
+            "NOMINAL voltage_source requires": lambda prim: prim.GetAttribute("newton:voltageEstimate").Block(),
+        }
+        for message, author in cases.items():
+            with self.subTest(message):
+                stage = self._stage()
+                author(stage.GetPrimAtPath("/World/Robot/toe_actuator"))
+                with self.assertRaisesRegex(ValueError, f"/World/Robot/toe_actuator'.*{message}"):
+                    parse_usd(newton.ModelBuilder(), stage)
+
+
 # ---------------------------------------------------------------------------
 # 8. Parameter binding and access via ArticulationView
 # ---------------------------------------------------------------------------
@@ -6339,7 +6593,7 @@ class TestActuatorSelectionAPI(unittest.TestCase):
         joint = single_world_builder.add_joint_revolute(parent=-1, child=body, axis=newton.Axis.Z)
         single_world_builder.add_articulation([joint], label="robot")
         single_world_builder.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=single_world_builder.joint_qd_start[joint],
             kp=100.0,
         )
@@ -6388,7 +6642,7 @@ class TestActuatorSelectionAPI(unittest.TestCase):
         for i, jname in enumerate(joint_names):
             j_idx = single_articulation_builder.joint_label.index(jname)
             dof = single_articulation_builder.joint_qd_start[j_idx]
-            single_articulation_builder.add_actuator(DrivePD, index=dof, kp=100.0 * (i + 1))
+            single_articulation_builder.add_actuator(ActuatorControlPD, index=dof, kp=100.0 * (i + 1))
 
         single_world_builder = newton.ModelBuilder()
         for _i in range(num_articulations_per_world):
@@ -6411,7 +6665,7 @@ class TestActuatorSelectionAPI(unittest.TestCase):
 
         actuator = model.actuators[0]
 
-        kp_values = joint_view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy().copy()
+        kp_values = joint_view.get_actuator_parameter(actuator, actuator.control, "kp").numpy().copy()
 
         if use_multiple_artics_per_view:
             self.assertEqual(kp_values.shape, (num_worlds, 2))
@@ -6431,7 +6685,7 @@ class TestActuatorSelectionAPI(unittest.TestCase):
             mask = wp.array([False, True, False], dtype=bool, device=model.device)
 
         wp_kp = wp.array(kp_values, dtype=float, device=model.device)
-        joint_view.set_actuator_parameter(actuator, actuator.drive, "kp", wp_kp, mask=mask)
+        joint_view.set_actuator_parameter(actuator, actuator.control, "kp", wp_kp, mask=mask)
 
         expected_kp = []
         if use_mask:
@@ -6521,7 +6775,7 @@ class TestActuatorSelectionAPI(unittest.TestCase):
                     1200.0,
                 ]
 
-        measured_kp = actuator.drive.kp.numpy()
+        measured_kp = actuator.control.kp.numpy()
         for i in range(num_actuators):
             self.assertAlmostEqual(
                 expected_kp[i],
@@ -6550,7 +6804,7 @@ class TestActuatorSelectionAPI(unittest.TestCase):
         ]
         template.add_articulation(joints, label="robot")
         template.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=[template.joint_qd_start[j] for j in joints],
             kp=5.0,
             transmission=(TransmissionFixed, {"gear": [1.0, 2.0]}),
@@ -6561,7 +6815,7 @@ class TestActuatorSelectionAPI(unittest.TestCase):
         view = ArticulationView(model, "robot")
         actuator = model.actuators[0]
 
-        kp = view.get_actuator_parameter(actuator, actuator.drive, "kp")
+        kp = view.get_actuator_parameter(actuator, actuator.control, "kp")
         np.testing.assert_allclose(kp.numpy().reshape(view.world_count, -1), [[5.0, 0.0]] * view.world_count)
         with self.assertRaisesRegex(ValueError, "one entry per actuator"):
             view.get_actuator_parameter(actuator, actuator.transmission, "gear")
@@ -6582,7 +6836,7 @@ class TestActuatorSelectionAPI(unittest.TestCase):
             with self.subTest(shape=mask.shape, dtype=mask.dtype, device=mask.device):
                 with patch.object(wp, "launch") as launch:
                     with self.assertRaisesRegex(ValueError, message):
-                        view.set_actuator_parameter(actuator, actuator.drive, "kp", values, mask=mask)
+                        view.set_actuator_parameter(actuator, actuator.control, "kp", values, mask=mask)
                     launch.assert_not_called()
 
     def test_selection_api_updates_implicit_solve(self):
@@ -6613,9 +6867,9 @@ class TestActuatorSelectionAPI(unittest.TestCase):
         )
 
         view = ArticulationView(model, "*", verbose=False)
-        np.testing.assert_allclose(view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy(), [[kp1]])
-        view.set_actuator_parameter(actuator, actuator.drive, "kp", wp.array([[kp2]], dtype=float, device=device))
-        np.testing.assert_allclose(actuator.drive.kp.numpy(), [kp2])
+        np.testing.assert_allclose(view.get_actuator_parameter(actuator, actuator.control, "kp").numpy(), [[kp1]])
+        view.set_actuator_parameter(actuator, actuator.control, "kp", wp.array([[kp2]], dtype=float, device=device))
+        np.testing.assert_allclose(actuator.control.kp.numpy(), [kp2])
 
         control.joint_f.zero_()
         _refresh_and_step(actuator, response, state, control, h)
@@ -6623,10 +6877,10 @@ class TestActuatorSelectionAPI(unittest.TestCase):
         self.assertAlmostEqual(control.joint_f.numpy()[0], expected, delta=abs(expected) * 1e-4)
 
         # Re-installing must keep the same pack, so a direct assign still lands.
-        pack = actuator.drive._param_pack
+        pack = actuator.control._param_pack
         actuator.set_effort_mode_implicit(response=response)
-        self.assertIs(actuator.drive._param_pack, pack)
-        actuator.drive.kp.assign(np.array([kp1], dtype=np.float32))
+        self.assertIs(actuator.control._param_pack, pack)
+        actuator.control.kp.assign(np.array([kp1], dtype=np.float32))
         control.joint_f.zero_()
         _refresh_and_step(actuator, response, state, control, h)
         expected = _expected_implicit_pd(model, state, kp1, kd_val, target, h)
@@ -6714,12 +6968,12 @@ class TestStateReset(unittest.TestCase):
             return wp.array(vals, dtype=wp.float32, device=device)
 
         indices = wp.array(list(range(n)), dtype=wp.uint32, device=device)
-        ctrl = DrivePID(
+        ctrl = ActuatorControlPID(
             kp=_f([50.0] * n),
             ki=_f([10.0] * n),
             kd=_f([5.0] * n),
             integral_max=_f([math.inf] * n),
-            const_effort=_f([0.0] * n),
+            bias=_f([0.0] * n),
         )
         ctrl.finalize(device, n)
 
@@ -6750,7 +7004,7 @@ class TestStateReset(unittest.TestCase):
         self.assertTrue(all(v > 0 for v in integral_before), "integrals should have accumulated")
 
         mask = wp.array([True, False, True], dtype=wp.bool, device=device)
-        with patch("newton._src.actuators.drives.drive_pid.wp.launch", wraps=wp.launch) as launch:
+        with patch("newton._src.actuators.controls.control_pid.wp.launch", wraps=wp.launch) as launch:
             state_0.reset(mask)
 
         launch.assert_called_once()
@@ -6762,7 +7016,7 @@ class TestStateReset(unittest.TestCase):
         self.assertAlmostEqual(integral_after[2], 0.0, places=6, msg="DOF 2 should be reset")
 
     def test_pid_masked_reset_rejects_invalid_mask(self):
-        state = DrivePID.State(integral=wp.zeros(3, dtype=wp.float32, device="cpu"))
+        state = ActuatorControlPID.State(integral=wp.zeros(3, dtype=wp.float32, device="cpu"))
 
         with self.assertRaisesRegex(ValueError, "one-dimensional Boolean array"):
             state.reset(wp.zeros(3, dtype=wp.int32, device="cpu"))
@@ -6773,7 +7027,7 @@ class TestStateReset(unittest.TestCase):
 
     @unittest.skipUnless(wp.get_cuda_device_count() > 0, "CUDA device required")
     def test_pid_masked_reset_rejects_wrong_device(self):
-        state = DrivePID.State(integral=wp.zeros(3, dtype=wp.float32, device="cuda:0"))
+        state = ActuatorControlPID.State(integral=wp.zeros(3, dtype=wp.float32, device="cuda:0"))
         mask = wp.zeros(3, dtype=wp.bool, device="cpu")
 
         with self.assertRaisesRegex(ValueError, "mask device .* must match integral device"):
@@ -6790,7 +7044,12 @@ class TestStateReset(unittest.TestCase):
         template.add_articulation([joint])
         dof = template.joint_qd_start[joint]
         template.add_actuator(
-            DrivePID, index=dof, kp=50.0, ki=10.0, kd=5.0, command_interface=(CommandInterfaceDelay, {"delay_steps": 2})
+            ActuatorControlPID,
+            index=dof,
+            kp=50.0,
+            ki=10.0,
+            kd=5.0,
+            command_interface=(CommandInterfaceDelay, {"delay_steps": 2}),
         )
 
         builder = newton.ModelBuilder()
@@ -6814,7 +7073,7 @@ class TestStateReset(unittest.TestCase):
             state_0, state_1 = state_1, state_0
 
         self.assertTrue(all(p > 0 for p in _delay_state_of(state_0).num_pushes.numpy()))
-        self.assertTrue(all(v > 0 for v in state_0.drive_state.integral.numpy()))
+        self.assertTrue(all(v > 0 for v in state_0.control_state.integral.numpy()))
 
         mask = wp.array([True, False], dtype=wp.bool, device=device)
         state_0.reset(mask)
@@ -6822,9 +7081,9 @@ class TestStateReset(unittest.TestCase):
         self.assertEqual(_delay_state_of(state_0).num_pushes.numpy()[0], 0, "env 0 delay should be reset")
         self.assertGreater(_delay_state_of(state_0).num_pushes.numpy()[1], 0, "env 1 delay should be untouched")
         self.assertAlmostEqual(
-            state_0.drive_state.integral.numpy()[0], 0.0, places=6, msg="env 0 integral should be reset"
+            state_0.control_state.integral.numpy()[0], 0.0, places=6, msg="env 0 integral should be reset"
         )
-        self.assertGreater(state_0.drive_state.integral.numpy()[1], 0.0, msg="env 1 integral should be untouched")
+        self.assertGreater(state_0.control_state.integral.numpy()[1], 0.0, msg="env 1 integral should be untouched")
 
 
 # ---------------------------------------------------------------------------
@@ -6870,7 +7129,7 @@ class TestDelayGraphCapture(unittest.TestCase):
         builder.add_articulation([joint])
         dof = builder.joint_qd_start[joint]
         builder.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=dof,
             kp=200.0,
             kd=10.0,
@@ -6964,7 +7223,7 @@ class TestActuatorStateAssign(unittest.TestCase):
         joint = builder.add_joint_revolute(parent=-1, child=link, axis=newton.Axis.Z)
         builder.add_articulation([joint])
         builder.add_actuator(
-            DrivePID,
+            ActuatorControlPID,
             index=builder.joint_qd_start[joint],
             kp=0.0,
             ki=1.0,
@@ -6977,32 +7236,32 @@ class TestActuatorStateAssign(unittest.TestCase):
         delay_fields = ("buffer_pos", "buffer_vel", "buffer_act", "num_pushes", "write_idx")
         for value, name in enumerate(delay_fields, start=1):
             getattr(_delay_state_of(advanced), name).fill_(value)
-        advanced.drive_state.integral.fill_(6.0)
+        advanced.control_state.integral.fill_(6.0)
 
         current.assign(advanced)
 
         for value, name in enumerate(delay_fields, start=1):
             with self.subTest(name=name):
                 np.testing.assert_array_equal(getattr(_delay_state_of(current), name).numpy(), value)
-        np.testing.assert_array_equal(current.drive_state.integral.numpy(), 6.0)
+        np.testing.assert_array_equal(current.control_state.integral.numpy(), 6.0)
 
-    def test_assign_delegates_to_custom_drive_state(self):
+    def test_assign_delegates_to_custom_control_state(self):
         """Delegate nested and slotted storage to the custom drive state."""
 
-        class _CustomState(DriveBase.State):
+        class _CustomState(ActuatorControlBase.State):
             __slots__ = ("nested",)
 
             def __init__(self, num_actuators: int, device: wp.Device):
                 self.nested = types.SimpleNamespace(value=wp.zeros(num_actuators, dtype=wp.float32, device=device))
 
-            def assign(self, other: DriveBase.State) -> None:
+            def assign(self, other: ActuatorControlBase.State) -> None:
                 self.nested.value.assign(other.nested.value)
 
         device = wp.get_device()
         current, advanced = _CustomState(1, device), _CustomState(1, device)
         advanced.nested.value.fill_(1.0)
 
-        Actuator.State(drive_state=current).assign(Actuator.State(drive_state=advanced))
+        Actuator.State(control_state=current).assign(Actuator.State(control_state=advanced))
 
         self.assertEqual(current.nested.value.numpy()[0], 1.0)
         self.assertIsNot(current.nested, advanced.nested)
@@ -7011,7 +7270,7 @@ class TestActuatorStateAssign(unittest.TestCase):
         """Copy a custom slotted dataclass through the default implementation."""
 
         @dataclass(slots=True)
-        class _CustomState(DriveBase.State):
+        class _CustomState(ActuatorControlBase.State):
             value: wp.array | None = None
 
         device = wp.get_device()
@@ -7019,7 +7278,7 @@ class TestActuatorStateAssign(unittest.TestCase):
         advanced = _CustomState(wp.ones(1, dtype=wp.float32, device=device))
         destination = current.value
 
-        Actuator.State(drive_state=current).assign(Actuator.State(drive_state=advanced))
+        Actuator.State(control_state=current).assign(Actuator.State(control_state=advanced))
 
         self.assertIs(current.value, destination)
         self.assertEqual(current.value.numpy()[0], 1.0)
@@ -7029,22 +7288,22 @@ class TestActuatorStateAssign(unittest.TestCase):
         device = wp.get_device()
         cases = (
             (
-                DriveNeuralMLP.State(
+                ActuatorControlNeuralMLP.State(
                     pos_error_history=wp.zeros((2, 1), dtype=wp.float32, device=device),
                     vel_history=wp.zeros((2, 1), dtype=wp.float32, device=device),
                 ),
-                DriveNeuralMLP.State(
+                ActuatorControlNeuralMLP.State(
                     pos_error_history=wp.ones((2, 1), dtype=wp.float32, device=device),
                     vel_history=wp.ones((2, 1), dtype=wp.float32, device=device),
                 ),
                 ("pos_error_history", "vel_history"),
             ),
             (
-                DriveNeuralLSTM.State(
+                ActuatorControlNeuralLSTM.State(
                     hidden=wp.zeros((1, 1, 2), dtype=wp.float32, device=device),
                     cell=wp.zeros((1, 1, 2), dtype=wp.float32, device=device),
                 ),
-                DriveNeuralLSTM.State(
+                ActuatorControlNeuralLSTM.State(
                     hidden=wp.ones((1, 1, 2), dtype=wp.float32, device=device),
                     cell=wp.ones((1, 1, 2), dtype=wp.float32, device=device),
                 ),
@@ -7054,29 +7313,29 @@ class TestActuatorStateAssign(unittest.TestCase):
 
         for current, advanced, fields in cases:
             destinations = {name: getattr(current, name) for name in fields}
-            Actuator.State(drive_state=current).assign(Actuator.State(drive_state=advanced))
+            Actuator.State(control_state=current).assign(Actuator.State(control_state=advanced))
             for name in fields:
                 destination = destinations[name]
                 self.assertIs(getattr(current, name), destination)
                 np.testing.assert_array_equal(destination.numpy(), 1.0)
 
-    def test_assign_rejects_undecorated_custom_drive_state(self):
+    def test_assign_rejects_undecorated_custom_control_state(self):
         """Reject an undeclared custom state rather than silently skipping it."""
 
-        class _CustomState(DriveBase.State):
+        class _CustomState(ActuatorControlBase.State):
             def __init__(self, device: wp.Device):
                 self.value = wp.zeros(1, dtype=wp.float32, device=device)
 
         current = _CustomState(wp.get_device())
         advanced = _CustomState(wp.get_device())
         with self.assertRaisesRegex(NotImplementedError, "decorated with @dataclass or implement assign"):
-            Actuator.State(drive_state=current).assign(Actuator.State(drive_state=advanced))
+            Actuator.State(control_state=current).assign(Actuator.State(control_state=advanced))
 
     def test_assign_rejects_undeclared_attribute(self):
         """Reject an attribute present on only one otherwise compatible state."""
 
         @dataclass
-        class _CustomState(DriveBase.State):
+        class _CustomState(ActuatorControlBase.State):
             value: wp.array | None = None
 
         device = wp.get_device()
@@ -7085,16 +7344,16 @@ class TestActuatorStateAssign(unittest.TestCase):
         current.extra = None
 
         with self.assertRaisesRegex(ValueError, "undeclared state attributes: extra"):
-            Actuator.State(drive_state=current).assign(Actuator.State(drive_state=advanced))
+            Actuator.State(control_state=current).assign(Actuator.State(control_state=advanced))
 
     @requires("torch")
     def test_assign_copies_torch_state_without_aliasing(self):
         """Copy Torch-backed drive state without aliasing the source tensors."""
         with _torch.inference_mode():
-            current = DriveNeuralLSTM.State(hidden=_torch.zeros((1, 1, 1)), cell=_torch.zeros((1, 1, 1)))
-            advanced = DriveNeuralLSTM.State(hidden=_torch.ones((1, 1, 1)), cell=_torch.ones((1, 1, 1)))
+            current = ActuatorControlNeuralLSTM.State(hidden=_torch.zeros((1, 1, 1)), cell=_torch.zeros((1, 1, 1)))
+            advanced = ActuatorControlNeuralLSTM.State(hidden=_torch.ones((1, 1, 1)), cell=_torch.ones((1, 1, 1)))
 
-        Actuator.State(drive_state=current).assign(Actuator.State(drive_state=advanced))
+        Actuator.State(control_state=current).assign(Actuator.State(control_state=advanced))
 
         self.assertIsNot(current.hidden, advanced.hidden)
         self.assertIsNot(current.cell, advanced.cell)
@@ -7106,16 +7365,16 @@ class TestActuatorStateAssign(unittest.TestCase):
 
     def test_assign_rejects_mismatched_components(self):
         """Raise rather than silently skip when only one state holds a component."""
-        state = DrivePID.State(integral=wp.zeros(1, dtype=wp.float32, device=wp.get_device()))
-        with self.assertRaisesRegex(ValueError, "drive_state"):
-            Actuator.State(drive_state=state).assign(Actuator.State())
+        state = ActuatorControlPID.State(integral=wp.zeros(1, dtype=wp.float32, device=wp.get_device()))
+        with self.assertRaisesRegex(ValueError, "control_state"):
+            Actuator.State(control_state=state).assign(Actuator.State())
 
 
 @unittest.skipUnless(
     wp.get_device().is_cuda and wp.is_mempool_enabled(wp.get_device()),
     "CUDA graph capture requires CUDA device with memory pools",
 )
-class TestDriveStateGraphCapture(unittest.TestCase):
+class TestActuatorControlStateGraphCapture(unittest.TestCase):
     """Drive state must advance per replay, not only for an even captured step count.
 
     A PID with only ``ki`` set, held at a constant position error by a model no
@@ -7146,7 +7405,7 @@ class TestDriveStateGraphCapture(unittest.TestCase):
         body = builder.add_link(com=wp.vec3(0.5, 0.0, 0.0), inertia=_POINT_MASS_INERTIA, mass=1.0)
         joint = builder.add_joint_revolute(parent=-1, child=body, axis=newton.Axis.Z)
         builder.add_articulation([joint])
-        builder.add_actuator(DrivePID, index=builder.joint_qd_start[joint], kp=0.0, ki=self.KI, kd=0.0)
+        builder.add_actuator(ActuatorControlPID, index=builder.joint_qd_start[joint], kp=0.0, ki=self.KI, kd=0.0)
         model = builder.finalize(device=device)
 
         actuator = model.actuators[0]
@@ -7175,8 +7434,8 @@ class TestDriveStateGraphCapture(unittest.TestCase):
         else:
             # Module loading and lazy allocation have to happen before a capture.
             s0, s1 = run(s0, s1, 1)
-            s0.drive_state.integral.zero_()
-            s1.drive_state.integral.zero_()
+            s0.control_state.integral.zero_()
+            s1.control_state.integral.zero_()
             graphs = {}
             for _ in range(self.STEPS // steps_per_graph):
                 # Keying on the current buffer builds one graph per orientation.
@@ -7188,7 +7447,7 @@ class TestDriveStateGraphCapture(unittest.TestCase):
                 graph, (s0, s1) = graphs[key]
                 wp.capture_launch(graph)
             self.assertLessEqual(len(graphs), 2, msg="alternating parity needs at most two graphs")
-        return float(s0.drive_state.integral.numpy()[0])
+        return float(s0.control_state.integral.numpy()[0])
 
     def test_pid_integral_advances_per_replay_boundary_assign(self):
         """Assign at an odd-length region's boundary and match the eager integral."""
@@ -7287,7 +7546,7 @@ class TestNeuralActuatorUsdParsing(unittest.TestCase):
 
         act_prim = stage.DefinePrim("/World/Robot/NeuralActuator", "NewtonActuator")
         act_schemas = Sdf.TokenListOp()
-        act_schemas.prependedItems = ["NewtonNeuralControlAPI", "NewtonDCMotorClampingAPI"]
+        act_schemas.prependedItems = ["NewtonNeuralControlAPI", "NewtonEffortSpeedClampingAPI"]
         act_prim.SetMetadata("apiSchemas", act_schemas)
         act_prim.CreateRelationship("newton:targets").SetTargets([Sdf.Path("/World/Robot/Joint1")])
         act_prim.CreateAttribute("newton:modelPath", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(model_path))
@@ -7306,13 +7565,13 @@ class TestNeuralActuatorUsdParsing(unittest.TestCase):
 
         parsed = parse_actuator_prim(prim)
         self.assertIsNotNone(parsed)
-        self.assertEqual(parsed.drive_class, DriveNeuralMLP)
-        self.assertEqual(parsed.drive_kwargs["model_path"], model_path)
+        self.assertEqual(parsed.control_class, ActuatorControlNeuralMLP)
+        self.assertEqual(parsed.control_kwargs["model_path"], model_path)
         self.assertEqual(parsed.target_path, "/World/Robot/Joint1")
 
         self.assertEqual(len(parsed.component_specs), 1)
         cls, kwargs = parsed.component_specs[0]
-        self.assertEqual(cls, ClampingDCMotor)
+        self.assertEqual(cls, ClampingEffortSpeed)
         self.assertAlmostEqual(kwargs["saturation_effort"], 100.0)
 
     @requires("onnx")
@@ -7324,8 +7583,8 @@ class TestNeuralActuatorUsdParsing(unittest.TestCase):
 
         parsed = parse_actuator_prim(prim)
         self.assertIsNotNone(parsed)
-        self.assertEqual(parsed.drive_class, DriveNeuralLSTM)
-        self.assertEqual(parsed.drive_kwargs["model_path"], model_path)
+        self.assertEqual(parsed.control_class, ActuatorControlNeuralLSTM)
+        self.assertEqual(parsed.control_kwargs["model_path"], model_path)
 
     def test_usd_torch_checkpoint_requires_opt_in(self):
         """Require a valid model path and trust before importing a Torch checkpoint."""
@@ -7394,10 +7653,10 @@ class TestTargetPosIndicesSeparation(unittest.TestCase):
         pos_indices = _a([3], dtype=wp.uint32)  # coord index 3 (joint_q layout)
         target_pos_indices = _a([1], dtype=wp.uint32)  # index 1 in a custom target buffer
 
-        ctrl = DrivePD(kp=_a([kp]), kd=_a([0.0]), const_effort=_a([0.0]))
+        ctrl = ActuatorControlPD(kp=_a([kp]), kd=_a([0.0]), bias=_a([0.0]))
         actuator = Actuator(
             indices=indices,
-            drive=ctrl,
+            control=ctrl,
             pos_indices=pos_indices,
             target_pos_indices=target_pos_indices,
         )
@@ -7445,11 +7704,11 @@ class TestControlTargetAttrDefaults(unittest.TestCase):
     def _actuator(self, **kwargs):
         device = wp.get_device()
         indices = wp.array([0], dtype=wp.uint32, device=device)
-        drive = DrivePD(
+        drive = ActuatorControlPD(
             kp=wp.array([10.0], dtype=wp.float32, device=device),
             kd=wp.array([0.0], dtype=wp.float32, device=device),
         )
-        return Actuator(indices=indices, drive=drive, **kwargs)
+        return Actuator(indices=indices, control=drive, **kwargs)
 
     def test_omitted_attrs_default_to_canonical_names(self):
         """Verify omitted attributes select canonical names."""

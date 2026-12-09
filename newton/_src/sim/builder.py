@@ -124,7 +124,7 @@ if TYPE_CHECKING:
 
     from ..actuators.clamping.base import ClampingBase
     from ..actuators.command_interfaces.base import CommandInterfaceBase
-    from ..actuators.drives.base import DriveBase
+    from ..actuators.controls.base import ActuatorControlBase
     from ..actuators.motor_dc import MotorDC
     from ..actuators.power_supplies.base import PowerSupplyBase
     from ..actuators.sensors.base import ActuatorSensorBase
@@ -242,6 +242,9 @@ def _broadcast_triangle_opacities(value: Any, triangle_count: int) -> np.ndarray
 _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
     "ModelBuilder.add_actuator(delay_steps=...) is deprecated in Newton 1.9; "
     "use command_interface=(CommandInterfaceDelay, {'delay_steps': ...}) instead."
+)
+_ACTUATOR_DRIVE_CLASS_DEPRECATION_MSG = (
+    "ModelBuilder.add_actuator(drive_class=...) is deprecated in Newton 1.9; use control_class=... instead."
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
@@ -1088,14 +1091,14 @@ class ModelBuilder:
         Each element in ``indices`` and ``pos_indices`` is
         the DOF index of the actuator's joint, or a tuple holding one DOF index
         per driven joint when the actuator drives several.  The entry key is
-        ``(drive_class, command_interface_key, clamping_key, drive_shared_key, motor_key,
+        ``(control_class, command_interface_key, clamping_key, control_shared_key, motor_key,
         sensor_key, transmission_key, joint_count)``
         where shared params (e.g. ``model_path``, lookup tables) must
         be identical across all actuators in a group.  Per-actuator params
         such as delay step values may differ within a group.
         """
 
-        drive_class: type  # DriveBase subclass (e.g. DrivePD)
+        drive_class: type  # ActuatorControlBase subclass (e.g. ActuatorControlPD)
         clamping_classes: tuple  # Tuple of Clamping subclass types (in order)
         clamping_shared_kwargs: tuple  # Tuple of dicts: shared kwargs per clamping class
         drive_shared_kwargs: dict  # Shared drive kwargs (e.g. model_path)
@@ -3001,7 +3004,7 @@ class ModelBuilder:
         """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
         self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
-        """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
+        """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by control class and shared params."""
         self._power_supply_entries: dict[type, ModelBuilder._PowerSupplyEntry] = {}
         """Power supply entry groups accumulated from :meth:`add_power_supply`, keyed by power supply class."""
 
@@ -3134,9 +3137,43 @@ class ModelBuilder:
             return joint_type == JointType.FIXED
         return True
 
-    def _shape_filters_parent(self, shape: int) -> bool:
-        """Whether a shape takes part in parent-child filtering: it collides and its config did not opt out."""
-        return bool(self.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES) and self.shape_collision_filter_parent[shape]
+    def _shape_filters_parent(self, shape: int, world: int = -1) -> bool:
+        """Whether a colliding shape participates in parent filtering in the given world."""
+        return (
+            bool(self.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES)
+            and self.shape_collision_filter_parent[shape]
+            and (world < 0 or self.shape_world[shape] in (-1, world))
+        )
+
+    def _world_filter_shapes(self, world: int, *, static: bool) -> list[int]:
+        """Return participating static or world-joint child shapes visible to an incoming copy.
+
+        A shape is visible if its world matches the copy's world or either world is global (``-1``).
+        """
+        roots = self.joint_children.get(-1, ())
+        candidates = self.body_shapes[-1] if static else roots
+        if not candidates:
+            return []
+        shape_world = self.shape_world
+        if world >= 0 and len(shape_world) and 0 <= shape_world[-1] < world:
+            # Fresh world, no global tail: only the global prefix can pair. Avoid walking
+            # roots/static shapes from every previous add_world() to find that small prefix.
+            if shape_world[0] >= 0:
+                return []
+            stop = bisect_left(shape_world, 0)
+            if stop < len(candidates):
+                result = []
+                for shape in range(stop):
+                    body = self.shape_body[shape]
+                    if (body == -1) != static or not self._shape_filters_parent(shape):
+                        continue
+                    if static or any(
+                        p == -1 and self.joint_collision_filter_parent[j] for p, j in self.joint_parents.get(body, ())
+                    ):
+                        result.append(shape)
+                return result
+        bodies = (-1,) if static else (b for b, j in roots if self.joint_collision_filter_parent[j])
+        return [s for b in bodies for s in self.body_shapes[b] if self._shape_filters_parent(s, world)]
 
     @staticmethod
     def _custom_attribute_specs_match(existing: CustomAttribute, incoming: CustomAttribute) -> bool:
@@ -3824,7 +3861,7 @@ class ModelBuilder:
 
     def add_actuator(
         self,
-        drive_class: type[DriveBase] | None = None,
+        control_class: type[ActuatorControlBase] | None = None,
         index: int | Sequence[int] | None = None,
         clamping: list[tuple[type[ClampingBase], dict[str, Any]]] | None = None,
         delay_steps: int | None = None,
@@ -3834,12 +3871,13 @@ class ModelBuilder:
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
         sensor: tuple[type[ActuatorSensorBase], dict[str, Any]] | None = None,
         transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
+        drive_class: type[ActuatorControlBase] | None = None,
         **kwargs: Any,
     ) -> int:
         """Add an external actuator.
 
         External actuators apply forces computed outside the physics engine.
-        Multiple calls with the same *drive_class*, *clamping*, *command_interface*,
+        Multiple calls with the same *control_class*, *clamping*, *command_interface*,
         *motor*, *sensor* and *transmission* types, the same number of driven
         joints, and identical shared parameters are
         accumulated into one
@@ -3848,7 +3886,7 @@ class ModelBuilder:
         such as delay step values, may differ within the same group.
 
         Args:
-            drive_class: Drive class (e.g. :class:`~newton.actuators.DrivePD`).
+            control_class: Control class (e.g. :class:`~newton.actuators.ActuatorControlPD`).
             index: DOF index of the driven joint into ``joint_qd``-shaped
                 arrays (velocities; also velocity targets and feedforward with
                 the default transmission, and forces), or a sequence with one DOF per driven joint. With more
@@ -3856,8 +3894,8 @@ class ModelBuilder:
                 :class:`~newton.actuators.TransmissionDirect` must map them
                 onto one actuator coordinate.
             clamping: Optional list of ``(ClampingClass, kwargs)`` tuples applied
-                post-drive. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
-                Clamps must accept the drive output space. DUTY clamps run
+                post-control. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
+                Clamps must accept the control output space. DUTY clamps run
                 before the motor; EFFORT clamps require an actuator without a motor.
             delay_steps: Deprecated in Newton 1.9; use
                 ``command_interface=(CommandInterfaceDelay, {"delay_steps": ...})`` instead.
@@ -3868,7 +3906,7 @@ class ModelBuilder:
                 where ``joint_q`` and ``joint_qd`` have different layouts. Takes
                 one index per driven joint, like *index*.
             command_interface: Optional ``(CommandInterfaceClass, kwargs)`` tuple that
-                transforms the targets and feedforward before the drive.
+                transforms the targets and feedforward before the control.
                 E.g. ``(CommandInterfaceDelay, {"delay_steps": 3})``.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
                 clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
@@ -3889,9 +3927,10 @@ class ModelBuilder:
                 feedforward are per actuator, in
                 ``Control.actuator_target_pos``, ``actuator_target_vel`` and
                 ``actuator_feedforward``, which :meth:`finalize` registers;
-                drive gains, targets and clamp limits are then in actuator
+                control gains, targets and clamp limits are then in actuator
                 units.
-            **kwargs: Per-actuator drive parameters (e.g. ``kp``, ``kd``).
+            drive_class: Deprecated in Newton 1.9; use *control_class* instead.
+            **kwargs: Per-actuator control parameters (e.g. ``kp``, ``kd``).
 
         Returns:
             The index of the actuator in per-actuator arrays, e.g. for
@@ -3907,11 +3946,16 @@ class ModelBuilder:
                 value per driven joint; a joint parameter of the sensor
                 does not name a single-DOF joint of the current
                 world or a global joint, of the type of the first joint of
-                *index*; or the drive and clamps do not match the modeling
+                *index*; or the control and clamps do not match the modeling
                 path: DUTY with a motor, EFFORT without one.
         """
-        if drive_class is None:
-            raise TypeError("add_actuator() requires 'drive_class'")
+        if drive_class is not None:
+            if control_class is not None:
+                raise TypeError("add_actuator: specify only one of 'control_class' and deprecated 'drive_class'")
+            warnings.warn(_ACTUATOR_DRIVE_CLASS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            control_class = drive_class
+        if control_class is None:
+            raise TypeError("add_actuator() requires 'control_class'")
 
         if index is None:
             raise TypeError("add_actuator() missing required argument: 'index'")
@@ -3986,19 +4030,24 @@ class ModelBuilder:
             warnings.warn(_ACTUATOR_DELAY_STEPS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
             command_interface = (CommandInterfaceDelay, {"delay_steps": delay_steps})
 
-        # --- Resolve drive kwargs and separate shared from per-DOF ---
-        resolved_drive = drive_class.resolve_arguments(kwargs)
-        unrecognized = set(kwargs) - set(resolved_drive)
+        # --- Resolve control kwargs and separate shared from per-DOF ---
+        resolved_control = control_class.resolve_arguments(kwargs)
+        unrecognized = set(kwargs) - set(resolved_control)
+        from ..actuators.controls.control_pd import ActuatorControlPD  # noqa: PLC0415
+        from ..actuators.controls.control_pid import ActuatorControlPID  # noqa: PLC0415
+
+        if issubclass(control_class, (ActuatorControlPD, ActuatorControlPID)):
+            unrecognized.discard("const_effort")
         if unrecognized:
             warnings.warn(
-                f"add_actuator: {drive_class.__name__} ignoring "
+                f"add_actuator: {control_class.__name__} ignoring "
                 f"unrecognized parameter(s): {', '.join(sorted(unrecognized))}",
                 NewtonWarning,
                 stacklevel=2,
             )
-        drive_shared_names = getattr(drive_class, "SHARED_PARAMS", set())
-        drive_shared = {k: resolved_drive[k] for k in drive_shared_names if k in resolved_drive}
-        drive_array_params = {k: v for k, v in resolved_drive.items() if k not in drive_shared_names}
+        control_shared_names = getattr(control_class, "SHARED_PARAMS", set())
+        control_shared = {k: resolved_control[k] for k in control_shared_names if k in resolved_control}
+        control_array_params = {k: v for k, v in resolved_control.items() if k not in control_shared_names}
 
         # --- Resolve per-clamping kwargs and separate shared from per-DOF ---
         clamping_classes = tuple(cc for cc, _ in clamping)
@@ -4086,14 +4135,14 @@ class ModelBuilder:
         from ..actuators.space import _validate_spaces  # noqa: PLC0415
 
         _validate_spaces(
-            resolved_drive.get("output_space", drive_class.output_space),
+            resolved_control.get("output_space", control_class.output_space),
             (cc.input_space for cc in clamping_classes),
             motor is not None,
         )
 
         # --- Build entry key: identifies a group of compatible actuators ---
-        # Groups differ when drive class, command interface type/shared-params,
-        # clamping types/shared-params, drive shared params, motor
+        # Groups differ when control class, command interface type/shared-params,
+        # clamping types/shared-params, control shared params, motor
         # type/shared-params, sensor type/shared-params, transmission
         # type/shared-params or the number of driven joints differ.
         def _make_hashable(v: Any) -> Any:
@@ -4101,7 +4150,7 @@ class ModelBuilder:
                 return tuple(v)
             return v
 
-        drive_shared_key = tuple(sorted((k, _make_hashable(v)) for k, v in drive_shared.items()))
+        control_shared_key = tuple(sorted((k, _make_hashable(v)) for k, v in control_shared.items()))
         clamping_key = tuple(
             (cc, tuple(sorted((k, _make_hashable(v)) for k, v in shared.items())))
             for cc, shared in zip(clamping_classes, clamping_shared_list, strict=True)
@@ -4117,10 +4166,10 @@ class ModelBuilder:
             tuple(sorted((k, _make_hashable(v)) for k, v in transmission_shared.items())),
         )
         entry_key = (
-            drive_class,
+            control_class,
             command_interface_key,
             clamping_key,
-            drive_shared_key,
+            control_shared_key,
             motor_key,
             sensor_key,
             transmission_key,
@@ -4130,10 +4179,10 @@ class ModelBuilder:
         entry = self._actuator_entries.setdefault(
             entry_key,
             ModelBuilder._ActuatorEntry(
-                drive_class=drive_class,
+                drive_class=control_class,
                 clamping_classes=clamping_classes,
                 clamping_shared_kwargs=clamping_shared_kwargs,
-                drive_shared_kwargs=drive_shared,
+                drive_shared_kwargs=control_shared,
                 indices=[],
                 pos_indices=[],
                 drive_args=[],
@@ -4154,7 +4203,7 @@ class ModelBuilder:
         self.actuator_count += 1
         entry.indices.append(_entry_index(input_dofs))
         entry.pos_indices.append(_entry_index(input_pos))
-        entry.drive_args.append(drive_array_params)
+        entry.drive_args.append(control_array_params)
         entry.clamping_args.append(clamping_array_params_list)
         if command_interface_class is not None:
             entry.command_interface_args.append(command_interface_array_params)
@@ -4587,6 +4636,12 @@ class ModelBuilder:
             approximating afterwards produces the same shared result but processes
             every replicated shape.
 
+        .. tip::
+            Add global entities (world ``-1``), such as a ground plane, before calling this method, and set attribute
+            values shared by all copies on ``builder``. Adding entities or accessing per-entity attributes afterward
+            converts each attribute it touches to a Python list, which slows down model building. Values that differ
+            between copies must still be set on this builder after replication.
+
         Args:
             builder: The builder to replicate. All entities from this builder will be copied.
             copy_count: The number of copies to add.
@@ -4667,6 +4722,61 @@ class ModelBuilder:
             if gc_was_enabled:
                 gc.enable()
 
+    def _copy_shape_filters(self, builder: ModelBuilder, worlds: np.ndarray, starts: np.ndarray) -> None:
+        """Copy source exclusions and filter static shapes against world-joint child shapes across the merge."""
+        template = builder._materialized_filter_template() if builder._shape_collision_filter_pairs else ()
+        shared = len(worlds) > 1 and worlds[0] == worlds[-1]
+        within_batch = shared or builder.world_count > 1
+        with self._raw_array_access(), builder._raw_array_access():
+            src_static = (
+                builder._world_filter_shapes(-1, static=True) if within_batch or self.joint_children.get(-1) else []
+            )
+            src_children = (
+                builder._world_filter_shapes(-1, static=False) if within_batch or self.body_shapes[-1] else []
+            )
+            world = int(worlds[0])
+            static = self._world_filter_shapes(world, static=True) if src_children else []
+            children = self._world_filter_shapes(world, static=False) if src_static else []
+            extra = set()
+            if builder.world_count > 1 and src_static and src_children:
+                shape_world = builder.shape_world
+                # Flattening source worlds makes previously disjoint shapes neighbors. Leave
+                # previously compatible pairs alone: the caller may have removed them.
+                extra = {
+                    (min(a, b), max(a, b))
+                    for a in src_static
+                    if shape_world[a] >= 0
+                    for b in src_children
+                    if shape_world[b] not in (-1, shape_world[a])
+                }
+                if extra:
+                    extra.difference_update((min(a, b), max(a, b)) for a, b in template)
+
+        # Replay the flattening delta as a second block. The original template keeps its
+        # identity across merges; every copy in this batch shares the same delta tuple.
+        templates = tuple(t for t in (template, tuple(sorted(extra))) if t)
+        shared = shared and bool(src_static and src_children)
+        if not (templates or static or children or shared):
+            return
+        pairs = self._shape_collision_filter_pairs
+        for world, start in zip(worlds.tolist(), starts.tolist(), strict=True):
+            for local in templates:
+                if isinstance(pairs, _BuilderShapeCollisionFilterPairs):
+                    pairs.extend_offset(
+                        local, start, world=world if world >= 0 else None, shape_count=builder.shape_count
+                    )
+                else:
+                    pairs.extend((a + start, b + start) for a, b in local)
+            for a in static:
+                for b in src_children:
+                    pairs.append((a, start + b))
+            for a in children:
+                for b in src_static:
+                    pairs.append((a, start + b))
+            if shared:
+                static.extend(start + s for s in src_static)
+                children.extend(start + s for s in src_children)
+
     def _merge_builder_copies(
         self,
         builder: ModelBuilder,
@@ -4736,6 +4846,9 @@ class ModelBuilder:
                 self._check_merged_world_values(full_key, attr.values)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
+        copy_range = np.arange(copy_count, dtype=np.int64)
+        start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
+        self._copy_shape_filters(builder, worlds, start_arrays["shape"])
 
         array_starts = {}
         if array_backed:
@@ -4773,8 +4886,6 @@ class ModelBuilder:
                 self._set_array_backed_attribute(attr, values, descriptor)
                 array_starts[attr] = len(prefix)
 
-        copy_range = np.arange(copy_count, dtype=np.int64)
-        start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
         muscle_point_base = array_starts.get("muscle_bodies", len(self.muscle_bodies))
         start_arrays["muscle_point"] = muscle_point_base + copy_range * len(builder.muscle_bodies)
 
@@ -5034,22 +5145,6 @@ class ModelBuilder:
                 self.body_qd[array_starts["body_qd"] :] = body_qd
             else:
                 self.body_qd.extend(wp.spatial_vector.from_buffer_copy(row) for row in body_qd)
-
-        source_filter_pairs = builder._shape_collision_filter_pairs
-        if source_filter_pairs:
-            template_pairs = builder._materialized_filter_template()
-            for world, shape_start in zip(worlds.tolist(), shape_starts.tolist(), strict=True):
-                if isinstance(self._shape_collision_filter_pairs, _BuilderShapeCollisionFilterPairs):
-                    self._shape_collision_filter_pairs.extend_offset(
-                        template_pairs,
-                        shape_start,
-                        world=world if world >= 0 else None,
-                        shape_count=builder.shape_count,
-                    )
-                else:
-                    self._shape_collision_filter_pairs.extend(
-                        (shape_a + shape_start, shape_b + shape_start) for shape_a, shape_b in template_pairs
-                    )
 
         for attr, spec in attribute_specs.items():
             if spec.compaction_policy in {"world_start", "passthrough"}:
@@ -7878,8 +7973,9 @@ class ModelBuilder:
             for child_shape in self.body_shapes[child]:
                 if not self._shape_filters_parent(child_shape):
                     continue
+                world = self.shape_world[child_shape] if parent == -1 else -1
                 for parent_shape in self.body_shapes[parent]:
-                    if not self._shape_filters_parent(parent_shape):
+                    if not self._shape_filters_parent(parent_shape, world):
                         continue
                     self.add_shape_collision_filter_pair(parent_shape, child_shape)
 
@@ -9305,6 +9401,7 @@ class ModelBuilder:
                 "mimic_joint": self.joint_mimic_joint[i],
                 "mimic_coeffs": self.joint_mimic_coeffs[i],
                 "parent": parent,
+                "original_parent": parent,
                 "child": child,
                 "original_id": i,
             }
@@ -9881,9 +9978,14 @@ class ModelBuilder:
         self.joint_mimic_joint.clear()
         self.joint_mimic_coeffs.clear()
         for joint in retained_joints:
+            parent = body_remap[joint["parent"]]
+            filter_parent = joint["collision_filter_parent"]
+            if parent == -1 and joint["original_parent"] != -1:
+                # Bodies merged into the world filter nothing (see below), so neither may later static shapes.
+                filter_parent = False
             self.joint_label.append(joint["label"])
             self.joint_type.append(joint["type"])
-            self.joint_parent.append(body_remap[joint["parent"]])
+            self.joint_parent.append(parent)
             self.joint_child.append(body_remap[joint["child"]])
             self.joint_q_start.append(len(self.joint_q))
             self.joint_qd_start.append(len(self.joint_qd))
@@ -9897,7 +9999,7 @@ class ModelBuilder:
             self.joint_cts.extend(joint["cts"])
             self.joint_armature.extend(joint["armature"])
             self.joint_enabled.append(joint["enabled"])
-            self.joint_collision_filter_parent.append(joint["collision_filter_parent"])
+            self.joint_collision_filter_parent.append(filter_parent)
             self.joint_X_p.append(joint["parent_xform"])
             self.joint_X_c.append(joint["child_xform"])
             self.joint_dof_dim.append(joint["axis_dim"])
@@ -10464,15 +10566,17 @@ class ModelBuilder:
         for parent_body, joint_idx in self.joint_parents.get(body, ()):
             if not self.joint_collision_filter_parent[joint_idx]:
                 continue
+            world = self.shape_world[shape] if parent_body == -1 else -1
             for parent_shape in self.body_shapes[parent_body]:
-                if not self._shape_filters_parent(parent_shape):
+                if not self._shape_filters_parent(parent_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(parent_shape, shape)
         for child_body, joint_idx in self.joint_children.get(body, ()):
             if not self.joint_collision_filter_parent[joint_idx]:
                 continue
+            world = self.shape_world[shape] if body == -1 else -1
             for child_shape in self.body_shapes[child_body]:
-                if not self._shape_filters_parent(child_shape):
+                if not self._shape_filters_parent(child_shape, world):
                     continue
                 self.add_shape_collision_filter_pair(shape, child_shape)
 
@@ -17964,9 +18068,11 @@ class ModelBuilder:
                 if entry.pos_indices != entry.indices:
                     pos_indices_arg = self._build_joint_index_array(entry.pos_indices, device)
 
-                # Build drive from stacked per-DOF arrays + shared kwargs
-                drive_arrays = self._stack_args_to_arrays(entry.drive_args, device=device, requires_grad=requires_grad)
-                drive = entry.drive_class(**drive_arrays, **entry.drive_shared_kwargs)
+                # Build control from stacked per-DOF arrays + shared kwargs
+                control_arrays = self._stack_args_to_arrays(
+                    entry.drive_args, device=device, requires_grad=requires_grad
+                )
+                control = entry.drive_class(**control_arrays, **entry.drive_shared_kwargs)
 
                 # Build the command interface from per-DOF arrays + shared kwargs
                 command_interface_obj = None
@@ -18054,7 +18160,7 @@ class ModelBuilder:
                 has_rows = len(entry.actuator_indices) == len(entry.indices)
                 actuator = Actuator(
                     indices=indices,
-                    drive=drive,
+                    control=control,
                     clamping=clamping_objs if clamping_objs else None,
                     pos_indices=pos_indices_arg,
                     requires_grad=requires_grad,

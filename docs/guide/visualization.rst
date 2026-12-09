@@ -1110,13 +1110,13 @@ and lets ``label_prefixes`` root each world's labels at its own environment:
     for labels in (prototype.body_label, prototype.joint_label, prototype.shape_label, prototype.articulation_label):
         labels[:] = [label.removeprefix(f"{envs[0]}/") for label in labels]
     builder = newton.ModelBuilder()
+    builder.add_ground_plane()
     builder.replicate(
         prototype,
         env_count,
         xforms=[wp.transform((spacing * i, 0.0, 0.0), wp.quat_identity()) for i in range(env_count)],
         label_prefixes=envs,
     )
-    builder.add_ground_plane()
     model = builder.finalize()
 
     viewer = newton.viewer.ViewerRTX(ovstage=stage)
