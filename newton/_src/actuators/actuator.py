@@ -404,10 +404,12 @@ class Actuator:
 
         Args:
             indices: DOF indices of the joints each actuator drives into
-                velocity-shaped arrays, shape ``(N,)`` with one joint per
+                velocity-shaped arrays, or body indices for a body
+                transmission such as :class:`~newton.actuators.TransmissionSite`,
+                shape ``(N,)`` with one joint per
                 actuator, or ``(joints, N)``: entry ``[j, i]`` is the DOF of
                 the ``j``-th joint of actuator ``i``. The *transmission* reads
-                the joint velocities through them. With more than one joint,
+                the velocities through them. With more than one joint,
                 a *transmission* other than
                 :class:`~newton.actuators.TransmissionDirect` must map them
                 onto one actuator coordinate.
@@ -424,10 +426,9 @@ class Actuator:
                 the single-joint case.
             target_pos_indices: Indices into ``control.joint_target_q``, shape
                 ``(N,)``. Defaults to row 0 of *pos_indices*, or to
-                *actuator_indices* with a *transmission* other than
-                :class:`~newton.actuators.TransmissionDirect`. Override for
+                *actuator_indices* with per-actuator targets. Override for
                 custom target buffers with a different index mapping.
-            effort_indices: DOF indices into effort output arrays, same shape
+            effort_indices: DOF or body indices into effort output arrays, same shape
                 as *indices*; the *transmission* writes the effort through
                 them. A 1-D array is the single-joint case. Defaults to
                 *indices*.
@@ -480,8 +481,9 @@ class Actuator:
             actuator_indices: Index of each actuator into per-actuator arrays,
                 i.e. arrays with one entry per actuator of the model rather
                 than per DOF. Required when the motor draws from a power supply or
-                the actuator has a *transmission* other than
-                :class:`~newton.actuators.TransmissionDirect`.
+                for per-actuator targets, i.e. with a *transmission* other than
+                :class:`~newton.actuators.TransmissionDirect` or with
+                *actuator_pos_attr* or *actuator_vel_attr*.
             control_supply_voltage_attr: Attribute on sim_control for the
                 per-actuator supply voltage the motor reads from its power supply.
             control_supply_current_attr: Attribute on sim_control for the
@@ -528,7 +530,8 @@ class Actuator:
         )
         if self._actuator_space_targets and actuator_indices is None:
             raise ValueError(
-                f"{type(self.transmission).__name__} reads per-actuator targets, which requires actuator_indices"
+                f"{type(self.transmission).__name__} with actuator_pos_attr={actuator_pos_attr!r} and "
+                f"actuator_vel_attr={actuator_vel_attr!r} reads per-actuator targets, which requires actuator_indices"
             )
         if target_pos_indices is None:
             target_pos_indices = actuator_indices if self._actuator_space_targets else _row0(self._pos_indices)
@@ -558,7 +561,7 @@ class Actuator:
         if self._actuator_space_targets and control.custom_inputs:
             raise NotImplementedError(
                 f"{type(control).__name__} declares custom inputs, which are indexed by DOF; "
-                "a transmission works in actuator space, so they cannot be combined"
+                "the targets are per actuator, so they cannot be combined"
             )
         if sensor is not None and control.custom_inputs:
             raise NotImplementedError(
@@ -848,8 +851,9 @@ class Actuator:
                 as the implicit solve is not differentiable, or has a motor or
                 a transmission other than
                 :class:`~newton.actuators.TransmissionDirect`, which the
-                implicit solve does not model, or :attr:`effort_indices`
-                that differ from :attr:`indices`.
+                implicit solve does not model, :attr:`effort_indices`
+                that differ from :attr:`indices`, *actuator_pos_attr* or
+                *actuator_vel_attr*, or a state attribute of ``None``.
 
         Warns:
             NewtonWarning: The actuator has a :attr:`sensor`. The control
@@ -1043,8 +1047,8 @@ class Actuator:
 
         Args:
             sim_state: Object or mapping carrying the arrays named by
-                :attr:`state_pos_attr` and :attr:`state_vel_attr`, plus the
-                transmission's custom state inputs. Build one
+                :attr:`state_pos_attr` and :attr:`state_vel_attr`, plus
+                *actuator_pos_attr* and *actuator_vel_attr* when set. Build one
                 with :meth:`sim_state`.
             sim_control: Object or mapping carrying the target and output
                 arrays, plus the control's custom inputs and the power supply arrays
@@ -1119,10 +1123,10 @@ class Actuator:
                     actuator_velocities, actuator_vel_indices = mapped_velocities, mapped_vel_indices
             if self.actuator_pos_attr is not None:
                 actuator_positions = _require_array(sim_state, self.actuator_pos_attr)
-                actuator_pos_indices = self.actuator_indices
+                actuator_pos_indices = self._target_vel_indices
             if self.actuator_vel_attr is not None:
                 actuator_velocities = _require_array(sim_state, self.actuator_vel_attr)
-                actuator_vel_indices = self.actuator_indices
+                actuator_vel_indices = self._target_vel_indices
             motor_velocities, motor_vel_indices = actuator_velocities, actuator_vel_indices
         else:
             measured_positions, measured_pos_indices, measured_velocities, measured_vel_indices = self.sensor.compute(

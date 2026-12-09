@@ -378,7 +378,8 @@ with a sensor or with implicit mode.
 
 Setting ``state_pos_attr`` or ``state_vel_attr`` to ``None`` reads zero
 actuator positions or velocities, e.g. for an actuator driven by feedforward
-alone.
+alone.  A transmission whose effort map depends on the pose, such as
+:class:`TransmissionSite`, still requires ``state_pos_attr``.
 
 
 .. _stateful-actuators:
@@ -990,12 +991,14 @@ Transmissions
 * :class:`TransmissionSite` — applies the actuator's effort as a wrench at a
   site, a frame fixed to a body, scaled by a per-actuator ``gear`` of force
   and moment in the site frame.  It writes per-body wrenches about the
-  center of mass, e.g. into :attr:`Control.body_f <newton.Control.body_f>`, and reads the
-  body poses as a custom state input.  With
+  center of mass, e.g. into :attr:`Control.body_f <newton.Control.body_f>`, so
+  zero ``body_f`` before stepping, as ``joint_f``.  It reads the body poses
+  and velocities through ``state_pos_attr`` and ``state_vel_attr``.  With
   :meth:`~newton.ModelBuilder.add_actuator`, pass the site instead of
   *index*, e.g.
   ``add_actuator(ActuatorControlPD, transmission=(TransmissionSite, {"site": "rotor", "gear": [0, 0, 1, 0, 0, 0.01]}))``;
-  the actuator takes its body and pose from the site.  Not supported in
+  the actuator takes its body and pose from the site and reads ``body_q``
+  and ``body_qd`` and writes ``body_f``.  Not supported in
   implicit mode.
 
 Motors

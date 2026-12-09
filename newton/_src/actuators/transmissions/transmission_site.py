@@ -134,7 +134,7 @@ class TransmissionSite(TransmissionBase):
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
         if "gear" not in args:
             raise ValueError("TransmissionSite requires gear")
-        return {name: args[name] for name in ("pose", "gear", "body_com") if name in args}
+        return {"gear": args["gear"]}
 
     def __init__(
         self,
@@ -214,7 +214,7 @@ class TransmissionSite(TransmissionBase):
         cls, args: dict[str, Any], joint_count: int
     ) -> tuple[dict[str, Any], dict[str, list[Any]]]:
         resolved = cls.resolve_arguments(args)
-        unrecognized = set(args) - (set(resolved) - {"pose", "body_com"})
+        unrecognized = set(args) - set(resolved)
         if unrecognized:
             raise ValueError(
                 f"add_actuator: {cls.__name__} got unknown parameter(s): {', '.join(sorted(unrecognized))}"
@@ -222,29 +222,36 @@ class TransmissionSite(TransmissionBase):
         gear = tuple(float(v) for v in np.asarray(resolved.pop("gear"), dtype=np.float64).reshape(-1))
         if len(gear) != 6:
             raise ValueError(f"add_actuator: {cls.__name__} 'gear' has {len(gear)} values, expected 6")
-        shared = {name: value for name, value in resolved.items() if name not in ("pose", "body_com")}
-        return shared, {"gear": [gear]}
+        return resolved, {"gear": [gear]}
 
     @classmethod
     def _from_builder(
-        cls, builder: ModelBuilder, model: Model, entry: Any, device: wp.Device, requires_grad: bool
-    ) -> tuple[TransmissionBase, list[Any], list[Any], dict[str, Any]]:
-        bodies = [builder.shape_body[site] for site in entry.indices]
-        for actuator, body in zip(entry.actuator_indices, bodies, strict=False):
+        cls,
+        builder: ModelBuilder,
+        model: Model,
+        indices: list[Any],
+        pos_indices: list[Any],
+        args: list[dict[str, list[Any]]],
+        shared: dict[str, Any],
+        device: wp.Device,
+        requires_grad: bool,
+    ) -> tuple[TransmissionBase, list[Any], list[Any]]:
+        bodies = [builder.shape_body[site] for site in indices]
+        for site, body in zip(indices, bodies, strict=True):
             if body < 0:
-                raise ValueError(f"Actuator {actuator}: its site is not attached to a body")
+                raise ValueError(f"{cls.__name__}: site {site} is not attached to a body")
         transmission = cls(
-            pose=wp.array([builder.shape_transform[site] for site in entry.indices], dtype=wp.transform, device=device),
+            pose=wp.array([builder.shape_transform[site] for site in indices], dtype=wp.transform, device=device),
             gear=wp.array(
-                [args["gear"][0] for args in entry.transmission_args],
+                [actuator["gear"][0] for actuator in args],
                 dtype=wp.spatial_vector,
                 device=device,
                 requires_grad=requires_grad,
             ),
             body_com=model.body_com,
-            **entry.transmission_shared_kwargs,
+            **shared,
         )
-        return transmission, bodies, bodies, cls._builder_state_attrs()
+        return transmission, bodies, bodies
 
     def finalize(self, device: wp.Device, num_actuators: int, num_joints: int, requires_grad: bool = False) -> None:
         if num_joints != 1:

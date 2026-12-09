@@ -130,40 +130,41 @@ class TransmissionBase:
 
     @classmethod
     def _from_builder(
-        cls, builder: ModelBuilder, model: Model, entry: Any, device: wp.Device, requires_grad: bool
-    ) -> tuple[TransmissionBase, list[Any], list[Any], dict[str, Any]]:
-        """Construct the transmission of an actuator entry at ModelBuilder.finalize.
+        cls,
+        builder: ModelBuilder,
+        model: Model,
+        indices: list[Any],
+        pos_indices: list[Any],
+        args: list[dict[str, list[Any]]],
+        shared: dict[str, Any],
+        device: wp.Device,
+        requires_grad: bool,
+    ) -> tuple[TransmissionBase, list[Any], list[Any]]:
+        """Construct the transmission of a group of actuators at ModelBuilder.finalize.
+
+        Args:
+            builder: The builder.
+            model: The model being finalized.
+            indices: The *index* of each actuator that ModelBuilder.add_actuator stored.
+            pos_indices: The *pos_index* of each actuator.
+            args: The per-joint parameters of each actuator.
+            shared: The shared parameters.
+            device: Warp device.
+            requires_grad: Whether the arrays need gradients.
 
         Returns:
-            The transmission, the *indices* and *pos_indices* of the actuators,
-            and extra keyword arguments for :class:`~newton.actuators.Actuator`.
+            The transmission and the *indices* and *pos_indices* of the actuators.
         """
         arrays = {
-            key: builder._stack_joint_args_to_array(
-                [args[key] for args in entry.transmission_args], device, requires_grad
+            key: wp.array(
+                np.asarray([actuator[key] for actuator in args], dtype=np.float32).T.copy(),
+                dtype=wp.float32,
+                device=device,
+                requires_grad=requires_grad,
             )
-            for key in (entry.transmission_args[0] if entry.transmission_args else ())
+            for key in (args[0] if args else ())
         }
-        return (
-            cls(**arrays, **entry.transmission_shared_kwargs),
-            entry.indices,
-            entry.pos_indices,
-            cls._builder_state_attrs(),
-        )
-
-    @classmethod
-    def _builder_state_attrs(cls) -> dict[str, str]:
-        """Return the Actuator state and output attributes ModelBuilder.finalize sets for a body transmission."""
-        from ...sim.model import Model  # noqa: PLC0415
-
-        frequencies = cls.Frequencies(*cls.attribute_frequencies())
-        body = Model.AttributeFrequency.BODY
-        attrs = {
-            "state_pos_attr": ("body_q", frequencies.positions),
-            "state_vel_attr": ("body_qd", frequencies.velocities),
-            "control_output_attr": ("body_f", frequencies.output),
-        }
-        return {name: attr for name, (attr, frequency) in attrs.items() if frequency == body}
+        return cls(**arrays, **shared), indices, pos_indices
 
     def finalize(self, device: wp.Device, num_actuators: int, num_joints: int, requires_grad: bool = False) -> None:
         """Called by :class:`~newton.actuators.Actuator` after construction.

@@ -296,6 +296,17 @@ def _offset_entry_indices(values: list[Any], offset: int) -> list[int | tuple[in
     return [_entry_index(tuple(i + offset for i in _joint_tuple(value))) for value in values]
 
 
+def _actuator_body_attrs(transmission_class: type | None) -> dict[str, str]:
+    """Return the Actuator state and output attributes for the arrays a transmission reads and writes per body."""
+    if transmission_class is None:
+        return {}
+    positions, velocities, output = transmission_class.attribute_frequencies()
+    body = Model.AttributeFrequency.BODY
+    attrs = {"state_pos_attr": ("body_q", positions), "state_vel_attr": ("body_qd", velocities)}
+    attrs["control_output_attr"] = ("body_f", output)
+    return {name: attr for name, (attr, frequency) in attrs.items() if frequency == body}
+
+
 def _actuator_index_frequencies(
     transmission_class: type | None,
 ) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency]:
@@ -1108,9 +1119,11 @@ class ModelBuilder:
     class _ActuatorEntry:
         """Stores accumulated specs for one group of compatible composed actuators.
 
-        Each element in ``indices`` and ``pos_indices`` is
-        the DOF index of the actuator's joint, or a tuple holding one DOF index
-        per driven joint when the actuator drives several.  The entry key is
+        Each element in ``indices`` and ``pos_indices`` is the index of the
+        actuator's joint, or a tuple holding one index per driven joint when
+        the actuator drives several, at the frequencies of the transmission's
+        ``_builder_index_frequencies``: DOF and coordinate indices by default,
+        site shape indices for :class:`~newton.actuators.TransmissionSite`.  The entry key is
         ``(control_class, command_interface_key, clamping_key, control_shared_key, motor_key,
         sensor_key, transmission_key, joint_count)``
         where shared params (e.g. ``model_path``, lookup tables) must
@@ -1122,8 +1135,8 @@ class ModelBuilder:
         clamping_classes: tuple  # Tuple of Clamping subclass types (in order)
         clamping_shared_kwargs: tuple  # Tuple of dicts: shared kwargs per clamping class
         drive_shared_kwargs: dict  # Shared drive kwargs (e.g. model_path)
-        indices: list[int | tuple[int, ...]]  # Per-actuator DOF indices (joint_qd layout)
-        pos_indices: list[int | tuple[int, ...]]  # Per-actuator position indices (joint_q layout)
+        indices: list[int | tuple[int, ...]]  # Per-actuator indices, e.g. DOFs (joint_qd layout)
+        pos_indices: list[int | tuple[int, ...]]  # Per-actuator position indices, e.g. joint_q layout
         drive_args: list[dict[str, Any]]  # Per-actuator drive array params
         clamping_args: list[list[dict[str, Any]]]  # Per-actuator per-clamping array params
         command_interface_class: type | None = None  # Command interface class (e.g. CommandInterfaceDelay), or None
@@ -4401,15 +4414,6 @@ class ModelBuilder:
                 result[key] = wp.array(values, dtype=wp.float32, device=device, requires_grad=requires_grad)
 
         return result
-
-    @staticmethod
-    def _stack_joint_args_to_array(
-        values: list[list[float]], device: Devicelike, requires_grad: bool
-    ) -> wp.array2d[float]:
-        """Stack one list of per-joint values per actuator into a ``(joints, N)`` float array."""
-        return wp.array(
-            np.asarray(values, dtype=np.float32).T.copy(), dtype=wp.float32, device=device, requires_grad=requires_grad
-        )
 
     @staticmethod
     def _build_joint_index_array(indices: list[int | tuple[int, ...]], device: Devicelike) -> wp.array2d[wp.uint32]:
@@ -18235,11 +18239,21 @@ class ModelBuilder:
                     _check_actuator_index_range(
                         name, values, *self._actuator_index_count(frequency), entry.actuator_indices
                     )
-                transmission_obj, entry_indices, entry_pos_indices, transmission_attrs = (
-                    entry.transmission_class._from_builder(self, m, entry, device, requires_grad)
+                transmission_obj, entry_indices, entry_pos_indices = (
+                    entry.transmission_class._from_builder(
+                        self,
+                        m,
+                        entry.indices,
+                        entry.pos_indices,
+                        entry.transmission_args,
+                        entry.transmission_shared_kwargs,
+                        device,
+                        requires_grad,
+                    )
                     if entry.transmission_class is not None
-                    else (None, entry.indices, entry.pos_indices, {})
+                    else (None, entry.indices, entry.pos_indices)
                 )
+                transmission_attrs = _actuator_body_attrs(entry.transmission_class)
                 indices = self._build_joint_index_array(entry_indices, device)
                 pos_indices_arg = None
                 if entry_pos_indices != entry_indices:
