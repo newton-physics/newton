@@ -379,6 +379,8 @@ IIT = "IIT"
 iit = "iit"
 PN = "PN"
 pnd = "pnd"
+# Author surname in PUBLICATIONS.md
+Lew = "Lew"
 
 [tool.typos.default.extend-identifiers]
 PNGs = "PNGs"
