@@ -372,7 +372,9 @@ jobs:
                deleted files and code, search `pr-head/` for anything that
                still uses what they defined, and check that documentation,
                examples, and tests no longer depend on it; the removed code
-               itself needs no line-by-line reading.
+               itself needs no line-by-line reading, unless the pull request
+               moves or reimplements it elsewhere: then compare the new code
+               with the deleted file in the working directory.
             2. **Public API.** For each entry in `api-changes.md` and any other
                user-visible change, find the closest existing Newton APIs with
                search commands and compare naming (for example, all solvers call their
@@ -460,8 +462,8 @@ jobs:
             nothing below P1. Do not list what you checked, do not restate
             other reviewers' comments, and do not start with a heading.
 
-            `complete` says whether you examined all code the pull request adds
-            or changes. Set it to false only if part of that code went
+            `complete` says whether you examined everything the pull request
+            adds or changes. Set it to false only if part of that went
             unexamined. Removed code checked as described under Correctness
             does not make a review incomplete, and neither do facts that only
             network access could confirm, such as cited papers, links, or
@@ -470,7 +472,7 @@ jobs:
             closely. Return the structured output when the review is complete.
 
           output-schema: |
-            {"type":"object","additionalProperties":false,"required":["summary","complete","findings"],"properties":{"summary":{"type":"string","description":"Overall assessment in at most four sentences, without a heading or a list of the findings"},"complete":{"type":"boolean","description":"Whether all code the pull request adds or changes was examined"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","line","start_line","severity","title","body","suggestion"],"properties":{"path":{"type":"string","description":"File path relative to pr-head"},"line":{"type":["integer","null"],"description":"Line in the head version of the file, or null"},"start_line":{"type":["integer","null"],"description":"First line of a multi-line range"},"severity":{"type":"string","enum":["P0","P1","P2","nit"]},"title":{"type":"string"},"body":{"type":"string"},"suggestion":{"type":["string","null"],"description":"Exact replacement text for the anchored lines"}}}}}}
+            {"type":"object","additionalProperties":false,"required":["summary","complete","findings"],"properties":{"summary":{"type":"string","description":"Overall assessment in at most four sentences, without a heading or a list of the findings"},"complete":{"type":"boolean","description":"Whether everything the pull request adds or changes was examined"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","line","start_line","severity","title","body","suggestion"],"properties":{"path":{"type":"string","description":"File path relative to pr-head"},"line":{"type":["integer","null"],"description":"Line in the head version of the file, or null"},"start_line":{"type":["integer","null"],"description":"First line of a multi-line range"},"severity":{"type":"string","enum":["P0","P1","P2","nit"]},"title":{"type":"string"},"body":{"type":"string"},"suggestion":{"type":["string","null"],"description":"Exact replacement text for the anchored lines"}}}}}}
 
       # Publish from a trusted step with the base branch's script, so the
       # reviewer never needs a GitHub token: findings anchored to diff
