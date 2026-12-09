@@ -1711,6 +1711,11 @@ class _ContactRankScratch:
         self.world_count = wp.zeros(num_worlds, dtype=wp.int32, device=device)
         self.world_count_clamped = wp.zeros(num_worlds, dtype=wp.int32, device=device)
         self.world_model_start = wp.zeros(num_worlds, dtype=wp.int32, device=device)
+        # Scans that allocate fail inside conditional graph bodies and captures Warp did not start.
+        self.scan_kwargs = {}
+        if hasattr(wp.utils, "array_scan_temp_storage_size"):  # Added in Warp 1.20.
+            scan_bytes = wp.utils.array_scan_temp_storage_size(num_worlds, wp.int32, device)
+            self.scan_kwargs["temp_storage"] = wp.empty(scan_bytes, dtype=wp.uint8, device=device)
         # Arrays that captured graphs use, kept allocated after the scratch replaces them.
         self._retained = set()
         self.resize(capacity)
@@ -1991,7 +1996,7 @@ def convert_contacts_newton_to_kamino(
         block_dim=_CONTACT_RANK_BLOCK_DIM,
         device=model.device,
     )
-    wp.utils.array_scan(ranks.world_count_clamped, ranks.world_model_start, inclusive=False)
+    wp.utils.array_scan(ranks.world_count_clamped, ranks.world_model_start, inclusive=False, **ranks.scan_kwargs)
     wp.launch(
         _write_assigned_contact_counts,
         dim=num_worlds,
