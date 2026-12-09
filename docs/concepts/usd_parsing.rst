@@ -755,7 +755,9 @@ first row (1001 through 1010), Newton packs that span into one horizontal
 base-color texture, shared by meshes using the same tile pattern and color
 space in a USD import. It composes the atlas mapping with the authored
 ``UsdTransform2d`` and preserves the mesh UVs. Each atlas side is limited to
-4096 pixels. Texture filtering can blend adjacent tiles at their edges.
+4096 pixels, and tiles that differ in size from the first loaded tile are
+resampled to its size with a warning. Texture filtering can blend adjacent
+tiles at their edges.
 A mesh that requires another row or a missing tile imports without the texture.
 
 Gaussian splat spherical-harmonics radiance uses the color space of its

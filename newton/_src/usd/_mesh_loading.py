@@ -62,14 +62,22 @@ class _UdimTexture(NamedTuple):
         count = columns[-1] - first + 1
         atlas = None
         missing = set()
+        mismatched = []
         for column in columns:
             tile = self.path.replace("<UDIM>", str(1001 + column))
+            failure = None
             # A tile that fails to load is skipped asset content, so log it instead of warning.
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 pixels = load_texture(tile)
+            if pixels is None and caught:
+                # The last record is load_texture()'s failure warning; log that one.
+                failure = caught.pop()
+            # Re-emit every other warning so the caller's filters still apply to it.
+            for record in caught:
+                warnings.warn_explicit(record.message, record.category, record.filename, record.lineno)
             if pixels is None:
-                reason = str(caught[-1].message) if caught else "unreadable image"
+                reason = str(failure.message) if failure is not None else "unreadable image"
                 logger.warning("Skipping UDIM tile %s for meshes that sample it: %s", tile, reason)
                 missing.add(column)
                 continue
@@ -78,6 +86,8 @@ class _UdimTexture(NamedTuple):
                 scale = min(1.0, 4096 / max(w * count, h))
                 width, height = max(1, int(w * scale)), max(1, int(h * scale))
                 atlas = np.zeros((height, width * count, 4), dtype=np.uint8)
+            elif pixels.shape[:2] != (h, w):
+                mismatched.append(tile)
             if pixels.shape[:2] != (height, width):
                 from PIL import Image
 
@@ -87,6 +97,14 @@ class _UdimTexture(NamedTuple):
                 linear_texture_to_srgb(pixels) if self.color_space == ColorSpace.LINEAR else pixels
             )
 
+        if mismatched:
+            logger.warning(
+                "UDIM tiles %s differ in size from the first loaded tile of %s; resampling them to %dx%d.",
+                ", ".join(mismatched),
+                self.path,
+                width,
+                height,
+            )
         if atlas is not None:
             atlas.setflags(write=False)
             for mesh, span in spans:
