@@ -709,11 +709,21 @@ def _make_check_kernel():
 ###
 
 
+def _span(a: wp.array) -> tuple[int, int]:
+    """The range of byte addresses spanned by the entries of an array, from its shape and strides."""
+    offsets = [(n - 1) * stride for n, stride in zip(a.shape, a.strides, strict=True)]
+    start = a.ptr + sum(min(offset, 0) for offset in offsets)
+    end = a.ptr + sum(max(offset, 0) for offset in offsets) + wp.types.type_size_in_bytes(a.dtype)
+    return start, end
+
+
 def _overlap(a: wp.array, b: wp.array) -> bool:
     """Whether the memory spans of two arrays overlap, which empty arrays never do."""
-    if a.capacity == 0 or b.capacity == 0:
+    if a.size == 0 or b.size == 0:
         return False
-    return a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
+    a_start, a_end = _span(a)
+    b_start, b_end = _span(b)
+    return a_start < b_end and b_start < a_end
 
 
 class RedundantRowShift:
