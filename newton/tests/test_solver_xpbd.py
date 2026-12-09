@@ -432,51 +432,62 @@ def test_revolute_joint_frame_axis_does_not_change_motion(test, device):
 
 
 def test_revolute_joint_limits_past_pi(test, device):
-    """Turn a hinge through +-pi inside limits that reach past it, as Menagerie's Panda joint6 ([-0.0175, 3.7525]).
+    """Turn hinges through +-pi inside limits that reach past it, as Menagerie's Panda joint6 ([-0.0175, 3.7525]).
 
     The hinge angle comes from the bodies' orientations, so it is only known modulo 2 * pi. Read in [-pi, pi], an
     allowed angle just past pi looks like a large violation of the other limit.
     """
-    cases = {
-        "upper_past_pi": (-0.1, 3.75, 2.8, 2.0),
-        "lower_past_pi": (-3.75, 0.1, -2.8, -2.0),
-    }
-    for name, (lower, upper, q0, qd0) in cases.items():
-        with test.subTest(case=name):
-            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-            body = builder.add_link(
-                mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01), com=wp.vec3(0.0, 0.0, -0.3), lock_inertia=True
-            )
-            joint = builder.add_joint_revolute(
-                parent=-1, child=body, axis=newton.Axis.X, limit_lower=lower, limit_upper=upper
-            )
-            builder.add_articulation([joint])
-            builder.joint_q[0] = q0
-            builder.joint_qd[0] = qd0
-            model = builder.finalize(device=device)
+    # (lower, upper, initial angle, initial speed): one hinge turns through +pi, the other through -pi
+    cases = ((-0.1, 3.75, 2.8, 2.0), (-3.75, 0.1, -2.8, -2.0))
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for k, (lower, upper, q0, qd0) in enumerate(cases):
+        body = builder.add_link(
+            xform=wp.transform(wp.vec3(float(k), 0.0, 0.0)),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3) * 0.01),
+            com=wp.vec3(0.0, 0.0, -0.3),
+            lock_inertia=True,
+        )
+        joint = builder.add_joint_revolute(
+            parent=-1,
+            child=body,
+            axis=newton.Axis.X,
+            parent_xform=wp.transform(wp.vec3(float(k), 0.0, 0.0)),
+            limit_lower=lower,
+            limit_upper=upper,
+        )
+        builder.add_articulation([joint])
+        builder.joint_q[k] = q0
+        builder.joint_qd[k] = qd0
+    model = builder.finalize(device=device)
 
-            solver = newton.solvers.SolverXPBD(model)
-            state0, state1, control = model.state(), model.state(), model.control()
-            newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+    solver = newton.solvers.SolverXPBD(model)
+    state0, state1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
 
-            angles, speeds = [], []
-            for _ in range(600):
-                solver.step(state0, state1, control, None, 1.0 / 960.0)
-                state0, state1 = state1, state0
-                qx, qw = state0.body_q.numpy()[0, [3, 6]]
-                angles.append(2.0 * np.arctan2(qx, qw))
-                speeds.append(state0.body_qd.numpy()[0, 3])
-            # unwrap from the start angle: the hinge turns less than pi per step
-            angles = np.unwrap(np.concatenate(([q0], angles)))[1:]
-            speeds = np.array(speeds)
+    # sample every 20 steps of 1/960 s: the hinges cross pi at 0.17 s and reach their limits at 0.475 s
+    q0 = np.array([c[2] for c in cases])
+    qd0 = np.array([c[3] for c in cases])
+    times, angles, speeds = [], [q0], []
+    for sample in range(1, 31):
+        for _ in range(20):
+            solver.step(state0, state1, control, None, 1.0 / 960.0)
+            state0, state1 = state1, state0
+        body_q, body_qd = state0.body_q.numpy(), state0.body_qd.numpy()
+        times.append(sample * 20 / 960.0)
+        angles.append(2.0 * np.arctan2(body_q[:, 3], body_q[:, 6]))
+        speeds.append(body_qd[:, 3].copy())  # on CPU, numpy() is a view of the state
+    # unwrap from the start angles: the hinges turn less than pi between samples
+    angles = np.unwrap(np.array(angles), axis=0)[1:]
+    times, speeds = np.array(times), np.array(speeds)
 
-            # it crosses pi at 0.17 s and reaches its limit at 0.475 s, turning at its initial speed until then
-            free = slice(0, 440)
-            np.testing.assert_allclose(speeds[free], qd0, atol=1.0e-2, err_msg="Hinge was pushed while within limits")
-            np.testing.assert_allclose(angles[free], q0 + qd0 * np.arange(1, 441) / 960.0, atol=1.0e-2)
-            # the limit then stops it without adding energy
-            test.assertLess(np.abs(speeds).max(), abs(qd0) + 1.0e-2)
-            test.assertTrue(np.all(angles >= lower - 1.0e-2) and np.all(angles <= upper + 1.0e-2))
+    free = times < 0.46
+    np.testing.assert_allclose(speeds[free], np.tile(qd0, (free.sum(), 1)), atol=1.0e-2, err_msg="Hinge was pushed")
+    np.testing.assert_allclose(angles[free], q0 + np.outer(times[free], qd0), atol=1.0e-2)
+    # the limit then stops each hinge without adding energy
+    test.assertLess(np.abs(speeds).max(), 2.0 + 1.0e-2)
+    for k, (lower, upper, _, _) in enumerate(cases):
+        test.assertTrue(np.all(angles[:, k] >= lower - 1.0e-2) and np.all(angles[:, k] <= upper + 1.0e-2))
 
 
 def test_optional_control_and_contacts(test, device):
