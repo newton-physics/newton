@@ -1427,6 +1427,11 @@ class SolverKamino(SolverBase, CouplingInterface):
             # The output acceleration buffer is preallocated and can safely hold
             # the input twist until integration completes, including in-place steps.
             wp.copy(body_qdd, state_in.body_qd)
+        body_parent_f = (
+            observables.body_parent_f
+            if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
+            else None
+        )
 
         # Step the physics solver, restoring the input body-frame poses if it raises
         try:
@@ -1437,6 +1442,7 @@ class SolverKamino(SolverBase, CouplingInterface):
                 contacts=self._contacts_kamino,
                 detector=midpoint_detector or self._detector,
                 dt=dt,
+                body_parent_f=body_parent_f,
             )
         except BaseException:
             self._kamino.convert_body_com_to_origin(
@@ -1447,9 +1453,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             raise
         if midpoint_detector is not None:
             midpoint_detector.rebase_to_input()
-
-        if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F):
-            self._solver_kamino.write_parent_wrenches(observables.body_parent_f)
 
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
             self._solver_kamino.solver_fd.write_world_residual(observables.solver_residual)
