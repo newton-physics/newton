@@ -34,7 +34,7 @@ from ...sim import (
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ..coupled.interface import CouplingInterface
-from ..solver import SolverBase
+from ..solver import SolverBase, external_body_wrenches
 from . import contact_compliance as _contact_compliance
 from ._testing import current_kernel_overrides
 from .contact_angular_friction import (
@@ -1858,11 +1858,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         each body through its inbound joint, accounted from the step's solved motion: inverse
         dynamics with the post-solve joint accelerations (taken from the velocities the dynamics
         start from, after any velocity-limit prescaling), less gravity,
-        :attr:`~newton.State.body_f`, and the solved impulses divided by ``dt`` of the subtree's
-        contact normal, friction and spin rows and its loop-closure rows. Joint-space rows
-        (drives, limits, joint friction, mimic) enter through the accelerations. Linear force [N]
-        first, torque [N·m] about the body's center of mass second, world frame. Bodies outside
-        every articulation report zero.
+        :attr:`~newton.Control.body_f` (plus the deprecated :attr:`~newton.State.body_f`), and the
+        solved impulses divided by ``dt`` of the subtree's contact normal, friction and spin rows
+        and its loop-closure rows. Joint-space rows (drives, limits, joint friction, mimic) enter
+        through the accelerations. Linear force [N] first, torque [N·m] about the body's center of
+        mass second, world frame. Bodies outside every articulation report zero.
 
         Like :class:`~newton.solvers.SolverMuJoCo`, the reconstruction uses the bodies' rigid mass
         and inertia, not :attr:`~newton.Model.joint_armature`. For a dynamic DOF the wrench
@@ -2693,9 +2693,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``sleep_angular_threshold`` for ``sleep_quiet_time`` falls asleep, and its
                 published state (``joint_q``, ``joint_qd``, ``body_q``, ``body_qd``) and, when
                 requested, its ``observables.body_parent_f`` rows are frozen until a wake event:
-                a nonzero or nonfinite external force (:attr:`~newton.State.body_f`, :attr:`~newton.Control.joint_f`),
-                a changed state or gravity, a contact with an awake or moving body, lost
-                support or row capacity, a :meth:`reset` of its world, or
+                a nonzero or nonfinite external force (:attr:`~newton.Control.body_f`, the
+                deprecated :attr:`~newton.State.body_f`, :attr:`~newton.Control.joint_f`), a
+                changed state or gravity, a contact with an awake or moving body, lost support or
+                row capacity, a :meth:`reset` of its world, or
                 :meth:`notify_model_changed` for properties of its joints, DOFs, bodies or
                 shapes (other notifications and changes to static or kinematic owners wake
                 every island). Driven articulations (nonzero drive gains) and articulations with
@@ -6673,7 +6674,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._body_I_c = wp.empty((model.body_count,), dtype=wp.spatial_matrix, device=model.device)
             inertia_term_count = 1
             self._body_inertia_terms = wp.empty((inertia_term_count, 12), dtype=wp.float32, device=model.device)
+            self._external_body_f = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         else:
+            self._external_body_f = None
             self._body_I_m = None
             self._body_X_com = None
             self._body_I_c = None
@@ -7853,6 +7856,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             if body_parent_f is not None:
                 body_parent_f.zero_()
             return state_out
+        body_f = external_body_wrenches(state_in, control, out=self._external_body_f)
+        if body_f is None and model.body_count:
+            self._external_body_f.zero_()
+            body_f = self._external_body_f
         wp.launch(
             _flag_disabled_tree_joints,
             dim=model.joint_count,
@@ -7892,7 +7899,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             ):
                 raise ValueError("Experimental sleeping requires distinct input/output states")
-            self._sleeping.begin(state_in, control, contacts)
+            self._sleeping.begin(state_in, control, contacts, body_f)
         if self._double_buffered:
             self._select_double_buffer()
         state_aug = self._prepare_augmented_state(state_in)
@@ -7908,7 +7915,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         stage3_qd = self._stage1_fk_id(state_in, state_aug, state_out)
         # With sleeping, wrenches go to solver-owned history first, so frozen bodies never read a caller buffer.
         computed_parent_f = self._sleeping.parent_wrenches if self._sleeping is not None else body_parent_f
-        self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
+        self._stage1_joint_tau(state_in, state_aug, state_out, control, dt, body_f)
         parent_wrench_prescale = None
         if computed_parent_f is not None:
             if stage3_qd is not state_in.joint_qd:
@@ -7998,7 +8005,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._stage3_trisolve_loop(size, state_aug)
         self._stage3_compute_v_hat(state_in, state_aug, dt, stage3_qd)
         if self._joint_friction_load_active:
-            self._stage3_joint_friction_load(state_in, state_aug)
+            self._stage3_joint_friction_load(state_in, state_aug, body_f)
 
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
@@ -8082,7 +8089,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     articulation_active, dt, body_parent_f is not None
                 )
             self._compute_parent_wrenches(
-                state_in, state_aug, contacts, dt, computed_parent_f, parent_wrench_prescale, articulation_active
+                state_in,
+                state_aug,
+                contacts,
+                dt,
+                computed_parent_f,
+                parent_wrench_prescale,
+                articulation_active,
+                body_f,
             )
         if self._distance_limit_count:
             self._project_distance_limits(distance_limit_joint_q_prev, state_out)
@@ -8336,6 +8350,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         body_parent_f: wp.array,
         prescale: wp.array | None,
         articulation_active: wp.array,
+        body_f: wp.array[wp.spatial_vector] | None,
     ) -> None:
         """Write each body's incoming joint wrench consistent with the step's solved velocities.
 
@@ -8463,7 +8478,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 prescale,
                 inv_dt,
                 state_aug._body_f_s,
-                state_in.body_f if state_in.body_count else None,
+                body_f,
                 contact_wrench,
                 model.body_flags,
                 state_in.body_q,
@@ -9375,6 +9390,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         state_out: State,
         control: Control,
         dt: float,
+        body_f: wp.array[wp.spatial_vector] | None,
     ):
         """Accumulate ``joint_tau`` and the implicit-drive mass terms.
 
@@ -9389,7 +9405,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         prescaling; actuator drives retain their input-state velocity.
         """
         model = self.model
-        body_f = state_in.body_f if state_in.body_count else None
         dynamics_qd = self._qd_work if self._enable_joint_velocity_limits else state_in.joint_qd
         state_aug._body_ft_s.zero_()
         common_inputs = [
@@ -10042,7 +10057,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _stage3_joint_friction_load(self, state_in: State, state_aug: State) -> None:
+    def _stage3_joint_friction_load(
+        self, state_in: State, state_aug: State, body_f: wp.array[wp.spatial_vector] | None
+    ) -> None:
         """Write each DOF's joint friction plus its load term from the stage-3 accelerations."""
         model = self.model
         wp.launch(
@@ -10058,7 +10075,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 state_aug._joint_S_s,
                 state_aug._joint_qdd,
                 state_aug._body_f_s,
-                state_in.body_f if state_in.body_count else None,
+                body_f,
                 model.body_flags,
                 state_in.body_q,
                 model.body_com,

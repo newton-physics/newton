@@ -4000,7 +4000,10 @@ class ModelBuilder:
                         f"but the actuator is added to world {self.current_world}"
                     )
         from ..actuators.transmissions.transmission_direct import TransmissionDirect  # noqa: PLC0415
+        from ..actuators.transmissions.transmission_site import TransmissionSite  # noqa: PLC0415
 
+        if transmission is not None and issubclass(transmission[0], TransmissionSite):
+            raise NotImplementedError("add_actuator: TransmissionSite is not supported; construct an Actuator instead")
         if len(input_dofs) > 1 and (transmission is None or issubclass(transmission[0], TransmissionDirect)):
             raise ValueError(
                 f"add_actuator: index has {len(input_dofs)} joints; add a transmission that maps them onto one "

@@ -239,8 +239,7 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
         push = np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
         for _ in range(144):
-            state_0.clear_forces()
-            state_0.body_f.assign(push)
+            control.body_f.assign(push)
             pipeline.collide(state_0, contacts)
             solver.step(state_0, state_1, control, contacts, _DT)
             state_0, state_1 = state_1, state_0

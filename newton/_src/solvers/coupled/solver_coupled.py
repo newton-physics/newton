@@ -443,11 +443,11 @@ _CORE_RESET_STATE_FLAGS = {
     "joint_qd": StateFlags.JOINT_QD,
 }
 _RESET_FORCE_INPUT_FREQUENCIES = {
-    "body_f": Model.AttributeFrequency.BODY,
+    "_body_f": Model.AttributeFrequency.BODY,
     "particle_f": Model.AttributeFrequency.PARTICLE,
 }
 _RESET_TRANSIENT_FIELDS = (
-    ("body_f", Model.AttributeFrequency.BODY),
+    ("_body_f", Model.AttributeFrequency.BODY),
     ("particle_f", Model.AttributeFrequency.PARTICLE),
 )
 _RESET_RECONCILABLE_FREQUENCIES = frozenset(
@@ -964,7 +964,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 )
             if int(entry.view.particle_count):
                 entry.particle_target_q = wp.clone(entry.view.particle_q)
-            entry.has_body_force_input = entry.state_0.body_f is not None
+            entry.has_body_force_input = entry.state_0._body_f is not None
             entry.has_particle_force_input = entry.state_0.particle_f is not None
             if entry.substeps > 1 and not entry.in_place:
                 entry.state_tmp = entry.view.state()
@@ -3020,7 +3020,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
-        self._distribute_state(state_in, dt=dt)
+        self._distribute_state(state_in, control=control, dt=dt)
         self._active_observables = observables
         try:
             self._step_coupled(state_in, state_out, control, contacts, dt)
@@ -3253,13 +3253,16 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self,
         state_in: State,
         *,
+        control: Control | None = None,
         dt: float = 0.0,
         iteration_restart: bool = False,
     ) -> None:
-        """Copy ``state_in`` into each sub-solver's ``state_0``."""
+        """Copy ``state_in`` and ``control.body_f`` into each sub-solver's ``state_0``."""
         for entry in self._entries.values():
             flags = self._input_state_copy_flags(state_in, entry.state_0)
             flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
+            if control is not None and state_in is not entry.state_0:
+                self._add_body_force_input(entry, entry.body_local_to_global, control.body_f)
             self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=iteration_restart)
 
     def _reconcile_state(self, state_out: State) -> None:
@@ -3356,8 +3359,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
     def _clear_body_force_input(self, entry: SolverEntry) -> None:
         """Clear an entry's public body force input before mapped additions."""
-        if entry.state_0.body_f is not None:
-            entry.state_0.body_f.zero_()
+        if entry.state_0._body_f is not None:
+            entry.state_0._body_f.zero_()
 
     def _add_body_force_input(
         self,
@@ -3366,13 +3369,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
         body_f: wp.array | None,
     ) -> None:
         """Add mapped body forces to an entry's public force buffer."""
-        if body_f is None or entry.state_0.body_f is None:
+        if body_f is None or entry.state_0._body_f is None:
             return
 
         wp.launch(
             _add_mapped_body_forces_kernel,
             dim=body_local_to_global.shape[0],
-            inputs=[body_local_to_global, body_f, entry.state_0.body_f],
+            inputs=[body_local_to_global, body_f, entry.state_0._body_f],
             device=self.model.device,
         )
 
@@ -3388,7 +3391,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if body_local_to_global is None:
             body_local_to_global = entry.body_local_to_global
         self._add_body_force_input(entry, body_local_to_global, body_f)
-        if entry.state_0.body_f is not None:
+        if entry.state_0._body_f is not None:
             self._notify_input_state_update(entry, StateFlags.BODY_F, dt=dt)
 
     def _set_local_body_force_input(
@@ -3398,12 +3401,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
         dt: float = 0.0,
     ) -> None:
         """Replace an entry's body force input from an entry-local buffer."""
-        if entry.state_0.body_f is None:
+        if entry.state_0._body_f is None:
             return
         if body_f is None:
-            entry.state_0.body_f.zero_()
+            entry.state_0._body_f.zero_()
         else:
-            _copy_prefix(entry.state_0.body_f, body_f, "body_f")
+            _copy_prefix(entry.state_0._body_f, body_f, "body_f")
         self._notify_input_state_update(entry, StateFlags.BODY_F, dt=dt)
 
     def _clear_particle_force_input(self, entry: SolverEntry) -> None:
@@ -3466,7 +3469,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             flags |= StateFlags.BODY_Q
             if src.body_qd is not None and dst.body_qd is not None:
                 flags |= StateFlags.BODY_QD
-        if dst.body_f is not None:
+        if dst._body_f is not None:
             flags |= StateFlags.BODY_F
         if src.particle_q is not None and dst.particle_q is not None:
             flags |= StateFlags.PARTICLE_Q
@@ -4140,14 +4143,14 @@ def _copy_state_to_entry(src: State, dst: State, entry: SolverEntry) -> int:
             inputs=[entry.body_local_to_global, src.body_q, src.body_qd, dst.body_q, dst.body_qd],
             device=device,
         )
-    if dst.body_f is not None:
-        if src.body_f is None:
-            dst.body_f.zero_()
+    if dst._body_f is not None:
+        if src._body_f is None:
+            dst._body_f.zero_()
         else:
             wp.launch(
                 _copy_mapped_spatial_vector,
                 dim=entry.body_local_to_global.shape[0],
-                inputs=[entry.body_local_to_global, src.body_f, dst.body_f],
+                inputs=[entry.body_local_to_global, src._body_f, dst._body_f],
                 device=device,
             )
     if src.particle_q is not None and dst.particle_q is not None:
@@ -4202,11 +4205,11 @@ def _copy_state(src: State, dst: State, *, copy_forces: bool = True) -> None:
     if src.body_q is not None and dst.body_q is not None:
         _copy_prefix(dst.body_q, src.body_q, "body_q")
         _copy_prefix(dst.body_qd, src.body_qd, "body_qd")
-    if copy_forces and dst.body_f is not None:
-        if src.body_f is not None:
-            _copy_prefix(dst.body_f, src.body_f, "body_f")
+    if copy_forces and dst._body_f is not None:
+        if src._body_f is not None:
+            _copy_prefix(dst._body_f, src._body_f, "body_f")
         else:
-            dst.body_f.zero_()
+            dst._body_f.zero_()
     if src.particle_q is not None and dst.particle_q is not None:
         _copy_prefix(dst.particle_q, src.particle_q, "particle_q")
         _copy_prefix(dst.particle_qd, src.particle_qd, "particle_qd")
@@ -4259,11 +4262,11 @@ def _copy_same_view_state(src: State, dst: State) -> None:
 
 def _copy_forces(src: State, dst: State) -> None:
     """Copy force buffers without disturbing positions or velocities."""
-    if dst.body_f is not None:
-        if src.body_f is not None:
-            _copy_prefix(dst.body_f, src.body_f, "body_f")
+    if dst._body_f is not None:
+        if src._body_f is not None:
+            _copy_prefix(dst._body_f, src._body_f, "body_f")
         else:
-            dst.body_f.zero_()
+            dst._body_f.zero_()
     if dst.particle_f is not None:
         if src.particle_f is not None:
             _copy_prefix(dst.particle_f, src.particle_f, "particle_f")

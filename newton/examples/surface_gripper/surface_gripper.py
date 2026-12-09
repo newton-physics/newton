@@ -1242,24 +1242,27 @@ def attach_seal_seated(
 def evaluate_gripper_force(
     model: newton.Model,
     state: newton.State,
+    body_f: wp.array[wp.spatial_vector],
     gripper_model: SurfaceGripperModel,
     gripper_state_input: SurfaceGripperStateInput,
     gripper_state_output: SurfaceGripperStateOutput,
     gripper_control: SurfaceGripperControl,
     dt: float,
 ) -> None:
-    """Accumulate the seal wrench for each engaged pad into ``state.body_f``.
+    """Accumulate the seal wrench for each engaged pad into ``body_f``.
 
     For each engaged pad the bias ``SA^-1 * GB * SB`` (see Frame nomenclature) is decomposed into
     six scalar DOF displacements (normal, shear x/y, peel x/y, twist) and a matching velocity.
     A linear spring-damper acts on each DOF with a fixed magnitude cap; the resulting wrench is
     expressed in the world frame (with the body COM as the reference point, matching Newton's
-    ``state.body_f`` convention) and applied equal-and-opposite to body A (end-effector) and body B
+    :attr:`newton.Control.body_f` convention) and applied equal-and-opposite to body A (end-effector) and body B
     (gripped body).
 
     Args:
         model: Finalized Newton model; source of ``body_com``, ``body_inv_mass``, ``body_inv_inertia``.
-        state: Simulation state; ``body_q`` and ``body_qd`` are read, ``body_f`` is accumulated into.
+        state: Simulation state; ``body_q`` and ``body_qd`` are read.
+        body_f: Per-body wrenches the seal wrench is accumulated into, typically
+            :attr:`newton.Control.body_f`.
         gripper_model: Finalized gripper holding pad/gripper layout and seal stiffness/damping arrays.
         gripper_state_input: Per-pad input state; ``pad_engaged_bs[..][0]`` selects engaged pads and
             ``pad_anchor_b`` (SB) provides the cached seal reference frame.
@@ -1307,7 +1310,7 @@ def evaluate_gripper_force(
             # outputs (mutated in place)
             gripper_state_output.pad_seal_load,
             gripper_state_output.pad_seal_load_unclamped,
-            state.body_f,
+            body_f,
         ],
         device=gripper_model.pad_xform.device,
     )

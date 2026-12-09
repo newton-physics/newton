@@ -18,6 +18,7 @@ from .....sim import BodyFlags
 __all__ = [
     "RigidBodiesData",
     "RigidBodiesModel",
+    "add_body_wrenches",
     "compute_body_acceleration",
     "convert_base_origin_to_com",
     "convert_body_com_to_origin",
@@ -422,6 +423,17 @@ def _update_body_inertias(
 
 
 @wp.kernel
+def _add_body_wrenches(
+    # Inputs
+    w_in: wp.array[wp.spatial_vectorf],
+    # Outputs
+    w_out: wp.array[wp.spatial_vectorf],
+):
+    bid = wp.tid()
+    w_out[bid] = w_out[bid] + w_in[bid]
+
+
+@wp.kernel
 def _update_body_wrenches(
     # Inputs
     state_bodies_w_a_i_in: wp.array[wp.spatial_vectorf],
@@ -630,6 +642,16 @@ def update_body_inertias(model: RigidBodiesModel, data: RigidBodiesData):
             data.inv_I_i,
         ],
         device=model.i_I_i.device,
+    )
+
+
+def add_body_wrenches(w_in: wp.array[wp.spatial_vectorf], w_out: wp.array[wp.spatial_vectorf]):
+    wp.launch(
+        _add_body_wrenches,
+        dim=w_out.shape[0],
+        inputs=[w_in],
+        outputs=[w_out],
+        device=w_out.device,
     )
 
 

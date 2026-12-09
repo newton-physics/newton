@@ -51,9 +51,11 @@ construction.
    PowerSupplyBattery
    PowerSupplyDCSource
    SchemaNames
+   StateSpace
    TransmissionBase
    TransmissionDirect
    TransmissionFixed
+   TransmissionSite
 
 .. rubric:: Functions
 

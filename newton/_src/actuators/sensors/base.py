@@ -7,6 +7,8 @@ from typing import Any, ClassVar
 
 import warp as wp
 
+from ..space import StateSpace
+
 
 class ActuatorSensorBase:
     """Maps the joint positions and velocities of each actuator onto the ones its sensor measures.
@@ -18,6 +20,15 @@ class ActuatorSensorBase:
     """
 
     SHARED_PARAMS: ClassVar[set[str]] = set()
+
+    STATE_SPACES: ClassVar[frozenset[StateSpace]] = frozenset({StateSpace.TRANSMISSION})
+    """State spaces the sensor can measure in, see :class:`~newton.actuators.StateSpace`.
+
+    With :attr:`StateSpace.ACTUATOR <newton.actuators.StateSpace.ACTUATOR>`,
+    :meth:`compute` receives the per-actuator positions and velocities with
+    one row of indices, and its output goes to the control without the
+    transmission.
+    """
 
     JOINT_PARAMS: ClassVar[set[str]] = set()
     """Names of parameters that reference a joint.

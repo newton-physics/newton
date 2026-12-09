@@ -933,8 +933,8 @@ def _armature_scene(device, armature):
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
     body_f = np.zeros((model.body_count, 6), dtype=np.float32)
     body_f[free] = (1.0, -2.0, 10.0, 0.5, -0.3, 0.2)
-    state.body_f.assign(body_f)
     control = model.control()
+    control.body_f.assign(body_f)
     control.joint_f.assign(np.array([0.0] * 6 + [10.0, 5.0, 1.0, -2.0, 0.5], dtype=np.float32))
     return model, state, control
 

@@ -326,7 +326,7 @@ class Example:
     def _simulate_substeps(self) -> None:
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
-            self.state_0.body_f.assign(self.tip_wrench)
+            self.control.body_f.assign(self.tip_wrench)
             wp.launch(
                 _set_kinematic_targets_kernel,
                 dim=len(self.twist_cases),

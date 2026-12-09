@@ -16,6 +16,7 @@ from newton._src.solvers.coupled.interface import CouplingEndpointKind, Coupling
 from newton._src.solvers.coupled.solver_coupled import _filter_soft_contacts_global_shape_ids_kernel
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
 from newton._src.solvers.mujoco.kernels import eval_mujoco_coupling_gravity_acceleration_kernel
+from newton._src.solvers.solver import external_body_wrenches
 from newton.solvers import (
     SolverBase,
     SolverFeatherstone,
@@ -78,8 +79,8 @@ class _BodyForceRecordingSolver(SolverBase, CouplingInterface):
         self.instances.append(self)
 
     def step(self, state_in, state_out, control, contacts, dt):
-        del control, contacts, dt
-        self.input_body_f.append(state_in.body_f.numpy().copy())
+        del contacts, dt
+        self.input_body_f.append(external_body_wrenches(state_in, control).numpy().copy())
         wp.copy(state_out.body_q, state_in.body_q)
         wp.copy(state_out.body_qd, state_in.body_qd)
 
@@ -1210,6 +1211,34 @@ class TestSolverCoupledBasic(unittest.TestCase):
         builder.add_shape_sphere(body=1, radius=0.2)
 
         self.model = builder.finalize(device="cpu")
+
+    def test_control_body_f_reaches_entries_once(self):
+        """Apply ``Control.body_f`` plus the deprecated state input once per entry body."""
+        _BodyForceRecordingSolver.instances.clear()
+        model = self.model
+        state_f = np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        control_f = np.array([[0.0, 0.0, 3.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 4.0, 0.0, 0.0]], dtype=np.float32)
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="A", solver=_BodyForceRecordingSolver, bodies=[0], substeps=2),
+                SolverCoupled.Entry(name="B", solver=_BodyForceRecordingSolver, bodies=[1]),
+            ],
+        )
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        state_0._body_f.assign(state_f)
+        control.body_f.assign(control_f)
+        coupled.step(state_0, state_1, control, None, 0.01)
+
+        solver_a, solver_b = _BodyForceRecordingSolver.instances
+        self.assertEqual(len(solver_a.input_body_f), 2)
+        self.assertEqual(len(solver_b.input_body_f), 1)
+        for recorded in solver_a.input_body_f:
+            np.testing.assert_allclose(recorded[0], state_f[0] + control_f[0])
+        np.testing.assert_allclose(solver_b.input_body_f[0][0], state_f[1] + control_f[1])
+        np.testing.assert_array_equal(state_0._body_f.numpy(), state_f)
+        np.testing.assert_array_equal(control.body_f.numpy(), control_f)
 
     def test_routes_body_solver_observables(self):
         """Gather entry-local body observables into parent-model order."""
@@ -4160,6 +4189,41 @@ class TestSolverCoupledBodyProxyInertia(unittest.TestCase):
         expected = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
         self.assertEqual(src_solver.input_body_f[1].shape[0], 1)
         np.testing.assert_allclose(src_solver.input_body_f[1][0], expected, atol=1.0e-6)
+
+    def test_body_proxy_source_receives_control_body_f_once(self):
+        _BodyForceRecordingSolver.instances.clear()
+        _ProxyBodyHookSolver.instances.clear()
+
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        model = builder.finalize(device="cpu")
+
+        coupled = SolverCoupledProxy(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(name="src", solver=_BodyForceRecordingSolver, bodies=[0]),
+                SolverCoupled.Entry(name="dst", solver=_ProxyBodyHookSolver, bodies=[1]),
+            ],
+            coupling=SolverCoupledProxy.Config(
+                proxies=[SolverCoupledProxy.Proxy(source="src", destination="dst", bodies=[0], proxy_bodies=[2])],
+                iterations=2,
+            ),
+        )
+
+        state_0 = model.state()
+        state_1 = model.state()
+        control = model.control()
+        state_0._body_f.assign(np.tile([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], (3, 1)).astype(np.float32))
+        control.body_f.assign(np.tile([0.0, 0.0, 2.0, 0.0, 0.0, 0.0], (3, 1)).astype(np.float32))
+
+        coupled.step(state_0, state_1, control=control, contacts=None, dt=0.5)
+
+        src_solver = _BodyForceRecordingSolver.instances[-1]
+        self.assertEqual(len(src_solver.input_body_f), 2)
+        np.testing.assert_allclose(src_solver.input_body_f[0][0], [1.0, 0.0, 2.0, 0.0, 0.0, 0.0], atol=1.0e-6)
+        np.testing.assert_allclose(src_solver.input_body_f[1][0], [2.0, 2.0, 5.0, 4.0, 5.0, 6.0], atol=1.0e-6)
 
     def test_body_proxy_feedback_relaxation_blends_next_step_force_input(self):
         _BodyForceRecordingSolver.instances.clear()

@@ -134,7 +134,7 @@ class Example:
             fov=32.0,
         )
 
-        # body_f is a spatial_vector per body: (f_x, f_y, f_z, tau_x, tau_y, tau_z)
+        # control.body_f is a spatial_vector per body: (f_x, f_y, f_z, tau_x, tau_y, tau_z)
         # in world frame. The buffer is updated each frame during the load ramp.
         self._wrench_np = np.zeros((self.model.body_count, 6), dtype=np.float32)
         self.tip_wrench = wp.array(self._wrench_np, dtype=wp.spatial_vector)
@@ -158,7 +158,7 @@ class Example:
     def _simulate_substeps(self) -> None:
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
-            self.state_0.body_f.assign(self.tip_wrench)
+            self.control.body_f.assign(self.tip_wrench)
             self.viewer.apply_forces(self.state_0)
             self.solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
             self.state_0, self.state_1 = self.state_1, self.state_0

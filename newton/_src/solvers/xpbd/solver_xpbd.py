@@ -12,7 +12,7 @@ from ...sim import Contacts, Control, JointType, Model, ModelFlags, State, State
 from ...sim.joint_mimic import has_supported_joint_mimics
 from ..contact_gather import sort_contact_sides_by_body
 from ..coupled.interface import CouplingInterface
-from ..solver import SolverBase
+from ..solver import SolverBase, external_body_wrenches
 from ..tendon_state import TendonStateMixin
 from . import kernels, restitution_kernels, tendon_kernels
 from .kernels import (
@@ -87,7 +87,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         at the child body's COM, **including** both the constraint reaction
         and the body-frame contribution of :attr:`~newton.Control.joint_f`.
         In equilibrium this wrench counters all applied forces (gravity,
-        contacts, ``State.body_f``) by Newton's third law.
+        contacts, :attr:`~newton.Control.body_f`) by Newton's third law.
 
     Joint limitations:
         - Supported joint types: PRISMATIC, REVOLUTE, BALL, FIXED, FREE, DISTANCE, D6.
@@ -645,10 +645,15 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
                 body_deltas = wp.empty_like(state_out.body_qd)
 
-                body_f_tmp = state_in.body_f
+                body_f_tmp = external_body_wrenches(state_in, control)
                 if model.joint_count:
-                    # Avoid accumulating joint_f into the persistent state body_f buffer.
-                    body_f_tmp = wp.clone(state_in.body_f)
+                    # Avoid accumulating joint_f into the persistent external wrench buffers.
+                    if body_f_tmp is None:
+                        body_f_tmp = wp.zeros(
+                            model.body_count, dtype=wp.spatial_vector, device=model.device, requires_grad=requires_grad
+                        )
+                    elif body_f_tmp is state_in._body_f or body_f_tmp is control.body_f:
+                        body_f_tmp = wp.clone(body_f_tmp)
                     # ``joint_impulse`` (may be ``None`` when ``body_parent_f``
                     # was not requested) accumulates both the joint_f wrench
                     # contribution recorded here and the constraint-correction

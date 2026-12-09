@@ -298,6 +298,54 @@ def _contact_row_count(frequency: Model.AttributeFrequency, contacts: Contacts) 
     return contacts.rigid_contact_max + contacts.soft_contact_max
 
 
+@wp.kernel
+def _add_body_wrenches_kernel(
+    a: wp.array[wp.spatial_vector],
+    b: wp.array[wp.spatial_vector],
+    out: wp.array[wp.spatial_vector],
+):
+    tid = wp.tid()
+    out[tid] = a[tid] + b[tid]
+
+
+def external_body_wrenches(
+    state: State,
+    control: Control | None,
+    out: wp.array[wp.spatial_vector] | None = None,
+) -> wp.array[wp.spatial_vector] | None:
+    """Return the external body wrenches of a step: ``Control.body_f`` plus the deprecated ``State.body_f``.
+
+    Returns the one array that is present, without copying, or their sum
+    written into *out*, which is allocated when ``None``. Returns ``None``
+    when neither is present.
+
+    Args:
+        state: Input state of the step.
+        control: Control of the step, or ``None``.
+        out: Buffer of shape ``(body_count,)`` receiving the sum when both are
+            present, e.g. a persistent scratch buffer for graph capture.
+
+    Returns:
+        The external body wrenches [N, N·m] in world frame about the center of mass, or ``None``.
+    """
+    state_f = state._body_f
+    control_f = getattr(control, "body_f", None) if control is not None else None
+    if control_f is None:
+        return state_f
+    if state_f is None:
+        return control_f
+    if out is None:
+        out = wp.empty_like(control_f, requires_grad=control_f.requires_grad or state_f.requires_grad)
+    wp.launch(
+        _add_body_wrenches_kernel,
+        dim=control_f.shape[0],
+        inputs=[state_f, control_f],
+        outputs=[out],
+        device=control_f.device,
+    )
+    return out
+
+
 class SolverBase:
     """Generic base class for solvers.
 
@@ -1152,8 +1200,8 @@ class SolverBase:
                 Defaults to 0.0.
             body_f: Total body wrenches [N, N·m] to integrate, shape (body_count,).
                 Solvers pass a scratch buffer here when they add internal forces to the
-                external :attr:`State.body_f <newton.State.body_f>` input. Defaults to
-                ``None``, which uses ``state_in.body_f``.
+                external :attr:`Control.body_f <newton.Control.body_f>` input. Defaults to
+                ``None``, which uses the deprecated ``state_in.body_f``.
         """
         if model.body_count:
             wp.launch(
@@ -1162,7 +1210,7 @@ class SolverBase:
                 inputs=[
                     state_in.body_q,
                     state_in.body_qd,
-                    state_in.body_f if body_f is None else body_f,
+                    state_in._body_f if body_f is None else body_f,
                     model.body_com,
                     model.body_mass,
                     model.body_inertia,
@@ -1322,10 +1370,10 @@ class SolverBase:
         """
         Simulate the model for a given time step using the given control input.
 
+        :attr:`Control.body_f <newton.Control.body_f>`, the deprecated
         :attr:`State.body_f <newton.State.body_f>` and
         :attr:`State.particle_f <newton.State.particle_f>` are external force inputs.
-        Solvers read them from ``state_in`` and never write them in ``state_in`` or
-        ``state_out``; internal forces such as contact, joint, and elastic forces are
+        Solvers read them from ``control`` and ``state_in`` and never write them; internal forces such as contact, joint, and elastic forces are
         accumulated in solver-owned scratch buffers. Forces written once before a
         sequence of substeps therefore act on every substep, and double-buffered states
         may share the same force arrays.

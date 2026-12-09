@@ -109,7 +109,7 @@ Newton Conventions
 aligning with Isaac Lab's approach.
 Newton's public ``spatial_vector`` arrays use ``(linear, angular)`` ordering,
 unlike Warp's native ``(angular, linear)`` convention. This applies to arrays
-such as :attr:`newton.State.body_qd` and :attr:`newton.State.body_f`.
+such as :attr:`newton.State.body_qd` and :attr:`newton.Control.body_f`.
 Newton's :attr:`State.body_qd <newton.State.body_qd>` stores **both** linear and angular velocities
 in the world frame.
 
@@ -251,7 +251,7 @@ Spatial Wrench Conventions
 --------------------------
 
 Newton represents external rigid-body forces as **spatial wrenches** in
-:attr:`State.body_f <newton.State.body_f>`. The 6D wrench is stored in world
+:attr:`Control.body_f <newton.Control.body_f>`. The 6D wrench is stored in world
 frame as:
 
 .. math::
@@ -280,7 +280,7 @@ referenced at the child body's center of mass (COM).
   COM-wrench semantics for that root-free-joint case, :class:`~newton.solvers.SolverMuJoCo` applies free-joint
   :attr:`Control.joint_f <newton.Control.joint_f>` through ``xfrc_applied`` (world-frame wrench at the COM) and
   uses ``qfrc_applied`` only for non-free joints. This keeps free-joint ``joint_f`` behavior aligned with
-  :attr:`State.body_f <newton.State.body_f>`.
+  :attr:`Control.body_f <newton.Control.body_f>`.
 
   We avoid converting free-joint wrenches into ``qfrc_applied`` directly because ``qfrc_applied`` is **generalized-force
   space**, not a physical wrench. For free joints the 6-DOF basis depends on the current ``cdof`` (subtree COM frame),

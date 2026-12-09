@@ -29,11 +29,18 @@ class Control:
         and type ``float``.
 
         The degrees of freedom for FREE, DISTANCE, and ROD joints are included in this array and have the same
-        convention as the :attr:`newton.State.body_f` array where the 6D wrench is defined as
+        convention as the :attr:`body_f` array where the 6D wrench is defined as
         ``(f_x, f_y, f_z, t_x, t_y, t_z)``, where ``f_x``, ``f_y``, and ``f_z`` are the components
         of the force vector (linear) [N] and ``t_x``, ``t_y``, and ``t_z`` are the
         components of the torque vector (angular) [N·m]. For FREE, DISTANCE, and ROD joints, the wrench is applied in world
         frame with the child body's center of mass (COM) as reference point.
+        """
+        self.body_f: wp.array | None = None
+        """External rigid body wrenches [N, N·m], shape ``(body_count,)``, dtype :class:`spatial_vector`.
+
+        First three entries: linear force [N] in world frame applied at the body's center of mass (COM).
+        Last three: torque (moment) [N·m] in world frame. Solvers read it and never write it, so a wrench
+        written once is applied in every step until the caller clears it.
         """
         self.joint_target_q: wp.array | None = None
         """Joint position targets [m or rad, with unit quaternions for rotations
@@ -126,6 +133,8 @@ class Control:
 
         if self.joint_f is not None:
             self.joint_f.zero_()
+        if self.body_f is not None:
+            self.body_f.zero_()
         if self.tri_activations is not None:
             self.tri_activations.zero_()
         if self.tet_activations is not None:

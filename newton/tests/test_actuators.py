@@ -36,6 +36,7 @@ from newton.actuators import (
     ActuatorControlPD,
     ActuatorControlPID,
     ActuatorParsed,
+    ActuatorSensorBase,
     ActuatorSensorEncoder,
     ClampingBase,
     ClampingCurrentDuty,
@@ -48,7 +49,9 @@ from newton.actuators import (
     OutputSpace,
     PowerSupplyBattery,
     PowerSupplyDCSource,
+    StateSpace,
     TransmissionFixed,
+    TransmissionSite,
     parse_actuator_prim,
 )
 from newton.selection import ArticulationView
@@ -3729,6 +3732,219 @@ class TestTransmission(unittest.TestCase):
 
         control.clear()
         np.testing.assert_array_equal(control.actuator_target_pos.numpy(), np.zeros(model.actuator_count))
+
+
+_ROTOR_ARM = 0.2
+_ROTOR_DRAG = 0.02
+_ROTOR_SPIN = np.array([1.0, -1.0, 1.0, -1.0])
+_ROTOR_POSITIONS = np.array([[1.0, 1.0, 0.0], [-1.0, 1.0, 0.0], [-1.0, -1.0, 0.0], [1.0, -1.0, 0.0]]) * _ROTOR_ARM
+
+
+def _quadrotor_actuator(
+    body: int, body_com: wp.array, kd: float = 0.0, actuator_indices: Sequence[int] = range(4), **kwargs: Any
+) -> Actuator:
+    """Build four rotor sites on *body* at ``(±arm, ±arm, 0)``, pushing along body z with alternating drag torque."""
+    gears = np.zeros((4, 6))
+    gears[:, 2] = 1.0
+    gears[:, 5] = _ROTOR_DRAG * _ROTOR_SPIN
+    poses = np.hstack([_ROTOR_POSITIONS, np.tile([0.0, 0.0, 0.0, 1.0], (4, 1))])
+    return Actuator(
+        indices=wp.full(4, body, dtype=wp.uint32),
+        control=ActuatorControlPD(kp=wp.zeros(4, dtype=float), kd=wp.full(4, kd, dtype=float)),
+        transmission=TransmissionSite(
+            pose=wp.array(poses, dtype=wp.transform),
+            gear=wp.array(gears, dtype=wp.spatial_vector),
+            body_com=body_com,
+        ),
+        actuator_indices=wp.array(np.asarray(actuator_indices), dtype=wp.uint32),
+        state_pos_attr="body_q",
+        state_vel_attr="body_qd",
+        control_output_attr="body_f",
+        **kwargs,
+    )
+
+
+def _quadrotor_wrench(rot: np.ndarray, com: np.ndarray, thrust: np.ndarray) -> np.ndarray:
+    """Return the world wrench about the center of mass of four rotors with *thrust* on a body rotated by *rot*."""
+    axis = rot[:, 2]
+    force = axis * thrust.sum()
+    levers = (_ROTOR_POSITIONS - com) @ rot.T
+    torque = np.cross(levers, np.outer(thrust, axis)).sum(axis=0) + axis * _ROTOR_DRAG * (_ROTOR_SPIN @ thrust)
+    return np.concatenate([force, torque])
+
+
+@wp.kernel
+def _scale_velocity_kernel(
+    velocities: wp.array[float], indices: wp.array2d[wp.uint32], scale: float, out: wp.array[float]
+):
+    i = wp.tid()
+    out[i] = scale * velocities[indices[0, i]]
+
+
+class _ScaledVelocitySensor(ActuatorSensorBase):
+    """Sensor in actuator space that measures twice the velocity."""
+
+    STATE_SPACES = frozenset({StateSpace.ACTUATOR})
+
+    def finalize(self, device, num_actuators, num_joints, requires_grad=False):
+        self._velocities = wp.zeros(num_actuators, dtype=float, device=device)
+        self._rows = wp.array(np.arange(num_actuators)[None, :], dtype=wp.uint32, device=device)
+
+    def compute(self, positions, velocities, pos_indices, dof_indices, device=None):
+        wp.launch(
+            _scale_velocity_kernel,
+            dim=self._velocities.shape[0],
+            inputs=[velocities, dof_indices, 2.0],
+            outputs=[self._velocities],
+            device=device,
+        )
+        return positions, pos_indices, self._velocities, self._rows
+
+
+class TestTransmissionSite(unittest.TestCase):
+    """Site transmission: four rotors of a quadrotor, each pushing one body at its site."""
+
+    def test_rotors_write_wrench_about_center_of_mass(self):
+        """Rotate each rotor's gear with the body and refer its moment to the center of mass.
+
+        Body 1 is rolled by 30°, moves, spins and has its center of mass off
+        the body origin. Each rotor reads the velocity of its site along its
+        gear, so the PD effort is ``u - kd ṡ``. Body 1 receives the sum of the
+        rotor wrenches about its center of mass on top of the wrench already
+        in ``body_f``; body 0 stays untouched.
+        """
+        kd = 0.5
+        com = np.array([0.05, -0.02, 0.01])
+        body_com = wp.array([np.zeros(3), com], dtype=wp.vec3)
+        actuator = _quadrotor_actuator(body=1, body_com=body_com, kd=kd)
+
+        angle = math.radians(30.0)
+        rot = np.array(
+            [[1.0, 0.0, 0.0], [0.0, math.cos(angle), -math.sin(angle)], [0.0, math.sin(angle), math.cos(angle)]]
+        )
+        quat = [math.sin(0.5 * angle), 0.0, 0.0, math.cos(0.5 * angle)]
+        twist = np.array([0.1, 0.2, 0.3, 0.4, -0.5, 0.6])
+        prior = np.array([1.0, -2.0, 3.0, 0.1, 0.2, -0.3])
+        thrust = np.array([1.0, 2.0, 3.0, 4.0])
+        state = types.SimpleNamespace(
+            body_q=wp.array([[0.0] * 6 + [1.0], [0.5, 0.0, 1.0, *quat]], dtype=wp.transform),
+            body_qd=wp.array([np.zeros(6), twist], dtype=wp.spatial_vector),
+        )
+        control = types.SimpleNamespace(
+            actuator_target_pos=wp.zeros(4, dtype=float),
+            actuator_target_vel=wp.zeros(4, dtype=float),
+            actuator_feedforward=wp.array(thrust, dtype=float),
+            body_f=wp.array([np.zeros(6), prior], dtype=wp.spatial_vector),
+        )
+        actuator.step(state, control, dt=0.01)
+
+        site_velocity = twist[:3] + np.cross(twist[3:], (_ROTOR_POSITIONS - com) @ rot.T)
+        s_dot = site_velocity @ rot[:, 2] + _ROTOR_DRAG * _ROTOR_SPIN * (rot[:, 2] @ twist[3:])
+        expected = prior + _quadrotor_wrench(rot, com, thrust - kd * s_dot)
+        np.testing.assert_allclose(control.body_f.numpy(), [np.zeros(6), expected], rtol=1e-5, atol=1e-5)
+
+        with self.assertRaisesRegex(NotImplementedError, "TransmissionSite"):
+            actuator.set_effort_mode_implicit(None)
+        with self.assertRaisesRegex(NotImplementedError, "measures joints"):
+            _quadrotor_actuator(body=1, body_com=body_com, sensor=ActuatorSensorEncoder(wp.zeros(4, dtype=wp.uint32)))
+        builder = newton.ModelBuilder()
+        builder.add_body(mass=1.0)
+        with self.assertRaisesRegex(NotImplementedError, "TransmissionSite"):
+            builder.add_actuator(ActuatorControlPD, index=0, transmission=(TransmissionSite, {}))
+
+    def test_actuator_state_space_reads_rotor_speed(self):
+        """Read the rotor speeds per actuator instead of the body velocity, through a sensor in actuator space.
+
+        With :attr:`StateSpace.ACTUATOR`, the actuators read ``actuator_vel``
+        and their targets through ``actuator_indices`` ``[3, 1, 4, 0]`` and
+        never ``body_qd``. The sensor doubles the speed, so the PD effort is
+        ``u - kd · 2 ω``. A missing ``body_q`` is an error.
+        """
+        kd = 0.1
+        body_com = wp.zeros(1, dtype=wp.vec3)
+        actuator = _quadrotor_actuator(
+            body=0,
+            body_com=body_com,
+            kd=kd,
+            actuator_indices=[3, 1, 4, 0],
+            state_space=StateSpace.ACTUATOR,
+            actuator_pos_attr=None,
+            sensor=_ScaledVelocitySensor(),
+        )
+        self.assertEqual(set(actuator.sim_state().__slots__), {"body_q", "actuator_vel"})
+        with self.assertRaisesRegex(NotImplementedError, "StateSpace.ACTUATOR"):
+            actuator.set_effort_mode_implicit(None)
+
+        indices = [3, 1, 4, 0]
+        speed = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
+        thrust = np.array([5.0, 6.0, 7.0, 8.0, 9.0])
+        state = {
+            "body_q": wp.array([wp.transform_identity()], dtype=wp.transform),
+            "actuator_vel": wp.array(speed, dtype=float),
+        }
+        control = {
+            "actuator_target_pos": wp.zeros(5, dtype=float),
+            "actuator_target_vel": wp.zeros(5, dtype=float),
+            "actuator_feedforward": wp.array(thrust, dtype=float),
+            "body_f": wp.zeros(1, dtype=wp.spatial_vector),
+        }
+        actuator.step(state, control, dt=0.01)
+
+        expected = _quadrotor_wrench(np.eye(3), np.zeros(3), thrust[indices] - kd * 2.0 * speed[indices])
+        np.testing.assert_allclose(control["body_f"].numpy()[0], expected, rtol=1e-5, atol=1e-5)
+        del state["body_q"]
+        with self.assertRaisesRegex(ValueError, "TransmissionSite reads the body poses"):
+            actuator.step(state, control, dt=0.01)
+
+    def test_tilted_quadrotor_climbs_and_yaws(self):
+        """Fly a tilted quadrotor whose mixer asks for hover thrust and a yaw torque.
+
+        The rotors read no state, like a feedforward thrust command. The body
+        starts rolled by 0.3 rad. The mixer inverts the 4x4 allocation matrix
+        for thrust ``m g`` and yaw torque 0.01 N·m, so no torque acts about
+        the body's x and y axes and the body spins about its z axis, a
+        principal axis. The thrust stays along body z, so after ``t`` the
+        velocity is ``(R z g - g z) t`` and the angular velocity
+        ``R z τ / I_zz t``. That holds only if the transmission rotates the
+        wrench with the body in every step.
+        """
+        mass, inertia_z, yaw_torque, roll, gravity = 1.0, 0.02, 0.01, 0.3, 9.81
+        builder = newton.ModelBuilder()
+        body = builder.add_body(
+            mass=mass,
+            inertia=wp.mat33(0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, inertia_z),
+            xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), roll)),
+        )
+        model = builder.finalize()
+        actuator = _quadrotor_actuator(
+            body=body,
+            body_com=model.body_com,
+            state_space=StateSpace.ACTUATOR,
+            actuator_pos_attr=None,
+            actuator_vel_attr=None,
+        )
+        allocation = np.vstack([np.ones(4), _ROTOR_POSITIONS[:, 1], -_ROTOR_POSITIONS[:, 0], _ROTOR_DRAG * _ROTOR_SPIN])
+        thrust = np.linalg.solve(allocation, [mass * gravity, 0.0, 0.0, yaw_torque])
+
+        solver = newton.solvers.SolverXPBD(model)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        sim_control = {
+            "actuator_target_pos": wp.zeros(4, dtype=float),
+            "actuator_target_vel": wp.zeros(4, dtype=float),
+            "actuator_feedforward": wp.array(thrust, dtype=float),
+            "body_f": control.body_f,
+        }
+        dt, steps = 0.002, 250
+        for _ in range(steps):
+            control.body_f.zero_()
+            actuator.step(state_0, sim_control, dt=dt)
+            solver.step(state_0, state_1, control, None, dt)
+            state_0, state_1 = state_1, state_0
+
+        t = dt * steps
+        axis = np.array([0.0, -math.sin(roll), math.cos(roll)])
+        expected_twist = np.concatenate([(axis - [0.0, 0.0, 1.0]) * gravity * t, axis * yaw_torque / inertia_z * t])
+        np.testing.assert_allclose(state_0.body_qd.numpy()[body], expected_twist, atol=2e-3)
 
 
 # ---------------------------------------------------------------------------

@@ -85,6 +85,10 @@ For rigid bodies, the linear component is the world-frame velocity of the body's
 center of mass (COM). If you need the body-origin velocity instead, recover it
 as ``v_origin = v_com - omega x r_com_world``.
 
+External rigid-body wrenches go in :attr:`newton.Control.body_f` instead of
+``State.body_f``. :attr:`newton.State.body_f` is deprecated since Newton 1.10;
+solvers still apply it in addition to :attr:`newton.Control.body_f`.
+
 The attributes related to joint axes now have the same dimension as the joint DOFs, which is
 :attr:`newton.Model.joint_dof_count`. :attr:`newton.Model.joint_axis` remains available and is
 indexed per DOF; use :attr:`newton.Model.joint_qd_start` and :attr:`newton.Model.joint_dof_dim`

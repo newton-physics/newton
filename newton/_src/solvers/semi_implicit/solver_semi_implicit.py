@@ -9,7 +9,7 @@ from ...core.types import override
 from ...sim import Contacts, Control, JointType, Model, State
 from ...sim.joint_mimic import has_supported_joint_mimics
 from ..coupled.interface import CouplingInterface
-from ..solver import SolverBase, warn_unsupported_friction_modes
+from ..solver import SolverBase, external_body_wrenches, warn_unsupported_friction_modes
 from . import kernels_body, kernels_contact, kernels_muscle, kernels_particle
 from .kernels_body import (
     eval_body_joint_forces,
@@ -144,7 +144,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
             with wp.ScopedDevice(model.device):
                 model.particle_grid.reserve(model.particle_count)
 
-        # State.body_f and State.particle_f are read-only step inputs; internal forces accumulate in
+        # Control.body_f, State.body_f and State.particle_f are read-only step inputs; internal forces accumulate in
         # these solver-owned work buffers instead. Differentiable steps allocate their own buffers.
         self._body_f_work, self._particle_f_work = self._allocate_force_work(requires_grad=False)
 
@@ -160,8 +160,8 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
             particle_f = wp.empty(model.particle_count, dtype=wp.vec3, device=model.device, requires_grad=requires_grad)
         return body_f, particle_f
 
-    def _force_work(self, state_in: State) -> tuple[wp.array | None, wp.array | None]:
-        """Return work buffers initialized with the external force inputs of ``state_in``.
+    def _force_work(self, state_in: State, control: Control) -> tuple[wp.array | None, wp.array | None]:
+        """Return work buffers initialized with the external force inputs of ``state_in`` and ``control``.
 
         A differentiable step gets new buffers: the tape keeps them alive, so each recorded step's
         adjoint reads its own forces. Reused buffers would hold the last step's forces instead.
@@ -170,13 +170,18 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
             work = self._allocate_force_work(requires_grad=True)
         else:
             work = (self._body_f_work, self._particle_f_work)
-        for dst, src in zip(work, (state_in.body_f, state_in.particle_f), strict=True):
-            if dst is None:
-                continue
+        body_f, particle_f = work
+        if body_f is not None:
+            src = external_body_wrenches(state_in, control, out=body_f)
             if src is None:
-                dst.zero_()
+                body_f.zero_()
+            elif src is not body_f:
+                wp.copy(body_f, src)
+        if particle_f is not None:
+            if state_in.particle_f is None:
+                particle_f.zero_()
             else:
-                wp.copy(dst, src)
+                wp.copy(particle_f, state_in.particle_f)
         return work
 
     @override
@@ -220,7 +225,7 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
             if control is None:
                 control = model.control(clone_variables=False)
 
-            body_f, particle_f = self._force_work(state_in)
+            body_f, particle_f = self._force_work(state_in, control)
 
             # damped springs
             eval_spring_forces(model, state_in, particle_f)

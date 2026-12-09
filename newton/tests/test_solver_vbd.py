@@ -3958,6 +3958,22 @@ def _d6_fully_free_structural_slots_are_inactive(test, device):
     np.testing.assert_allclose(solver.joint_drive_lambda.numpy(), 0.0)
 
 
+def _rigid_control_body_f_adds_to_state_body_f(test, device):
+    """Verify Control.body_f is applied and summed with the deprecated State.body_f."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_body(mass=2.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=2)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    control.body_f.assign(np.array([[4.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+    state_0._body_f.assign(np.array([[0.0, 6.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    dt = 0.01
+    solver.step(state_0, state_1, control, None, dt)
+    np.testing.assert_allclose(state_1.body_qd.numpy()[body], [0.02, 0.03, 0.0, 0.0, 0.0, 0.01], atol=1.0e-5)
+
+
 def _rigid_compliant_drive_preserves_material_equilibrium(test, device):
     """Verify a compliant drive preserves F=K(q-target) and resets its scalar state."""
     builder = newton.ModelBuilder()
@@ -3989,15 +4005,12 @@ def _rigid_compliant_drive_preserves_material_equilibrium(test, device):
     np.testing.assert_allclose(solver.joint_drive_lambda.numpy(), 0.0)
 
     load = 20.0
-    wrench = np.array([[load, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
-    state_0.body_f.assign(wrench)
-    state_1.body_f.assign(wrench)
+    control = model.control()
+    control.body_f.assign(np.array([[load, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
     dt = 1.0 / 600.0
     for _ in range(480):
-        solver.step(state_0, state_1, None, None, dt)
+        solver.step(state_0, state_1, control, None, dt)
         state_0, state_1 = state_1, state_0
-        state_0.body_f.assign(wrench)
-        state_1.body_f.assign(wrench)
 
     expected_position = 0.1 + load / 1000.0
     test.assertAlmostEqual(float(state_0.body_q.numpy()[body, 0]), expected_position, delta=2.0e-3)
@@ -4206,10 +4219,11 @@ def _rigid_compliant_limit_holds_under_load(test, device):
     solver = newton.solvers.SolverVBD(model, iterations=2)
 
     wrench = np.array([[100.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    control = model.control()
+    control.body_f.assign(wrench)
     dt = 1.0 / 600.0
     for _ in range(120):
-        state_0.body_f.assign(wrench)
-        solver.step(state_0, state_1, None, None, dt)
+        solver.step(state_0, state_1, control, None, dt)
         state_0, state_1 = state_1, state_0
 
     position = float(state_0.body_q.numpy()[body, 0])
@@ -4220,10 +4234,9 @@ def _rigid_compliant_limit_holds_under_load(test, device):
     test.assertLess(abs(speed), 1.0e-2)
 
     # A resting multiplier must release when the applied force reverses.
-    wrench *= -1.0
+    control.body_f.assign(-wrench)
     for _ in range(20):
-        state_0.body_f.assign(wrench)
-        solver.step(state_0, state_1, None, None, dt)
+        solver.step(state_0, state_1, control, None, dt)
         state_0, state_1 = state_1, state_0
     test.assertLess(float(state_0.body_q.numpy()[body, 0]), 0.08)
 
@@ -5627,13 +5640,14 @@ def _collect_rigid_contact_forces_reports_solved_angular_reaction(test, device):
 
     # A single sweep leaves a nonzero increment, exposing an extra projection.
     applied_torque = np.array([0.02, 0.03, 0.04], dtype=np.float32)
-    state_in.body_f.assign(np.concatenate((np.zeros(3), applied_torque)).reshape(1, 6))
+    control = model.control()
+    control.body_f.assign(np.concatenate((np.zeros(3), applied_torque)).reshape(1, 6))
     body_q_prev = wp.clone(state_in.body_q)
     omega_prev = state_in.body_qd.numpy()[body, 3:].copy()
     solver.iterations = 1
     pipeline.collide(state_in, contacts)
     observables = solver.observables(contacts=contacts, kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F})
-    solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+    solver.step(state_in, state_out, control, contacts, dt, observables=observables)
     body0, body1, _, _, force1, count = solver.collect_rigid_contact_forces(state_out.body_q, body_q_prev, contacts, dt)
 
     test.assertEqual(int(count.numpy()[0]), 1)
@@ -7981,6 +7995,12 @@ add_function_test(
     TestSolverVBD,
     "test_d6_fully_free_structural_slots_are_inactive",
     _d6_fully_free_structural_slots_are_inactive,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_rigid_control_body_f_adds_to_state_body_f",
+    _rigid_control_body_f_adds_to_state_body_f,
     devices=devices,
 )
 add_function_test(

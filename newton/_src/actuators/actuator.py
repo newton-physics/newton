@@ -24,9 +24,10 @@ from .effort_mode_explicit import _EffortModeExplicit
 from .effort_mode_implicit import ImplicitOptions, JointSpaceResponse, _EffortModeImplicit
 from .motor_dc import MotorDC
 from .sensors.base import ActuatorSensorBase
-from .space import _validate_spaces
+from .space import StateSpace, _validate_spaces
 from .transmissions.base import TransmissionBase, _row0
 from .transmissions.transmission_direct import TransmissionDirect
+from .transmissions.transmission_site import TransmissionSite
 
 if TYPE_CHECKING:
     from ..sim.builder import ModelBuilder
@@ -397,6 +398,9 @@ class Actuator:
         control_supply_voltage_attr: str = "actuator_supply_voltage",
         control_supply_current_attr: str = "actuator_supply_current",
         control_supply_conductance_attr: str = "actuator_supply_conductance",
+        state_space: StateSpace | str = StateSpace.TRANSMISSION,
+        actuator_pos_attr: str | None = "actuator_pos",
+        actuator_vel_attr: str | None = "actuator_vel",
     ):
         """Initialize actuator.
 
@@ -481,6 +485,21 @@ class Actuator:
                 per-actuator current the motor draws from its power supply.
             control_supply_conductance_attr: Attribute on sim_control for the
                 per-actuator slope of that current over the supply voltage.
+            state_space: Space of the positions and velocities the actuator
+                reads. :attr:`StateSpace.TRANSMISSION` (default) reads the
+                joint or body state named by *state_pos_attr* and
+                *state_vel_attr*, which the *transmission* maps onto the
+                actuator coordinate. :attr:`StateSpace.ACTUATOR` reads the
+                actuator coordinate directly from *actuator_pos_attr* and
+                *actuator_vel_attr* through *actuator_indices*, and skips
+                mapping the state through the *transmission*, which then
+                only maps the effort.
+            actuator_pos_attr: Attribute on sim_state for the per-actuator
+                positions with :attr:`StateSpace.ACTUATOR`. ``None`` reads
+                zeros.
+            actuator_vel_attr: Attribute on sim_state for the per-actuator
+                velocities with :attr:`StateSpace.ACTUATOR`. ``None`` reads
+                zeros.
         """
         if drive is not None:
             if control is not None:
@@ -506,7 +525,9 @@ class Actuator:
         # an actuator coordinate (e.g. the mean finger position 0.5 qL + 0.5 qR
         # of a gripper, or a motor angle behind a gear), so its target and
         # feedforward are per actuator too, read through actuator_indices.
-        self._actuator_space_targets = not isinstance(self.transmission, TransmissionDirect)
+        self._actuator_space_targets = (
+            not isinstance(self.transmission, TransmissionDirect) or StateSpace(state_space) is StateSpace.ACTUATOR
+        )
         if self._actuator_space_targets and actuator_indices is None:
             raise ValueError(
                 f"{type(self.transmission).__name__} reads per-actuator targets, which requires actuator_indices"
@@ -546,6 +567,20 @@ class Actuator:
                 f"{type(control).__name__} declares custom inputs, which are indexed by DOF; "
                 f"{type(sensor).__name__} gives the control a measured buffer, so they cannot be combined"
             )
+        if (
+            sensor is not None
+            and StateSpace(state_space) is StateSpace.TRANSMISSION
+            and isinstance(self.transmission, TransmissionSite)
+        ):
+            raise NotImplementedError(
+                f"{type(sensor).__name__} measures joints, which {type(self.transmission).__name__} does not read"
+            )
+        self.state_space = StateSpace(state_space)
+        """Space of the positions and velocities the actuator reads."""
+        self.actuator_pos_attr = actuator_pos_attr
+        self.actuator_vel_attr = actuator_vel_attr
+        if sensor is not None and self.state_space not in sensor.STATE_SPACES:
+            raise NotImplementedError(f"{type(sensor).__name__} does not support {self.state_space!r}")
         self.control = control
         """Control computing the actuator output from the commands and the measured state."""
         self.command_interface = command_interface
@@ -613,6 +648,12 @@ class Actuator:
         else:
             control.finalize(self.device, self.num_actuators)
         self._sequential_indices = wp.array(np.arange(self.num_actuators, dtype=np.uint32), device=self.device)
+        self._zero_state = None
+        if self.state_space is StateSpace.ACTUATOR:
+            self._actuator_rows = _as_rows(actuator_indices, "actuator_indices")
+            self._sequential_rows = _as_rows(self._sequential_indices, "actuator_indices")
+            if actuator_pos_attr is None or actuator_vel_attr is None:
+                self._zero_state = wp.zeros(self.num_actuators, dtype=wp.float32, device=self.device)
         if command_interface is not None:
             command_interface.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
         for clamp in self.clamping:
@@ -620,7 +661,8 @@ class Actuator:
         if motor is not None:
             motor.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
         if sensor is not None:
-            sensor.finalize(self.device, self.num_actuators, self._pos_indices.shape[0], requires_grad=requires_grad)
+            sensor_joints = 1 if self.state_space is StateSpace.ACTUATOR else self._pos_indices.shape[0]
+            sensor.finalize(self.device, self.num_actuators, sensor_joints, requires_grad=requires_grad)
         self.transmission.finalize(
             self.device, self.num_actuators, self._effort_indices.shape[0], requires_grad=requires_grad
         )
@@ -695,7 +737,8 @@ class Actuator:
 
         Target arrays must be long enough for :attr:`target_pos_indices` and
         row 0 of :attr:`indices` (or :attr:`actuator_indices` with a
-        transmission other than :class:`TransmissionDirect`), and output
+        transmission other than :class:`TransmissionDirect` or with
+        :attr:`StateSpace.ACTUATOR`), and output
         arrays for :attr:`effort_indices`; their lengths are not checked.
 
         Returns:
@@ -825,6 +868,10 @@ class Actuator:
                 velocity. With :class:`~newton.actuators.ActuatorSensorEncoder`, it is
                 inaccurate while the output joint is not at its limit.
         """
+        if self.state_space is StateSpace.ACTUATOR:
+            raise NotImplementedError(
+                "Implicit actuation does not support StateSpace.ACTUATOR: the solve predicts joint velocities."
+            )
         if self.requires_grad:
             raise NotImplementedError(
                 "Implicit actuation is not differentiable: the Newton solve has no adjoint, "
@@ -928,7 +975,14 @@ class Actuator:
             if self._uses_power_supply
             else []
         )
-        state_attrs = [(self.state_pos_attr, frequency.JOINT_COORD), (self.state_vel_attr, frequency.JOINT_DOF)]
+        if self.state_space is StateSpace.ACTUATOR:
+            state_attrs = [
+                (self.state_pos_attr, frequency.JOINT_COORD),
+                (self.actuator_pos_attr, frequency.ACTUATOR),
+                (self.actuator_vel_attr, frequency.ACTUATOR),
+            ]
+        else:
+            state_attrs = [(self.state_pos_attr, frequency.JOINT_COORD), (self.state_vel_attr, frequency.JOINT_DOF)]
         target_frequencies = (
             (frequency.ACTUATOR,) * 3
             if self._actuator_space_targets
@@ -943,8 +997,19 @@ class Actuator:
             *((name, frequency.JOINT_DOF) for name in self.control.custom_inputs),
             *power_supply_attrs,
         ]
+        state_attrs = [(a, f) for a, f in state_attrs if a is not None]
         required = {"sim_state": state_attrs, "sim_control": [(a, f) for a, f in control_attrs if a is not None]}
         return {source: dict(attrs) for source, attrs in required.items() if attrs}
+
+    def _read_actuator_state(self, sim_state: Any) -> tuple[Any, Any, Any, Any]:
+        """Return the per-actuator positions and velocities and their ``(1, N)`` index rows."""
+        result = []
+        for name in (self.actuator_pos_attr, self.actuator_vel_attr):
+            if name is None:
+                result += [self._zero_state, self._sequential_rows]
+            else:
+                result += [_require_array(sim_state, name), self._actuator_rows]
+        return tuple(result)
 
     def step(
         self,
@@ -962,7 +1027,10 @@ class Actuator:
            measures the joint positions and velocities, and the
            transmission maps them onto the actuator position and velocity,
            which the control reads. In explicit mode, the clamps and motor
-           read the actuator velocity of the simulated joints.
+           read the actuator velocity of the simulated joints. With
+           :attr:`StateSpace.ACTUATOR`, the actuator reads its position and
+           velocity per actuator instead, the sensor measures them, and the
+           transmission does not map the state.
         1. **Command interface** — transforms the targets and feedforward, e.g.
            reads delayed targets from ``current_state``.
         2. **Supply voltage** — the motor selects fixed or power-supply voltage
@@ -1014,8 +1082,12 @@ class Actuator:
                 "Stateful actuator requires both current_act_state and next_act_state; create them via actuator.state()"
             )
 
-        positions = _require_array(sim_state, self.state_pos_attr)
-        velocities = _require_array(sim_state, self.state_vel_attr)
+        if self.state_space is StateSpace.ACTUATOR:
+            positions = _get_attribute(sim_state, self.state_pos_attr, None)
+            velocities = _get_attribute(sim_state, self.state_vel_attr, None)
+        else:
+            positions = _require_array(sim_state, self.state_pos_attr)
+            velocities = _require_array(sim_state, self.state_vel_attr)
 
         target_pos = _require_array(sim_control, self.control_target_pos_attr)
         target_vel = _require_array(sim_control, self.control_target_vel_attr)
@@ -1040,7 +1112,26 @@ class Actuator:
         # velocity of the simulated joints, mapped by the transmission. Without
         # a sensor both are the same; with one, the transmission maps the
         # measured state for the control and the simulated state for the motor.
-        if self.sensor is None:
+        if self.state_space is StateSpace.ACTUATOR:
+            (
+                actuator_positions,
+                actuator_pos_indices,
+                actuator_velocities,
+                actuator_vel_indices,
+            ) = self._read_actuator_state(sim_state)
+            motor_velocities, motor_vel_indices = actuator_velocities, _row0(actuator_vel_indices)
+            if self.sensor is not None:
+                actuator_positions, actuator_pos_indices, actuator_velocities, actuator_vel_indices = (
+                    self.sensor.compute(
+                        actuator_positions,
+                        actuator_velocities,
+                        actuator_pos_indices,
+                        actuator_vel_indices,
+                        device=self.device,
+                    )
+                )
+            actuator_pos_indices, actuator_vel_indices = _row0(actuator_pos_indices), _row0(actuator_vel_indices)
+        elif self.sensor is None:
             actuator_positions, actuator_pos_indices, actuator_velocities, actuator_vel_indices = (
                 self.transmission.compute_state(
                     positions, velocities, self._pos_indices, self._indices, device=self.device

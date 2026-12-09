@@ -96,6 +96,7 @@ from .model_view import ModelView
 from .solver_coupled import (
     SolverCoupled,
     SolverEntry,
+    _add_mapped_body_forces_kernel,
     _copy_mapped_spatial_vector,
     _copy_mapped_vec3,
 )
@@ -1039,8 +1040,8 @@ class SolverCoupledADMM(SolverCoupled):
                 buf.body_proximal_mask = wp.zeros(s0.body_qd.shape[0], dtype=int, device=self.model.device)
                 buf.body_proximal_mass = wp.zeros(s0.body_qd.shape[0], dtype=float, device=self.model.device)
                 buf.body_proximal_inertia = wp.zeros(s0.body_qd.shape[0], dtype=float, device=self.model.device)
-            if s0.body_f is not None:
-                buf.body_f = wp.empty_like(s0.body_f)
+            if s0._body_f is not None:
+                buf.body_f = wp.empty_like(s0._body_f)
             if s0.particle_q is not None:
                 buf.particle_q_n = wp.empty_like(s0.particle_q)
                 buf.particle_qd_n = wp.empty_like(s0.particle_qd)
@@ -2980,6 +2981,7 @@ class SolverCoupledADMM(SolverCoupled):
                     entry,
                     self._admm_buffers[name],
                     state_in,
+                    control,
                     dt,
                     iteration_restart=k > 0,
                 )
@@ -3787,6 +3789,7 @@ class SolverCoupledADMM(SolverCoupled):
         entry: SolverEntry,
         buf: _AdmmBuffers,
         state_in: State,
+        control: Control | None,
         dt: float,
         *,
         iteration_restart: bool = False,
@@ -3816,15 +3819,22 @@ class SolverCoupledADMM(SolverCoupled):
             self._apply_admm_velocity_proximal_shift(entry, buf, dt)
 
         if buf.body_f is not None:
-            if state_in.body_f is not None:
+            if state_in._body_f is not None:
                 wp.launch(
                     _copy_mapped_spatial_vector,
                     dim=entry.body_local_to_global.shape[0],
-                    inputs=[entry.body_local_to_global, state_in.body_f, buf.body_f],
+                    inputs=[entry.body_local_to_global, state_in._body_f, buf.body_f],
                     device=self.model.device,
                 )
             else:
                 buf.body_f.zero_()
+            if control is not None and control.body_f is not None:
+                wp.launch(
+                    _add_mapped_body_forces_kernel,
+                    dim=entry.body_local_to_global.shape[0],
+                    inputs=[entry.body_local_to_global, control.body_f, buf.body_f],
+                    device=self.model.device,
+                )
             if apply_proximal and buf.body_proximal_mass is not None and entry.view.body_count > 0:
                 wp.launch(
                     body_gravity_compensation_lumped_kernel,

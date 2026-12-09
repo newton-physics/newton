@@ -289,7 +289,7 @@ class StateKamino:
         if hasattr(state, "body_f_total"):
             body_f_total = state.body_f_total
         else:
-            body_f_total = wp.zeros_like(state.body_f)
+            body_f_total = wp.zeros_like(state._body_f)
             state.body_f_total = body_f_total
 
         # If the state contains the Kamino-specific `joint_q_prev` custom attribute,
@@ -325,7 +325,7 @@ class StateKamino:
             q_i=state.body_q,
             u_i=state.body_qd.view(dtype=wp.spatial_vectorf),
             w_i=body_f_total.view(dtype=wp.spatial_vectorf),
-            w_i_e=state.body_f.view(dtype=wp.spatial_vectorf),
+            w_i_e=state._body_f.view(dtype=wp.spatial_vectorf),
             q_j=state.joint_q,
             q_j_p=joint_q_prev,
             dq_j=state.joint_qd,
@@ -380,7 +380,7 @@ class StateKamino:
         state_newton = State()
         state_newton.body_q = state.q_i
         state_newton.body_qd = state.u_i.view(dtype=wp.spatial_vectorf)
-        state_newton.body_f = state.w_i_e.view(dtype=wp.spatial_vectorf)
+        state_newton._body_f = state.w_i_e.view(dtype=wp.spatial_vectorf)
         state_newton.joint_q = state.q_j
         state_newton.joint_qd = state.dq_j
 

@@ -21,7 +21,7 @@ from ...solver import SolverBase
 
 # Kamino imports
 from ..solver_kamino import SolverKamino
-from .core.bodies import update_body_inertias, update_body_wrenches
+from .core.bodies import add_body_wrenches, update_body_inertias, update_body_wrenches
 from .core.control import ControlKamino
 from .core.conversions import gather_joint_multipliers, scatter_joint_multipliers
 from .core.data import DataKamino
@@ -967,6 +967,8 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(self._data.bodies.u_i, state_in.u_i)
         wp.copy(self._data.bodies.w_i, state_in.w_i)
         wp.copy(self._data.bodies.w_e_i, state_in.w_i_e)
+        if control_in.w_i_e is not None:
+            add_body_wrenches(control_in.w_i_e, self._data.bodies.w_e_i)
         wp.copy(self._data.joints.q_j, state_in.q_j)
         wp.copy(self._data.joints.q_j_p, state_in.q_j_p)
         wp.copy(self._data.joints.dq_j, state_in.dq_j)

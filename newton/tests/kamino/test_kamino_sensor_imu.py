@@ -149,7 +149,8 @@ def test_heterogeneous_world_step_isolation(test, device):
         dtype=np.float32,
     )
     state_in.body_qd.assign(initial_velocity)
-    state_in.body_f.assign(
+    control = model.control()
+    control.body_f.assign(
         [
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -157,7 +158,7 @@ def test_heterogeneous_world_step_isolation(test, device):
         ]
     )
 
-    solver.step(state_in, state_out, model.control(), None, DT, observables=observables)
+    solver.step(state_in, state_out, control, None, DT, observables=observables)
 
     expected_acceleration = np.array(
         [
@@ -186,12 +187,32 @@ def test_rotating_body_acceleration(test, device):
     state_in = model.state()
     state_out = model.state()
     state_in.body_qd.assign([[0.0, 0.0, 0.0, 0.0, 0.0, 2.0]])
-    state_in.body_f.assign([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+    control = model.control()
+    control.body_f.assign([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
 
-    solver.step(state_in, state_out, model.control(), None, DT, observables=observables)
+    solver.step(state_in, state_out, control, None, DT, observables=observables)
 
     np.testing.assert_allclose(observables.body_qdd.numpy()[0, :3], 0.0, rtol=0.0, atol=3.0e-4)
     np.testing.assert_allclose(observables.body_qdd.numpy()[0, 3:], [0.0, 0.0, 1.0], rtol=0.0, atol=3.0e-4)
+
+
+def test_control_and_state_body_wrenches_add(test, device):
+    """Apply control body wrenches together with the deprecated state body wrenches."""
+    model, _, _ = _make_free_body_scene(device, gravity=(0.0, 0.0, 0.0))
+    solver = _make_solver(model)
+    observables = solver.observables(kinds={newton.solvers.SolverBase.ObservableKind.BODY_QDD})
+    state_in = model.state()
+    state_out = model.state()
+    control = model.control()
+    control.body_f.assign([[0.0, 2.0, 0.0, 0.0, 0.0, 1.0]])
+    state_in._body_f.assign([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+
+    solver.step(state_in, state_out, control, None, DT, observables=observables)
+
+    expected_acceleration = np.array([[1.0, 2.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32)
+    np.testing.assert_allclose(observables.body_qdd.numpy(), expected_acceleration, rtol=0.0, atol=3.0e-4)
+    np.testing.assert_array_equal(control.body_f.numpy(), [[0.0, 2.0, 0.0, 0.0, 0.0, 1.0]])
+    np.testing.assert_array_equal(state_in._body_f.numpy(), [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
 
 
 def test_contact_body_acceleration(test, device):
@@ -287,6 +308,13 @@ add_function_test(
     TestKaminoBodyAcceleration,
     "test_rotating_body_acceleration",
     test_rotating_body_acceleration,
+    devices=devices,
+    check_output=False,
+)
+add_function_test(
+    TestKaminoBodyAcceleration,
+    "test_control_and_state_body_wrenches_add",
+    test_control_and_state_body_wrenches_add,
     devices=devices,
     check_output=False,
 )

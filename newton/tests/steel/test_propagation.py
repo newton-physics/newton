@@ -2710,7 +2710,7 @@ def _check_full_steps_and_reset(test, model, *, loaded, velocity_limits=False):
                 saw_contacts |= int(contacts[index].rigid_contact_count.numpy()[0]) > 0
             forces = np.zeros((model.body_count, 6), dtype=np.float32)
             forces[1, :3] = (0.2 * step, -0.1, 0.3)
-            current.body_f.assign(forces)
+            controls[index].body_f.assign(forces)
             controls[index].joint_f.assign(np.linspace(-0.1, 0.2, model.joint_dof_count, dtype=np.float32))
             solver.step(current, following, controls[index], contacts[index], 1.0 / 240.0)
             if velocity_limits and step == 0:
@@ -3008,12 +3008,14 @@ def test_backward_torques_with_live_forces_and_passive_terms(test, device):
                     solver._stage1_fk_id(state, solver, following[index])
                     wrench = np.arange(model.body_count * 6, dtype=np.float32).reshape(-1, 6)
                     wrench = (wrench % 11 - 5) * (0.03 + force_phase * 0.04)
-                    state.body_f.assign(wrench)
+                    controls[index].body_f.assign(wrench)
                     controls[index].joint_f.assign(seed * (1.0 + force_phase))
                     solver._joint_tau.fill_(-123.25)
                     for scratch in solver._tree_net_wrenches:
                         scratch.fill_(-123.25)
-                    solver._stage1_joint_tau(state, solver, following[index], controls[index], 1.0 / 240.0)
+                    solver._stage1_joint_tau(
+                        state, solver, following[index], controls[index], 1.0 / 240.0, controls[index].body_f
+                    )
                 for name in ("_body_ft_s", "_joint_tau", "_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
                     np.testing.assert_allclose(
                         getattr(solvers[1], name).numpy(),

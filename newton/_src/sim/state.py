@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import warp as wp
 
+from ..utils.deprecation import warn_deprecation
+
+_BODY_F_DEPRECATION_MSG = "State.body_f is deprecated in Newton 1.10; use Control.body_f instead."
+
 
 def _copy_arrays(dst: object, src: object, prefix: str = "") -> None:
     """Copy ``wp.array`` attributes from ``src`` into ``dst``.
@@ -98,18 +102,7 @@ class State:
         last three: angular velocity [rad/s] in world frame.
         See :ref:`Twist conventions in Newton <Twist conventions>` for more information."""
 
-        self.body_f: wp.array | None = None
-        """Rigid body forces (spatial) [N, N·m], shape (body_count,), dtype :class:`spatial_vector`.
-        First three entries: linear force [N] in world frame applied at the body's center of mass (COM).
-        Last three: torque (moment) [N·m] in world frame.
-
-        This is a solver input: :meth:`SolverBase.step() <newton.solvers.SolverBase.step>` reads it from
-        ``state_in`` and never writes it, so wrenches written once persist across substeps until the caller
-        clears them.
-
-        .. note::
-            :attr:`body_f` represents an external wrench in world frame with the body's center of mass (COM) as reference point.
-        """
+        self._body_f: wp.array | None = None
 
         self.joint_q: wp.array | None = None
         """Generalized joint position coordinates [m or rad, depending on joint type], shape (joint_coord_count,), dtype float."""
@@ -117,6 +110,25 @@ class State:
         self.joint_qd: wp.array | None = None
         """Generalized joint velocity coordinates [m/s or rad/s, depending on joint type], shape (joint_dof_count,), dtype float.
         For FREE, DISTANCE, and ROD joints, the linear entries are child-COM velocity in the joint parent frame and the angular entries are angular velocity in that same frame."""
+
+    @property
+    def body_f(self) -> wp.array | None:
+        """Rigid body forces (spatial) [N, N·m], shape (body_count,), dtype :class:`spatial_vector`.
+
+        First three entries: linear force [N] in world frame applied at the body's center of mass (COM).
+        Last three: torque (moment) [N·m] in world frame. Solvers apply it in addition to
+        :attr:`Control.body_f <newton.Control.body_f>`.
+
+        .. deprecated:: 1.10
+            Use :attr:`Control.body_f <newton.Control.body_f>` instead.
+        """
+        warn_deprecation(_BODY_F_DEPRECATION_MSG)
+        return self._body_f
+
+    @body_f.setter
+    def body_f(self, value: wp.array | None) -> None:
+        warn_deprecation(_BODY_F_DEPRECATION_MSG)
+        self._body_f = value
 
     def clear_forces(self) -> None:
         """
@@ -131,8 +143,8 @@ class State:
             if self.particle_count:
                 self.particle_f.zero_()
 
-            if self.body_count:
-                self.body_f.zero_()
+            if self.body_count and self._body_f is not None:
+                self._body_f.zero_()
 
     def assign(self, other: State) -> None:
         """

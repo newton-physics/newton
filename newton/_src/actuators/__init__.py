@@ -25,8 +25,8 @@ from .joint_space_response import JointSpaceResponse
 from .motor_dc import MotorDC
 from .power_supplies import PowerSupplyBase, PowerSupplyBattery, PowerSupplyDCSource
 from .sensors import ActuatorSensorBase, ActuatorSensorEncoder
-from .space import OutputSpace
-from .transmissions import TransmissionBase, TransmissionDirect, TransmissionFixed
+from .space import OutputSpace, StateSpace
+from .transmissions import TransmissionBase, TransmissionDirect, TransmissionFixed, TransmissionSite
 from .usd_parser import (
     ActuatorParsed,
     ComponentKind,
@@ -62,9 +62,11 @@ __all__ = [
     "PowerSupplyBattery",
     "PowerSupplyDCSource",
     "SchemaNames",
+    "StateSpace",
     "TransmissionBase",
     "TransmissionDirect",
     "TransmissionFixed",
+    "TransmissionSite",
     "get_actuator_schemas",
     "parse_actuator_prim",
     "register_actuator_component",

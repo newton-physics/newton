@@ -650,7 +650,7 @@ def eval_body_contact_forces(
     if contacts is None or not contacts.rigid_contact_max:
         return
     if body_f_out is None:
-        body_f_out = state.body_f
+        body_f_out = state._body_f
     if body_q is None:
         body_q = state.body_q
     if body_qd is None:

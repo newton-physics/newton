@@ -218,6 +218,39 @@ def test_write_once_forces_match_reapplied(test, device, solver_fn):
                 )
 
 
+def _step_free_body(device, solver_fn, jointless, state_wrench, control_wrench) -> np.ndarray:
+    """Step a free body without gravity under external wrenches and return its final pose and twist."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    xform = wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity())
+    body = builder.add_link(xform=xform) if jointless else builder.add_body(xform=xform)
+    builder.add_shape_box(body, hx=0.1, hy=0.2, hz=0.3)
+    model = builder.finalize(device=device)
+    solver = solver_fn(model)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    state_0._body_f.fill_(wp.spatial_vector(*state_wrench))
+    state_1._body_f.fill_(wp.spatial_vector(*state_wrench))
+    control.body_f.fill_(wp.spatial_vector(*control_wrench))
+    for _ in range(5):
+        solver.step(state_0, state_1, control, None, 1.0e-2)
+        state_0, state_1 = state_1, state_0
+    return np.concatenate((state_0.body_q.numpy().ravel(), state_0.body_qd.numpy().ravel()))
+
+
+def test_control_body_f_adds_to_state_body_f(test, device, solver_fn, jointless):
+    """Apply Control.body_f like the deprecated State.body_f and sum both when present."""
+    zero = (0.0,) * 6
+    wrench = (1.0, -0.5, 0.25, 0.1, 0.2, -0.3)
+    state_only = _step_free_body(device, solver_fn, jointless, wrench, zero)
+    control_only = _step_free_body(device, solver_fn, jointless, zero, wrench)
+    both = _step_free_body(device, solver_fn, jointless, wrench, wrench)
+    doubled = _step_free_body(device, solver_fn, jointless, tuple(2.0 * w for w in wrench), zero)
+    rest = _step_free_body(device, solver_fn, jointless, zero, zero)
+    test.assertGreater(np.abs(state_only - rest).max(), 1.0e-3)
+    np.testing.assert_allclose(control_only, state_only, atol=1.0e-6)
+    np.testing.assert_allclose(both, doubled, atol=1.0e-6)
+
+
 @wp.kernel
 def _rollout_loss_kernel(
     body_q: wp.array[wp.transform],
@@ -315,6 +348,13 @@ cloth_solvers = {
     "vbd": newton.solvers.SolverVBD,
     "xpbd": newton.solvers.SolverXPBD,
 }
+control_body_f_solvers = {
+    "featherstone": (newton.solvers.SolverFeatherstone, False),
+    "semi_implicit": (newton.solvers.SolverSemiImplicit, False),
+    "semi_implicit_jointless": (newton.solvers.SolverSemiImplicit, True),
+    "xpbd": (newton.solvers.SolverXPBD, False),
+    "xpbd_jointless": (newton.solvers.SolverXPBD, True),
+}
 # Featherstone keeps mass-matrix buffers on the solver, so its gradient check reuses
 # one solver only for a particle model.
 gradient_solvers = {
@@ -355,6 +395,15 @@ for device in devices:
             test_write_once_forces_match_reapplied,
             devices=[device],
             solver_fn=solver_fn,
+        )
+    for solver_name, (solver_fn, jointless) in control_body_f_solvers.items():
+        add_function_test(
+            TestSolverForceInputs,
+            f"test_control_body_f_adds_to_state_body_f_{solver_name}",
+            test_control_body_f_adds_to_state_body_f,
+            devices=[device],
+            solver_fn=solver_fn,
+            jointless=jointless,
         )
     for solver_name, (solver_fn, with_box) in gradient_solvers.items():
         add_function_test(

@@ -57,7 +57,7 @@ def _advance_boxes(pipeline, solver, states, control, steps, *, clear=True, obse
     contacts = pipeline.contacts()
     for _ in range(steps):
         if clear:
-            states[0].clear_forces()
+            control.body_f.zero_()
         pipeline.collide(states[0], contacts)
         solver.step(states[0], states[1], control, contacts, DT, observables=observables)
         states.reverse()
@@ -87,7 +87,7 @@ def test_separated_boxes_sleep_and_force_wakes_one(test, device):
     np.testing.assert_array_equal(states[0].body_q.numpy(), before)
     force = np.zeros((2, 6), dtype=np.float32)
     force[0, 0] = 100.0
-    states[0].body_f.assign(force)
+    control.body_f.assign(force)
     _advance_boxes(pipeline, solver, states, control, 1, clear=False, observables=observables)
     np.testing.assert_array_equal(body_awake.numpy(), [True, False])
     test.assertGreater(states[0].body_qd.numpy()[0, 0], 0.0)
@@ -104,7 +104,7 @@ def test_nonfinite_force_wakes_and_propagates(test, device):
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
     force = np.zeros((2, 6), dtype=np.float32)
     force[0, 0] = np.nan
-    states[0].body_f.assign(force)
+    control.body_f.assign(force)
     _advance_boxes(pipeline, solver, states, control, 1, clear=False)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0])
     test.assertFalse(np.all(np.isfinite(states[0].body_qd.numpy()[0])))
@@ -175,7 +175,7 @@ def test_stack_wakes_together(test, device):
     test.assertEqual(islands[0], islands[1])
     force = np.zeros((2, 6), dtype=np.float32)
     force[1, 0] = 100.0
-    states[0].body_f.assign(force)
+    control.body_f.assign(force)
     _advance_boxes(pipeline, solver, states, control, 1, clear=False)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1])
 
@@ -199,8 +199,7 @@ def test_cuda_graph_sleep_and_wake(test, device):
     np.testing.assert_array_equal(observables.body_awake.numpy(), [False, False])
     forces = np.zeros((2, 6), dtype=np.float32)
     forces[0, 0] = 100.0
-    states[0].body_f.assign(forces)
-    states[1].body_f.assign(forces)
+    control.body_f.assign(forces)
     wp.capture_launch(capture.graph)
     np.testing.assert_array_equal(observables.body_awake.numpy(), [True, False])
 
@@ -323,8 +322,7 @@ def test_unrequested_parent_wrench_history_skips_moving_articulations(test, devi
     # Slide the second pair along the ground so it never turns quiet.
     push = np.zeros((model.body_count, 6), dtype=np.float32)
     push[2, 0] = 500.0
-    for state in states:
-        state.body_f.assign(push)
+    control.body_f.assign(push)
     _advance_boxes(pipeline, solver, states, control, 20, clear=False)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0, 1, 1])
     history = solver._sleeping.parent_wrenches.numpy()
@@ -477,9 +475,9 @@ def _compliance_scene(device, sleeping, response="immediate"):
 def _run(model, pipeline, solver, control, states, steps, *, contacts=None, force=None, stiffness=None):
     contacts = contacts or pipeline.contacts()
     for _ in range(steps):
-        states[0].clear_forces()
+        control.body_f.zero_()
         if force is not None:
-            states[0].body_f.assign(force)
+            control.body_f.assign(force)
         pipeline.collide(states[0], contacts)
         if stiffness is not None:
             contacts.rigid_contact_stiffness.fill_(stiffness)
@@ -695,8 +693,7 @@ class _Run:
             body_f = np.zeros((self.model.body_count, 6), dtype=np.float32)
             body_f[0, 0] = force
             self.forces[force] = wp.array(body_f, dtype=wp.spatial_vector, device=self.model.device)
-        for state in self.states:
-            wp.copy(state.body_f, self.forces[force])
+        wp.copy(self.control.body_f, self.forces[force])
         if self.graph is None:
             self._step()
         else:
@@ -866,7 +863,7 @@ def test_anchored_articulations_sleep_and_wake(test, device):
     # Exceed the fixture's static friction limit (approximately 235 N).
     force[0, 0] = 500.0
     for _ in range(5):
-        states[0].body_f.assign(force)
+        control.body_f.assign(force)
         _advance(pipeline, solver, states, control, 1, clear=False)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1, 0, 0])
     test.assertEqual(int(solver._constraint_count.numpy()[0]), awake_rows // 2)
@@ -885,7 +882,7 @@ def test_graph_replay_sleeps_and_wakes(test, device):
     _advance(pipeline, solver, states, control, 2, contacts=contacts)
     with wp.ScopedCapture(device=model.device) as capture:
         for _ in range(2):
-            states[0].clear_forces()
+            control.body_f.zero_()
             pipeline.collide(states[0], contacts)
             solver.step(states[0], states[1], control, contacts, 0.005)
             states.reverse()
@@ -966,9 +963,9 @@ def test_masked_reset_restarts_state_change_history(test, device):
     force[:, 2] = 30.0
     contacts = pipeline.contacts()
     for step in range(150):
-        states[0].clear_forces()
+        control.body_f.zero_()
         if step == 60:
-            states[0].body_f.assign(force)
+            control.body_f.assign(force)
         pipeline.collide(states[0], contacts)
         solver.step(states[0], states[1], control, contacts, 0.005)
         states.reverse()
@@ -1071,11 +1068,11 @@ def _check_carry(test, device, tiles):
         frozen = 0
         trajectory = []
         for step in range(900):
-            states[0].clear_forces()
+            control.body_f.zero_()
             if 400 <= step < 405:
                 force = np.zeros((model.body_count, 6), dtype=np.float32)
                 force[0, 0] = 20.0
-                states[0].body_f.assign(force)
+                control.body_f.assign(force)
             pipeline.collide(states[0], contacts)
             solver.step(states[0], states[1], control, contacts, 0.005)
             states.reverse()
@@ -1538,7 +1535,7 @@ def test_fixed_table_does_not_merge_dynamic_islands(test, device):
             if fixed_articulation:
                 test.assertEqual(int(solver._model_plan.response_dof_count[body_art[table]]), 0)
 
-            solver._sleeping.begin(state_in, control, contacts)
+            solver._sleeping.begin(state_in, control, contacts, control.body_f)
 
             roots = solver._sleeping.parent.numpy()[body_art[boxes]]
             test.assertNotEqual(int(roots[0]), int(roots[1]), f"Table joined box islands: {roots}")
@@ -1621,15 +1618,15 @@ def test_wake_crosses_alternating_old_and_current_islands(test, device):
     contacts.rigid_contact_count.assign(np.array([count + 2], dtype=np.int32))
     _seed_sleep(solver, state_in, [0, 0, 2, 2, 4, 4, 6])
 
-    solver._sleeping.begin(state_in, control, contacts)
+    solver._sleeping.begin(state_in, control, contacts, control.body_f)
 
     np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), np.zeros(7))
     _seed_sleep(solver, state_in, [0, 0, 2, 2, 4, 4, 6])
     force = np.zeros((model.body_count, 6), dtype=np.float32)
     force[0, 0] = 1.0
-    state_in.body_f.assign(force)
+    control.body_f.assign(force)
 
-    solver._sleeping.begin(state_in, control, contacts)
+    solver._sleeping.begin(state_in, control, contacts, control.body_f)
 
     np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 1, 1, 1, 1, 1, 0])
     np.testing.assert_array_equal(solver._sleeping.quiet_age.numpy()[:6], np.zeros(6))
@@ -1818,7 +1815,7 @@ def test_anchored_torsion_articulations_sleep_and_wake(test, device):
     force = np.zeros((model.body_count, 6), dtype=np.float32)
     force[0, 0] = 20.0
     for _ in range(5):
-        states[0].body_f.assign(force)
+        control.body_f.assign(force)
         _advance(pipeline, solver, states, control, 1, clear=False)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1, 0, 0])
     test.assertEqual(int(solver._constraint_count.numpy()[0]), awake_rows // 2)
@@ -1838,7 +1835,7 @@ def test_graph_replay_validates_torsion(test, device):
     _advance(pipeline, solver, states, control, 2, contacts=contacts)
     with wp.ScopedCapture(device=model.device) as capture:
         for _ in range(2):
-            states[0].clear_forces()
+            control.body_f.zero_()
             pipeline.collide(states[0], contacts)
             solver.step(states[0], states[1], control, contacts, 0.005)
             states.reverse()
@@ -1916,8 +1913,7 @@ def test_ant_joint_limits_skip_and_restore(test, device):
                 test.assertGreaterEqual(int(solver._constraint_count.numpy().sum()), 16)
             force = np.zeros((model.body_count, 6), dtype=np.float32)
             force[0, 0] = 100.0
-            for state in states:
-                state.body_f.assign(force)
+            control.body_f.assign(force)
 
             wp.capture_launch(capture.graph)
 
@@ -1972,7 +1968,7 @@ def test_force_restores_only_independent_ground_island_rows(test, device):
     resting_pose = scene.states[0].body_q.numpy()[1].copy()
     force = np.zeros((2, 6), dtype=np.float32)
     force[0, 0] = 100.0
-    scene.states[0].body_f.assign(force)
+    scene.control.body_f.assign(force)
 
     scene.step(clear=False)
 
@@ -2030,7 +2026,7 @@ def test_fixed_table_supports_sleep_and_independent_force_wake(test, device):
     resting_pose = scene.states[0].body_q.numpy()[scene.bodies[1]].copy()
     force = np.zeros((scene.model.body_count, 6), dtype=np.float32)
     force[scene.bodies[0], 0] = 100.0
-    scene.states[0].body_f.assign(force)
+    scene.control.body_f.assign(force)
 
     scene.step(clear=False, observables=observables)
 
@@ -2059,8 +2055,7 @@ def test_graph_replay_restores_rows_on_force(test, device):
     test.assertGreater(int(scene.contacts.rigid_contact_count.numpy()[0]), 0)
     force = np.zeros((2, 6), dtype=np.float32)
     force[0, 0] = 100.0
-    for state in scene.states:
-        state.body_f.assign(force)
+    scene.control.body_f.assign(force)
 
     wp.capture_launch(capture.graph)
 
@@ -2083,7 +2078,7 @@ def test_nonfinite_prescribed_velocity_wakes_before_allocation(test, device):
     velocity[0, 0] = np.nan
     scene.states[0].body_qd.assign(velocity)
 
-    scene.solver._sleeping.begin(scene.states[0], scene.control, scene.contacts)
+    scene.solver._sleeping.begin(scene.states[0], scene.control, scene.contacts, scene.control.body_f)
 
     np.testing.assert_array_equal(scene.solver._sleeping.art_awake.numpy()[scene.bodies], [1, 1])
     np.testing.assert_array_equal(scene.states[0].body_q.numpy(), pose)
@@ -2124,7 +2119,7 @@ class _Scene:
 
     def step(self, *, clear=True, collide=True, dt=0.005, observables=None):
         if clear:
-            self.states[0].clear_forces()
+            self.control.body_f.zero_()
         if collide:
             self.pipeline.collide(self.states[0], self.contacts)
         self.solver.step(self.states[0], self.states[1], self.control, self.contacts, dt, observables=observables)
@@ -2188,7 +2183,7 @@ def test_colored_separated_boxes_sleep_and_wake_like_immediate(test, device):
         force[0, 0] = 8000.0
         for k in range(240):
             if k == 120:
-                scene.state_in.body_f.assign(force)
+                scene.control.body_f.assign(force)
             scene.step(clear=k != 120)
             awake.append(scene.solver._sleeping.body_awake.numpy().copy())
             poses.append(scene.state_in.body_q.numpy().copy())
@@ -2228,11 +2223,11 @@ def test_colored_compliant_contacts_sleep_and_wake_like_immediate(test, device):
         model, pipeline, contacts, solver = _compliance_scene(device, sleeping=True, response=response)
         states = [model.state(), model.state()]
         control = model.control()
-        pushes = [wp.zeros_like(states[0].body_f), wp.array(force, dtype=wp.spatial_vector, device=device)]
+        pushes = [wp.zeros_like(control.body_f), wp.array(force, dtype=wp.spatial_vector, device=device)]
 
         def step(push, pipeline=pipeline, contacts=contacts, solver=solver, states=states, control=control):
             # Fixed buffers, so the same work can be captured.
-            wp.copy(states[0].body_f, push)
+            wp.copy(control.body_f, push)
             pipeline.collide(states[0], contacts)
             contacts.rigid_contact_stiffness.fill_(stiffness)
             contacts.rigid_contact_damping.fill_(20.0)
@@ -2353,7 +2348,7 @@ def test_colored_force_reset_and_notification_wake_islands(test, device):
     target = int(asleep[body_world[asleep] == 1][0])
     force = np.zeros((scene.model.body_count, 6), dtype=np.float32)
     force[target, 2] = 5.0
-    scene.state_in.body_f.assign(force)
+    scene.control.body_f.assign(force)
     before = sleeping.body_awake.numpy().copy()
     scene.step(clear=False)
     awake = sleeping.body_awake.numpy()
@@ -2450,7 +2445,7 @@ def test_colored_captured_sleep_and_wake_match_eager(test, device):
             test.assertGreater(len(asleep), 0)
             force[asleep[0], 2] = 5.0
         for scene in (captured, eager):
-            scene.state_in.body_f.assign(force)
+            scene.control.body_f.assign(force)
         wp.capture_launch(capture.graph)
         eager.step(clear=False)
         a, b = captured.snapshot(), eager.snapshot()
@@ -2582,7 +2577,7 @@ def _check_colored_sleeping_skips_work(test, device, compliant, welded):
             test.assertGreater(all_asleep, 0, "both chains must sleep before the force")
             force[0, 2] = 5.0
         for scene in (captured, eager):
-            scene.state_in.body_f.assign(force)
+            scene.control.body_f.assign(force)
             for name in ("_propagation_tree_D_inv", "_propagation_body_com_rel", "_propagation_body_response"):
                 getattr(scene.solver, name).fill_(np.nan)
             scene.solver._propagation_body_qd.fill_(np.nan)
@@ -2636,7 +2631,7 @@ def test_colored_sleeping_runs_under_external_and_warp_capture(test, device):
                         test.assertTrue(slept, "both chains must sleep before the force")
                         force[0, 2] = 5.0
                     for scene in (captured, eager):
-                        scene.state_in.body_f.assign(force)
+                        scene.control.body_f.assign(force)
                     replay()
                     eager.step(clear=False)
                     awake = captured.solver._sleeping.art_awake.numpy()
@@ -2750,7 +2745,7 @@ class _Heap:
     def step(self, steps=1, *, clear=True):
         for _ in range(steps):
             if clear:
-                self.state_in.clear_forces()
+                self.control.body_f.zero_()
             self.pipeline.collide(self.state_in, self.contacts)
             if self.compliance_stiffness is not None:
                 self.contacts.rigid_contact_stiffness.fill_(self.compliance_stiffness)

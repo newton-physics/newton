@@ -262,7 +262,7 @@ class _SleepState:
         else:
             self.changed.assign(changed)
 
-    def begin(self, state, control, contacts):
+    def begin(self, state, control, contacts, body_f):
         """Build conservative islands and propagate input wake events."""
         model = self.model
         device = model.device
@@ -311,7 +311,7 @@ class _SleepState:
                 model.body_flags,
                 state.body_q,
                 state.body_qd,
-                state.body_f,
+                body_f,
                 self.last_body_q,
                 self.last_body_qd,
                 self.valid,

@@ -3109,11 +3109,31 @@ def test_principal_axis_torque(test, device):
         torque = 0.1
         dt = 1.0 / 240.0
         for _ in range(120):
-            state.body_f.assign(np.array([[0.0, 0.0, 0.0, 0.0, 0.0, torque]], dtype=np.float32))
+            control.body_f.assign(np.array([[0.0, 0.0, 0.0, 0.0, 0.0, torque]], dtype=np.float32))
             solver.step(state, output, control, None, dt)
             state, output = output, state
         expected = 2.0 + 120 * dt * torque / (inertia[2, 2] + armature)
         test.assertAlmostEqual(float(state.body_qd.numpy()[0, 5]), expected, delta=1.0e-4)
+
+
+def test_control_and_state_body_f_add(test, device):
+    """Apply the sum of Control.body_f and the deprecated State.body_f."""
+    inertia = np.diag([0.04, 0.02, 0.05])
+    wrench = np.array([[0.4, -0.2, 0.6, 0.02, -0.04, 0.1]], dtype=np.float32)
+    velocities = []
+    for split in (False, True):
+        model, state, output = _model(device, inertia, (0.0, 0.0, 2.0))
+        solver = newton.solvers.SolverSteel(model)
+        control = model.control()
+        if split:
+            control.body_f.assign(0.5 * wrench)
+            state._body_f.assign(0.5 * wrench)
+        else:
+            control.body_f.assign(wrench)
+        solver.step(state, output, control, None, 1.0 / 240.0)
+        velocities.append(output.body_qd.numpy()[0])
+    test.assertGreater(np.linalg.norm(velocities[0] - state.body_qd.numpy()[0]), 1.0e-4)
+    np.testing.assert_allclose(velocities[1], velocities[0], rtol=1.0e-5, atol=1.0e-6)
 
 
 def test_rotated_inertia_and_armature(test, device):
@@ -3300,6 +3320,12 @@ for _device in get_cuda_test_devices():
     )
     add_function_test(TestSteelGyroscopic, "test_free_spin_energy", test_free_spin_energy, devices=[_device])
     add_function_test(TestSteelGyroscopic, "test_principal_axis_torque", test_principal_axis_torque, devices=[_device])
+    add_function_test(
+        TestSteelGyroscopic,
+        "test_control_and_state_body_f_add",
+        test_control_and_state_body_f_add,
+        devices=[_device],
+    )
     add_function_test(
         TestSteelGyroscopic,
         "test_rotated_inertia_and_armature",

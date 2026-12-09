@@ -6567,7 +6567,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _apply_mjc_control(self, model: Model, state: State, control: Control | None, mj_data: MjWarpData | MjData):
         # Without applied forces only xfrc_applied is written, to clear the previous step's forces.
-        apply_control = (control is not None and control.joint_f is not None) or state.body_f is not None
+        control_body_f = control.body_f if control is not None else None
+        apply_control = (
+            (control is not None and control.joint_f is not None)
+            or control_body_f is not None
+            or state._body_f is not None
+        )
         if not apply_control:
             control = None
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
@@ -6659,7 +6664,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             inputs=[
                 self.mjc_body_to_newton,
                 model.body_flags,
-                state.body_f,
+                control_body_f,
+                state._body_f,
             ],
             outputs=[
                 xfrc,
