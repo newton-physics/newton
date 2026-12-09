@@ -10,12 +10,14 @@ import math
 import os
 import warnings
 from collections.abc import Sequence
-from typing import Any, Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import numpy as np
 
 from ..exceptions import NewtonWarning
 from ..geometry import Mesh
+from ..utils.color import ColorSpace
+from ..utils.texture import linear_texture_to_srgb, load_texture
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,68 @@ except ImportError:
     Usd = None
     UsdGeom = None
     UsdShade = None
+
+
+class _UdimTexture(NamedTuple):
+    """An authored texture whose concrete files depend on the mesh's transformed UVs."""
+
+    path: str
+    color_space: ColorSpace
+
+    def apply_to(self, meshes: Sequence[Mesh]) -> None:
+        """Pack the tiles sampled by these meshes once and compose each mesh's existing UV transform."""
+        spans = []
+        for mesh in meshes:
+            if mesh.uvs is None or len(mesh.uvs) == 0:
+                continue
+            matrix = np.asarray(mesh.texture_transform)
+            uv = mesh.uvs @ matrix[:, :2].T + matrix[:, 2]
+            lower, upper = uv.min(axis=0), uv.max(axis=0)
+            # Allow roundoff at tile edges after an authored scale or rotation.
+            tol = 1e-6
+            if not (np.all(lower >= -tol) and upper[0] <= 10 + tol and upper[1] <= 1 + tol):
+                logger.warning("Skipping UDIM texture %s: mesh UVs extend outside tiles 1001-1010.", self.path)
+                continue
+            # A right edge exactly on an integer still belongs to the tile on its left.
+            left = min(9, math.floor(lower[0] + tol))
+            right = max(left, math.ceil(upper[0] - tol) - 1)
+            spans.append((mesh, range(left, right + 1)))
+        if not spans:
+            return
+
+        columns = sorted({column for _, span in spans for column in span})
+        first = columns[0]
+        count = columns[-1] - first + 1
+        atlas = None
+        missing = set()
+        for column in columns:
+            pixels = load_texture(self.path.replace("<UDIM>", str(1001 + column)))
+            if pixels is None:
+                missing.add(column)
+                continue
+            if atlas is None:
+                h, w = pixels.shape[:2]
+                scale = min(1.0, 4096 / max(w * count, h))
+                width, height = max(1, int(w * scale)), max(1, int(h * scale))
+                atlas = np.zeros((height, width * count, 4), dtype=np.uint8)
+            if pixels.shape[:2] != (height, width):
+                from PIL import Image
+
+                pixels = np.asarray(Image.fromarray(pixels).resize((width, height), Image.Resampling.LANCZOS))
+            x = (column - first) * width
+            atlas[:, x : x + width] = (
+                linear_texture_to_srgb(pixels) if self.color_space == ColorSpace.LINEAR else pixels
+            )
+
+        if atlas is not None:
+            atlas.setflags(write=False)
+            for mesh, span in spans:
+                if missing.isdisjoint(span):
+                    matrix = np.array(mesh.texture_transform)
+                    matrix[0, 2] -= first
+                    matrix[0] /= count
+                    mesh.texture_transform = matrix
+                    mesh.texture = atlas
 
 
 def _create_mesh(source=None, *, prim=None, **kwargs) -> Mesh:
@@ -759,6 +823,7 @@ def get_mesh(
         )
 
     material_props = resolve_material_properties_for_prim(prim) if load_visual_materials else {}
+    texture = material_props.get("texture")
 
     visual_topology = points is not source_points
     mesh_out = Mesh(
@@ -770,13 +835,15 @@ def get_mesh(
         compute_inertia=compute_inertia and not visual_topology,
         color=material_props.get("color"),
         opacity=material_props.get("opacity"),
-        texture=material_props.get("texture"),
+        texture=None if isinstance(texture, _UdimTexture) else texture,
         metallic=material_props.get("metallic"),
         roughness=material_props.get("roughness"),
         texture_transform=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
         if material_props.get("texture_transform") is None
         else material_props["texture_transform"],
     )
+    if isinstance(texture, _UdimTexture):
+        texture.apply_to([mesh_out])
     if compute_inertia and visual_topology:
         from ..geometry.inertia import compute_inertia_mesh  # noqa: PLC0415
 

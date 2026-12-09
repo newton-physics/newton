@@ -542,6 +542,9 @@ def _parse_colliders(
 
                 _collect_filtered_pairs(prim, authored_filtered_path_pairs)
 
+    # All visual and collider meshes are known. Share each atlas before approximation copies visual meshes.
+    visuals.resolve_udim_textures()
+
     # Approximate meshes. ``physics:approximation`` belongs to
     # UsdPhysicsMeshCollisionAPI and is scoped to collision: it says which shape to
     # collide against, not which to draw. Approximating a prim that is viewport

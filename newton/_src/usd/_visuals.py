@@ -17,6 +17,7 @@ import warp as wp
 from ..core.types import Axis
 from ..geometry import Mesh
 from . import utils as usd
+from ._mesh_loading import _UdimTexture
 
 if TYPE_CHECKING:
     from pxr import Usd
@@ -63,6 +64,7 @@ class _UsdVisuals:
 
     def __init__(self, stage: Usd.Stage):
         self.stage = stage
+        self._udim_meshes: dict[_UdimTexture, list[Mesh]] = {}
         self.material_props_cache: dict[str, dict[str, Any]] = {}
         self.mesh_cache: dict[tuple[str, bool, bool], Mesh] = {}
         self.material_mesh_cache: dict[tuple[str | None, ...], Mesh] = {}
@@ -115,9 +117,11 @@ class _UsdVisuals:
     def apply_visual_material(self, mesh: Mesh, material_props: dict[str, Any]) -> None:
         """Apply one resolved USD visual material to its owning mesh."""
         texture = material_props.get("texture")
-        if texture is not None:
+        if isinstance(texture, _UdimTexture):
+            self._udim_meshes.setdefault(texture, []).append(mesh)
+        elif texture is not None:
             mesh.texture = texture
-        if mesh.texture is not None:
+        if texture is not None or mesh.texture is not None:
             # Textures provide albedo; do not tint them with the shape palette.
             mesh.color = (1.0, 1.0, 1.0)
         elif material_props.get("color") is not None:
@@ -127,6 +131,12 @@ class _UsdVisuals:
             value = material_props.get(key)
             if value is not None:
                 setattr(mesh, key, value)
+
+    def resolve_udim_textures(self) -> None:
+        """Share one atlas across the meshes using each tile pattern and color space in this import."""
+        for texture, meshes in self._udim_meshes.items():
+            texture.apply_to(meshes)
+        self._udim_meshes.clear()
 
     def get_mesh_with_material(
         self,

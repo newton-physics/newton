@@ -11,6 +11,9 @@ import tempfile
 import types
 import unittest
 import warnings
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+from threading import Thread
 from typing import ClassVar
 from unittest import mock
 from urllib.parse import urlparse
@@ -6694,6 +6697,104 @@ def Xform "Articulation" (
             shape_path = "/Body/VisualMesh"
 
         return stage, shape_path
+
+    @requires("pxr.Usd", "PIL")
+    def test_horizontal_udim_texture(self):
+        """Pack the referenced layer's tiles and compose the atlas transform for both mesh import paths."""
+        from PIL import Image
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+
+        stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=False)
+        mesh = UsdGeom.Mesh.Get(stage, shape_path)
+        coords = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex).Set(
+            coords
+        )
+        albedo = UsdShade.Shader.Get(stage, "/Materials/Textured/Albedo")
+        albedo.GetInput("file").Set(Sdf.AssetPath("albedo.<UDIM>.png"))
+        albedo.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("raw")
+        transform = UsdShade.Shader.Define(stage, "/Materials/Textured/Transform")
+        transform.CreateIdAttr("UsdTransform2d")
+        transform.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set((0.5, 2))
+        transform.CreateInput("rotation", Sdf.ValueTypeNames.Float).Set(90)
+        transform.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set((3, 0.25))
+        albedo.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            transform.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+        )
+        layer = stage.GetRootLayer()
+        Sdf.CopySpec(layer, mesh.GetPath(), layer, "/Body/Other")
+        other = UsdGeom.Mesh.Get(stage, "/Body/Other")
+        UsdGeom.PrimvarsAPI(other).GetPrimvar("st").Set([(0, 0.5), (1, 0.5), (1, 1), (0, 1)])
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "source")
+            os.mkdir(source)
+            stage.GetRootLayer().Export(os.path.join(source, "mesh.usda"))
+            for tile, red in ((1002, 0), (1003, 128)):
+                Image.new("RGBA", (4, 2), (red, 0, 255, 127)).save(os.path.join(source, f"albedo.{tile}.png"))
+            composed = Usd.Stage.CreateNew(os.path.join(directory, "scene.usda"))
+            composed.GetRootLayer().subLayerPaths.append("source/mesh.usda")
+            composed.GetAttributeAtPath(albedo.GetInput("file").GetAttr().GetPath()).SetDocumentation(
+                "Metadata override"
+            )
+            builder = newton.ModelBuilder()
+            result = builder.add_usd(composed)
+            full = builder.shape_source[result["path_shape_map"][shape_path]]
+            self.assertIs(full.texture, builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture)
+            for imported in (
+                full,
+                usd.get_mesh(composed.GetPrimAtPath(shape_path), load_uvs=True),
+            ):
+                self.assertIsInstance(imported.texture, np.ndarray)
+                self.assertEqual(imported.texture.shape, (2, 8, 4))
+                np.testing.assert_array_equal(imported.texture[0, [1, 5]], [[0, 0, 255, 127], [188, 0, 255, 127]])
+                np.testing.assert_allclose(imported.texture_transform, ((0, -1, 1), (0.5, 0, 0.25)), atol=1e-7)
+                np.testing.assert_allclose(imported.uvs, coords)
+
+            os.remove(os.path.join(source, "albedo.1003.png"))
+            with self.assertWarnsRegex(newton.NewtonWarning, r"albedo\.1003\.png"):
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(composed)
+            self.assertIsNone(builder.shape_source[result["path_shape_map"][shape_path]].texture)
+            other_texture = builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture
+            np.testing.assert_array_equal(other_texture[0, 0], (0, 0, 255, 127))
+
+    @requires("pxr.Usd", "PIL")
+    def test_horizontal_udim_http_subset(self):
+        """Load numbered HTTP tiles for a material subset and bound the resulting atlas size."""
+        from PIL import Image
+        from pxr import Sdf, UsdGeom, UsdShade
+
+        stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=True)
+        mesh = UsdGeom.Mesh.Get(stage, "/Body/VisualMesh")
+        uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+        uv.Set([(0, 0), (2, 0), (2, 1), (0, 1)])
+        with tempfile.TemporaryDirectory() as directory:
+            for tile, color in ((1001, "red"), (1002, "blue")):
+                Image.new("RGB", (2050, 4), color).save(os.path.join(directory, f"tile.{tile}.png"))
+            handler = partial(SimpleHTTPRequestHandler, directory=directory)
+            with HTTPServer(("127.0.0.1", 0), handler) as server:
+                albedo = UsdShade.Shader.Get(stage, "/Materials/Textured/Albedo")
+                albedo.GetInput("file").Set(Sdf.AssetPath(f"http://127.0.0.1:{server.server_port}/tile.<UDIM>.png"))
+                thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                thread.start()
+                try:
+                    builder = newton.ModelBuilder()
+                    result = builder.add_usd(stage)
+                finally:
+                    server.shutdown()
+                    thread.join()
+        imported = builder.shape_source[result["path_shape_map"][shape_path]]
+        self.assertEqual(imported.texture.shape[1], 4096)
+        np.testing.assert_array_equal(imported.texture[0, [0, 4095]], [[255, 0, 0, 255], [0, 0, 255, 255]])
+        np.testing.assert_allclose(imported.texture_transform, ((0.5, 0, 0), (0, 1, 0)))
+
+        uv.Set([(0, 0), (2, 0), (2, 2), (0, 2)])
+        with self.assertLogs("newton", level="WARNING") as logs:
+            builder = newton.ModelBuilder()
+            result = builder.add_usd(stage)
+        self.assertTrue(any("1001-1010" in line for line in logs.output))
+        self.assertIsNone(builder.shape_source[result["path_shape_map"][shape_path]].texture)
 
     @requires("pxr.Usd")
     def test_uvless_textured_visual_mesh_disables_uv_sampling(self):
