@@ -317,7 +317,7 @@ def _uses_maximal_coordinates(solver) -> bool:
 
 
 def _create_contacts(model: newton.Model, solver):
-    if isinstance(solver, newton.solvers.SolverMuJoCo) and solver._use_mujoco_contacts:
+    if isinstance(solver, newton.solvers.SolverMuJoCo):
         return None, None
     collision_pipeline = newton.CollisionPipeline(model)
     return collision_pipeline, collision_pipeline.contacts()
@@ -907,7 +907,7 @@ solvers = {
     "mujoco_cpu": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True)),
     "mujoco_warp": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False)),
     "mujoco_warp_mocap": requires(*MUJOCO_MODULES)(
-        lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False, kinematic_root_mode="mocap")
+        lambda model: newton.solvers.SolverMuJoCo(model, kinematic_root_mode="mocap")
     ),
     "xpbd": lambda model: newton.solvers.SolverXPBD(model, iterations=5, angular_damping=0.0),
     "semi_implicit": lambda model: newton.solvers.SolverSemiImplicit(model, angular_damping=0.0),

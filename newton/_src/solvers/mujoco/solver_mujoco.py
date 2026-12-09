@@ -137,6 +137,7 @@ from .kernels import (
     update_joint_transforms_kernel,
     update_kinematic_weld_active_kernel,
     update_kinematic_weld_reference_kernel,
+    update_mocap_geom_surfacevel_kernel,
     update_model_properties_kernel,
     update_pair_properties_kernel,
     update_site_properties_kernel,
@@ -4892,8 +4893,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                   weld holds it, so it can become dynamic at runtime and everything attached to it
                   sees its velocity. A root without mass or inertia is a MuJoCo mocap body instead,
                   whose velocity MuJoCo does not see.
-                - ``"mocap"``: with Newton contacts (``use_mujoco_contacts=False``) or with contacts
-                  disabled, a root that is kinematic in every world when the solver is created is a
+                - ``"mocap"``: a root that is kinematic in every world when the solver is created is a
                   MuJoCo mocap body whatever its mass. It adds no degrees of freedom or constraint
                   rows and cannot become dynamic at runtime, and a joint target or joint actuator on
                   it is not created. Contact friction sees the velocity of every kinematic mocap
@@ -4902,8 +4902,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                   and surfaces that move along themselves. A root with mass keeps the weld if it has
                   movable joints below it, if a loop joint, equality constraint, mimic relationship,
                   tendon or relative site actuator involves it, or if its joint has an imported
-                  ``springdamper``. While MuJoCo computes the contacts, the mode changes nothing.
-                  See :ref:`mujoco-kinematic-root-mode`.
+                  ``springdamper``. See :ref:`mujoco-kinematic-root-mode`.
             run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
                 previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
                 and the factorization of the inertia matrix, which makes the step faster. Both are
@@ -5033,6 +5032,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._kinematic_mocap_root_bodies: np.ndarray | None = None
         # World twist of each mocap root at its origin [nworld, nmocap], when contact friction must see it.
         self._mocap_twist: wp.array2d[wp.spatial_vector] | None = None
+        # Geoms that take a mocap root's twist as MuJoCo surface velocity, with MuJoCo contacts.
+        self._mocap_geoms: wp.array[wp.int32] | None = None
         # Physical qpos0 inertia scratch for computing constants with kinematic roots locked.
         self._physical_dof_M0: wp.array2d[float] | None = None
         self._notify_qpos_saved: wp.array2d[float] | None = None
@@ -5348,16 +5349,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._contact_tid_to_cid = wp.full(map_size, -1, dtype=wp.int32, device=self.device)
             if not use_mujoco_cpu:
                 self._init_hydroelastic_patch_response(map_size)
-        if (
-            kinematic_root_mode == "mocap"
-            and not use_mujoco_contacts
-            and not disable_contacts
-            and np.any(self._kinematic_mocap_root_bodies)
-        ):
+        if kinematic_root_mode == "mocap" and not disable_contacts and np.any(self._kinematic_mocap_root_bodies):
             # MuJoCo holds no velocity for a mocap body; contact friction takes it from this twist.
             self._mocap_twist = wp.zeros(
                 (self.mjw_data.nworld, self.mj_model.nmocap), dtype=wp.spatial_vector, device=model.device
             )
+            if use_mujoco_contacts:
+                self._init_mocap_geom_surfacevel()
             # The initial push ran before the twist existed.
             self._update_mjc_data(self.mjw_data, model)
         self._initial_model_sync = False
@@ -5388,6 +5386,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 NewtonWarning,
                 stacklevel=2,
             )
+
+    def _init_mocap_geom_surfacevel(self):
+        """Let MuJoCo's own contacts take the twist of kinematic mocap roots from ``geom_surfacevel``."""
+        m = self.mj_model
+        newton_body = self.mjc_body_to_newton.numpy()[0]
+        # Bodies that a kinematic mocap root carries rigidly; MuJoCo orders parents first.
+        carried = np.zeros(m.nbody, dtype=bool)
+        carried[newton_body >= 0] = self._kinematic_mocap_root_bodies[newton_body[newton_body >= 0]]
+        for body in range(1, m.nbody):
+            carried[body] |= carried[m.body_parentid[body]] and m.body_dofnum[body] == 0
+        self._mocap_geoms = wp.array(np.flatnonzero(carried[m.geom_bodyid]), dtype=wp.int32, device=self.model.device)
+        self.mjw_model.geom_surfacevel = wp.zeros(
+            (self.mjw_data.nworld, m.ngeom), dtype=self.mjw_model.geom_surfacevel.dtype, device=self.model.device
+        )
+        # MuJoCo applies geom_surfacevel only with this flag.
+        self.mjw_model.flg_surfacevel = True
+        m.flg_surfacevel = True
 
     def _allocate_speculative_contact_buffers(self):
         count = self.mjw_data.naconmax
@@ -6830,6 +6845,33 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if not is_mjwarp and jnt_mocap is not None:
             mj_data.mocap_pos[:] = mjw_data.mocap_pos.numpy()[0]
             mj_data.mocap_quat[:] = mjw_data.mocap_quat.numpy()[0]
+        if self._mocap_geoms is not None:
+            m = self.mjw_model
+            geom_pos, geom_quat = m.geom_pos, m.geom_quat
+            if not is_mjwarp:
+                # Native geoms keep their compiled frames.
+                geom_pos = wp.array(self.mj_model.geom_pos[None], dtype=wp.vec3, device=model.device)
+                geom_quat = wp.array(self.mj_model.geom_quat[None], dtype=wp.quat, device=model.device)
+            wp.launch(
+                update_mocap_geom_surfacevel_kernel,
+                dim=(nworld, self._mocap_geoms.shape[0]),
+                inputs=[
+                    self._mocap_geoms,
+                    m.geom_bodyid,
+                    m.body_parentid,
+                    m.body_mocapid,
+                    m.body_pos,
+                    m.body_quat,
+                    geom_pos,
+                    geom_quat,
+                    mjw_data.mocap_quat,
+                    self._mocap_twist,
+                ],
+                outputs=[m.geom_surfacevel],
+                device=model.device,
+            )
+            if not is_mjwarp:
+                self.mj_model.geom_surfacevel[:] = m.geom_surfacevel.numpy()[0]
         if write_state and self._particle_qpos_adr.shape[0]:
             if is_mjwarp:
                 body_pos = self.mjw_model.body_pos
@@ -8943,10 +8985,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         body_massless = world_massless.any(axis=0)
         body_mixed_mass = body_massless & ~world_massless.all(axis=0)
         body_kinematic = any_world((body_flags & int(BodyFlags.KINEMATIC)) != 0)
-        # Only the friction of Newton contacts gets a mocap root's velocity, so "mocap" skips every root with
-        # MuJoCo contacts, and roots that a joint, constraint, tendon or actuator couples to another body.
+        # Only contact friction gets a mocap root's velocity, so "mocap" skips roots that a joint, constraint,
+        # tendon or actuator couples to another body.
         mocap_mode_root = ~any_world((body_flags & int(BodyFlags.KINEMATIC)) == 0)
-        if self._kinematic_root_mode == "weld" or (self._use_mujoco_contacts and not disable_contacts):
+        if self._kinematic_root_mode == "weld":
             mocap_mode_root[:] = False
         if mocap_mode_root.any():
             coupled = np.zeros(template_bodies, dtype=bool)

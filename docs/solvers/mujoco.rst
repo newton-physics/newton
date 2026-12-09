@@ -1778,9 +1778,9 @@ by joint type:
 
 - **Kinematic roots with non-fixed joints** become ordinary MuJoCo
   joints with the same Newton joint type and DOFs, held by a weld
-  constraint; see `Kinematic welds`_. With ``kinematic_root_mode="mocap"``
-  and Newton contacts, those that only contacts couple to dynamic bodies
-  become mocap bodies instead; see `Kinematic root mode`_.
+  constraint; see `Kinematic welds`_. With ``kinematic_root_mode="mocap"``,
+  those that only contacts couple to dynamic bodies become mocap bodies
+  instead; see `Kinematic root mode`_.
 - **Roots attached to world with a fixed joint** become MuJoCo mocap
   bodies (whether kinematic or not). MuJoCo has no joint coordinates
   for a fixed root, so Newton drives the pose through
@@ -1794,8 +1794,8 @@ by joint type:
   velocity as zero, so contacts and dynamic descendants respond to its pose
   but not to its prescribed velocity. When that coupling matters, for
   example for a conveyor that carries objects through friction, give the
-  root mass and inertia, or use ``kinematic_root_mode="mocap"`` with Newton
-  contacts; see `Kinematic root mode`_.
+  root mass and inertia, or use ``kinematic_root_mode="mocap"``; see
+  `Kinematic root mode`_.
 - **World-attached shapes that are not part of an articulation**
   remain ordinary static MuJoCo geometry rather than mocap bodies.
 
@@ -1826,27 +1826,26 @@ selects how kinematic roots with non-fixed joints are exported:
 
 MuJoCo holds no velocity for a mocap body. In ``"mocap"`` mode the solver
 passes the velocity in :attr:`~newton.State.joint_qd` of every kinematic mocap
-root, including roots without mass, to Newton contacts as MuJoCo's contact
-surface velocity. Friction therefore carries objects on a moving root, and
-torsional friction turns them with it. The surface velocity has no component
-along the contact normal: a root that moves into a body pushes it only by
-penetrating it, and a body resting on a root that rises or falls lags behind
-it or loses contact. Rolling friction does not see the root's rotation either.
-Use ``"weld"`` for roots that push or lift, such as moving platforms.
+root, including roots without mass, to contacts as MuJoCo's surface velocity:
+on each Newton contact, or, when MuJoCo computes the contacts
+(``use_mujoco_contacts=True``), on the geoms of the root and of bodies fixed
+to it. Friction therefore carries objects on a moving root, and torsional
+friction turns them with it. The surface velocity has no component along the
+contact normal: a root that moves into a body pushes it only by penetrating
+it, and a body resting on a root that rises or falls lags behind it or loses
+contact. Rolling friction does not see the root's rotation either. Use
+``"weld"`` for roots that push or lift, such as moving platforms.
 
-``"mocap"`` applies with Newton contacts (``use_mujoco_contacts=False``), or
-with contacts disabled, to a root that is kinematic in every world when the
-solver is created and that only contacts couple to dynamic bodies. MuJoCo
-contacts cannot be given the velocity, so while MuJoCo computes the contacts
-the mode changes nothing. A root with mass also keeps
-the weld if it has movable joints below it, if a loop joint, an equality
-constraint, a mimic relationship, a tendon or a site actuator with a reference
-site involves it or a body fixed to it, if its joint has an imported
-``springdamper``, or if it is dynamic in some world: joints, constraints,
-tendons and transmissions need the root's joint or its velocity inside MuJoCo,
-and all worlds share one MuJoCo model structure. A
-root without mass cannot be welded and is a mocap body in either mode; in
-``"weld"`` mode contacts see its pose only.
+``"mocap"`` applies to a root that is kinematic in every world when the
+solver is created and that only contacts couple to dynamic bodies. A root
+with mass keeps the weld if it has movable joints below it, if a loop joint,
+an equality constraint, a mimic relationship, a tendon or a site actuator with
+a reference site involves it or a body fixed to it, if its joint has an
+imported ``springdamper``, or if it is dynamic in some world: joints,
+constraints, tendons and transmissions need the root's joint or its velocity
+inside MuJoCo, and all worlds share one MuJoCo model structure. A root without
+mass cannot be welded and is a mocap body in either mode; in ``"weld"`` mode
+contacts see its pose only.
 
 A root exported as a mocap body has no MuJoCo joint, so a joint target or a
 joint actuator on it is not created. Actuators on its body or its sites remain.

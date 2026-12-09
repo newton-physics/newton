@@ -2563,6 +2563,45 @@ def update_kinematic_weld_active_kernel(
 
 
 @wp.kernel
+def update_mocap_geom_surfacevel_kernel(
+    mocap_geom: wp.array[int],
+    geom_bodyid: wp.array[int],
+    body_parentid: wp.array[int],
+    body_mocapid: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
+    mocap_quat: wp.array2d[wp.quat],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+    geom_surfacevel: wp.array2d[wp.spatial_vector],
+):
+    """Give MuJoCo's own contacts each mocap root's twist as the surface velocity of the geoms fixed to it.
+
+    MuJoCo reads ``geom_surfacevel`` in the geom frame, about the geom origin.
+    """
+    worldid, i = wp.tid()
+    geom = mocap_geom[i]
+    # Pose of the geom in the frame of its mocap root.
+    pos = geom_pos[worldid, geom]
+    quat = quat_wxyz_to_xyzw(geom_quat[worldid, geom])
+    body = geom_bodyid[geom]
+    while body_mocapid[body] < 0:
+        rot = quat_wxyz_to_xyzw(body_quat[worldid, body])
+        pos = body_pos[worldid, body] + wp.quat_rotate(rot, pos)
+        quat = rot * quat
+        body = body_parentid[body]
+    mocap = body_mocapid[body]
+    twist = mocap_twist[worldid, mocap]
+    root_quat = quat_wxyz_to_xyzw(mocap_quat[worldid, mocap])
+    angular = wp.quat_rotate_inv(root_quat, wp.spatial_bottom(twist))
+    linear = wp.quat_rotate_inv(root_quat, wp.spatial_top(twist)) + wp.cross(angular, pos)
+    geom_surfacevel[worldid, geom] = wp.spatial_vector(
+        wp.quat_rotate_inv(quat, linear), wp.quat_rotate_inv(quat, angular)
+    )
+
+
+@wp.kernel
 def update_kinematic_weld_reference_kernel(
     weld_eq: wp.array[wp.int32],
     eq_obj1id: wp.array[int],

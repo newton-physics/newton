@@ -3070,23 +3070,19 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         return builder, platform, box
 
     def test_mocap_mode_exports_kinematic_roots_without_dofs(self):
-        """With kinematic_root_mode="mocap", a root that only Newton contacts couple to dynamic bodies has no DOFs."""
+        """With kinematic_root_mode="mocap", a root that only contacts couple to dynamic bodies has no DOFs."""
         builder, platform, _ = self._kinematic_platform_builder()
         model = builder.finalize()
-        options = {"use_mujoco_contacts": False, "kinematic_switchable_roots": False}
-        weld = SolverMuJoCo(model, **options)
-        self.assertEqual((weld.mj_model.nv, weld.mj_model.neq, weld.mj_model.nmocap), (12, 1, 0))
-        solver = SolverMuJoCo(model, kinematic_root_mode="mocap", **options)
-        self.assertEqual((solver.mj_model.nv, solver.mj_model.neq, solver.mj_model.nmocap), (6, 0, 1))
+        # The contact source does not change the export.
+        for contacts in ({}, {"use_mujoco_cpu": True}, {"use_mujoco_contacts": False}):
+            with self.subTest(contacts=contacts):
+                options = {"kinematic_switchable_roots": False, **contacts}
+                weld = SolverMuJoCo(model, **options)
+                self.assertEqual((weld.mj_model.nv, weld.mj_model.neq, weld.mj_model.nmocap), (12, 1, 0))
+                solver = SolverMuJoCo(model, kinematic_root_mode="mocap", **options)
+                self.assertEqual((solver.mj_model.nv, solver.mj_model.neq, solver.mj_model.nmocap), (6, 0, 1))
         with self.assertRaisesRegex(ValueError, "kinematic_root_mode must be"):
             SolverMuJoCo(model, kinematic_root_mode="armature")
-
-        # MuJoCo contacts cannot be given the root's velocity, so the root keeps the weld unless contacts are off.
-        for use_mujoco_cpu, disable_contacts in itertools.product((False, True), repeat=2):
-            options = {"use_mujoco_cpu": use_mujoco_cpu, "disable_contacts": disable_contacts}
-            with self.subTest(use_mujoco_contacts=True, **options):
-                kept = SolverMuJoCo(model, kinematic_root_mode="mocap", **options)
-                self.assertEqual(kept.mj_model.nmocap, int(disable_contacts))
 
         flags = model.body_flags.numpy()
         flags[platform] = int(BodyFlags.DYNAMIC)
@@ -3212,20 +3208,34 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         self.assertEqual(solver.mj_model.nmocap, 0)
 
     def test_mocap_mode_contact_friction_sees_root_velocity(self):
-        """Newton contacts against a mocap root follow its motion along the surface as against a welded root."""
+        """Contacts against a mocap root follow its motion along the surface as against a welded root."""
         dt = 0.002
         # Platform velocity (linear, angular): "carry" slides and spins under a box; "twist" spins under a
         # ball that only torsional friction can turn.
         motions = {"carry": ((0.5, 0.2, 0.0), (0.0, 0.0, 1.0)), "twist": ((0.0, 0.0, 0.0), (0.0, 0.0, 3.0))}
 
-        def run(motion, mode, cone, platform_density=1000.0, substeps=1):
+        def run(motion, mode, cone="pyramidal", contacts="newton", root="free", platform_density=1000.0, substeps=1):
             builder = newton.ModelBuilder()
             cfg = newton.ModelBuilder.ShapeConfig(density=platform_density)
             if motion == "twist":
                 cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL
                 cfg.mu_torsional = 0.05
-            platform = builder.add_body(is_kinematic=True)
-            builder.add_shape_box(platform, hx=1.0, hy=1.0, hz=0.05, cfg=cfg)
+            # "offset": the plate, and so the root's center of mass, is off the root's origin and turned.
+            # "hinge": the root turns about a joint off its origin. "carried": a body fixed to the root
+            # holds the plate.
+            offset = wp.transform((0.2, -0.1, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.7))
+            platform = plate_body = builder.add_link(is_kinematic=True)
+            if root == "hinge":
+                child_xform = wp.transform((0.3, 0.1, 0.0), wp.quat_identity())
+                joints = [builder.add_joint_revolute(-1, platform, axis=newton.Axis.Z, child_xform=child_xform)]
+            else:
+                joints = [builder.add_joint_free(platform)]
+            if root == "carried":
+                plate_body = builder.add_link()
+                joints.append(builder.add_joint_fixed(platform, plate_body, parent_xform=offset))
+            builder.add_articulation(joints)
+            plate_xform = offset if root == "offset" else wp.transform_identity()
+            builder.add_shape_box(plate_body, xform=plate_xform, hx=1.0, hy=0.8, hz=0.05, cfg=cfg)
             cfg = cfg.copy()
             cfg.density = 1000.0
             if motion == "twist":
@@ -3235,47 +3245,69 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 body = builder.add_body(xform=wp.transform((0.3, 0.0, 0.15), wp.quat_identity()))
                 builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
             model = builder.finalize()
-            solver = SolverMuJoCo(model, use_mujoco_contacts=False, cone=cone, kinematic_root_mode=mode)
-            pipeline = newton.CollisionPipeline(model)
-            contacts = pipeline.contacts()
+            solver = SolverMuJoCo(
+                model,
+                use_mujoco_cpu=contacts == "native",
+                use_mujoco_contacts=contacts != "newton",
+                cone=cone,
+                kinematic_root_mode=mode,
+            )
+            pipeline = newton.CollisionPipeline(model) if contacts == "newton" else None
+            newton_contacts = pipeline.contacts() if pipeline else None
             state_0, state_1, control = model.state(), model.state(), model.control()
             linear, angular = (np.array(v) for v in motions[motion])
-            for i in range(50):
+            com = model.body_com.numpy()[platform]
+            # With MuJoCo's contacts the box rocks for longer after the abrupt start.
+            for i in range(50 if pipeline else 100):
                 t = i * dt
                 q = state_0.joint_q.numpy()
                 qd = state_0.joint_qd.numpy()
-                q[:3] = linear * t
-                q[3:7] = (0.0, 0.0, np.sin(0.5 * angular[2] * t), np.cos(0.5 * angular[2] * t))
-                qd[:6] = (*linear, *angular)
+                angle = angular[2] * t
+                if root == "hinge":
+                    q[0] = angle
+                    qd[0] = angular[2]
+                else:
+                    # A free joint holds the origin's pose and the velocity of the center of mass.
+                    c, s = np.cos(angle), np.sin(angle)
+                    q[:3] = com + linear * t - (c * com[0] - s * com[1], s * com[0] + c * com[1], com[2])
+                    q[3:7] = (0.0, 0.0, np.sin(0.5 * angle), np.cos(0.5 * angle))
+                    qd[:6] = (*linear, *angular)
                 state_0.joint_q.assign(q)
                 state_0.joint_qd.assign(qd)
                 newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
                 # Later substeps reuse the contacts of the first.
-                if i % substeps == 0:
-                    pipeline.collide(state_0, contacts)
-                solver.step(state_0, state_1, control, contacts, dt)
+                if pipeline and i % substeps == 0:
+                    pipeline.collide(state_0, newton_contacts)
+                solver.step(state_0, state_1, control, newton_contacts, dt)
                 state_0, state_1 = state_1, state_0
             return state_0.body_q.numpy()[body].copy(), state_0.body_qd.numpy()[body].copy()
 
+        cases = [
+            *({"motion": m, "cone": c} for m, c in itertools.product(motions, ("pyramidal", "elliptic"))),
+            *({"motion": "carry", "root": r} for r in ("offset", "hinge")),
+            *({"motion": m, "contacts": "mujoco"} for m in motions),
+            *({"motion": "carry", "contacts": "mujoco", "root": r} for r in ("offset", "hinge", "carried")),
+            {"motion": "carry", "contacts": "native", "root": "carried"},
+        ]
         mocap = {}
-        for motion, cone in itertools.product(motions, ("pyramidal", "elliptic")):
-            with self.subTest(motion=motion, cone=cone):
-                weld_q, weld_qd = run(motion, "weld", cone)
-                mocap_q, mocap_qd = mocap[motion, cone] = run(motion, "mocap", cone)
+        for case in cases:
+            with self.subTest(**case):
+                weld_q, weld_qd = run(mode="weld", **case)
+                mocap_q, mocap_qd = mocap[tuple(case.values())] = run(mode="mocap", **case)
                 # The body moves with the platform, which a mocap body without velocity cannot make it do.
                 self.assertGreater(np.linalg.norm(weld_qd), 0.4)
                 np.testing.assert_allclose(mocap_qd, weld_qd, atol=2.0e-2)
                 np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-3)
 
         with self.subTest("the root's mass does not matter"):
-            massless_q, massless_qd = run("carry", "mocap", "pyramidal", platform_density=0.0)
+            massless_q, massless_qd = run("carry", "mocap", platform_density=0.0)
             mocap_q, mocap_qd = mocap["carry", "pyramidal"]
             np.testing.assert_allclose(massless_qd, mocap_qd, atol=1.0e-5)
             np.testing.assert_allclose(massless_q, mocap_q, atol=1.0e-5)
 
         with self.subTest("substeps between collision passes"):
-            weld_q, weld_qd = run("carry", "weld", "pyramidal", substeps=4)
-            mocap_q, mocap_qd = run("carry", "mocap", "pyramidal", substeps=4)
+            weld_q, weld_qd = run("carry", "weld", substeps=4)
+            mocap_q, mocap_qd = run("carry", "mocap", substeps=4)
             np.testing.assert_allclose(mocap_qd, weld_qd, atol=2.0e-2)
             np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-3)
 
