@@ -928,7 +928,13 @@ def parse_mjcf(
         ]
         flag_names = {attr.mjcf_attribute_name for attr in flag_attrs} | {"gravity", "filterparent"}
         gravity_enabled = True
+        option_gravity = None
         for option_elem in root.findall("option"):
+            if "gravity" in option_elem.attrib:
+                values = [float(v) for v in option_elem.attrib["gravity"].split()]
+                if len(values) != 3:
+                    raise ValueError(f"MJCF option gravity must have 3 values, got {option_elem.attrib['gravity']!r}")
+                option_gravity = wp.vec3(*values)
             for flag_elem in option_elem.findall("flag"):
                 unknown = set(flag_elem.attrib) - flag_names
                 if unknown:
@@ -945,10 +951,18 @@ def parse_mjcf(
                 if "filterparent" in flag_elem.attrib:
                     filter_parent = SolverMuJoCo._parse_enable_disable(flag_elem.attrib["filterparent"])
         if not gravity_enabled:
+            option_gravity = wp.vec3()
+        elif option_gravity is not None:
+            # Rotate into the builder frame like the USD importer: up-axis change, then xform.
+            gravity_rotation = quat_between_axes(up_axis, builder.up_axis)
+            if not override_root_xform:
+                gravity_rotation = wp.transform_get_rotation(xform) * gravity_rotation
+            option_gravity = wp.quat_rotate(gravity_rotation, option_gravity)
+        if option_gravity is not None:
             if builder.current_world >= 0:
-                builder.world_gravity[builder.current_world] = wp.vec3()
+                builder.world_gravity[builder.current_world] = option_gravity
             else:
-                builder.gravity = wp.vec3()
+                builder.gravity = option_gravity
 
     joint_filter_parent = None if filter_parent else False
 
