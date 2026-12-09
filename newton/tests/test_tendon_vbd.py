@@ -383,7 +383,7 @@ def run_vbd_model(test, model, num_frames=80, substeps=12, fps=60, **solver_kwar
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
@@ -419,37 +419,6 @@ def run_vbd_motorized_model(test, model, drive_joint, target=2.0, num_frames=70,
             state_0, state_1 = state_1, state_0
 
     return state_0, solver
-
-
-def _run_dynamic_pulley(test, mu, device, num_frames=40):
-    model, left_idx, right_idx, pulley_idx = build_dynamic_pulley_atwood(mu=mu)
-    _set_serial_body_coloring(model)
-
-    solver = _make_tendon_vbd_solver(model)
-    state_0 = model.state()
-    state_1 = model.state()
-    control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
-    contacts = collision_pipeline.contacts()
-
-    substeps = 12
-    dt = 1.0 / 60.0 / substeps
-    last_angle = _hinge_y_angle(state_0.body_q.numpy(), pulley_idx)
-    theta = 0.0
-
-    for _ in range(num_frames):
-        for _ in range(substeps):
-            state_0.clear_forces()
-            collision_pipeline.collide(state_0, contacts)
-            solver.step(state_0, state_1, control, contacts, dt)
-            state_0, state_1 = state_1, state_0
-
-        angle = _hinge_y_angle(state_0.body_q.numpy(), pulley_idx)
-        theta += float((angle - last_angle + np.pi) % (2.0 * np.pi) - np.pi)
-        last_angle = angle
-
-    body_q = state_0.body_q.numpy()
-    return body_q, left_idx, right_idx, theta
 
 
 def _dynamic_capstan_metrics(test, device, mu, num_frames=40):
@@ -811,7 +780,10 @@ def test_vbd_tendon_diagnostics_match_final_pose(test, device):
         state_1 = model.state()
 
         dt = 1.0 / 60.0
-        solver.step(state_0, state_1, model.control(), None, dt)
+        obs = solver.observables(
+            {solver.ObservableKind.TENDON_SEGMENT_TENSION, solver.ObservableKind.TENDON_SEGMENT_LENGTH}
+        )
+        solver.step(state_0, state_1, model.control(), None, dt, observables=obs)
 
         body_q = state_1.body_q.numpy()
         final_length = float(np.linalg.norm(body_q[body_r][:3] - body_q[body_l][:3]))
@@ -821,6 +793,8 @@ def test_vbd_tendon_diagnostics_match_final_pose(test, device):
         length_rate = (final_length - initial_length) / dt
         material_tension = max((final_length - rest_length) / compliance, 0.0)
         total_tension = max(material_tension + damping * length_rate, 0.0)
+        test.assertAlmostEqual(float(obs.tendon_segment_length.numpy()[0]), final_length, delta=1.0e-6)
+        test.assertAlmostEqual(float(obs.tendon_segment_tension.numpy()[0]), total_tension, delta=1.0e-3)
         reported_material_tension = float(solver.tendon_segment_material_tension.numpy()[0])
         reported_lambda = float(solver.tendon_segment_lambda.numpy()[0])
         routing_damping_tension = float(solver.tendon_segment_damping_tension.numpy()[0])
@@ -1155,7 +1129,7 @@ def test_vbd_slack_pinhole_does_not_redistribute(test, device):
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
+        collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = collision_pipeline.contacts()
 
         initial = solver.tendon_segment_rest_length.numpy().copy()

@@ -817,6 +817,29 @@ def parse_usd(
         if not any(re.match(pattern, str(scene.GetPath())) for pattern in ignore_paths)
     ]
     physics_scene_prim = physics_scenes[0].GetPrim() if physics_scenes else None
+    # MuJoCo angle units (``mjc:compiler:angle``) are a scene-level compiler setting of the stage.
+    # A subtree import may not contain a PhysicsScene. Resolve units from the first
+    # scene on the composed stage; scenes outside a referenced default prim are not composed.
+    # This supplies joint parsing context without selecting the scene for other settings.
+    units_scene_prim = physics_scene_prim
+    units_scene_pending = physics_scene_prim is None and root_path != "/"
+
+    def _units_scene_prim() -> Usd.Prim | None:
+        nonlocal units_scene_prim, units_scene_pending
+        if units_scene_pending and (mjc_resolver is not None or builder_custom_attr_joint):
+            units_scene_pending = False
+            for prim in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies(Usd.PrimDefaultPredicate)):
+                if not prim.IsA(UsdPhysics.Scene):
+                    continue
+                path = prim.GetPath()
+                while path != Sdf.Path.absoluteRootPath:
+                    if any(re.match(pattern, str(path)) for pattern in ignore_paths):
+                        break
+                    path = path.GetParentPath()
+                else:
+                    units_scene_prim = prim
+                    break
+        return units_scene_prim
 
     legacy_rigid_object_types = (
         UsdPhysics.ObjectType.RigidBody,
@@ -1497,7 +1520,7 @@ def parse_usd(
             path_body_map=path_body_map,
             path_joint_map=path_joint_map,
             builder_custom_attr_joint=builder_custom_attr_joint,
-            physics_scene_prim=physics_scene_prim,
+            physics_scene_prim=_units_scene_prim(),
             usd_axis_to_axis=usd_axis_to_axis,
             DegreesToRadian=DegreesToRadian,
             default_joint_armature=default_joint_armature,
@@ -1535,7 +1558,7 @@ def parse_usd(
             path_joint_map=path_joint_map,
             merged_dof_offset=merged_dof_offset,
             builder_custom_attr_joint=builder_custom_attr_joint,
-            physics_scene_prim=physics_scene_prim,
+            physics_scene_prim=_units_scene_prim(),
             usd_axis_to_axis=usd_axis_to_axis,
             default_joint_velocity_limit=default_joint_velocity_limit,
             joint_drive_gains_scaling=joint_drive_gains_scaling,
@@ -3011,7 +3034,7 @@ def parse_usd(
     # that couples a follower joint to a leader (reference) joint with a gearing ratio.
     # PhysX convention: jointPos + gearing * refJointPos + offset = 0
     # Newton/URDF convention: joint0 = coef0 + coef1 * joint1
-    # Therefore: coef1 = -gearing, coef0 = -offset
+    # Therefore: coef1 = -gearing, coef0 = -offset, with PhysX degrees converted to radians.
     for joint_path, joint_idx in path_joint_map.items():
         joint_prim = stage.GetPrimAtPath(joint_path)
         if not joint_prim or not joint_prim.IsValid():
@@ -3072,7 +3095,15 @@ def parse_usd(
             offset_attr = joint_prim.GetAttribute(f"physxMimicJoint:{axis_instance}:offset")
             offset = float(offset_attr.Get()) if offset_attr and offset_attr.HasValue() else 0.0
 
-            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(-offset, -gearing))
+            # PhysX authors angular coordinates in degrees. Only prismatic joints are linear:
+            # PhysX accepts a generic joint in a mimic only with all translations locked.
+            # Scale the equation into Newton coordinates: gearing * follower_scale / leader_scale.
+            follower_scale = 1.0 if joint_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            leader_prim = stage.GetPrimAtPath(leader_path)
+            leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
+
+            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
 
             if verbose:
                 logger.info(
@@ -3138,9 +3169,11 @@ def parse_usd(
 
     # Parse Newton actuator prims from the USD stage.
     from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
+    from ..actuators.motor_dc import MotorDC  # noqa: PLC0415
     from ..actuators.sensors.base import ActuatorSensorBase  # noqa: PLC0415
-    from ..actuators.usd_parser import _parse_actuator_prim  # noqa: PLC0415
+    from ..actuators.usd_parser import _parse_actuator_prim, _parse_power_supply_prim  # noqa: PLC0415
 
+    power_supply_actuators: dict[str, list[int]] = {}
     actuator_count = 0
     add_actuator_params = set(inspect.signature(builder.add_actuator).parameters) - {"kwargs"}
     path_to_dof = {
@@ -3186,6 +3219,7 @@ def parse_usd(
         command_interface_spec = None
         clamping_specs = []
         sensor_spec = None
+        motor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
             if issubclass(comp_class, ActuatorSensorBase):
                 sensor_kwargs = dict(comp_kwargs)
@@ -3207,22 +3241,47 @@ def parse_usd(
                         f"({command_interface_spec[0].__name__} and {comp_class.__name__}); an actuator has at most one"
                     )
                 command_interface_spec = (comp_class, dict(comp_kwargs))
+            elif issubclass(comp_class, MotorDC):
+                motor_spec = (comp_class, comp_kwargs)
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
-        drive_kwargs = {name: value for name, value in parsed.drive_kwargs.items() if name not in add_actuator_params}
-        builder.add_actuator(
-            parsed.drive_class,
-            index=dof_index,
-            clamping=clamping_specs if clamping_specs else None,
-            pos_index=pos_index,
-            command_interface=command_interface_spec,
-            sensor=sensor_spec,
-            **drive_kwargs,
-        )
+        control_kwargs = {
+            name: value for name, value in parsed.control_kwargs.items() if name not in add_actuator_params
+        }
+        try:
+            if motor_spec is not None:
+                motor_class, motor_kwargs = motor_spec
+                resolved_motor = motor_class.resolve_arguments(motor_kwargs)
+                motor_spec = (motor_class, {k: v for k, v in motor_kwargs.items() if k in resolved_motor})
+            actuator = builder.add_actuator(
+                parsed.control_class,
+                index=dof_index,
+                clamping=clamping_specs if clamping_specs else None,
+                pos_index=pos_index,
+                command_interface=command_interface_spec,
+                motor=motor_spec,
+                sensor=sensor_spec,
+                **control_kwargs,
+            )
+        except ValueError as exc:
+            raise ValueError(f"Actuator prim '{prim.GetPath()}': {exc}") from exc
+        if parsed.power_supply_path is not None:
+            power_supply_actuators.setdefault(parsed.power_supply_path, []).append(actuator)
         actuator_count += 1
     if verbose and actuator_count > 0:
         logger.info("Added %s actuator(s) from USD", actuator_count)
+    for power_supply_path, actuators in power_supply_actuators.items():
+        if any(re.match(pattern, power_supply_path) for pattern in ignore_paths):
+            raise ValueError(
+                f"Actuators draw from power supply '{power_supply_path}', which matches ignore_paths; "
+                "ignore the actuators too, or stop ignoring the power supply"
+            )
+        power_supply_class, power_supply_kwargs = _parse_power_supply_prim(stage.GetPrimAtPath(power_supply_path))
+        try:
+            builder.add_power_supply(power_supply_class, actuators, **power_supply_kwargs)
+        except ValueError as exc:
+            raise ValueError(f"Power supply prim '{power_supply_path}': {exc}") from exc
 
     result = {
         "fps": stage.GetFramesPerSecond(),

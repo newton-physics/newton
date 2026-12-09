@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "newton"
-version = "1.9.0.dev0"
+version = "1.10.0.dev0"
 license = "Apache-2.0"
 license-files = ["LICENSE.md", "newton/licenses/**/*.txt"]
 authors = [{ name = "Newton Developers", email = "developers@newton-physics.org" }]
@@ -72,7 +72,7 @@ importers = [
     "usd-exchange>=2.3.0,<4 ; platform_machine == 'aarch64' and python_version < '3.14'",
 
     # Newton USD Schemas
-    "newton-usd-schemas>=0.8.0",
+    "newton-usd-schemas>=0.9.0",
 ]
 
 # Remeshing dependencies (for SurfaceReconstructor)
@@ -88,7 +88,7 @@ examples = [
     "newton[onnx]",         # for RL policy examples
     "pyglet>=2.1.6,<3",     # for OpenGL viewer
     "GitPython>=3.1.58",    # for downloading assets via newton.utils.download_asset()
-    "imgui_bundle>=1.92.0", # for viewer GUI
+    "imgui_bundle>=1.93.101", # for viewer GUI
     "pyyaml>=6.0.2",
     "cbor2>=5.7.0",         # for binary recording format (.bin files) - more efficient than JSON
     "matplotlib>=3.10.7",   # for plotting utilities and diagnostics
@@ -381,6 +381,7 @@ PN = "PN"
 pnd = "pnd"
 
 [tool.typos.default.extend-identifiers]
+ABD = "ABD" # Affine Body Dynamics
 PNGs = "PNGs"
 Haa = "Haa"
 iy = "iy"
