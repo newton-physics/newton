@@ -499,7 +499,7 @@ class Example:
             help=(
                 "Make contact generation and ordering reproducible across runs on the same GPU. "
                 "Costs a few percent of step time. Needs a world count small enough to keep the "
-                "hydroelastic face-contact buffer under the 2^20 deterministic contact-id limit."
+                "hydroelastic face-contact buffer under 2^20 contacts, the cap of its deterministic estimate."
             ),
         )
         parser.add_argument(
