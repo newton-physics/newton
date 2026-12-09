@@ -3081,11 +3081,12 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "kinematic_root_mode must be"):
             SolverMuJoCo(model, kinematic_root_mode="armature")
 
-        # MuJoCo contacts cannot be given the root's velocity, so the root keeps the weld.
-        for use_mujoco_cpu in (False, True):
-            with self.subTest(use_mujoco_contacts=True, use_mujoco_cpu=use_mujoco_cpu):
-                kept = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, kinematic_root_mode="mocap")
-                self.assertEqual(kept.mj_model.nmocap, 0)
+        # MuJoCo contacts cannot be given the root's velocity, so the root keeps the weld unless contacts are off.
+        for use_mujoco_cpu, disable_contacts in itertools.product((False, True), repeat=2):
+            options = {"use_mujoco_cpu": use_mujoco_cpu, "disable_contacts": disable_contacts}
+            with self.subTest(use_mujoco_contacts=True, **options):
+                kept = SolverMuJoCo(model, kinematic_root_mode="mocap", **options)
+                self.assertEqual(kept.mj_model.nmocap, int(disable_contacts))
 
         flags = model.body_flags.numpy()
         flags[platform] = int(BodyFlags.DYNAMIC)

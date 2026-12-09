@@ -4892,17 +4892,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                   weld holds it, so it can become dynamic at runtime and everything attached to it
                   sees its velocity. A root without mass or inertia is a MuJoCo mocap body instead,
                   whose velocity MuJoCo does not see.
-                - ``"mocap"``: with Newton contacts (``use_mujoco_contacts=False``), a root that is
-                  kinematic in every world when the solver is created is a MuJoCo mocap body
-                  whatever its mass. It adds no degrees of freedom or constraint rows and cannot
-                  become dynamic at runtime. Contact friction sees the velocity of every kinematic
-                  mocap root; the contact normal does not, so a root that moves into a body pushes
-                  it through penetration only. This suits roots that are re-posed and otherwise
-                  rest, and surfaces that move along themselves. A root with mass keeps the weld if
-                  it has movable joints below it, if a loop joint, equality constraint, mimic
-                  relationship, tendon or relative site actuator involves it, or if its joint has
-                  an imported ``springdamper``. With MuJoCo contacts the mode changes nothing. See
-                  :ref:`mujoco-kinematic-root-mode`.
+                - ``"mocap"``: with Newton contacts (``use_mujoco_contacts=False``) or with contacts
+                  disabled, a root that is kinematic in every world when the solver is created is a
+                  MuJoCo mocap body whatever its mass. It adds no degrees of freedom or constraint
+                  rows and cannot become dynamic at runtime, and a joint target or joint actuator on
+                  it is not created. Contact friction sees the velocity of every kinematic mocap
+                  root; the contact normal does not, so a root that moves into a body pushes it
+                  through penetration only. This suits roots that are re-posed and otherwise rest,
+                  and surfaces that move along themselves. A root with mass keeps the weld if it has
+                  movable joints below it, if a loop joint, equality constraint, mimic relationship,
+                  tendon or relative site actuator involves it, or if its joint has an imported
+                  ``springdamper``. While MuJoCo computes the contacts, the mode changes nothing.
+                  See :ref:`mujoco-kinematic-root-mode`.
             run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
                 previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
                 and the factorization of the inertia matrix, which makes the step faster. Both are
