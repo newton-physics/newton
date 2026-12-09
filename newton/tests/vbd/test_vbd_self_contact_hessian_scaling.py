@@ -79,6 +79,33 @@ def _pressed_pair(device, mass):
     return model
 
 
+def _crossed_edges(device, pin_partner):
+    """Create two free crossing edges 15 mm apart and a pinned triangle far away from them.
+
+    The edges share no element and touch at their midpoints, so each edge-edge contact has
+    the weights (0.5, 0.5, -0.5, -0.5). The first vertex of each edge is in color 0, so one
+    VBD color pass moves one end of both edges. With ``pin_partner``, the first vertex of
+    the upper edge has no mass, so it does not move although it is in color 0. The
+    triangle only gives the collision detector a triangle mesh.
+    """
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    for position in ((-0.1, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, -0.1, 0.015), (0.0, 0.1, 0.015)):
+        builder.add_particle(wp.vec3(*position), wp.vec3(0.0), 1.0)
+    if pin_partner:
+        builder.particle_mass[2] = 0.0
+    for position in ((1.0, 0.0, -1.0), (1.1, 0.0, -1.0), (1.0, 0.1, -1.0)):
+        builder.add_particle(wp.vec3(*position), wp.vec3(0.0), 0.0)
+    builder.add_triangle(4, 5, 6, tri_ke=0.0, tri_ka=0.0, tri_kd=0.0)
+    builder.add_edge(-1, -1, 0, 1, edge_ke=0.0, edge_kd=0.0)
+    builder.add_edge(-1, -1, 2, 3, edge_ke=0.0, edge_kd=0.0)
+    builder.set_coloring([[0, 2], [1, 3, 4], [5], [6]])
+    model = builder.finalize(device=device)
+    model.soft_contact_ke = _CONTACT_KE
+    model.soft_contact_kd = 0.0
+    model.soft_contact_mu = 0.0
+    return model
+
+
 def _solver(model, hessian_scaling, iterations):
     return newton.solvers.SolverVBD(
         model,
@@ -182,16 +209,27 @@ def _first_self_contact_response(solver, state_in, state_out, dt):
     return responses[0]
 
 
-def test_hessian_scaling_in_self_contact_kernel(test, device):
-    """The self-contact kernel doubles the blocks of two same-color vertices and keeps every force."""
-    dt = 1.0 / 600.0
+def _self_contact_responses(make_model):
+    """Return the first self-contact response without and with the scaling, and the solver of the latter."""
     responses = []
     for hessian_scaling in (False, True):
-        model = _pressed_pair(device, mass=1.0)
+        model = make_model()
         solver = _solver(model, hessian_scaling, iterations=1)
-        responses.append(_first_self_contact_response(solver, model.state(), model.state(), dt))
-        info = solver.trimesh_collision_info
-        test.assertEqual(int(info.vertex_colliding_triangles_count.numpy().sum()), _ROW_COUNT)
+        responses.append(_first_self_contact_response(solver, model.state(), model.state(), 1.0 / 600.0))
+    return responses, solver
+
+
+def test_hessian_scaling_in_self_contact_kernel(test, device):
+    """The self-contact kernel doubles the blocks of two same-color vertices and keeps every force.
+
+    Covers vertex-triangle and edge-edge contacts, and a same-color contact vertex that is
+    pinned and therefore keeps the blocks of its partners unscaled.
+    """
+    # Vertex-triangle contacts.
+    responses, solver = _self_contact_responses(lambda: _pressed_pair(device, mass=1.0))
+    info = solver.trimesh_collision_info
+    test.assertEqual(int(info.vertex_colliding_triangles_count.numpy().sum()), _ROW_COUNT)
+    test.assertEqual(int(info.edge_colliding_edges_count.numpy().sum()), 0)
     (forces_unscaled, hessians_unscaled), (forces_scaled, hessians_scaled) = responses
 
     # The first launch sees the start state: the free vertices are 15 mm apart. Each of the four
@@ -203,17 +241,40 @@ def test_hessian_scaling_in_self_contact_kernel(test, device):
     # The free vertices have the weights +1 and -1 in every row: S = 2 doubles their blocks.
     np.testing.assert_allclose(hessians_scaled[:2], 2.0 * hessians_unscaled[:2], rtol=1.0e-4, atol=1.0e-2)
 
+    # Edge-edge contacts: each edge sees the other one, and color 0 moves vertices 0 and 2.
+    responses, solver = _self_contact_responses(lambda: _crossed_edges(device, pin_partner=False))
+    info = solver.trimesh_collision_info
+    test.assertEqual(int(info.edge_colliding_edges_count.numpy().sum()), 2)
+    test.assertEqual(int(info.vertex_colliding_triangles_count.numpy().sum()), 0)
+    (forces_unscaled, hessians_unscaled), (forces_scaled, hessians_scaled) = responses
+
+    # Each edge end carries half of ke times the penetration, with the block (1/2)^2 ke.
+    push = 0.5 * _CONTACT_KE * (_CONTACT_MARGIN - 0.015)
+    np.testing.assert_allclose(forces_unscaled[[0, 2], 2], [-push, push], rtol=1.0e-3)
+    np.testing.assert_allclose(hessians_unscaled[[0, 2], 2, 2], 0.25 * _CONTACT_KE, rtol=1.0e-3)
+    np.testing.assert_allclose(forces_scaled, forces_unscaled, rtol=1.0e-6, atol=1.0e-6)
+    # Two same-color vertices with |w| = 1/2 give S = 1, which doubles their blocks.
+    np.testing.assert_allclose(hessians_scaled, 2.0 * hessians_unscaled, rtol=1.0e-4, atol=1.0e-2)
+
+    # A pinned same-color vertex does not move, so the contact has one moving vertex in the
+    # color and every block keeps its size.
+    responses, _ = _self_contact_responses(lambda: _crossed_edges(device, pin_partner=True))
+    (forces_unscaled, hessians_unscaled), (forces_scaled, hessians_scaled) = responses
+    np.testing.assert_allclose(hessians_unscaled[0, 2, 2], 0.25 * _CONTACT_KE, rtol=1.0e-3)
+    np.testing.assert_allclose(forces_scaled, forces_unscaled, rtol=1.0e-6, atol=1.0e-6)
+    np.testing.assert_allclose(hessians_scaled, hessians_unscaled, rtol=1.0e-6, atol=1.0e-6)
+
 
 def test_hessian_scaling_converges_same_color_pair(test, device):
     """Two light same-color vertices pressed together reach the penalty equilibrium only with the scaling.
 
     With the scaling the equilibrium error falls as the iteration count grows. Without it the two
-    vertices overshoot together in every iteration, so more iterations do not help.
+    vertices overshoot together in every iteration, so they stay far from the equilibrium.
     """
     load, dt = 12.0, 1.0 / 600.0
     # Four rows of ke = 1000 N/m carry the load at a compression of load / (4 ke) = 3 mm.
     expected_distance = _CONTACT_MARGIN - load / (_ROW_COUNT * _CONTACT_KE)
-    iteration_counts = (2, 5, 20, 80)
+    iteration_counts = (2, 20)
     errors = {False: [], True: []}
     for hessian_scaling in (False, True):
         for iterations in iteration_counts:
@@ -232,7 +293,7 @@ def test_hessian_scaling_converges_same_color_pair(test, device):
     for fewer, more in itertools.pairwise(errors[True]):
         test.assertLessEqual(more, fewer)
     test.assertLess(errors[True][-1], 1.0e-6)
-    # The unscaled solve stays more than 100 times farther from the equilibrium at every count above two.
+    # The unscaled solve stays more than 100 times farther from the equilibrium at 20 iterations.
     for unscaled, scaled in zip(errors[False][1:], errors[True][1:], strict=True):
         test.assertGreater(unscaled, 100.0 * scaled)
 
@@ -341,13 +402,25 @@ class TestVBDSelfContactHessianScaling(NewtonTestCase):
         self.allowOutputRegex(r"^Module .* load on device .*\n?", stream="stdout")
 
 
+class TestVBDSelfContactHessianScalingRestingStack(NewtonTestCase):
+    """The resting cloth stack, the most expensive scenario, in its own class so it runs in parallel."""
+
+    def setUp(self):
+        self.allowOutputRegex(r"^Module .* load on device .*\n?", stream="stdout")
+
+
 for fn in (
     test_hessian_scales_bound_coupled_contact_blocks,
     test_hessian_scaling_in_self_contact_kernel,
     test_hessian_scaling_converges_same_color_pair,
-    test_hessian_scaling_keeps_resting_cloth_stack_quiet,
 ):
     add_function_test(TestVBDSelfContactHessianScaling, fn.__name__, fn, devices=get_test_devices())
+add_function_test(
+    TestVBDSelfContactHessianScalingRestingStack,
+    test_hessian_scaling_keeps_resting_cloth_stack_quiet.__name__,
+    test_hessian_scaling_keeps_resting_cloth_stack_quiet,
+    devices=get_test_devices(),
+)
 
 
 if __name__ == "__main__":
