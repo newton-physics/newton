@@ -32,6 +32,7 @@ from ..utils.import_usd_deformable_utils import (
 )
 from ..utils.texture import _linear_to_srgb, linear_texture_to_srgb, load_texture
 from ._mesh_loading import (  # noqa: F401
+    _UDIM_TOKEN,
     _get_mesh_from_source,
     corner_angles,
     fan_triangulate_faces,
@@ -2060,7 +2061,8 @@ def _resolve_color_texture_asset(
         "Color texture",
         asset_attr.GetPath() if asset_attr is not None else prim.GetPath(),
     )
-    if color_space == ColorSpace.SRGB:
+    # A UDIM path names no single file until a mesh's UVs select its tile, so it stays lazy.
+    if color_space == ColorSpace.SRGB or _UDIM_TOKEN in texture:
         return texture
 
     pixels = load_texture(texture)

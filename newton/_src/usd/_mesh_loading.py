@@ -27,6 +27,47 @@ except ImportError:
     UsdGeom = None
     UsdShade = None
 
+_UDIM_TOKEN = "<UDIM>"
+_UDIM_FIRST_TILE = "1001"
+# Slack for UVs authored exactly on a tile border, such as 1.0000001.
+_UDIM_UV_TOLERANCE = 1.0e-4
+
+
+def _resolve_udim_texture(
+    texture: Any,
+    uvs: np.ndarray | None,
+    texture_transform: Sequence[Sequence[float]] | None,
+) -> Any:
+    """Resolve a UDIM texture path to its first tile when the mesh samples only that tile.
+
+    Newton samples one texture image per mesh, so a UDIM texture is usable only when every
+    transformed UV lies in tile 1001 (``[0, 1]`` in u and v). A mesh spanning several tiles
+    gets no texture instead of a wrong one.
+
+    Args:
+        texture: Resolved texture path, decoded image, or ``None``.
+        uvs: Mesh UV coordinates, or ``None`` if the mesh has none.
+        texture_transform: Affine 2-by-3 UV transform, or ``None`` for identity.
+
+    Returns:
+        The texture with the UDIM token replaced by ``1001``, ``None`` if the mesh samples
+        several tiles, or ``texture`` unchanged if it is not a UDIM path.
+    """
+    if not isinstance(texture, str) or _UDIM_TOKEN not in texture:
+        return texture
+    if uvs is not None and len(uvs) > 0:
+        uv = np.asarray(uvs, dtype=np.float64).reshape(-1, 2)
+        if texture_transform is not None:
+            matrix = np.asarray(texture_transform, dtype=np.float64)
+            uv = uv @ matrix[:, :2].T + matrix[:, 2]
+        if np.any(uv < -_UDIM_UV_TOLERANCE) or np.any(uv > 1.0 + _UDIM_UV_TOLERANCE):
+            logger.warning(
+                "UDIM texture %s spans multiple tiles, which Newton does not support; the mesh is untextured.",
+                texture,
+            )
+            return None
+    return texture.replace(_UDIM_TOKEN, _UDIM_FIRST_TILE)
+
 
 def _create_mesh(source=None, *, prim=None, **kwargs) -> Mesh:
     """Load a Mesh through the class factory's argument and return conventions."""
@@ -770,7 +811,7 @@ def get_mesh(
         compute_inertia=compute_inertia and not visual_topology,
         color=material_props.get("color"),
         opacity=material_props.get("opacity"),
-        texture=material_props.get("texture"),
+        texture=_resolve_udim_texture(material_props.get("texture"), uvs, material_props.get("texture_transform")),
         metallic=material_props.get("metallic"),
         roughness=material_props.get("roughness"),
         texture_transform=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))

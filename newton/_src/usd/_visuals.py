@@ -114,7 +114,11 @@ class _UsdVisuals:
 
     def apply_visual_material(self, mesh: Mesh, material_props: dict[str, Any]) -> None:
         """Apply one resolved USD visual material to its owning mesh."""
-        texture = material_props.get("texture")
+        from ._mesh_loading import _resolve_udim_texture  # noqa: PLC0415
+
+        texture = _resolve_udim_texture(
+            material_props.get("texture"), mesh.uvs, material_props.get("texture_transform")
+        )
         if texture is not None:
             mesh.texture = texture
         if mesh.texture is not None:
