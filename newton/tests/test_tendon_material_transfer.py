@@ -21,7 +21,8 @@ from newton._src.solvers.tendon_material_state import (
     _TendonMaterialWorkspace,
 )
 from newton.tests.test_tendon_capstan import (
-    _loaded_route_arc_length,
+    _check_coincident_bypass,
+    _route_material_length,
     build_explicit_inactive_dynamic_route,
     build_stiff_pinhole_capstan,
 )
@@ -107,6 +108,7 @@ class _MaterialFixture:
                         guide_type=kind,
                         axis=(0.0, 1.0, 0.0),
                         radius=0.1 if kind == newton.TendonGuideType.ROLLER else 0.0,
+                        wrap_split_count=0 if kind == newton.TendonGuideType.ROLLER else None,
                         mu=0.3,
                         material_length=0.1 if i else -1.0,
                     )
@@ -364,7 +366,7 @@ def _check_published_pair(
     law: RigidityLaw,
     active: wp.array[int],
     stretch: wp.array[float],
-    rest: wp.array[float],
+    prepared_stretch: wp.array[float],
     zero: wp.array[float],
     other_rates: wp.array[wp.vec2],
     cap: wp.array[float],
@@ -376,11 +378,12 @@ def _check_published_pair(
     accepted[0] = _accept_material_candidate(
         workspace,
         0,
-        starts,
+        starts[0],
+        starts[1],
         law,
         active,
         stretch,
-        rest,
+        prepared_stretch,
         zero,
         zero,
         zero,
@@ -407,7 +410,9 @@ def test_material_candidate_rollback(test, device):
     f.law.length.fill_(1.0)
     s.tendon_segment_material_length.fill_(0.9)
     f.workspace.next_guide.assign([1, -1])
-    original = f.law.length.numpy() - s.tendon_segment_material_length.numpy()
+    # The prepared stretch can retain more precision than subtracting the rounded rest length.
+    original = np.full(2, 0.1, dtype=np.float32)
+    prepared = wp.array(original, dtype=float, device=device)
     zero = wp.zeros(2, dtype=float, device=device)
     rates = wp.zeros(2, dtype=wp.vec2, device=device)
     for slip in (0.0, -0.07):
@@ -425,7 +430,7 @@ def test_material_candidate_rollback(test, device):
                     f.law,
                     s.tendon_segment_active,
                     s.tendon_segment_stretch,
-                    s.tendon_segment_material_length,
+                    prepared,
                     zero,
                     rates,
                     s.tendon_guide_cap_ratio,
@@ -1386,7 +1391,7 @@ def test_direct_dynamics_match_converged_sweeps(test, device):
                     ]
                 )
                 if direct:
-                    test.assertGreater(solver._tendon_material_workspace.status.numpy()[0], 0)
+                    test.assertGreater(solver._wrap_material.workspace.status.numpy()[0], 0)
                     test.assertEqual(solver.tendon_cone_sweep_count.numpy()[0], 0)
                     test.assertGreater(np.max(np.abs(results[-1][-1])), 1e-5)
                     saved, expected = model.state(), model.state()
@@ -1450,24 +1455,67 @@ def test_direct_dynamic_route_reactivation(test, device):
                 a, b = b, a
                 solver.check_tendon_material(a)
                 test.assertEqual(bool(a.tendon_guide_active.numpy()[1]), active)
-                material = float(
-                    np.sum(a.tendon_segment_material_length.numpy()[solver.tendon_segment_active.numpy() != 0])
-                )
-                if active:
-                    material += _loaded_route_arc_length(solver, model, 1)
+                material = _route_material_length(solver, model, a)
                 test.assertAlmostEqual(material, baseline, delta=1e-6)
+
+
+def test_wrap_failure_segment(test, device):
+    """Report the same authored segment in the kernel diagnostic and trajectory failure."""
+    builder = newton.ModelBuilder()
+    for _ in range(2):
+        builder.add_tendon(
+            [
+                newton.TendonGuide(body=-1, offset=(-0.4, 0.0, 0.1)),
+                newton.TendonGuide(
+                    body=-1, guide_type=newton.TendonGuideType.ROLLER, radius=0.1, axis=(0, 1, 0), wrap_split_count=4
+                ),
+                newton.TendonGuide(body=-1, offset=(0.1, 0.0, -0.4)),
+            ],
+            compliance=0.01,
+        )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverXPBD(model, iterations=1, tendon_material_direct=True)
+    output = model.state()
+    # Fail the second tendon, whose first segment is 2 for the user and 6 in the expanded route.
+    expect = test.allowOutputRegex if sys.platform == "win32" else test.expectOutputRegex
+    expect(
+        r"^Error: direct tendon material solve rejected accepted pose \(tendon=1, component=2, status=-1\)\..*",
+        stream="stdout",
+    )
+    model.tendon_compliance.assign([0.01, -0.01])
+    solver.step(model.state(), output, None, None, 1.0 / 240.0)
+    with test.assertRaisesRegex(RuntimeError, "tendon 1, component starting at segment 2"):
+        solver.check_tendon_material(output)
+
+
+def test_coincident_bypass_without_material(test, device):
+    """Latch the engagement failure for a bypass initialized with only the minimum material length."""
+    test.allowOutputRegex(r"^ERROR: tendon 0 wrapped-material solve .*", stream="stdout")
+    _check_coincident_bypass(test, device, authored=False)
 
 
 def test_direct_activation_rejects_material_deficit(test, device):
     """Reject an activated arc that consumes more material than its bypass contains."""
     test.allowOutputRegex(r"^Error: direct tendon material solve rejected accepted pose .*", stream="stdout")
-    model, candidate = build_explicit_inactive_dynamic_route(device)
+    for cells, available in ((0, 0.001), (8, 4e-7)):
+        with test.subTest(cells=cells):
+            _check_activation_deficit(test, device, cells, available)
+
+
+def test_elastic_sweeps_reject_material_deficit(test, device):
+    """A newly active roller cannot create unstretched material to fill its cells."""
+    test.allowOutputRegex(r"^ERROR: tendon 0 wrapped-material solve .*", stream="stdout")
+    _check_activation_deficit(test, device, 8, 4e-7, direct=False)
+
+
+def _check_activation_deficit(test, device, cells, available, direct=True):
+    model, candidate = build_explicit_inactive_dynamic_route(device, wrap_split_count=cells)
     model.body_color_groups = [wp.array([i], dtype=int, device=device) for i in range(model.body_count)]
     model.tendon_compliance.fill_(0.1)
     model.tendon_guide_mu.fill_(0.2)
     moved_body = int(model.tendon_guide_body.numpy()[candidate])
     for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
-        solver = solver_type(model, iterations=4, tendon_material_direct=True)
+        solver = solver_type(model, iterations=4, tendon_material_direct=direct)
         state, output, baseline = (model.state() for _ in range(3))
         control = model.control()
         solver.reset(state)
@@ -1483,7 +1531,7 @@ def test_direct_activation_rejects_material_deficit(test, device):
                 state.assign(baseline)
                 output._tendon_material_failure.fill_(wp.vec2i(0, -1))
                 output.tendon_guide_active.fill_(False)
-                state.tendon_segment_material_length.assign([0.001, 0.0])
+                state.tendon_segment_material_length.assign([available, 0.0])
                 poses = state.body_q.numpy()
                 poses[moved_body, :3] = 0.0
                 state.body_q.assign(poses)
@@ -1494,6 +1542,13 @@ def test_direct_activation_rejects_material_deficit(test, device):
                 test.assertTrue(bool(output.tendon_guide_active.numpy()[candidate]))
                 with test.assertRaisesRegex(RuntimeError, "BOUND_INCOMPATIBLE"):
                     solver.check_tendon_material(output)
+                if cells:
+                    np.testing.assert_array_equal(
+                        output.tendon_segment_material_length.numpy(), state.tendon_segment_material_length.numpy()
+                    )
+                    np.testing.assert_array_equal(
+                        output._tendon_wrap_material_prefix.numpy(), state._tendon_wrap_material_prefix.numpy()
+                    )
 
 
 def test_direct_input_contract(test, device):
@@ -1677,6 +1732,9 @@ for function in (
     test_direct_dynamics_match_converged_sweeps,
     test_direct_dynamic_route_reactivation,
     test_direct_activation_rejects_material_deficit,
+    test_wrap_failure_segment,
+    test_coincident_bypass_without_material,
+    test_elastic_sweeps_reject_material_deficit,
     test_direct_input_contract,
     test_stiff_pinhole_projection_matches_reference,
     test_stiff_pinhole_body_force_balance,

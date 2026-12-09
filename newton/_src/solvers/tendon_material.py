@@ -109,6 +109,53 @@ def _redistribute_slack(
     block_count = _scratch(shape=32, dtype=int)
     block_end = _scratch(shape=32, dtype=int)
 
+    _redistribute_slack_sized(
+        initial,
+        upper,
+        output,
+        transfer,
+        status,
+        faces,
+        cache_valid,
+        n,
+        tendon,
+        offset,
+        edge_offset,
+        total,
+        0,
+        result,
+        fit,
+        fit_error,
+        block_sum,
+        block_error,
+        block_count,
+        block_end,
+    )
+
+
+@wp.func
+def _redistribute_slack_sized(
+    initial: wp.array[float],
+    upper: wp.array[float],
+    output: wp.array[float],
+    transfer: wp.array[wp.float64],
+    status: wp.array[int],
+    faces: wp.array[int],
+    cache_valid: wp.array[int],
+    n: int,
+    tendon: int,
+    offset: int,
+    edge_offset: int,
+    total: wp.float64,
+    base: int,
+    result: wp.array[wp.float64],
+    fit: wp.array[wp.float64],
+    fit_error: wp.array[wp.float64],
+    block_sum: wp.array[wp.float64],
+    block_error: wp.array[wp.float64],
+    block_count: wp.array[int],
+    block_end: wp.array[int],
+):
     zero = wp.float64(0.0)
     unchanged = bool(True)
     required = wp.float64(0.0)
@@ -130,7 +177,7 @@ def _redistribute_slack(
             unchanged = False
     if unchanged:
         for i in range(n):
-            result[i] = wp.float64(initial[offset + i])
+            result[base + i] = wp.float64(initial[offset + i])
     else:
         # Two-component arithmetic is not an arbitrary-precision accumulator.
         if maximum_input > _SLACK_RANGE * minimum_input:
@@ -151,38 +198,38 @@ def _redistribute_slack(
             prefix, prefix_error = _two_sum(prefix, prefix_error, wp.float64(initial[offset + i]))
             prefix, prefix_error = _two_sum(prefix, prefix_error, -wp.min(wp.float64(upper[offset + i]), zero))
             # Retain the low part: large opposite prefixes may cancel only after pooling.
-            block_sum[blocks] = -prefix
-            block_error[blocks] = -prefix_error
-            block_count[blocks] = 1
-            block_end[blocks] = i + 1
+            block_sum[base + blocks] = -prefix
+            block_error[base + blocks] = -prefix_error
+            block_count[base + blocks] = 1
+            block_end[base + blocks] = i + 1
             blocks += 1
             while blocks > 1:
                 left = blocks - 2
                 right = blocks - 1
-                left_count = wp.float64(block_count[left])
-                right_count = wp.float64(block_count[right])
-                left_sum = block_sum[left]
-                right_sum = block_sum[right]
+                left_count = wp.float64(block_count[base + left])
+                right_count = wp.float64(block_count[base + right])
+                left_sum = block_sum[base + left]
+                right_sum = block_sum[base + right]
                 left_mean = left_sum / left_count
                 right_mean = right_sum / right_count
-                left_error = (_fma(-left_mean, left_count, left_sum) + block_error[left]) / left_count
-                right_error = (_fma(-right_mean, right_count, right_sum) + block_error[right]) / right_count
+                left_error = (_fma(-left_mean, left_count, left_sum) + block_error[base + left]) / left_count
+                right_error = (_fma(-right_mean, right_count, right_sum) + block_error[base + right]) / right_count
                 if (left_mean - right_mean) + (left_error - right_error) <= zero:
                     break
                 merged = left_sum + right_sum
                 correction = (right_sum - merged) + left_sum
                 if wp.abs(left_sum) >= wp.abs(right_sum):
                     correction = (left_sum - merged) + right_sum
-                block_error[left] = block_error[left] + (block_error[right] + correction)
-                block_sum[left] = merged
-                block_count[left] = block_count[left] + block_count[right]
-                block_end[left] = block_end[right]
+                block_error[base + left] = block_error[base + left] + (block_error[base + right] + correction)
+                block_sum[base + left] = merged
+                block_count[base + left] = block_count[base + left] + block_count[base + right]
+                block_end[base + left] = block_end[base + right]
                 blocks -= 1
         first = int(0)
         for b in range(blocks):
-            count = wp.float64(block_count[b])
-            mean = block_sum[b] / count
-            mean_error = (_fma(-mean, count, block_sum[b]) + block_error[b]) / count
+            count = wp.float64(block_count[base + b])
+            mean = block_sum[base + b] / count
+            mean_error = (_fma(-mean, count, block_sum[base + b]) + block_error[base + b]) / count
             value = wp.float64(mean)
             value_error = wp.float64(mean_error)
             if mean + mean_error < zero:
@@ -191,13 +238,13 @@ def _redistribute_slack(
             elif (mean - capacity) + (mean_error - capacity_error) > zero:
                 value = capacity
                 value_error = capacity_error
-            end = block_end[b]
+            end = block_end[base + b]
             for i in range(first, end):
-                fit[i] = value
-                fit_error[i] = value_error
+                fit[base + i] = value
+                fit_error[base + i] = value_error
             first = end
-        fit[n - 1] = capacity
-        fit_error[n - 1] = capacity_error
+        fit[base + n - 1] = capacity
+        fit_error[base + n - 1] = capacity_error
         previous = wp.float64(0.0)
         previous_error = wp.float64(0.0)
         result_total = wp.float64(0.0)
@@ -205,8 +252,8 @@ def _redistribute_slack(
         cast_budget = wp.float64(0.0)
         for i in range(n):
             v = wp.min(wp.float64(upper[offset + i]), zero)
-            fitted = fit[i]
-            fitted_error = fit_error[i]
+            fitted = fit[base + i]
+            fitted_error = fit_error[base + i]
             # Monotone gaps enforce x<=V exactly, without cancellation in x0+B*z.
             delta = fitted - previous
             delta_error = (-previous - delta) + fitted
@@ -217,7 +264,7 @@ def _redistribute_slack(
                 status[tendon] = -4
                 return
             projected = v - gap
-            result[i] = projected
+            result[base + i] = projected
             previous = fitted
             previous_error = fitted_error
             rounded = wp.float32(projected)
@@ -236,7 +283,7 @@ def _redistribute_slack(
     flow = wp.float64(0.0)
     flow_error = wp.float64(0.0)
     for i in range(n):
-        projected = result[i]
+        projected = result[base + i]
         if not unchanged:
             flow, flow_error = _two_sum(flow, flow_error, wp.float64(initial[offset + i]))
             flow, flow_error = _two_sum(flow, flow_error, -projected)

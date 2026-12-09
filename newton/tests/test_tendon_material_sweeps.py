@@ -135,7 +135,7 @@ def solve_material_case(
         1,
         wp.zeros(count + 1, device=device),
     ]
-    inputs.extend([law, 0.0])
+    inputs.extend([law, 0.0, None])
     wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
     if capture and wp.get_device(device).is_cuda:
         eager_stretch, eager_rest = stretch.numpy(), rest_gpu.numpy()
@@ -174,10 +174,10 @@ def _run_material_exhaustion_cases(test, device, exhausted):
     for dynamic in (False, True):
         with wp.ScopedDevice(device):
             if dynamic:
-                model, candidate = build_explicit_inactive_dynamic_route(device)
+                model, candidate = build_explicit_inactive_dynamic_route(device, wrap_split_count=0)
                 moved_body = int(model.tendon_guide_body.numpy()[candidate])
             else:
-                model, _ = build_kinematic_rolling_transport(mu=0.2)
+                model, _ = build_kinematic_rolling_transport(mu=0.2, wrap_split_count=0)
                 moved_body = int(model.tendon_guide_body.numpy()[2])
         model.body_color_groups = [wp.array([i], dtype=int, device=device) for i in range(model.body_count)]
         model.tendon_compliance.fill_(0.1)

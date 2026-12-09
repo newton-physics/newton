@@ -21,6 +21,16 @@ class TendonElasticity:
     compliance: wp.array[float]
     damping: wp.array[float]
     segment_tendon: wp.array[int]
+    body_segment: wp.array[bool]
+    solved_length: wp.array[float]
+    solved_stretch: wp.array[float]
+    resolved: wp.array[bool]
+
+
+@wp.func
+def _segment_floor(body_segment: wp.array[bool], seg: int, floor: float) -> float:
+    # Virtual arc cells exchange material but never apply a body-position correction.
+    return floor if not body_segment or body_segment[seg] else _MIN_POSITIVE_COMPLIANCE
 
 
 @wp.func
@@ -56,12 +66,21 @@ def _segment_compliance(law: TendonElasticity, seg: int, rest: float) -> float:
     return law.fixed[seg]
 
 
+@wp.func
+def tendon_elongation(law: TendonElasticity, seg: int, length: float, rest: float) -> float:
+    """Update solved elongation by the change in geometry since the material solve."""
+    if law.solved_stretch and (not law.resolved or law.resolved[seg]):
+        return law.solved_stretch[seg] + (length - law.solved_length[seg])
+    return length - rest
+
+
 @wp.kernel
 def export_tendon_segment_observables(
     active: wp.array[int],
     left: wp.array[wp.vec3],
     right: wp.array[wp.vec3],
     rest: wp.array[float],
+    elasticity: TendonElasticity,
     material: wp.array[float],
     damping: wp.array[float],
     tension_out: wp.array[float],
@@ -80,7 +99,7 @@ def export_tendon_segment_observables(
         if length_out:
             length_out[s] = length
         if elongation_out:
-            elongation_out[s] = length - rest[s] if on_route else 0.0
+            elongation_out[s] = tendon_elongation(elasticity, s, length, rest[s]) if on_route else 0.0
 
 
 @wp.func
@@ -224,19 +243,24 @@ def _material_sweep_guide_converged(
     ratio: wp.array[float],
     cone_l: wp.array[int],
     cone_r: wp.array[int],
-    transfer: wp.array[float],
+    transfer: float,
     min_rest: float,
     rtol: float,
     atol: float,
     ea: float = 0.0,
     floor: float = 0.0,
     material_damping: float = 0.0,
+    body_segment: wp.array[bool] = None,
 ) -> bool:
     """Check an active guide after both adjacent spans have their final sweep values."""
     left = cone_l[guide]
     right = cone_r[guide]
-    c_l = _compliance_at_rest(length[left] - stretch[left], ea, compliance[left], floor)
-    c_r = _compliance_at_rest(length[right] - stretch[right], ea, compliance[right], floor)
+    c_l = _compliance_at_rest(
+        length[left] - stretch[left], ea, compliance[left], _segment_floor(body_segment, left, floor)
+    )
+    c_r = _compliance_at_rest(
+        length[right] - stretch[right], ea, compliance[right], _segment_floor(body_segment, right, floor)
+    )
     damping_l = (
         tendon_damping_tension(
             stretch[left],
@@ -269,7 +293,7 @@ def _material_sweep_guide_converged(
         tension_l,
         tension_r,
         ratio[guide],
-        transfer[guide],
+        transfer,
         stretch[left] < length[left] - min_rest,
         stretch[right] < length[right] - min_rest,
     )
@@ -282,12 +306,6 @@ def tendon_body_pose(body_q: wp.array[wp.transform], body: int) -> wp.transform:
     if body < 0:
         return wp.transform_identity()
     return body_q[body]
-
-
-@wp.func
-def tendon_material_tension(length: float, rest_length: float, compliance: float) -> float:
-    """Evaluate unilateral tendon tension from linear compliance."""
-    return wp.max(length - rest_length, 0.0) / wp.max(compliance, _MIN_POSITIVE_COMPLIANCE)
 
 
 @wp.func
@@ -1699,6 +1717,13 @@ def _split_free_material(budget: float, length_l: float, length_r: float, min_re
     return left, wp.max(min_rest, free - left)
 
 
+@wp.func
+def _activation_deficit(bypass: float, arc: float, left: float, right: float, min_rest: float):
+    added = left + right - (bypass - arc)
+    roundoff = 1.0e-6 * wp.max(wp.max(wp.abs(bypass), wp.abs(arc)), min_rest)
+    return added if added > roundoff else 0.0
+
+
 @wp.kernel
 def snapshot_tendon_extension(
     body_q: wp.array[wp.transform],
@@ -1846,11 +1871,7 @@ def _initialize_tendon_material(
         raw_free_rest = seg_rest_length_step[seg_left] - arc_rest
         rest_l, rest_r = _split_free_material(raw_free_rest, seg_length[seg_left], seg_length[seg_right], min_rest)
         if report_material_exhaustion != 0:
-            # Allow float32 cancellation in the arc subtraction and split.
-            roundoff = 1.0e-6 * wp.max(wp.max(wp.abs(seg_rest_length_step[seg_left]), wp.abs(arc_rest)), min_rest)
-            added = rest_l + rest_r - raw_free_rest
-            if added > roundoff:
-                material_added = material_added + added
+            material_added += _activation_deficit(seg_rest_length_step[seg_left], arc_rest, rest_l, rest_r, min_rest)
         seg_rest_length[seg_left] = rest_l
         seg_rest_length[seg_right] = rest_r
 
@@ -1969,9 +1990,10 @@ def solve_tendon_material(
     guide_material_transfer: wp.array[float],
     law: TendonElasticity,
     compliance_floor: float,
+    tendon_ids: wp.array[int],
 ):
     """Transfer material between a tendon's segments subject to capstan friction."""
-    tendon_id = wp.tid()
+    tendon_id = tendon_ids[wp.tid()] if tendon_ids else wp.tid()
     guide_start = tendon_start[tendon_id]
     guide_end = tendon_start[tendon_id + 1]
     num_guides = guide_end - guide_start
@@ -2059,6 +2081,7 @@ def solve_tendon_material(
         _rigidity(law, tendon_id),
         compliance_floor,
         _material_damping(law, seg_offset),
+        law.body_segment,
     )
     if report_material_exhaustion != 0 and material_added > 0.0:
         wp.printf(
@@ -2128,7 +2151,7 @@ def _rigidity_pair_change(
     current: wp.vec2,
     previous: float,
     ea: float,
-    floor: float,
+    floor: wp.vec2,
     ratio: float,
     start: wp.vec2,
     bounds_l: wp.vec2,
@@ -2144,8 +2167,8 @@ def _rigidity_pair_change(
     if lower > upper:
         return 0.0
     stick = wp.clamp(-previous, lower, upper)
-    tl = _trial_tension(length[0], current[0] - stick, ea, floor, start[0], bounds_l, slope[0], material_slope)
-    tr = _trial_tension(length[1], current[1] + stick, ea, floor, start[1], bounds_r, slope[1], material_slope)
+    tl = _trial_tension(length[0], current[0] - stick, ea, floor[0], start[0], bounds_l, slope[0], material_slope)
+    tr = _trial_tension(length[1], current[1] + stick, ea, floor[1], start[1], bounds_r, slope[1], material_slope)
     direction = float(0.0)
     if tl > ratio * tr:
         direction = 1.0
@@ -2175,14 +2198,13 @@ def _rigidity_pair_change(
             if current[0] + current[1] <= 0.0:
                 zero = current[0] if direction > 0.0 else -current[1]
                 return _resolved_slip(current, wp.clamp(zero, wp.min(near, far), wp.max(near, far)))
-            min_linear_rest = wp.max(1.0e-6, ea * floor)
-            if rl + change >= min_linear_rest and rr - change >= min_linear_rest:
+            if rl + change >= wp.max(1.0e-6, ea * floor[0]) and rr - change >= wp.max(1.0e-6, ea * floor[1]):
                 return _resolved_slip(current, change)
         for _j in range(4):
             xl = current[0] - change
             xr = current[1] + change
-            fl = _rigidity_response(length[0], xl, ea, floor, start[0], bounds_l, slope[0], material_slope)
-            fr = _rigidity_response(length[1], xr, ea, floor, start[1], bounds_r, slope[1], material_slope)
+            fl = _rigidity_response(length[0], xl, ea, floor[0], start[0], bounds_l, slope[0], material_slope)
+            fr = _rigidity_response(length[1], xr, ea, floor[1], start[1], bounds_r, slope[1], material_slope)
             tl = fl[0]
             tr = fr[0]
             error = tl - k * tr
@@ -2202,8 +2224,8 @@ def _rigidity_pair_change(
         trial = 0.5 * (near + far)
         if trial == near or trial == far:
             break
-        tl = _trial_tension(length[0], current[0] - trial, ea, floor, start[0], bounds_l, slope[0], material_slope)
-        tr = _trial_tension(length[1], current[1] + trial, ea, floor, start[1], bounds_r, slope[1], material_slope)
+        tl = _trial_tension(length[0], current[0] - trial, ea, floor[0], start[0], bounds_l, slope[0], material_slope)
+        tr = _trial_tension(length[1], current[1] + trial, ea, floor[1], start[1], bounds_r, slope[1], material_slope)
         if (direction > 0.0 and tl > ratio * tr) or (direction < 0.0 and tr > ratio * tl):
             near = trial
         else:
@@ -2248,6 +2270,7 @@ def _sweep_tendon_material(
     ea: float = 0.0,
     compliance_floor: float = 0.0,
     material_damping: float = 0.0,
+    body_segment: wp.array[bool] = None,
 ) -> float:
     """Apply rolling and project the initialized material trial in place."""
     if ea > 0.0:
@@ -2352,7 +2375,10 @@ def _sweep_tendon_material(
                         wp.vec2(current_l, current_r),
                         previous_transfer,
                         ea,
-                        compliance_floor,
+                        wp.vec2(
+                            _segment_floor(body_segment, seg_left, compliance_floor),
+                            _segment_floor(body_segment, seg_right, compliance_floor),
+                        ),
                         cap_ratio,
                         wp.vec2(extension_start[seg_left], extension_start[seg_right]),
                         b_l,
@@ -2524,13 +2550,14 @@ def _sweep_tendon_material(
                         tendon_guide_cap_ratio,
                         tendon_guide_cone_seg_l,
                         tendon_guide_cone_seg_r,
-                        guide_material_transfer,
+                        guide_material_transfer[previous_guide],
                         min_rest,
                         tendon_settle_tol,
                         tendon_settle_atol,
                         ea,
                         compliance_floor,
                         material_damping,
+                        body_segment,
                     ):
                         converged = int(0)
                 previous_guide = guide_idx
@@ -2563,7 +2590,10 @@ def _sweep_tendon_material(
                                     wp.vec2(xa, xb),
                                     run_slip,
                                     ea,
-                                    compliance_floor,
+                                    wp.vec2(
+                                        _segment_floor(body_segment, a, compliance_floor),
+                                        _segment_floor(body_segment, b, compliance_floor),
+                                    ),
                                     run_ratio,
                                     wp.vec2(extension_start[a], extension_start[b]),
                                     tendon_damping_bounds(
@@ -2627,13 +2657,14 @@ def _sweep_tendon_material(
                         tendon_guide_cap_ratio,
                         tendon_guide_cone_seg_l,
                         tendon_guide_cone_seg_r,
-                        guide_material_transfer,
+                        guide_material_transfer[guide_idx],
                         min_rest,
                         tendon_settle_tol,
                         tendon_settle_atol,
                         ea,
                         compliance_floor,
                         material_damping,
+                        body_segment,
                     ):
                         converged = int(0)
                         break
