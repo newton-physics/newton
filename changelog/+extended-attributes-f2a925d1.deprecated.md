@@ -1,0 +1,1 @@
+Deprecate passing `request_state_attributes=False` to `SensorIMU` and `request_contact_attributes=False` to `SensorContact`, the form Newton 1.7 and 1.8 recommended. The arguments have no effect and emit a `NewtonDeprecationWarning`; remove them.

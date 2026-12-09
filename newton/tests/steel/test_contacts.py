@@ -4087,7 +4087,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
         builder.add_shape_box(side, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize(device=device)
         solver = SolverSteel(model, **solver_options)
-        pipeline = newton.CollisionPipeline(model)
+        pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = pipeline.contacts()
         states = (model.state(), model.state())
         control = model.control()

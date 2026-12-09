@@ -23,8 +23,6 @@ if TYPE_CHECKING:
 _INFINITY = wp.constant(1.0e12)
 """Value above which quantities are considered infinite"""
 
-_EPSILON = wp.constant(1.0 / _INFINITY)
-"""Value below which quantities are considered zero"""
 
 _DEFAULT_PROJECTION_THRESHOLD = 0.01
 """Default threshold for projection outside of collider, as a fraction of the voxel size"""
