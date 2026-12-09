@@ -2218,7 +2218,7 @@ def _check_structural_tangent_floor(test, device, joint_ll, expected_normal_rho)
                 None,
                 wp.zeros(1, dtype=wp.vec3, device=device),
                 wp.zeros(1, dtype=float, device=device),
-                False,
+                True,  # mid_step
                 None,
                 None,
                 None,
@@ -2678,6 +2678,7 @@ def _rigid_contact_history_restore_from_match_index(test, device):
                 shape_mu_rolling,
                 wp.array([int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)] * 2, dtype=wp.int32, device=device),
                 1,
+                False,
                 match_index,
                 *matched_gen[:3],
                 history,
@@ -2699,8 +2700,10 @@ def _rigid_contact_history_restore_from_match_index(test, device):
         )
 
         np.testing.assert_allclose(lam.numpy(), [[0.0, 0.0, 7.0], [0.0, 0.0, 0.0], [0.5, 0.0, 1.0], [0.0, 0.0, 0.0]])
-        # init_body_body_contacts_alm transports matched angular history; cone projection happens in C0/lambda setup.
-        expected_angular = np.array([[1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [0.0, 0.0, 0.0]])
+        # Matched angular history saturates each channel at its current normal-load bound.
+        expected_angular = np.array([7.0, 0.0, 1.0, 0.0])[:, None] * np.array(
+            [3.0e-4 / math.sqrt(5.0), 6.0e-4 / math.sqrt(5.0), 0.02]
+        )
         np.testing.assert_allclose(lam_angular.numpy(), expected_angular, rtol=1.0e-6, atol=0.0)
         np.testing.assert_allclose(material_ke.numpy(), [150.0] * 4)
         np.testing.assert_allclose(material_kd.numpy(), [2.0] * 4)
@@ -2754,6 +2757,7 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
                         [int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)] * 2, dtype=wp.int32, device=device
                     ),
                     latest,
+                    False,
                     match_index,
                     *matched_gen[:3],
                     history,
@@ -2770,68 +2774,6 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
                     material_kd,
                     material_mu,
                     material_ke,
-                ],
-                device=device,
-            )
-            # Frame transport precedes setup cone projection in step_body_body_contact_C0_lambda.
-            transported_lambda = [[0.0, 3.0, 0.0]] if latest == 0 else [[3.0, 5.0, 0.0]]
-            np.testing.assert_allclose(contact_lambda.numpy(), transported_lambda)
-            np.testing.assert_allclose(contact_lambda_angular.numpy(), [[3.0, 5.0, 0.0]])
-            body_inv_m = wp.array([1.0, 1.0], dtype=float, device=device)
-            body_inv_I = wp.array([wp.mat33(np.eye(3))] * 2, dtype=wp.mat33, device=device)
-            body_q = wp.array([wp.transform_identity()] * 2, dtype=wp.transform, device=device)
-            wp.launch(
-                step_body_body_contact_C0_lambda,
-                dim=1,
-                inputs=[
-                    contact_count,
-                    shape0,
-                    shape1,
-                    wp.zeros(1, dtype=wp.vec3, device=device),
-                    wp.zeros(1, dtype=wp.vec3, device=device),
-                    wp.zeros(1, dtype=wp.vec3, device=device),
-                    wp.zeros(1, dtype=wp.vec3, device=device),
-                    normal,
-                    wp.zeros(1, dtype=float, device=device),
-                    wp.zeros(1, dtype=float, device=device),
-                    wp.array([0, 1], dtype=wp.int32, device=device),
-                    wp.zeros(2, dtype=wp.int32, device=device),
-                    body_inv_m,
-                    body_inv_I,
-                    wp.zeros(2, dtype=wp.vec3, device=device),
-                    wp.zeros(2, dtype=float, device=device),
-                    wp.zeros(0, dtype=wp.mat33, device=device),
-                    wp.zeros(0, dtype=wp.mat33, device=device),
-                    wp.zeros(0, dtype=wp.mat33, device=device),
-                    0,
-                    wp.zeros(2, dtype=wp.int32, device=device),
-                    wp.zeros(0, dtype=wp.int32, device=device),
-                    0,
-                    body_q,
-                    1.0,
-                    100.0,
-                    material_ke,
-                    0.0,
-                    MeshRecoveryData(),
-                    wp.zeros(1, dtype=wp.int32, device=device),
-                    body_q,
-                    None,
-                    material_mu,
-                    material_kd,
-                    True,
-                    None,
-                    wp.zeros(2, dtype=wp.int32, device=device),
-                    wp.zeros(1, dtype=wp.bool, device=device),
-                ],
-                outputs=[
-                    wp.zeros(1, dtype=float, device=device),
-                    wp.zeros(1, dtype=wp.vec3, device=device),
-                    contact_lambda,
-                    wp.zeros(1, dtype=wp.mat22, device=device),
-                    wp.zeros(1, dtype=float, device=device),
-                    wp.zeros(1, dtype=wp.mat22, device=device),
-                    contact_lambda_angular,
-                    wp.zeros(1, dtype=float, device=device),
                 ],
                 device=device,
             )
@@ -3242,6 +3184,7 @@ def _rigid_contact_reset_ownership(test, device):
                 wp.zeros(4, dtype=float, device=device),
                 None,
                 1,
+                False,
                 match_index,
                 *matched_gen[:3],
                 history,
@@ -8177,6 +8120,7 @@ def _rigid_contact_history_restore_checks_provenance(test, device):
                     wp.zeros(2, dtype=float, device=device),
                     None,
                     1,
+                    False,
                     wp.array([1, 0], dtype=wp.int32, device=device),
                     wp.array([match_generation], dtype=wp.int32, device=device),
                     wp.array([contact_generation], dtype=wp.int32, device=device),

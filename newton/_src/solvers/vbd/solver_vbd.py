@@ -89,6 +89,7 @@ from .rigid_vbd_kernels import (
     build_body_body_contact_lists,
     build_body_particle_contact_lists,
     check_contact_overflow,
+    clamp_reused_contact_friction,
     compute_body_body_contact_forces,
     compute_body_particle_contact_forces,
     compute_rigid_contact_forces,
@@ -3722,6 +3723,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             model.shape_material_mu_rolling,
                             model.shape_material_friction_mode,
                             restore_compliant_tangent_warmstart,
+                            restore_history,
                             contacts.rigid_contact_match_index,
                             contacts.rigid_contact_match_generation,
                             contacts.contact_generation,
@@ -3773,6 +3775,19 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 if self.rigid_contact_history and contact_launch_dim > 0:
                     self._contact_history_reset_mask.zero_()
                     self._contact_history_reset_pending.zero_()
+        elif contacts is not None and contacts.rigid_contact_max > 0:
+            # Reused records bypass the frame transport and Coulomb projection in history restore.
+            wp.launch(
+                kernel=clamp_reused_contact_friction,
+                dim=contacts.rigid_contact_max,
+                inputs=[
+                    contacts.rigid_contact_count,
+                    contacts.rigid_contact_normal,
+                    self.body_body_contact_material_mu,
+                ],
+                outputs=[self.body_body_contact_lambda, self.body_body_contact_lambda_angular],
+                device=self.device,
+            )
 
     def _refresh_body_particle_contact_state(self, contacts: Contacts | None, refresh: bool) -> None:
         """Rebuild body-particle contact lists and material state when needed."""
@@ -3964,7 +3979,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 recovery_body,
                 self.body_body_contact_material_mu,
                 self.body_body_contact_material_kd,
-                not mid_step,
+                mid_step,
                 self.body_q_prev,
                 model.body_world,
                 self._rigid_pose_rebaseline_mask,

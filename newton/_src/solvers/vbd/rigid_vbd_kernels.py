@@ -4904,6 +4904,7 @@ def init_body_body_contacts_alm(
     shape_material_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     restore_compliant_tangent_warmstart: int,
+    defer_friction_projection: bool,
     # Pipeline-owned correspondence and VBD-owned cross-step state
     match_index: wp.array[wp.int32],
     match_generation: wp.array[wp.int32],
@@ -4931,10 +4932,13 @@ def init_body_body_contacts_alm(
     the snapshotted set) and starts cold otherwise.
 
     Always restore matched ``lambda_n``; with ``latest`` matching also
-    transport ``lambda_t`` into the new contact plane. Sticky matching keeps
-    tangent memory in the replayed material anchor (via C0), not in ``lambda_t``.
-    Matched contacts transport angular multipliers into the new contact frame.
-    Retention and Coulomb cone projection live in :func:`step_body_body_contact_C0_lambda`.
+    restore ``lambda_t``. Sticky matching keeps tangent memory in
+    the replayed material anchor (via C0), not in ``lambda_t``. Matched contacts
+    restore angular multipliers in the current contact frame. At a step start,
+    clamp restored friction against the retained elastic normal load. An in-step
+    refresh of closing-damped rows defers that clamp to the immediately following
+    :func:`step_body_body_contact_C0_lambda`, which has the geometry needed for
+    the current total normal load. No solve or force export occurs between them.
     """
     i = wp.tid()
     if i >= rigid_contact_count[0]:
@@ -4978,15 +4982,61 @@ def init_body_body_contacts_alm(
         n_new = rigid_contact_normal[i]
         n_old = history.normal[slot]
         lam_n = wp.dot(lam_hist, n_old)
+        normal_load = wp.max(lam_n, 0.0)
+        defer_projection = defer_friction_projection and avg_kd > 0.0 and avg_ke > 0.0 and not wp.isinf(avg_ke)
         lam_new = n_new * lam_n
         if restore_compliant_tangent_warmstart == 1:
             lam_t_old = lam_hist - n_old * lam_n
-            lam_new += lam_t_old - n_new * wp.dot(lam_t_old, n_new)
+            lam_t_new = lam_t_old - n_new * wp.dot(lam_t_old, n_new)
+            if not defer_projection:
+                lam_t_new = _project_coulomb_tangent(
+                    lam_t_new,
+                    wp.length(lam_t_new),
+                    avg_mu * normal_load,
+                )
+            lam_new += lam_t_new
         contact_lambda[i] = lam_new
         lam_angular_hist = history.lambda_angular[slot]
         lam_torsional = n_new * wp.dot(lam_angular_hist, n_old)
         lam_rolling = lam_angular_hist - n_old * wp.dot(lam_angular_hist, n_old)
-        contact_lambda_angular[i] = lam_torsional + (lam_rolling - n_new * wp.dot(lam_rolling, n_new))
+        lam_rolling = lam_rolling - n_new * wp.dot(lam_rolling, n_new)
+        lam_angular_new = lam_torsional + lam_rolling
+        if not defer_projection:
+            lam_angular_new = _project_angular_friction(
+                lam_angular_new,
+                n_new,
+                avg_mu_torsional * normal_load,
+                avg_mu_rolling * normal_load,
+            )
+        contact_lambda_angular[i] = lam_angular_new
+
+
+@wp.kernel
+def clamp_reused_contact_friction(
+    rigid_contact_count: wp.array[int],
+    rigid_contact_normal: wp.array[wp.vec3],
+    contact_material_mu: wp.array[wp.vec3],
+    contact_lambda: wp.array[wp.vec3],
+    contact_lambda_angular: wp.array[wp.vec3],
+):
+    """Bound in-place friction by the retained normal force before step-start seed rescaling."""
+    i = wp.tid()
+    if i >= rigid_contact_count[0]:
+        return
+    n = rigid_contact_normal[i]
+    lam = contact_lambda[i]
+    normal_load = wp.dot(lam, n)
+    if normal_load <= 0.0:
+        return  # Frame setup drops unsupported warm starts.
+    mu = contact_material_mu[i]
+    tangent = lam - n * normal_load
+    length = wp.length(tangent)
+    if length > mu[0] * normal_load:
+        contact_lambda[i] = n * normal_load + _project_coulomb_tangent(tangent, length, mu[0] * normal_load)
+    torque = contact_lambda_angular[i]
+    torsion = wp.dot(torque, n)
+    if wp.abs(torsion) > mu[1] * normal_load or wp.length(torque - n * torsion) > mu[2] * normal_load:
+        contact_lambda_angular[i] = _project_angular_friction(torque, n, mu[1] * normal_load, mu[2] * normal_load)
 
 
 @wp.kernel
@@ -5057,7 +5107,7 @@ def step_body_body_contact_C0_lambda(
     recovery_body: wp.array[int],
     contact_material_mu: wp.array[wp.vec3],
     contact_material_kd: wp.array[float],
-    rescale_damped_seed: bool,
+    mid_step: bool,
     body_q_prev: wp.array[wp.transform],
     body_world: wp.array[wp.int32],
     pose_rebaseline_mask: wp.array[wp.bool],
@@ -5076,14 +5126,12 @@ def step_body_body_contact_C0_lambda(
     ALM retention needs a compressive warm-start (``lambda·n > 0``), a live row
     (``ke > 0`` and ``rho_n > 0``), and positive ``lambda_retention``.
     ALM rho is automatic from support and independent of history.
-    For finite-stiffness rows with ``kd > 0`` (when ``body_q_prev`` is supplied), store
-    compression at the previous poses (input poses for first/reset worlds) for the
-    closing-damped normal row. Retained friction is projected once here: against the
-    retained elastic load at step start (``rescale_damped_seed``), or against the
-    current total reaction on an in-step refresh. At step start, ``rescale_damped_seed``
-    then divides any retained normal excess above the transition force by
-    ``1 + kd / (dt ke)`` so the row rebuilds it unamplified. Hard recovery keeps its
-    elastic bound.
+    For finite-stiffness damped rows, ``body_q_prev`` supplies the poses used to
+    compute starting compression (input poses for first/reset worlds).
+    At step start, divide the retained excess above the row's transition force
+    by ``1 + kd / (dt ke)`` so the row rebuilds it unamplified. During a mid-step
+    refresh, project transported friction against the current total reaction.
+    Hard recovery keeps its elastic bound.
     """
     i = wp.tid()
     if i >= rigid_contact_count[0]:
@@ -5231,53 +5279,41 @@ def step_body_body_contact_C0_lambda(
     else:
         lam_new = wp.vec3(0.0)
     start_compression = float(0.0)
-    has_closing_damper = body_q_prev and contact_material_kd[i] > 0.0 and not wp.isinf(ke)
-    if has_closing_damper:
+    if body_q_prev and contact_material_kd[i] > 0.0 and not wp.isinf(ke):
         # A step-start setup precedes forward integration, which rebases selected worlds to the input poses.
         prev0 = cp0
         prev1 = cp1
-        if b0 >= 0 and not (rescale_damped_seed and _world_selected(body_world[b0], pose_rebaseline_mask)):
+        if b0 >= 0 and (mid_step or not _world_selected(body_world[b0], pose_rebaseline_mask)):
             prev0 = wp.transform_point(body_q_prev[b0], p0)
-        if b1 >= 0 and not (rescale_damped_seed and _world_selected(body_world[b1], pose_rebaseline_mask)):
+        if b1 >= 0 and (mid_step or not _world_selected(body_world[b1], pose_rebaseline_mask)):
             prev1 = wp.transform_point(body_q_prev[b1], p1)
         start_compression = _contact_start_compression(
             prev0, prev1, n, rigid_contact_margin0[i] + rigid_contact_margin1[i]
         )
-    lam_n_kept = wp.dot(lam_new, n)
-    if lam_n_kept > 0.0:
-        # Retained friction is made feasible here, once, for refreshed and reused records alike. A step start
-        # bounds it by the retained elastic load, taken before the seed conversion below. An in-step refresh of
-        # a closing-damped row bounds it by the row's current total reaction.
-        soft_damped = has_closing_damper and slot < 0
-        normal_load = lam_n_kept
-        if soft_damped and not rescale_damped_seed:
-            _active, normal_load, _metric, _lam_eff, _lam_n_eff = _evaluate_contact_normal_row(
-                start_compression,
-                normal_bias,
-                n,
-                C0_n - normal_bias,
-                C0_n,
-                normal_rho,
-                ke,
-                contact_material_kd[i],
-                lam_new,
-                1.0 / wp.sqrt(inv_dt_sq),
+        lam_n_kept = wp.dot(lam_new, n)
+        if mid_step:
+            # The history restore left this row's friction unprojected (``defer_friction_projection``).
+            # Project it with the load of the same geometry, material and normal law as the body solve.
+            normal_load = wp.max(lam_n_kept, 0.0)
+            if slot < 0 and ke > 0.0:
+                _active, normal_load, _metric, _lam_eff, _lam_n_eff = _evaluate_contact_normal_row(
+                    start_compression,
+                    normal_bias,
+                    n,
+                    C0_n - normal_bias,
+                    C0_n,
+                    normal_rho,
+                    ke,
+                    contact_material_kd[i],
+                    lam_new,
+                    1.0 / wp.sqrt(inv_dt_sq),
+                )
+            lam_t = lam_new - n * lam_n_kept
+            lam_new = n * lam_n_kept + _project_coulomb_tangent(lam_t, wp.length(lam_t), friction_mu[0] * normal_load)
+            lam_angular_new = _project_angular_friction(
+                lam_angular_new, n, mu_torsional * normal_load, mu_rolling * normal_load
             )
-        # The linear vector, and the angular pair as a whole, keep their bits while inside their bounds.
-        lam_t = lam_new - n * lam_n_kept
-        lam_t_length = wp.length(lam_t)
-        sliding_limit = friction_mu[0] * normal_load
-        if lam_t_length > sliding_limit:
-            lam_new = n * lam_n_kept + _project_coulomb_tangent(lam_t, lam_t_length, sliding_limit)
-        torsional_limit = mu_torsional * normal_load
-        rolling_limit = mu_rolling * normal_load
-        lam_torsional_kept = wp.dot(lam_angular_new, n)
-        if (
-            wp.abs(lam_torsional_kept) > torsional_limit
-            or wp.length(lam_angular_new - n * lam_torsional_kept) > rolling_limit
-        ):
-            lam_angular_new = _project_angular_friction(lam_angular_new, n, torsional_limit, rolling_limit)
-        if soft_damped and rescale_damped_seed:
+        elif slot < 0 and lam_n_kept > 0.0:
             # Undo the normal row's seed conversion so it reconstructs the retained force without amplification.
             lam_n_spring = ke * wp.max(start_compression - normal_bias, 0.0)
             if lam_n_kept > lam_n_spring:
