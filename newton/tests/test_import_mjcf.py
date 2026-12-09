@@ -580,6 +580,11 @@ class TestImportMjcfBasic(unittest.TestCase):
             builder.end_world()
             np.testing.assert_allclose(builder.world_gravity[0], [0, 0, -3], atol=1e-6)
 
+        with self.subTest("parse_mujoco_options"):
+            builder = newton.ModelBuilder()
+            builder.add_mjcf('<mujoco><option gravity="0 0 -3"/><worldbody/></mujoco>', parse_mujoco_options=False)
+            np.testing.assert_allclose(builder.gravity, [0, 0, -9.81], atol=1e-6)
+
     @requires(*MUJOCO_MODULES)
     def test_option_flag_bits_match_native_mujoco(self):
         """Match each supported flag to native MuJoCo while retaining Newton defaults."""
