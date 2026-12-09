@@ -201,10 +201,6 @@ can inherit ``model.vbd`` settings.
      - Excessive damping can slow settling after a disturbance. Rebuild the
        solver after changes.
 
-The deprecated alias ``particle_collision_detection_interval`` (now the
-self-contact slot of the collision schedule) remains for one release cycle. New
-code should not use it.
-
 .. _vbd-rigid-compliance:
 
 Rigid constraints use compliant ALM. The ``rigid_avbd_alpha``,

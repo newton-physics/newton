@@ -1,1 +1,0 @@
-Fix the `SolverVBD` deprecation warning for `particle_collision_detection_interval`: it pointed one frame above the caller, so Python's default warning filters hid it when a script created the solver at top level, and other calls reported the wrong line. It is now reported at the calling line.

@@ -1,0 +1,1 @@
+Remove the `particle_collision_detection_interval` argument of `SolverVBD`, deprecated in Newton 1.6, and the solver attribute of the same name. Set the `SOFT_SELF_CONTACT` slot of `collision_frequency_type` instead: `PRE_INIT` for a negative interval, `PRE_POST_INIT` for 0, and `ITERATIONS` with the same slot of `collision_frequency` set to `n` for an interval `n >= 1`.

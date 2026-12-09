@@ -739,13 +739,13 @@ def _build_cloth_model(device):
     return builder.finalize(device=device)
 
 
-def test_vbd_pipeline_parity_and_deprecations(test, device):
-    """Verify SolverVBD's pipeline path matches the legacy path and old params warn.
+def test_vbd_pipeline_parity_and_self_contact_margin(test, device):
+    """Verify SolverVBD's pipeline path matches the legacy path and margin-only calls resolve.
 
     Steps one cloth twice — once with the legacy externally-driven setup and
     once with a solver-owned pipeline under AUTO scheduling — and compares
-    particle positions; also asserts the deprecation and conflict paths of the
-    legacy self-contact parameters.
+    particle positions; also asserts how a lone and a negative self-contact
+    margin resolve.
     """
     kwargs = {
         "iterations": 2,
@@ -786,17 +786,6 @@ def test_vbd_pipeline_parity_and_deprecations(test, device):
     test.assertEqual(margin_only.particle_self_contact_gap, 0.0)
     with test.assertRaises(ValueError):
         SolverVBD(_build_cloth_model(device), iterations=1, particle_self_contact_margin=-0.1)
-    # Deprecated interval warns; combining it with an explicit slot raises.
-    with test.assertWarns(DeprecationWarning) as caught:
-        SolverVBD(_build_cloth_model(device), iterations=1, particle_collision_detection_interval=2)
-    test.assertEqual(caught.filename, __file__)
-    with test.assertRaises(ValueError):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_collision_detection_interval=2,
-            collision_frequency_type={Slot.SOFT_SELF_CONTACT: Frequency.ITERATIONS},
-        )
 
 
 devices = get_test_devices()
@@ -904,8 +893,8 @@ add_function_test(
 )
 add_function_test(
     TestSolverCollisionFrequency,
-    "test_vbd_pipeline_parity_and_deprecations",
-    test_vbd_pipeline_parity_and_deprecations,
+    "test_vbd_pipeline_parity_and_self_contact_margin",
+    test_vbd_pipeline_parity_and_self_contact_margin,
     devices=devices,
 )
 
