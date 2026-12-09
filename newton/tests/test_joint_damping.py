@@ -450,6 +450,92 @@ def test_xpbd_stiff_joint_damping_holds_force_balance(test: TestJointDamping, de
     np.testing.assert_allclose(state_0.joint_qd.numpy()[0], 1.0e-4, rtol=1.0e-2)
 
 
+def test_xpbd_extreme_joint_damping_stops_a_tiny_body(test: TestJointDamping, device):
+    """Damping 1e6 on a BALL joint of a body with inertia 1e-9 still stops it: the solve does not overflow."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-9), lock_inertia=True)
+    joint = builder.add_joint_ball(parent=-1, child=body, damping=1.0e6)
+    builder.add_articulation([joint])
+    builder.joint_qd[0:3] = [1.0, 0.0, 0.0]
+    model = builder.finalize(device=device)
+    solver = _xpbd(model)
+
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    state_0, _ = _step(model, solver, state_0, state_1, control, 1)
+    speed = float(np.linalg.norm(state_0.body_qd.numpy()[0, 3:6]))
+    test.assertTrue(np.isfinite(speed))
+    test.assertLess(speed, 1.0e-3)
+
+
+def test_xpbd_joint_f_and_damping_on_offset_slider(test: TestJointDamping, device):
+    """Push a D6 slider 1 m from its free parent's origin with joint_f against damping.
+
+    A linear DOF's force acts on the parent where it acts on the child, so the pair has no net torque and the slider
+    moves as in Featherstone. With damping too stiff for Featherstone, the slider still moves the way it is pushed.
+    """
+
+    def simulate(solver_fn, damping, steps=20):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+        inertia = wp.mat33(np.eye(3))
+        root = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+        child = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+        root_joint = builder.add_joint_free(child=root)
+        lin = [
+            newton.ModelBuilder.JointDofConfig(axis=axis, damping=d, armature=0.0, friction=0.0)
+            for axis, d in ((newton.Axis.X, damping), (newton.Axis.Y, 0.0))
+        ]
+        slider = builder.add_joint_d6(parent=root, child=child, linear_axes=lin)
+        builder.add_articulation([root_joint, slider])
+        builder.joint_q[7:9] = [0.0, 1.0]
+        model = builder.finalize(device=device)
+        solver = solver_fn(model)
+
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        joint_f = np.zeros(model.joint_dof_count, dtype=np.float32)
+        joint_f[6] = 1.0
+        control.joint_f.assign(joint_f)
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        state_0, _ = _step(model, solver, state_0, state_1, control, steps)
+        newton.eval_ik(model, state_0, state_0.joint_q, state_0.joint_qd)
+        return state_0.joint_qd.numpy()
+
+    for damping in (0.0, 10.0):
+        with test.subTest(damping=damping):
+            np.testing.assert_allclose(
+                simulate(_xpbd, damping), simulate(_featherstone, damping), rtol=0.05, atol=2.0e-3
+            )
+    slider_rate = simulate(_xpbd, 1.0e4)[6]
+    test.assertGreater(slider_rate, 0.0)
+    test.assertLess(slider_rate, 2.0e-4)
+
+
+def test_xpbd_disabled_joint_does_not_change_damping(test: TestJointDamping, device):
+    """A disabled joint applies no damping, so it must not weaken the damping of enabled joints on the same body."""
+
+    def simulate(with_disabled_joint):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+        inertia = wp.mat33(np.eye(3))
+        body = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+        joints = [builder.add_joint_revolute(parent=-1, child=body, axis=newton.Axis.Z, damping=1.0e3)]
+        if with_disabled_joint:
+            other = builder.add_link(mass=1.0, inertia=inertia, lock_inertia=True)
+            joints.append(builder.add_joint_revolute(parent=body, child=other, axis=newton.Axis.Z, enabled=False))
+        builder.add_articulation(joints)
+        builder.joint_qd[0] = 1.0
+        model = builder.finalize(device=device)
+        solver = _xpbd(model)
+        state_0, state_1 = model.state(), model.state()
+        control = model.control()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        state_0, _ = _step(model, solver, state_0, state_1, control, 1, dt=0.1)
+        return state_0.body_qd.numpy()[0, 5]
+
+    np.testing.assert_allclose(simulate(True), simulate(False), rtol=1.0e-4, atol=1.0e-7)
+
+
 def test_add_joint_ball_sets_passive_damping(test: TestJointDamping, device):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
     body = builder.add_link(
@@ -543,6 +629,24 @@ for device in devices:
         TestJointDamping,
         "test_xpbd_stiff_joint_damping_holds_force_balance",
         test_xpbd_stiff_joint_damping_holds_force_balance,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_extreme_joint_damping_stops_a_tiny_body",
+        test_xpbd_extreme_joint_damping_stops_a_tiny_body,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_joint_f_and_damping_on_offset_slider",
+        test_xpbd_joint_f_and_damping_on_offset_slider,
+        devices=[device],
+    )
+    add_function_test(
+        TestJointDamping,
+        "test_xpbd_disabled_joint_does_not_change_damping",
+        test_xpbd_disabled_joint_does_not_change_damping,
         devices=[device],
     )
     add_function_test(
