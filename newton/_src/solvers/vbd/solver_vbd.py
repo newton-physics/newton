@@ -739,7 +739,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 .. experimental::
                     The direct material solver option may change.
 
-                Inextensible tendons and oversized routes use sweeps. If direct projection cannot
+                Inextensible tendons and rigid-wrap routes with more than 32 segments between anchors use sweeps.
+                Elastic wraps use an extended direct workspace. If direct projection cannot
                 settle a valid tendon, it retries with the configured sweep budget and tolerances.
                 Call :meth:`check_tendon_material` on the output State after stepping or CUDA graph replay.
                 Requires at least one iteration and internal rigid-body integration. Not differentiable.

@@ -86,6 +86,7 @@ class State:
         """Signed wrap [rad] for active rollers, zero otherwise, shape (tendon_guide_count,)."""
         # Initialization/reset bookkeeping is copied by assign() along with physical history.
         self._tendon_wrap_material_prefix: wp.array[wp.float64] | None = None
+        self._tendon_wrap_layout = b""
         self._tendon_wrap_split_count: wp.array[wp.int32] | None = None
         self._tendon_initialized: wp.array[wp.bool] | None = None
         self._tendon_rebaseline: wp.array[wp.bool] | None = None
@@ -170,6 +171,8 @@ class State:
         from .model import Model  # noqa: PLC0415
 
         # Top-level array attributes.
+        if self._tendon_wrap_layout != other._tendon_wrap_layout:
+            raise ValueError("Cannot copy tendon state between different elastic wrap layouts")
         _copy_arrays(self, other)
 
         # Discover all AttributeNamespace containers on either state and

@@ -545,6 +545,7 @@ class Model:
         "tendon_guide_initial_wraps": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_wrap_split_count": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_wrap_split_ratio": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "_tendon_wrap_capacity": AttributeSpec(AttributeFrequency.TENDON),
         "_tendon_wrap_auto": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "_tendon_wrap_log_split_ratio": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_mu": AttributeSpec(AttributeFrequency.TENDON_GUIDE, notify_flags=ModelFlags.TENDON_PROPERTIES),
@@ -1432,6 +1433,8 @@ class Model:
         self._tendon_wrap_auto: wp.array[wp.bool] | None = None
         self._tendon_wrap_log_split_ratio: wp.array[wp.float64] | None = None
         self._tendon_wrap_boundary_count: int = 0
+        self._tendon_wrap_capacity: np.ndarray | None = None
+        self._tendon_wrap_layout = b""
         self.tendon_guide_initial_wraps: wp.array[wp.int32] | None = None
         """Initial extra roller turns (-1 for the signed short arc), shape [tendon_guide_count]."""
         self.tendon_guide_mu: wp.array[wp.float32] | None = None
@@ -2882,6 +2885,25 @@ class Model:
             )
         return self._deformable_visual_skin_batches
 
+    def _set_tendon_wrap_layout(self, compliance: np.ndarray) -> None:
+        resolved = (self._tendon_wrap_capacity > 0) & (compliance > 0.0)
+        count = int(self._tendon_wrap_capacity[resolved].sum())
+        if count >= 2**31:
+            raise ValueError("Too many tendon wrap boundaries for int32 indexing")
+        self._tendon_wrap_boundary_count = count
+        self._tendon_wrap_layout = np.packbits(resolved).tobytes() if count else b""
+
+    def _allocate_tendon_wrap_state(self, state: State) -> None:
+        state._tendon_wrap_layout = self._tendon_wrap_layout
+        state._tendon_wrap_split_count = None
+        state._tendon_wrap_material_prefix = None
+        if self._tendon_wrap_boundary_count:
+            if self._tendon_wrap_auto is not None:
+                state._tendon_wrap_split_count = wp.clone(self.tendon_guide_wrap_split_count)
+            state._tendon_wrap_material_prefix = wp.zeros(
+                self._tendon_wrap_boundary_count, dtype=wp.float64, device=self.device
+            )
+
     def state(self, requires_grad: bool | None = None) -> State:
         """
         Create and return a new :class:`State` object for this model.
@@ -2923,12 +2945,7 @@ class Model:
             s.tendon_segment_attachment_r_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_guide_active = wp.ones(self.tendon_guide_count, dtype=wp.bool, device=self.device)
             s.tendon_guide_wrap_angle = wp.zeros(self.tendon_guide_count, dtype=wp.float64, device=self.device)
-            if self._tendon_wrap_boundary_count:
-                if self._tendon_wrap_auto is not None:
-                    s._tendon_wrap_split_count = wp.clone(self.tendon_guide_wrap_split_count)
-                s._tendon_wrap_material_prefix = wp.zeros(
-                    self._tendon_wrap_boundary_count, dtype=wp.float64, device=self.device
-                )
+            self._allocate_tendon_wrap_state(s)
             s._tendon_initialized = wp.zeros(self.tendon_count, dtype=wp.bool, device=self.device)
             s._tendon_rebaseline = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
             s._tendon_material_failure = wp.full(self.tendon_count, wp.vec2i(0, -1), dtype=wp.vec2i, device=self.device)

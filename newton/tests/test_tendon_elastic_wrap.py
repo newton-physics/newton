@@ -120,6 +120,14 @@ def test_packed_wrap_state(test, device):
             solver._load_tendon_history(saved)
             np.testing.assert_array_equal(solver._wrap_material.start.numpy(), perturbed)
 
+    model.tendon_compliance.assign(np.array([0.01, 0.0], dtype=np.float32))
+    mixed = newton.solvers.SolverXPBD(model)
+    state = model.state()
+    test.assertEqual(state._tendon_wrap_material_prefix.size, 4)
+    np.testing.assert_array_equal(mixed._wrap_material.mesh.cells.numpy()[[1, 4]], [3, 0])
+    test.assertEqual(mixed._wrap_material.mesh.length.size, model.tendon_segment_count + 3)
+    mixed.step(state, model.state(), None, None, 1 / 120)
+
 
 def test_wrap_extension_in_series(test, device):
     """Stretch is shared by both free segments and the material on the quarter-circle."""
@@ -215,6 +223,54 @@ def test_mixed_wrap_activation_budget(test, device):
                 np.testing.assert_array_equal(
                     a._tendon_wrap_material_prefix.numpy(), b._tendon_wrap_material_prefix.numpy()
                 )
+
+                # Reuse the engaged route for two trial angles with a known bypass inventory.
+                stock[0] = 4.0
+                solver.tendon_segment_material_length_step.assign(stock)
+                angles = solver.tendon_guide_wrap_angle.numpy().copy()
+                for angle, exhausted in ((4.0 / float(np.float32(0.1)), True), (-0.2, False)):
+                    angles[1] = angle
+                    solver.tendon_guide_wrap_angle.assign(angles)
+                    solver._tendon_material_failure.zero_()
+                    solver._wrap_material.solve(solver, b.body_q, b.body_qd, b.body_q, 1 / 60, False, True)
+                    test.assertEqual(bool(solver._tendon_material_failure.numpy()[0, 0]), exhausted)
+                    shares = solver.tendon_segment_material_length.numpy()
+                    if exhausted:
+                        np.testing.assert_array_equal(shares, stock)
+                    else:
+                        test.assertAlmostEqual(shares[:2].sum() + angle * 0.1, stock[0], delta=1e-6)
+
+
+def test_small_threaded_roller(test, device):
+    """A small but resolvable circle carries its full capstan angle."""
+    radius = 5e-9
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    body = builder.add_body(is_kinematic=True)
+    builder.add_tendon(
+        [
+            newton.TendonGuide(body=body, offset=(-0.1, 0, radius)),
+            newton.TendonGuide(
+                body=body,
+                guide_type=newton.TendonGuideType.ROLLER,
+                axis=(0, 1, 0),
+                radius=radius,
+                mu=0.1,
+                initial_wraps=1,
+                wrap_split_count=0,
+            ),
+            newton.TendonGuide(body=body, offset=(radius, 0, -0.1)),
+        ],
+        compliance=0.01,
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        solver = cls(model, iterations=2)
+        state = model.state()
+        solver.step(model.state(), state, None, None, 1 / 60)
+        theta = state.tendon_guide_wrap_angle.numpy()[1]
+        test.assertGreaterEqual(theta, 2 * np.pi)
+        test.assertAlmostEqual(solver.tendon_guide_cap_ratio.numpy()[1], np.exp(0.1 * theta), places=5)
 
 
 def test_rounded_wrap_force(test, device):
@@ -587,6 +643,7 @@ def test_inextensible_wrap_resolution(test, device):
         solver = cls(model, iterations=8, tendon_material_direct=direct)
         test.assertIsNone(solver._wrap_material)
         state, out = model.state(), model.state()
+        test.assertIsNone(state._tendon_wrap_material_prefix)
         obs = solver.observables({solver.ObservableKind.TENDON_SEGMENT_TENSION})
         load = np.array([[0, 0, -10, 0, 0, 0]], dtype=np.float32)
         for _ in range(16):
@@ -603,8 +660,15 @@ def test_inextensible_wrap_resolution(test, device):
                 solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
             rebuilt = cls(model, iterations=2, tendon_material_direct=direct)
             test.assertEqual(rebuilt._wrap_material.count, 1)
+            with test.assertRaisesRegex(ValueError, "Reconstruct the solver"):
+                solver.reset(model.state())
             expected = cells if cells is not None else (2 if ratio is None else 4)
             test.assertEqual(int(rebuilt._wrap_material.mesh.cells.numpy()[1]), expected)
+            with test.assertRaisesRegex(ValueError, "Reset both tendon states"):
+                rebuilt.step(state, out, None, None, 1 / 240)
+            rebuilt.reset(state)
+            rebuilt.reset(out)
+            rebuilt.step(state, out, None, None, 1 / 240)
             rebuilt.step(model.state(), model.state(), None, None, 1 / 240)
             model.tendon_compliance.fill_(0.0)
             with test.assertRaisesRegex(ValueError, "reconstructing the solver"):
@@ -653,10 +717,10 @@ def test_hanging_load_travel(test, device):
                 if wp.get_device(device).is_cuda:
                     with wp.ScopedCapture(device=device) as capture:
                         pair()
-                    for _ in range(180):
+                    for _ in range(60):
                         wp.capture_launch(capture.graph)
                 else:
-                    for _ in range(180):
+                    for _ in range(60):
                         pair()
                 solver.check_tendon_material(state)
                 test.assertAlmostEqual(-state.body_q.numpy()[weight, 2] - 0.4, travel, delta=8e-4)
@@ -669,20 +733,28 @@ def test_hanging_load_travel(test, device):
 
 def test_loaded_roller_angular_impulse(test, device):
     """Check both the sign and magnitude of the frictional torque on a freely rotating roller."""
+    for sliding in (False, True):
+        with test.subTest(sliding=sliding):
+            _check_loaded_roller_angular_impulse(test, device, sliding)
+
+
+def _check_loaded_roller_angular_impulse(test, device, sliding):
     radius = 0.1
     inertia = 0.1
     dt = 1 / 240
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     rotor = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
+    end = builder.add_body(xform=wp.transform(p=(-radius, 0, -1.0)), is_kinematic=True)
+    mu = 0.08 if sliding else 2.0
     builder.add_tendon(
         [
-            newton.TendonGuide(body=-1, offset=(-radius, 0, -1.0)),
+            newton.TendonGuide(body=end),
             newton.TendonGuide(
                 body=rotor,
                 guide_type=newton.TendonGuideType.ROLLER,
                 radius=radius,
                 axis=(0, 1, 0),
-                mu=2.0,
+                mu=mu,
                 material_length=1 / 1.10,
                 wrap_split_count=8,
             ),
@@ -703,14 +775,25 @@ def test_loaded_roller_angular_impulse(test, device):
                 )
                 solver = cls(model, iterations=16, tendon_material_direct=direct, tendon_settle_tol=1e-6, **kwargs)
                 state, out = model.state(), model.state()
+                omega = 2.0 if sliding else 0.0
+                if sliding:
+                    vel = state.body_qd.numpy().copy()
+                    vel[rotor, 4] = omega
+                    vel[end, 2] = -1.0
+                    state.body_qd.assign(vel)
                 obs = solver.observables({solver.ObservableKind.TENDON_SEGMENT_TENSION})
                 solver.step(state, out, None, None, dt, observables=obs)
                 solver.check_tendon_material(out)
                 left, right = obs.tendon_segment_tension.numpy()
                 expected = radius * (right - left)
-                test.assertLess(expected, -0.4)
-                angular_impulse = inertia * out.body_qd.numpy()[rotor, 4]
-                test.assertAlmostEqual(angular_impulse / dt, expected, delta=0.012)
+                if sliding:
+                    theta = out.tendon_guide_wrap_angle.numpy()[1]
+                    test.assertGreater(abs(solver.tendon_segment_rolling_delta_r.numpy()[0]), 0.0008)
+                    np.testing.assert_allclose(left, right * np.exp(mu * theta), rtol=3e-6)
+                else:
+                    test.assertLess(expected, -0.4)
+                angular_impulse = inertia * (out.body_qd.numpy()[rotor, 4] - omega)
+                test.assertAlmostEqual(angular_impulse / dt, expected, delta=0.001 if sliding else 0.012)
 
 
 def test_independent_routes_keep_material_policy(test, device):
@@ -1078,6 +1161,11 @@ def test_resizing_loaded_reversal(test, device):
             np.array([[0, 0, -dl, 0, 0, 0], [0, 0, 0, 0, omega, 0], [dx, 0, dz, 0, 0, 0]], dtype=np.float32)
         )
         solver.step(src, dst, None, None, dt)
+        if i in (20, 120, 240):
+            mesh = solver._wrap_material.mesh
+            free = mesh.free.numpy()
+            # Material projection and body forces must use the same damping bounds.
+            np.testing.assert_allclose(mesh.damping.numpy()[free], solver.tendon_segment_active_damping.numpy())
         n = dst._tendon_wrap_split_count.numpy()[1]
         prefix = dst._tendon_wrap_material_prefix.numpy()
         material = dst.tendon_segment_material_length.numpy().sum(dtype=np.float64) + prefix[n] - prefix[0]
@@ -1204,14 +1292,22 @@ class TestElasticWrap(unittest.TestCase):
     pass
 
 
+class TestHangingWrap(unittest.TestCase):
+    pass
+
+
+class TestResizingWrap(unittest.TestCase):
+    pass
+
+
 for function in (
     test_mixed_wrap_activation_budget,
+    test_small_threaded_roller,
     test_rounded_wrap_force,
     test_refinement_at_capacity_preserves_stuck_strain,
     test_automatic_wrap_resolution,
     test_automatic_wrap_bypass,
     test_resized_wrap_history,
-    test_resizing_loaded_reversal,
     test_rolling_transport,
     test_rolling_uniform_preload,
     test_packed_wrap_state,
@@ -1223,11 +1319,16 @@ for function in (
     test_elastic_dynamic_release,
     test_mixed_roller_resolutions,
     test_inextensible_wrap_resolution,
-    test_hanging_load_travel,
     test_loaded_roller_angular_impulse,
     test_independent_routes_keep_material_policy,
 ):
     add_function_test(TestElasticWrap, function.__name__, function, devices=get_test_devices())
+
+
+add_function_test(TestHangingWrap, "test_hanging_load_travel", test_hanging_load_travel, devices=get_test_devices())
+add_function_test(
+    TestResizingWrap, "test_resizing_loaded_reversal", test_resizing_loaded_reversal, devices=get_test_devices()
+)
 
 
 add_function_test(

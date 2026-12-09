@@ -18110,9 +18110,8 @@ class ModelBuilder:
                     m._tendon_wrap_auto = wp.array(automatic, dtype=bool, device=m.device)
                     counts = np.where(automatic, MAX_AUTO_WRAP_PIECES, counts)
                 counts = np.asarray(counts, dtype=np.int64)
-                m._tendon_wrap_boundary_count = int(counts.sum() + np.count_nonzero(counts))
-                if m._tendon_wrap_boundary_count >= 2**31:
-                    raise ValueError("Too many tendon wrap boundaries for int32 indexing")
+                m._tendon_wrap_capacity = np.add.reduceat(counts + (counts > 0), self.tendon_start)
+                m._set_tendon_wrap_layout(np.asarray(self.tendon_compliance))
 
             # body colors
             if self.body_color_groups:

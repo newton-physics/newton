@@ -10,10 +10,9 @@ from ..sim.tendon import TendonGuideType
 from .tendon_kernels import (
     _MIN_POSITIVE_COMPLIANCE,
     TendonElasticity,
-    _activation_deficit,
     _material_sweep_guide_converged,
     _signed_parts,
-    _split_free_material,
+    _split_rigid_wrap,
     _sweep_tendon_material,
     reset_tendon_state_array,
     tendon_damping_bounds,
@@ -193,6 +192,8 @@ def _load_resized_wraps(
     t = wp.tid()
     ga = starts[t]
     gb = starts[t + 1]
+    if mesh.law.compliance[t] == 0.0:
+        return
     cursor = mesh.start[t]
     for g in range(ga, gb):
         old = initial[g]
@@ -392,6 +393,7 @@ def _elastic_wrap_material(
     current: wp.array[float],
     stretch: wp.array[float],
     damping: wp.array[float],
+    active_damping: wp.array[float],
     initial_strain: wp.array[float],
     others: wp.array[wp.vec2],
     free_active: wp.array[int],
@@ -459,6 +461,7 @@ def _elastic_wrap_material(
             c = mesh.free[s]
             mesh.active[c] = free_active[s]
             mesh.rest[c] = previous[s]
+            mesh.damping[c] = active_damping[s] if free_active[s] != 0 else 0.0
             mesh.length[c] = length[s]
             mesh.stretch[c] = length[s] - previous[s]
             if free_active[s] != 0:
@@ -528,7 +531,6 @@ def _elastic_wrap_material(
                 mesh.ratio[e] = ratio[g]
             if kind[g] != int(TendonGuideType.ROLLER):
                 continue
-            arc = wp.max(angle[g], wp.float64(0.0)) * wp.float64(radius[g])
             if n == 0:
                 if lane != 0:
                     continue
@@ -538,15 +540,17 @@ def _elastic_wrap_material(
                     mesh.rest[l] += roll_r[sl]
                     mesh.rest[r] += roll_l[sr]
                 else:
-                    budget = previous[sl] - float(arc)
-                    ml, mr = _split_free_material(budget, length[sl], length[sr], 1.0e-6)
-                    if _activation_deficit(previous[sl], float(arc), ml, mr, 1.0e-6) > 0.0:
+                    ml, mr, deficit = _split_rigid_wrap(
+                        previous[sl], angle[g], radius[g], length[sl], length[sr], 1.0e-6
+                    )
+                    if deficit > 0.0:
                         invalid_split = sl
                     mesh.stretch[l] -= ml - previous[sl]
                     mesh.stretch[r] -= mr - previous[sr]
                     mesh.rest[l] += ml - previous[sl]
                     mesh.rest[r] += mr - previous[sr]
                 continue
+            arc = wp.max(angle[g], wp.float64(0.0)) * wp.float64(radius[g])
             first_cell = e - t
             dl = wp.float64(1.0 / (1.0 + mesh.previous_strain[l]))
             dr = wp.float64(1.0 / (1.0 + mesh.previous_strain[r]))
@@ -629,9 +633,9 @@ def _elastic_wrap_material(
         rates = wp.vec2()
         for c in range(first + lane, end, stride):
             mesh.compliance[c] = wp.max(mesh.rest[c], 1.0e-6) * mesh.law.compliance[t]
-            visc = eta / wp.max(mesh.rest[c], 1.0e-6) if mesh.active[c] != 0 else 0.0
-            mesh.damping[c] = visc
-            mesh.damping_force[c] = visc * mesh.rate[c]
+            if not mesh.body_segment[c]:
+                mesh.damping[c] = eta / wp.max(mesh.rest[c], 1.0e-6) if mesh.active[c] != 0 else 0.0
+            mesh.damping_force[c] = mesh.damping[c] * mesh.rate[c]
         for c in range(first, end):
             rates += _signed_parts(mesh.rate[c])
             if c + 1 == end or mesh.kinds[c + t + 1] == int(TendonGuideType.ANCHOR):
@@ -840,12 +844,17 @@ class WrapMaterial:
         initial = model.tendon_guide_wrap_split_count.numpy().astype(np.int64)
         self.auto = model._tendon_wrap_auto
         cells = np.where(self.auto.numpy(), MAX_AUTO_WRAP_PIECES, initial) if self.auto is not None else initial
+        guide_tendon = solver.tendon_guide_tendon.numpy()
+        cells = np.where(resolved[guide_tendon], cells, 0)
+        self.initial_count = model.tendon_guide_wrap_split_count
+        if np.any((initial > 0) & ~resolved[guide_tendon]):
+            initial = np.where(resolved[guide_tendon], initial, 0)
+            self.initial_count = wp.array(initial, dtype=int, device=model.device)
         guides = np.arange(len(cells))
         size = np.where(cells > 0, cells + 1, 0)
         first = np.cumsum(size) - size
         owner = np.repeat(guides, size)
         local = np.arange(len(owner)) - first[owner]
-        guide_tendon = solver.tendon_guide_tendon.numpy()
         tendon = guide_tendon[owner]
         angle = solver.tendon_guide_wrap_angle.numpy()
         radius = model.tendon_guide_radius.numpy()
@@ -911,11 +920,7 @@ class WrapMaterial:
         mesh.kinds = array(expanded, int)
         mesh.start = array(starts, int)
         mesh.end = array(starts[1:], int)
-        mesh.cells = (
-            wp.clone(model.tendon_guide_wrap_split_count)
-            if self.auto is not None
-            else model.tendon_guide_wrap_split_count
-        )
+        mesh.cells = wp.clone(self.initial_count) if self.auto is not None else self.initial_count
         mesh.unstrained = wp.empty(len(cells), dtype=bool, device=model.device)
         mesh.boundary = self.first
         mesh.previous = self.start
@@ -945,7 +950,9 @@ class WrapMaterial:
         min_size = 7 if self.direct_parallel else 5
         smallest = sizes
         if self.auto is not None:
-            smallest = sizes - np.add.reduceat(np.where(self.auto.numpy(), cells - 1, 0), physical_starts[:-1])
+            smallest = sizes - np.add.reduceat(
+                np.where(self.auto.numpy() & (cells > 0), cells - 1, 0), physical_starts[:-1]
+            )
         parallel_ids = np.flatnonzero(resolved & (sizes >= min_size) & (smallest <= max_size))
         self.parallel_count = len(parallel_ids) if model.device.is_cuda else 0
         if not self.direct_parallel and self.parallel_count > _MAX_COOPERATIVE_SWEEP_TENDONS:
@@ -1000,7 +1007,7 @@ class WrapMaterial:
                     m.tendon_start,
                     m.tendon_guide_type,
                     self.auto,
-                    m.tendon_guide_wrap_split_count,
+                    self.initial_count,
                     state._tendon_wrap_split_count,
                     state._tendon_initialized,
                     self.baseline,
@@ -1044,6 +1051,7 @@ class WrapMaterial:
             s.tendon_segment_material_length,
             s.tendon_segment_stretch,
             s.tendon_segment_damping_tension,
+            s.tendon_segment_active_damping,
             s._tendon_extension_start,
             s._tendon_other_rates,
             s.tendon_segment_active,
@@ -1145,12 +1153,12 @@ class WrapMaterial:
         if self.auto is not None:
             for dest in (state._tendon_wrap_split_count, self.mesh.cells):
                 if world_mask is None:
-                    wp.copy(dest, model.tendon_guide_wrap_split_count)
+                    wp.copy(dest, self.initial_count)
                 else:
                     wp.launch(
                         reset_tendon_state_array,
                         dim=model.tendon_guide_count,
-                        inputs=[guide_world, world_mask, world_count, model.tendon_guide_wrap_split_count],
+                        inputs=[guide_world, world_mask, world_count, self.initial_count],
                         outputs=[dest],
                         device=model.device,
                     )

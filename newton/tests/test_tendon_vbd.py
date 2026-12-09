@@ -559,6 +559,7 @@ def test_vbd_rolling_chain_tension_matches_accepted_pose(test, device):
         solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
 
         lengths = solver.tendon_segment_length.numpy()
+        np.testing.assert_allclose(solver.tendon_segment_attachment_r.numpy()[-1], state_1.body_q.numpy()[slider, :3])
         # A one-ulp difference in the CUDA and NumPy norms can exceed the tension tolerance.
         # Check the accepted geometry independently, then use the solver's length for force.
         np.testing.assert_allclose(

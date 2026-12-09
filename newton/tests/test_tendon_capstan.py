@@ -2344,7 +2344,7 @@ def test_fixed_roller_wind_unwind(test, device):
                     if previous_angle is not None and abs(degrees - previous_angle) < 0.3:
                         # Moving 0.2 degrees feeds only 0.35 mm of material at this radius.
                         np.testing.assert_allclose(tension, previous_tension, atol=0.04, rtol=0.0)
-                    previous_tension, previous_angle = tension, degrees
+                    previous_tension, previous_angle = tension.copy(), degrees
                     if frame == len(outward) - 1:
                         saved.assign(state)
                 solver.reset(state)

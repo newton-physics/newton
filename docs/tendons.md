@@ -459,7 +459,7 @@ After editing `Model.tendon_compliance`, `Model.tendon_damping`, or guide fricti
 `solver.notify_model_changed(ModelFlags.TENDON_PROPERTIES)`. These edits preserve
 existing material history. If a roller has elastic arc pieces, switching its tendon between zero and
 positive compliance changes how material is represented. Reconstruct the solver and start from a
-fresh or reset state when making that switch. Changing `Model.tendon_segment_material_length` updates
+fresh state or reset all worlds when making that switch. Changing `Model.tendon_segment_material_length` updates
 the authored reset baseline: notify the solver, then reset a trajectory to apply
 the new lengths. Initialized states keep their existing material distribution
 until reset. This is not a tendon actuation interface. Negative

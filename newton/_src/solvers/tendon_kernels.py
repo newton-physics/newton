@@ -323,7 +323,7 @@ def tangent_point_circle(
     d_proj = d - wp.dot(d, plane_normal) * plane_normal
     dist_in_plane = wp.length(d_proj)
     if dist_in_plane <= radius:
-        if dist_in_plane < 1.0e-8:
+        if dist_in_plane <= 1.0e-8 * radius:
             basis = wp.vec3(1.0, 0.0, 0.0)
             if wp.abs(plane_normal[0]) > 0.9:
                 basis = wp.vec3(0.0, 1.0, 0.0)
@@ -550,7 +550,12 @@ def signed_arc_length(
     r_new = new_pt - center
     r_old = r_old - wp.dot(r_old, plane_normal) * plane_normal
     r_new = r_new - wp.dot(r_new, plane_normal) * plane_normal
-    if wp.length_sq(r_old) < 1.0e-16 or wp.length_sq(r_new) < 1.0e-16 or radius <= 0.0:
+    min_radius = 1.0e-8 * radius
+    if (
+        wp.length_sq(r_old) <= min_radius * min_radius
+        or wp.length_sq(r_new) <= min_radius * min_radius
+        or radius <= 0.0
+    ):
         return 0.0
 
     # The radial lengths cancel in atan2. Using the chord in the cross
@@ -578,7 +583,7 @@ def oriented_wrap_arc_length(
     r_right = r_right - wp.dot(r_right, plane_normal) * plane_normal
     len_left = wp.length(r_left)
     len_right = wp.length(r_right)
-    if radius <= 0.0 or len_left <= 1.0e-8 or len_right <= 1.0e-8:
+    if radius <= 0.0 or wp.min(len_left, len_right) <= 1.0e-8 * radius:
         return 0.0
 
     u_left = r_left / len_left
@@ -1625,7 +1630,7 @@ def update_tendon_cone_rows(
         r_right = r_right - wp.dot(r_right, normal) * normal
         len_r_left = wp.length(r_left)
         len_r_right = wp.length(r_right)
-        if len_r_left > 1.0e-8 and len_r_right > 1.0e-8:
+        if wp.min(len_r_left, len_r_right) > 1.0e-8 * tendon_guide_radius[guide_idx]:
             u_left = r_left / len_r_left
             u_right = r_right / len_r_right
             signed_wrap_angle = wp.atan2(wp.dot(wp.cross(u_left, u_right), normal), wp.dot(u_left, u_right))
@@ -1718,10 +1723,11 @@ def _split_free_material(budget: float, length_l: float, length_r: float, min_re
 
 
 @wp.func
-def _activation_deficit(bypass: float, arc: float, left: float, right: float, min_rest: float):
-    added = left + right - (bypass - arc)
-    roundoff = 1.0e-6 * wp.max(wp.max(wp.abs(bypass), wp.abs(arc)), min_rest)
-    return added if added > roundoff else 0.0
+def _split_rigid_wrap(bypass: float, angle: wp.float64, radius: float, length_l: float, length_r: float, floor: float):
+    budget = wp.float64(bypass) - angle * wp.float64(radius)
+    left, right = _split_free_material(float(budget), length_l, length_r, floor)
+    deficit = wp.max(wp.float64(2.0) * wp.float64(floor) - budget, wp.float64(0.0))
+    return left, right, float(deficit)
 
 
 @wp.kernel
@@ -1867,11 +1873,16 @@ def _initialize_tendon_material(
 
         seg_left = seg_offset + i - 1
         seg_right = seg_left + 1
-        arc_rest = float(tendon_guide_wrap_angle[guide_idx]) * tendon_guide_radius[guide_idx]
-        raw_free_rest = seg_rest_length_step[seg_left] - arc_rest
-        rest_l, rest_r = _split_free_material(raw_free_rest, seg_length[seg_left], seg_length[seg_right], min_rest)
+        rest_l, rest_r, deficit = _split_rigid_wrap(
+            seg_rest_length_step[seg_left],
+            tendon_guide_wrap_angle[guide_idx],
+            tendon_guide_radius[guide_idx],
+            seg_length[seg_left],
+            seg_length[seg_right],
+            min_rest,
+        )
         if report_material_exhaustion != 0:
-            material_added += _activation_deficit(seg_rest_length_step[seg_left], arc_rest, rest_l, rest_r, min_rest)
+            material_added += deficit
         seg_rest_length[seg_left] = rest_l
         seg_rest_length[seg_right] = rest_r
 

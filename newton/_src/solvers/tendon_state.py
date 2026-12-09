@@ -114,7 +114,7 @@ def _tangent_point_circle_np(
     d_proj = d - np.dot(d, normal) * normal
     dist = float(np.linalg.norm(d_proj))
     if dist <= radius:
-        if dist < 1.0e-8:
+        if dist <= 1.0e-8 * radius:
             fallback = np.array([1.0, 0.0, 0.0], dtype=np.float64)
             if abs(normal[0]) > 0.9:
                 fallback = np.array([0.0, 1.0, 0.0], dtype=np.float64)
@@ -311,13 +311,17 @@ class TendonStateMixin:
         )
 
     def _validate_tendon_material_states(self, state_in: State, state_out: State) -> None:
+        if self.model._tendon_wrap_layout != self._wrap_layout:
+            raise ValueError("Reconstruct the solver after changing the elastic wrap layout")
+        if state_in._tendon_wrap_layout != self._wrap_layout or state_out._tendon_wrap_layout != self._wrap_layout:
+            raise ValueError("Reset both tendon states after changing the elastic wrap layout")
         if self.tendon_material_direct != self._tendon_material_direct_enabled:
             raise ValueError("Reconstruct the solver to change tendon_material_direct")
         if self.tendon_material_direct and (state_in.requires_grad or state_out.requires_grad):
             raise NotImplementedError("The direct tendon material solve is not differentiable")
 
     def check_tendon_material(self, state: State) -> None:
-        """Raise if material transfer failed at an accepted pose in this trajectory.
+        """Raise for a latched material-transfer failure at an accepted pose.
 
         .. experimental::
             This trajectory check is part of the experimental tendon API.
@@ -327,6 +331,7 @@ class TendonStateMixin:
         failure remains in the State through subsequent steps and State.assign().
         Discard the affected trajectory; correct its input and reset its tendon
         history before trying again. A successful sweep fallback does not latch a failure.
+        Ordinary sweeps on rigid wraps log material exhaustion without latching it.
 
         Args:
             state: Trajectory to inspect, belonging to this solver's model.
@@ -515,6 +520,7 @@ class TendonStateMixin:
         self._wrap_material = None
         self._wrap_configured = None
         self._wrap_resolved = None
+        self._wrap_layout = b""
         self._tendon_segment_world = None
         self._tendon_guide_world = None
         self._tendon_world = None
@@ -1157,10 +1163,13 @@ class TendonStateMixin:
         self._tendon_world = wp.array(tendon_world, dtype=wp.int32, device=model.device)
         self._tendon_pose_rebaseline_mask = wp.zeros(model.world_count + 1, dtype=wp.bool, device=model.device)
 
-        if model._tendon_wrap_boundary_count:
-            counts = self._tendon_fixed_model_values["tendon_guide_wrap_split_count"]
+        counts = self._tendon_fixed_model_values["tendon_guide_wrap_split_count"]
+        if np.any(counts > 0):
+            compliance = model.tendon_compliance.numpy()
+            model._set_tendon_wrap_layout(compliance)
+            self._wrap_layout = model._tendon_wrap_layout
             self._wrap_configured = np.logical_or.reduceat(counts > 0, tendon_start[:-1])
-            self._wrap_resolved = self._wrap_configured & (model.tendon_compliance.numpy() > 0.0)
+            self._wrap_resolved = self._wrap_configured & (compliance > 0.0)
             if np.any(self._wrap_resolved):
                 self._wrap_material = WrapMaterial(self, guide_world, self._wrap_resolved)
                 self._tendon_elasticity.solved_length = self.tendon_segment_length
@@ -1175,6 +1184,12 @@ class TendonStateMixin:
         if self.tendon_segment_material_length is None:
             return
 
+        if self.model._tendon_wrap_layout != self._wrap_layout:
+            raise ValueError("Reconstruct the solver after changing the elastic wrap layout")
+        if state._tendon_wrap_layout != self._wrap_layout:
+            if world_mask is not None:
+                raise ValueError("Reset all worlds after changing the elastic wrap layout")
+            self.model._allocate_tendon_wrap_state(state)
         if self._wrap_material is not None:
             self._wrap_material.reset(state, world_mask, self.model.world_count, self.model, self._tendon_guide_world)
         groups = (
