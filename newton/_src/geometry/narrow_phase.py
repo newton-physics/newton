@@ -157,12 +157,17 @@ def _append_pair_compacted(
 
 
 @wp.func
-def _mesh_sdf_matches_sweep_geometry(index: int, properties: int, scale: wp.vec3) -> bool:
-    """Check whether mesh distances can be culled using geometric clearance."""
+def _mesh_can_use_geometric_culling(
+    shape: int, scale: wp.vec3, shape_sdf_index: wp.array[wp.int32], shape_mesh_properties: wp.array[wp.int32]
+) -> bool:
+    """Check for a closed, unit-scale mesh that uses BVH distances."""
+    # The default property buffer can be shorter than the shape table.
     return (
-        wp.min(scale) == 1.0
+        shape < shape_mesh_properties.shape[0]
+        and shape_sdf_index[shape] < 0
+        and (shape_mesh_properties[shape] & MeshProperties.WATERTIGHT) != 0
+        and wp.min(scale) == 1.0
         and wp.max(scale) == 1.0
-        and (index < 0 or (properties & MeshProperties.SDF_FROM_MESH) != 0)
     )
 
 
@@ -773,14 +778,8 @@ def create_narrow_phase_primitive_kernel(
                     if (
                         is_mesh_a
                         and is_mesh_b
-                        and shape_sdf_index[shape_a] < 0
-                        and shape_sdf_index[shape_b] < 0
-                        and (shape_mesh_properties[shape_a] & MeshProperties.WATERTIGHT) != 0
-                        and (shape_mesh_properties[shape_b] & MeshProperties.WATERTIGHT) != 0
-                        and wp.min(scale_a) == 1.0
-                        and wp.max(scale_a) == 1.0
-                        and wp.min(scale_b) == 1.0
-                        and wp.max(scale_b) == 1.0
+                        and _mesh_can_use_geometric_culling(shape_a, scale_a, shape_sdf_index, shape_mesh_properties)
+                        and _mesh_can_use_geometric_culling(shape_b, scale_b, shape_sdf_index, shape_mesh_properties)
                         and not _mesh_bounds_overlap(
                             shape_transform[shape_a],
                             shape_transform[shape_b],
@@ -798,14 +797,8 @@ def create_narrow_phase_primitive_kernel(
                         and is_mesh_b
                         and max_speculative_extension > 0.0
                         and collision_update_dt > 0.0
-                        and (shape_mesh_properties[shape_a] & MeshProperties.WATERTIGHT) != 0
-                        and (shape_mesh_properties[shape_b] & MeshProperties.WATERTIGHT) != 0
-                        and _mesh_sdf_matches_sweep_geometry(
-                            shape_sdf_index[shape_a], shape_mesh_properties[shape_a], scale_a
-                        )
-                        and _mesh_sdf_matches_sweep_geometry(
-                            shape_sdf_index[shape_b], shape_mesh_properties[shape_b], scale_b
-                        )
+                        and _mesh_can_use_geometric_culling(shape_a, scale_a, shape_sdf_index, shape_mesh_properties)
+                        and _mesh_can_use_geometric_culling(shape_b, scale_b, shape_sdf_index, shape_mesh_properties)
                         and wp.length_sq(shape_angular_velocity[shape_a]) == 0.0
                         and wp.length_sq(shape_angular_velocity[shape_b]) == 0.0
                     ):

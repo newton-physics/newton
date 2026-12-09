@@ -1377,7 +1377,7 @@ def test_speculative_mesh_sweep_preserves_scaled_bvh_contacts(test, device):
 
 
 def test_speculative_mesh_sweep_keeps_opening_clear(test, device, *, field="bvh"):
-    """Reject flybys through mesh openings while honoring independently supplied fields."""
+    """Reject BVH flybys through mesh openings and preserve texture-SDF contacts."""
     box = newton.Mesh.create_box(0.025, duplicate_vertices=False)
     post = newton.Mesh.create_box(0.025, 0.06, 0.15, duplicate_vertices=False)
     offset = np.array([0.0, 0.11, 0.0], dtype=np.float32)
@@ -1407,7 +1407,7 @@ def test_speculative_mesh_sweep_keeps_opening_clear(test, device, *, field="bvh"
         state.body_q.fill_(wp.transform(wp.vec3(-0.2, y, 0.0)))
         pipeline.collide(state, contacts, dt=0.03)
         count = int(contacts.rigid_contact_count.numpy()[0])
-        test.assertEqual(count > 0, y != 0.0 or field == "custom", f"Initial y position {y} m")
+        test.assertEqual(count > 0, y != 0.0 or field != "bvh", f"Initial y position {y} m")
 
 
 def test_speculative_axial_shapes_reach_triangle_mesh(test, device):
@@ -2005,7 +2005,7 @@ add_function_test(
 )
 add_function_test(
     TestSpeculativeMeshContacts,
-    "test_speculative_mesh_sweep_keeps_baked_opening_clear",
+    "test_speculative_mesh_sweep_preserves_baked_sdf",
     test_speculative_mesh_sweep_keeps_opening_clear,
     devices=get_cuda_test_devices(),
     field="baked",
