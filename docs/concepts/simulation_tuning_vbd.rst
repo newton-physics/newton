@@ -113,6 +113,14 @@ can inherit ``model.vbd`` settings.
        go, and the radius cap of 0.5 x this x query radius.
      - Rarely; DAT damping with a query radius you cannot raise.
      - Values near 1 leave no safety for detection error.
+   * - ``particle_adaptive_initialization`` (False)
+     - Starting point of each step's particle iteration: the inertial target,
+       or, when enabled, a guess that keeps only the part of gravity and
+       external acceleration the particle carried in the previous step.
+     - Cloth resting or sliding on supports with friction jitters or creeps
+       too slowly at low iterations; see :ref:`vbd-jitter-pipeline`.
+     - Keeps one velocity per particle across steps. The first step, and the
+       first step after ``reset()``, start at the inertial target.
    * - ``particle_enable_self_contact`` (False)
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
@@ -891,7 +899,14 @@ Work through these steps in order and stop at the first one that fixes it.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.
-4. Increasing the iterations or the collision detection frequency also helps,
+4. If resting or slowly sliding layers jitter and the jitter goes away without
+   friction, the friction is stiffer than the iterations can resolve. Enable
+   ``particle_adaptive_initialization``, so that resting particles do not start
+   every step sunk into their support by gravity; the tangential part of that
+   sag is what the friction resists. Raising ``friction_epsilon`` also calms the
+   jitter, but it changes the model: static friction then holds less, which
+   changes grasps and folds.
+5. Increasing the iterations or the collision detection frequency also helps,
    but both increase the computational cost. Only use them as the last resort.
    Iterations: ``iterations``. Detection frequency: set the self-contact slot
    to the ``ITERATIONS`` schedule and give it a frequency,

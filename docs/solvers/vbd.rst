@@ -389,6 +389,29 @@ of one colour can be in contact; they then update in Jacobi fashion. The
 update is Gauss-Seidel across colours and Jacobi inside a colour. Rigid blocks
 are solved before particle blocks in every iteration.
 
+The particle iteration starts at the inertial target
+:math:`\mathbf{y} = \mathbf{x} + h\,\mathbf{v} + h^2\,\mathbf{a}`, where
+:math:`\mathbf{a}` is gravity plus the external force over the mass. With a
+finite iteration count the result depends on this starting point. A particle
+that rests on a support starts :math:`h^2 |\mathbf{a}|` inside it, and the
+iterations must lift it back; where the support is inclined, as on a fold or a
+slope, this lift has a tangential part that friction resists. With stiff
+friction the iterations then end with slips in arbitrary directions, which show
+as jitter and as wrong creep speeds.
+``particle_adaptive_initialization=True`` uses the adaptive initialization of
+the VBD paper instead: the iteration starts at
+:math:`\mathbf{x} + h\,\mathbf{v} + h^2 s\,\mathbf{a}`, where :math:`s` is the
+part of :math:`\mathbf{a}` that the particle carried in the previous step,
+:math:`r = (\mathbf{v} - \mathbf{v}_{\text{prev}}) \cdot \mathbf{a} /
+(h\,|\mathbf{a}|^2)`. A falling particle has :math:`r = 1` and starts at
+:math:`\mathbf{y}` as before; a resting particle has :math:`r = 0`. Because the
+previous step was not converged either, :math:`r` of a resting particle carries
+solver noise, and with stiff friction a sag of a few percent of
+:math:`h^2 |\mathbf{a}|` already exceeds the friction smoothing length
+``friction_epsilon`` x :math:`h`. The solver therefore treats :math:`r` below
+5 % as noise: :math:`s = \operatorname{clamp}((r - 0.05) / 0.95,\ 0,\ 1)`. The
+objective, and with it the minimizer, is unchanged.
+
 The real call tree, with the control flow written out:
 
 .. code-block:: text
