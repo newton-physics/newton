@@ -303,11 +303,6 @@ def debug_print_data(data: DataKamino, info=True):
     logger.debug("data.joints.inv_m_j: %s", data.joints.inv_m_j)
     logger.debug("data.joints.q_j_ref: %s", data.joints.q_j_ref)
     logger.debug("data.joints.dq_j_ref: %s", data.joints.dq_j_ref)
-    logger.debug("data.joints.j_w_j: %s", data.joints.j_w_j)
-    logger.debug("data.joints.j_w_a_j: %s", data.joints.j_w_a_j)
-    logger.debug("data.joints.j_w_c_j: %s", data.joints.j_w_c_j)
-    logger.debug("data.joints.j_w_f_j: %s", data.joints.j_w_f_j)
-    logger.debug("data.joints.j_w_l_j: %s", data.joints.j_w_l_j)
     # Print the geometry state data
     logger.debug("data.geoms.pose: %s", data.geoms.pose)
 
