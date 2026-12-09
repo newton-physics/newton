@@ -273,12 +273,17 @@ def _get_shape_collision_materials(model: newton.Model, shape_ids: list[int]):
         frictionless = model.shape_material_friction_mode.numpy()[shape_ids] == int(newton.ShapeFrictionMode.NONE)
         friction = np.where(frictionless, 0.0, friction)
 
-    # Adhesion and projection threshold are optional ``mpm:*`` shape attributes
+    # MPM shape attributes override the corresponding rigid contact properties when provided.
     mpm_attributes = getattr(model, "mpm", None)
     shape_margin = getattr(mpm_attributes, "collider_margin", None)
     if shape_margin is not None:
         mpm_margin = shape_margin.numpy()[shape_ids]
         thicknesses = np.where(mpm_margin >= 0.0, mpm_margin, thicknesses)
+
+    shape_friction = getattr(mpm_attributes, "collider_friction", None)
+    if shape_friction is not None:
+        mpm_friction = shape_friction.numpy()[shape_ids]
+        friction = np.where(mpm_friction >= 0.0, mpm_friction, friction)
 
     shape_adhesion = getattr(mpm_attributes, "collider_adhesion", None)
     if shape_adhesion is None:

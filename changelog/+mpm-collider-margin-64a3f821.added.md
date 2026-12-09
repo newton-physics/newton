@@ -1,1 +1,1 @@
-Add per-shape MPM collider margins independent of rigid contact margins.
+Add per-shape MPM collider margins and friction independent of rigid contact materials.
