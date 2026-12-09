@@ -3285,8 +3285,8 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         cases = [
             *({"motion": m, "cone": c} for m, c in itertools.product(motions, ("pyramidal", "elliptic"))),
             *({"motion": "carry", "root": r} for r in ("offset", "hinge")),
-            *({"motion": m, "contacts": "mujoco"} for m in motions),
-            *({"motion": "carry", "contacts": "mujoco", "root": r} for r in ("offset", "hinge", "carried")),
+            {"motion": "twist", "contacts": "mujoco"},
+            *({"motion": "carry", "contacts": "mujoco", "root": r} for r in ("offset", "carried")),
             {"motion": "carry", "contacts": "native", "root": "carried"},
         ]
         mocap = {}

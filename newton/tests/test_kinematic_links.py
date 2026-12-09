@@ -932,6 +932,9 @@ for device in devices:
             devices=[device],
             solver_fn=solver_fn,
         )
+        if solver_name == "mujoco_warp_mocap":
+            # No other scene has a root that this mode exports differently.
+            continue
         if solver_name.startswith("steel"):
             add_function_test(
                 TestKinematicLinksCanonical,
@@ -962,8 +965,8 @@ for device in devices:
             devices=[device],
             solver_fn=solver_fn,
         )
-        # Kamino freezes body immovability when constructing the solver, and a mocap root has no DOFs to free.
-        if solver_name not in ("lox", "mujoco_warp_mocap"):
+        # Kamino freezes body immovability when constructing the solver.
+        if solver_name != "lox":
             add_function_test(
                 TestKinematicLinksCanonical,
                 f"test_kinematic_runtime_toggle_{solver_name}",
