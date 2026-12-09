@@ -545,6 +545,8 @@ class Model:
         "tendon_guide_initial_wraps": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_wrap_split_count": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_wrap_split_ratio": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "_tendon_wrap_auto": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "_tendon_wrap_log_split_ratio": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_mu": AttributeSpec(AttributeFrequency.TENDON_GUIDE, notify_flags=ModelFlags.TENDON_PROPERTIES),
         "tendon_guide_flags": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_offset": AttributeSpec(AttributeFrequency.TENDON_GUIDE),

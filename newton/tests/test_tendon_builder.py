@@ -200,6 +200,8 @@ class TestTendonBuilder(unittest.TestCase):
         for name, freq in (
             ("tendon_start", frequency.TENDON),
             ("tendon_guide_offset", frequency.TENDON_GUIDE),
+            ("_tendon_wrap_auto", frequency.TENDON_GUIDE),
+            ("_tendon_wrap_log_split_ratio", frequency.TENDON_GUIDE),
             ("tendon_compliance", frequency.TENDON),
         ):
             self.assertEqual(model.get_attribute_frequency(name), freq)
