@@ -6,7 +6,8 @@ import unittest
 import numpy as np
 import warp as wp
 
-from newton._src.geometry.utils import compute_inertia_obb
+from newton import Mesh, NewtonWarning
+from newton._src.geometry.obb import compute_mesh_obb
 from newton.tests.unittest_utils import assert_np_equal, requires
 
 
@@ -15,17 +16,17 @@ class TestOBB(unittest.TestCase):
         """Test OBB computation with empty vertices."""
         vertices = np.array([], dtype=np.float32).reshape(0, 3)
 
-        tf_inertia, extents_inertia = compute_inertia_obb(vertices)
-        assert_np_equal(np.array(tf_inertia[0:3]), np.zeros(3), tol=1e-6)
-        assert_np_equal(np.array(extents_inertia), np.zeros(3), tol=1e-6)
+        transform, extents = compute_mesh_obb(vertices)
+        assert_np_equal(np.array(transform[0:3]), np.zeros(3), tol=1e-6)
+        assert_np_equal(np.array(extents), np.zeros(3), tol=1e-6)
 
     def test_single_vertex(self):
         """Test OBB computation with a single vertex."""
         vertices = np.array([[1.0, 2.0, 3.0]], dtype=np.float32)
 
-        tf_inertia, extents_inertia = compute_inertia_obb(vertices)
-        assert_np_equal(np.array(tf_inertia[0:3]), vertices[0], tol=1e-6)
-        assert_np_equal(np.array(extents_inertia), np.zeros(3), tol=1e-6)
+        transform, extents = compute_mesh_obb(vertices)
+        assert_np_equal(np.array(transform[0:3]), vertices[0], tol=1e-6)
+        assert_np_equal(np.array(extents), np.zeros(3), tol=1e-6)
 
     @requires("scipy")
     def test_axis_aligned_box(self):
@@ -45,11 +46,11 @@ class TestOBB(unittest.TestCase):
             dtype=np.float32,
         )
 
-        tf_inertia, extents_inertia = compute_inertia_obb(vertices)
-        assert_np_equal(np.array(tf_inertia[0:3]), np.zeros(3), tol=1e-4)
+        transform, extents = compute_mesh_obb(vertices)
+        assert_np_equal(np.array(transform[0:3]), np.zeros(3), tol=1e-4)
         # Half-extents; sorted because the axis order may vary.
         expected_extents = np.array([1.0, 1.5, 2.0])
-        assert_np_equal(np.sort(np.array(extents_inertia)), np.sort(expected_extents), tol=1e-4)
+        assert_np_equal(np.sort(np.array(extents)), np.sort(expected_extents), tol=1e-4)
 
     @requires("scipy")
     def test_rotated_box(self):
@@ -77,78 +78,55 @@ class TestOBB(unittest.TestCase):
         # Rotate vertices
         vertices = (rotation @ box_vertices.T).T
 
-        tf_inertia, extents_inertia = compute_inertia_obb(vertices)
-        extents_inertia_np = np.array(extents_inertia)
-        volume_inertia = 8.0 * extents_inertia_np[0] * extents_inertia_np[1] * extents_inertia_np[2]
-
-        self.assertGreater(volume_inertia, 0)
-
-        # Inertia method might find a different orientation, but volume shouldn't be
-        # drastically larger than the original box volume (24.0)
-        self.assertLess(volume_inertia, 100.0)  # Reasonable upper bound
+        transform, extents = compute_mesh_obb(vertices)
+        self.assertAlmostEqual(8.0 * np.prod(extents), 24.0, delta=1e-4)
 
         # Center should be at origin
-        assert_np_equal(np.array(tf_inertia[0:3]), np.zeros(3), tol=1e-4)
+        assert_np_equal(np.array(transform[0:3]), np.zeros(3), tol=1e-4)
 
-        # Test orientation: verify OBB axes are orthogonal and properly aligned
-        quat_inertia = np.array(tf_inertia[3:7])  # [x, y, z, w]
-        quat_wp = wp.quat(*quat_inertia)
-
-        # Compute the OBB axes by rotating the standard basis vectors
-        x_axis = np.array(wp.quat_rotate(quat_wp, wp.vec3(1.0, 0.0, 0.0)))
-        y_axis = np.array(wp.quat_rotate(quat_wp, wp.vec3(0.0, 1.0, 0.0)))
-        z_axis = np.array(wp.quat_rotate(quat_wp, wp.vec3(0.0, 0.0, 1.0)))
-
-        # Verify axes are orthonormal
-        self.assertAlmostEqual(np.linalg.norm(x_axis), 1.0, delta=1e-6)
-        self.assertAlmostEqual(np.linalg.norm(y_axis), 1.0, delta=1e-6)
-        self.assertAlmostEqual(np.linalg.norm(z_axis), 1.0, delta=1e-6)
-        self.assertAlmostEqual(np.dot(x_axis, y_axis), 0.0, delta=1e-6)
-        self.assertAlmostEqual(np.dot(y_axis, z_axis), 0.0, delta=1e-6)
-        self.assertAlmostEqual(np.dot(z_axis, x_axis), 0.0, delta=1e-6)
-
-        # For a box rotated 45° around Z:
-        # - One axis aligns with Z: z ≈ ±1, x ≈ 0, y ≈ 0
-        # - Two axes in XY plane at 45°: z ≈ 0, x,y ≈ ±0.707
-
-        axes = [x_axis, y_axis, z_axis]
-
-        # Count axes aligned with Z
-        num_z_aligned = sum(
-            1 for axis in axes if abs(abs(axis[2]) - 1.0) < 0.1 and abs(axis[0]) < 0.1 and abs(axis[1]) < 0.1
-        )
-
-        # Count axes in XY plane with 45° rotation (x,y components ≈ ±0.707)
-        num_xy_at_45deg = sum(
-            1
-            for axis in axes
-            if abs(axis[2]) < 0.1 and abs(abs(axis[0]) - 0.707) < 0.1 and abs(abs(axis[1]) - 0.707) < 0.1
-        )
-
-        # Exactly one axis should align with Z, two should be in XY plane at 45°
-        self.assertEqual(num_z_aligned, 1, "Exactly one OBB axis should align with global Z")
-        self.assertEqual(num_xy_at_45deg, 2, "Exactly two OBB axes should be in XY plane at 45° angle")
+        # Each box axis must align with one of the rotated source axes, up to sign and order.
+        axes = np.asarray(wp.quat_to_matrix(transform.q)).reshape(3, 3)
+        np.testing.assert_allclose(axes.T @ axes, np.eye(3), atol=1e-6)
+        np.testing.assert_allclose(np.max(np.abs(rotation.T @ axes), axis=1), np.ones(3), atol=1e-6)
 
     @requires("scipy")
     def test_rotated_square_plate(self):
-        """Search rotations about the principal axes when two principal moments are equal."""
-        # A square plate leaves the in-plane principal axes arbitrary, so the tight
-        # box is only found by rotating about the plate normal in the principal frame.
+        """Fit a rotated square plate tightly when two principal moments are equal."""
         plate = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-0.1, 0.1)])
-        rotations = [
-            wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7),
-            wp.quat_from_axis_angle(wp.normalize(wp.vec3(-0.4, 1.0, 0.2)), 2.1),
-            wp.quat_from_axis_angle(wp.normalize(wp.vec3(0.3, -0.5, 1.0)), 1.3),
-        ]
-        for rotation in rotations:
-            with self.subTest(rotation=rotation):
+        rotations = [((1.0, 2.0, 3.0), 0.7), ((-0.4, 1.0, 0.2), 2.1), ((0.3, -0.5, 1.0), 1.3)]
+        for axis, angle in rotations:
+            with self.subTest(axis=axis, angle=angle):
+                rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(*axis)), angle)
                 vertices = np.array([wp.quat_rotate(rotation, wp.vec3(*p)) for p in plate], dtype=np.float32)
-                tf, extents = compute_inertia_obb(vertices)
-                extents_np = np.array(extents)
-                # 1 degree steps leave at most a few percent above the exact 0.8.
-                self.assertLess(8.0 * np.prod(extents_np), 0.82)
-                local = np.array([wp.transform_point(wp.transform_inverse(tf), wp.vec3(*p)) for p in vertices])
-                self.assertTrue(np.all(np.abs(local) <= extents_np + 1.0e-4))
+                transform, extents = compute_mesh_obb(vertices)
+                np.testing.assert_allclose(np.sort(extents), [0.1, 1.0, 1.0], rtol=1e-5, atol=0.0)
+                inverse = wp.transform_inverse(transform)
+                local = np.array([wp.transform_point(inverse, wp.vec3(*p)) for p in vertices])
+                self.assertTrue(np.all(np.abs(local) <= np.asarray(extents) + 1e-6))
+
+    @requires("scipy")
+    def test_ellipsoid_principal_axis_fit(self):
+        """Fit a rotated ellipsoid at least as tightly as a rotation about a principal axis."""
+        from scipy.spatial.transform import Rotation
+
+        sphere = Mesh.create_sphere(1.0, compute_inertia=False)
+        ellipsoid = sphere.vertices * np.array([3.0, 1.0, 2.0])
+        # Sampling a few rotations about each known principal axis gives an independent volume bound.
+        bound = min(
+            np.prod(np.ptp(Rotation.from_euler(axis, angle, degrees=True).apply(ellipsoid), axis=0))
+            for axis in "xyz"
+            for angle in (0, 2, 4, 6)
+        )
+        rotated = Rotation.from_euler("xyz", [19, -31, 47], degrees=True).apply(ellipsoid)
+        for scale in (1.0, 2.0**30):
+            with self.subTest(scale=scale):
+                vertices = rotated * scale
+                transform, extents = compute_mesh_obb(vertices)
+                half_extents = np.asarray(extents, dtype=np.float64) / scale
+                self.assertLessEqual(8.0 * np.prod(half_extents), bound * (1.0 + 2e-5))
+                axes = np.asarray(wp.quat_to_matrix(transform.q), dtype=np.float64).reshape(3, 3)
+                local = (vertices - np.asarray(transform.p)) @ axes
+                self.assertTrue(np.all(np.abs(local / scale) <= half_extents + 1e-6))
 
     @requires("scipy")
     def test_concave_mesh(self):
@@ -168,15 +146,45 @@ class TestOBB(unittest.TestCase):
 
         vertices = np.array(vertices, dtype=np.float32)
 
-        _tf_inertia, extents_inertia = compute_inertia_obb(vertices)
-        extents_inertia_np = np.array(extents_inertia)
+        _transform, extents = compute_mesh_obb(vertices)
+        half_extents = np.array(extents)
 
         # Basic sanity check - extents should be positive
-        self.assertTrue(np.all(extents_inertia_np > 0))
+        self.assertTrue(np.all(half_extents > 0))
 
         # The bounding box should encompass the L shape, whose arms are 4 long
-        max_extents_inertia = np.max(extents_inertia_np) * 2  # Convert half-extent to full
-        self.assertGreaterEqual(max_extents_inertia, 3.9)
+        max_extents = np.max(half_extents) * 2  # Convert half-extent to full
+        self.assertGreaterEqual(max_extents, 3.9)
+
+    @requires("scipy")
+    def test_rotated_cube(self):
+        """Fit a tight box around a translated cube in arbitrary orientations."""
+        from scipy.spatial.transform import Rotation
+
+        corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
+        center = np.array([2.0, -3.0, 0.5])
+        for angles in ((17, -41, 23), (-63, 14, 57)):
+            with self.subTest(angles=angles):
+                rotation = Rotation.from_euler("xyz", angles, degrees=True)
+                vertices = rotation.apply(corners) + center
+                transform, extents = compute_mesh_obb(vertices)
+
+                np.testing.assert_allclose(extents, np.ones(3), atol=1e-5)
+                np.testing.assert_allclose(transform[:3], center, atol=1e-5)
+                inverse = wp.transform_inverse(transform)
+                local = np.array([wp.transform_point(inverse, wp.vec3(*v)) for v in vertices])
+                self.assertTrue(np.all(np.abs(local) <= np.asarray(extents) + 1e-5))
+
+    @requires("scipy")
+    def test_rotated_box_integer_vertices(self):
+        """Recover the box axes when adjacent corners nearly coincide in projection."""
+        # The columns are mutually orthogonal box edges of lengths 14, 56, and 14.
+        edges = np.array([[4, 48, -6], [-12, 24, 4], [-6, -16, -12]])
+        corners = np.array([[i, j, k] for k in (0, 1) for j in (0, 1) for i in (0, 1)])
+        vertices = ([-20, -7, 7] + corners @ edges.T).astype(np.float32)
+        transform, extents = compute_mesh_obb(vertices)
+        np.testing.assert_allclose(np.sort(extents), [7.0, 7.0, 28.0], rtol=1e-6)
+        np.testing.assert_allclose(transform.p, vertices.mean(axis=0), atol=2e-6)
 
     @requires("scipy")
     def test_symmetric_shape(self):
@@ -187,14 +195,39 @@ class TestOBB(unittest.TestCase):
         # Add some copies to increase point density
         vertices = np.vstack([vertices] * 10)
 
-        tf_inertia, extents_inertia = compute_inertia_obb(vertices)
+        transform, extents = compute_mesh_obb(vertices)
 
         # Center should be at origin
-        assert_np_equal(np.array(tf_inertia[0:3]), np.zeros(3), tol=1e-6)
+        assert_np_equal(np.array(transform[0:3]), np.zeros(3), tol=1e-6)
 
-        # The octahedron has many valid OBB orientations, so only check that the box is non-degenerate
-        extents_inertia_np = np.array(extents_inertia)
-        self.assertTrue(np.all(extents_inertia_np > 0))
+        # Along a face normal the projection is a regular hexagon of radius sqrt(2/3).
+        # Its rectangle gives an upper bound even if an inertia axis finds a tighter box.
+        self.assertLessEqual(8.0 * np.prod(extents), 8.0 / 3.0 + 1e-5)
+        axes = np.asarray(wp.quat_to_matrix(transform.q)).reshape(3, 3)
+        self.assertTrue(np.all(np.abs((vertices - np.asarray(transform.p)) @ axes) <= np.asarray(extents) + 1e-6))
+
+    @requires("scipy")
+    def test_nearly_planar_mesh(self):
+        """Enclose the height of an interior vertex omitted by the planar hull."""
+        vertices = np.array([[0, 0, 0], [2, 0, 0], [2, 1, 0], [0, 1, 0], [1, 0.5, 5e-8]])
+        with self.assertWarnsRegex(NewtonWarning, "coplanar"):
+            transform, extents = compute_mesh_obb(vertices)
+        np.testing.assert_allclose(np.sort(extents), [2.5e-8, 0.5, 1.0], rtol=1e-6, atol=1e-12)
+        self.assertAlmostEqual(transform.p[2], 2.5e-8, delta=1e-12)
+
+    @requires("scipy")
+    def test_collinear_float32_bounds(self):
+        """Enclose collinear endpoints when the center or half-extents round in float32."""
+        for lo, hi in ((1e8, 1e8 + 8), (-(2.0**-25), 2.0)):
+            with self.subTest(lo=lo, hi=hi):
+                vertices = np.array([[lo, 0, 0], [hi, 0, 0]], dtype=np.float32)
+                with self.assertWarnsRegex(NewtonWarning, "collinear"):
+                    transform, extents = compute_mesh_obb(vertices)
+                axes = np.asarray(wp.quat_to_matrix(transform.q), dtype=np.float64).reshape(3, 3)
+                local = (vertices.astype(np.float64) - np.asarray(transform.p)) @ axes
+                self.assertTrue(np.all(np.abs(local) <= np.asarray(extents)))
+                tight = np.maximum(np.abs(local.min(axis=0)), np.abs(local.max(axis=0)))
+                np.testing.assert_allclose(extents, tight, rtol=np.finfo(np.float32).eps, atol=0)
 
     @requires("scipy")
     def test_deterministic_results(self):
@@ -206,11 +239,11 @@ class TestOBB(unittest.TestCase):
 
         # Run multiple times and check consistency
         for _ in range(5):
-            tf1, ext1 = compute_inertia_obb(vertices, num_angle_steps=90)
-            tf2, ext2 = compute_inertia_obb(vertices, num_angle_steps=90)
+            tf1, ext1 = compute_mesh_obb(vertices)
+            tf2, ext2 = compute_mesh_obb(vertices)
 
             # Results should be identical
-            assert_np_equal(np.array(tf1[0:3]), np.array(tf2[0:3]), tol=1e-6)
+            assert_np_equal(np.array(tf1), np.array(tf2), tol=1e-6)
             assert_np_equal(np.array(ext1), np.array(ext2), tol=1e-6)
 
 

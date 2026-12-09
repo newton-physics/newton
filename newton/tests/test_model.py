@@ -1581,15 +1581,19 @@ class TestModelMesh(unittest.TestCase):
 
     @requires("scipy")
     def test_mesh_approximation_empty_convex_decomposition_reaches_bounding_box_fallback(self):
-        """Reach the bounding-box fallback when an empty decomposition is followed by a hull failure."""
+        """Recover an oriented box when a failed remesh can still be bounded by an unrestricted hull."""
 
-        mesh = newton.Mesh.create_box(
+        box = newton.Mesh.create_box(
             1.0,
+            2.0,
+            3.0,
             duplicate_vertices=False,
             compute_normals=False,
             compute_uvs=False,
             compute_inertia=False,
         )
+        pose = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), wp.pi / 4.0))
+        mesh = newton.Mesh(transform_points(box.vertices, pose), box.indices, compute_inertia=False)
         for method in ("coacd", "vhacd"):
             with self.subTest(method=method):
                 builder = ModelBuilder()
@@ -1609,6 +1613,7 @@ class TestModelMesh(unittest.TestCase):
                 self.assertEqual(remeshed, {shape})
                 self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
                 self.assertIsNone(builder.shape_source[shape])
+                np.testing.assert_allclose(np.sort(builder.shape_scale[shape]), [1.0, 2.0, 3.0], rtol=1e-5)
 
     @requires("scipy")
     def test_mesh_approximation_ignores_non_mesh_shapes(self):
@@ -1628,21 +1633,38 @@ class TestModelMesh(unittest.TestCase):
         self.assertEqual(builder.shape_type[box_prim], newton.GeoType.BOX)
         self.assertEqual(builder.shape_type[mesh_shape], newton.GeoType.BOX)
 
-    @requires("scipy")
-    def test_mesh_approximation_convex_hull_failure_falls_back_to_bounding_box(self):
-        builder = ModelBuilder()
+    def test_mesh_approximation_falls_back_to_bounding_box_without_scipy(self):
+        """Bound the scaled vertices when both remeshing and the oriented fit lack a backend."""
         box = newton.Mesh.create_box(
             1.0, 1.0, 1.0, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
         )
-        shape = builder.add_shape_mesh(body=-1, mesh=box)
+        builder = ModelBuilder()
         with (
-            mock.patch("newton._src.sim.builder.remesh_mesh", side_effect=RuntimeError("qhull failed")),
-            warnings.catch_warnings(),
+            patch_sys_module("scipy.spatial", None),
+            patch_sys_module("fast_simplification", None),
+            patch_sys_module("alphashape", None),
         ):
-            warnings.simplefilter("ignore")
-            builder.approximate_meshes(method="convex_hull", shape_indices=[shape])
-        self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
-        self.assertIsNone(builder.shape_source[shape])
+            shape = builder.add_shape_mesh(body=-1, mesh=box)
+            with self.assertRaises(ModuleNotFoundError):
+                builder.approximate_meshes("bounding_box", shape_indices=[shape])
+
+            for method in ("convex_hull", "quadratic", "alphashape"):
+                with self.subTest(method=method):
+                    shape = builder.add_shape_mesh(body=-1, mesh=box, scale=(2.0, 3.0, 4.0))
+                    with self.assertRaisesRegex(RuntimeError, method):
+                        builder.approximate_meshes(method, shape_indices=[shape], raise_on_failure=True)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", newton.NewtonWarning)
+                        remeshed = builder.approximate_meshes(method, shape_indices=[shape])
+                    self.assertEqual([w.category for w in caught], [newton.NewtonWarning] * 2)
+                    self.assertIn("Falling back to bounding_box", str(caught[0].message))
+                    self.assertRegex(str(caught[1].message), r"convex hull.*scipy\.spatial.*axis-aligned box")
+                    self.assertEqual(caught[1].filename, __file__)
+                    self.assertEqual(remeshed, {shape})
+                    self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
+                    self.assertIsNone(builder.shape_source[shape])
+                    np.testing.assert_allclose(builder.shape_scale[shape], [2.0, 3.0, 4.0])
+                    np.testing.assert_allclose(builder.shape_transform[shape], wp.transform_identity())
 
     def test_mesh_approximation_convex_decomposition_preserves_visual_properties(self):
         builder = ModelBuilder()

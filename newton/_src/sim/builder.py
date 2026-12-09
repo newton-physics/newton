@@ -82,11 +82,12 @@ from ..geometry.inertia import (
     verify_and_correct_inertia,
 )
 from ..geometry.materials import MaterialPairProperties, material_pair_key
+from ..geometry.obb import compute_mesh_obb
 from ..geometry.rest_shape import _dihedral_angles, _tet_rest_geometry, _triangle_rest_geometry
 from ..geometry.sdf_utils import _resolve_paired_samples_flag
 from ..geometry.support_function import _CONVEX_HULL_VALID
 from ..geometry.types import Heightfield, _ConvexSupportData, _normalize_texture_input
-from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex_hull, remesh_mesh
+from ..geometry.utils import RemeshingMethod, remesh_convex_hull, remesh_mesh
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
@@ -11171,10 +11172,15 @@ class ModelBuilder:
         | ``<remeshing_method>`` | Any remeshing method supported by :func:`newton.utils.remesh_mesh`            |
         +------------------------+-------------------------------------------------------------------------------+
 
+        The ``bounding_box`` method considers up to eight convex hull face normals and,
+        for a hull with positive volume, its three principal inertia axes. For each direction
+        it fits the minimum-area rectangle around the projected hull, then chooses the
+        smallest-volume box among these candidates.
+
         .. note::
 
             The ``coacd`` and ``vhacd`` methods require additional dependencies (``coacd`` or ``trimesh`` and ``vhacdx`` respectively) to be installed.
-            The convex hull approximation requires ``scipy`` to be installed.
+            The ``convex_hull`` and ``bounding_box`` methods use ``scipy`` to construct the hull.
             For ``coacd`` and ``vhacd``, each geometrically connected component
             is decomposed separately and may produce one or more convex shapes,
             each limited to the source mesh's ``maxhullvert`` vertices.
@@ -11189,7 +11195,8 @@ class ModelBuilder:
             - If `True`, an exception is raised when the remeshing fails.
             - If `False`, a warning is logged, and the method falls back to the next available method in the order of preference:
                 - If convex decomposition via CoACD or V-HACD fails or dependencies are not available, the method will fall back to using the ``convex_hull`` method.
-                - If convex hull approximation fails, it will fall back to the ``bounding_box`` method.
+                - If ``convex_hull`` or another remeshing method fails for a shape, the builder tries to fit an oriented bounding box.
+                  If that box's hull cannot be constructed, the builder warns and bounds the scaled vertices along the mesh coordinate axes.
 
         .. important::
 
@@ -11509,12 +11516,12 @@ class ModelBuilder:
                 # kwargs were addressed to the failed decomposition method
                 remeshing_kwargs = {}
 
+        remesh_failed = False
         if method in RemeshingMethod.__args__:
             # remeshing of the individual meshes
             remeshed = {}
             # Shapes sharing one source mesh, e.g. USD instances, share its remeshed replacement.
             replacements: dict[int, tuple[Mesh, Mesh]] = {}
-            remesh_failed = False
             for shape in shape_indices:
                 if shape in remeshed_shapes:
                     # already remeshed with coacd or vhacd
@@ -11555,7 +11562,7 @@ class ModelBuilder:
                     self.shape_type[shape] = GeoType.CONVEX_MESH
                 remeshed_shapes.add(shape)
             if remesh_failed:
-                # route the shapes that failed (not in remeshed_shapes) into the fallback below
+                # Only shapes that failed remeshing reach the fallback below.
                 method = "bounding_box"
 
         if method == "bounding_box":
@@ -11565,7 +11572,7 @@ class ModelBuilder:
                 mesh: Mesh = self.shape_source[shape]
                 scale = self.shape_scale[shape]
                 vertices = mesh.vertices * np.array([*scale])
-                tf, scale = compute_inertia_obb(vertices)
+                tf, scale = compute_mesh_obb(vertices, allow_axis_aligned_fallback=remesh_failed)
                 self.shape_type[shape] = GeoType.BOX
                 self.shape_source[shape] = None
                 self.shape_scale[shape] = scale
