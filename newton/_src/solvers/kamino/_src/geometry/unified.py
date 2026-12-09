@@ -282,10 +282,12 @@ def _convert_geom_data_kamino_to_newton(
     geom_type: wp.array[wp.int32],
     geom_params: wp.array[wp.vec3f],
     geom_margin: wp.array[wp.float32],
+    geom_interior_point: wp.array[wp.vec3f],
     # Outputs:
     geom_gap: wp.array[wp.float32],
     geom_data: wp.array[wp.vec4f],
     shape_collision_radius: wp.array[wp.float32],
+    scaled_interior_point: wp.array[wp.vec3f],
 ):
     """
     Converts Kamino geometry data to Newton-compatible format.
@@ -310,6 +312,8 @@ def _convert_geom_data_kamino_to_newton(
     geom_data[gid] = wp.vec4f(scale[0], scale[1], scale[2], margin)
     geom_gap[gid] = wp.max(default_gap, gap)
     shape_collision_radius[gid] = _compute_collision_radius(type, scale)
+    if geom_interior_point and scaled_interior_point and type == GeoType.CONVEX_MESH:
+        scaled_interior_point[gid] = wp.cw_mul(geom_interior_point[gid], scale)
 
 
 @wp.kernel
@@ -514,6 +518,9 @@ class CollisionPipelineUnifiedKamino:
             if self._model.geoms.rolling_friction is None:
                 self._model.geoms.rolling_friction = wp.zeros(self._num_geoms, dtype=wp.float32)
             self.geom_data = wp.zeros(self._num_geoms, dtype=wp.vec4f)
+            self._scaled_interior_point = (
+                wp.zeros(self._num_geoms, dtype=wp.vec3f) if self._model.geoms.interior_point is not None else None
+            )
             self.geom_collision_group = self._model.geoms.group
             self.collision_radius = wp.zeros(self._num_geoms, dtype=wp.float32)
             self.shape_aabb_lower = wp.zeros(self._num_geoms, dtype=wp.vec3)
@@ -655,11 +662,13 @@ class CollisionPipelineUnifiedKamino:
                 self._model.geoms.type,
                 self._model.geoms.params,
                 self._model.geoms.margin,
+                self._model.geoms.interior_point,
             ],
             outputs=[
                 self._model.geoms.gap,
                 self.geom_data,
                 self.collision_radius,
+                self._scaled_interior_point,
             ],
             device=self._device,
         )
@@ -815,7 +824,7 @@ class CollisionPipelineUnifiedKamino:
             shape_collision_aabb_lower=self.collision_aabb_lower,
             shape_collision_aabb_upper=self.collision_aabb_upper,
             shape_voxel_resolution=self.voxel_resolution,
-            shape_interior_point=self._model.geoms.interior_point,
+            shape_interior_point=self._scaled_interior_point,
             mesh_boundary_flags=self._model.geoms.mesh_boundary_flags,
             shape_mesh_boundary_start=self._model.geoms.mesh_boundary_start,
             shape_heightfield_index=self.heightfield_index,

@@ -157,7 +157,7 @@ def _to_world(local, pose):
     return local @ _quat_mat(pose[3:]).T + pose[:3]
 
 
-def _build_pair(device, a, pa, b, pb):
+def _build_pair(device, a, pa, b, pb, *, scales=((1.0, 1.0, 1.0), (1.0, 1.0, 1.0))):
     from scipy.spatial import ConvexHull
 
     builder = newton.ModelBuilder()
@@ -165,7 +165,7 @@ def _build_pair(device, a, pa, b, pb):
     builder.default_shape_cfg.margin = 0.0
     # Collision-only shapes: the explicit body mass properties below stand alone.
     builder.default_shape_cfg.density = 0.0
-    for v, pose in ((a, pa), (b, pb)):
+    for v, pose, scale in zip((a, b), (pa, pb), scales, strict=True):
         body = builder.add_body(
             xform=(
                 (float(pose[0]), float(pose[1]), float(pose[2])),
@@ -181,7 +181,7 @@ def _build_pair(device, a, pa, b, pb):
             compute_inertia=False,
             is_solid=False,
         )
-        builder.add_shape_convex_hull(body, mesh=mesh)
+        builder.add_shape_convex_hull(body, mesh=mesh, scale=scale)
     model = builder.finalize(device=device)
     return model, model.state()
 
@@ -262,6 +262,39 @@ def test_separated_hulls_no_false_penetration(test, device):
                 )
 
 
+@requires("scipy")
+def test_rescaled_hulls_no_false_penetration(test, device):
+    """Keep hull seeds interior after a runtime scale change."""
+    # Offset the issue's second hull so a separating plane leaves a 0.74 mm gap.
+    b_pose = B_POSE.copy()
+    b_pose[:3] += (0.02021803, -0.01266822, -0.02919116)
+    shapes = (A_VERTS, A_POSE, B_VERTS, b_pose)
+    unit_model, _ = _build_pair(device, *shapes)
+    model, state = _build_pair(
+        device,
+        *shapes,
+        scales=((4.00479089, 0.2536174, 2.26969199), (4.4098518, 0.60355128, 2.86350258)),
+    )
+
+    split_modes = (False, True) if device.is_cuda else (False,)
+    pipelines = []
+    for split in split_modes:
+        with _force_split_gjk_mpr() if split else contextlib.nullcontext():
+            pipeline = newton.CollisionPipeline(model, reduce_contacts=False, include_static_kinematic_pairs=True)
+        pipelines.append(pipeline)
+
+    # Update the scale and the derived bounds documented by CollisionPipeline.
+    model.shape_scale.assign(unit_model.shape_scale)
+    model.shape_collision_radius.assign(unit_model.shape_collision_radius)
+    model.shape_collision_aabb_lower.assign(unit_model.shape_collision_aabb_lower)
+    model.shape_collision_aabb_upper.assign(unit_model.shape_collision_aabb_upper)
+    for split, pipeline in zip(split_modes, pipelines, strict=True):
+        with test.subTest(split=split):
+            test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
+            gap = _min_signed_gap(model, state, pipeline)
+            test.assertIsNone(gap, f"Separated rescaled hulls reported a signed gap of {gap} m")
+
+
 class TestConvexConvexOffOriginSeed(unittest.TestCase):
     pass
 
@@ -270,6 +303,12 @@ add_function_test(
     TestConvexConvexOffOriginSeed,
     "test_separated_hulls_no_false_penetration",
     test_separated_hulls_no_false_penetration,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestConvexConvexOffOriginSeed,
+    "test_rescaled_hulls_no_false_penetration",
+    test_rescaled_hulls_no_false_penetration,
     devices=get_test_devices(),
 )
 

@@ -17090,8 +17090,9 @@ class ModelBuilder:
                             aabb_lo = np.minimum(lo64, hi64)
                             aabb_hi = np.maximum(lo64, hi64)
                             if st == GeoType.CONVEX_MESH:
-                                centroid = _convex_hull_interior_point(shape_src.vertices, shape_src.indices)
-                                group_interior_point[group] = centroid * sc_np
+                                group_interior_point[group] = _convex_hull_interior_point(
+                                    shape_src.vertices, shape_src.indices
+                                )
                     else:
                         continue
                     group_aabb_lower[group] = aabb_lo

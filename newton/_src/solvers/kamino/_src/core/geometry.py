@@ -223,7 +223,7 @@ class GeometriesModel:
     """Per-shape local-space collision AABB upper bounds."""
 
     interior_point: wp.array[wp.vec3f] | None = None
-    """Per-shape local-space point inside the shape, used for mesh-triangle contacts."""
+    """Per-shape unscaled local-space point inside the shape, used by narrow-phase queries."""
 
     mesh_boundary_flags: wp.array[wp.uint8] | None = None
     """Packed per-face open-boundary bits for mesh signed-distance queries."""
