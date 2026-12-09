@@ -225,8 +225,8 @@ class Actuator:
     a command interface (e.g. a command delay),
     computes effort via a control, applies clamping (effort limits, saturation,
     etc.), optionally turns it into the effort of a motor, and
-    **accumulates** the result into the output array (scatter-add) through
-    the transmission.  The caller must zero the output array before stepping
+    **accumulates** the result into the output array through the
+    transmission.  The caller must zero the output array before stepping
     actuators.
 
     Usage::
@@ -566,10 +566,11 @@ class Actuator:
         if (
             sensor is not None
             and StateSpace(state_space) is StateSpace.TRANSMISSION
-            and isinstance(self.transmission, TransmissionSite)
+            and isinstance(self.transmission, TransmissionSite) != sensor.MEASURES_BODIES
         ):
+            measured = "bodies" if sensor.MEASURES_BODIES else "joints"
             raise NotImplementedError(
-                f"{type(sensor).__name__} measures joints, which {type(self.transmission).__name__} does not read"
+                f"{type(sensor).__name__} measures {measured}, which {type(self.transmission).__name__} does not read"
             )
         self.state_space = StateSpace(state_space)
         """Space of the positions and velocities the actuator reads."""

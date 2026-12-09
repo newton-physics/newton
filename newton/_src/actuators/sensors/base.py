@@ -11,10 +11,12 @@ from ..space import StateSpace
 
 
 class ActuatorSensorBase:
-    """Maps the joint positions and velocities of each actuator onto the ones its sensor measures.
+    """Maps the positions and velocities of each actuator onto the ones its sensor measures.
 
     A sensor models what the actuator measures, e.g. an encoder behind a
-    passive backlash joint. It works in joint space.
+    passive backlash joint. It works in the space of the state the actuator
+    reads: joints by default, bodies if :attr:`MEASURES_BODIES` is set, or
+    actuators, see :attr:`STATE_SPACES`.
 
     Subclasses must override :meth:`resolve_arguments` and :meth:`compute`.
     """
@@ -28,6 +30,17 @@ class ActuatorSensorBase:
     :meth:`compute` receives the per-actuator positions and velocities with
     one row of indices, and its output goes to the control without the
     transmission.
+    """
+
+    MEASURES_BODIES: ClassVar[bool] = False
+    """Whether the sensor measures body poses and velocities instead of joint ones.
+
+    A transmission that reads bodies, such as
+    :class:`~newton.actuators.TransmissionSite` with
+    :attr:`StateSpace.TRANSMISSION <newton.actuators.StateSpace.TRANSMISSION>`,
+    passes :meth:`compute` ``wp.array[wp.transform]`` positions and
+    ``wp.array[wp.spatial_vector]`` velocities, and needs a sensor that
+    returns the same types.
     """
 
     JOINT_PARAMS: ClassVar[set[str]] = set()

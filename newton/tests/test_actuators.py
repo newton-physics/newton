@@ -3799,6 +3799,25 @@ class _ScaledVelocitySensor(ActuatorSensorBase):
         return positions, pos_indices, self._velocities, self._rows
 
 
+@wp.kernel
+def _scale_twist_kernel(twists: wp.array[wp.spatial_vector], scale: float, out: wp.array[wp.spatial_vector]):
+    i = wp.tid()
+    out[i] = scale * twists[i]
+
+
+class _DoubledBodyVelocitySensor(ActuatorSensorBase):
+    """Sensor on bodies that measures twice the body velocity."""
+
+    MEASURES_BODIES = True
+
+    def compute(self, positions, velocities, pos_indices, dof_indices, device=None):
+        measured = wp.empty_like(velocities)
+        wp.launch(
+            _scale_twist_kernel, dim=velocities.shape[0], inputs=[velocities, 2.0], outputs=[measured], device=device
+        )
+        return positions, pos_indices, measured, dof_indices
+
+
 class TestTransmissionSite(unittest.TestCase):
     """Site transmission: four rotors of a quadrotor, each pushing one body at its site."""
 
@@ -3839,6 +3858,12 @@ class TestTransmissionSite(unittest.TestCase):
         site_velocity = twist[:3] + np.cross(twist[3:], (_ROTOR_POSITIONS - com) @ rot.T)
         s_dot = site_velocity @ rot[:, 2] + _ROTOR_DRAG * _ROTOR_SPIN * (rot[:, 2] @ twist[3:])
         expected = prior + _quadrotor_wrench(rot, com, thrust - kd * s_dot)
+        np.testing.assert_allclose(control.body_f.numpy(), [np.zeros(6), expected], rtol=1e-5, atol=1e-5)
+
+        sensed = _quadrotor_actuator(body=1, body_com=body_com, kd=kd, sensor=_DoubledBodyVelocitySensor())
+        control.body_f.assign([np.zeros(6), prior])
+        sensed.step(state, control, dt=0.01)
+        expected = prior + _quadrotor_wrench(rot, com, thrust - kd * 2.0 * s_dot)
         np.testing.assert_allclose(control.body_f.numpy(), [np.zeros(6), expected], rtol=1e-5, atol=1e-5)
 
         with self.assertRaisesRegex(NotImplementedError, "TransmissionSite"):
