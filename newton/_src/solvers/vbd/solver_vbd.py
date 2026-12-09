@@ -4786,6 +4786,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if contacts is not None and contacts.rigid_contact_max > 0 and model.shape_count > 0:
             wp.launch(
                 kernel=create_update_duals_body_body_contacts(refresh_contact_angular_conditioning == 1),
+                max_blocks=4096 if self.device.is_cuda and model.body_count < contacts.rigid_contact_max // 4 else 0,
                 dim=contacts.rigid_contact_max,
                 inputs=[
                     contacts.rigid_contact_count,

@@ -2417,6 +2417,103 @@ def _rigid_contact_dual_update_computes_lambda(test, device):
         )
 
 
+def _rigid_contact_dual_worker_coverage(test, device):
+    """Cover repeated worker strides, skipped contacts, and the inactive tail."""
+    capacity = 1151
+    live = 1047
+    with wp.ScopedDevice(device):
+        count = wp.zeros(1, dtype=int)
+        shape0 = wp.zeros(capacity, dtype=int)
+        shape1_host = np.ones(capacity, dtype=np.int32)
+        shape1_host[[32, 95, 96]] = -1  # Invalid contact rows.
+        shape1_host[352] = 0  # Both endpoints are static.
+        shape1 = wp.array(shape1_host, dtype=int)
+        shape_body = wp.array([-1, 0], dtype=int)
+        twist = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.01)
+        poses = wp.array([wp.transform(wp.vec3(), twist)], dtype=wp.transform)
+        previous = wp.array([wp.transform_identity()], dtype=wp.transform)
+        compliance = wp.array(np.eye(3, dtype=np.float32)[None], dtype=wp.mat33)
+        zeros = wp.zeros(capacity, dtype=wp.vec3)
+        normal = wp.full(capacity, wp.vec3(0.0, 0.0, 1.0), dtype=wp.vec3)
+        margin = wp.full(capacity, 0.05, dtype=float)
+        friction = wp.full(capacity, wp.vec3(0.5, 0.5, 0.5), dtype=wp.vec3)
+        velocity = wp.full(capacity, wp.vec3(1.0, 0.0, 0.0), dtype=wp.vec3)
+        stiffness = wp.full(capacity, 10.0, dtype=float)
+        tangent_rho = wp.full(capacity, wp.mat22(10.0, 10.0, 1.0, 0.0), dtype=wp.mat22)
+        torsional_rho = wp.empty(capacity, dtype=float)
+        rolling_rho = wp.empty(capacity, dtype=wp.mat22)
+        rolling_seed = wp.mat22(3.0, 3.0, 1.0, 0.0)
+        dual = wp.zeros(capacity, dtype=wp.vec3)
+        angular_dual = wp.zeros(capacity, dtype=wp.vec3)
+        generation = wp.zeros(1, dtype=int)
+        for active, refresh, surface in (
+            (0, True, None),
+            (live, False, velocity),
+            (live, True, velocity),
+            (capacity + 1, True, None),
+        ):
+            with test.subTest(active=active, refresh=refresh, moving=surface is not None):
+                count.fill_(active)
+                dual.zero_()
+                angular_dual.zero_()
+                torsional_rho.fill_(2.0)
+                rolling_rho.fill_(rolling_seed)
+                wp.launch(
+                    rigid_vbd_kernels.create_update_duals_body_body_contacts(refresh),
+                    dim=capacity,
+                    max_blocks=2,
+                    inputs=[
+                        count,
+                        shape0,
+                        shape1,
+                        zeros,
+                        zeros,
+                        surface,
+                        zeros,
+                        zeros,
+                        normal,
+                        margin,
+                        margin,
+                        shape_body,
+                        poses,
+                        previous,
+                        compliance,
+                        int(refresh),
+                        0.01,
+                        friction,
+                        zeros,
+                        MeshRecoveryData(),
+                        generation,
+                        0.0,
+                        stiffness,
+                        tangent_rho,
+                        stiffness,
+                        torsional_rho,
+                        rolling_rho,
+                        dual,
+                        angular_dual,
+                    ],
+                    block_dim=256,
+                    device=device,
+                )
+                valid = (np.arange(capacity) < active) & (shape1_host == 1)
+                expected = np.zeros((capacity, 3), dtype=np.float32)
+                expected[valid, 2] = 0.5
+                if surface is not None:
+                    expected[valid, 0] = -0.1
+                np.testing.assert_allclose(dual.numpy(), expected, rtol=1.0e-6, atol=0.0)
+                expected_angular = np.zeros_like(expected)
+                expected_angular[valid, 2] = -0.01 if refresh else -0.02
+                np.testing.assert_allclose(angular_dual.numpy(), expected_angular, rtol=1.0e-6, atol=0.0)
+                updated = valid & refresh
+                np.testing.assert_array_equal(torsional_rho.numpy(), np.where(updated, 1.0, 2.0))
+                rolling = rolling_rho.numpy()
+                np.testing.assert_array_equal(rolling[:, 0, 0], np.where(updated, 1.0, 3.0))
+                np.testing.assert_array_equal(rolling[:, 0, 1], np.where(updated, 1.0, 3.0))
+                np.testing.assert_array_equal(rolling[~updated, 1, 0], 1.0)
+                np.testing.assert_array_equal(rolling[~updated, 1, 1], 0.0)
+
+
 def _rigid_contact_reset_ownership(test, device):
     """Contact invalidation covers both endpoints and survives nonidentity slots."""
     with wp.ScopedDevice(device):
@@ -7813,6 +7910,12 @@ add_function_test(
     TestSolverVBD,
     "test_rigid_contact_dual_update_computes_lambda",
     _rigid_contact_dual_update_computes_lambda,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_rigid_contact_dual_worker_coverage",
+    _rigid_contact_dual_worker_coverage,
     devices=devices,
 )
 add_function_test(
