@@ -1399,9 +1399,9 @@ class Model:
         """Tendon names, shape (tendon_count,)."""
         self.tendon_world: wp.array[int] | None = None
         """Owning world for each tendon; -1 denotes the global world."""
-        self.tendon_compliance: wp.array[float] | None = None
+        self.tendon_compliance: wp.array[wp.float32] | None = None
         """Axial strain per unit tension [1/N], shape (tendon_count,). Zero requests an inextensible tendon."""
-        self.tendon_damping: wp.array[float] | None = None
+        self.tendon_damping: wp.array[wp.float32] | None = None
         """Axial force per unit strain rate [N·s], shape (tendon_count,). Must be zero where tendon compliance is zero."""
         self.tendon_guide_count: int = 0
         """Total number of tendon guides (waypoints) across all tendons."""

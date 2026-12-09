@@ -86,7 +86,7 @@ def _evaluate_roller_reaction(
     rest: wp.array[float],
     point_l: wp.array[wp.vec3],
     point_r: wp.array[wp.vec3],
-    compliance: wp.array[float],
+    law: TendonElasticity,
     damping: wp.array[float],
     start_extension: wp.array[float],
     other_rates: wp.array[wp.vec2],
@@ -95,8 +95,6 @@ def _evaluate_roller_reaction(
     guide_r: wp.array[int],
     result: wp.array[wp.vec3],
 ):
-    law = TendonElasticity()
-    law.fixed = compliance
     force, torque, _h_ll, _h_al, _h_aa = evaluate_tendon_force_hessians(
         0,
         1.0 / 60.0,
@@ -149,7 +147,10 @@ def test_vbd_spin_reaction_matches_capstan_projection(test, device):
             contact_l, contact_r = center + np.array([0, radius, 0]), center + np.array([radius, 0, 0])
             direction_l = np.array([np.cos(angle_l), np.sin(angle_l), 0])
             direction_r = np.array([np.sin(angle_r), -np.cos(angle_r), 0])
-            rest = 1.0 - 0.01 * np.array(tensions, dtype=np.float32)
+            rest = 1.0 / (1.0 + 0.01 * np.array(tensions, dtype=np.float32))
+            law = TendonElasticity()
+            law.compliance = wp.array([0.01], dtype=float, device=device)
+            law.segment_tendon = wp.zeros(2, dtype=int, device=device)
             output = wp.zeros(2, dtype=wp.vec3, device=device)
             inputs = [
                 wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
@@ -170,7 +171,7 @@ def test_vbd_spin_reaction_matches_capstan_projection(test, device):
                 wp.array(rest, device=device),
                 wp.array([contact_l - direction_l, contact_r], dtype=wp.vec3, device=device),
                 wp.array([contact_l, contact_r + direction_r], dtype=wp.vec3, device=device),
-                wp.full(2, 0.01, device=device),
+                law,
                 wp.zeros(2, device=device),
                 wp.zeros(2, device=device),
                 wp.zeros(2, dtype=wp.vec2, device=device),
@@ -529,16 +530,10 @@ def test_vbd_tendon_zero_compliance_uses_floor(test, device):
             state_0 = model.state()
             state_1 = model.state()
             solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
-            results.append(
-                (
-                    state_1.body_q.numpy()[body_idx].copy(),
-                    float(solver.tendon_segment_active_compliance.numpy()[0]),
-                )
-            )
+            results.append(state_1.body_q.numpy()[body_idx].copy())
 
-        test.assertTrue(np.isfinite(results[0][0]).all())
-        np.testing.assert_allclose(results[0][0], results[1][0], rtol=0.0, atol=1.0e-6)
-        test.assertEqual(results[0][1], results[1][1])
+        test.assertTrue(np.isfinite(results[0]).all())
+        np.testing.assert_allclose(results[0], results[1], rtol=0.0, atol=1.0e-6)
 
 
 def test_vbd_rolling_chain_tension_matches_accepted_pose(test, device):

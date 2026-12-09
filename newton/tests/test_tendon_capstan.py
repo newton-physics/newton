@@ -3822,13 +3822,12 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
             (10.0, [0.01, 0.01], [100.0, 100.0]),
             (0.1, [0.0, 0.0], [1.0e26, 1.0e26]),
             (0.1, [0.0, 0.0], [0.0, 0.0]),
-            (0.1, [0.0, 0.01], [1.0e26, 100.0]),
-            (0.1, [0.01, 0.0], [100.0, 0.0]),
         ):
             with test.subTest(mu=mu, compliance=compliance, material=material):
                 lambdas = wp.zeros(2)
                 law = TendonElasticity()
-                law.fixed = wp.array(compliance, dtype=float)
+                law.compliance = wp.array([compliance[0]], dtype=float)
+                law.segment_tendon = wp.zeros(2, dtype=int)
                 tension = wp.array(material, dtype=float)
                 reaction = wp.zeros(3, dtype=wp.vec3)
                 deltas = wp.zeros(1, dtype=wp.spatial_vector)
@@ -3911,10 +3910,7 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
 def test_tendon_slip_uses_active_route_segments(test, device):
     """The slip cone should use the current routed neighbors and their physical tension."""
     with wp.ScopedDevice(device):
-        compliance_l = 1.0e-9
-        compliance_r = 1.0e-7
-        rest_l = 1.0 - 1.0e-6
-        rest_r = 1.0 - 1.0e-4
+        force_l, force_r = 40.0, 60.0
         mu = 0.1
 
         body_q = wp.array([wp.transform_identity()], dtype=wp.transform)
@@ -3935,15 +3931,12 @@ def test_tendon_slip_uses_active_route_segments(test, device):
         tendon_guide_active = wp.array([True, False, True, True], dtype=bool)
         tendon_guide_offset = wp.zeros(4, dtype=wp.vec3)
         tendon_guide_axis = wp.array([wp.vec3(0.0, 1.0, 0.0)] * 4, dtype=wp.vec3)
-        seg_rest_length = wp.array([rest_l, 1.0, rest_r], dtype=float)
         seg_attachment_l = wp.array([wp.vec3(-1.0, 0.0, -1.0), wp.vec3(0.0), wp.vec3(1.0, 0.0, 0.0)], dtype=wp.vec3)
         seg_attachment_r = wp.array([wp.vec3(-1.0, 0.0, 0.0), wp.vec3(0.0), wp.vec3(1.0, 0.0, -1.0)], dtype=wp.vec3)
-        seg_compliance = wp.array([compliance_l, 1.0, compliance_r], dtype=float)
         law = TendonElasticity()
-        law.fixed = seg_compliance
-        seg_material_tension = wp.array(
-            [(1.0 - rest_l) / compliance_l, 0.0, (1.0 - rest_r) / compliance_r], dtype=float
-        )
+        law.compliance = wp.array([0.01], dtype=float)
+        law.segment_tendon = wp.zeros(3, dtype=int)
+        seg_material_tension = wp.array([force_l, 0.0, force_r], dtype=float)
         seg_damping_tension = wp.zeros(3, dtype=float)
         seg_lambda = wp.array([-1.0, 0.0, 0.0], dtype=float)
         body_deltas = wp.zeros(1, dtype=wp.spatial_vector)
@@ -3974,10 +3967,6 @@ def test_tendon_slip_uses_active_route_segments(test, device):
             outputs=[body_deltas],
         )
 
-        rest = seg_rest_length.numpy()
-        compliance = seg_compliance.numpy()
-        force_l = (1.0 - float(rest[0])) / float(compliance[0])
-        force_r = (1.0 - float(rest[2])) / float(compliance[2])
         cap_ratio = math.exp(mu * math.pi)
         beta = (cap_ratio - 1.0) / (cap_ratio + 1.0)
         expected_spin_y = -min(1.0, 0.01 * beta * (force_l + force_r))

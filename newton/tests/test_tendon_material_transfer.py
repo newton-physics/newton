@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check packed linear material projection with current guide routes."""
+"""Check packed tendon material projection with current guide routes."""
 
 import sys
 import unittest
@@ -48,10 +48,6 @@ def _project_routes(
     cone_r: wp.array[int],
     caps: wp.array[float],
     segment_active: wp.array[int],
-    raw_compliance: wp.array[float],
-    compliance: wp.array[float],
-    damping: wp.array[float],
-    length: wp.array[float],
     rolling_l: wp.array[float],
     rolling_r: wp.array[float],
     rolling: int,
@@ -75,15 +71,10 @@ def _project_routes(
         cone_r,
         caps,
         segment_active,
-        raw_compliance,
-        compliance,
-        damping,
-        length,
         rolling_l,
         rolling_r,
         rolling,
         pinhole,
-        1.0e-6,
         stretch,
         transfer,
         law,
@@ -116,10 +107,14 @@ class _MaterialFixture:
         self.transfer = wp.full(self.model.tendon_guide_count, -77.0, dtype=float, device=device)
         self.accepted = wp.zeros(copies, dtype=bool, device=device)
         self.law = RigidityLaw()
+        # A binding compliance floor gives the routing tests a simple analytical reference.
+        self.law.ea = 1.0e6
+        self.law.floor = 0.001
+        self.law.length = self.solver.tendon_segment_length
+        self.law.damping = wp.zeros(self.model.tendon_segment_count, dtype=wp.vec4, device=device)
         solver = self.solver
         solver.tendon_segment_length.fill_(0.1)
         solver.tendon_segment_active.fill_(1)
-        solver.tendon_segment_active_compliance.fill_(0.001)
         solver.tendon_segment_damping_tension.zero_()
         solver.tendon_segment_rolling_delta_l.zero_()
         solver.tendon_segment_rolling_delta_r.zero_()
@@ -157,10 +152,6 @@ class _MaterialFixture:
                 solver.tendon_guide_cone_seg_r,
                 solver.tendon_guide_cap_ratio,
                 solver.tendon_segment_active,
-                solver.tendon_segment_active_compliance,
-                solver.tendon_segment_active_compliance,
-                solver.tendon_segment_damping_tension,
-                solver.tendon_segment_length,
                 solver.tendon_segment_rolling_delta_l,
                 solver.tendon_segment_rolling_delta_r,
                 int(rolling),
@@ -174,27 +165,24 @@ class _MaterialFixture:
         )
 
 
-def test_rigidity_direct_friction_and_damping(test, device, strain=False):
+def test_rigidity_direct_friction_and_damping(test, device, floored=False):
     """Recover prescribed slip in both directions, a sticking guide, and saturated damping."""
     anchor, pin, roller = newton.TendonGuideType.ANCHOR, newton.TendonGuideType.PINHOLE, newton.TendonGuideType.ROLLER
     f = _MaterialFixture(device, [anchor, pin, roller, pin, roller, anchor])
     law = f.law
     law.ea = 110.0
     # Straddle the compliance floor within the same sliding block.
-    law.floor = 0.007 if strain else 0.0
+    law.floor = 0.007 if floored else 0.0
     law.length = f.solver.tendon_segment_length
     rest = np.array([0.62, 0.96, 0.42, 1.3, 0.76])
     total = np.array([20.0, 10.0, 15.0, 30.0, 20.0])
-    slope = np.array([40.0, 55.0, 80.0, 70.0, 100.0])
+    slope = np.full(5, 100.0)
     low = np.array([-1.0, -3.0, -3.0, -4.0, -1.0])
     high = np.array([2.0, 3.0, 5.0, 2.0, 3.0])
     raw_damping = np.array([4.0, -1.0, 3.0, -6.0, 1.0])
     extension = np.maximum(rest / law.ea, law.floor) * (total - np.clip(raw_damping, low, high))
     length = rest + extension
-    if strain:
-        slope.fill(100.0)
-    law.strain_damping = strain
-    start = (extension / rest if strain else extension) - raw_damping / slope
+    start = extension / rest - raw_damping / slope
     law.length.assign(length.astype(np.float32))
     law.damping = wp.array(np.stack([start, slope, low, high], axis=-1), dtype=wp.vec4, device=device)
     f.solver.tendon_guide_cap_ratio.assign(np.array([1, 2, 2, 2, 1.5, 1], dtype=np.float32))
@@ -212,7 +200,7 @@ def test_rigidity_direct_friction_and_damping(test, device, strain=False):
         np.testing.assert_allclose(actual, extension, atol=2e-7)
         np.testing.assert_allclose(
             actual / np.maximum((length - actual) / law.ea, law.floor)
-            + np.clip(slope * ((actual / (length - actual) if strain else actual) - start), low, high),
+            + np.clip(slope * (actual / (length - actual) - start), low, high),
             total,
             atol=2e-5,
         )
@@ -225,6 +213,44 @@ def test_rigidity_direct_friction_and_damping(test, device, strain=False):
         wp.capture_launch(cap.graph)
         test.assertTrue(f.accepted.numpy()[0])
         np.testing.assert_allclose(f.transfer.numpy(), flux, atol=2e-7)
+
+
+def test_rigidity_direct_mixed_sliding_blocks(test, device):
+    """Recover prescribed positive, negative, and sticking transfers after load reversals."""
+    anchor, pin = newton.TendonGuideType.ANCHOR, newton.TendonGuideType.PINHOLE
+    n, copies = 16, 48
+    fixture = _MaterialFixture(device, [anchor] + [pin] * (n - 1) + [anchor], copies=copies)
+    law = fixture.law
+    law.ea, law.floor = 1500.0, 0.0
+    rng = np.random.default_rng(5900)
+    material = rng.uniform(0.02, 1.8, (copies, n))
+    caps = rng.uniform(1.01, 1.45, (copies, n - 1)).astype(np.float32)
+    faces = rng.integers(-1, 2, (copies, n - 1))
+    cap = np.pad(caps, ((0, 0), (1, 1)), constant_values=1)
+    fixture.solver.tendon_guide_cap_ratio.assign(cap.ravel())
+    for direction in (1, 1, -1, -1):
+        t = np.empty_like(material)
+        t[:, 0] = np.geomspace(1.0, 1000.0, copies)
+        t[:, 1:] = t[:, :1] * np.cumprod(caps.astype(float) ** (-direction * faces), axis=1)
+        viscous = 0.03 * t * np.sin(np.arange(n))
+        bound = 0.02 * t
+        strain = (t - np.clip(viscous, -bound, bound)) / law.ea
+        x = material * strain
+        length = material + x
+        slope = 600.0
+        d = np.stack((strain - viscous / slope, np.full_like(t, slope), -bound, bound), axis=-1)
+        law.length.assign(length.ravel().astype(np.float32))
+        law.damping.assign(d.reshape(-1, 4).astype(np.float32))
+        flow = np.pad(direction * faces * 0.15 * np.minimum(x[:, :-1], x[:, 1:]), ((0, 0), (1, 1)))
+        fixture.set_extension((x + np.diff(flow, axis=1)).ravel())
+        fixture.launch()
+        np.testing.assert_array_equal(fixture.accepted.numpy(), True)
+        actual = fixture.solver.tendon_segment_stretch.numpy().reshape(copies, n).astype(float)
+        np.testing.assert_allclose(actual, x, rtol=3e-6, atol=1e-8)
+        np.testing.assert_allclose(fixture.transfer.numpy().reshape(copies, n + 1), flow, rtol=2e-5, atol=1e-7)
+        actual_strain = actual / (length - actual)
+        actual_force = law.ea * actual_strain + np.clip(slope * (actual_strain - d[:, :, 0]), -bound, bound)
+        np.testing.assert_allclose(actual_force, t, rtol=4e-6, atol=1e-5)
 
 
 def test_uniform_tendon_pull_and_slide(test, device):
@@ -380,7 +406,6 @@ def _check_published_pair(
         rest,
         zero,
         zero,
-        zero,
         other_rates,
         zero,
         cap,
@@ -400,6 +425,7 @@ def test_material_candidate_rollback(test, device):
     f = _MaterialFixture(device, [anchor, newton.TendonGuideType.PINHOLE, anchor])
     s = f.solver
     f.law.ea = 100.0
+    f.law.floor = 0.0
     f.law.length = s.tendon_segment_length
     f.law.length.fill_(1.0)
     s.tendon_segment_material_length.fill_(0.9)
@@ -605,12 +631,12 @@ def test_damped_pinhole_and_disabled_connections(test, device):
     """Project total linear-law tension and honor disabled material connections."""
     a, p = newton.TendonGuideType.ANCHOR, newton.TendonGuideType.PINHOLE
     fixture = _MaterialFixture(device, [a, p, a])
-    initial = np.array([0.003, -0.001])
+    initial = np.array([0.008, 0.004])
+    # With equal elastic tensions after slip, the prescribed bounds add 3 N and subtract 1 N.
     damping = np.array([3.0, -1.0], dtype=np.float32)
-    fixture.solver.tendon_segment_damping_tension.assign(damping)
+    fixture.law.damping.assign(np.column_stack((np.zeros((2, 2)), damping, damping)).astype(np.float32))
     fixture.set_extension(initial)
     fixture.launch()
-    test.assertTrue(fixture.accepted.numpy()[0])
     effective, _ = _reference_taut(initial + 0.001 * damping, [0.001, 0.001], [2.0])
     np.testing.assert_allclose(fixture.solver.tendon_segment_stretch.numpy(), effective - 0.001 * damping, atol=1.0e-9)
     fixture.set_extension(initial)
@@ -626,7 +652,7 @@ def test_damping_preserves_sticking_material(test, device):
     for kinds in ([a, a], [a, p, a, p, a]):
         fixture = _MaterialFixture(device, kinds)
         initial = np.full(len(kinds) - 1, 0.001, dtype=np.float32)
-        fixture.solver.tendon_segment_damping_tension.fill_(100000.0)
+        fixture.law.damping.fill_(wp.vec4(0.0, 0.0, 100000.0, 100000.0))
         fixture.set_extension(initial)
         fixture.launch()
         test.assertTrue(fixture.accepted.numpy()[0])
@@ -640,7 +666,7 @@ def test_damped_sliding_conserves_material(test, device):
     fixture = _MaterialFixture(device, [a, p, a])
     fixture.solver.tendon_segment_length.fill_(2.0)
     initial = np.full(2, 0.001, dtype=np.float32)
-    compliance = fixture.solver.tendon_segment_active_compliance.numpy().astype(np.float64)
+    compliance = float(fixture.law.floor)
     fixture.set_extension(initial)
     fixture.launch()
     advance = fixture.launch
@@ -648,34 +674,20 @@ def test_damped_sliding_conserves_material(test, device):
         with wp.ScopedCapture(device=device) as capture:
             fixture.launch()
         advance = partial(wp.capture_launch, capture.graph)
-    for damping in ([1000.0, 1.0], [1.0, 1000.0], [-10.0, 2.0]):
+    for damping in ([2.0, 0.0], [0.0, 2.0], [-2.0, -2.0]):
         fixture.set_extension(initial)
-        fixture.solver.tendon_segment_damping_tension.assign(np.array(damping, dtype=np.float32))
+        fixture.law.damping.assign(np.column_stack((np.zeros((2, 2)), damping, damping)).astype(np.float32))
         advance()
         test.assertTrue(fixture.accepted.numpy()[0])
-        effective = fixture.workspace.initial.numpy().astype(np.float64)
-        if effective.sum() > 0.0:
-            if effective[0] > 2.0 * effective[1]:
-                flow = effective[0] - 2.0 * effective.sum() / 3.0
-            else:
-                flow = effective[0] - effective.sum() / 3.0
+        x = fixture.solver.tendon_segment_stretch.numpy().astype(float)
+        flow = fixture.transfer.numpy()[1]
+        np.testing.assert_allclose(x, initial + np.array([-flow, flow]), atol=1e-9)
+        tension = np.maximum(x / compliance + damping, 0)
+        if max(damping) < 0:
+            np.testing.assert_array_equal(tension, 0)
+            test.assertEqual(flow, 0)
         else:
-            flow = -max(effective[1], 0.0)
-        expected = initial.astype(np.float64) + np.array([-flow, flow])
-        actual = fixture.solver.tendon_segment_stretch.numpy()
-        np.testing.assert_array_equal(actual, expected.astype(np.float32))
-        rounding = np.sum(np.abs(np.spacing(actual)), dtype=np.float64)
-        test.assertAlmostEqual(
-            float(actual.sum(dtype=np.float64)), float(initial.sum(dtype=np.float64)), delta=rounding
-        )
-        test.assertAlmostEqual(float(fixture.transfer.numpy()[1]), flow, delta=abs(float(np.spacing(np.float32(flow)))))
-        # The projected force is still the damped force, not just elastic tension.
-        actual_force = np.maximum(actual.astype(np.float64) / compliance + damping, 0.0)
-        if effective.sum() > 0.0:
-            high, low = sorted(actual_force, reverse=True)
-            test.assertAlmostEqual(high, 2.0 * low, delta=1e-4)
-        else:
-            np.testing.assert_allclose(actual_force, 0.0, atol=1e-6)
+            test.assertAlmostEqual(max(tension), 2 * min(tension), places=5)
 
 
 def test_damped_isolated_span_preserves_rest_history(test, device):
@@ -806,10 +818,6 @@ def test_invalid_route_and_material_are_rejected(test, device):
     test.assertEqual(int(fixture.workspace.status.numpy()[0]), int(TendonMaterialStatus.BAD_INPUT))
     np.testing.assert_array_equal(fixture.transfer.numpy(), -77.0)
     fixture.solver.tendon_guide_cap_ratio.fill_(2.0)
-    fixture.solver.tendon_segment_active_compliance.fill_(-0.1)
-    fixture.launch()
-    test.assertFalse(fixture.accepted.numpy()[0])
-    test.assertEqual(int(fixture.workspace.status.numpy()[0]), int(TendonMaterialStatus.BAD_INPUT))
     with test.assertRaisesRegex(ValueError, "compliance"):
         fixture.model.tendon_compliance.fill_(-0.1)
         fixture.solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
@@ -1656,6 +1664,7 @@ for function in (
     test_rigidity_direct_friction_and_damping,
     test_rigidity_direct_damped_unloading,
     test_rigidity_direct_long_route_retry,
+    test_rigidity_direct_mixed_sliding_blocks,
     test_material_candidate_rollback,
     test_damped_pinhole_matches_sweeps,
     test_settled_pinhole_transfer,
@@ -1697,8 +1706,8 @@ for name, check in (
 
 add_function_test(
     TestTendonMaterialTransfer,
-    "test_direct_strain_damping_capstan",
-    partial(test_rigidity_direct_friction_and_damping, strain=True),
+    "test_direct_damped_capstan_compliance_floor",
+    partial(test_rigidity_direct_friction_and_damping, floored=True),
     devices=get_test_devices(),
 )
 

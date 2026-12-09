@@ -14,9 +14,8 @@ from .tendon_material import TendonMaterialStatus, _redistribute_slack, _scratch
 class RigidityLaw:
     ea: float
     floor: float
-    strain_damping: bool
     length: wp.array[float]
-    # Step-start strain or elongation, matching damping slope, and signed force bounds [N].
+    # Step-start strain, viscosity/dt, and signed force bounds [N].
     damping: wp.array[wp.vec4]
 
 
@@ -36,8 +35,9 @@ def _rational_root(y: wp.float64, length: wp.float64, ea: wp.float64, slope: wp.
 
 
 @wp.func
-def _inverse_branch(y: wp.float64, length: wp.float64, ea: wp.float64, min_c: wp.float64, slope: wp.float64):
-    return wp.max(_rational_root(y, length, ea, slope), y / (wp.float64(1.0) / min_c + slope))
+def _elastic_extension(y: wp.float64, length: wp.float64, ea: wp.float64, floor: wp.float64):
+    force = wp.max(y, wp.float64(0.0))
+    return wp.max(length * (force / (ea + force)), force * floor)
 
 
 @wp.func
@@ -49,25 +49,21 @@ def _extension(law: RigidityLaw, seg: int, tension: wp.float64):
     d = law.damping[seg]
     zero = wp.float64(0.0)
     if d[2] == d[3]:
-        return _inverse_branch(tension - wp.float64(d[2]), length, ea, c, zero)
+        return _elastic_extension(tension - wp.float64(d[2]), length, ea, c)
     slope = wp.float64(d[1])
     y = tension + slope * wp.float64(d[0])
-    if law.strain_damping:
-        # Elastic and viscous forces share strain until the elastic compliance reaches its floor.
-        strain = wp.max(y / (ea + slope), zero)
-        x = length * (strain / (wp.float64(1.0) + strain))
-        if length - x < wp.max(ea * c, wp.float64(1.0e-6)):
-            x = wp.max(x, _rational_root(y, length, slope, wp.float64(1.0) / c))
-            x = wp.max(x, y / (wp.float64(1.0) / c + slope / wp.float64(1.0e-6)))
-            strain = x / wp.max(length - x, wp.float64(1.0e-6))
-        v = slope * (strain - wp.float64(d[0]))
-    else:
-        x = _inverse_branch(y, length, ea, c, slope)
-        v = slope * (x - wp.float64(d[0]))
+    # Elastic and viscous forces share strain until the elastic compliance reaches its floor.
+    strain = wp.max(y / (ea + slope), zero)
+    x = length * (strain / (wp.float64(1.0) + strain))
+    if length - x < wp.max(ea * c, wp.float64(1.0e-6)):
+        x = wp.max(x, _rational_root(y, length, slope, wp.float64(1.0) / c))
+        x = wp.max(x, y / (wp.float64(1.0) / c + slope / wp.float64(1.0e-6)))
+        strain = x / wp.max(length - x, wp.float64(1.0e-6))
+    v = slope * (strain - wp.float64(d[0]))
     if v < wp.float64(d[2]):
-        x = _inverse_branch(tension - wp.float64(d[2]), length, ea, c, zero)
+        x = _elastic_extension(tension - wp.float64(d[2]), length, ea, c)
     elif v > wp.float64(d[3]):
-        x = _inverse_branch(tension - wp.float64(d[3]), length, ea, c, zero)
+        x = _elastic_extension(tension - wp.float64(d[3]), length, ea, c)
     return x
 
 
@@ -77,7 +73,7 @@ def _force(law: RigidityLaw, seg: int, x: wp.float64):
         return wp.float64(0.0)
     d = law.damping[seg]
     c = wp.max(wp.float64(law.floor), wp.max(wp.float64(law.length[seg]) - x, wp.float64(1e-6)) / wp.float64(law.ea))
-    measure = x / wp.max(wp.float64(law.length[seg]) - x, wp.float64(1.0e-6)) if law.strain_damping else x
+    measure = x / wp.max(wp.float64(law.length[seg]) - x, wp.float64(1.0e-6))
     viscous = wp.clamp(wp.float64(d[1]) * (measure - wp.float64(d[0])), wp.float64(d[2]), wp.float64(d[3]))
     return wp.max(x / c + viscous, wp.float64(0.0))
 
@@ -95,10 +91,36 @@ def _tension_slope(law: RigidityLaw, seg: int, x: wp.float64):
     tangent = ea * strain_slope if rest > ea * floor else wp.float64(1.0) / floor
     d = law.damping[seg]
     if d[2] < d[3]:
-        visc = wp.float64(d[1]) * ((x * inv_rest if law.strain_damping else x) - wp.float64(d[0]))
+        visc = wp.float64(d[1]) * (x * inv_rest - wp.float64(d[0]))
         if wp.float64(d[2]) < visc and visc < wp.float64(d[3]):
-            tangent += wp.float64(d[1]) * (strain_slope if law.strain_damping else wp.float64(1.0))
+            tangent += wp.float64(d[1]) * strain_slope
     return tangent
+
+
+@wp.func
+def _inverse_tangent(law: RigidityLaw, seg: int, t: wp.float64):
+    """Return extension and d(extension)/d(log tension) on the active material branch."""
+    ea = wp.float64(law.ea)
+    length = wp.float64(law.length[seg])
+    d = law.damping[seg]
+    stiffness = ea
+    y = t - wp.float64(d[2])
+    if d[2] != d[3]:
+        slope = wp.float64(d[1])
+        stiffness += slope
+        y = t + slope * wp.float64(d[0])
+        # At the unconstrained strain the viscous force is t - EA*strain.
+        viscous = t - ea * wp.max(y / stiffness, wp.float64(0.0))
+        if viscous < wp.float64(d[2]) or viscous > wp.float64(d[3]):
+            stiffness = ea
+            y = t - wp.clamp(viscous, wp.float64(d[2]), wp.float64(d[3]))
+    if y > wp.float64(0.0):
+        inv = wp.float64(1.0) / (stiffness + y)
+        rest = length * (stiffness * inv)
+        if rest > wp.max(wp.float64(1e-6), ea * wp.float64(law.floor)):
+            return length * (y * inv), (t * inv) * rest
+    x = _extension(law, seg, t)
+    return x, t / _tension_slope(law, seg, x)
 
 
 @wp.func
@@ -112,11 +134,11 @@ def _balance(
     for j in range(end - first + 1):
         i = end - j
         seg = w.ids[row + i]
-        x = _extension(law, seg, t)
+        x, slope = _inverse_tangent(law, seg, t)
         trial = wp.float64(w.trial[seg])
         value += x - trial
         scale += wp.abs(x) + wp.abs(trial)
-        log_slope += t / _tension_slope(law, seg, x)
+        log_slope += slope
         if i > first:
             k = wp.float64(w.cap[row + i - 1])
             if warm:
@@ -216,10 +238,192 @@ def _publish(w: Any, law: RigidityLaw, row: int, n: int, tensions: wp.array[wp.f
 
 
 @wp.func
+def _block_extension(c: wp.vec3d, d: wp.vec4d, u: wp.float64):
+    # T/EA = strain + viscous force/EA. On the free damping branch both forces
+    # are linear in strain; at either stroke bound only the elastic force varies.
+    y = c[1] * u
+    visc = d[1] * (y - d[0])
+    strain = y - wp.clamp(visc, d[2], d[3])
+    inv = wp.float64(1.0) / (wp.float64(1.0) + strain)
+    scale = wp.float64(1.0) - d[1] if d[2] < visc and visc < d[3] else wp.float64(1.0)
+    return c[0] * (strain * inv), (c[0] * inv) * (c[1] * scale * inv)
+
+
+@wp.func
+def _try_blocks(w: Any, law: RigidityLaw, row: int, n: int, faces: wp.array[int]):
+    """Balance each sliding block at one scalar tension, then certify the proposed transfers."""
+    zero = wp.float64(0.0)
+    one = wp.float64(1.0)
+    ea = wp.float64(law.ea)
+    inv_ea = one / ea
+    coeff = _scratch(shape=32, dtype=wp.vec3d)
+    damp = _scratch(shape=32, dtype=wp.vec4d)
+    flows = _scratch(shape=32, dtype=wp.float64)
+    first = int(0)
+    weight = one
+    target = zero
+    scale = zero
+    nominal = zero
+    previous_t = zero
+    previous_k = one
+    previous_face = int(0)
+    for i in range(n):
+        idx = row + i
+        seg = w.ids[idx]
+        trial = wp.float64(w.trial[seg])
+        length = wp.float64(law.length[seg])
+        d = law.damping[seg]
+        if not (
+            wp.isfinite(length)
+            and length > zero
+            and wp.isfinite(trial)
+            and wp.isfinite(d[0])
+            and wp.isfinite(d[1])
+            and wp.isfinite(d[2])
+            and wp.isfinite(d[3])
+            and d[1] >= 0.0
+            and d[2] <= d[3]
+        ):
+            return False
+        coefficient = wp.float64(d[1])
+        damp[i] = wp.vec4d(
+            wp.float64(d[0]), coefficient / (ea + coefficient), wp.float64(d[2]) * inv_ea, wp.float64(d[3]) * inv_ea
+        )
+        coeff[i] = wp.vec3d(length, weight, trial)
+        target += trial
+        scale += wp.abs(trial)
+        nominal += length * weight
+        face = faces[i]
+        if face != 0:
+            if face != -1 and face != 1:
+                return False
+            k = wp.float64(w.cap[idx])
+            weight = weight / k if face > 0 else weight * k
+            continue
+        u = target / nominal
+        if not (u > zero):
+            return False
+        for _it in range(6):
+            surplus = -target
+            derivative = zero
+            for j in range(first, i + 1):
+                x, dx = _block_extension(coeff[j], damp[j], u)
+                surplus += x
+                derivative += dx
+            if wp.abs(surplus) <= wp.float64(4e-15) * scale:
+                break
+            u -= surplus / derivative
+        flow = zero
+        for j in range(first, i + 1):
+            c = coeff[j]
+            x, _dx = _block_extension(c, damp[j], u)
+            incoming = flow
+            flow += c[2] - x
+            if j == i:
+                if not (wp.abs(flow) <= wp.float64(1e-12) * (scale + target)):
+                    return False
+                flow = zero
+            # Certify the extension reconstructed from the transfers actually published.
+            x = (c[2] + incoming) - flow
+            fs = w.ids[row + j]
+            if not (x > zero and wp.float32(x) <= law.length[fs] - 1e-6):
+                return False
+            t = _force(law, fs, x)
+            if not (wp.isfinite(t) and t > zero):
+                return False
+            if j > 0:
+                tol = wp.float64(1e-12) * wp.max(t, previous_t)
+                left = previous_t - previous_k * t
+                right = t - previous_k * previous_t
+                if (
+                    left > tol
+                    or right > tol
+                    or (previous_face > 0 and left < -tol)
+                    or (previous_face < 0 and right < -tol)
+                ):
+                    return False
+            if j < n - 1:
+                previous_k = wp.float64(w.cap[row + j])
+                previous_face = faces[j]
+                if previous_k != one and wp.float64(previous_face) * flow < -wp.float64(1e-12) * scale:
+                    return False
+            previous_t = t
+            flows[j] = flow
+        first = i + 1
+        target = zero
+        scale = zero
+        nominal = zero
+        weight = one
+    for i in range(n):
+        w.transfer[row + i] = flows[i]
+        w.faces[row + i] = faces[i]
+    return True
+
+
+@wp.func
+def _predict_sliding_faces(w: Any, law: RigidityLaw, row: int, n: int, faces: wp.array[int]):
+    """Estimate the active faces using segment tangents; the nonlinear solve verifies this guess."""
+    prefix = _scratch(shape=32, dtype=wp.float64)
+    line = _scratch(shape=32, dtype=wp.vec3d)
+    zero = wp.float64(0.0)
+    for i in range(n):
+        idx = row + i
+        seg = w.ids[idx]
+        x = wp.float64(w.trial[seg])
+        length = wp.float64(law.length[seg])
+        if not (length > zero and wp.isfinite(x)):
+            return False
+        ext = wp.max(x, zero)
+        tangent = _tension_slope(law, seg, ext)
+        c = wp.float64(1.0) / tangent
+        # Linearize on the tensile side at zero so a slack trial retains its deficit.
+        rhs = (x - ext) + c * _force(law, seg, ext)
+        k = wp.float64(w.cap[idx]) if i < n - 1 else wp.float64(1.0)
+        line[i] = wp.vec3d(rhs, c, k)
+        weight = wp.float64(1.0)
+        end = rhs / c
+        for j in range(i):
+            prev = i - j - 1
+            coeff = line[prev]
+            t = wp.max(end, zero) * weight
+            if prefix[prev] > coeff[2] * t:
+                weight *= coeff[2]
+            elif prefix[prev] * coeff[2] < t or end < zero:
+                weight /= coeff[2]
+            else:
+                break
+            rhs += coeff[0]
+            c += weight * coeff[1]
+            end = rhs / c
+        prefix[i] = wp.max(end, zero)
+    t = prefix[n - 1]
+    if not (t > zero):
+        return False
+    for j in range(n - 1):
+        i = n - 2 - j
+        k = line[i][2]
+        left = prefix[i]
+        faces[i] = 1 if left > k * t else (-1 if left * k < t else 0)
+        t = wp.clamp(left, t / k, k * t)
+    return True
+
+
+@wp.func
 def project_rigidity_component(w: Any, law: RigidityLaw, row: int, n: int):
+    faces = _scratch(shape=32, dtype=int)
+    faces[n - 1] = 0
+    if w.valid[row] != 0:
+        for i in range(n - 1):
+            faces[i] = w.faces[row + i]
+        if _try_blocks(w, law, row, n, faces):
+            w.status[row] = int(TendonMaterialStatus.WARM)
+            return
+    if _predict_sliding_faces(w, law, row, n, faces) and _try_blocks(w, law, row, n, faces):
+        w.valid[row] = 1
+        w.status[row] = int(TendonMaterialStatus.COLD)
+        return
     zero = wp.float64(0.0)
     total = wp.float64(0.0)
-    w.pieces[row] = 0
     for i in range(n):
         seg = w.ids[row + i]
         d = law.damping[seg]
@@ -248,7 +452,6 @@ def project_rigidity_component(w: Any, law: RigidityLaw, row: int, n: int):
 
     t = _scratch(shape=32, dtype=wp.float64)
     m = _scratch(shape=32, dtype=wp.float64)
-    faces = _scratch(shape=32, dtype=int)
     faces[n - 1] = 0
     if w.valid[row] != 0:
         first = int(0)

@@ -60,7 +60,6 @@ _TENDON_SEGMENT_STATE_FIELDS = (
     "tendon_segment_active",
     "tendon_segment_active_guide_l",
     "tendon_segment_active_guide_r",
-    "tendon_segment_active_compliance",
     "tendon_segment_active_damping",
 )
 _TENDON_GUIDE_STATE_FIELDS = (
@@ -236,7 +235,6 @@ class TendonStateMixin:
             self.tendon_segment_active,
             self.tendon_segment_active_guide_l,
             self.tendon_segment_active_guide_r,
-            self.tendon_segment_active_compliance,
             self.tendon_segment_active_damping,
             self.tendon_guide_active,
             self.tendon_guide_active_step,
@@ -480,6 +478,7 @@ class TendonStateMixin:
         self._tendon_material_workspace = None
         self._tendon_material_failure = None
         self._tendon_elasticity = TendonElasticity()
+        self._tendon_compliance_floor = 0.0
         if model.tendon_count:
             self._bind_tendon_elasticity(model)
         if self.tendon_material_direct:
@@ -533,7 +532,6 @@ class TendonStateMixin:
             self.tendon_segment_active = None
             self.tendon_segment_active_guide_l = None
             self.tendon_segment_active_guide_r = None
-            self.tendon_segment_active_compliance = None
             self.tendon_segment_active_damping = None
             self.tendon_guide_active = None
             self.tendon_guide_active_step = None
@@ -569,7 +567,6 @@ class TendonStateMixin:
             self.tendon_segment_active = wp.ones(model.tendon_segment_count, dtype=wp.int32)
             self.tendon_segment_active_guide_l = wp.zeros(model.tendon_segment_count, dtype=wp.int32)
             self.tendon_segment_active_guide_r = wp.zeros(model.tendon_segment_count, dtype=wp.int32)
-            self.tendon_segment_active_compliance = wp.zeros(model.tendon_segment_count, dtype=float)
             self.tendon_segment_active_damping = wp.zeros(model.tendon_segment_count, dtype=float)
             self.tendon_guide_active = wp.ones(model.tendon_guide_count, dtype=bool)
             self.tendon_guide_active_step = wp.ones(model.tendon_guide_count, dtype=bool)
@@ -604,7 +601,6 @@ class TendonStateMixin:
             )
             self.tendon_guide_seg_left = wp.array(guide_seg_left, dtype=wp.int32, device=model.device)
             self.tendon_guide_tendon = wp.array(guide_tendon, dtype=wp.int32, device=model.device)
-            self._tendon_elasticity.fixed = self.tendon_segment_active_compliance
             self._tendon_elasticity.segment_tendon = wp.array(guide_tendon[seg_guide_l], dtype=int)
 
             rest_np = model.tendon_segment_material_length.numpy().copy()
@@ -720,14 +716,12 @@ class TendonStateMixin:
                 self.tendon_segment_attachment_l_local_step,
                 self.tendon_segment_attachment_r_local_step,
                 int(initialize),
-                compliance_floor,
             ],
             outputs=[
                 self.tendon_segment_route_rest_length,
                 self.tendon_segment_active,
                 self.tendon_segment_active_guide_l,
                 self.tendon_segment_active_guide_r,
-                self.tendon_segment_active_compliance,
                 self.tendon_segment_active_damping,
             ],
             device=model.device,
@@ -1024,7 +1018,6 @@ class TendonStateMixin:
                 self.tendon_segment_active,
                 self.tendon_segment_active_guide_l,
                 self.tendon_segment_active_guide_r,
-                self.tendon_segment_active_compliance,
                 self.tendon_segment_active_damping,
                 self.tendon_guide_active,
                 self.tendon_guide_active_step,

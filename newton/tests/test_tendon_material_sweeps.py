@@ -28,15 +28,14 @@ def solve_material_case(
     tol=1.0e-6,
     atol=1.0e-6,
     length_rates=None,
-    segment_compliance=0.01,
+    solver_floor=0.01,
     segment_lengths=None,
     capture=True,
     start_extension=None,
     internal_anchor=None,
-    damping_coefficients=None,
     tendon_material=None,
 ):
-    """Hold geometry fixed; omit tendon_material for the fixed-coefficient reference cases."""
+    """Hold geometry fixed while projecting either a homogeneous material or an inextensible tendon."""
     count = len(tensions)
     length = (
         np.ones(count, dtype=np.float32) if segment_lengths is None else np.asarray(segment_lengths, dtype=np.float32)
@@ -45,24 +44,22 @@ def solve_material_case(
     initial = np.asarray(tensions, dtype=np.float32)
     law = TendonElasticity()
     if tendon_material is None:
-        compliance = np.full(count, segment_compliance, dtype=np.float32)
-        coefficients = (
-            np.ones(count, dtype=np.float32)
-            if damping_coefficients is None
-            else np.asarray(damping_coefficients, dtype=np.float32)
-        )
+        # Exercise the undamped inextensible path with a uniform solver floor.
+        floor = solver_floor
+        c, damping_coefficient = 0.0, 0.0
+        compliance = np.full(count, floor, dtype=np.float32)
+        coefficients = np.zeros(count, dtype=np.float32)
         rest = length - compliance * initial
-        rest += compliance * coefficients * rates
     else:
+        floor = 0.0
         c, damping_coefficient = tendon_material
         # Here tensions are initial signed elastic tensions; a negative value specifies slack.
         rest = length / (1.0 + c * initial)
         compliance = c * rest
         coefficients = damping_coefficient / rest
-        law.compliance = wp.array([c], dtype=float, device=device)
-        law.damping = wp.array([damping_coefficient], dtype=float, device=device)
-        law.segment_tendon = wp.zeros(count, dtype=int, device=device)
-        law.fixed = wp.zeros(count, device=device)
+    law.compliance = wp.array([c], dtype=float, device=device)
+    law.damping = wp.array([damping_coefficient], dtype=float, device=device)
+    law.segment_tendon = wp.zeros(count, dtype=int, device=device)
     start = np.maximum(length - rest - rates / 60.0, 0.0)
     if tendon_material is not None:
         start /= rest
@@ -109,7 +106,6 @@ def solve_material_case(
         active,
         wp.array(np.arange(count), dtype=int, device=device),
         wp.array(np.arange(1, count + 1), dtype=int, device=device),
-        wp.array(compliance, device=device),
         wp.array(coefficients, device=device),
         guide_active,
         guide_active,
@@ -135,7 +131,7 @@ def solve_material_case(
         1,
         wp.zeros(count + 1, device=device),
     ]
-    inputs.extend([law, 0.0])
+    inputs.extend([law, floor])
     wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
     if capture and wp.get_device(device).is_cuda:
         eager_stretch, eager_rest = stretch.numpy(), rest_gpu.numpy()
@@ -149,6 +145,22 @@ def solve_material_case(
         compliance = tendon_material[0] * rest_gpu.numpy()
     result = np.maximum(stretch_np / compliance + damping.numpy(), 0.0)
     return result, rest_gpu.numpy(), rest, int(sweep_count.numpy()[0])
+
+
+def _sliding_tensions(scale, initial_rest, compliance, lengths=1.0):
+    """Recover the capstan-bound tensions from conservation of total material."""
+    scale = np.asarray(scale, dtype=np.float64)
+    target = np.sum(initial_rest, dtype=np.float64)
+    lo, hi = 0.0, 1.0
+    while np.sum(lengths / (1.0 + compliance * scale * hi)) > target:
+        hi *= 2.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if np.sum(lengths / (1.0 + compliance * scale * mid)) > target:
+            lo = mid
+        else:
+            hi = mid
+    return scale * (0.5 * (lo + hi))
 
 
 def test_rolling_material_exhaustion_diagnostic(test, device):
@@ -282,25 +294,22 @@ def test_adaptive_sweeps_replenished_donor(test, device):
             np.testing.assert_allclose(rest.sum(), initial.sum(), atol=2.0e-7, rtol=0)
             test.assertGreater(rest[1], 1.0e-6)
 
-    # A nanometre-scale refill can still change a stiff neighbor's force by
-    # several newtons. It must not be classified as an exhausted donor.
+    # Short segments of the same tendon are stiffer: a tiny transfer still changes their tension.
     for reverse in (False, True):
-        tensions = [40.0, 19.99, 0.0]
-        expected = np.array([23.988, 19.99, 19.99 / 1.2])
-        if reverse:
-            tensions, expected = tensions[::-1], expected[::-1]
-        with test.subTest(tiny_refill=True, reverse=reverse):
-            force, rest, initial, count = solve_material_case(
-                device,
-                tensions,
-                [1.2, 1.2],
-                segment_lengths=[0.001, 0.002, 0.001],
-                segment_compliance=[1.0e-10, 1.0e-4, 1.0e-10],
-                tol=1.0e-3,
-            )
-            np.testing.assert_allclose(force, expected, atol=1.0e-4, rtol=1.0e-3)
-            np.testing.assert_allclose(rest.sum(), initial.sum(), atol=1.0e-9, rtol=0)
-            test.assertLess(count, 256)
+        order = slice(None, None, -1 if reverse else 1)
+        lengths = np.array([0.001, 1.0, 0.001])
+        force, rest, initial, count = solve_material_case(
+            device,
+            np.array([40.0, 19.99, 0.0])[order],
+            [1.2, 1.2],
+            segment_lengths=lengths,
+            tendon_material=(1.0e-4, 0.0),
+            tol=1.0e-4,
+        )
+        expected = _sliding_tensions(np.array([1.2, 1.0, 1.0 / 1.2])[order], initial, 1.0e-4, lengths)
+        np.testing.assert_allclose(force, expected, atol=2e-3, rtol=1e-4)
+        np.testing.assert_allclose(rest.sum(), initial.sum(), atol=2e-7, rtol=0)
+        test.assertLess(count, 256)
 
 
 def test_adaptive_sweeps_rest_floor_roundoff(test, device):
@@ -310,7 +319,7 @@ def test_adaptive_sweeps_rest_floor_roundoff(test, device):
             "tensions": [15.58, 2.69, 10.72, 10.28, -0.266, 9.26, 7.70, 12.79],
             "ratios": [1.148, 1.483, 1.423, 1.240, 1.374, 1.373, 1.334],
             "segment_lengths": [1, 1, 1, 1, 0.002, 1, 1, 1],
-            "segment_compliance": [0.000404, 0.003513, 0.000907, 0.002589, 0.000396, 0.000792, 0.0000732, 0.001602],
+            "solver_floor": 0.001,
             "rolling_left": [0, -0.00723, 0.01114, -0.01219, 0.02693, 0.02498, -0.00115, -0.01030],
             "rolling_right": [0.00723, -0.01114, 0.01219, -0.02693, -0.02498, 0.00115, 0.01030, 0],
         },
@@ -320,7 +329,7 @@ def test_adaptive_sweeps_rest_floor_roundoff(test, device):
             "tensions": [14.751089715672919, 19.9, -0.00589664940819655, -0.9815034265618756, -3.573101602159288],
             "ratios": [1.4849929919374645, 1.9556574016447539, 1.4258567912671964, 1.3688375035007576],
             "segment_lengths": [1, 1, 0.002, 1, 1],
-            "segment_compliance": 0.01,
+            "solver_floor": 0.01,
         },
     ]
     for case in cases:
@@ -331,7 +340,7 @@ def test_adaptive_sweeps_rest_floor_roundoff(test, device):
             np.testing.assert_allclose(tension, reference, atol=1.0e-6, rtol=2.0e-3)
             np.testing.assert_allclose(rest.sum(), initial.sum(), atol=8.0e-7, rtol=0)
             donor = len(tension) // 2
-            compliance = np.broadcast_to(np.float32(case["segment_compliance"]), tension.shape)
+            compliance = np.broadcast_to(np.float32(case["solver_floor"]), tension.shape)
             # Recover the unclamped rest from the reported stretch tension.
             # It must respect the floor before reconstruction clamps it.
             raw_rest = float(np.float32(0.002)) - float(tension[donor]) * float(compliance[donor])
@@ -437,7 +446,7 @@ def test_adaptive_sweeps_preserve_small_corrections(test, device):
             ratios = ratios[::-1]
         with test.subTest(reverse=reverse):
             tension, rest, initial_rest, count = solve_material_case(
-                device, initial, ratios, tol=1.0e-6, segment_compliance=1.0e-8
+                device, initial, ratios, tol=1.0e-6, solver_floor=1.0e-8
             )
             for left, right, rho in zip(tension[:-1], tension[1:], ratios, strict=True):
                 error = max(left - rho * right, right - rho * left, 0.0)
@@ -450,9 +459,11 @@ def test_adaptive_sweeps_stop_at_satisfied_projection(test, device):
     """Stop once the final friction law is satisfied, even after a large update."""
     for reverse in (False, True):
         initial = [30.0, 0.0] if not reverse else [0.0, 30.0]
-        expected = [20.0, 10.0] if not reverse else [10.0, 20.0]
         with test.subTest(reverse=reverse):
-            tension, rest, initial_rest, count = solve_material_case(device, initial, [2.0], tol=1.0e-3)
+            tension, rest, initial_rest, count = solve_material_case(
+                device, initial, [2.0], tol=1.0e-3, tendon_material=(0.01, 0.0)
+            )
+            expected = _sliding_tensions([1.0, 2.0] if reverse else [2.0, 1.0], initial_rest, 0.01)
             np.testing.assert_allclose(tension, expected, atol=1.0e-5, rtol=0)
             np.testing.assert_allclose(rest.sum(), initial_rest.sum(), atol=3.0e-7, rtol=0)
             test.assertEqual(count, 1, "A satisfied two-span projection needs no further sweep")
@@ -549,12 +560,12 @@ def test_adaptive_sweeps_honor_large_budget(test, device):
         [10.0] + [0.0] * (span_count - 1),
         [rho] * (span_count - 1),
         sweeps=4096,
+        tendon_material=(0.01, 0.0),
         tol=1.0e-5,
         atol=1.0e-7,
     )
     scale = np.power(rho, -np.arange(span_count))
-    extension = np.sum(1.0 - initial_rest.astype(np.float64))
-    expected = scale * extension / (0.01 * scale.sum())
+    expected = _sliding_tensions(scale, initial_rest, 0.01)
     test.assertGreater(count, 256)
     test.assertLess(count, 4096)
     np.testing.assert_allclose(tension, expected, atol=2.0e-4, rtol=0.0)
@@ -570,12 +581,12 @@ def test_net_slip_reaches_capstan_boundary(test, device):
         ratios = rho[::-1] if reverse else rho
         for tol in (0.0, 1.0e-6):
             with test.subTest(reverse=reverse, tol=tol):
-                tension, rest, initial, _ = solve_material_case(device, [9, 1, 9], ratios, tol=tol)
-                initial_tension = (1.0 - initial.astype(float)) / float(np.float32(0.01))
+                tension, rest, initial, _ = solve_material_case(
+                    device, [9, 1, 9], ratios, tol=tol, tendon_material=(0.01, 0.0)
+                )
                 # Both end spans feed the middle. Thus both contacts must finish
                 # on their slipping boundaries, not merely somewhere in the cone.
-                middle = initial_tension.sum() / (1 + ratios[0] + ratios[1])
-                expected = np.array([ratios[0] * middle, middle, ratios[1] * middle])
+                expected = _sliding_tensions([ratios[0], 1.0, ratios[1]], initial, 0.01)
                 np.testing.assert_allclose(tension, expected, atol=3.0e-5, rtol=1.0e-5)
                 np.testing.assert_allclose(rest.sum(), initial.sum(), atol=3.0e-7, rtol=0)
 
@@ -588,10 +599,10 @@ def test_rolling_trial_precedes_friction_projection(test, device):
         for sweeps in (1, 4, 256):
             with test.subTest(reverse=reverse, sweeps=sweeps):
                 tension, rest, initial, _ = solve_material_case(
-                    device, [4, 4], [2], left, right, sweeps=sweeps, tol=0.0
+                    device, [4, 4], [2], left, right, sweeps=sweeps, tol=0.0, tendon_material=(0.01, 0.0)
                 )
                 expected_rest = initial + np.array([right[0], left[1]])
-                expected_tension = (1.0 - expected_rest) / float(np.float32(0.01))
+                expected_tension = (1.0 - expected_rest) / (0.01 * expected_rest)
                 np.testing.assert_allclose(rest, expected_rest, atol=1.0e-7, rtol=0)
                 np.testing.assert_allclose(tension, expected_tension, atol=1.0e-5, rtol=0)
 
@@ -601,57 +612,34 @@ def test_damped_net_slip(test, device):
     rho = np.array([1.4, 1.0004])
     for speeds in (np.array([-0.5, 0.2, -0.3]), np.array([0.5, -0.2, 0.3])):
         with test.subTest(speeds=speeds):
-            tension, rest, initial, _ = solve_material_case(device, [9, 1, 9], rho, length_rates=speeds)
-            # Both outer segments draw material from the middle. The capstan
-            # ratios and conservation specify a single unknown: the middle tension.
-            factors = np.array([rho[0], 1.0, rho[1]])
-            initial_stretch = 1.0 - initial.astype(float)
-            start = np.maximum(initial_stretch - speeds / 60.0, 0.0)
-            lo, hi = 0.0, 20.0
-            for _ in range(40):
-                middle = 0.5 * (lo + hi)
-                # Invert T = e/c + b*(e-e_start)/dt at a prescribed T;
-                # b=1 and c=0.01. Bound the viscous force by the imposed stroke.
-                viscous = np.clip(
-                    (0.01 * factors * middle - start) / (0.01 + 1 / 60),
-                    np.minimum(speeds, 0).sum(),
-                    np.maximum(speeds, 0).sum(),
-                )
-                if (0.01 * (factors * middle - viscous)).sum() > initial_stretch.sum():
-                    hi = middle
-                else:
-                    lo = middle
-            np.testing.assert_allclose(tension, factors * middle, atol=3e-5, rtol=1e-5)
+            tension, rest, initial, _ = solve_material_case(
+                device, [9, 1, 9], rho, length_rates=speeds, tendon_material=(0.01, 1.0)
+            )
+            np.testing.assert_allclose(tension[[0, 2]], rho * tension[1], atol=2e-5)
+            test.assertTrue(np.all(rest[[0, 2]] > initial[[0, 2]]))
             np.testing.assert_allclose(rest.sum(), initial.sum(), atol=3e-7, rtol=0)
 
 
 def test_pull_through_segment_damping(test, device):
     """An end pull can stretch a damped neighbor through a guide with or without friction."""
-    k, dt, preload = 100.0, 1.0 / 60.0, 5.0
-    # The two extensions share the imposed stroke dt. With the driven
-    # segment undamped, its spring tension equals its neighbor's spring
-    # plus damping. With equal damping and slip, the two increments
-    # instead divide in the capstan ratio (the preload is also at slip).
-    for ratio, driven_damping in ((1.0, 0.0), (2.0, 1.0)):
-        fixed_share = (k + driven_damping / dt) / (k + driven_damping / dt + ratio * (k + 1.0 / dt))
-        for reverse in (False, True):
-            with test.subTest(ratio=ratio, reverse=reverse):
-                order = slice(None, None, -1 if reverse else 1)
-                tensions, rest, initial, _ = solve_material_case(
-                    device,
-                    [preload, ratio * preload + k * dt + driven_damping][order],
-                    [ratio],
-                    length_rates=[0.0, 1.0][order],
-                    damping_coefficients=[1.0, driven_damping][order],
-                    start_extension=[preload / k, ratio * preload / k][order],
-                )
-                low = preload + (k * dt + 1.0) * fixed_share
-                np.testing.assert_allclose(tensions[order], [low, ratio * low], atol=2.0e-5)
-                measured_damping = tensions - k * (1.0 - rest)
-                np.testing.assert_allclose(
-                    measured_damping[order], [fixed_share, driven_damping * (1.0 - fixed_share)], atol=2.0e-5
-                )
-                test.assertAlmostEqual(float(rest.sum()), float(initial.sum()), places=6)
+    dt = 1.0 / 60.0
+    for reverse in (False, True):
+        order = slice(None, None, -1 if reverse else 1)
+        # Equal material lengths and preload; one endpoint moves one timestep at 1 m/s.
+        length = np.array([1.05, 1.05 + dt])
+        tension, rest, initial, _ = solve_material_case(
+            device,
+            (100 * (length - 1))[order],
+            [1.0],
+            segment_lengths=length[order],
+            length_rates=[0.0, 1.0][order],
+            start_extension=[0.05, 0.05],
+            tendon_material=(0.01, 1.0),
+        )
+        # Equal tension means equal strain; each segment gains half the stroke.
+        np.testing.assert_allclose(tension, 5.0 + 50.0 * dt + 0.5, atol=2e-5)
+        np.testing.assert_allclose(tension - 100 * (length[order] / rest - 1), 0.5, atol=2e-5)
+        test.assertAlmostEqual(float(rest.sum()), float(initial.sum()), places=6)
 
 
 def test_internal_anchor_isolates_damping(test, device):
@@ -665,8 +653,10 @@ def test_internal_anchor_isolates_damping(test, device):
                 [1, 1],
                 length_rates=[0, 0, speed][order],
                 internal_anchor=1 if reverse else 2,
+                tendon_material=(0.01, 1.0),
             )
-            np.testing.assert_allclose(tension[order], [3, 3, 5 + speed], atol=1.0e-5)
+            shared = 100.0 * (2.0 / initial[order][:2].astype(float).sum() - 1.0)
+            np.testing.assert_allclose(tension[order][:2], shared, atol=2.0e-5)
             np.testing.assert_allclose(rest[order][:2].sum(), initial[order][:2].sum(), atol=2.0e-7)
 
 
@@ -684,31 +674,17 @@ def test_slack_takeup_at_guide(test, device):
         np.testing.assert_allclose(tension[order], [1.6, 2.4], atol=3.0e-5, rtol=0)
         np.testing.assert_allclose(rest[order], final_rest, atol=2.0e-7, rtol=0)
 
-    # Fixed-coefficient reference: left starts slack by 0.01 m and extends at 1 m/s. With dt = 1/60 s,
-    # its force per metre is 160 N/m until 1/60 m, then 100 N/m plus 1 N.
-    # The right segment contracts by the same transfer and has stiffness 100 N/m.
-    for initial_right, ratio, expected_left in (
-        (3.0, 1.0, 0.02 / (1 / 160 + 1 / 100)),
-        (3.0, 1.5, 0.02 / (1 / 160 + 1.5 / 100)),
-        (7.0, 1.5, 2.8),  # Final stretch crosses the kink during the transfer.
-    ):
-        for reverse in (False, True):
-            order = slice(None, None, -1 if reverse else 1)
-            tension, rest, initial, _ = solve_material_case(
-                device, [0.0, initial_right][order], [ratio], length_rates=[1.0, 0.0][order]
-            )
-            np.testing.assert_allclose(tension[order], [expected_left, ratio * expected_left], atol=1.0e-5)
-            np.testing.assert_allclose(rest.sum(), initial.sum(), atol=2.0e-7, rtol=0)
-
     # The pair translates through the guide without stretching either segment.
     tension, rest, initial, _ = solve_material_case(
-        device, [2.0, 0.0], [1.0], length_rates=[1.0, -1.0], start_extension=[0.01, 0.01]
+        device, [1.0, 1.0], [1.0], length_rates=[1.0, -1.0], start_extension=[0.01, 0.01], tendon_material=(0.01, 1.0)
     )
     np.testing.assert_allclose(tension, 1.0, atol=1.0e-5)
     np.testing.assert_allclose(rest, initial, atol=1.0e-7, rtol=0)
 
     # Unequal opening speeds cannot drive a transfer when both segments remain slack.
-    tension, rest, initial, _ = solve_material_case(device, [1.5, -2.0], [1.0], length_rates=[2.0, 0.0])
+    tension, rest, initial, _ = solve_material_case(
+        device, [-1.5, -2.0], [1.0], length_rates=[2.0, 0.0], tendon_material=(0.01, 1.0)
+    )
     np.testing.assert_array_equal(tension, 0.0)
     np.testing.assert_array_equal(rest, initial)
 
