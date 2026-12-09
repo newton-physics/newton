@@ -773,16 +773,6 @@ def test_vbd_pipeline_parity_and_deprecations(test, device):
     q_b = run(model_b, solver_b, None)
     assert_np_equal(q_b, q_a, tol=1e-6)
 
-    # Deprecated radius selects the legacy interpretation and warns at the caller.
-    with test.assertWarns(DeprecationWarning) as caught:
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=True,
-            particle_self_contact_radius=0.02,
-            particle_self_contact_margin=0.04,
-        )
-    test.assertEqual(caught.filename, __file__)
     # Margin-only calls set the interaction distance, with no gap and no warning.
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -806,15 +796,6 @@ def test_vbd_pipeline_parity_and_deprecations(test, device):
             iterations=1,
             particle_collision_detection_interval=2,
             collision_frequency_type={Slot.SOFT_SELF_CONTACT: Frequency.ITERATIONS},
-        )
-    # gap cannot be combined with the deprecated radius.
-    with test.assertRaises(ValueError):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=True,
-            particle_self_contact_radius=0.02,
-            particle_self_contact_gap=0.01,
         )
 
 

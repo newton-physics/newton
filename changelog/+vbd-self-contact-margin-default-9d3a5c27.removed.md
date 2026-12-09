@@ -1,0 +1,1 @@
+Remove the `particle_self_contact_radius` argument of `SolverVBD`, deprecated in Newton 1.6. Replace `particle_self_contact_radius=r, particle_self_contact_margin=q` with `particle_self_contact_margin=r, particle_self_contact_gap=q - r`, where `q` is 0.2 if the margin was omitted.

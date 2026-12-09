@@ -467,7 +467,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         integrate_with_external_rigid_solver: bool = False,
         # Particle parameters
         particle_enable_self_contact: bool = False,
-        particle_self_contact_radius: float | None = None,
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
         particle_vertex_contact_buffer_size: int = 32,
@@ -532,14 +531,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
                 trajectory reference is refreshed only when detection runs.
-            particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
-                ``particle_self_contact_gap`` instead. When set, the legacy interpretation applies
-                exactly: radius = interaction distance and ``particle_self_contact_margin`` = detection
-                query radius.
             particle_self_contact_margin: Self-contact interaction distance [m] — the surface offset at
                 which vertex-triangle and edge-edge pairs start to interact. Defaults to 0.2.
-                (Legacy meaning — the detection query radius — applies only while the deprecated
-                ``particle_self_contact_radius`` is set.)
             particle_self_contact_gap: Additional detection-only distance [m]; self-contact detection
                 queries use ``margin + gap``, mirroring the ``ShapeConfig.margin`` / ``gap`` convention.
                 Defaults to 0. Give it ~0.5-1x the margin of slack to avoid missing contacts.
@@ -816,40 +809,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
         self.rigid_compliant_alm = True
 
-        # Self-contact geometry: margin/gap scheme (margin = interaction distance,
-        # detection query radius = margin + gap). The legacy radius/margin pair is
-        # deprecated; its presence selects the legacy interpretation exactly.
-        if particle_self_contact_radius is not None:
-            # Validate before warning: under warnings-as-errors (CI) a warning
-            # emitted first would mask the ValueError with a DeprecationWarning.
-            if particle_self_contact_gap is not None:
-                raise ValueError(
-                    "particle_self_contact_gap cannot be combined with the deprecated "
-                    "particle_self_contact_radius; migrate to margin + gap."
-                )
-            _sc_margin = particle_self_contact_radius
-            _legacy_query = particle_self_contact_margin if particle_self_contact_margin is not None else 0.2
-            _sc_gap = _legacy_query - _sc_margin
-            if _sc_gap < 0.0:
-                raise ValueError(
-                    "particle_self_contact_margin is smaller than particle_self_contact_radius, this will result in missing contacts and cause instability.\n"
-                    "It is advisable to make particle_self_contact_margin 1.5-2 times larger than particle_self_contact_radius."
-                )
-            warnings.warn(
-                "particle_self_contact_radius is deprecated; use particle_self_contact_margin "
-                "(interaction distance) and particle_self_contact_gap (extra detection reach, "
-                "query radius = margin + gap) instead. With radius set, "
-                "particle_self_contact_margin keeps its legacy meaning (detection query radius).",
-                NewtonDeprecationWarning,
-                stacklevel=_external_warning_stacklevel(),
-            )
-        else:
-            _sc_margin = particle_self_contact_margin if particle_self_contact_margin is not None else 0.2
-            _sc_gap = particle_self_contact_gap if particle_self_contact_gap is not None else 0.0
-            if _sc_margin < 0.0:
-                raise ValueError(f"particle_self_contact_margin must be >= 0, got {_sc_margin}")
-            if _sc_gap < 0.0:
-                raise ValueError(f"particle_self_contact_gap must be >= 0, got {_sc_gap}")
+        # Self-contact margin is the interaction distance; detection queries use margin + gap.
+        _sc_margin = particle_self_contact_margin if particle_self_contact_margin is not None else 0.2
+        _sc_gap = particle_self_contact_gap if particle_self_contact_gap is not None else 0.0
+        if _sc_margin < 0.0:
+            raise ValueError(f"particle_self_contact_margin must be >= 0, got {_sc_margin}")
+        if _sc_gap < 0.0:
+            raise ValueError(f"particle_self_contact_gap must be >= 0, got {_sc_gap}")
 
         if model.attachment_particle_body_count > 0 and integrate_with_external_rigid_solver:
             raise ValueError(

@@ -201,9 +201,9 @@ can inherit ``model.vbd`` settings.
      - Excessive damping can slow settling after a disturbance. Rebuild the
        solver after changes.
 
-Deprecated aliases remain for one release cycle: ``particle_self_contact_radius``
-(legacy radius and margin pair) and ``particle_collision_detection_interval``
-(now the self-contact slot of the collision schedule). New code should not use them.
+The deprecated alias ``particle_collision_detection_interval`` (now the
+self-contact slot of the collision schedule) remains for one release cycle. New
+code should not use it.
 
 .. _vbd-rigid-compliance:
 
