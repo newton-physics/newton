@@ -22,7 +22,13 @@ from pathlib import Path
 import warp as wp
 
 import newton
-from newton.tests.unittest_utils import add_function_test, get_selected_cuda_test_devices, requires
+from newton.tests.unittest_utils import (
+    MODULE_LOAD_OUTPUT_RE,
+    NewtonTestCase,
+    add_function_test,
+    get_selected_cuda_test_devices,
+    requires,
+)
 
 CUBE_POINTS = [
     (-0.5, -0.5, -0.5),
@@ -266,10 +272,14 @@ def test_usd_sdf_mesh_uses_simplified_collision_edges(test, device):
 
 
 @requires("pxr.Usd")
-class TestSDFUSDParsing(unittest.TestCase):
+class TestSDFUSDParsing(NewtonTestCase):
     """Tests for SDF attribute parsing from USD."""
 
-    def test_usd_sdf_defaults(self, device=None):
+    def setUp(self):
+        super().setUp()
+        self.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
+
+    def test_usd_sdf_defaults(self):
         """Shapes without SDF attributes should use builder defaults (None)."""
         from pxr import Usd, UsdPhysics
 
@@ -294,7 +304,7 @@ class TestSDFUSDParsing(unittest.TestCase):
             mesh1 = builder.shape_source[s1]
             self.assertIsNone(mesh1.sdf)
 
-    def test_usd_hydroelastic_attributes(self, device=None):
+    def test_usd_hydroelastic_attributes(self):
         """Authoring newton:hydroelasticEnabled=true with kh on NewtonSDFCollisionAPI opts into hydroelastic."""
         from pxr import Sdf, Usd, UsdPhysics
 
@@ -332,7 +342,7 @@ class TestSDFUSDParsing(unittest.TestCase):
             # Body2: hydroelastic disabled (default)
             self.assertFalse(builder.shape_flags[s2] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_hydroelastic_enabled_false(self, device=None):
+    def test_usd_hydroelastic_enabled_false(self):
         """newton:hydroelasticEnabled=false suppresses hydroelastic even with kh authored."""
         from pxr import Sdf, Usd, UsdPhysics
 
@@ -358,7 +368,7 @@ class TestSDFUSDParsing(unittest.TestCase):
             self.assertEqual(builder.shape_sdf_max_resolution[s1], 128)
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_sdf_padding_hydroelastic_primitive(self, device=None):
+    def test_usd_sdf_padding_hydroelastic_primitive(self):
         """newton:sdfPadding on a hydroelastic primitive (Sphere) is routed to shape_sdf_padding."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
@@ -388,7 +398,7 @@ class TestSDFUSDParsing(unittest.TestCase):
             # sdfPadding lives in its own per-shape list, not the collision gap.
             self.assertAlmostEqual(builder.shape_sdf_padding[s1], 0.03, places=5)
 
-    def test_usd_sdf_padding_does_not_affect_shape_gap(self, device=None):
+    def test_usd_sdf_padding_does_not_affect_shape_gap(self):
         """newton:sdfPadding and newton:contactGap populate distinct per-shape lists."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
@@ -570,7 +580,7 @@ class TestSDFUSDParsing(unittest.TestCase):
             s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
             self.assertEqual(builder.shape_sdf_max_resolution[s1], 64)
 
-    def test_usd_sdf_api_applied_hydroelastic_schema_default_wins(self, device=None):
+    def test_usd_sdf_api_applied_hydroelastic_schema_default_wins(self):
         """When NewtonSDFCollisionAPI is applied and hydroelasticEnabled is unauthored, the schema default (False) wins over a True builder default."""
         from pxr import Usd, UsdGeom, UsdPhysics
 
@@ -622,7 +632,7 @@ class TestSDFUSDParsing(unittest.TestCase):
             self.assertIsNone(builder.shape_sdf_max_resolution[s1])
             self.assertAlmostEqual(builder.shape_sdf_target_voxel_size[s1], 0.01, places=5)
 
-    def test_usd_sdf_api_applied_no_hydroelastic_by_default(self, device=None):
+    def test_usd_sdf_api_applied_no_hydroelastic_by_default(self):
         """Applying NewtonSDFCollisionAPI without authoring hydroelasticEnabled leaves hydro OFF."""
         from pxr import Usd, UsdGeom, UsdPhysics
 
@@ -648,7 +658,7 @@ class TestSDFUSDParsing(unittest.TestCase):
 
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_kh_alone_does_not_enable_hydroelastic(self, device=None):
+    def test_usd_kh_alone_does_not_enable_hydroelastic(self):
         """Authoring newton:hydroelasticStiffness without hydroelasticEnabled=true must not turn hydro on."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
@@ -674,10 +684,8 @@ class TestSDFUSDParsing(unittest.TestCase):
 
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_hydroelastic_mesh_without_sdf_config_warns_and_disables(self, device=None):
+    def test_usd_hydroelastic_mesh_without_sdf_config_warns_and_disables(self):
         """Hydroelastic mesh without SDF resolution or voxel size warns and falls back to plain mesh collider."""
-        del device  # validation is host-side and independent of device
-
         from pxr import Sdf, Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -702,10 +710,8 @@ class TestSDFUSDParsing(unittest.TestCase):
             s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_hydroelastic_mesh_with_kh_without_sdf_config_warns_and_disables(self, device=None):
+    def test_usd_hydroelastic_mesh_with_kh_without_sdf_config_warns_and_disables(self):
         """Authoring newton:hydroelasticStiffness must not bypass the hydroelastic-mesh SDF-source check."""
-        del device  # validation is host-side and independent of device
-
         from pxr import Sdf, Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -737,46 +743,6 @@ for cuda_test in (
     test_usd_sdf_api_applied_no_authored_attrs,
 ):
     add_function_test(TestSDFUSDParsing, cuda_test.__name__, cuda_test, devices=cuda_devices)
-
-# Register the parsing tests once, with the usual stdout check.
-add_function_test(TestSDFUSDParsing, "test_usd_sdf_defaults", TestSDFUSDParsing.test_usd_sdf_defaults)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_hydroelastic_attributes",
-    TestSDFUSDParsing.test_usd_hydroelastic_attributes,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_hydroelastic_enabled_false",
-    TestSDFUSDParsing.test_usd_hydroelastic_enabled_false,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_padding_hydroelastic_primitive",
-    TestSDFUSDParsing.test_usd_sdf_padding_hydroelastic_primitive,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_padding_does_not_affect_shape_gap",
-    TestSDFUSDParsing.test_usd_sdf_padding_does_not_affect_shape_gap,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_api_applied_no_hydroelastic_by_default",
-    TestSDFUSDParsing.test_usd_sdf_api_applied_no_hydroelastic_by_default,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_api_applied_hydroelastic_schema_default_wins",
-    TestSDFUSDParsing.test_usd_sdf_api_applied_hydroelastic_schema_default_wins,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_kh_alone_does_not_enable_hydroelastic",
-    TestSDFUSDParsing.test_usd_kh_alone_does_not_enable_hydroelastic,
-)
-# The hydroelastic-mesh warn-and-degrade tests run host-side (no wp.launch / CUDA),
-# so they're registered as plain unittest methods.
 
 
 if __name__ == "__main__":
