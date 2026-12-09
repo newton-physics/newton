@@ -45,6 +45,8 @@ def test_adaptive_initialization_keeps_free_fall_exact(test, device):
     _sheet(builder, 0.0)
     builder.color()
     model = builder.finalize(device=device)
+    # Disabled (the default), the solver keeps no velocity history.
+    test.assertIsNone(newton.solvers.SolverVBD(model, iterations=2).particle_qd_prev_step)
     solver = newton.solvers.SolverVBD(model, iterations=2, particle_adaptive_initialization=True)
     state_in, state_out = model.state(), model.state()
     steps = 60

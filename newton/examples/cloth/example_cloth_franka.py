@@ -224,10 +224,6 @@ class Example:
                 self.model,
                 iterations=self.iterations,
                 integrate_with_external_rigid_solver=True,
-                # Start resting cloth at rest instead of dt^2 g inside its support. The
-                # friction between the folded layers resists lifting it back, which left the
-                # 5 iterations with slips in arbitrary directions: the folded shirt jittered.
-                particle_adaptive_initialization=True,
                 particle_self_contact_margin=self.particle_self_contact_margin,
                 particle_self_contact_gap=self.particle_self_contact_gap,
                 particle_topological_contact_filter_threshold=1,
