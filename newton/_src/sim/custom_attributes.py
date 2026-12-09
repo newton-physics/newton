@@ -9,6 +9,7 @@ The classes are exposed as :class:`ModelBuilder.CustomAttribute <newton.ModelBui
 
 from __future__ import annotations
 
+import ctypes
 import operator
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -373,9 +374,12 @@ class CustomAttribute:
                         if scalar_np_dtype is object:
                             # Keep each item as one element, even if it is a sequence.
                             return np.fromiter(items, dtype=object, count=len(items))
-                        packed = join_warp_values(items, warp_dtype) if elem_shape else None
-                        if packed is None:
+                        if not elem_shape:
                             packed = np.asarray(items, dtype=scalar_np_dtype)
+                        else:
+                            packed = join_warp_values(items, warp_dtype)
+                            if packed is None:
+                                packed = np.asarray(_warp_values_as_numpy(items), dtype=scalar_np_dtype)
                         if packed.shape != (len(items), *elem_shape):
                             raise ValueError("Custom attribute rows have mismatched shape")
                         return packed
@@ -476,6 +480,8 @@ class CustomAttribute:
         if self.dtype is str:
             return arr
 
+        if _is_warp_value_type(self.dtype):
+            arr = _warp_values_as_numpy(arr)
         return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
 
 
@@ -622,6 +628,39 @@ class CustomFrequency:
     def key(self) -> str:
         """The key of the custom frequency (e.g., ``"mujoco:actuator"`` or ``"pair"``)."""
         return f"{self.namespace}:{self.name}" if self.namespace else self.name
+
+
+def _is_warp_value_type(value_type: type) -> bool:
+    """Return whether ``value_type`` is a Warp vector, matrix, quaternion, or transform type."""
+    return (
+        getattr(value_type, "_wp_scalar_type_", None) is not None and getattr(value_type, "_shape_", None) is not None
+    )
+
+
+def _warp_value_as_numpy(value: Any) -> np.ndarray:
+    """Return the components of a Warp vector, matrix, quaternion, or transform with its shape."""
+    value_type = type(value)
+    raw = ctypes.string_at(ctypes.addressof(value), ctypes.sizeof(value))
+    scalar_type = value_type._wp_scalar_type_
+    if scalar_type is wp.bfloat16:
+        # bfloat16 is the upper half of a float32.
+        components = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+    else:
+        components = np.frombuffer(raw, dtype=wp.dtype_to_numpy(scalar_type))
+    return components.reshape(value_type._shape_)
+
+
+def _warp_values_as_numpy(values: Sequence[Any]) -> Sequence[Any]:
+    """Replace Warp vector, matrix, quaternion, and transform objects in ``values`` by NumPy arrays.
+
+    NumPy and :func:`warp.array` read such objects through their buffers, which flattens
+    matrices and, before Warp 1.20, yields the bit patterns of half-precision components
+    instead of their values. Converting each object keeps mixed rows, such as a
+    :class:`warp.vec2h` next to a list, consistent with rows of one type.
+    """
+    if not any(_is_warp_value_type(value_type) for value_type in set(map(type, values))):
+        return values
+    return [_warp_value_as_numpy(value) if _is_warp_value_type(type(value)) else value for value in values]
 
 
 _TiledCustomValues = tuple[np.ndarray, np.ndarray, list[Any]]

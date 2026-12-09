@@ -1545,6 +1545,30 @@ class TestModelBuilderReplicate(unittest.TestCase):
         self.assertIsNone(name_attr.values)
         self.assertEqual(scene.finalize(device="cpu").test.name, [""] * 7)
 
+    def test_reading_custom_attribute_values_keeps_finalize_result(self):
+        """Merging deferred blocks of different row types on read does not change finalize()."""
+
+        def source(value):
+            builder = ModelBuilder()
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="half", frequency=Model.AttributeFrequency.BODY, dtype=wp.vec2h, namespace="test"
+                )
+            )
+            builder.add_body(custom_attributes={"test:half": value})
+            return builder
+
+        scene = ModelBuilder()
+        scene.replicate(source(wp.vec2h(1.0, 2.0)), 2)
+        scene.replicate(source([3.0, 4.0]), 2)
+        attr = scene.custom_attributes["test:half"]
+        expected = [[1.0, 2.0], [1.0, 2.0], [3.0, 4.0], [3.0, 4.0]]
+
+        self.assertIn("_deferred_values", attr.__dict__)
+        np.testing.assert_array_equal(scene.finalize(device="cpu").test.half.numpy(), expected)
+        self.assertEqual(len(attr.values), 4)
+        np.testing.assert_array_equal(scene.finalize(device="cpu").test.half.numpy(), expected)
+
     def test_custom_attribute_assign_then_delete_discards_deferred_rows(self):
         """Deleting assigned values does not bring back rows deferred before the assignment."""
         source, scene = self._make_custom_value_builders()
