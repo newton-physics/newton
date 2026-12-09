@@ -6654,16 +6654,23 @@ def Xform "Articulation" (
         np.testing.assert_allclose(np.array(builder.shape_color[shape]), np.array([1.0, 1.0, 1.0]))
 
     @staticmethod
-    def _import_udim_textured_quad(tmpdir: str, uvs):
-        """Import a visual quad from a referenced layer whose albedo is a UDIM texture with only tile 1001 on disk."""
+    def _import_udim_textured_triangles(tmpdir: str, uvs, tiles: dict[int, tuple[int, int, int, int]]):
+        """Import two disjoint visual triangles from a referenced layer whose albedo is a UDIM texture.
+
+        Args:
+            tmpdir: Directory for the asset, scene, and tile images.
+            uvs: Six vertex UVs, three per triangle.
+            tiles: Solid RGBA color of each tile image to write, keyed by UDIM tile number.
+        """
         from PIL import Image
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
         asset_dir = os.path.join(tmpdir, "robot")
         os.makedirs(os.path.join(asset_dir, "textures"))
-        Image.fromarray(np.full((2, 2, 4), 255, dtype=np.uint8)).save(
-            os.path.join(asset_dir, "textures", "albedo.1001.png")
-        )
+        for tile, color in tiles.items():
+            Image.fromarray(np.full((4, 4, 4), color, dtype=np.uint8)).save(
+                os.path.join(asset_dir, "textures", f"albedo.{tile}.png")
+            )
 
         # The texture path is relative to the referenced asset layer, not the root layer.
         asset = Usd.Stage.CreateNew(os.path.join(asset_dir, "robot.usda"))
@@ -6673,9 +6680,11 @@ def Xform "Articulation" (
         asset.SetDefaultPrim(body.GetPrim())
 
         mesh = UsdGeom.Mesh.Define(asset, "/Body/VisualMesh")
-        mesh.CreatePointsAttr().Set([(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)])
+        mesh.CreatePointsAttr().Set(
+            [(u + 2.0 * (i // 3), v, 0.0) for i, (u, v) in enumerate([(0, 0), (1, 0), (1, 1)] * 2)]
+        )
         mesh.CreateFaceVertexCountsAttr().Set([3, 3])
-        mesh.CreateFaceVertexIndicesAttr().Set([0, 1, 2, 0, 2, 3])
+        mesh.CreateFaceVertexIndicesAttr().Set([0, 1, 2, 3, 4, 5])
         st = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
         st.Set(uvs)
 
@@ -6705,29 +6714,49 @@ def Xform "Articulation" (
         return builder, shape, caught
 
     @requires("pxr.Usd", "PIL")
-    def test_udim_texture_within_first_tile_loads_tile_1001(self):
-        """Resolve a UDIM texture to tile 1001 when the mesh UVs stay in [0, 1]."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            builder, shape, caught = self._import_udim_textured_quad(
-                tmpdir, [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-            )
+    def test_udim_texture_in_one_tile_loads_that_tile(self):
+        """Resolve a UDIM texture to the one tile the mesh samples, shifting its UVs into [0, 1]."""
+        triangles = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        for tile, offset in ((1001, (0.0, 0.0)), (1012, (1.0, 1.0))):
+            with self.subTest(tile=tile), tempfile.TemporaryDirectory() as tmpdir:
+                uvs = [(u + offset[0], v + offset[1]) for u, v in triangles]
+                builder, shape, caught = self._import_udim_textured_triangles(tmpdir, uvs, {tile: (255,) * 4})
 
-            texture = builder.shape_source[shape].texture
-            self.assertIsInstance(texture, str)
-            self.assertEqual(
-                os.path.realpath(texture),
-                os.path.realpath(os.path.join(tmpdir, "robot", "textures", "albedo.1001.png")),
-            )
+                mesh = builder.shape_source[shape]
+                self.assertEqual(
+                    os.path.realpath(mesh.texture),
+                    os.path.realpath(os.path.join(tmpdir, "robot", "textures", f"albedo.{tile}.png")),
+                )
+                np.testing.assert_allclose(mesh.uvs, triangles)
+                self.assertFalse([w for w in caught if "texture" in str(w.message)])
+
+    @requires("pxr.Usd", "PIL")
+    def test_udim_texture_spanning_tiles_loads_tile_atlas(self):
+        """Stitch the tiles a mesh samples into one texture and remap each triangle's UVs into its tile."""
+        red, blue = (255, 0, 0, 255), (0, 0, 255, 255)
+        uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (1.0, 0.0), (2.0, 0.0), (2.0, 1.0)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            builder, shape, caught = self._import_udim_textured_triangles(tmpdir, uvs, {1001: red, 1002: blue})
+
+        mesh = builder.shape_source[shape]
+        atlas = np.asarray(mesh.texture)
+        height, width = atlas.shape[:2]
+        # Texture rows run top-down, UV v bottom-up.
+        texels = atlas[
+            np.clip(((1.0 - mesh.uvs[:, 1]) * height).astype(int), 0, height - 1),
+            np.clip((mesh.uvs[:, 0] * width).astype(int), 0, width - 1),
+        ]
+        np.testing.assert_array_equal(texels, [red] * 3 + [blue] * 3)
+        np.testing.assert_allclose(mesh.texture_transform, ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
         self.assertFalse([w for w in caught if "texture" in str(w.message)])
 
     @requires("pxr.Usd", "PIL")
-    def test_udim_texture_spanning_tiles_is_skipped(self):
-        """Skip a UDIM texture with one warning when the mesh UVs span several tiles."""
+    def test_udim_texture_missing_tile_is_skipped(self):
+        """Skip a UDIM texture with a warning when a tile the mesh samples is missing."""
+        uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (1.0, 0.0), (2.0, 0.0), (2.0, 1.0)]
         with tempfile.TemporaryDirectory() as tmpdir:
             with self.assertLogs("newton", level=logging.WARNING) as log_ctx:
-                builder, shape, caught = self._import_udim_textured_quad(
-                    tmpdir, [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)]
-                )
+                builder, shape, _ = self._import_udim_textured_triangles(tmpdir, uvs, {1001: (255,) * 4})
 
         self.assertIsNone(builder.shape_source[shape].texture)
         # The untextured mesh gets the unmaterialed mid-grey, not a palette color.
@@ -6736,8 +6765,7 @@ def Xform "Articulation" (
         )
         messages = [record.getMessage() for record in log_ctx.records if "UDIM" in record.getMessage()]
         self.assertEqual(len(messages), 1)
-        self.assertIn("spans multiple tiles", messages[0])
-        self.assertFalse([w for w in caught if "texture" in str(w.message)])
+        self.assertIn("lacks a tile", messages[0])
 
     @staticmethod
     def _build_uvless_textured_visual_mesh_stage(*, material_subset: bool):

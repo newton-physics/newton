@@ -116,9 +116,12 @@ class _UsdVisuals:
         """Apply one resolved USD visual material to its owning mesh."""
         from ._mesh_loading import _resolve_udim_texture  # noqa: PLC0415
 
-        texture = _resolve_udim_texture(
-            material_props.get("texture"), mesh.uvs, material_props.get("texture_transform")
+        texture, uvs, texture_transform = _resolve_udim_texture(
+            material_props.get("texture"), mesh.uvs, mesh.indices, material_props.get("texture_transform")
         )
+        if uvs is not mesh.uvs:
+            # The mesh is this prim's own copy, so its UVs can follow the UDIM tile remap.
+            mesh._uvs = np.asarray(uvs, dtype=np.float32)
         if texture is not None:
             mesh.texture = texture
         if mesh.texture is not None:
@@ -133,10 +136,12 @@ class _UsdVisuals:
 
             mesh.color = _UNMATERIALED_VISUAL_COLOR
 
-        for key in ("opacity", "roughness", "metallic", "texture_transform"):
+        for key in ("opacity", "roughness", "metallic"):
             value = material_props.get(key)
             if value is not None:
                 setattr(mesh, key, value)
+        if texture_transform is not None:
+            mesh.texture_transform = texture_transform
 
     def get_mesh_with_material(
         self,

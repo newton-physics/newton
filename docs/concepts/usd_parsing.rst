@@ -50,10 +50,12 @@ Proprietary shading systems such as MDL and OmniPBR are not supported, so their
 properties may not survive import. A visible shape with no supported material
 or display color is shown in mid-grey, the USD Preview Surface default
 ``diffuseColor``. Author materials with USD Preview Surface to import them
-reliably. For a UDIM texture (``<UDIM>`` in the file path), Newton loads only
-tile 1001 and only for meshes whose UVs stay in that tile. It skips, with a
-warning, a UDIM texture whose mesh spans several tiles and a linear-space UDIM
-color texture.
+reliably. For a UDIM texture (``<UDIM>`` in the file path), a mesh whose UVs
+stay in one tile uses that tile's image. A mesh spanning several tiles uses an
+atlas of all the texture's tiles, with its UVs remapped into the atlas; an atlas
+over 8192 pixels on a side is downsampled. Newton skips, with a warning, a
+linear-space UDIM color texture and a UDIM texture missing a tile the mesh
+samples.
 
 **USD joint direction:** Newton imports ``physics:body0`` as the parent body and
 ``physics:body1`` as the child body. UsdPhysics measures the joint position from

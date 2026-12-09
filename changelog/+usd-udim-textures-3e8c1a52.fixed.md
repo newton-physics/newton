@@ -1,0 +1,1 @@
+Load USD UDIM textures (`<UDIM>` in the file path) instead of failing on the literal `<UDIM>` path. A mesh in one tile uses that tile's image, and a mesh spanning several tiles uses an atlas of the texture's tiles. Linear-space UDIM color textures are skipped with a warning.

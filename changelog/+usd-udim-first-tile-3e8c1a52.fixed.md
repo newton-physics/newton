@@ -1,1 +1,0 @@
-Load the first tile of USD UDIM textures (`<UDIM>` in the file path) for meshes whose UVs stay in tile 1001. Skip, with a warning, UDIM textures whose mesh spans several tiles and linear-space UDIM color textures, instead of failing to load the literal `<UDIM>` path.

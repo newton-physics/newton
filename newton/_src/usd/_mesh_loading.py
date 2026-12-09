@@ -5,17 +5,19 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
 import warnings
 from collections.abc import Sequence
-from typing import Any, Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import numpy as np
 
 from ..exceptions import NewtonWarning
 from ..geometry import Mesh
+from ..utils.texture import load_texture
 
 logger = logging.getLogger(__name__)
 
@@ -28,44 +30,121 @@ except ImportError:
     UsdShade = None
 
 _UDIM_TOKEN = "<UDIM>"
-# Slack for UVs authored exactly on a tile border, such as 1.0000001.
-_UDIM_UV_TOLERANCE = 1.0e-4
+# Edge-replicated texels around each atlas tile, so filtering near a tile border does not
+# blend in the neighboring tile.
+_UDIM_ATLAS_PADDING = 8
+# Largest atlas side; tiles are downsampled to fit.
+_UDIM_ATLAS_MAX_SIZE = 8192
+_IDENTITY_TEXTURE_TRANSFORM = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+
+
+class _UdimAtlas(NamedTuple):
+    """UDIM tiles stitched into one image, one equal-sized slot per tile in a near-square grid."""
+
+    image: np.ndarray
+    """Read-only RGBA atlas image."""
+    slots: dict[tuple[int, int], int]
+    """Atlas slot of each tile, keyed by its zero-based ``(u, v)`` tile offset."""
+    columns: int
+    """Slots per atlas row; slot ``i`` is in column ``i % columns`` and row ``i // columns``."""
+
+
+def _udim_tile(tile: int) -> tuple[int, int]:
+    """Return the zero-based ``(u, v)`` offset of a UDIM tile number such as 1012."""
+    return (tile - 1001) % 10, (tile - 1001) // 10
+
+
+@functools.lru_cache(maxsize=8)
+def _load_udim_atlas(texture: str) -> _UdimAtlas | None:
+    """Stitch every tile of a resolved UDIM texture path into one atlas image.
+
+    Returns:
+        The atlas, or ``None`` if no tile is found or one fails to load.
+    """
+    from PIL import Image
+
+    tile_paths = UsdShade.UdimUtils.ResolveUdimTilePaths(texture, Sdf.Layer.CreateAnonymous())
+    images = [load_texture(path) for path, _ in tile_paths]
+    if not images or any(image is None for image in images):
+        return None
+    columns = math.ceil(math.sqrt(len(images)))
+    rows = math.ceil(len(images) / columns)
+    pad = _UDIM_ATLAS_PADDING
+    width = min(max(image.shape[1] for image in images), _UDIM_ATLAS_MAX_SIZE // columns - 2 * pad)
+    height = min(max(image.shape[0] for image in images), _UDIM_ATLAS_MAX_SIZE // rows - 2 * pad)
+    atlas = np.zeros((rows * (height + 2 * pad), columns * (width + 2 * pad), 4), dtype=np.uint8)
+    for slot, tile_image in enumerate(images):
+        image = tile_image
+        if image.shape[:2] != (height, width):
+            image = np.asarray(Image.fromarray(image).resize((width, height), Image.Resampling.BILINEAR))
+        # Image rows run top-down while v runs bottom-up, so slot rows fill from the bottom.
+        bottom = atlas.shape[0] - slot // columns * (height + 2 * pad)
+        left = slot % columns * (width + 2 * pad)
+        atlas[bottom - height - 2 * pad : bottom, left : left + width + 2 * pad] = np.pad(
+            image, ((pad, pad), (pad, pad), (0, 0)), mode="edge"
+        )
+    atlas.setflags(write=False)
+    slots = {_udim_tile(int(tile)): slot for slot, (_, tile) in enumerate(tile_paths)}
+    return _UdimAtlas(atlas, slots, columns)
 
 
 def _resolve_udim_texture(
     texture: Any,
     uvs: np.ndarray | None,
+    faces: np.ndarray | None,
     texture_transform: Sequence[Sequence[float]] | None,
-) -> Any:
-    """Resolve a UDIM texture path to its first tile when the mesh samples only that tile.
+) -> tuple[Any, np.ndarray | None, Sequence[Sequence[float]] | None]:
+    """Resolve a UDIM texture to the image the mesh samples, remapping its UVs to match.
 
-    Newton samples one texture image per mesh, so a UDIM texture is usable only when every
-    transformed UV lies in tile 1001 (``[0, 1]`` in u and v). A mesh spanning several tiles
-    gets no texture instead of a wrong one.
+    Newton samples one texture image per mesh. A mesh in a single tile gets that tile's image
+    with its UVs shifted into ``[0, 1]``. A mesh spanning several tiles gets the texture's tile
+    atlas with its UVs remapped into their tiles' slots. Each face's UV centroid selects its
+    tile, and each vertex follows a face that uses it, as UDIM UV islands stay in one tile.
 
     Args:
         texture: Resolved texture path, decoded image, or ``None``.
         uvs: Mesh UV coordinates, or ``None`` if the mesh has none.
+        faces: Triangle indices into ``uvs``.
         texture_transform: Affine 2-by-3 UV transform, or ``None`` for identity.
 
     Returns:
-        The texture with the UDIM token replaced by ``1001``, ``None`` if the mesh samples
-        several tiles, or ``texture`` unchanged if it is not a UDIM path.
+        The texture, UVs, and UV transform to use. Remapped UVs include the transform, which
+        becomes the identity. A texture the mesh cannot sample becomes ``None``.
     """
     if not isinstance(texture, str) or _UDIM_TOKEN not in texture:
-        return texture
-    if uvs is not None and len(uvs) > 0:
-        uv = np.asarray(uvs, dtype=np.float64).reshape(-1, 2)
-        if texture_transform is not None:
-            matrix = np.asarray(texture_transform, dtype=np.float64)
-            uv = uv @ matrix[:, :2].T + matrix[:, 2]
-        if np.any(uv < -_UDIM_UV_TOLERANCE) or np.any(uv > 1.0 + _UDIM_UV_TOLERANCE):
-            logger.warning(
-                "UDIM texture %s spans multiple tiles, which Newton does not support; the mesh is untextured.",
-                texture,
-            )
-            return None
-    return texture.replace(_UDIM_TOKEN, "1001")
+        return texture, uvs, texture_transform
+    if uvs is None or len(uvs) == 0 or faces is None or len(faces) == 0:
+        return texture.replace(_UDIM_TOKEN, "1001"), uvs, texture_transform
+    uv = np.asarray(uvs, dtype=np.float64).reshape(-1, 2)
+    if texture_transform is not None:
+        matrix = np.asarray(texture_transform, dtype=np.float64)
+        uv = uv @ matrix[:, :2].T + matrix[:, 2]
+    faces = np.asarray(faces).reshape(-1, 3)
+    face_tiles = np.floor(uv[faces].mean(axis=1)).astype(np.int64)
+    tiles, face_tile_ids = np.unique(face_tiles, axis=0, return_inverse=True)
+    if len(tiles) == 1:
+        u, v = (int(i) for i in tiles[0])
+        if 0 <= u < 10 and v >= 0:
+            tile_path = texture.replace(_UDIM_TOKEN, str(1001 + u + 10 * v))
+            if (u, v) == (0, 0):
+                return tile_path, uvs, texture_transform
+            return tile_path, uv - tiles[0], _IDENTITY_TEXTURE_TRANSFORM
+
+    atlas = _load_udim_atlas(texture)
+    tile_slots = None if atlas is None else [atlas.slots.get((int(u), int(v))) for u, v in tiles]
+    if tile_slots is None or None in tile_slots:
+        logger.warning("UDIM texture %s lacks a tile the mesh samples; the mesh is untextured.", texture)
+        return None, uvs, texture_transform
+    vertex_tiles = np.zeros(len(uv), dtype=np.int64)
+    vertex_tiles[faces.reshape(-1)] = np.repeat(face_tile_ids.reshape(-1), 3)
+    vertex_slots = np.asarray(tile_slots)[vertex_tiles]
+    rows = math.ceil(len(atlas.slots) / atlas.columns)
+    slot_size = np.array([atlas.image.shape[1] // atlas.columns, atlas.image.shape[0] // rows])
+    slot_corner = np.stack([vertex_slots % atlas.columns, vertex_slots // atlas.columns], axis=1) * slot_size
+    pad = _UDIM_ATLAS_PADDING
+    texels = slot_corner + pad + (uv - tiles[vertex_tiles]) * (slot_size - 2 * pad)
+    atlas_size = (atlas.image.shape[1], atlas.image.shape[0])
+    return atlas.image, texels / atlas_size, _IDENTITY_TEXTURE_TRANSFORM
 
 
 def _create_mesh(source=None, *, prim=None, **kwargs) -> Mesh:
@@ -801,6 +880,12 @@ def get_mesh(
     material_props = resolve_material_properties_for_prim(prim) if load_visual_materials else {}
 
     visual_topology = points is not source_points
+    texture, uvs, texture_transform = _resolve_udim_texture(
+        material_props.get("texture"),
+        uvs,
+        faces if uv_indices is None else uv_indices,
+        material_props.get("texture_transform"),
+    )
     mesh_out = Mesh(
         points,
         faces.flatten(),
@@ -810,12 +895,10 @@ def get_mesh(
         compute_inertia=compute_inertia and not visual_topology,
         color=material_props.get("color"),
         opacity=material_props.get("opacity"),
-        texture=_resolve_udim_texture(material_props.get("texture"), uvs, material_props.get("texture_transform")),
+        texture=texture,
         metallic=material_props.get("metallic"),
         roughness=material_props.get("roughness"),
-        texture_transform=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
-        if material_props.get("texture_transform") is None
-        else material_props["texture_transform"],
+        texture_transform=_IDENTITY_TEXTURE_TRANSFORM if texture_transform is None else texture_transform,
     )
     if compute_inertia and visual_topology:
         from ..geometry.inertia import compute_inertia_mesh  # noqa: PLC0415
