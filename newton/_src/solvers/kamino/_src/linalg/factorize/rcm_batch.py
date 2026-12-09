@@ -517,6 +517,8 @@ def create_rcm_batch_launch(
     """
     if perm_flat.dtype != wp.int32:
         raise TypeError(f"perm_flat must be wp.int32; got {perm_flat.dtype}")
+    if max_dim == 0:
+        return lambda: None
     dtype = A_flat.dtype
 
     if device is None:

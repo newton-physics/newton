@@ -922,6 +922,49 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
                 self.assertEqual(type(solver._solver_kamino._integrator).__name__, integrator_class)
                 solver.step(state_in, state_out, None, None, dt=1.0 / 60.0)
 
+    def test_step_without_constraints(self):
+        """Free-fall bodies of a model without any constraint, on every dynamics backend."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        no_collision = newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
+        for _ in range(2):
+            builder.begin_world()
+            body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.1, cfg=no_collision)
+            builder.end_world()
+        model = builder.finalize(device=self.default_device)
+
+        num_steps, dt = 10, 0.01
+        backends = (
+            ("padmm", False, "LLTB"),
+            ("padmm", False, "LLTBRCM"),
+            ("padmm", True, "CR"),
+            ("padmm", True, "CRF"),
+            ("scc", False, None),
+            ("scc", True, None),
+            ("lox", False, None),
+        )
+        for dynamics_solver, sparse, linear_solver_type in backends:
+            with self.subTest(dynamics_solver=dynamics_solver, sparse=sparse, linear_solver=linear_solver_type):
+                dynamics = None
+                if linear_solver_type is not None:
+                    dynamics = kamino_config.ConstrainedDynamicsConfig(linear_solver_type=linear_solver_type)
+                config = SolverKamino.Config(
+                    dynamics_solver=dynamics_solver,
+                    sparse_dynamics=sparse,
+                    sparse_jacobian=sparse or dynamics_solver == "lox",
+                    dynamics=dynamics,
+                )
+                solver = SolverKamino(model, config=config)
+                self.assertIsNone(solver._contacts_kamino)
+                self.assertEqual(solver._model_kamino.size.sum_of_max_total_cts, 0)
+                state_in, state_out = model.state(), model.state()
+                for _ in range(num_steps):
+                    solver.step(state_in, state_out, None, None, dt)
+                    state_in, state_out = state_out, state_in
+                speed = np.linalg.norm(state_in.body_qd.numpy(), axis=1)
+                np.testing.assert_allclose(speed, 9.81 * num_steps * dt, rtol=1e-4)
+
 
 def _tolerance_scaled(residual: np.ndarray, tolerance: np.ndarray) -> np.ndarray:
     """Divide by tolerance; a zero tolerance maps zero residuals to zero and others to infinity.
