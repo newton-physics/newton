@@ -46,18 +46,6 @@ from newton._src.viewer.viewer_rtx import ViewerRTX
 from newton.tests.unittest_utils import get_test_devices, import_pyglet_window, patch_sys_module, requires
 
 
-@wp.kernel
-def _scale_history_display(
-    body_q: wp.array[wp.transform],
-    particle_q: wp.array[wp.vec3],
-    display_body_q: wp.array[wp.transform],
-    display_particle_q: wp.array[wp.vec3],
-) -> None:
-    i = wp.tid()
-    display_body_q[i] = wp.transform(wp.transform_get_translation(body_q[i]) * 0.01, wp.quat_identity())
-    display_particle_q[i] = particle_q[i] * 0.01
-
-
 def _record_frame(history: FrameHistory, time: float, *states: newton.State, contacts=None, observables=None) -> None:
     """Record one frame through the same calls the viewer makes for log_state() and log_contacts()."""
     history.begin_frame(time)

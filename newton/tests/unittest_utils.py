@@ -897,52 +897,6 @@ def add_function_test(cls, name, func, devices=None, check_output=True, requires
         )
 
 
-def add_kernel_test(cls, kernel, dim, name=None, expect=None, inputs=None, devices=None):
-    def test_func(self, device):
-        args = []
-        if inputs:
-            args.extend(inputs)
-
-        if expect:
-            # allocate outputs to match results
-            result = wp.array(expect, dtype=int, device=device)
-            output = wp.zeros_like(result)
-
-            args.append(output)
-
-        # force load so that we don't generate any log output during launch
-        kernel.module.load(device)
-
-        with CheckOutput(self):
-            wp.launch(kernel, dim=dim, inputs=args, device=device)
-
-        # check output values
-        if expect:
-            assert_array_equal(output, result)
-
-    if name is None:
-        name = kernel.key
-
-    # device is required for kernel tests, so use all devices if none were given
-    if devices is None:
-        devices = get_test_devices()
-
-    # register test func with class for the given devices
-    for d in devices:
-        # use a function to forward the device to the inner test function
-        def test_func_wrapper(test, device=d):
-            test_func(test, device)
-
-        setattr(cls, name + "_" + sanitize_identifier(d), test_func_wrapper)
-
-
-# helper that first calls the test function to generate all kernel permutations
-# so that compilation is done in one-shot instead of per-test
-def add_function_test_register_kernel(cls, name, func, devices=None, **kwargs):
-    func(None, None, **kwargs, register_kernels=True)
-    add_function_test(cls, name, func, devices=devices, **kwargs)
-
-
 def write_junit_results(
     outfile: str,
     test_records: list,
