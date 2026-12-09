@@ -44,7 +44,7 @@ from newton.tests.kamino.utils.extract import (
     extract_problem_vector,
 )
 from newton.tests.kamino.utils.make import make_containers, update_containers
-from newton.tests.unittest_utils import NewtonTestCase
+from newton.tests.unittest_utils import NewtonTestCase, has_module
 from newton.tests.utils import basics
 
 logger = logging.getLogger(__name__)
@@ -347,11 +347,10 @@ def solve_apadmm_bilateral_reference(
 
 
 def save_solver_info(solver: PADMMSolver, path: str | None = None):
-    # Attempt to import matplotlib for plotting
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return  # matplotlib is not available so we skip plotting
+    # Skip plotting if matplotlib is not available
+    if not has_module("matplotlib"):
+        return
+    import matplotlib.pyplot as plt
 
     solver_has_acceleration = solver._use_acceleration
 
