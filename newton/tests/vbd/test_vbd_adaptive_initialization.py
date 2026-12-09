@@ -82,6 +82,56 @@ def test_adaptive_initialization_restarts_after_reset(test, device):
     np.testing.assert_allclose(z, -_GRAVITY * _DT * _DT, rtol=1.0e-5)
 
 
+def test_adaptive_initialization_follows_time_step_changes(test, device):
+    """A falling sheet stays on the implicit-Euler trajectory when the time step changes.
+
+    The previous acceleration is measured over the previous time step. Measured over the new one, a
+    doubled step would see half the gravity and start the iteration short of the inertial target.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+    _sheet(builder, 0.0)
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=1, particle_adaptive_initialization=True)
+    state_in, state_out = model.state(), model.state()
+    z, vz = 0.0, 0.0
+    for dt in [_DT] * 20 + [2.0 * _DT] * 20:
+        solver.step(state_in, state_out, None, None, dt)
+        state_in, state_out = state_out, state_in
+        vz -= _GRAVITY * dt
+        z += vz * dt
+    np.testing.assert_allclose(state_in.particle_q.numpy()[:, 2].astype(np.float64), z, rtol=1.0e-4)
+
+
+def test_adaptive_initialization_restores_history_on_coupling_restart(test, device):
+    """A coupling iteration that repeats a step starts from the velocity history of its first pass."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+    _sheet(builder, 0.0)
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=1, particle_adaptive_initialization=True)
+    state_in, state_out = model.state(), model.state()
+    for _ in range(5):
+        solver.step(state_in, state_out, None, None, _DT)
+        state_in, state_out = state_out, state_in
+
+    q_start = wp.clone(state_in.particle_q)
+    qd_start = wp.clone(state_in.particle_qd)
+    results = []
+    for restart in (False, True):
+        state_in.particle_q.assign(q_start)
+        state_in.particle_qd.assign(qd_start)
+        solver.coupling_notify_input_state_update(
+            state_in, newton.StateFlags.PARTICLE_Q | newton.StateFlags.PARTICLE_QD, iteration_restart=restart, dt=_DT
+        )
+        solver.step(state_in, state_out, None, None, _DT)
+        results.append(state_out.particle_q.numpy().astype(np.float64))
+    np.testing.assert_array_equal(results[1], results[0])
+    # Both passes start at the inertial target: the sheet falls by the full gravity step.
+    expected = q_start.numpy()[:, 2] + qd_start.numpy()[:, 2] * _DT - _GRAVITY * _DT * _DT
+    np.testing.assert_allclose(results[1][:, 2], expected, rtol=0.0, atol=1.0e-7)
+
+
 def test_adaptive_initialization_resolves_friction_creep(test, device):
     """A sheet on an incline creeps at the speed of the regularized friction law with five iterations.
 
@@ -133,6 +183,8 @@ class TestVBDAdaptiveInitialization(NewtonTestCase):
 for fn in (
     test_adaptive_initialization_keeps_free_fall_exact,
     test_adaptive_initialization_restarts_after_reset,
+    test_adaptive_initialization_follows_time_step_changes,
+    test_adaptive_initialization_restores_history_on_coupling_restart,
     test_adaptive_initialization_resolves_friction_creep,
 ):
     add_function_test(TestVBDAdaptiveInitialization, fn.__name__, fn, devices=get_test_devices())

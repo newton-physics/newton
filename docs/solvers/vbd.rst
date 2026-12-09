@@ -403,14 +403,22 @@ the VBD paper instead: the iteration starts at
 :math:`\mathbf{x} + h\,\mathbf{v} + h^2 s\,\mathbf{a}`, where :math:`s` is the
 part of :math:`\mathbf{a}` that the particle carried in the previous step,
 :math:`r = (\mathbf{v} - \mathbf{v}_{\text{prev}}) \cdot \mathbf{a} /
-(h\,|\mathbf{a}|^2)`. A falling particle has :math:`r = 1` and starts at
-:math:`\mathbf{y}` as before; a resting particle has :math:`r = 0`. Because the
-previous step was not converged either, :math:`r` of a resting particle carries
-solver noise, and with stiff friction a sag of a few percent of
-:math:`h^2 |\mathbf{a}|` already exceeds the friction smoothing length
-``friction_epsilon`` x :math:`h`. The solver therefore treats :math:`r` below
-5 % as noise: :math:`s = \operatorname{clamp}((r - 0.05) / 0.95,\ 0,\ 1)`. The
-objective, and with it the minimizer, is unchanged.
+(h_{\text{prev}}\,|\mathbf{a}|^2)` with the previous time step
+:math:`h_{\text{prev}}`. A falling particle has :math:`r = 1` and starts at
+:math:`\mathbf{y}` as before; a resting particle has :math:`r = 0`. The
+iteration also starts at :math:`\mathbf{y}` when :math:`\mathbf{a}` is zero
+and when there is no previous velocity: on the first step and on the first step
+after :meth:`~newton.solvers.SolverVBD.reset`. A coupled solver that repeats a
+step restores the history of the first pass. Because the previous step was not
+converged either, :math:`r` of a resting particle carries solver noise. When
+``friction_epsilon`` is small against :math:`h\,|\mathbf{a}|`, a sag of a few
+percent of :math:`h^2 |\mathbf{a}|` already exceeds the friction smoothing
+length ``friction_epsilon`` x :math:`h` and feeds that noise back; in
+``cloth_franka`` (centimeter units, ``friction_epsilon`` 1e-2, :math:`h` =
+1/600 s) a 5 % sag is eight times the smoothing length. The solver therefore
+treats :math:`r` below 5 % as noise:
+:math:`s = \operatorname{clamp}((r - 0.05) / 0.95,\ 0,\ 1)`. The objective,
+and with it the minimizer, is unchanged.
 
 The real call tree, with the control flow written out:
 

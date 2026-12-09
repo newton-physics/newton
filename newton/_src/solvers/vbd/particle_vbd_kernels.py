@@ -1140,6 +1140,7 @@ def forward_step(
     external_force: wp.array[wp.vec3],
     particle_flags: wp.array[wp.int32],
     adaptive_initialization: bool,
+    dt_prev: float,
     inertia_out: wp.array[wp.vec3],
     displacements_out: wp.array[wp.vec3],
     vel_prev_step: wp.array[wp.vec3],
@@ -1150,15 +1151,18 @@ def forward_step(
     ``adaptive_initialization`` the iteration starts at ``y``. With it, the iteration starts at
     ``x + dt v + dt^2 s a`` (the adaptive initialization of Vertex Block Descent, Chen et al.
     2024), where ``s`` in [0, 1] is the component of the acceleration of the previous step along
-    ``a``, divided by ``|a|``: ``r = dot(v - v_prev, a) / (dt |a|^2)``. A particle in free fall has
-    ``r = 1``; a particle at rest on a support has ``r = 0`` and does not start the iteration
-    ``dt^2 |a|`` inside its support. The velocities come from the previous, unconverged step, so
-    ``r`` of a resting particle carries solver noise; with stiff friction even a sag of ``0.01 dt^2
-    |a|`` exceeds the friction smoothing length and feeds the noise back. A deadband of
+    ``a``, divided by ``|a|``: ``r = dot(v - v_prev, a) / (dt_prev |a|^2)``, where ``dt_prev`` is
+    the time step that took ``v_prev`` to ``v``. A particle in free fall has ``r = 1``; a particle
+    at rest on a support has ``r = 0`` and does not start the iteration ``dt^2 |a|`` inside its
+    support. The velocities come from the previous, unconverged step, so ``r`` of a resting
+    particle carries solver noise. When ``friction_epsilon`` is small against ``dt |a|``, a sag of a
+    few percent of ``dt^2 |a|`` already exceeds the friction smoothing length
+    ``friction_epsilon dt`` and feeds that noise back. A deadband of
     :data:`ADAPTIVE_INITIALIZATION_DEADBAND` absorbs it, ``s = clamp((r - d) / (1 - d), 0, 1)``,
     and keeps ``s = 1`` for free fall. The minimizer of the step, ``y`` included, does not change.
-    ``vel_prev_step`` holds the step-start velocity of the previous step, NaN when there is none
-    (then ``s = 1``); this kernel overwrites it with the current one.
+    ``vel_prev_step`` holds the step-start velocity of the previous step, NaN when there is none;
+    then, and when ``a`` is zero, the iteration starts at ``y``. This kernel overwrites
+    ``vel_prev_step`` with the current velocity.
     """
     particle = wp.tid()
 
@@ -1181,7 +1185,7 @@ def forward_step(
             v_prev = vel_prev_step[particle]
             acceleration_sq = wp.dot(acceleration, acceleration)
             if acceleration_sq > 0.0 and wp.isfinite(v_prev):
-                scale = wp.dot(vel[particle] - v_prev, acceleration) / (dt * acceleration_sq)
+                scale = wp.dot(vel[particle] - v_prev, acceleration) / (dt_prev * acceleration_sq)
                 scale = wp.clamp(
                     (scale - ADAPTIVE_INITIALIZATION_DEADBAND) / (1.0 - ADAPTIVE_INITIALIZATION_DEADBAND), 0.0, 1.0
                 )
