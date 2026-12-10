@@ -96,7 +96,7 @@ MATERIAL_KEYS = (
 
 
 @wp.kernel(enable_backward=False)
-def guard_container(q: wp.array[wp.vec3], qd: wp.array[wp.vec3], size: float):
+def clamp_particle_state(q: wp.array[wp.vec3], qd: wp.array[wp.vec3], size: float):
     """Keep settling particles inside their box of side ``size`` [m] and above its floor.
 
     A particle past a wall or the floor is put back on it and loses the velocity that points out of the box.
@@ -179,7 +179,7 @@ def get_particle_settled_state(
     solver = SolverImplicitMPM(model, config=config)
     for _ in range(max(1, math.ceil(settle_time / settle_dt))):
         solver.step(state, state, control=None, contacts=None, dt=settle_dt)
-        wp.launch(guard_container, dim=n, inputs=[state.particle_q, state.particle_qd, size], device=device)
+        wp.launch(clamp_particle_state, dim=n, inputs=[state.particle_q, state.particle_qd, size], device=device)
     # The run stays on the device; a diverged step leaves nonfinite velocities that are still there at the end.
     speed = float(np.linalg.norm(state.particle_qd.numpy(), axis=1).max())
     if not np.isfinite(speed):
