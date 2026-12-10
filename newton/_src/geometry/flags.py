@@ -62,6 +62,15 @@ class ShapeFlags(IntEnum):
     HYDROELASTIC = 1 << 4
     """Indicates that the shape uses hydroelastic collision."""
 
+    HYDROELASTIC_RIGID = 1 << 5
+    """Indicates that a hydroelastic mesh is rigid: it contributes only its closed surface, without an SDF pressure field.
+
+    .. experimental::
+
+        Rigid-versus-compliant hydroelastic contact may change without a
+        formal deprecation cycle.
+    """
+
 
 class MeshSignMethod(IntEnum):
     """Method used to determine the inside/outside sign of a mesh point query."""

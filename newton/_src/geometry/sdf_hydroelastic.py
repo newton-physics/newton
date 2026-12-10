@@ -42,7 +42,12 @@ from newton._src.core.types import MAXVAL, Devicelike
 from ..exceptions import NewtonWarning
 from ..sim.builder import ShapeFlags
 from ..sim.model import Model
-from ..sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology, _shape_contact_pairs_for_mask
+from ..sim.shape_contact_pairs import (
+    _hydroelastic_pair_kind_mask,
+    _hydroelastic_rigid_mask,
+    _shape_contact_pair_broad_phase_topology,
+    _shape_contact_pairs_for_mask,
+)
 from .collision_core import sat_box_intersection
 from .contact_data import ContactData
 from .contact_reduction import get_slot
@@ -62,6 +67,7 @@ from .contact_reduction_hydroelastic import (
     export_hydroelastic_contact_to_buffer,
 )
 from .hashtable import hashtable_find_or_insert
+from .hydroelastic_rigid import RigidHydroelasticStage, sample_rigid_shapes
 from .sdf_mc import (
     MC_DEGENERATE_N_SQ_EPS,
     MC_EDGE_VAL_DIFF_EPS,
@@ -130,6 +136,24 @@ _ISO_REFINEMENT_MULTIPLIERS = (8, 32, 128, 256)
 # contact surfaces without making all face-storage allocations five times the
 # already conservative voxel capacity.
 _FACE_CONTACTS_PER_ISO_VOXEL = 2
+
+# Deterministic mode warns at construction when the contact-id range scales the
+# rigid-compliant face reserves below this factor. A reserve estimates about four
+# face areas of contact, so a smaller cut leaves room for more than three.
+_RIGID_FACE_SCALE_WARN_BELOW = 0.9
+
+
+def _reducer_bytes(reduction: Any) -> int:
+    """Device memory [B] of the arrays a contact reduction, its reducer and its hashtable hold."""
+    total = 0
+    reducer = getattr(reduction, "reducer", None)
+    for owner in (reduction, reducer, getattr(reducer, "hashtable", None)):
+        if owner is None:
+            continue
+        for value in vars(owner).values():
+            if isinstance(value, wp.array) and value.ptr:
+                total += int(value.capacity)
+    return total
 
 
 @wp.func
@@ -358,6 +382,12 @@ def mc_calc_face_texture(
     return force_area, geometric_area, normal, center, adjusted_sdf, pair_separation, face_verts
 
 
+def _pair_keys(pairs: np.ndarray) -> np.ndarray:
+    """Unique sorted int64 key of each shape pair, whatever the order of its shapes."""
+    pairs = np.sort(np.asarray(pairs, dtype=np.int64).reshape(-1, 2), axis=1)
+    return np.unique((pairs[:, 0] << 32) | pairs[:, 1])
+
+
 class HydroelasticSDF:
     """Hydroelastic contact generation with SDF-based collision detection.
 
@@ -534,7 +564,6 @@ class HydroelasticSDF:
         the most faithful contact-surface dynamics — recommended for
         threading-style scenarios like ``nut_bolt_hydro`` where the surface
         bias measurably damps the contact response."""
-
         generate_damping: bool = False
         """Whether to generate hydroelastic contact damping from shape ``kd / ke``.
 
@@ -543,6 +572,34 @@ class HydroelasticSDF:
         Set this when constructing the pipeline; explicit penalty solvers may need
         smaller timesteps when enabled.
         See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
+        """
+        rigid_sample_spacing: float | None = None
+        """Surface sample spacing [m] for meshes with :attr:`~newton.ShapeFlags.HYDROELASTIC_RIGID`.
+
+        When ``None``, the smallest SDF voxel size among compliant hydroelastic
+        shapes is used. The sampled meshes may have at most ``2**21`` samples
+        in total.
+
+        .. experimental::
+
+            Rigid-versus-compliant hydroelastic contact may change without a
+            formal deprecation cycle.
+        """
+        rigid_buffer_fraction: float = 1.0
+        """Scale on the buffers of rigid-compliant hydroelastic pairs. Must be positive and finite.
+
+        Each candidate pair reserves
+        ``ceil(4 * rigid_buffer_fraction * A / rigid_sample_spacing**2)`` faces,
+        at most the rigid mesh's sample count, with ``A`` the largest face area
+        of the compliant shape's bounding box. A pair that exceeds its reserve
+        drops only its own faces and prints a warning. In deterministic mode
+        the reserves are scaled down, possibly to zero, when the face buffer
+        cannot hold them.
+
+        .. experimental::
+
+            Rigid-versus-compliant hydroelastic contact may change without a
+            formal deprecation cycle.
         """
 
         def __post_init__(self):
@@ -555,6 +612,16 @@ class HydroelasticSDF:
                 raise ValueError(
                     "HydroelasticSDF.Config.contact_reduction_hashtable_size_factor "
                     f"must be > 0.0, got {self.contact_reduction_hashtable_size_factor}"
+                )
+            if self.rigid_sample_spacing is not None and not (0.0 < float(self.rigid_sample_spacing) < float("inf")):
+                raise ValueError(
+                    "HydroelasticSDF.Config.rigid_sample_spacing must be None or a positive finite value, "
+                    f"got {self.rigid_sample_spacing}"
+                )
+            if not (0.0 < float(self.rigid_buffer_fraction) < float("inf")):
+                raise ValueError(
+                    "HydroelasticSDF.Config.rigid_buffer_fraction must be a positive finite value, "
+                    f"got {self.rigid_buffer_fraction}"
                 )
 
     @dataclass
@@ -592,11 +659,30 @@ class HydroelasticSDF:
         *,
         shape_material_ke: wp.array[wp.float32] | None = None,
         shape_material_kd: wp.array[wp.float32] | None = None,
+        _rigid_pair_capacity: int = 0,
+        _has_rigid_shapes: bool = False,
+        _rigid_face_capacity: int = 0,
     ) -> None:
+        # The underscored keywords size rigid-compliant support; only _from_model sets them,
+        # together with the stage that reads the rigid pair buffer.
         if config is None:
             config = HydroelasticSDF.Config()
         self.deterministic = resolve_deterministic_mode(deterministic, "HydroelasticSDF")
         deterministic = self.deterministic != wp.DeterministicMode.NOT_GUARANTEED
+        if _rigid_pair_capacity < 0 or _rigid_face_capacity < 0:
+            raise ValueError("Rigid hydroelastic capacities must be non-negative")
+        has_rigid_shapes = _has_rigid_shapes or _rigid_pair_capacity > 0
+        if _rigid_pair_capacity > 0:
+            # Rigid-compliant faces only reach the reduced export path.
+            for option, unsupported in (
+                ("reduce_contacts", not config.reduce_contacts),
+                ("output_contact_surface", config.output_contact_surface),
+            ):
+                if unsupported:
+                    raise ValueError(
+                        f"HydroelasticSDF.Config.{option}={getattr(config, option)!r} is not supported "
+                        "for models with HYDROELASTIC_RIGID shapes"
+                    )
         if deterministic and config.pre_prune_contacts:
             # Pre-pruning keeps a per-thread top-K of faces, so which faces reach
             # the contact buffer depends on how voxels are distributed over threads.
@@ -620,6 +706,14 @@ class HydroelasticSDF:
 
         self.n_shapes = n_shapes
         self.max_num_shape_pairs = num_shape_pairs
+        # Rigid-compliant pairs the narrow phase can route, and whether the model has rigid shapes
+        # (the narrow phase then keeps rigid-rigid pairs on ordinary contact).
+        self._rigid_pair_capacity = int(_rigid_pair_capacity)
+        # Sorted keys of the rigid-compliant pairs the rigid stage was built for; set by _from_model.
+        self._rigid_pair_keys = np.empty(0, dtype=np.int64)
+        self._has_rigid_shapes = bool(has_rigid_shapes)
+        # Set once the model's shape flags are known to match the rigid support above.
+        self._rigid_support_checked = False
         self.total_num_tiles = total_num_tiles
         self.total_num_active_tiles = total_num_active_tiles
 
@@ -682,9 +776,24 @@ class HydroelasticSDF:
             face_contact_budget = config.buffer_mult_contact * _FACE_CONTACTS_PER_ISO_VOXEL * self.max_num_iso_voxels
             if config.reduce_contacts and config.pre_prune_contacts:
                 face_contact_budget = face_contact_budget * config.contact_buffer_fraction
-            self.max_num_face_contacts = max(int(face_contact_budget), 64)
+            marching_cubes_faces = max(int(face_contact_budget), 64)
+            # Rigid-compliant faces share the reducer buffer with marching-cubes faces.
+            self.max_num_face_contacts = marching_cubes_faces + int(_rigid_face_capacity)
+            # Factor on the rigid-compliant face reserves; below 1 only when clamped below.
+            self._rigid_face_scale = 1.0
+            self._requested_face_contacts = self.max_num_face_contacts
             if deterministic:
                 max_det_contacts = (1 << int(CONTACT_ID_BITS)) - 1
+                if _rigid_face_capacity > 0 and self.max_num_face_contacts > max_det_contacts:
+                    # Marching cubes keeps its budget; the rigid reserves share what is left.
+                    room = max_det_contacts - marching_cubes_faces
+                    if room <= 0:
+                        raise ValueError(
+                            "Deterministic hydroelastic contact ids leave no face slots for rigid-compliant pairs: "
+                            f"marching cubes alone requests {marching_cubes_faces} of {max_det_contacts}. Lower "
+                            "buffer_mult_contact or buffer_fraction, or use deterministic=False."
+                        )
+                    self._rigid_face_scale = room / int(_rigid_face_capacity)
                 # Contact IDs cannot represent a larger deterministic buffer.
                 # Bound the conservative estimate; runtime overflow reporting
                 # still catches a scene that genuinely reaches this limit.
@@ -780,6 +889,31 @@ class HydroelasticSDF:
                 )
                 self.decode_contacts_kernel = get_decode_contacts_kernel(writer_func)
 
+        # Contact stage for rigid-compliant pairs; built only by _from_model.
+        self._rigid_stage: RigidHydroelasticStage | None = None
+        self.rigid_face_reserve: int = 0
+        """Slots of the contact-reduction buffer reserved for rigid-compliant faces, summed over the candidate pairs.
+
+        Zero without rigid-compliant pairs. See
+        :attr:`HydroelasticSDF.Config.rigid_buffer_fraction`.
+
+        .. experimental::
+
+            Rigid-versus-compliant hydroelastic contact may change without a
+            formal deprecation cycle.
+        """
+        self.rigid_face_reserve_bytes: int = 0
+        """Approximate device memory [B] of :attr:`rigid_face_reserve`.
+
+        The reserve times the contact-reduction buffer's average device memory
+        per slot.
+
+        .. experimental::
+
+            Rigid-versus-compliant hydroelastic contact may change without a
+            formal deprecation cycle.
+        """
+
         self._host_warning_poll_interval = 120
         self._launch_counter = 0
 
@@ -795,6 +929,51 @@ class HydroelasticSDF:
             device=self.device,
             record_tape=False,
         )
+
+    def _check_rigid_support(self, shape_flags: wp.array[wp.int32]) -> None:
+        """Raise if the shapes include rigid hydroelastic meshes this instance cannot handle.
+
+        An instance constructed directly, rather than by the collision pipeline,
+        has no rigid-compliant stage; its narrow phase would send rigid-compliant
+        pairs to marching cubes, where the rigid mesh has no SDF and the pair
+        silently gets no contact. Reads the flags once: when a collision
+        pipeline is built around the instance, or else on the first launch
+        outside graph capture; a standalone instance must be launched once
+        before it is captured.
+        """
+        if self._rigid_support_checked or wp.get_device(self.device).is_capturing:
+            return
+        flags = shape_flags.numpy()
+        rigid = int(ShapeFlags.HYDROELASTIC | ShapeFlags.HYDROELASTIC_RIGID)
+        if not self._has_rigid_shapes and np.any((flags & rigid) == rigid):
+            raise ValueError(
+                "The model has HYDROELASTIC_RIGID shapes, but this HydroelasticSDF was constructed without "
+                "rigid-compliant support, so their pairs would get no contact. Use the HydroelasticSDF that "
+                "CollisionPipeline builds from the model."
+            )
+        self._rigid_support_checked = True
+
+    def _check_rigid_pairs(self, model: Model, shape_pairs_filtered: wp.array[wp.vec2i] | None) -> None:
+        """Raise if a pipeline can route rigid-compliant pairs this instance was not built for.
+
+        The rigid stage samples and sizes its buffers for the candidate pairs
+        at construction; any other pair would be dropped without contact, for
+        example when the instance was built for a different explicit pair list.
+        """
+        is_hydroelastic = (model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0
+        if not np.any(_hydroelastic_rigid_mask(model, is_hydroelastic)):
+            return
+        if shape_pairs_filtered is None:
+            pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydroelastic)
+        else:
+            pairs = _shape_contact_pairs_for_mask(model, is_hydroelastic, shape_pairs=shape_pairs_filtered)
+        keys = _pair_keys(pairs[_hydroelastic_pair_kind_mask(model, is_hydroelastic, pairs, "rigid")])
+        count = int(np.count_nonzero(~np.isin(keys, self._rigid_pair_keys)))
+        if count:
+            raise ValueError(
+                f"The collision pipeline can route {count} rigid-compliant hydroelastic pairs that this "
+                "HydroelasticSDF was not built for. Build it for this pipeline's pairs."
+            )
 
     def _validate_deterministic(self, deterministic: wp.DeterministicMode) -> None:
         """Raise if ``deterministic`` disagrees with the mode chosen at construction.
@@ -834,6 +1013,8 @@ class HydroelasticSDF:
 
         # Check if any shapes have hydroelastic flag.
         is_hydroelastic = (shape_flags & int(ShapeFlags.HYDROELASTIC)) != 0
+        is_rigid = _hydroelastic_rigid_mask(model, is_hydroelastic)
+        has_rigid_shapes = bool(np.any(is_rigid))
         if np.count_nonzero(is_hydroelastic) < 2:
             return None
 
@@ -843,9 +1024,20 @@ class HydroelasticSDF:
             hydroelastic_pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydroelastic)
         else:
             hydroelastic_pairs = _shape_contact_pairs_for_mask(model, is_hydroelastic, shape_pairs=shape_pairs_filtered)
+        # Marching cubes sizes from compliant pairs only; rigid-compliant pairs get their
+        # own stage, and rigid-rigid pairs take ordinary contact.
+        rigid_pairs = hydroelastic_pairs[:0]
+        if has_rigid_shapes and len(hydroelastic_pairs):
+            rigid_pairs = hydroelastic_pairs[
+                _hydroelastic_pair_kind_mask(model, is_hydroelastic, hydroelastic_pairs, "rigid")
+            ]
+            hydroelastic_pairs = hydroelastic_pairs[
+                _hydroelastic_pair_kind_mask(model, is_hydroelastic, hydroelastic_pairs, "compliant")
+            ]
         num_hydroelastic_pairs = len(hydroelastic_pairs)
+        rigid_pair_capacity = len(rigid_pairs)
 
-        if num_hydroelastic_pairs == 0:
+        if num_hydroelastic_pairs == 0 and rigid_pair_capacity == 0:
             return None
 
         shape_sdf_index = model._shape_sdf_index.numpy()
@@ -853,12 +1045,20 @@ class HydroelasticSDF:
         shape_scale = model.shape_scale.numpy()
         coarse_textures = model._texture_sdf_coarse_textures
 
-        # Get indices of shapes that can collide and are hydroelastic
+        # Get indices of shapes that can collide and are hydroelastic. Rigid shapes
+        # have no SDF; they are sampled from their mesh instead.
         hydroelastic_indices = [
             i
             for i in range(model.shape_count)
-            if (shape_flags[i] & ShapeFlags.COLLIDE_SHAPES) and (shape_flags[i] & ShapeFlags.HYDROELASTIC)
+            if (shape_flags[i] & ShapeFlags.COLLIDE_SHAPES)
+            and (shape_flags[i] & ShapeFlags.HYDROELASTIC)
+            and not is_rigid[i]
         ]
+        if rigid_pair_capacity:
+            # The rigid stage samples the compliant shape's SDF, also for an explicit
+            # pair whose compliant shape has collisions off.
+            compliant = np.unique(rigid_pairs[~is_rigid[rigid_pairs]]).tolist()
+            hydroelastic_indices = sorted(set(hydroelastic_indices) | set(compliant))
 
         for idx in hydroelastic_indices:
             sdf_idx = int(shape_sdf_index[idx])
@@ -876,6 +1076,16 @@ class HydroelasticSDF:
                         f"Hydroelastic shape {idx} uses non-unit scale but its SDF is not scale-baked. "
                         "Build a scale-baked SDF for hydroelastic use."
                     )
+
+        # Rigid meshes are sampled before the reducer is sized, since its face
+        # reserve depends on each pair's sample count.
+        rigid_sampling = None
+        rigid_face_capacity = 0
+        if rigid_pair_capacity > 0:
+            rigid_config = config if config is not None else cls.Config()
+            # Only rigid shapes of candidate pairs are sampled; the sampler bounds the total.
+            rigid_sampling = sample_rigid_shapes(model, rigid_config.rigid_sample_spacing, np.unique(rigid_pairs))
+            _, _, rigid_face_capacity = rigid_sampling.buffer_sizes(rigid_pairs, rigid_config.rigid_buffer_fraction)
 
         # Count the grids that the broadphase actually traverses. Each pair
         # walks only its finer SDF and samples the other SDF at those points.
@@ -897,7 +1107,7 @@ class HydroelasticSDF:
             total_num_tiles += (tex.width - 1) * (tex.height - 1) * (tex.depth - 1)
             total_num_active_tiles += int(texture_sdf_data[sdf_idx]["num_subgrids"])
 
-        return cls(
+        instance = cls(
             num_shape_pairs=num_hydroelastic_pairs,
             total_num_tiles=total_num_tiles,
             total_num_active_tiles=total_num_active_tiles,
@@ -910,7 +1120,50 @@ class HydroelasticSDF:
             writer_func=writer_func,
             deterministic=deterministic,
             paired_samples=model._sdf_texture_paired_samples,
+            _rigid_pair_capacity=rigid_pair_capacity,
+            _has_rigid_shapes=has_rigid_shapes,
+            _rigid_face_capacity=rigid_face_capacity,
         )
+        # The model's flags were read above, so the rigid support matches them.
+        instance._rigid_support_checked = True
+        if rigid_pair_capacity > 0:
+            scale = instance._rigid_face_scale
+            if scale < _RIGID_FACE_SCALE_WARN_BELOW:
+                reserves = rigid_sampling.pair_face_reserves(rigid_pairs, instance.config.rigid_buffer_fraction, scale)
+                low, high = int(reserves.min()), int(reserves.max())
+                per_pair = f"{low}" if low == high else f"{low} to {high}"
+                warnings.warn(
+                    "Deterministic hydroelastic contact ids limit the face buffer to "
+                    f"{instance.max_num_face_contacts} faces, fewer than the "
+                    f"{instance._requested_face_contacts - rigid_face_capacity} marching-cubes faces plus the "
+                    f"{rigid_face_capacity} rigid-compliant face reserves requested, so every rigid-compliant "
+                    f"pair's face reserve was scaled by {scale:.3g} and now holds {per_pair} faces. A pair whose "
+                    "contact needs more faces loses their force; this is reported at run time if it happens. "
+                    "Use fewer rigid-compliant pairs, a coarser rigid_sample_spacing, or "
+                    "deterministic=wp.DeterministicMode.NOT_GUARANTEED.",
+                    NewtonWarning,
+                    stacklevel=3,
+                )
+            # Sample indices are face fingerprints, which deterministic sort keys bound;
+            # sample_rigid_shapes keeps the total within _MAX_FACE_FINGERPRINT in every mode.
+            instance._rigid_stage = RigidHydroelasticStage(
+                model,
+                rigid_pairs,
+                instance.config,
+                instance.pressure_func,
+                instance.device,
+                deterministic=bool(instance.deterministic),
+                sampling=rigid_sampling,
+                face_scale=instance._rigid_face_scale,
+            )
+            instance._rigid_pair_keys = _pair_keys(rigid_pairs)
+            instance.rigid_face_reserve = int(instance._rigid_stage.face_capacity)
+            instance.rigid_face_reserve_bytes = round(
+                instance.rigid_face_reserve
+                * _reducer_bytes(instance.contact_reduction)
+                / instance.max_num_face_contacts
+            )
+        return instance
 
     def get_contact_surface(self) -> ContactSurfaceData | None:
         """Get hydroelastic :class:`ContactSurfaceData` for visualization.
@@ -943,6 +1196,8 @@ class HydroelasticSDF:
         shape_pairs_sdf_sdf_count: wp.array[wp.int32],
         writer_data: Any,
         shape_sdf_data_prepared: bool = False,
+        shape_pairs_rigid_hydro: wp.array[wp.vec2i] | None = None,
+        shape_pairs_rigid_hydro_count: wp.array[wp.int32] | None = None,
     ) -> None:
         """Run the full hydroelastic collision pipeline.
 
@@ -963,7 +1218,35 @@ class HydroelasticSDF:
             shape_pairs_sdf_sdf_count: Number of valid shape pairs.
             writer_data: Contact data writer for output.
             shape_sdf_data_prepared: Whether finalized per-shape SDF descriptors were cached upstream.
+            shape_pairs_rigid_hydro: Rigid-compliant pairs ``(rigid, compliant)``,
+                routed by a narrow phase built with this instance. Required
+                when the instance has a rigid-compliant stage, that is when the
+                collision pipeline built it from a model with
+                :attr:`~newton.ShapeFlags.HYDROELASTIC_RIGID` shapes in
+                rigid-compliant pairs; None otherwise.
+
+                .. experimental::
+
+                    Rigid-versus-compliant hydroelastic contact may change without a
+                    formal deprecation cycle.
+            shape_pairs_rigid_hydro_count: Number of valid rigid-compliant pairs.
+
+                .. experimental::
+
+                    Rigid-versus-compliant hydroelastic contact may change without a
+                    formal deprecation cycle.
+
+        Raises:
+            ValueError: If the instance has a rigid-compliant stage and either
+                rigid pair array is None.
         """
+        if self._rigid_pair_capacity > 0 and self._rigid_stage is None:
+            raise ValueError("Rigid-compliant hydroelastic pairs are sized but no rigid stage was built")
+        if self._rigid_stage is not None and (shape_pairs_rigid_hydro is None or shape_pairs_rigid_hydro_count is None):
+            raise ValueError(
+                "This HydroelasticSDF has a rigid-compliant stage; pass shape_pairs_rigid_hydro and "
+                "shape_pairs_rigid_hydro_count from the NarrowPhase built with it, or its rigid pairs get no contact."
+            )
         shape_sdf_data = self._shape_sdf_data
         shape_transform_inverse = self._shape_transform_inverse
         if shape_sdf_data_prepared:
@@ -994,7 +1277,24 @@ class HydroelasticSDF:
 
         self._find_iso_voxels(shape_sdf_data, shape_data, shape_transform, shape_transform_inverse, shape_gap)
 
-        self._generate_contacts(shape_sdf_data, shape_data, shape_transform, shape_transform_inverse, shape_gap)
+        if self._rigid_stage is not None:
+            # Rigid faces go first into the cleared buffer: each pair writes at most its own
+            # reserve, so the marching-cubes faces that follow still find their whole budget.
+            self.contact_reduction.clear()
+            self._rigid_stage.launch(
+                shape_pairs_rigid_hydro,
+                shape_pairs_rigid_hydro_count,
+                shape_sdf_data,
+                shape_transform,
+                shape_transform_inverse,
+                self.contact_reduction.get_data_struct(),
+                self.pressure_data,
+            )
+            self._generate_contacts(
+                shape_sdf_data, shape_data, shape_transform, shape_transform_inverse, shape_gap, clear=False
+            )
+        else:
+            self._generate_contacts(shape_sdf_data, shape_data, shape_transform, shape_transform_inverse, shape_gap)
 
         if self.config.reduce_contacts:
             self._reduce_decode_contacts(
@@ -1209,14 +1509,17 @@ class HydroelasticSDF:
         shape_local_aabb_lower: wp.array | None = None,
         shape_local_aabb_upper: wp.array | None = None,
         shape_voxel_resolution: wp.array | None = None,
+        clear: bool = True,
     ) -> None:
         """Generate marching cubes contacts and write directly to the contact buffer.
 
         Single pass: compute cube state and immediately write faces to reducer buffer.
         When pre-pruning is active the extra AABB/voxel-resolution arrays must be
         provided so the kernel can populate the hashtable and gate buffer writes.
+        With ``clear=False`` the buffer keeps the faces the rigid stage wrote.
         """
-        self.contact_reduction.clear()
+        if clear:
+            self.contact_reduction.clear()
         reducer_data = self.contact_reduction.get_data_struct()
 
         # Placeholder arrays for the pre-prune parameters when not used
