@@ -11275,13 +11275,17 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
 
         mjcf = """<mujoco>
             <default>
-                <general gear="7 0 0 0 0 2" ctrlrange="-0.5 0.5" forcerange="-3 3"/>
+                <general gear="7 0 0 0 0 2" ctrlrange="-0.5 0.5" forcerange="-3 3" armature="0.2"/>
                 <default class="child">
-                    <position gear="4" ctrllimited="false"/>
-                    <motor gear="5" forcerange="-6 6"/>
+                    <position gear="4" ctrllimited="false" armature="0.3"/>
+                    <motor gear="5" forcerange="-6 6" armature=""/>
                     <default class="leaf">
                         <velocity gear="6" ctrlrange="-1 1"/>
                     </default>
+                </default>
+                <default class="damped">
+                    <general ctrllimited="false"/>
+                    <damper ctrlrange="0 2"/>
                 </default>
             </default>
             <worldbody>
@@ -11293,8 +11297,9 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
             <actuator>
                 <motor joint="j"/>
                 <velocity joint="j"/>
-                <general joint="j" class="child"/>
+                <general joint="j" class="child" armature="  "/>
                 <position joint="j" class="leaf" gear="8" ctrllimited="true" ctrlrange="-2 2"/>
+                <motor joint="j" class="damped"/>
             </actuator>
         </mujoco>"""
         expected = mujoco.MjModel.from_xml_string(mjcf)
@@ -11303,7 +11308,7 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
         model = builder.finalize(device="cpu")
         actual = SolverMuJoCo(model, use_mujoco_cpu=True).mj_model
 
-        for field in ("gear", "ctrllimited", "ctrlrange", "forcelimited", "forcerange"):
+        for field in ("gear", "ctrllimited", "ctrlrange", "forcelimited", "forcerange", "armature"):
             with self.subTest(field=field):
                 np.testing.assert_allclose(
                     getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7

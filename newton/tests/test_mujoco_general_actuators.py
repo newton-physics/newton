@@ -1663,13 +1663,14 @@ class TestMuJoCoDamperActuators(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_damper_actuator_matches_native_mujoco(self):
-        """Match native MuJoCo damping force at nonzero velocity."""
+        """Match native MuJoCo damping and clamping despite an inherited false limit flag."""
+        mjcf = MJCF_DAMPER_ACTUATOR.replace("</default>", '<general ctrllimited="false"/></default>')
         mujoco, _ = SolverMuJoCo.import_mujoco()
-        native_model = mujoco.MjModel.from_xml_string(MJCF_DAMPER_ACTUATOR)
+        native_model = mujoco.MjModel.from_xml_string(mjcf)
         native_data = mujoco.MjData(native_model)
 
         builder = ModelBuilder()
-        builder.add_mjcf(MJCF_DAMPER_ACTUATOR, ctrl_direct=True)
+        builder.add_mjcf(mjcf, ctrl_direct=True)
         solver = SolverMuJoCo(builder.finalize(), iterations=1, disable_contacts=True)
 
         self.assertEqual(solver.mj_model.nu, 1)
@@ -1678,12 +1679,14 @@ class TestMuJoCoDamperActuators(unittest.TestCase):
 
         native_data.qvel[:] = 3.0
         solver.mj_data.qvel[:] = 3.0
-        native_data.ctrl[:] = 0.5
-        solver.mj_data.ctrl[:] = 0.5
-        mujoco.mj_forward(native_model, native_data)
-        mujoco.mj_forward(solver.mj_model, solver.mj_data)
-        np.testing.assert_allclose(solver.mj_data.qfrc_actuator, native_data.qfrc_actuator, atol=1.0e-7)
-        np.testing.assert_allclose(native_data.qfrc_actuator, [-6.0], atol=1.0e-7)
+        for ctrl, force in ((0.5, -6.0), (-1.0, 0.0)):
+            with self.subTest(ctrl=ctrl):
+                native_data.ctrl[:] = ctrl
+                solver.mj_data.ctrl[:] = ctrl
+                mujoco.mj_forward(native_model, native_data)
+                mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                np.testing.assert_allclose(solver.mj_data.qfrc_actuator, native_data.qfrc_actuator, atol=1.0e-7)
+                np.testing.assert_allclose(native_data.qfrc_actuator, [force], atol=1.0e-7)
 
 
 @requires(*MUJOCO_MODULES)

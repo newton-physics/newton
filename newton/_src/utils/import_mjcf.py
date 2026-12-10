@@ -26,6 +26,7 @@ from ..sim.model import Model
 from ..solvers.mujoco import dcmotor
 from ..solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_DOMAIN_UNSET, compile_collision_masks
 from ..solvers.mujoco.constants import (
+    _MJCF_ACTUATOR_DEFAULT_TAGS,
     DEFAULT_LIMIT_SOLREF,
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
@@ -71,41 +72,15 @@ _ACTUATOR_SHORTCUT_DEFAULTS = {
     "damper": {
         "mujoco:actuator_gaintype": 1,  # affine
         "mujoco:actuator_biastype": 0,  # none
-        "mujoco:actuator_ctrllimited": 1,  # true
     },
 }
 
-_ACTUATOR_DEFAULT_TAGS = frozenset(
-    {
-        "adhesion",
-        "cylinder",
-        "damper",
-        "dcmotor",
-        "general",
-        "intvelocity",
-        "motor",
-        "muscle",
-        "orientation",
-        "pid",
-        "position",
-        "velocity",
-    }
-)
 # All shortcut elements write the same default actuator's mechanical fields.
 # Activation and gain/bias parameters also depend on the shortcut's dynamics.
-_SHARED_ACTUATOR_DEFAULTS = frozenset(
-    {
-        "gear",
-        "damping",
-        "armature",
-        "ctrllimited",
-        "ctrlrange",
-        "forcelimited",
-        "forcerange",
-        "cranklength",
-        "lengthrange",
-    }
+_SHARED_ACTUATOR_NUMERIC_ATTRS = frozenset(
+    {"gear", "damping", "armature", "ctrlrange", "forcerange", "cranklength", "lengthrange"}
 )
+_SHARED_ACTUATOR_DEFAULTS = _SHARED_ACTUATOR_NUMERIC_ATTRS | {"ctrllimited", "forcelimited"}
 
 # Vector attributes that MuJoCo reads with fewer values than their length, keeping
 # the remaining components from the default class (MuJoCo's mjcf_read_table.inc).
@@ -999,6 +974,18 @@ def parse_mjcf(
                 attrib["texture_rgba"] = layer.get("texture")
         return attrib
 
+    def actuator_attrib(element: ET.Element) -> dict[str, str]:
+        # Empty numeric attributes are unset, so they do not replace inherited values.
+        attrib = {
+            key: value
+            for key, value in element.attrib.items()
+            if key not in _SHARED_ACTUATOR_NUMERIC_ATTRS or value.strip(_C_WHITESPACE)
+        }
+        # These shortcuts force clamping, both when writing defaults and on the actual actuator.
+        if element.tag in {"damper", "adhesion"}:
+            attrib["ctrllimited"] = "true"
+        return attrib
+
     def parse_default(node, parent):
         nonlocal class_parent
         nonlocal class_children
@@ -1017,12 +1004,13 @@ def parse_mjcf(
         for child in node:
             if child.tag == "default":
                 parse_default(child, node.get("class"))
-            elif child.tag in _ACTUATOR_DEFAULT_TAGS:
+            elif child.tag in _MJCF_ACTUATOR_DEFAULT_TAGS:
                 defaults = class_defaults[class_name]
-                shared = {key: value for key, value in child.attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
+                attrib = actuator_attrib(child)
+                shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
                 defaults[child.tag] = {
-                    key: value for key, value in child.attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
+                    key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
                 }
             else:
                 class_defaults[class_name][child.tag] = (
@@ -4298,7 +4286,7 @@ def parse_mjcf(
 
             defaults = resolve_class_defaults(actuator_elem.get("class"), class_defaults["__all__"])
             actuator_defaults = defaults.get("actuator", {}) | defaults.get(actuator_type, {})
-            merged_attrib = merge_attrib(actuator_defaults, actuator_elem.attrib, tag=actuator_type)
+            merged_attrib = merge_attrib(actuator_defaults, actuator_attrib(actuator_elem), tag=actuator_type)
             if actuator_type == "dcmotor":
                 merged_attrib.update(dcmotor_parameters[actuator_elem])
 
