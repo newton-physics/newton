@@ -134,6 +134,69 @@ def test_packed_wrap_state(test, device):
     mixed.step(state, model.state(), None, None, 1 / 120)
 
 
+def test_wrap_state_layout(test, device):
+    def state(counts):
+        builder = newton.ModelBuilder()
+        guides = [newton.TendonGuide(body=-1, offset=(-1, 0, 0))]
+        for i, n in enumerate(counts):
+            guides.append(
+                newton.TendonGuide(
+                    body=-1,
+                    offset=(i, 0, 0),
+                    guide_type=newton.TendonGuideType.ROLLER,
+                    radius=0.1,
+                    axis=(0, 1, 0),
+                    wrap_split_count=n,
+                )
+            )
+        guides.append(newton.TendonGuide(body=-1, offset=(2, 0, 0)))
+        builder.add_tendon(guides, compliance=0.01)
+        return builder.finalize(device=device).state()
+
+    src = state((1, 3))
+    src._tendon_wrap_material_prefix.fill_(7.0)
+    twin = state((1, 3))
+    twin.assign(src)
+    np.testing.assert_array_equal(twin._tendon_wrap_material_prefix.numpy(), 7.0)
+    other = state((3, 1))
+    with test.assertRaisesRegex(ValueError, "different elastic wrap layouts"):
+        other.assign(src)
+    np.testing.assert_array_equal(other._tendon_wrap_material_prefix.numpy(), 0.0)
+
+    adaptive = state((None, 3))
+    capacity = adaptive._tendon_wrap_material_prefix.size - 5
+    fixed = state((capacity, 3))
+    test.assertEqual(fixed._tendon_wrap_material_prefix.size, adaptive._tendon_wrap_material_prefix.size)
+    with test.assertRaisesRegex(ValueError, "different elastic wrap layouts"):
+        fixed.assign(adaptive)
+
+
+def test_wrap_material_budget(test, device):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_tendon(
+        [
+            newton.TendonGuide(body=-1, offset=(-4, 0, 0.1)),
+            newton.TendonGuide(
+                body=-1, guide_type=newton.TendonGuideType.ROLLER, radius=0.1, axis=(0, 1, 0), wrap_split_count=1
+            ),
+            newton.TendonGuide(body=-1, offset=(0.1, 0, -4)),
+        ],
+        compliance=0.01,
+    )
+    model = builder.finalize(device=device)
+    for direct in (False, True):
+        solver = newton.solvers.SolverXPBD(model, iterations=1, tendon_material_direct=direct)
+        old, new = model.state(), model.state()
+        solver.step(new, old, None, None, 1 / 60)
+        old.tendon_segment_material_length.zero_()
+        old._tendon_wrap_material_prefix.zero_()
+        solver.step(old, new, None, None, 1 / 60)
+        with test.assertRaisesRegex(RuntimeError, "BOUND_INCOMPATIBLE"):
+            solver.check_tendon_material(new)
+        np.testing.assert_array_equal(new.tendon_segment_material_length.numpy(), 0)
+        np.testing.assert_array_equal(new._tendon_wrap_material_prefix.numpy(), 0)
+
+
 def test_wrap_extension_in_series(test, device):
     """Stretch is shared by both free segments and the material on the quarter-circle."""
     builder = newton.ModelBuilder(gravity=(0, 0, 0))
@@ -1302,7 +1365,7 @@ def test_pinhole_parallel_transfer(test, device):
     builder = newton.ModelBuilder(gravity=(0, 0, 0))
     body = builder.add_body(is_kinematic=True)
     authored = [0.076, 0.088, 0.082, 0.094, 0.09]
-    for row, material in enumerate((authored, [0.12] * 5)):
+    for row, material in enumerate((authored, [0.12] * 5, [0.1] * 5)):
         guides = [
             newton.TendonGuide(
                 body=body,
@@ -1312,7 +1375,7 @@ def test_pinhole_parallel_transfer(test, device):
             )
             for i in range(6)
         ]
-        builder.add_tendon(guides, compliance=0.01, damping=0.1)
+        builder.add_tendon(guides, compliance=0.01 if row < 2 else 0.0, damping=0.1 if row < 2 else 0.0)
     builder.color()
     model = builder.finalize(device=device)
     for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
@@ -1320,7 +1383,8 @@ def test_pinhole_parallel_transfer(test, device):
         a, z = model.state(), model.state()
         solver.step(a, z, model.control(), None, 1.0 / 120)
         solver.check_tendon_material(z)
-        lengths = z.tendon_segment_material_length.numpy().reshape(2, 5)
+        np.testing.assert_array_equal(solver._native_kan_ids.numpy(), [0, 1])
+        lengths = z.tendon_segment_material_length.numpy().reshape(3, 5)
         np.testing.assert_allclose(lengths[0], np.mean(authored), atol=1e-6, rtol=0)
         np.testing.assert_allclose(
             np.cumsum(lengths[0] - authored)[:-1],
@@ -1361,6 +1425,8 @@ for function in (
     test_rolling_transport,
     test_rolling_uniform_preload,
     test_packed_wrap_state,
+    test_wrap_state_layout,
+    test_wrap_material_budget,
     test_wrap_extension_in_series,
     test_stiff_wrap_refinement,
     test_spin_then_slow_loading,

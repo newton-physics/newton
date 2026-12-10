@@ -1205,8 +1205,11 @@ class TendonStateMixin:
         self._tendon_pose_rebaseline_mask = wp.zeros(model.world_count + 1, dtype=wp.bool, device=model.device)
 
         counts = self._tendon_fixed_model_values["tendon_guide_wrap_split_count"]
-        if np.any(counts > 0):
+        has_wraps = np.any(counts > 0)
+        cuda_direct = self.tendon_material_direct and model.device.is_cuda
+        if has_wraps or cuda_direct:
             compliance = model.tendon_compliance.numpy()
+        if has_wraps:
             model._set_tendon_wrap_layout(compliance)
             self._wrap_layout = model._tendon_wrap_layout
             self._wrap_configured = np.logical_or.reduceat(counts > 0, tendon_start[:-1])
@@ -1217,7 +1220,7 @@ class TendonStateMixin:
                 self._tendon_elasticity.solved_stretch = self.tendon_segment_stretch
                 self._tendon_elasticity.resolved = self._wrap_material.segment_mask
 
-        if self.tendon_material_direct and model.device.is_cuda:
+        if cuda_direct:
             kinds = self._tendon_fixed_model_values["tendon_guide_type"]
             sizes = np.diff(tendon_start) - 1
             # The native preparation has no rolling displacement or anchor boundary inside a pinhole chain.
@@ -1227,6 +1230,7 @@ class TendonStateMixin:
                 anchors[tendon_start[:-1]]
                 & anchors[tendon_start[1:] - 1]
                 & (pinholes == sizes - 1)
+                & (compliance > 0.0)
                 & (sizes >= 5)
                 & (sizes <= 32)
             )

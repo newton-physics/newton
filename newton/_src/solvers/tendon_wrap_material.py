@@ -633,20 +633,37 @@ def _elastic_wrap_material(
             if not mesh.body_segment[c]:
                 mesh.damping[c] = eta / wp.max(mesh.rest[c], 1.0e-6) if mesh.active[c] != 0 else 0.0
             mesh.damping_force[c] = mesh.damping[c] * mesh.rate[c]
+        below_floor = bool(False)
         for c in range(first, end):
             rates += _signed_parts(mesh.rate[c])
+            below_floor = below_floor or (mesh.active[c] != 0 and mesh.rest[c] < 1.0e-6)
             if c + 1 == end or mesh.kinds[c + t + 1] == int(TendonGuideType.ANCHOR):
+                if below_floor and invalid_split < 0 and lane == 0:
+                    # Each active piece needs a material floor; geometric length cannot pay for it.
+                    available = wp.float64(0.0)
+                    required = wp.float64(0.0)
+                    for j in range(start_c, c + 1):
+                        if mesh.active[j] != 0:
+                            available += wp.float64(mesh.rest[j])
+                            required += wp.float64(1.0e-6)
+                    if available < required * wp.float64(1.0 - 1.1920928955078125e-7):
+                        invalid_split = ga - t
+                        for s in range(ga - t, gb - t - 1):
+                            if mesh.free[s] <= start_c:
+                                invalid_split = s
                 for j in range(start_c + lane, c + 1, stride):
                     mesh.others[j] = rates - _signed_parts(mesh.rate[j])
+                below_floor = False
                 start_c = c + 1
                 rates = wp.vec2()
         if lane == 0:
             count[t] = 0
-            if mesh.invalid_split:
-                mesh.invalid_split[t] = invalid_split
+            mesh.invalid_split[t] = invalid_split
+        if stride == 32:
+            _sync_lanes()
     if phase == 1:
         return
-    if mesh.invalid_split and mesh.invalid_split[t] >= 0:
+    if mesh.invalid_split[t] >= 0:
         if lane == 0 and accepted != 0 and failure[t][0] == 0:
             failure[t] = wp.vec2i(int(TendonMaterialStatus.BOUND_INCOMPATIBLE), mesh.invalid_split[t])
         for s in range(ga - t + lane, gb - t - 1, stride):
@@ -970,8 +987,7 @@ class WrapMaterial:
             len(ids) if self.parallel and self.direct_parallel else 0, dtype=wp.float64, device=model.device
         )
         mesh.ok = wp.zeros(model.tendon_count if self.parallel else 0, dtype=int, device=model.device)
-        if solver._has_dynamic_tendon_guides:
-            mesh.invalid_split = wp.empty(model.tendon_count, dtype=int, device=model.device)
+        mesh.invalid_split = wp.empty(model.tendon_count, dtype=int, device=model.device)
         self.warm = wp.zeros_like(mesh.ok)
         # The seed assigns each wrapped cell to its nearer free segment. The
         # midpoint is used only for an initial guess; it cannot limit physical slip.

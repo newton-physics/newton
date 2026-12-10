@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import operator
 import warnings
@@ -2891,7 +2892,17 @@ class Model:
         if count >= 2**31:
             raise ValueError("Too many tendon wrap boundaries for int32 indexing")
         self._tendon_wrap_boundary_count = count
-        self._tendon_wrap_layout = np.packbits(resolved).tobytes().hex() if count else ""
+        self._tendon_wrap_layout = ""
+        if count:
+            starts = self.tendon_start.numpy()
+            pieces = self.tendon_guide_wrap_split_count.numpy().copy()
+            if self._tendon_wrap_auto is not None:
+                pieces[self._tendon_wrap_auto.numpy()] = -1  # Adaptive guides reserve the same maximum capacity.
+            pieces[~np.repeat(resolved, np.diff(starts))] = 0
+            layout = hashlib.sha256(starts.astype("<i4").tobytes())
+            layout.update(bytes([self._tendon_wrap_auto is not None]))
+            layout.update(pieces.astype("<i4").tobytes())
+            self._tendon_wrap_layout = layout.hexdigest()
 
     def _allocate_tendon_wrap_state(self, state: State) -> None:
         state._tendon_wrap_layout = self._tendon_wrap_layout
