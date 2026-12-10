@@ -5571,17 +5571,22 @@ f 4 5 8
     @requires("trimesh")
     def test_fit_cylinder_and_capsule_to_mesh_aabb_along_long_axis(self):
         """AABB-fitted cylinders and capsules run along the mesh's long principal axis."""
+        # The small bar's volume (1.6e-13) is below compute_inertia_box()'s cutoff but above MuJoCo's.
         with tempfile.TemporaryDirectory() as tmpdir:
-            self._write_box_stl(os.path.join(tmpdir, "bar.stl"), hx=2.0, hy=0.5, hz=0.25, cx=1.0)
-            for geom_type, expected_type, expected_size in (
-                ("cylinder", GeoType.CYLINDER, (0.5, 2.0)),
-                ("capsule", GeoType.CAPSULE, (0.5, 1.5)),
-            ):
-                with self.subTest(geom_type=geom_type):
-                    mjcf = f"""\
+            for unit in (1.0, 5e-5):
+                stl = f"bar_{unit}.stl"
+                self._write_box_stl(
+                    os.path.join(tmpdir, stl), hx=2.0 * unit, hy=0.5 * unit, hz=0.25 * unit, cx=1.0 * unit
+                )
+                for geom_type, expected_type, expected_size in (
+                    ("cylinder", GeoType.CYLINDER, (0.5, 2.0)),
+                    ("capsule", GeoType.CAPSULE, (0.5, 1.5)),
+                ):
+                    with self.subTest(geom_type=geom_type, unit=unit):
+                        mjcf = f"""\
 <mujoco>
     <compiler fitaabb="true" meshdir="{tmpdir}"/>
-    <asset><mesh name="bar" file="bar.stl"/></asset>
+    <asset><mesh name="bar" file="{stl}"/></asset>
     <worldbody>
         <body name="b">
             <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
@@ -5589,17 +5594,19 @@ f 4 5 8
         </body>
     </worldbody>
 </mujoco>"""
-                    builder = newton.ModelBuilder()
-                    builder.add_mjcf(mjcf)
-                    self.assertEqual(builder.shape_type[0], expected_type)
-                    s = builder.shape_scale[0]
-                    np.testing.assert_allclose([s[0], s[1]], expected_size, atol=1e-4)
-                    t = builder.shape_transform[0]
-                    np.testing.assert_allclose([t.p[0], t.p[1], t.p[2]], [1.0, 0.0, 0.0], atol=1e-4)
-                    axis = np.array(wp.quat_rotate(t.q, wp.vec3(0.0, 0.0, 1.0)))
-                    self.assertAlmostEqual(abs(axis[0]), 1.0, places=4)
+                        builder = newton.ModelBuilder()
+                        builder.add_mjcf(mjcf)
+                        self.assertEqual(builder.shape_type[0], expected_type)
+                        s = builder.shape_scale[0]
+                        np.testing.assert_allclose([s[0], s[1]], np.array(expected_size) * unit, atol=1e-4 * unit)
+                        t = builder.shape_transform[0]
+                        np.testing.assert_allclose(
+                            [t.p[0], t.p[1], t.p[2]], np.array([1.0, 0.0, 0.0]) * unit, atol=1e-4 * unit
+                        )
+                        axis = np.array(wp.quat_rotate(t.q, wp.vec3(0.0, 0.0, 1.0)))
+                        self.assertAlmostEqual(abs(axis[0]), 1.0, places=4)
 
-    @requires("trimesh")
+    @requires("scipy")
     def test_fit_box_to_rotated_mesh_aabb(self):
         """The AABB fit bounds a rotated mesh in its principal-axis frame, not in the mesh frame."""
         angle = np.pi / 4.0
@@ -5630,7 +5637,7 @@ f 4 5 8
         long_axis = np.array(wp.quat_rotate(t.q, wp.vec3(0.0, 0.0, 1.0)))
         self.assertAlmostEqual(abs(long_axis @ [cos_a, sin_a, 0.0]), 1.0, places=4)
 
-    @requires("trimesh", "mujoco")
+    @requires("scipy", "mujoco")
     def test_fit_to_mesh_aabb_matches_mujoco(self):
         """AABB-fitted primitives match MuJoCo's size, position and axes for an irregular mesh."""
         import mujoco
@@ -5661,8 +5668,10 @@ f 4 5 8
                     rot = np.array(wp.quat_to_matrix(t.q)).reshape(3, 3)
                     reference_rot = np.zeros(9)
                     mujoco.mju_quat2Mat(reference_rot, reference.geom_quat[0])
-                    # Principal-axis signs are arbitrary; compare the axes as lines.
-                    np.testing.assert_allclose(np.abs(rot), np.abs(reference_rot.reshape(3, 3)), atol=1e-4)
+                    # Principal-axis signs are arbitrary; compare corresponding axes as lines.
+                    reference_rot = reference_rot.reshape(3, 3)
+                    for axis in range(3):
+                        self.assertAlmostEqual(abs(rot[:, axis] @ reference_rot[:, axis]), 1.0, places=4)
 
     @requires("trimesh", *MUJOCO_MODULES)
     def test_mesh_geom_type_defaults(self):

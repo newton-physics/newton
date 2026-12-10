@@ -19,7 +19,13 @@ from ..core.types import Axis, AxisType, Sequence, Transform, vec10
 from ..exceptions import NewtonWarning
 from ..geometry import GeoType, Mesh, ShapeFlags, compute_inertia_shape
 from ..geometry.types import Heightfield
-from ..geometry.utils import compute_aabb, compute_inertia_box, compute_inertia_box_mesh, remesh_convex_hull
+from ..geometry.utils import (
+    _principal_inertia_box,
+    compute_aabb,
+    compute_inertia_box,
+    compute_inertia_box_mesh,
+    remesh_convex_hull,
+)
 from ..sim import JointTargetMode, JointType, ModelBuilder
 from ..sim.enums import friction_mode_from_condim
 from ..sim.model import Model
@@ -1918,6 +1924,11 @@ def parse_mjcf(
                     if properties is None:
                         # MuJoCo rejects the mesh (mesh_inertia() warns); keep the exact volume's box.
                         com, half_extents, principal_rot = compute_inertia_box_mesh(all_vertices, all_faces.flatten())
+                    elif fitaabb:
+                        # The AABB fit needs only the principal frame. mesh_inertia() has already applied
+                        # MuJoCo's volume threshold, so skip compute_inertia_box()'s larger cutoff, which
+                        # would leave small meshes in the mesh frame.
+                        com, half_extents, principal_rot = _principal_inertia_box(*properties)
                     else:
                         com, half_extents, principal_rot = compute_inertia_box(*properties)
                     # Sort half-extents so the largest is last (Z), matching MuJoCo's
