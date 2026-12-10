@@ -1483,9 +1483,9 @@ class TestSolverKaminoStepCallbacks(NewtonTestCase):
         self.default_device = wp.get_device(test_context.device)
 
     def _step_with_callback(
-        self, stage: Literal["pre", "post"], armature: float, tau_control: float, tau_callback: float
+        self, stage: Literal["pre", "post"] | None, armature: float, tau_control: float, tau_callback: float = 0.0
     ) -> tuple[float, float]:
-        """Step a unit-inertia body on a revolute joint once, with a callback overwriting the joint force.
+        """Step a unit-inertia body on a revolute joint once, with an optional callback overwriting the joint force.
 
         Returns the angular acceleration of the body and the exported torque of its parent joint.
         """
@@ -1499,7 +1499,8 @@ class TestSolverKaminoStepCallbacks(NewtonTestCase):
         def callback(solver_impl, state_in, state_out, control, contacts):
             control.tau_j.fill_(tau_callback)
 
-        getattr(solver._solver_kamino, f"set_{stage}_step_callback")(callback)
+        if stage is not None:
+            getattr(solver._solver_kamino, f"set_{stage}_step_callback")(callback)
 
         state_in, state_out, control = model.state(), model.state(), model.control()
         control.joint_f.fill_(tau_control)
@@ -1508,6 +1509,16 @@ class TestSolverKaminoStepCallbacks(NewtonTestCase):
 
         alpha = (state_out.body_qd.numpy()[0, 4] - state_in.body_qd.numpy()[0, 4]) / SIM_DT
         return alpha, observables.body_parent_f.numpy()[0, 4]
+
+    def test_step_without_callback_applies_joint_force(self):
+        """Verify that a joint force drives the step and its export when the joint dynamics are not deferred."""
+        for armature in (0.0, 1.0):
+            with self.subTest(armature=armature):
+                with mock.patch.object(SolverKaminoImpl, "_update_joint_dynamics") as deferred_dynamics:
+                    alpha, torque = self._step_with_callback(None, armature, tau_control=1.0)
+                deferred_dynamics.assert_not_called()
+                self.assertAlmostEqual(alpha, 1.0 / (1.0 + armature), places=4)
+                self.assertAlmostEqual(torque, alpha, places=4)
 
     def test_prestep_callback_applies_joint_force_in_same_step(self):
         """Verify that a joint force written by the pre-step callback drives the same step and its export."""

@@ -1122,11 +1122,12 @@ class SolverKaminoImpl(SolverBase):
             dynamics=dynamics,
         )
 
-    def _update_intermediates(self, state_in: StateKamino):
+    def _update_intermediates(self, state_in: StateKamino, dynamics: bool = True):
         """
-        Updates the state-dependent intermediate quantities required for the forward dynamics solve.
+        Updates the intermediate quantities required for the forward dynamics solve,
+        optionally including the joint dynamics based on the current control inputs.
         """
-        self._update_joints_data(q_j_p=state_in.q_j_p, dynamics=False)
+        self._update_joints_data(q_j_p=state_in.q_j_p, dynamics=dynamics)
         update_body_inertias(model=self._model.bodies, data=self._data.bodies)
 
     def _update_limits(self):
@@ -1335,7 +1336,10 @@ class SolverKaminoImpl(SolverBase):
         # then used to perform limit and contact detection, as well
         # as to evaluate kinematics and dynamics quantities such as
         # the system Jacobians and generalized mass matrix.
-        self._update_intermediates(state_in=state_in)
+        # NOTE: The joint dynamics are deferred until after the
+        # pre-step callback, which may modify the control inputs.
+        defer_joint_dynamics = self._pre_step_cb is not None
+        self._update_intermediates(state_in=state_in, dynamics=not defer_joint_dynamics)
 
         # If a collision detector is provided, use it to generate
         # update the set of active contacts at the current state
@@ -1357,8 +1361,9 @@ class SolverKaminoImpl(SolverBase):
         # NOTE: This must precede all reads of the control inputs
         self._run_prestep_callback(state_in, state_out, control, contacts)
 
-        # Compute the joint dynamics and body actuation wrenches based on the current control inputs
-        self._update_joint_dynamics()
+        # Compute the joint dynamics, if deferred, and body actuation wrenches based on the current control inputs
+        if defer_joint_dynamics:
+            self._update_joint_dynamics()
         self._update_actuation_wrenches()
 
         # Solve the forward dynamics sub-problem to compute constraint reactions and body wrenches
