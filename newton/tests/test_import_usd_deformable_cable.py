@@ -202,6 +202,34 @@ class TestUSDDeformableCable(unittest.TestCase):
                 # Sibling curves are separate articulations, so they are never filtered.
                 self.assertFalse(self._filtered(builder, bodies[0], bodies[3]))
 
+    def test_cable_shapes_inherit_shape_groups(self):
+        """Give cable segment shapes the ``newton:shapeGroups`` of their curve, or of every welded curve."""
+        from pxr import Sdf, UsdGeom, Vt
+
+        def author_groups(prim, groups):
+            prim.CreateAttribute("newton:shapeGroups", Sdf.ValueTypeNames.TokenArray).Set(Vt.TokenArray(groups))
+
+        def cable_groups(builder, result, path):
+            bodies = set(result["path_cable_map"][path][0])
+            masks = {
+                bits for body, bits in zip(builder.shape_body, builder.shape_groups, strict=True) if body in bodies
+            }
+            return [{n for i, n in enumerate(builder.shape_group_names) if bits >> i & 1} for bits in masks]
+
+        stage = _deformable_stage()
+        author_groups(UsdGeom.Xform.Define(stage, "/World/Robot").GetPrim(), ["robot"])
+        _add_cable_curve(stage, "/World/Robot/Cable", [(0.1 * i, 0.0, 1.0) for i in range(4)])
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(stage, return_deformable_results=True)
+        self.assertEqual(cable_groups(builder, result, "/World/Robot/Cable"), [{"robot"}])
+
+        stage = self._author_attached_cable_pair(gap=0.0)
+        author_groups(stage.GetPrimAtPath("/World/CableA"), ["a"])
+        author_groups(stage.GetPrimAtPath("/World/CableB"), ["b"])
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(stage, return_deformable_results=True)
+        self.assertEqual(cable_groups(builder, result, "/World/CableA"), [{"a", "b"}])
+
     def test_welded_cable_self_collision_flag(self):
         """Verify that any welded member authoring self-collision off disables it for the whole graph."""
         from pxr import Sdf

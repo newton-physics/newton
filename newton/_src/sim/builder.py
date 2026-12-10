@@ -4368,6 +4368,8 @@ class ModelBuilder:
         for full_key, attr in builder.custom_attributes.items():
             if attr.frequency == Model.AttributeFrequency.WORLD:
                 self._check_merged_world_values(full_key, attr.values)
+        # Registers the source's groups, so it must raise before any entity is copied.
+        shape_groups = self._remap_shape_groups(source_list("shape_groups"), builder.shape_group_names)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
         copy_range = np.arange(copy_count, dtype=np.int64)
@@ -4517,9 +4519,7 @@ class ModelBuilder:
                 ]
             self.shape_material_id.extend(shape_material_ids * copy_count)
         attribute_specs.pop("shape_groups")
-        self.shape_groups.extend(
-            self._remap_shape_groups(source_list("shape_groups"), builder.shape_group_names) * copy_count
-        )
+        self.shape_groups.extend(shape_groups * copy_count)
 
         attribute_specs.pop("shape_transform")
         shape_transform_start = array_starts.get("shape_transform", int(bases["shape"]))
@@ -10140,6 +10140,12 @@ class ModelBuilder:
         """Map another builder's group masks into this builder's groups by name."""
         if not group_names or list(group_names) == self.shape_group_names[: len(group_names)]:
             return list(groups)
+        new_names = [name for name in dict.fromkeys(group_names) if name not in self.shape_group_names]
+        if len(self.shape_group_names) + len(new_names) > SHAPE_GROUP_MAX_COUNT:
+            raise ValueError(
+                f"Cannot add shape groups {new_names}: a builder holds at most {SHAPE_GROUP_MAX_COUNT} shape groups "
+                f"({', '.join(self.shape_group_names)})."
+            )
         targets = [self._shape_group_bits((name,)) for name in group_names]
         source = np.asarray(groups, dtype=np.int64)
         remapped = np.zeros_like(source)

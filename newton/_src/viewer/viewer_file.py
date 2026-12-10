@@ -774,8 +774,9 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
             target_obj._set_shape_collision_filter_pairs(source_value)  # pyright: ignore[reportPrivateUsage]
             continue
 
-        if target_is_model and attr_name == "_shape_filters":
-            target_obj._shape_filters = list(source_value)  # pyright: ignore[reportPrivateUsage]
+        if target_is_model and attr_name in {"_shape_filters", "shape_group_names"}:
+            # Recorded group masks and filters refer to this recorded registry.
+            setattr(target_obj, attr_name, list(source_value))
             continue
 
         if target_is_model and attr_name in {

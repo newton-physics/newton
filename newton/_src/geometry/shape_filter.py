@@ -27,7 +27,11 @@ class ShapeFilter:
     """Shapes matching every criterion that is set, for queries such as ray casts; see :ref:`shape-filtering`."""
 
     flags: ShapeFlags | int | None = None
-    """Accept shapes with any of these :class:`~newton.ShapeFlags`; ``None`` accepts any. Transparent shapes are not ``VISIBLE``."""
+    """Accept shapes with any of these :class:`~newton.ShapeFlags`; ``None`` accepts any.
+
+    Transparent shapes are not ``VISIBLE``; variant rows (:meth:`~newton.ModelBuilder.add_body_variants`)
+    are selected from the flags of all their variants.
+    """
 
     groups: Sequence[str] | None = None
     """Accept shapes in any of these groups; ``None`` accepts any."""

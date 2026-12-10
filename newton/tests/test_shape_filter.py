@@ -149,7 +149,7 @@ class TestShapeGroups(unittest.TestCase):
     @requires("pxr.Usd")
     def test_groups_from_usd(self):
         """Read ``newton:shapeGroups`` from a prim and its ancestors."""
-        from pxr import Sdf, Usd, UsdGeom, UsdPhysics, Vt
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, Vt
 
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -165,15 +165,38 @@ class TestShapeGroups(unittest.TestCase):
         UsdPhysics.CollisionAPI.Apply(collider)
         author_groups(collider, ["colliders", "robot"])
         UsdGeom.Sphere.Define(stage, "/World/Robot/visual")
+        panel = UsdGeom.Mesh.Define(stage, "/World/Robot/panel")
+        panel.CreatePointsAttr([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)])
+        panel.CreateFaceVertexCountsAttr([3, 3])
+        panel.CreateFaceVertexIndicesAttr([0, 1, 2, 0, 2, 3])
+        paint = UsdGeom.Subset.CreateGeomSubset(panel, "paint", UsdGeom.Tokens.face, Vt.IntArray([0]), "materialBind")
+        author_groups(paint.GetPrim(), ["paint"])
+        material = UsdShade.Material.Define(stage, "/World/Paint")
+        shader = UsdShade.Shader.Define(stage, "/World/Paint/Surface")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set((1.0, 0.0, 0.0))
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        UsdShade.MaterialBindingAPI.Apply(paint.GetPrim()).Bind(material)
         ground = UsdGeom.Cube.Define(stage, "/World/ground").GetPrim()
         UsdPhysics.CollisionAPI.Apply(ground)
         author_groups(ground, ["terrain"])
 
         builder = newton.ModelBuilder()
         builder.add_usd(stage)
-        self.assertEqual(builder.shape_group_names, ["robot", "colliders", "terrain"])
-        groups = dict(zip(builder.shape_label, builder.shape_groups, strict=True))
-        self.assertEqual(groups, {"/World/Robot/visual": 0b1, "/World/Robot/collider": 0b11, "/World/ground": 0b100})
+        groups = {
+            label: {name for i, name in enumerate(builder.shape_group_names) if bits >> i & 1}
+            for label, bits in zip(builder.shape_label, builder.shape_groups, strict=True)
+        }
+        self.assertEqual(
+            groups,
+            {
+                "/World/Robot/visual": {"robot"},
+                "/World/Robot/panel": {"robot"},
+                "/World/Robot/panel/paint": {"robot", "paint"},
+                "/World/Robot/collider": {"robot", "colliders"},
+                "/World/ground": {"terrain"},
+            },
+        )
 
     def test_filters_select_and_validate(self):
         """Select shapes by every filter criterion and reject invalid groups, filters, and ids."""
@@ -219,7 +242,9 @@ class TestShapeGroups(unittest.TestCase):
 
         # Recordings keep registered filters, so filter ids stay valid on playback.
         played = newton.Model()
+        played.shape_group_names = ["old"]
         transfer_to_model(depointer_as_key(pointer_as_key({"model": model}))["model"], played)
+        self.assertEqual(played.shape_group_names, model.shape_group_names)
         self.assertEqual(played._shape_filters, model._shape_filters)
 
         limited = newton.ModelBuilder()
@@ -227,6 +252,12 @@ class TestShapeGroups(unittest.TestCase):
             limited.add_shape_group(f"group_{i}")
         with self.assertRaisesRegex(ValueError, "at most 32 shape groups"):
             limited.add_shape_group("one_too_many")
+        source = newton.ModelBuilder()
+        source.add_particle((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 1.0)
+        source.add_shape_sphere(-1, radius=0.1, cfg=ShapeConfig(groups=("one_too_many",)))
+        with self.assertRaisesRegex(ValueError, "at most 32 shape groups"):
+            limited.add_builder(source)
+        self.assertEqual((len(limited.particle_q), len(limited.particle_qd), limited.shape_count), (0, 0, 0))
         with self.assertRaisesRegex(TypeError, "sequence of shape group names"):
             limited.add_shape_sphere(-1, radius=0.1, cfg=ShapeConfig(groups="group_0"))
 
