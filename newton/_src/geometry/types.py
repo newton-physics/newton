@@ -1202,6 +1202,9 @@ class Mesh:
         method automatically. Call it explicitly after modifying those arrays
         in place (e.g. ``mesh.vertices[0] = ...``), which bypasses the
         property setters and would otherwise leave stale cached data.
+        This method does not recompute :attr:`mass`, :attr:`com` or
+        :attr:`inertia`; reassign :attr:`vertices` (e.g.
+        ``mesh.vertices = mesh.vertices``) to refresh them after an in-place edit.
         Also call this after modifying :attr:`normals` or :attr:`uvs` in place
         to invalidate the rendering identity.
         """
@@ -1224,6 +1227,13 @@ class Mesh:
 
     @property
     def vertices(self):
+        """Vertex positions [m], shape ``(N, 3)``.
+
+        Assigning new vertices invalidates the cached geometry data and, if the mesh
+        computes inertia (``compute_inertia=True``), recomputes :attr:`mass`,
+        :attr:`com` and :attr:`inertia` at unit density. Editing the array in place
+        does neither; see :meth:`invalidate_cache`.
+        """
         return self._vertices
 
     @vertices.setter
@@ -1237,6 +1247,11 @@ class Mesh:
 
     @property
     def indices(self):
+        """Flattened triangle vertex indices, shape ``(3 * M,)``.
+
+        Assigning new indices refreshes cached data and mass properties as
+        assigning :attr:`vertices` does.
+        """
         return self._indices
 
     @indices.setter

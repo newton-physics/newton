@@ -468,6 +468,49 @@ class TestInertia(unittest.TestCase):
         assert_np_equal(np.array(I), np.array(I_ref), tol=1e-2)
         assert_np_equal(np.array(I), np.array(I_box), tol=1e-2)
 
+    @staticmethod
+    def _unit_density_body_mass_and_inertia(mesh):
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        builder.add_shape_mesh(body, mesh=mesh, cfg=newton.ModelBuilder.ShapeConfig(density=1.0))
+        model = builder.finalize(device="cpu")
+        return model.body_mass.numpy()[body], np.diag(model.body_inertia.numpy()[body])
+
+    def test_mesh_vertex_assignment_recomputes_mass_properties(self):
+        """A 2 m cube made by assigning scaled vertices weighs 8 kg like a freshly built one."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        mesh.vertices = mesh.vertices * 2.0
+        mass, inertia = self._unit_density_body_mass_and_inertia(mesh)
+        self.assertAlmostEqual(mass, 8.0, places=4)
+        np.testing.assert_allclose(inertia, [16.0 / 3.0] * 3, rtol=1e-4)
+
+    def test_mesh_index_assignment_recomputes_mass_properties(self):
+        """Assigning new indices recomputes the mesh's mass properties."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        mesh.indices = mesh.indices[: len(mesh.indices) // 2]
+        expected = newton.Mesh(mesh.vertices, mesh.indices)
+        self.assertAlmostEqual(mesh.mass, expected.mass, places=6)
+        np.testing.assert_allclose(np.array(mesh.inertia), np.array(expected.inertia), rtol=1e-6)
+
+    def test_mesh_vertex_assignment_without_inertia(self):
+        """A mesh created without inertia stays without it after vertex assignment."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False, compute_inertia=False)
+        mesh.vertices = mesh.vertices * 2.0
+        self.assertFalse(mesh.has_inertia)
+        self.assertEqual(mesh.mass, 1.0)
+
+    def test_remesh_in_place_keeps_inertia_opt_out(self):
+        """In-place remeshing with recompute_inertia=False keeps the source mass properties."""
+        from newton.utils import remesh_mesh  # noqa: PLC0415
+
+        source = newton.Mesh.create_box(1.0, duplicate_vertices=False)
+        proxy = source.copy(vertices=source.vertices * 0.5, recompute_inertia=False)
+        self.assertAlmostEqual(proxy.mass, 8.0, places=4)
+        remesh_mesh(proxy, method="convex_hull", recompute_inertia=False, inplace=True)
+        self.assertAlmostEqual(proxy.mass, 8.0, places=4)
+        remesh_mesh(proxy, method="convex_hull", recompute_inertia=True, inplace=True)
+        self.assertAlmostEqual(proxy.mass, 1.0, places=4)
+
     def test_hollow_mesh_inertia_uses_requested_thickness(self):
         """Verify hollow mesh inertia uses the requested shell thickness and scale, not the cached shell."""
         density = 5.0
