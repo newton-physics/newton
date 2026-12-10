@@ -10,7 +10,7 @@ import unittest
 import numpy as np
 import warp as wp
 
-from newton import JointTargetMode, ModelBuilder, ModelFlags
+from newton import JointTargetMode, ModelBuilder, ModelFlags, NewtonWarning
 from newton.selection import ArticulationView
 from newton.solvers import SolverMuJoCo
 from newton.solvers import mujoco as mujoco_helpers
@@ -2550,6 +2550,103 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
                         )
                         self.assertGreaterEqual(target_id, 0)
                         np.testing.assert_array_equal(mj_model.actuator_trnid[0], [target_id, -1])
+
+    @requires(*MUJOCO_MODULES)
+    def test_deferred_custom_site_with_default_type_survives_composition(self):
+        """Keep a default-typed deferred site and an indexed joint distinct when copying."""
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        for joint_control in ("absent", "default", "explicit"):
+            for omit_site_trnid in (False, True):
+                with self.subTest(joint_control=joint_control, omit_site_trnid=omit_site_trnid):
+                    source = ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(source)
+                    joint_body = source.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="joint_body")
+                    joint = source.add_joint_revolute(parent=-1, child=joint_body, label="joint")
+                    source.add_articulation([joint], label="joint_owner")
+                    site_body = source.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="site_body")
+                    site_joint = source.add_joint_revolute(parent=-1, child=site_body, label="site_joint")
+                    source.add_articulation([site_joint], label="site_owner")
+                    decoy_body = source.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="decoy_body")
+                    decoy_joint = source.add_joint_revolute(parent=-1, child=decoy_body, label="decoy_joint")
+                    source.add_articulation([decoy_joint], label="decoy_owner")
+                    source.add_site(-1, label="unrelated_site")
+                    target = source.add_site(site_body, label="target_site")
+
+                    if joint_control != "absent":
+                        joint_row = {
+                            "mujoco:actuator_trnid": wp.vec2i(0, -1),
+                            # An indexed joint must win over this site label.
+                            "mujoco:actuator_target_label": "target_site",
+                        }
+                        if joint_control == "explicit":
+                            joint_row["mujoco:actuator_trntype"] = int(SolverMuJoCo.TrnType.JOINT)
+                        source.add_custom_values(**joint_row)
+                    site_row = {"mujoco:actuator_target_label": "target_site"}
+                    if not omit_site_trnid:
+                        site_row["mujoco:actuator_trnid"] = wp.vec2i(-1, -1)
+                    source.add_custom_values(**site_row)
+
+                    scene = ModelBuilder()
+                    scene.add_site(-1, label="outer_decoy")
+                    scene.add_builder(source, label_prefix="copy")
+                    replicated = ModelBuilder()
+                    replicated.add_site(-1, label="outer_decoy")
+                    replicated.replicate(source, 2, label_prefixes=["first", "second"])
+
+                    single_owners = [1] if joint_control == "absent" else [0, 1]
+                    replicated_owners = [1, 4] if joint_control == "absent" else [0, 1, 3, 4]
+                    for kind, builder, target_shape, owners in (
+                        ("source", source, target, single_owners),
+                        ("copy", scene, target + 1, single_owners),
+                        ("replicate", replicated, target + 1, replicated_owners),
+                    ):
+                        if (
+                            builder is source
+                            and joint_control != "absent"
+                            and (joint_control == "explicit" or omit_site_trnid)
+                        ):
+                            with self.assertWarnsRegex(NewtonWarning, "Missing values will be filled with defaults"):
+                                model = builder.finalize(device="cpu")
+                        else:
+                            model = builder.finalize(device="cpu")
+                        if kind == "replicate":
+                            rows_per_world = 1 + int(joint_control != "absent")
+                            site_rows = [rows_per_world - 1, 2 * rows_per_world - 1]
+                            np.testing.assert_array_equal(
+                                model.mujoco.actuator_trntype.numpy()[site_rows],
+                                [int(SolverMuJoCo.TrnType.SITE)] * 2,
+                            )
+                            np.testing.assert_array_equal(
+                                model.mujoco.actuator_trnid.numpy()[site_rows],
+                                [[target_shape, -1], [target_shape + source.shape_count, -1]],
+                            )
+                        np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), owners)
+                        solver = SolverMuJoCo(
+                            model, disable_contacts=True, include_sites=False, use_mujoco_cpu=kind != "replicate"
+                        )
+                        mj_model = solver.mj_model
+                        source_indices = solver.mjc_actuator_to_newton_actuator_idx.numpy()
+                        has_joint_control = joint_control != "absent"
+                        self.assertEqual(
+                            mj_model.nu, 1 + int(has_joint_control), f"{kind}: source rows {source_indices}"
+                        )
+                        site_act = int(np.flatnonzero(source_indices == int(has_joint_control))[0])
+                        if has_joint_control:
+                            joint_act = int(np.flatnonzero(source_indices == 0)[0])
+                            self.assertEqual(mj_model.actuator_trntype[joint_act], mujoco.mjtTrn.mjTRN_JOINT)
+                            joint_id = mujoco.mj_name2id(
+                                mj_model, mujoco.mjtObj.mjOBJ_JOINT, model.joint_label[0].replace("/", "_")
+                            )
+                            self.assertGreaterEqual(joint_id, 0)
+                            self.assertEqual(mj_model.actuator_trnid[joint_act, 0], joint_id)
+                        self.assertEqual(mj_model.actuator_trntype[site_act], mujoco.mjtTrn.mjTRN_SITE)
+                        site_id = mujoco.mj_name2id(
+                            mj_model,
+                            mujoco.mjtObj.mjOBJ_SITE,
+                            f"{model.shape_label[target_shape]}_{target_shape}",
+                        )
+                        self.assertGreaterEqual(site_id, 0)
+                        np.testing.assert_array_equal(mj_model.actuator_trnid[site_act], [site_id, -1])
 
     @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
     def test_site_actuator_deferred_target_replicated_worlds(self):
