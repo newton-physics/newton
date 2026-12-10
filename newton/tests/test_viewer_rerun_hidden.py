@@ -411,7 +411,8 @@ class TestViewerRerunHidden(unittest.TestCase):
         only the clears that the layer removals log at time 1 hide the entities
         from a query at time 1.5. A layer removed at time 2 stays visible at
         time 1.5, even after the default layer is cleared at time 1. Points that
-        solverC logs into solverD's namespace belong to solverD.
+        solverC logs into solverD's namespace belong to solverD: removing solverC
+        at time 2 leaves them, and removing solverD at time 3 clears them.
         """
         import rerun as rr
 
@@ -452,18 +453,20 @@ class TestViewerRerunHidden(unittest.TestCase):
                 viewer.begin_frame(1.0)
                 viewer.remove_layer("solverA")
                 viewer.remove_layer("solverB")
-                viewer.remove_layer("solverD")
                 # The default layer must not clear the entities of the removed layer solverC.
                 viewer.clear_model()
 
+                viewer.begin_frame(3.0)
+                viewer.remove_layer("solverD")
+
             chunks = rr.chunk.RrdReader(rrd_path).stream().to_chunks()
             is_visible = {
-                entity_path: [self._is_visible(chunks, entity_path, component, time) for time in (0.5, 1.5)]
-                for entity_path, component in (
-                    ("/layers/solverA/my_instance", "Mesh3D:vertex_positions"),
-                    ("/layers/solverB/my_points", "Points3D:positions"),
-                    ("/layers/solverC/my_points", "Points3D:positions"),
-                    ("/layers/solverD/my_points", "Points3D:positions"),
+                entity_path: [self._is_visible(chunks, entity_path, component, time) for time in times]
+                for entity_path, component, times in (
+                    ("/layers/solverA/my_instance", "Mesh3D:vertex_positions", (0.5, 1.5)),
+                    ("/layers/solverB/my_points", "Points3D:positions", (0.5, 1.5)),
+                    ("/layers/solverC/my_points", "Points3D:positions", (0.5, 1.5)),
+                    ("/layers/solverD/my_points", "Points3D:positions", (2.5, 3.5)),
                 )
             }
 
