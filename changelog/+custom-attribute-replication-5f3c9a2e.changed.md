@@ -1,0 +1,1 @@
+Speed up `ModelBuilder.replicate()` and `ModelBuilder.finalize()` for custom attributes with per-body, per-shape, or per-joint values, such as the MuJoCo `joint_dof_label` attribute, by keeping replicated rows tiled until `CustomAttribute.values` is read.
