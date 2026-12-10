@@ -2011,6 +2011,8 @@ class TestViewerGLGetFrame(unittest.TestCase):
         viewer.gui.ui.io.set_ini_filename("")
         # At a HiDPI host's scale the heatmap would not fit the window.
         viewer.gui.ui.refresh_dpi(1.0)
+        # Lay out the GUI in the 640x480 frame rather than the hidden window's HiDPI framebuffer.
+        viewer.gui.ui.io.display_size = (640, 480)
         viewer.begin_frame(0.0)
         # 4x7 cells give the heatmap a fractional height.
         board = np.indices((4, 7)).sum(axis=0) % 2
