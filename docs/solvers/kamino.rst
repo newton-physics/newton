@@ -302,10 +302,9 @@ remaining pose update spans :math:`h/2`. For compliant rows the coefficients are
 
 The impulse still spans the full timestep :math:`h`. These coefficients enforce
 the spring-damper law at the end of the step using the linearized constraint
-position. Moreau requires ``use_collision_detector=True`` or a solver-owned
-collision pipeline, ``SolverKamino(model, collision_pipeline=...)``, so contacts are
-evaluated at the midpoint. The existing fallback to Euler for external contacts
-also uses Euler compliance coefficients. Hard-row recovery retains its existing
+position. Moreau requires a solver-owned collision pipeline,
+``SolverKamino(model, collision_pipeline=...)``, so contacts are evaluated at the
+midpoint; without one, the solver raises a ``ValueError``. Hard-row recovery retains its existing
 full-step coefficients under either integrator.
 
 The solver adds :math:`E` to the physical constraint operator and adds the
@@ -320,8 +319,7 @@ Contact stiffness/damping come from positive
 :attr:`~newton.Contacts.rigid_contact_stiffness` and the corresponding
 :attr:`~newton.Contacts.rigid_contact_damping` when supplied. Otherwise, they
 are the arithmetic means of :attr:`~newton.Model.shape_material_ke` and
-:attr:`~newton.Model.shape_material_kd` of the two shapes. This fallback also
-works with Kamino's internal collision pipeline. Only the contact normal
+:attr:`~newton.Model.shape_material_kd` of the two shapes. Only the contact normal
 receives compliance; tangential rows retain the Coulomb friction law.
 The normal spring impulse contributes fully to the friction load, including in
 SCC's PGS solver. Its hard-contact stabilization exclusion does not apply to
@@ -445,9 +443,8 @@ friction, which follows the shapes' friction modes.
   ``1 / (dt (k dt + d))`` to the normal contact operator and recover the fraction
   ``k dt / (k dt + d)`` of existing penetration per step. Their bounce comes from
   the spring-damper, so they ignore restitution. Contacts without a positive
-  stiffness, and contacts detected by Kamino's own collision pipelines, remain
-  hard. :class:`newton.CollisionPipeline` provides per-contact stiffness only for
-  hydroelastic contacts.
+  stiffness remain hard. :class:`newton.CollisionPipeline` provides per-contact
+  stiffness only for hydroelastic contacts.
 * ``contact_implicit_restitution=True`` decides the restitution of speculative
   impacts inside each local contact update, from its current reaction-free normal
   velocity, which better preserves energy in speculative impacts. Restitution
@@ -459,8 +456,7 @@ friction, which follows the shapes' friction modes.
   rolling friction. It is enabled automatically when any shape uses such a
   mode. Sliding, torsion, and rolling share one elliptic friction budget.
   Contacts with zero angular coefficients retain the classical 3D contact
-  solve. Kamino's primitive collision pipeline provides no angular
-  coefficients. The ``contact_spatial_friction`` option, which enabled spatial
+  solve. The ``contact_spatial_friction`` option, which enabled spatial
   friction on every contact, is deprecated.
 
 Heterogeneous worlds
@@ -516,17 +512,23 @@ order about successive rotated axes. Two angular axes give universal-joint
 rotation and three give gimbal rotation.
 
 Each active axis supports position limits, direct effort, implicit drives,
-effort limits, armature, damping, and Coulomb friction. With three angular
-axes, individual Euler rates become indeterminate at gimbal lock. Kamino
-uses the minimum-norm rate split at float32 rank loss and the exact coordinate
-derivative at regular poses.
+effort limits, armature, damping, and Coulomb friction. Kamino's optional
+forward kinematics solver also supports D6 joints in closed loops.
 
-Use ``use_fk_solver=False`` (the default) for general D6 layouts. The
-optional Kamino forward-kinematics solver supports D6 layouts that map to
-its specialized joints: fixed, prismatic, revolute, same-axis cylindrical,
-universal, right-handed Cartesian, and three-axis gimbal. Newton's
-:func:`newton.eval_fk` can initialize articulated D6 body states for any
-supported D6 layout.
+The rotational motion of a gimbal joint is the same as that of a ball joint
+in dynamics and forward kinematics. A gimbal joint uses Euler angles for its
+coordinates, while a ball joint uses a quaternion. To model a physical gimbal
+whose motion is affected by gimbal lock, use three revolute joints in series.
+
+When a reset reconstructs joint coordinates from body poses, Kamino uses the
+requested joint or actuator coordinates to select equivalent angle sets and
+quaternion signs.
+When preserving body poses, it uses ``state.joint_q``. Joints without a
+supplied reference use the model's initial coordinates. General D6 joints
+use the angle reference when ``rotation_correction`` is ``"twopi"`` or
+``"continuous"``. At gimbal lock, Kamino adjusts the outer-angle split when
+needed to represent the body angular velocity and uses the minimum-norm split
+for the indeterminate Euler rates.
 
 .. _kamino-determinism:
 
@@ -548,10 +550,8 @@ in :ref:`determinism`. Supply contacts from a
 
 PADMM supports dense dynamics with either dense or sparse Jacobians. SCC,
 LOX, sparse dynamics (including the ``"CRF"`` linear solver, which enables
-them), the ``rcm_max_bfs_iters`` linear solver option and Kamino's collision
-detector (``use_collision_detector=True``) raise :class:`ValueError` for an explicit request, or warn and run
-``NOT_GUARANTEED`` for an inherited request. The solver checks this when it
-is constructed.
+them) and the ``rcm_max_bfs_iters`` linear solver option raise :class:`ValueError` for an explicit request, or
+warn and run ``NOT_GUARANTEED`` for an inherited request. The solver checks this when it is constructed.
 Explicit ``GPU_TO_GPU`` raises :class:`ValueError`; an inherited request warns
 and selects ``RUN_TO_RUN`` before checking configuration support.
 

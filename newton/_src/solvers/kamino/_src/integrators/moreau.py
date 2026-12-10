@@ -6,8 +6,6 @@ Provides an implementation of a Semi-Implicit Moreau-Jean
 mid-point integration scheme for non-smooth dynamical systems.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 
 import warp as wp
@@ -23,9 +21,8 @@ from ..core.math import (
 from ..core.model import ModelKamino
 from ..core.state import StateKamino
 from ..geometry.contacts import ContactsKamino
-from ..geometry.detector import CollisionDetector
 from ..kinematics.limits import LimitsKamino
-from .integrator import IntegratorBase
+from .integrator import ContactDetector, IntegratorBase
 
 ###
 # Module interface
@@ -282,7 +279,7 @@ class IntegratorMoreauJean(IntegratorBase):
         control: ControlKamino,
         limits: LimitsKamino | None = None,
         contacts: ContactsKamino | None = None,
-        detector: CollisionDetector | None = None,
+        detector: ContactDetector | None = None,
     ):
         """
         Solves the time integration sub-problem using a semi-implicit Moreau-Jean
@@ -299,7 +296,7 @@ class IntegratorMoreauJean(IntegratorBase):
                 If `None`, no joint limits are considered for the current time-step.
             contacts: The set of active contacts of the system at the current time-step.
                 If `None`, no contacts are considered for the current time-step.
-            detector: The collision detector to use for generating the set of active contacts at the current time-step.
+            detector: The contact detector to use for generating the set of active contacts at the current time-step.
                 If `None`, no collision detection is performed for the current time-step,
                 and active contacts must be provided via the `contacts` argument.
         """

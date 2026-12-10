@@ -52,11 +52,9 @@ def _make_free_body_scene(
 
 def _make_solver(model, integrator="euler"):
     """Create a Kamino solver configured for an integration scheme."""
-    config = newton.solvers.SolverKamino.Config(
-        integrator=integrator,
-        use_collision_detector=integrator == "moreau",
-    )
-    return newton.solvers.SolverKamino(model, config=config)
+    config = newton.solvers.SolverKamino.Config(integrator=integrator)
+    pipeline = newton.CollisionPipeline(model) if integrator == "moreau" else None
+    return newton.solvers.SolverKamino(model, config=config, collision_pipeline=pipeline)
 
 
 def test_free_fall_body_acceleration_and_imu(test, device, integrator):
@@ -208,10 +206,7 @@ def test_contact_body_acceleration(test, device):
     builder.add_ground_plane(cfg=cfg)
     builder.end_world()
     model = builder.finalize(device=device)
-    solver = newton.solvers.SolverKamino(
-        model,
-        config=newton.solvers.SolverKamino.Config(use_collision_detector=True),
-    )
+    solver = newton.solvers.SolverKamino(model, collision_pipeline=newton.CollisionPipeline(model))
     observables = solver.observables(kinds={newton.solvers.SolverBase.ObservableKind.BODY_QDD})
     state_in = model.state()
     state_out = model.state()

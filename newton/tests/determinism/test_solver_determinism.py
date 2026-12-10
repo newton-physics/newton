@@ -562,7 +562,6 @@ class TestSolverDeterminism(unittest.TestCase):
     def test_kamino_rejects_unsupported_deterministic_configs(self):
         """Reject unsupported determinism configurations at construction and after mutation."""
         for name, options in (
-            ("own collision detector", {"use_collision_detector": True}),
             ("scc solver", {"dynamics_solver": "scc"}),
             ("lox solver", {"dynamics_solver": "lox"}),
             ("padmm with sparse dynamics", {"sparse_jacobian": True, "sparse_dynamics": True}),
@@ -842,7 +841,6 @@ class TestSolverDeterminismOptions(unittest.TestCase):
             {"dynamics_solver": "scc"},
             {"dynamics_solver": "lox"},
             {"sparse_jacobian": True, "sparse_dynamics": True},
-            {"use_collision_detector": True},
         ):
             with self.subTest(options=options):
                 with self.assertRaisesRegex(ValueError, "does not support"):

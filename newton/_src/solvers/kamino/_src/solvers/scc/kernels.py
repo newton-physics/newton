@@ -3,8 +3,6 @@
 
 """Warp kernels for the Kamino SCC solver."""
 
-from __future__ import annotations
-
 import warp as wp
 
 from ...core.math import FLOAT32_EPS

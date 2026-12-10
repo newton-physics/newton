@@ -157,8 +157,7 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        dynamics and either dense or sparse Jacobians.
        Assigns contact slots with a per-world prefix sum and uses Warp
        deterministic mode for the order-dependent atomic kernels. ``RUN_TO_RUN``
-       only; SCC, LOX, sparse dynamics and Kamino's collision detector are
-       unsupported. See :ref:`kamino-determinism`.
+       only; SCC, LOX and sparse dynamics are unsupported. See :ref:`kamino-determinism`.
 
 Planned work on missing solver support and on the cost of the mode is tracked
 in `#5049 <https://github.com/newton-physics/newton/issues/5049>`__.

@@ -5,8 +5,6 @@
 Defines containers for time-keeping across heterogeneous worlds simulated in parallel.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 import numpy as np

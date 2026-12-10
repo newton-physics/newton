@@ -10,8 +10,6 @@ the row order of the factorization once it is known. The consensus body weights 
 ``M = diag(m I_3, I_world)``, referenced at the body's center of mass.
 """
 
-from __future__ import annotations
-
 from functools import cache
 from typing import Any
 

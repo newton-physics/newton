@@ -9,8 +9,6 @@ See this link for relevant details:
 https://nvidia.github.io/warp/stable/user_guide/runtime.html#random-number-generation
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import get_args
 

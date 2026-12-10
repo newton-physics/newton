@@ -18,8 +18,6 @@ arrays. Per-phase intermediates live in shared memory via ``wp.tile``; CR-scalar
 reductions use ``tile_sum``.
 """
 
-from __future__ import annotations
-
 import functools
 
 import warp as wp
@@ -437,9 +435,6 @@ def make_fused_cr_kernel(max_rows: int, max_cols: int, max_blocks: int, block_di
         # e lives at tile element [e // BD, e % BD]; the tile carries Warp's barrier on cross-lane
         # gathers and overwrites, so no per-call zeroing). With decoupled joint rows, the joint-space
         # couplings add C vv, with coefficients relative to the coupled row's entry of sv.
-        # Reference the coupling vector types so that Warp resolves the annotations above
-        _ci = CoupledRowsIndex()
-        _cv = CoupledRowsVector()
         pv = ThreadRowsVector()
         for i in range(wp.static(rows_per_thread)):
             pv[i] = p_rowv[i] * vv[i]

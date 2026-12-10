@@ -3,8 +3,6 @@
 
 """BLAS-like operations for multi-linear systems"""
 
-from __future__ import annotations
-
 import functools
 from typing import Any
 
@@ -201,8 +199,8 @@ def _make_read_block_coeff(block_type: BlockDType):
     def read_block_coeff(
         i: wp.int32,
         j: wp.int32,
-        block: Any,  # block_type.warp_type
-    ) -> Any:  # block_type.dtype
+        block: block_type.warp_type,
+    ) -> block_type.dtype:
         if wp.static(len(shape) == 0):  # Scalar case
             return block
         elif wp.static(len(shape) == 1):  # Vector case
