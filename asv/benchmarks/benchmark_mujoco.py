@@ -127,9 +127,9 @@ def _target_bounds(model):
 
 
 def _scalar_coord_limits(builder, first_coord):
-    """Coordinates from *first_coord* on that map 1:1 to dofs, with their position limits (infinite if unlimited)."""
+    """Coordinates from *first_coord* on that map 1:1 to dofs, their dofs, and their limits (infinite if unlimited)."""
     quat_joints = (newton.JointType.FREE, newton.JointType.BALL, newton.JointType.DISTANCE)
-    coords, lower, upper = [], [], []
+    coords, dofs, lower, upper = [], [], [], []
     for joint, joint_type in enumerate(builder.joint_type):
         if joint_type in quat_joints:
             continue
@@ -141,9 +141,10 @@ def _scalar_coord_limits(builder, first_coord):
             limit_lower = builder.joint_limit_lower[qd_start + axis]
             limit_upper = builder.joint_limit_upper[qd_start + axis]
             coords.append(q_start + axis)
+            dofs.append(qd_start + axis)
             lower.append(limit_lower if limit_lower > -1.0e6 else -np.inf)
             upper.append(limit_upper if limit_upper < 1.0e6 else np.inf)
-    return np.array(coords, dtype=int), np.array(lower), np.array(upper)
+    return np.array(coords, dtype=int), np.array(dofs, dtype=int), np.array(lower), np.array(upper)
 
 
 ROBOT_CONFIGS = {
@@ -667,14 +668,13 @@ class Example:
             joint_q = np.array(builder.joint_q, dtype=np.float64).reshape(world_count, njoint)
             joint_q[:, root_dofs:] = rng.uniform(-1.0, 1.0, size=(world_count, njoint - root_dofs))
             # A pose outside the limits, or away from its targets, keeps the drives at their effort limits.
-            coords, lower, upper = _scalar_coord_limits(articulation_builder, root_dofs)
+            coords, dofs, lower, upper = _scalar_coord_limits(articulation_builder, root_dofs)
             joint_q[:, coords] = np.clip(joint_q[:, coords], lower, upper)
             builder.joint_q[:] = joint_q.ravel().tolist()
             target = _target_q(builder)
-            if len(target) == joint_q.size:
-                target_q = np.array(target, dtype=np.float64).reshape(world_count, njoint)
-                target_q[:, coords] = joint_q[:, coords]
-                target[:] = target_q.ravel().tolist()
+            target_q = np.array(target, dtype=np.float64).reshape(world_count, -1)
+            target_q[:, coords if target_q.shape[1] == njoint else dofs] = joint_q[:, coords]
+            target[:] = target_q.ravel().tolist()
         return builder
 
     @staticmethod
