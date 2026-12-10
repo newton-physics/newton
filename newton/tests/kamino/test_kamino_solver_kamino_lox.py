@@ -468,6 +468,8 @@ class TestSolverKaminoLOX(_LOXTestCase):
                 config.lox.fixed_iterations = fixed_iterations
                 solver = SolverKamino(model, config=config)
                 self.assertEqual(kind in solver.supported_observables, not fixed_iterations)
+                with self.assertRaisesRegex(ValueError, "body_parent_f"):
+                    solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
                 if fixed_iterations:
                     # Fixed iterations skip the convergence check that the observable reports.
                     with self.assertRaisesRegex(ValueError, "solver_residual"):

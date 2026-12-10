@@ -252,6 +252,13 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
         return self._L
 
     @property
+    def A_hat(self) -> wp.array:
+        """The permuted copies of the matrices factorized by the last :meth:`compute`."""
+        if self._A_hat is None:
+            raise ValueError("The permuted matrix array has not been allocated!")
+        return self._A_hat
+
+    @property
     def y(self) -> wp.array:
         if self._y is None:
             raise ValueError("The intermediate result array has not been allocated!")
@@ -657,15 +664,15 @@ class LLTBlockedRCMSolver(DirectSolver[wp.float32, wp.int32]):
         raise NotImplementedError("LLT matrix reconstruction is not yet implemented.")
 
     @override
-    def _solve_impl(self, b: wp.array[Any], x: wp.array[Any]) -> None:
+    def _solve_impl(self, b: wp.array[Any], x: wp.array[Any], active_dim: wp.array[wp.int32] | None = None) -> None:
         info = self._operator.info
         num_blocks = info.num_blocks
 
-        # Solve L L^T x_hat = P b and scatter x_hat -> x.
+        # Solve L L^T x_hat = P b and scatter x_hat -> x, skipping the blocks with a zero active dimension.
         llt_blocked_rcm_solve(
             ld=self._stride(),
             kernel=self._solve_kernel,
-            dim=info.dim,
+            dim=info.dim if active_dim is None else active_dim,
             vio=info.vio,
             tpo=self._tpo,
             P=self._P,

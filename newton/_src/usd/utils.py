@@ -33,6 +33,7 @@ from ..utils.import_usd_deformable_utils import (
 from ..utils.texture import _linear_to_srgb, linear_texture_to_srgb, load_texture
 from ._mesh_loading import (  # noqa: F401
     _get_mesh_from_source,
+    _UdimTexture,
     corner_angles,
     fan_triangulate_faces,
     get_mesh,
@@ -231,36 +232,6 @@ def get_quat(prim: Usd.Prim, name: str, default: wp.quat | None = None) -> wp.qu
     l = wp.length(quat)
     if np.isfinite(l) and l > 0.0:
         return quat
-    return default
-
-
-@overload
-def get_vector(prim: Usd.Prim, name: str, default: np.ndarray) -> np.ndarray: ...
-
-
-@overload
-def get_vector(prim: Usd.Prim, name: str, default: None = None) -> np.ndarray | None: ...
-
-
-def get_vector(prim: Usd.Prim, name: str, default: np.ndarray | None = None) -> np.ndarray | None:
-    """
-    Get a vector attribute value from a USD prim, validating that all components are finite.
-
-    Args:
-        prim: The USD prim to query.
-        name: The name of the vector attribute to retrieve.
-        default: The default value to return if the attribute is not found or has non-finite values.
-
-    Returns:
-        The vector attribute value as a numpy array with dtype float32 if it exists and
-        all components are finite, otherwise the default value.
-    """
-    attr = prim.GetAttribute(name)
-    if not attr or not attr.HasAuthoredValue():
-        return default
-    val = attr.Get()
-    if np.isfinite(val).all():
-        return np.array(val, dtype=np.float32)
     return default
 
 
@@ -1921,6 +1892,16 @@ def _resolve_asset_path(
     if os.path.isabs(asset_path):
         return asset_path
 
+    if asset_attr is not None and UsdShade.UdimUtils.IsUdimIdentifier(asset_path):
+        # A relative pattern is anchored at the layer that supplied its value, including through references.
+        layer = next(
+            (spec.layer for spec in asset_attr.GetPropertyStack() if spec.HasDefaultValue()),
+            prim.GetStage().GetRootLayer(),
+        )
+        return UsdShade.UdimUtils.ResolveUdimPath(asset_path, layer) or Sdf.ComputeAssetPathRelativeToLayer(
+            layer, "./" + asset_path
+        )
+
     source_layer = None
     if asset_attr is not None:
         try:
@@ -2081,7 +2062,7 @@ def _resolve_color_texture_asset(
     prim: Usd.Prim,
     asset_attr: Usd.Attribute | None,
     shader: UsdShade.Shader | None = None,
-) -> str | np.ndarray | None:
+) -> str | np.ndarray | _UdimTexture | None:
     texture = _resolve_asset_path(asset, prim, asset_attr)
     if not texture:
         return None
@@ -2093,6 +2074,8 @@ def _resolve_color_texture_asset(
         "Color texture",
         asset_attr.GetPath() if asset_attr is not None else prim.GetPath(),
     )
+    if UsdShade.UdimUtils.IsUdimIdentifier(texture):
+        return _UdimTexture(texture, color_space)
     if color_space == ColorSpace.SRGB:
         return texture
 
@@ -2102,7 +2085,7 @@ def _resolve_color_texture_asset(
     return linear_texture_to_srgb(pixels)
 
 
-def _find_texture_in_shader(shader: UsdShade.Shader | None, prim: Usd.Prim) -> str | np.ndarray | None:
+def _find_texture_in_shader(shader: UsdShade.Shader | None, prim: Usd.Prim) -> str | np.ndarray | _UdimTexture | None:
     """Search a shader network for a connected texture asset.
 
     Args:
@@ -2536,7 +2519,7 @@ def _is_color_texture_input_name(base_name: str) -> bool:
     return any(fragment in name for fragment in _COLOR_TEXTURE_INPUT_NAMES)
 
 
-def _color_texture_from_input(surface_input: UsdShade.Input, prim: Usd.Prim) -> str | np.ndarray | None:
+def _color_texture_from_input(surface_input: UsdShade.Input, prim: Usd.Prim) -> str | np.ndarray | _UdimTexture | None:
     """Return the base-color texture feeding a surface shader input, if any.
 
     The input must be a base-color/albedo parameter by name: a normal map is

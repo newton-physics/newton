@@ -141,6 +141,17 @@ class TestSensorContact(unittest.TestCase):
         np.testing.assert_array_equal(sensor.sensing_transforms.numpy(), sensing_transforms)
         np.testing.assert_array_equal(sensor.total_force.numpy(), np.zeros_like(sensor.total_force.numpy()))
 
+    def test_deprecated_request_contact_attributes(self):
+        """Warn at the caller for the ``False`` form that 1.7 and 1.8 prescribed; reject the removed ``True`` form."""
+        model = _make_two_world_model(device="cpu")
+
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "request_contact_attributes") as cm:
+            SensorContact(model, sensing_bodies="*", request_contact_attributes=False)
+        self.assertEqual(cm.filename, __file__)
+
+        with self.assertRaisesRegex(ValueError, "solver_observable_kinds"):
+            SensorContact(model, sensing_bodies="*", request_contact_attributes=True)
+
     def test_net_force_aggregation(self):
         """Test net force aggregation across different contact subsets"""
         device = wp.get_device()

@@ -2086,7 +2086,10 @@ def _colored_solver(model, **kwargs):
 
 def _settle(model, solver, steps=12):
     pipeline = newton.CollisionPipeline(
-        model, rigid_contact_max=CONTACT_MAX, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        model,
+        rigid_contact_max=CONTACT_MAX,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        include_static_kinematic_pairs=True,
     )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
@@ -2678,6 +2681,9 @@ def test_current_frames_and_inertial_notifications(test, device):
         after[-1]["tau"] = solver._joint_tau.numpy().copy()
     test.assertFalse(np.array_equal(before[1], after[1]["body_q"]))
     for name in after[0]:
+        # With update_mass_matrix_interval=2, stage 1 forms spatial inertias only for free bodies.
+        if name == "I":
+            continue
         np.testing.assert_allclose(after[1][name], after[0][name], rtol=3e-6, atol=3e-6, err_msg=name)
 
 
