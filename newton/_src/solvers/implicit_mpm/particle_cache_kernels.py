@@ -53,24 +53,24 @@ def surface_height(mesh: wp.uint64, x: float, y: float, ray_z: float, ray_length
 def update_patch_center(
     body_q: wp.array[wp.transform],
     body_indices: wp.array2d[int],
-    env_origin: wp.array[wp.vec3],
-    background_terrain_center: wp.array[wp.vec2],
-    background_terrain_size: wp.array[wp.vec2],
-    total_patch_size: wp.vec2,
-    patch_discretization_step: float,
+    world_origin: wp.array[wp.vec3],
+    bounds_center: wp.array[wp.vec2],
+    bounds_size: wp.array[wp.vec2],
+    pool_size: wp.vec2,
+    tile_size: float,
     patch_center: wp.array2d[wp.vec2],
 ):
-    """Quantize robot-centered patch positions [m] and keep each full patch inside its world's ground rectangle."""
+    """Snap the patch center [m] of each anchor body to the tile grid and keep the patch inside its world's bounds."""
     i, j = wp.tid()
     if body_indices[i, j] < 0:
         patch_center[i, j] = wp.vec2(1.0e20)
         return
     p = wp.transform_get_translation(body_q[body_indices[i, j]])
-    o = env_origin[i]
-    center = background_terrain_center[i]
-    allowed_patch_center_half = (background_terrain_size[i] - total_patch_size) * 0.5
-    x = wp.floor((p[0] - o[0]) / patch_discretization_step + 0.5) * patch_discretization_step
-    y = wp.floor((p[1] - o[1]) / patch_discretization_step + 0.5) * patch_discretization_step
+    o = world_origin[i]
+    center = bounds_center[i]
+    allowed_patch_center_half = (bounds_size[i] - pool_size) * 0.5
+    x = wp.floor((p[0] - o[0]) / tile_size + 0.5) * tile_size
+    y = wp.floor((p[1] - o[1]) / tile_size + 0.5) * tile_size
     patch_center[i, j] = wp.vec2(
         wp.clamp(
             o[0] + x,
@@ -375,8 +375,8 @@ def compute_tile_begins(
 ):
     """Snap each tracked body's patch to the tile grid and keep it on its world's surface.
 
-    The arithmetic mirrors the host cache exactly (float32 quotient, float64 offset and product) so that patch centers
-    and the layer of boundary particles are bit-identical.
+    The quotient is taken in float32 and the offset and product in float64. The tiles a patch holds depend
+    on this rounding, so keep it when changing the kernel.
     """
     w, r = wp.tid()
     half_x = wp.float64(shape[0]) * wp.float64(0.5)
@@ -553,8 +553,8 @@ def restore_entering_tiles(
         wp.atomic_or(errors, w, ERROR_TILES)
     if entry < 0:
         return
-    # A tile can hold saved particles pushed there before it was ever loaded. It still needs its undeformed terrain,
-    # so "has saved particles" and "has been loaded" are tracked separately, as the host cache does.
+    # A tile can hold saved particles pushed there before it was ever loaded. It still needs its untouched
+    # material, so "has saved particles" and "has been loaded" are tracked separately.
     if wp.atomic_exch(loaded_once, w, entry, 1) == 0:
         index = wp.atomic_add(flags, FLAG_FRESH, 1)
         fresh[index] = wp.vec3i(w, tile[0], tile[1])
