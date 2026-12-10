@@ -475,6 +475,10 @@ class Actuator:
                 velocities the *transmission* maps for the control, e.g. behind
                 a backlash joint (:class:`~newton.actuators.ActuatorSensorEncoder`).
                 ``None`` reads the joint positions and velocities directly.
+                With :attr:`FeedbackSpace.ACTUATOR`, it measures the
+                per-actuator positions and velocities, if its
+                :attr:`~newton.actuators.ActuatorSensorBase.FEEDBACK_SPACES`
+                include it.
             transmission: Optional transmission that maps the joints in
                 *indices* onto one actuator position and velocity, which the
                 control, clamps and motor read, and maps the
@@ -578,10 +582,8 @@ class Actuator:
                 f"{type(control).__name__} declares custom inputs, which are indexed by DOF; "
                 f"{type(sensor).__name__} gives the control a measured buffer, so they cannot be combined"
             )
-        if sensor is not None and self.feedback_space is FeedbackSpace.ACTUATOR:
-            raise ValueError(
-                f"{type(sensor).__name__} measures the joint or body state, which FeedbackSpace.ACTUATOR does not read"
-            )
+        if sensor is not None and self.feedback_space not in sensor.FEEDBACK_SPACES:
+            raise NotImplementedError(f"{type(sensor).__name__} does not support {self.feedback_space!r}")
         if sensor is not None and (state_pos_attr is None or state_vel_attr is None):
             raise ValueError(
                 f"{type(sensor).__name__} measures the state, which needs state_pos_attr and state_vel_attr"
@@ -656,6 +658,8 @@ class Actuator:
         else:
             control.finalize(self.device, self.num_actuators)
         self._sequential_indices = wp.array(np.arange(self.num_actuators, dtype=np.uint32), device=self.device)
+        if self.feedback_space is FeedbackSpace.ACTUATOR and sensor is not None:
+            self._actuator_rows = _as_rows(actuator_indices, "actuator_indices")
         self._zero_state = None
         if state_pos_attr is None or state_vel_attr is None:
             self._zero_state = wp.zeros(self.num_actuators, dtype=wp.float32, device=self.device)
@@ -666,7 +670,8 @@ class Actuator:
         if motor is not None:
             motor.finalize(self.device, self.num_actuators, requires_grad=requires_grad)
         if sensor is not None:
-            sensor.finalize(self.device, self.num_actuators, self._pos_indices.shape[0], requires_grad=requires_grad)
+            sensor_joints = 1 if self.feedback_space is FeedbackSpace.ACTUATOR else self._pos_indices.shape[0]
+            sensor.finalize(self.device, self.num_actuators, sensor_joints, requires_grad=requires_grad)
         self.transmission.finalize(
             self.device, self.num_actuators, self._effort_indices.shape[0], requires_grad=requires_grad
         )
@@ -1131,6 +1136,17 @@ class Actuator:
                 actuator_velocities = _require_array(sim_control, self.state_vel_attr)
                 actuator_vel_indices = self.actuator_indices
             motor_velocities, motor_vel_indices = actuator_velocities, actuator_vel_indices
+            if self.sensor is not None:
+                actuator_positions, actuator_pos_indices, actuator_velocities, actuator_vel_indices = (
+                    self.sensor.compute(
+                        actuator_positions,
+                        actuator_velocities,
+                        self._actuator_rows,
+                        self._actuator_rows,
+                        device=self.device,
+                    )
+                )
+                actuator_pos_indices, actuator_vel_indices = _row0(actuator_pos_indices), _row0(actuator_vel_indices)
         elif self.sensor is None:
             actuator_positions = actuator_velocities = self._zero_state
             actuator_pos_indices = actuator_vel_indices = self._sequential_indices

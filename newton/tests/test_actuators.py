@@ -44,6 +44,7 @@ from newton.actuators import (
     ClampingMaxEffort,
     ClampingPositionBased,
     CommandInterfaceDelay,
+    FeedbackSpace,
     JointSpaceResponse,
     MotorDC,
     OutputSpace,
@@ -3812,6 +3813,23 @@ def _scale_twist_kernel(twists: wp.array[wp.spatial_vector], scale: float, out: 
     out[i] = scale * twists[i]
 
 
+@wp.kernel
+def _scale_kernel(values: wp.array[float], scale: float, out: wp.array[float]):
+    i = wp.tid()
+    out[i] = scale * values[i]
+
+
+class _DoubledSpeedSensor(ActuatorSensorBase):
+    """Sensor in either feedback space that measures twice the velocity."""
+
+    FEEDBACK_SPACES = frozenset(FeedbackSpace)
+
+    def compute(self, positions, velocities, pos_indices, dof_indices, device=None):
+        measured = wp.empty_like(velocities)
+        wp.launch(_scale_kernel, dim=velocities.shape[0], inputs=[velocities, 2.0], outputs=[measured], device=device)
+        return positions, pos_indices, measured, dof_indices
+
+
 class _DoubledBodyVelocitySensor(ActuatorSensorBase):
     """Sensor on bodies that measures twice the body velocity."""
 
@@ -4022,7 +4040,7 @@ class TestTransmissionSite(unittest.TestCase):
         self.assertTrue({"actuator_pos", "actuator_vel"} <= set(actuator.sim_control().__slots__))
         with self.assertRaisesRegex(NotImplementedError, "FeedbackSpace.ACTUATOR"):
             actuator.set_effort_mode_implicit(None)
-        with self.assertRaisesRegex(ValueError, "FeedbackSpace.ACTUATOR does not read"):
+        with self.assertRaisesRegex(NotImplementedError, "_DoubledBodyVelocitySensor does not support"):
             _quadrotor_actuator(
                 body=0, body_com=body_com, sensor=_DoubledBodyVelocitySensor(), feedback_space="actuator"
             )
@@ -4044,6 +4062,21 @@ class TestTransmissionSite(unittest.TestCase):
         np.testing.assert_allclose(control["body_f"].numpy()[0], expected, rtol=1e-5, atol=1e-5)
         with self.assertRaisesRegex(ValueError, "TransmissionSite reads the body poses"):
             actuator.step({}, control, dt=0.01)
+
+        sensed = _quadrotor_actuator(
+            body=0,
+            body_com=body_com,
+            kd=kd,
+            actuator_indices=indices,
+            feedback_space="actuator",
+            state_pos_attr="joint_q",
+            state_vel_attr="joint_qd",
+            sensor=_DoubledSpeedSensor(),
+        )
+        control["body_f"].zero_()
+        sensed.step(state, control, dt=0.01)
+        expected = _quadrotor_wrench(np.eye(3), np.zeros(3), thrust[indices] - kd * 2.0 * speed[indices])
+        np.testing.assert_allclose(control["body_f"].numpy()[0], expected, rtol=1e-5, atol=1e-5)
 
     def test_tilted_quadrotor_climbs_and_yaws(self):
         """Fly a tilted quadrotor whose mixer asks for hover thrust and a yaw torque.

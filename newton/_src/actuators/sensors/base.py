@@ -7,17 +7,29 @@ from typing import Any, ClassVar
 
 import warp as wp
 
+from ..space import FeedbackSpace
+
 
 class ActuatorSensorBase:
     """Maps the joint positions and velocities of each actuator onto the ones its sensor measures.
 
     A sensor models what the actuator measures, e.g. an encoder behind a
-    passive backlash joint. It works in joint space.
+    passive backlash joint. It works in the space of the position and
+    velocity the actuator reads, see :attr:`FEEDBACK_SPACES`.
 
     Subclasses must override :meth:`resolve_arguments` and :meth:`compute`.
     """
 
     SHARED_PARAMS: ClassVar[set[str]] = set()
+
+    FEEDBACK_SPACES: ClassVar[frozenset[FeedbackSpace]] = frozenset({FeedbackSpace.TRANSMISSION})
+    """Feedback spaces the sensor can measure in, see :class:`~newton.actuators.FeedbackSpace`.
+
+    With :attr:`FeedbackSpace.ACTUATOR <newton.actuators.FeedbackSpace.ACTUATOR>`,
+    :meth:`compute` receives the per-actuator positions and velocities with
+    one row of indices, and its output goes to the control without the
+    transmission.
+    """
 
     JOINT_PARAMS: ClassVar[set[str]] = set()
     """Names of parameters that reference a joint.

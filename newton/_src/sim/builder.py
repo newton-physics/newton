@@ -4168,11 +4168,8 @@ class ModelBuilder:
         from ..actuators.space import FeedbackSpace, _validate_spaces  # noqa: PLC0415
 
         feedback_space = FeedbackSpace(feedback_space)
-        if feedback_space is FeedbackSpace.ACTUATOR and sensor is not None:
-            raise ValueError(
-                f"add_actuator: {sensor[0].__name__} measures the joint or body state, "
-                "which FeedbackSpace.ACTUATOR does not read"
-            )
+        if sensor is not None and feedback_space not in sensor[0].FEEDBACK_SPACES:
+            raise NotImplementedError(f"add_actuator: {sensor[0].__name__} does not support {feedback_space!r}")
         _validate_spaces(
             resolved_control.get("output_space", control_class.output_space),
             (cc.input_space for cc in clamping_classes),

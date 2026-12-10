@@ -383,7 +383,9 @@ clamps and motor come from:
   :meth:`~newton.ModelBuilder.add_actuator` registers them on
   :class:`~newton.Control`.  Targets and feedforward are then per actuator,
   as with any transmission other than :class:`TransmissionDirect`.  It does
-  not combine with a sensor or with implicit mode.
+  not combine with implicit mode, and only with a sensor whose
+  :attr:`~ActuatorSensorBase.FEEDBACK_SPACES` include it; the sensor then
+  measures the per-actuator values.
 
 State a transmission needs to apply the effort, whatever the feedback space,
 it declares in :attr:`TransmissionBase.custom_state_inputs`, and the actuator
