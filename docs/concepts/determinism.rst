@@ -141,9 +141,10 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
    * - :class:`~solvers.SolverStyle3D`
      - Yes
      - Pass ``deterministic=warp.DeterministicMode.RUN_TO_RUN`` to enable Warp's
-       deterministic atomic accumulation for cloth and contact forces. The
-       self-contact narrow-phase uses a fixed record bound; particle-shape
-       contact uses Warp's static record count. See the
+       deterministic atomic accumulation for cloth, affine bodies, and contact
+       forces in all :class:`~solvers.SolverStyle3D.Dynamics` modes. The
+       self-contact narrow-phase uses a fixed record bound; particle-shape and
+       rigid contact use Warp's static record count. See the
        :ref:`memory and graph-capture limits <style3d-determinism-cost>`.
    * - :class:`~solvers.SolverImplicitMPM`
      - No
@@ -211,12 +212,18 @@ Some combinations currently hit record-buffer limits:
 
 :class:`~solvers.SolverStyle3D` bounds each self-contact kernel at
 ``3 * (candidate_buffer_rows - 1) + 2`` records per thread per output array
-(currently 95). Its particle-shape contact kernel instead needs one record
-per thread per output array and launches ``shape_count * particle_count``
+(currently 95). In :attr:`~solvers.SolverStyle3D.Dynamics.DEFORMABLE` mode,
+the particle-shape contact kernel needs one record per thread per output array
+and launches ``shape_count * particle_count``
 threads. Each record holds an 8-byte key and a value: 12 bytes for a force or
 36 bytes for a Hessian. Both output buffers together therefore require about
 ``64 * threads * records_per_thread`` bytes per launch, plus sorting workspace
 and minimum allocation sizes.
+
+With affine body dynamics enabled, rigid and particle-shape contact kernels
+launch over the rigid and soft contact buffer capacities. Warp infers their
+per-thread record counts from the fixed four-block body stencils; their
+matrix-vector products also use recorded atomics.
 
 During CUDA graph capture, each launch retains its own buffers. Memory grows
 with the sum of these allocations over all captured substeps and nonlinear

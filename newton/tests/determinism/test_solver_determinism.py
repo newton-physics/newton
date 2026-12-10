@@ -17,6 +17,7 @@ import newton
 import newton.tests.unittest_utils
 from newton._src.solvers.semi_implicit import kernels_particle as semi_implicit_particle_kernels
 from newton._src.solvers.solver import _set_module_options_if_changed
+from newton._src.solvers.style3d import contact as style3d_contact_kernels
 from newton._src.solvers.style3d import kernels as style3d_kernels
 from newton._src.solvers.style3d.collision import kernels as style3d_collision_kernels
 from newton._src.solvers.vbd import particle_vbd_kernels, vbd_coupling_kernels
@@ -156,7 +157,7 @@ def test_particle_determinism(test, device, solver_name):
     _run_isolated(test, "_check_particle_determinism", str(device), solver_name)
 
 
-def _build_style3d_contact_scene(device):
+def _build_style3d_contact_scene(device, dynamics):
     """Exercise self-contact and particle-shape contact on separate cloth patches."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     newton.solvers.SolverStyle3D.register_custom_attributes(builder)
@@ -188,9 +189,16 @@ def _build_style3d_contact_scene(device):
         particle_radius=0.005,
     )
     # Two overlapping colliders generate competing updates to each particle.
+    # In ALL mode they also exchange forces with the cloth and a static support.
+    body = -1
+    if dynamics == newton.solvers.SolverStyle3D.Dynamics.ALL:
+        body = builder.add_body()
+        builder.add_shape_box(
+            body=-1, xform=wp.transform((1.05, 0.05, -0.151), wp.quat_identity()), hx=0.15, hy=0.15, hz=0.05
+        )
     for height in (-0.05, -0.052):
         builder.add_shape_box(
-            body=-1, xform=wp.transform((1.05, 0.05, height), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.05
+            body=body, xform=wp.transform((1.05, 0.05, height), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.05
         )
     return builder.finalize(device=device), body_contact_start
 
@@ -199,6 +207,7 @@ def _assert_style3d_deterministic_options(solver):
     expected_records = 3 * (solver.collision.broad_phase_ef.shape[0] - 1) + 2
     for module, record_bound in (
         (style3d_kernels, 0),
+        (style3d_contact_kernels, 0),
         (style3d_collision_kernels.eval_body_contact_kernel.module, 0),
         (style3d_collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
         (style3d_collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
@@ -211,18 +220,21 @@ def _assert_style3d_deterministic_options(solver):
             raise AssertionError(f"Style3D module {module} has record bound {options['deterministic_max_records']}")
 
 
-def _run_style3d_contact_rollout(device, use_graph):
-    model, body_contact_start = _build_style3d_contact_scene(device)
+def _run_style3d_contact_rollout(device, use_graph, dynamics):
+    model, body_contact_start = _build_style3d_contact_scene(device, dynamics)
     config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
-    solver = newton.solvers.SolverStyle3D(model, config=config, deterministic=DETERMINISTIC_MODE)
+    solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=dynamics, deterministic=DETERMINISTIC_MODE)
     default_solver = newton.solvers.SolverStyle3D(
-        model, config=config, deterministic=wp.DeterministicMode.NOT_GUARANTEED
+        model, config=config, dynamics=dynamics, deterministic=wp.DeterministicMode.NOT_GUARANTEED
     )
     pipeline = newton.CollisionPipeline(model, deterministic=DETERMINISTIC_MODE)
     contacts = pipeline.contacts()
     control = model.control()
     state_in, state_out = model.state(), model.state()
     default_state_in, default_state_out = model.state(), model.state()
+    fields = ("particle_q", "particle_qd")
+    if model.body_count:
+        fields += ("body_q", "body_qd")
 
     def default_step():
         nonlocal default_state_in, default_state_out
@@ -241,7 +253,18 @@ def _run_style3d_contact_rollout(device, use_graph):
         hessians = solver.collision.contact_hessian_diags.numpy()
         if not np.any(hessians[:body_contact_start]):
             raise AssertionError("the layered cloth scene produced no self-contact Hessian")
-        if int(contacts.soft_contact_count.numpy()[0]) == 0 or not np.any(hessians[body_contact_start:]):
+        if solver._contact is not None:
+            soft_tangents = solver._contact._soft_tangents.numpy()
+            contact_hessians = soft_tangents["hessian"][soft_tangents["active"] != 0]
+            if not np.any((soft_tangents["active"] != 0) & (soft_tangents["body"] >= 0)):
+                raise AssertionError("the collider patch produced no coupled particle-body contact")
+            if not np.any(solver._contact._tangents.numpy()["active"]):
+                raise AssertionError("the collider body produced no rigid contact")
+            if np.array_equal(state_in.body_q.numpy(), model.body_q.numpy()):
+                raise AssertionError("the collider body produced no contact response")
+        else:
+            contact_hessians = hessians[body_contact_start:]
+        if int(contacts.soft_contact_count.numpy()[0]) == 0 or not np.any(contact_hessians):
             raise AssertionError("the collider patch produced no particle-shape contact Hessian")
         positions = state_in.particle_q.numpy()
         initial_positions = model.particle_q.numpy()
@@ -267,28 +290,29 @@ def _run_style3d_contact_rollout(device, use_graph):
         _assert_style3d_deterministic_options(solver)
         for _ in range(3):
             wp.capture_launch(capture.graph)
-        return _snapshot(state_in, ("particle_q", "particle_qd"))
+        return _snapshot(state_in, fields)
 
     for step_index in range(3):
         default_step()
         deterministic_step()
         if step_index == 0:
             assert_contact_response()
-    return _snapshot(state_in, ("particle_q", "particle_qd"))
+    return _snapshot(state_in, fields)
 
 
-def _check_style3d_contact_determinism(device, use_graph):
+def _check_style3d_contact_determinism(device, use_graph, dynamics_name):
+    dynamics = newton.solvers.SolverStyle3D.Dynamics[dynamics_name]
     with wp.ScopedDevice(device):
-        first = _run_style3d_contact_rollout(device, use_graph)
-        second = _run_style3d_contact_rollout(device, use_graph)
+        first = _run_style3d_contact_rollout(device, use_graph, dynamics)
+        second = _run_style3d_contact_rollout(device, use_graph, dynamics)
     _assert_snapshots_equal(first, second)
 
 
-def test_style3d_contact_determinism(test, device, use_graph):
-    """Repeat self-contact and collider contact bitwise with eager steps and CUDA graph replay."""
+def test_style3d_contact_determinism(test, device, use_graph, dynamics_name):
+    """Repeat cloth and rigid contact bitwise with eager steps and CUDA graph replay."""
     if use_graph and not wp.get_device(device).is_cuda:
         test.skipTest("CUDA graph capture requires a CUDA device")
-    _run_isolated(test, "_check_style3d_contact_determinism", str(device), use_graph)
+    _run_isolated(test, "_check_style3d_contact_determinism", str(device), use_graph, dynamics_name)
 
 
 def _build_branching_articulation(device):
@@ -925,15 +949,17 @@ for solver_name in ("xpbd", "semi_implicit", "featherstone"):
             check_output=False,
         )
 
-for use_graph in (False, True):
-    add_function_test(
-        TestSolverDeterminism,
-        f"test_style3d_contact_determinism{'_graph' if use_graph else ''}",
-        test_style3d_contact_determinism,
-        devices=devices,
-        use_graph=use_graph,
-        check_output=False,
-    )
+for dynamics_name in ("DEFORMABLE", "ALL"):
+    for use_graph in (False, True):
+        add_function_test(
+            TestSolverDeterminism,
+            f"test_style3d_contact_determinism_{dynamics_name.lower()}{'_graph' if use_graph else ''}",
+            test_style3d_contact_determinism,
+            devices=devices,
+            use_graph=use_graph,
+            dynamics_name=dynamics_name,
+            check_output=False,
+        )
 
 for gather_name in ("wrench", "xpbd_delta"):
     add_function_test(

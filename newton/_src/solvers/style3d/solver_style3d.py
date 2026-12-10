@@ -14,11 +14,12 @@ from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...sim import Contacts, Control, Model, ModelBuilder, State
 from ..solver import SolverBase
+from . import contact as contact_kernels
 from . import kernels as style3d_kernels
+from .affine_body import AffineBody
 from .builder import PDMatrixBuilder, _compute_max_neighbors
 from .collision import Collision
 from .collision import kernels as collision_kernels
-from .affine_body import AffineBody
 from .contact import Contact
 from .kernels import (
     accept_friction_correction,
@@ -464,8 +465,8 @@ class SolverStyle3D(SolverBase):
             linear_iterations: Deprecated keyword option for :attr:`Config.linear_iterations`.
             drag_spring_stiff: Deprecated keyword option for :attr:`Config.drag_spring_stiff`.
             enable_mouse_dragging: Deprecated keyword option for :attr:`Config.enable_mouse_dragging`.
-            deterministic: Opt-in determinism for the Style3D and collision
-                kernel modules. Pass a :class:`warp.DeterministicMode`, or
+            deterministic: Opt-in determinism for cloth, affine-body, and contact
+                accumulation. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit the current
                 ``wp.config.deterministic`` mode.
             dynamics: Dynamics to advance, selected with :class:`Dynamics` flags.
@@ -1025,7 +1026,7 @@ class SolverStyle3D(SolverBase):
     def _configure_determinism(self, deterministic: wp.DeterministicMode | None) -> None:
         """Configure deterministic accumulation and record bounds for the solver kernels."""
         effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
-        for module in (style3d_kernels, collision_kernels):
+        for module in (style3d_kernels, collision_kernels, contact_kernels):
             self._set_module_options(
                 {"deterministic": effective_deterministic, "deterministic_max_records": 0}, module=module
             )

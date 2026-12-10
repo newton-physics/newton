@@ -10,11 +10,12 @@ import warp as wp
 
 import newton
 from newton import NewtonDeprecationWarning
+from newton._src.solvers.style3d import contact as contact_kernels
 from newton._src.solvers.style3d import kernels as style3d_kernels
+from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
 from newton._src.solvers.style3d.collision import Collision
 from newton._src.solvers.style3d.collision import kernels as collision_kernels
-from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.linear_solver import PcgSolver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -341,11 +342,17 @@ class TestSolverStyle3D(unittest.TestCase):
         )
         model = builder.finalize(device="cpu")
         config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
-        solver = newton.solvers.SolverStyle3D(model, config=config, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        solver = newton.solvers.SolverStyle3D(
+            model,
+            config=config,
+            dynamics=newton.solvers.SolverStyle3D.Dynamics.ALL,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
 
         expected_records = 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
         module_record_bounds = (
             (style3d_kernels, 0),
+            (contact_kernels, 0),
             (collision_kernels.eval_body_contact_kernel.module, 0),
             (collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
             (collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
