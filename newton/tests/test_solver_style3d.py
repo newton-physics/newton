@@ -558,10 +558,10 @@ def test_solver_flags_track_runtime_model_changes(test, device):
                 if current in graphs:
                     wp.capture_launch(graphs[current])
                 else:
-                    current._to_internal_state(state_0, 0.01)
+                    current._to_internal_state(state_0, None, 0.01)
                     if wp.get_device(device).is_cuda:
                         with wp.ScopedCapture(device=device) as capture:
-                            current._to_internal_state(state_0, 0.01)
+                            current._to_internal_state(state_0, None, 0.01)
                         graphs[current] = capture.graph
                 expected = np.concatenate(
                     (
@@ -718,7 +718,7 @@ def test_affine_body_linear_system(test, device):
             config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0)
             solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=dynamics)
             state_in, state_out, state_ref = model.state(), model.state(), model.state()
-            state_in.body_f.assign(forces)
+            control.body_f.assign(forces)
             offset = solver._particle_count
             test.assertEqual(len(solver._matrix_free_Ax), solver._dof_block_count)
             if offset:
@@ -743,7 +743,7 @@ def test_affine_body_linear_system(test, device):
                     model.body_inv_inertia.assign(inverse)
                 input_poses = state_in.body_q.numpy().copy()
                 input_velocities = state_in.body_qd.numpy().copy()
-                rigid_solver.integrate_bodies(model, state_in, state_ref, dt)
+                rigid_solver.integrate_bodies(model, state_in, state_ref, dt, body_f=control.body_f)
                 # Kinematic output must be copied from input, not left stale after a swap.
                 state_out.body_q[1:2].fill_(wp.transform_identity())
                 state_out.body_qd[1:2].fill_(wp.spatial_vector(17.0))
@@ -831,7 +831,6 @@ def test_affine_body_linear_system(test, device):
                     np.testing.assert_allclose(state_in.body_q.numpy(), state_out.body_q.numpy(), atol=2e-6)
                     np.testing.assert_allclose(state_in.body_qd.numpy(), state_out.body_qd.numpy(), atol=2e-5)
                 state_in, state_out = state_out, state_in
-                state_in.body_f.assign(forces)
                 config.iterations = 1
 
             if offset:
@@ -979,7 +978,7 @@ def test_rigid_contact_linear_system(test, device):
     solver = newton.solvers.SolverStyle3D(
         model, config=config, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
     )
-    state_in, state_out = model.state(), model.state()
+    state_in, state_out, control = model.state(), model.state(), model.control()
     contacts = newton.Contacts(
         2, 0, device=device, per_contact_shape_properties=True, rigid_contact_surface_velocity=True
     )
@@ -1037,11 +1036,11 @@ def test_rigid_contact_linear_system(test, device):
                 velocity = np.zeros(6) if mode == "prescribed_rest" else np.array([0.1, 0.0, -0.3, 0.4, -0.7, 1.2])
                 state_in.body_qd.assign(np.array([[0.0] * 6, velocity], dtype=np.float32))
                 model.gravity.fill_(wp.vec3(1.0, -2.0, -3.0))
-                state_in.body_f.fill_(wp.spatial_vector(0.7, -0.3, 0.5, -0.2, 0.4, 0.3))
+                control.body_f.fill_(wp.spatial_vector(0.7, -0.3, 0.5, -0.2, 0.4, 0.3))
                 state_out.body_q.fill_(wp.transform_identity())
                 state_out.body_qd.fill_(wp.spatial_vector(17.0))
             config.linear_iterations = 0
-            solver.step(state_in, state_out, None, contacts, dt)
+            solver.step(state_in, state_out, control, contacts, dt)
             initial = solver._x.numpy().astype(np.float64)
             target = solver._x_inertia.numpy().astype(np.float64)
             current = initial.copy()
@@ -1094,7 +1093,7 @@ def test_rigid_contact_linear_system(test, device):
             )
             # Compare the PCG step and its one full-residual correction with dense solves.
             config.linear_iterations = 32
-            solver.step(state_in, state_out, None, contacts, dt)
+            solver.step(state_in, state_out, control, contacts, dt)
             active_size = 12 if prescribed else 24
             expected = initial.reshape(-1).copy()
             active_matrix = matrix[:active_size, :active_size]
@@ -1550,7 +1549,7 @@ def test_affine_body_state_conversion(test, device):
     inactive_velocity = state_out.body_qd.numpy()[2].copy()
     forces = np.zeros((model.body_count, 6), dtype=np.float32)
     forces[0] = (0.7, -0.3, 0.5, -0.2, 0.4, 0.3)
-    state_in.body_f.assign(forces)
+    body_f = wp.array(forces, dtype=wp.spatial_vector, device=device)
     poses = state_in.body_q.numpy().copy()
     velocities = state_in.body_qd.numpy().copy()
     centers = model.body_com.numpy()
@@ -1563,8 +1562,8 @@ def test_affine_body_state_conversion(test, device):
     x, x_inertia, v = storage_x[2:-3], storage_x_inertia[2:-3], storage_v[2:-3]
     for dt in (0.02, 0.15):
         with test.subTest(dt=dt):
-            rigid_solver.integrate_bodies(model, state_in, state_ref, dt)
-            affine_body.to_internal_state(state_in, x, x_inertia, dt)
+            rigid_solver.integrate_bodies(model, state_in, state_ref, dt, body_f=body_f)
+            affine_body.to_internal_state(state_in, body_f, x, x_inertia, dt)
             coordinates = x.numpy().reshape(-1, 4, 3)
             inertial_coordinates = x_inertia.numpy().reshape(-1, 4, 3)
             for i, (pose, next_pose) in enumerate(zip(poses, state_ref.body_q.numpy(), strict=True)):
@@ -1579,7 +1578,7 @@ def test_affine_body_state_conversion(test, device):
             affine_body.from_internal_state(state_in, state_out, x, v, dt)
             if wp.get_device(device).is_cuda:
                 with wp.ScopedCapture(device=device) as capture:
-                    affine_body.to_internal_state(state_in, x, x_inertia, dt)
+                    affine_body.to_internal_state(state_in, body_f, x, x_inertia, dt)
                     wp.launch(_advance_affine_coordinates, dim=len(x), inputs=[x, x_inertia, v, dt], device=device)
                     affine_body.from_internal_state(state_in, state_out, x, v, dt)
                 state_out.body_q.fill_(wp.transform_identity())
@@ -1659,7 +1658,7 @@ def test_affine_body_state_conversion(test, device):
     np.testing.assert_array_equal(state_out.body_qd.numpy()[2], inactive_velocity)
     np.testing.assert_array_equal(state_in.body_q.numpy(), poses)
     np.testing.assert_array_equal(state_in.body_qd.numpy(), velocities)
-    np.testing.assert_array_equal(state_in.body_f.numpy(), forces)
+    np.testing.assert_array_equal(body_f.numpy(), forces)
     for storage in (storage_x, storage_x_inertia, storage_v):
         np.testing.assert_array_equal(storage.numpy()[[0, 1, -3, -2, -1]], np.full((5, 3), 17.0))
 
