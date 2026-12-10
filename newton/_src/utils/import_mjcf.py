@@ -75,6 +75,38 @@ _ACTUATOR_SHORTCUT_DEFAULTS = {
     },
 }
 
+_ACTUATOR_DEFAULT_TAGS = frozenset(
+    {
+        "adhesion",
+        "cylinder",
+        "damper",
+        "dcmotor",
+        "general",
+        "intvelocity",
+        "motor",
+        "muscle",
+        "orientation",
+        "pid",
+        "position",
+        "velocity",
+    }
+)
+# All shortcut elements write the same default actuator's mechanical fields.
+# Activation and gain/bias parameters also depend on the shortcut's dynamics.
+_SHARED_ACTUATOR_DEFAULTS = frozenset(
+    {
+        "gear",
+        "damping",
+        "armature",
+        "ctrllimited",
+        "ctrlrange",
+        "forcelimited",
+        "forcerange",
+        "cranklength",
+        "lengthrange",
+    }
+)
+
 # Vector attributes that MuJoCo reads with fewer values than their length, keeping
 # the remaining components from the default class (MuJoCo's mjcf_read_table.inc).
 _SOLVER_LIMIT_VECTORS = frozenset({"solreflimit", "solimplimit", "solreffriction", "solimpfriction"})
@@ -89,6 +121,7 @@ _MJCF_PARTIAL_VECTORS = {
     # An empty value keeps the inherited one, as MuJoCo reads an empty attribute as unset.
     "camera": frozenset({"focal", "focalpixel", "principal", "principalpixel"}),
     "general": _ACTUATOR_VECTORS | {"dynprm", "gainprm", "biasprm"},
+    "actuator": _ACTUATOR_VECTORS,
     **dict.fromkeys(
         ("motor", "position", "velocity", "intvelocity", "pid", "damper", "cylinder", "muscle", "dcmotor"),
         _ACTUATOR_VECTORS,
@@ -984,13 +1017,17 @@ def parse_mjcf(
         for child in node:
             if child.tag == "default":
                 parse_default(child, node.get("class"))
+            elif child.tag in _ACTUATOR_DEFAULT_TAGS:
+                defaults = class_defaults[class_name]
+                shared = {key: value for key, value in child.attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
+                defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
+                defaults[child.tag] = {
+                    key: value for key, value in child.attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
+                }
             else:
                 class_defaults[class_name][child.tag] = (
                     material_attrib(child) if child.tag == "material" else child.attrib
                 )
-
-    for default in root.findall("default"):
-        parse_default(default, None)
 
     def merge_attrib(default_attrib: dict, incoming_attrib: dict, *, tag: str | None = None) -> dict:
         attrib = default_attrib.copy()
@@ -1015,6 +1052,8 @@ def parse_mjcf(
                     class_defaults[child_name] = merge_attrib(class_defaults[class_name], class_defaults[child_name])
                 resolve_defaults(child_name)
 
+    for default in root.findall("default"):
+        parse_default(default, None)
     resolve_defaults("__all__")
 
     def is_ignored_class(name: str) -> bool:
@@ -4257,9 +4296,9 @@ def parse_mjcf(
         for actuator_elem in actuator_section:
             actuator_type = actuator_elem.tag  # position, velocity, motor, general
 
-            # Merge class defaults for this actuator element
-            # This handles MJCF class inheritance (e.g., <general class="size3" .../>)
-            merged_attrib = resolve_element_attrib(actuator_elem, actuator_type)
+            defaults = resolve_class_defaults(actuator_elem.get("class"), class_defaults["__all__"])
+            actuator_defaults = defaults.get("actuator", {}) | defaults.get(actuator_type, {})
+            merged_attrib = merge_attrib(actuator_defaults, actuator_elem.attrib, tag=actuator_type)
             if actuator_type == "dcmotor":
                 merged_attrib.update(dcmotor_parameters[actuator_elem])
 
