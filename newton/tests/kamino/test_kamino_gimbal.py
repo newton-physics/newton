@@ -161,7 +161,6 @@ def _make_solver(backend: str, model: newton.Model, *, limit_compliance: bool = 
     if backend == "kamino":
         config = SolverKamino.Config(
             integrator="euler",
-            use_collision_detector=False,
             use_fk_solver=False,
             sparse_jacobian=True,
         )
@@ -453,7 +452,7 @@ class TestGimbal(NewtonTestCase):
                     model, d6 = _build_rotational_d6(axes, self.default_device, armature=0.5)
                     solver = SolverKamino(
                         model,
-                        SolverKamino.Config(use_collision_detector=False, sparse_jacobian=sparse_jacobian),
+                        SolverKamino.Config(sparse_jacobian=sparse_jacobian),
                     )
                     state = model.state()
                     q_start = model.joint_q_start.numpy()[d6]

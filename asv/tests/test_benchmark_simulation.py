@@ -605,11 +605,13 @@ class TestSimulationBenchmarks(unittest.TestCase):
         with (
             patch.dict(sys.modules, {"torch": None}),
             patch.object(benchmark_kamino.newton.solvers, "SolverKamino") as solver_cls,
+            patch.object(benchmark_kamino.newton, "CollisionPipeline") as pipeline_cls,
         ):
             solver_cls.Config = config_cls
             DRLegsBenchmarkWorkload.create_solver(Mock(), 0.005)
 
         solver_cls.assert_called_once()
+        self.assertIs(solver_cls.call_args.kwargs["collision_pipeline"], pipeline_cls.return_value)
 
     def test_g1_scc_remains_available_outside_pr_gate(self):
         """Keep small and large G1 batches outside the PR gate with bounded sampling."""

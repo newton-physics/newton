@@ -358,7 +358,7 @@ class TestKaminoD6(unittest.TestCase):
         control = model.control()
         for backend in ("scc", "lox", "padmm"):
             with self.subTest(backend=backend):
-                solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend, use_collision_detector=False))
+                solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend))
                 joints = solver._model_kamino.joints
                 np.testing.assert_array_equal(joints.dof_type.numpy(), JointDoFType.D6)
                 packed = joints.d6_layout.numpy()
@@ -385,9 +385,7 @@ class TestKaminoD6(unittest.TestCase):
         model = builder.finalize(device=self.device)
         for mode, expected in (("none", 3.2 - 2 * np.pi), ("continuous", 3.2), ("twopi", 3.2)):
             with self.subTest(mode=mode):
-                solver = SolverKamino(
-                    model, SolverKamino.Config(rotation_correction=mode, use_collision_detector=False)
-                )
+                solver = SolverKamino(model, SolverKamino.Config(rotation_correction=mode))
                 state = model.state()
                 newton.eval_fk(model, state.joint_q, state.joint_qd, state)
                 solver.reset(state, config=SolverKamino.ResetConfig.preserve())
@@ -426,7 +424,7 @@ class TestKaminoD6(unittest.TestCase):
         dt = 0.01
         for backend in ("scc", "lox", "padmm"):
             with self.subTest(backend=backend):
-                config = SolverKamino.Config(dynamics_solver=backend, use_collision_detector=False)
+                config = SolverKamino.Config(dynamics_solver=backend)
                 if backend == "lox":
                     # Make the expected separation from antiparallel visible in one step.
                     config.lox.joint_max_correction = 0.05
@@ -538,7 +536,7 @@ class TestKaminoD6(unittest.TestCase):
         expected = ((0, 0, 0, 0, 0, 0), (0, 0.02, 0, 0, 0, 0))
         for backend in ("scc", "lox", "padmm"):
             with self.subTest(backend=backend):
-                solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend, use_collision_detector=False))
+                solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend))
                 state, result = model.state(), model.state()
                 state.body_f.assign(wrench)
                 solver.step(state, result, model.control(), contacts=None, dt=0.01)
@@ -562,7 +560,7 @@ class TestKaminoD6(unittest.TestCase):
             (0.1, 1.0, 0.0, 0.1),
         ):
             with self.subTest(displacement=displacement, cap=cap, dead_zone=dead_zone):
-                config = SolverKamino.Config(dynamics_solver="lox", use_collision_detector=False)
+                config = SolverKamino.Config(dynamics_solver="lox")
                 config.lox.joint_proximal_relaxation = 0.5
                 config.lox.joint_max_correction = cap
                 config.lox.position_tolerance = max(dead_zone, 1.0e-7)
@@ -605,7 +603,7 @@ class TestKaminoD6(unittest.TestCase):
             with self.subTest(sparse_jacobian=sparse_jacobian):
                 solver = SolverKamino(
                     model,
-                    SolverKamino.Config(use_collision_detector=False, sparse_jacobian=sparse_jacobian),
+                    SolverKamino.Config(sparse_jacobian=sparse_jacobian),
                 )
                 state.joint_q.zero_()
                 state.joint_qd.zero_()
@@ -640,7 +638,7 @@ class TestKaminoD6(unittest.TestCase):
         dt = 0.01
         for backend in ("scc", "lox", "padmm"):
             with self.subTest(backend=backend):
-                solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend, use_collision_detector=False))
+                solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend))
                 state, result = model.state(), model.state()
                 state.joint_q.assign(np.array((0.0, 0.15), dtype=np.float32))
                 newton.eval_fk(model, state.joint_q, state.joint_qd, state)
@@ -688,7 +686,7 @@ class TestKaminoD6(unittest.TestCase):
         velocities = []
         for source in (usd_builder, builder):
             model = source.finalize(device=self.device)
-            solver = SolverKamino(model, SolverKamino.Config(dynamics_solver="scc", use_collision_detector=False))
+            solver = SolverKamino(model, SolverKamino.Config(dynamics_solver="scc"))
             control, state, result = model.control(), model.state(), model.state()
             control.joint_f.assign(np.array((2.0, -3.0, 1.0), dtype=np.float32))
             solver.step(state, result, control, contacts=None, dt=0.01)

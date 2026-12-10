@@ -1081,7 +1081,7 @@ class TestStateControlConversions(NewtonTestCase):
 
         # A solver step reports saturated actuator efforts on the actuated DoFs of both worlds.
         model_newton.set_gravity((0.0, 0.0, 0.0))
-        solver = SolverKamino(model_newton, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model_newton, SolverKamino.Config())
         state_0, state_1 = model_newton.state(), model_newton.state()
         control = model_newton.control()
         control.joint_target_q.assign([2.0, 0.0, 0.0, 2.0])

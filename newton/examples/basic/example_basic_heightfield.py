@@ -86,18 +86,25 @@ class Example:
                 sparse_dynamics=True,
                 sparse_jacobian=True,
             )
-            solver_config.use_collision_detector = True
             solver_config.integrator = "moreau"
             solver_config.scc.max_alternating_iterations = 8
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            self.solver = newton.solvers.SolverKamino(
+                self.model,
+                config=solver_config,
+                collision_pipeline=newton.CollisionPipeline(self.model, soft_contact_max=0),
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model, iterations=10)
-        self.collision_pipeline = newton.CollisionPipeline(
-            self.model,
-            rigid_contact_max=self.solver.get_max_contact_count() if self.solver_type == "mujoco" else None,
-            soft_contact_max=0,
-        )
-        self.contacts = self.collision_pipeline.contacts()
+        if self.solver_type == "kamino":
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
+        else:
+            self.collision_pipeline = newton.CollisionPipeline(
+                self.model,
+                rigid_contact_max=self.solver.get_max_contact_count() if self.solver_type == "mujoco" else None,
+                soft_contact_max=0,
+            )
+            self.contacts = self.collision_pipeline.contacts()
         self.solver_observables = self.solver.observables(
             contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F}
         )
@@ -136,7 +143,7 @@ class Example:
                 self.state_0,
                 self.state_1,
                 self.control,
-                self.contacts,
+                None if self.collision_pipeline is None else self.contacts,
                 self.sim_dt,
                 observables=self.solver_observables if last_substep else None,
             )
