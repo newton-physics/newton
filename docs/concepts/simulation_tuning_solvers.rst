@@ -115,8 +115,9 @@ Collision frequency
    When the solver consumes contacts from :class:`~newton.CollisionPipeline`,
    call ``pipeline.collide`` every substep while debugging contact chatter,
    excess penetration, or a weak grasp. This removes stale pipeline contacts as
-   a variable. Solver-internal collision detection, including MuJoCo contacts
-   and VBD particle self-contact, uses separate knobs.
+   a variable. Solver-internal collision detection, including MuJoCo contacts,
+   Kamino's ``use_collision_detector``, and VBD particle self-contact, uses
+   separate knobs.
 
    Once the behavior is acceptable, try colliding every N substeps to reduce
    collision cost. Use the largest interval that preserves the required
@@ -495,14 +496,16 @@ repository examples spend tuning effort, not a shared solver API.
        options cannot be combined with an explicit ``config``.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
+       ``dynamics_solver`` (``"padmm"``, ``"scc"``, or ``"lox"``),
        ``sparse_jacobian``, ``sparse_dynamics``, ``use_collision_detector``,
        ``use_fk_solver``, ``collision_detector``, ``constraints``,
-       ``dynamics``, ``padmm``, ``fk``, ``rotation_correction``, and
-       ``integrator``.
-     - Experimental. Keep tuning guidance conservative and prefer a dedicated
-       Kamino guide for detailed PADMM or closed-loop mechanism tuning.
-       Examples construct and pass a ``Config`` object, often with
-       ``Config.from_model``.
+       ``dynamics``, ``padmm``, ``scc``, ``lox``, ``fk``,
+       ``rotation_correction``, and ``integrator``.
+     - Experimental. See :doc:`/solvers/kamino` for choosing a dynamics solver,
+       constraint recovery and contact or limit compliance, and backend
+       settings. Select ``dynamics_solver`` when constructing the ``Config`` so
+       dependent defaults initialize consistently. Examples construct and pass
+       a ``Config`` object, often with ``Config.from_model``.
 
 Drive Gain Sanity Checks
 ------------------------
