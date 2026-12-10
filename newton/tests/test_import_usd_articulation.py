@@ -1186,6 +1186,18 @@ def Xform "Root" (
                 0.0,
                 3,
             ),
+            (
+                "four_linear_hinge",
+                "XYZX",
+                (0.0, 0.0, 0.0, 0.0),
+                "Z",
+                (0.3,),
+                (0.0, 0.0, 0.0),
+                0.3,
+                (0.0, 0.0, 0.0),
+                0.0,
+                3,
+            ),
             # FK leaves rotation at identity when more than three angular axes exist.
             (
                 "four_angular",
