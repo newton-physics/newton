@@ -2927,8 +2927,7 @@ Newton's collision pipeline works with the built-in solvers that consume
 contacts (:class:`~solvers.SolverXPBD`, :class:`~solvers.SolverVBD`,
 :class:`~solvers.SolverSemiImplicit`, :class:`~solvers.SolverFeatherstone`,
 :class:`~solvers.SolverMuJoCo`, :class:`~solvers.SolverSteel`,
-:class:`~solvers.SolverKamino` with ``use_collision_detector=False``, the
-default, and :class:`~solvers.SolverStyle3D`);
+:class:`~solvers.SolverKamino`, and :class:`~solvers.SolverStyle3D`);
 :class:`~solvers.SolverImplicitMPM` handles collisions internally and does not
 use them. Pass the :class:`~Contacts` object to
 :meth:`~solvers.SolverBase.step`:

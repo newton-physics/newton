@@ -263,7 +263,7 @@ Contact forces
 exerted by the second, with its torque about that body's center of mass. Request
 it with ``contacts=`` so the array is sized for that buffer, as in the example
 above. If the solver owns a collision pipeline, ``contacts`` defaults to
-``solver.contacts``.
+``solver.contacts``, and ``step()`` takes ``contacts=None``.
 
 A step may use any buffer accepted by
 :meth:`~newton.solvers.SolverBase.validate_observables`, so allocate from the
@@ -323,9 +323,8 @@ the pipeline for the backend's export capacity:
    solver.step(state_in, state_out, control, contacts, dt, observables=observables)
 
 There is no ``pipeline.collide()`` call in this mode: the solver fills contact
-geometry and forces. Native Kamino similarly seeds the model's rigid capacity
-when constructed before the pipeline. Both MuJoCo backends and Kamino reject
-observable storage smaller than their configured export capacity.
+geometry and forces. Both MuJoCo backends reject observable storage smaller
+than their configured export capacity.
 With ``use_mujoco_cpu=True``, ``nconmax`` bounds contact export, not simulation;
 excess contacts are omitted with a warning.
 
@@ -341,8 +340,8 @@ report zero until their island wakes. See :ref:`steel_sleep_observable`.
 
 Kamino exports contact points in the step's input body frames and world-frame
 wrenches about the input centers of mass.
-Use the input state when consuming those contacts, including for native contact
-detection. In-place callers must preserve the input poses separately if a
+Use the input state when consuming those contacts, including ``solver.contacts``
+of an owned collision pipeline. In-place callers must preserve the input poses separately if a
 consumer needs to transform the contact points back to world coordinates.
 
 .. _vbd_contact_forces:

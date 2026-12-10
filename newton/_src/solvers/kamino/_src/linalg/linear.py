@@ -11,8 +11,6 @@ Depending on the particular solver implementation, both inter- and
 intra-system parallelism may be exploited.
 """
 
-from __future__ import annotations
-
 import math
 from abc import ABC, abstractmethod
 from typing import Any, Generic

@@ -68,7 +68,6 @@ class Example:
 
         # Create the Kamino solver for the given model
         self.config = newton.solvers.SolverKamino.Config.from_model(self.model)
-        self.config.use_collision_detector = False
         self.config.use_fk_solver = False
         self.config.padmm.max_iterations = 200
         self.config.padmm.primal_tolerance = 1e-6

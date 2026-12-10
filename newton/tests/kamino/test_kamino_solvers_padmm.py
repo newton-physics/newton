@@ -44,7 +44,7 @@ from newton.tests.kamino.utils.extract import (
     extract_problem_vector,
 )
 from newton.tests.kamino.utils.make import make_containers, update_containers
-from newton.tests.unittest_utils import NewtonTestCase
+from newton.tests.unittest_utils import NewtonTestCase, missing_modules
 from newton.tests.utils import basics
 
 logger = logging.getLogger(__name__)
@@ -347,11 +347,10 @@ def solve_apadmm_bilateral_reference(
 
 
 def save_solver_info(solver: PADMMSolver, path: str | None = None):
-    # Attempt to import matplotlib for plotting
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return  # matplotlib is not available so we skip plotting
+    # Skip plotting if matplotlib is not available
+    if missing_modules(["matplotlib"]):
+        return
+    import matplotlib.pyplot as plt
 
     solver_has_acceleration = solver._use_acceleration
 
@@ -1675,7 +1674,7 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
             view.body_flags = wp.array(flags, dtype=wp.int32, device=model.device)
 
             # The two parallel hinges of the middle body have 10 rows of rank 6
-            solver = SolverKamino(view, config=SolverKamino.Config(use_collision_detector=False))
+            solver = SolverKamino(view, config=SolverKamino.Config())
             detection = solver._solver_kamino.solver_fd._redundant_joints
             self.assertIsNotNone(detection)
             state_in, state_out = view.state(), view.state()

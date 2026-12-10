@@ -115,9 +115,8 @@ Collision frequency
    When the solver consumes contacts from :class:`~newton.CollisionPipeline`,
    call ``pipeline.collide`` every substep while debugging contact chatter,
    excess penetration, or a weak grasp. This removes stale pipeline contacts as
-   a variable. Solver-internal collision detection, including MuJoCo contacts,
-   Kamino's ``use_collision_detector``, and VBD particle self-contact, uses
-   separate knobs.
+   a variable. Solver-internal collision detection, including MuJoCo contacts
+   and VBD particle self-contact, uses separate knobs.
 
    Once the behavior is acceptable, try colliding every N substeps to reduce
    collision cost. Use the largest interval that preserves the required
@@ -497,9 +496,8 @@ repository examples spend tuning effort, not a shared solver API.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
        ``dynamics_solver`` (``"padmm"``, ``"scc"``, or ``"lox"``),
-       ``sparse_jacobian``, ``sparse_dynamics``, ``use_collision_detector``,
-       ``use_fk_solver``, ``collision_detector``, ``constraints``,
-       ``dynamics``, ``padmm``, ``scc``, ``lox``, ``fk``,
+       ``sparse_jacobian``, ``sparse_dynamics``, ``use_fk_solver``,
+       ``constraints``, ``dynamics``, ``padmm``, ``scc``, ``lox``, ``fk``,
        ``rotation_correction``, and ``integrator``.
      - Experimental. See :doc:`/solvers/kamino` for choosing a dynamics solver,
        constraint recovery and contact or limit compliance, and backend
