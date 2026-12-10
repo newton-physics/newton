@@ -617,5 +617,41 @@ class TestPlaneBoundingSphere(unittest.TestCase):
         self.assertEqual(radius, 1.0e6)
 
 
+class TestMeshMassPropertiesFollowGeometry(unittest.TestCase):
+    """A mesh's mass properties describe its current vertices and indices."""
+
+    @staticmethod
+    def _body_mass_and_inertia(mesh):
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        builder.add_shape_mesh(body, mesh=mesh, cfg=newton.ModelBuilder.ShapeConfig(density=1.0))
+        model = builder.finalize(device="cpu")
+        return model.body_mass.numpy()[body], np.diag(model.body_inertia.numpy()[body])
+
+    def test_vertex_assignment_recomputes_mass_properties(self):
+        """Verify that a 2 m cube made by assigning scaled vertices weighs 8 kg like a freshly built one."""
+        mesh = Mesh.create_box(0.5, duplicate_vertices=False)
+        mesh.vertices = mesh.vertices * 2.0
+        mass, inertia = self._body_mass_and_inertia(mesh)
+        self.assertAlmostEqual(mass, 8.0, places=4)
+        np.testing.assert_allclose(inertia, [16.0 / 3.0] * 3, rtol=1e-4)
+
+    def test_index_assignment_recomputes_mass_properties(self):
+        """Verify that assigning new indices recomputes the mesh's mass properties."""
+        mesh = Mesh.create_box(0.5, duplicate_vertices=False)
+        full = mesh.indices.copy()
+        mesh.indices = full[: len(full) // 2]
+        expected = Mesh(mesh.vertices, mesh.indices)
+        self.assertAlmostEqual(mesh.mass, expected.mass, places=6)
+        np.testing.assert_allclose(np.array(mesh.inertia), np.array(expected.inertia), rtol=1e-6)
+
+    def test_vertex_assignment_keeps_unused_inertia(self):
+        """Verify that a mesh created without inertia stays without it after vertex assignment."""
+        mesh = Mesh.create_box(0.5, duplicate_vertices=False, compute_inertia=False)
+        mesh.vertices = mesh.vertices * 2.0
+        self.assertFalse(mesh.has_inertia)
+        self.assertEqual(mesh.mass, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)

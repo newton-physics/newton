@@ -234,8 +234,6 @@ class Mesh:
                 default so ordinary mesh contacts incur no surface-velocity query
                 cost.
         """
-        from .inertia import compute_inertia_mesh  # noqa: PLC0415
-
         self._vertices = np.array(vertices, dtype=np.float32).reshape(-1, 3)
         self._indices = self._normalize_indices(indices)
         self._validate_indices(self._vertices, self._indices)
@@ -273,13 +271,19 @@ class Mesh:
         self.sdf = sdf
 
         if compute_inertia:
-            self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
-                1.0, self._vertices, self._indices, is_solid=is_solid
-            )
+            self._compute_mass_properties()
         else:
             self.inertia = wp.mat33(np.eye(3))
             self.mass = 1.0
             self.com = wp.vec3()
+
+    def _compute_mass_properties(self) -> None:
+        """Compute :attr:`mass`, :attr:`com` and :attr:`inertia` at unit density from the current geometry."""
+        from .inertia import compute_inertia_mesh  # noqa: PLC0415
+
+        self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
+            1.0, self._vertices, self._indices, is_solid=self.is_solid
+        )
 
     @staticmethod
     def _normalize_indices(indices: Sequence[int] | np.ndarray) -> np.ndarray:
@@ -1228,6 +1232,8 @@ class Mesh:
         self._validate_indices(vertices, self._indices)
         self._vertices = vertices
         self.invalidate_cache()
+        if self.has_inertia:
+            self._compute_mass_properties()
 
     @property
     def indices(self):
@@ -1239,6 +1245,8 @@ class Mesh:
         self._validate_indices(self._vertices, indices)
         self._indices = indices
         self.invalidate_cache()
+        if self.has_inertia:
+            self._compute_mass_properties()
 
     def _canonical_vertex_ids(self) -> np.ndarray:
         """Per-vertex canonical IDs that fold geometrically coincident vertices
