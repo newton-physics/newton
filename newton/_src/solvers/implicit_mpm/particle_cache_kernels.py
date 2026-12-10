@@ -624,7 +624,7 @@ def generate_fresh_tiles(
     # all worlds share one settled template
     entry = j
     p = template[entry]
-    # Alternating mirror tiles retain matching wall states (Felix's mirror_tensor construction).
+    # Alternating tiles are mirrored, so that neighbors meet with matching states at their shared walls.
     dx = wp.where(tile[0] % 2 == 0, 1.0, -1.0)
     dy = wp.where(tile[1] % 2 == 0, 1.0, -1.0)
     mirror = wp.diag(wp.vec3(dx, dy, 1.0))

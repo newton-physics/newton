@@ -8,8 +8,6 @@ open-addressing hash table per world. Simulation slots and records are handed ou
 bump pointer, so resetting a world is constant time. All launches have fixed sizes and no host reads, so the update
 can be recorded in a CUDA graph with the rest of the physics step. Capacity problems set bits in a per-world error
 array that :meth:`ParticleStateCache.check_errors` reports on request.
-
-The settled tile template is adapted from Felix Meyer's paged-MPM ``settle_template``.
 """
 
 from __future__ import annotations
@@ -99,7 +97,11 @@ MATERIAL_KEYS = (
 
 @wp.kernel(enable_backward=False)
 def guard_container(q: wp.array[wp.vec3], qd: wp.array[wp.vec3], size: float):
-    """Felix's floor guard for particles outside the collider's finite search distance."""
+    """Keep settling particles inside their box of side ``size`` [m] and above its floor.
+
+    A particle past a wall or the floor is put back on it and loses the velocity that points out of the box.
+    The colliders push a particle back only within a finite distance, so one that gets past them would keep going.
+    """
     i = wp.tid()
     p, v = q[i], qd[i]
     for axis in range(2):
