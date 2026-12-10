@@ -449,7 +449,7 @@ class Example:
             self.graph = None
 
     def simulate(self):
-        contacts = None if self.solver_type == "kamino" else self.contacts
+        contacts = None if self.collision_pipeline is None else self.contacts
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)

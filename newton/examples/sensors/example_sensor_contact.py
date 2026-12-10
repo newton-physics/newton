@@ -85,6 +85,7 @@ class Example:
                 config=solver_config,
                 collision_pipeline=newton.CollisionPipeline(self.model, soft_contact_max=0),
             )
+            self.collision_pipeline = None
             self.contacts = self.solver.contacts
         else:
             self.solver = newton.solvers.SolverMuJoCo(
@@ -95,10 +96,10 @@ class Example:
                 impratio=1,
             )
             # used for storing contact info required by contact sensor
-            collision_pipeline = newton.CollisionPipeline(
+            self.collision_pipeline = newton.CollisionPipeline(
                 self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
             )
-            self.contacts = collision_pipeline.contacts()
+            self.contacts = self.collision_pipeline.contacts()
         self.solver_observables = self.solver.observables(
             contacts=self.contacts, kinds=self.plate_contact_sensor.solver_observable_kinds
         )
@@ -162,7 +163,7 @@ class Example:
         self.viewer.apply_forces(self.state_0)
         wp.copy(self.contact_state.body_q, self.state_0.body_q)
         wp.copy(self.contact_state.body_qd, self.state_0.body_qd)
-        contacts = None if self.solver_type == "kamino" else self.contacts
+        contacts = None if self.collision_pipeline is None else self.contacts
         self.solver.step(
             self.state_0, self.state_1, self.control, contacts, self.sim_dt, observables=self.solver_observables
         )

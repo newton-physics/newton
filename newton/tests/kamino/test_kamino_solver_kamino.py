@@ -583,7 +583,7 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         return builder.finalize(device=self.default_device, skip_validation_joints=True)
 
     def test_construction_skips_pair_tables(self):
-        """Allocate contacts without enumerating shape contact pairs."""
+        """Construct and step on Newton contacts without enumerating shape contact pairs."""
         model = self._make_three_world_model()
         self.assertIsNone(model._shape_contact_pairs)
         with mock.patch.object(
@@ -594,7 +594,7 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
             contacts = collision_pipeline.contacts()
             state = model.state()
             collision_pipeline.collide(state, contacts)
-            solver.update_contacts(contacts, state)
+            solver.step(state, model.state(), None, contacts, 0.001)
         self.assertIsNone(model._shape_contact_pairs)
 
     def test_capacity_allocation_for_pipeline_allocated_after_kamino(self):

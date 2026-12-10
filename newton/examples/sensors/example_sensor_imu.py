@@ -132,13 +132,14 @@ class Example:
                 config=solver_config,
                 collision_pipeline=newton.CollisionPipeline(self.model, soft_contact_max=0),
             )
+            self.collision_pipeline = None
             self.contacts = self.solver.contacts
         else:
             self.solver = newton.solvers.SolverMuJoCo(self.model, njmax=100)
-            collision_pipeline = newton.CollisionPipeline(
+            self.collision_pipeline = newton.CollisionPipeline(
                 self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
             )
-            self.contacts = collision_pipeline.contacts()
+            self.contacts = self.collision_pipeline.contacts()
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -176,7 +177,7 @@ class Example:
                 self.state_0,
                 self.state_1,
                 self.control,
-                None if self.solver_type == "kamino" else self.contacts,
+                None if self.collision_pipeline is None else self.contacts,
                 self.sim_dt,
                 # Sample IMU every substep; export viewer contact forces only on the last.
                 observables=self.solver_observables if substep == self.sim_substeps - 1 else self.imu_observables,

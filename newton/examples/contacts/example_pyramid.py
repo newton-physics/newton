@@ -208,7 +208,7 @@ class Example:
             self.graph = None
 
     def simulate(self):
-        contacts = None if self.solver_type == "kamino" else self.contacts
+        contacts = None if self.collision_pipeline is None else self.contacts
         for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
             if self.collision_pipeline is not None:

@@ -178,7 +178,7 @@ class Example:
                 self.state_0,
                 self.state_1,
                 self.control,
-                None if self.solver_type == "kamino" else self.contacts,
+                None if self.collision_pipeline is None else self.contacts,
                 self.sim_dt,
                 observables=self.solver_observables if last_substep else None,
             )
