@@ -9892,6 +9892,44 @@ def Xform "Articulation" (
                                 np.testing.assert_allclose(world_point, expected_world, atol=1e-5)
 
     @requires("pxr.Usd")
+    def test_mjc_equality_connect_static_xform_without_body_is_logged(self):
+        """Skip CONNECT constraints with no rigid endpoint even when warnings are errors."""
+        from pxr import UsdPhysics
+
+        anchor = "/World/Support/Anchor"
+        for targets in (
+            (None, anchor),
+            (anchor, None),
+            ("/World", anchor),
+            (anchor, "/World"),
+            ("/World/Support", anchor),
+            (anchor, "/World/Support"),
+        ):
+            for native_only in (False, True):
+                with self.subTest(targets=targets, native_only=native_only):
+                    stage = self._static_xform_connect_stage()
+                    joint = UsdPhysics.Joint(stage.GetPrimAtPath("/World/Connect"))
+                    joint.GetBody0Rel().SetTargets([targets[0]] if targets[0] else [])
+                    joint.GetBody1Rel().SetTargets([targets[1]] if targets[1] else [])
+                    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                    with self.assertLogs("newton._src.utils.import_usd", level="WARNING") as caught:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("error", newton.NewtonWarning)
+                            result = builder.add_usd(
+                                stage,
+                                convert_mjc_equality_constraints=not native_only,
+                                load_visual_shapes=False,
+                                load_sites=False,
+                            )
+                    self.assertEqual(
+                        [record.getMessage() for record in caught.records],
+                        ["MuJoCo equality '/World/Connect' has no dynamic body; skipping."],
+                    )
+                    self.assertNotIn("/World/Connect", result["path_joint_map"])
+                    model = builder.finalize(device="cpu")
+                    self.assertEqual(model.mujoco.equality_constraint_count, 0)
+
+    @requires("pxr.Usd")
     def test_mjc_equality_connect_static_xform_disabled_joint(self):
         """Apply the existing enabled-joint filter to a static-Xform CONNECT."""
         for static_first in (False, True):
@@ -13596,6 +13634,107 @@ class TestOverrideRootXform(unittest.TestCase):
         np.testing.assert_allclose(body_q[base_idx, 3:], [*quat], atol=1e-4)
         # Link is at (0,0,1) relative to root; Z-rotation doesn't affect Z offset
         np.testing.assert_allclose(body_q[link_idx, :3], [5.0, 0.0, 1.0], atol=1e-4)
+
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_override_static_connect_coincident_anchors(self):
+        """Preserve coincident CONNECT anchors through an articulation root override in either endpoint order."""
+        import mujoco
+        from pxr import Gf, Sdf, UsdGeom, UsdPhysics
+
+        for override in (False, True):
+            for target in ("body", "descendant"):
+                for static_first in (False, True):
+                    for native_only in (False, True):
+                        with self.subTest(
+                            override=override, target=target, static_first=static_first, native_only=native_only
+                        ):
+                            stage = self._make_stage_with_root_offset()
+                            env = UsdGeom.Xformable(stage.GetPrimAtPath("/World/env"))
+                            env.ClearXformOpOrder()
+                            env.AddRotateZOp().Set(90.0)
+                            body_path = "/World/env/Robot/Base"
+                            body = UsdGeom.Xformable(stage.GetPrimAtPath(body_path))
+                            body.AddTranslateOp().Set(Gf.Vec3d(1.0, 0.0, 0.0))
+                            for name in ("Base", "Link"):
+                                mass = UsdPhysics.MassAPI(stage.GetPrimAtPath(f"/World/env/Robot/{name}"))
+                                mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+                            revolute = UsdPhysics.Joint(stage.GetPrimAtPath("/World/env/Robot/Joint"))
+                            revolute.CreateLocalPos0Attr().Set(Gf.Vec3f(-1.0, 0.0, 1.0))
+
+                            body_target = body_path
+                            body_pos = (-1.0, 0.0, 1.0)
+                            if target == "descendant":
+                                frame = UsdGeom.Xform.Define(stage, f"{body_path}/Frame")
+                                frame.AddTranslateOp().Set(Gf.Vec3d(-0.8, -0.3, 0.9))
+                                frame.AddRotateZOp().Set(90.0)
+                                frame.AddScaleOp().Set(Gf.Vec3f(2.0, 1.0, 0.5))
+                                body_target = str(frame.GetPath())
+                                body_pos = (0.15, 0.2, 0.2)
+                            support = UsdGeom.Xform.Define(stage, "/World/Support")
+                            support.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 1.0))
+                            connect = UsdPhysics.SphericalJoint.Define(stage, "/World/Connect")
+                            targets = (
+                                ("/World/Support", body_target) if static_first else (body_target, "/World/Support")
+                            )
+                            positions = ((0.0, 0.0, 0.0), body_pos) if static_first else (body_pos, (0.0, 0.0, 0.0))
+                            connect.CreateBody0Rel().SetTargets([targets[0]])
+                            connect.CreateBody1Rel().SetTargets([targets[1]])
+                            connect.CreateLocalPos0Attr().Set(Gf.Vec3f(*positions[0]))
+                            connect.CreateLocalPos1Attr().Set(Gf.Vec3f(*positions[1]))
+                            connect.CreateExcludeFromArticulationAttr(True)
+                            connect.GetPrim().SetMetadata(
+                                "apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityConnectAPI"])
+                            )
+                            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                            SolverMuJoCo.register_custom_attributes(builder)
+                            expected_warning = (
+                                nullcontext()
+                                if native_only
+                                else self.assertWarnsRegex(newton.NewtonWarning, "A FREE joint parallel")
+                            )
+                            with expected_warning:
+                                result = builder.add_usd(
+                                    stage,
+                                    xform=wp.transform((5.0, 0.0, 0.0), wp.quat_identity()),
+                                    override_root_xform=override,
+                                    convert_mjc_equality_constraints=not native_only,
+                                    load_visual_shapes=False,
+                                    load_sites=False,
+                                )
+                            model = builder.finalize(device="cpu")
+                            body_id = result["path_body_map"][body_path]
+                            expected_body = (6.0, 0.0, 0.0) if override else (5.0, 1.0, 0.0)
+                            np.testing.assert_allclose(builder.body_q[body_id].p, expected_body, atol=1e-6)
+                            self.assertEqual(model.mujoco.equality_constraint_count, 1)
+                            eq = model.mujoco.equality_constraint_label.index("/World/Connect")
+                            expected_world = np.array([5.0, 0.0, 1.0])
+                            expected_anchor = expected_world if static_first else [-1.0, 0.0, 1.0]
+                            np.testing.assert_allclose(
+                                model.mujoco.equality_constraint_anchor.numpy()[eq], expected_anchor, atol=1e-6
+                            )
+                            if native_only:
+                                self.assertNotIn("/World/Connect", result["path_joint_map"])
+                            else:
+                                joint = result["path_joint_map"]["/World/Connect"]
+                                parent_anchor = model.joint_X_p.numpy()[joint, :3]
+                                child_anchor = model.joint_X_c.numpy()[joint, :3]
+                                np.testing.assert_allclose(parent_anchor, expected_world, atol=1e-6)
+                                np.testing.assert_allclose(
+                                    wp.transform_point(builder.body_q[body_id], wp.vec3(*child_anchor)),
+                                    expected_world,
+                                    atol=1e-6,
+                                )
+                            solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+                            native = solver.mj_model
+                            native_eq = int(np.flatnonzero(solver.mjc_eq_to_newton_eq.numpy()[0] == eq)[0])
+                            data = mujoco.MjData(native)
+                            mujoco.mj_forward(native, data)
+                            for obj, local in (
+                                (native.eq_obj1id[native_eq], native.eq_data[native_eq, :3]),
+                                (native.eq_obj2id[native_eq], native.eq_data[native_eq, 3:6]),
+                            ):
+                                world_point = data.xpos[obj] + data.xmat[obj].reshape(3, 3) @ local
+                                np.testing.assert_allclose(world_point, expected_world, atol=1e-5)
 
     @requires("pxr.Usd")
     def test_override_cloning(self):
