@@ -835,6 +835,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
             if (friction_mode & FRICTION_TORSIONAL_BIT) == 0:
                 friction[2] = MJ_MINMU
 
+        # contact_params floors coefficients at MJ_MINMU, so a coefficient at the floor is zero.
+        # Test it before a per-contact scale lifts the floor value above MJ_MINMU.
+        sliding_zero = friction[0] <= MJ_MINMU
         if rigid_contact_stiffness:
             friction_scale = rigid_contact_friction[tid]
             if friction_scale > 0.0:
@@ -845,14 +848,15 @@ def convert_newton_contacts_to_mjwarp_kernel(
                     friction[3],
                     friction[4],
                 )
+                sliding_zero = sliding_zero or friction[0] <= MJ_MINMU
                 if not is_elliptic and condim > 1:
                     friction[0] = wp.max(MJ_MINMU, friction[0])
                     friction[1] = wp.max(MJ_MINMU, friction[1])
 
         # Resolve frictionless rows before selecting the normal-gain factor.
-        # Zero friction coefficients are clamped to MJ_MINMU, which keeps friction rows that
-        # carry no friction; a pyramid built from them would also scale the normal gain by mu^2.
-        if condim > 1 and friction[0] <= MJ_MINMU:
+        # Zero-friction rows carry no friction; a pyramid built from them would also scale the
+        # normal gain by mu^2 and leave the contact sinking at a near-constant speed.
+        if condim > 1 and sliding_zero:
             if (condim < 4 or friction[2] <= MJ_MINMU) and (
                 condim < 6 or (friction[3] <= MJ_MINMU and friction[4] <= MJ_MINMU)
             ):

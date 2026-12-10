@@ -1,1 +1,1 @@
-Fix `SolverMuJoCo` force-space Newton contacts with zero friction ignoring `ke` under the pyramidal cone; such contacts are now frictionless (`condim = 1`).
+Fix `SolverMuJoCo` Newton contacts with zero friction sinking at a constant speed instead of settling under the pyramidal cone in force space; contacts whose friction coefficients are all zero now get `condim = 1`, also when a per-contact friction scale exceeds 1.

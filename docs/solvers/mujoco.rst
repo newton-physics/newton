@@ -494,8 +494,10 @@ force-space contract. For pyramidal contacts with ``condim > 1``, the factor
 also includes ``mu**2 * (1 + mu**2) / (impratio * (condim - 1))`` to account
 for the summed pyramid-edge normal response. Here ``mu`` is the final sliding
 friction after contact overrides. Elliptic and frictionless contacts retain
-the inverse-weight factor alone; a contact whose friction coefficients are all
-zero is frictionless (``condim = 1``) on this path. The same mapping applies to positive
+the inverse-weight factor alone. Because the pyramid factor scales the normal
+gain by ``mu**2``, pyramidal contacts with small nonzero ``mu`` settle much more
+slowly than ``ke`` suggests; use ``cone="elliptic"`` when low friction and an
+accurate normal response are both needed. The same mapping applies to positive
 per-contact stiffness and damping overrides, except for the hydroelastic patch
 response below; zero per-contact damping otherwise retains the critical-damping
 fallback.
@@ -1660,6 +1662,11 @@ that shape's mode does not enable torsional friction. To avoid this, set
 ``mujoco:geom_priority`` so that its own parameters apply, or use
 ``use_mujoco_contacts=False``, where a contact has torsional friction only if
 one of its shapes enables it.
+
+With ``use_mujoco_contacts=False``, a contact whose sliding friction is zero,
+and whose enabled torsional and rolling friction are zero too, gets ``condim``
+1 for either cone and every ``solref_mode``. A coefficient at MuJoCo's minimum
+of 1e-5 counts as zero, before any per-contact friction scale applies.
 
 
 Unsupported MuJoCo features

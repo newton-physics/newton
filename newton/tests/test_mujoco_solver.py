@@ -15796,6 +15796,10 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             {"friction_scale": 2.0},
             {"cone": "elliptic", "kf": 0.0},
             {"per_contact": False, "damping": 5000.0},
+            # Zero friction is frictionless, also when a per-contact scale exceeds 1.
+            {"mu": 0.0},
+            {"mu": 0.0, "friction_scale": 2.0},
+            {"mu": 0.0, "per_contact": False, "damping": 5000.0},
         )
         expected_depth = 5.0 * 9.81 / 1.0e4
         for parameters in cases:
@@ -15803,7 +15807,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 depth, velocity, dimension, _ = self._simulate_sphere_contact(**parameters)
                 self.assertAlmostEqual(depth / expected_depth, 1.0, delta=0.01)
                 self.assertLess(abs(velocity), 1.0e-5)
-                expected_dim = 1 if parameters.get("kf") == 0.0 else parameters.get("condim", 3)
+                frictionless = parameters.get("kf") == 0.0 or parameters.get("mu") == 0.0
+                expected_dim = 1 if frictionless else parameters.get("condim", 3)
                 self.assertEqual(dimension, expected_dim)
 
     def test_normal_motion_retains_force_space_damping(self):
