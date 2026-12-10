@@ -1,1 +1,1 @@
-Add `surface_shapes` to `SolverImplicitMPM.set_particle_streaming()` to place a streaming pool on collision shapes, with one surface per world when the shapes belong to worlds, and a `properties` cache setting that selects which particle properties saved tiles keep.
+Add `surface_shapes` to `SolverImplicitMPM.set_particle_streaming()` to place a streaming pool on collision shapes, with one surface per world when the shapes belong to worlds, and a `cache_property` setting of `particle_cache` that selects which particle properties saved tiles keep.
