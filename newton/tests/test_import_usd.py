@@ -10120,8 +10120,12 @@ def Xform "Articulation" (
                                 )
                             model = builder.finalize(device="cpu")
                             skipped = only_enabled and owner == inner_path
-                            unresolved = [w for w in caught if "references unresolved body target" in str(w.message)]
-                            self.assertEqual(len(unresolved), int(skipped))
+                            messages = [str(w.message) for w in caught]
+                            self.assertEqual(len(messages), int(skipped or not native_only), messages)
+                            if skipped:
+                                self.assertRegex(messages[0], r"/World/Connect.*references unresolved body target")
+                            elif not native_only:
+                                self.assertIn("A FREE joint parallel", messages[0])
                             self.assertEqual(model.mujoco.equality_constraint_count, 0 if skipped else 1)
                             if skipped:
                                 self.assertNotIn("/World/Connect", result["path_joint_map"])
@@ -10191,8 +10195,12 @@ def Xform "Articulation" (
                             )
                         model = builder.finalize(device="cpu")
                         skipped = only_enabled and owner == inner_path
-                        unresolved = [w for w in caught if "references unresolved body target" in str(w.message)]
-                        self.assertEqual(len(unresolved), int(skipped))
+                        messages = [str(w.message) for w in caught]
+                        self.assertEqual(len(messages), int(skipped or not native_only), messages)
+                        if skipped:
+                            self.assertRegex(messages[0], r"/World/Weld.*references unresolved body target")
+                        elif not native_only:
+                            self.assertIn("A FREE joint parallel", messages[0])
                         self.assertEqual(model.mujoco.equality_constraint_count, 0 if skipped else 1)
                         if skipped:
                             self.assertNotIn("/World/Weld", result["path_joint_map"])
