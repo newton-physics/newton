@@ -77,17 +77,19 @@ MATERIAL_KEYS = (
 )
 
 
-def allocate_particle_state(count: int, device: wp.Device, properties=None) -> ParticleState:
+def allocate_particle_state(count: int, device: wp.Device, cache_property=None) -> ParticleState:
     """Allocate the particle fields needed to resume the material solve.
 
     Args:
         count: Number of particles.
         device: Device of the arrays.
-        properties: Names from :data:`CACHE_PROPERTIES` to allocate; the others stay empty. None allocates all.
+        cache_property: Names from :data:`CACHE_PROPERTIES` to allocate; the others stay empty. None allocates all.
             Position, mass, radius and flags are always allocated.
     """
     skipped = (
-        set() if properties is None else {CACHE_PROPERTIES[name] for name in set(CACHE_PROPERTIES) - set(properties)}
+        set()
+        if cache_property is None
+        else {CACHE_PROPERTIES[name] for name in set(CACHE_PROPERTIES) - set(cache_property)}
     )
     data = ParticleState()
     for name, dtype in PARTICLE_FIELDS.items():
@@ -119,7 +121,7 @@ def clamp_particle_state(q: wp.array[wp.vec3], qd: wp.array[wp.vec3], size: floa
 
 
 def get_particle_settled_state(
-    positions, size, depth, material, mass, radius, plastic, voxel_size, settle_time, settle_speed, settle_dt, device
+    positions, size, depth, material, mass, radius, plastic, voxel_size, settle_time_s, settle_speed, settle_dt, device
 ):
     """Relax a block of particles under gravity between frictionless mirror walls for a fixed duration.
 
@@ -132,7 +134,7 @@ def get_particle_settled_state(
         radius: Particle radius [m].
         plastic: Initial plastic volume ratio of the particles.
         voxel_size: Grid cell size of the settling solver [m].
-        settle_time: Duration of the run [s].
+        settle_time_s: Duration of the run [s].
         settle_speed: Fastest particle allowed at the end of the run [m/s].
         settle_dt: Time step of the run [s].
         device: Device of the settling simulation.
@@ -177,7 +179,7 @@ def get_particle_settled_state(
     config.tolerance = 1.0e-6
     config.critical_fraction = 0.0
     solver = SolverImplicitMPM(model, config=config)
-    for _ in range(max(1, math.ceil(settle_time / settle_dt))):
+    for _ in range(max(1, math.ceil(settle_time_s / settle_dt))):
         solver.step(state, state, control=None, contacts=None, dt=settle_dt)
         wp.launch(clamp_particle_state, dim=n, inputs=[state.particle_q, state.particle_qd, size], device=device)
     # The run stays on the device; a diverged step leaves nonfinite velocities that are still there at the end.
@@ -186,7 +188,7 @@ def get_particle_settled_state(
         raise RuntimeError("MPM material template diverged during settling")
     if speed > settle_speed:
         raise RuntimeError(
-            f"MPM template did not settle in {settle_time} s (max speed {speed:.6g} m/s, limit {settle_speed} m/s)"
+            f"MPM template did not settle in {settle_time_s} s (max speed {speed:.6g} m/s, limit {settle_speed} m/s)"
         )
     q = state.particle_q.numpy()
     if float(np.ptp(q[:, 2])) < 0.25 * depth:
@@ -217,7 +219,7 @@ class SettledParticleStateTemplate:
         voxel_size: Grid cell size of the settling solver [m].
         mass: Particle mass [kg].
         plastic: Initial plastic volume ratio of the particles.
-        settle_time: Duration of the settling run [s].
+        settle_time_s: Duration of the settling run [s].
         settle_speed: Fastest particle allowed at the end of the run [m/s].
         settle_dt: Time step of the run [s].
     """
@@ -233,7 +235,7 @@ class SettledParticleStateTemplate:
         voxel_size,
         mass,
         plastic,
-        settle_time,
+        settle_time_s,
         settle_speed,
         settle_dt,
     ):
@@ -258,7 +260,7 @@ class SettledParticleStateTemplate:
                 radius,
                 plastic,
                 voxel_size,
-                settle_time,
+                settle_time_s,
                 settle_speed,
                 settle_dt,
                 device,
@@ -289,16 +291,25 @@ class ParticleStateCache:
     Args:
         pool: The :class:`~newton.solvers.CachedParticleStreaming` pool that owns the cache.
         depth: Depth of the particle layer [m].
-        max_cached_particles: Maximum saved particle records per world.
-        max_visited_tiles: Maximum distinct tiles remembered per world, including empty tiles.
-        settle_time: Duration of the one-time template settling run [s].
+        max_cached_particles_per_world: Maximum saved particle records per world.
+        max_visited_tiles_per_world: Maximum distinct tiles remembered per world, including empty tiles.
+        settle_time_s: Duration of the one-time template settling run [s].
         settle_speed: Fastest particle allowed at the end of the settling run [m/s].
         settle_dt: Time step of the settling run [s].
-        properties: Names from :data:`CACHE_PROPERTIES` that a saved record keeps; None keeps all.
+        cache_property: Names from :data:`CACHE_PROPERTIES` that a saved record keeps; None keeps all.
     """
 
     def __init__(
-        self, pool, *, depth, max_cached_particles, max_visited_tiles, settle_time, settle_speed, settle_dt, properties
+        self,
+        pool,
+        *,
+        depth,
+        max_cached_particles_per_world,
+        max_visited_tiles_per_world,
+        settle_time_s,
+        settle_speed,
+        settle_dt,
+        cache_property,
     ) -> None:
         self.pool = pool
         self.tile_size = pool.tile_size
@@ -323,8 +334,8 @@ class ParticleStateCache:
         slot_table = np.full((self.world_count, self.slot_capacity), -1, dtype=np.int64)
         slot_table[self.worlds[order], np.arange(len(order)) - starts[self.worlds[order]]] = order
         self.slot_table = wp.array(slot_table.ravel(), dtype=int, device=self.device)
-        self.record_capacity = int(max_cached_particles)
-        self.max_visited = int(max_visited_tiles)
+        self.record_capacity = int(max_cached_particles_per_world)
+        self.max_visited = int(max_visited_tiles_per_world)
         self.table_capacity = 1 << max(4, (2 * self.max_visited - 1).bit_length())
 
         self.tile_shape = np.rint(np.asarray(pool.pool_size) / self.tile_size).astype(int)
@@ -340,12 +351,12 @@ class ParticleStateCache:
         self.tile_upper = wp.array(tile_upper, dtype=wp.vec2i, device=self.device)
 
         count = pool.model.particle_count
-        regions = pool.bodies.shape[1]
-        self.body_counts = wp.array(pool.body_counts, dtype=int, device=self.device)
+        regions = pool.tracked_bodies.shape[1]
+        self.tracked_body_counts = wp.array(pool.tracked_body_counts, dtype=int, device=self.device)
         # particle state
         # Only worlds that hold particles save records, so the record store ends at the last such world.
         record_count = self.record_capacity * (int(self.worlds.max()) + 1 if len(self.worlds) else 0)
-        self.saved = allocate_particle_state(record_count, self.device, properties)
+        self.saved = allocate_particle_state(record_count, self.device, cache_property)
         self.frozen = allocate_particle_state(count, self.device)
         self.layers = wp.zeros(count, dtype=int, device=self.device)
         self.next_layers = wp.empty_like(self.layers)
@@ -366,8 +377,8 @@ class ParticleStateCache:
         self.slot_free_count = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.slot_free = wp.zeros(self.slot_capacity * self.world_count, dtype=int, device=self.device)
         # per-update bookkeeping
-        self.tile_begins = wp.empty(pool.bodies.shape, dtype=wp.vec2i, device=self.device)
-        self.prev_begins = wp.full(pool.bodies.shape, 1_000_000_000, dtype=wp.vec2i, device=self.device)
+        self.tile_begins = wp.empty(pool.tracked_bodies.shape, dtype=wp.vec2i, device=self.device)
+        self.prev_begins = wp.full(pool.tracked_bodies.shape, 1_000_000_000, dtype=wp.vec2i, device=self.device)
         self.flags = wp.zeros(8, dtype=int, device=self.device)
         self.changed = wp.zeros(1, dtype=int, device=self.device)
         self.revision = wp.zeros(1, dtype=int, device=self.device)
@@ -387,7 +398,7 @@ class ParticleStateCache:
             voxel_size=float(pool.solver.voxel_size),
             mass=float(pool.particle_dynamic_mass.numpy()[0]),
             plastic=float(pool.initial_particle_plastic_volume_ratio.numpy()[0]),
-            settle_time=settle_time,
+            settle_time_s=settle_time_s,
             settle_speed=settle_speed,
             settle_dt=settle_dt,
         )
@@ -409,8 +420,8 @@ class ParticleStateCache:
         tile = self.tile_size
         tile64 = wp.float64(tile)
         shape = wp.vec2i(*(int(v) for v in self.tile_shape))
-        size = wp.vec2(*pool.window_size)
-        regions = pool.bodies.shape[1]
+        size = wp.vec2(*pool.patch_size)
+        regions = pool.tracked_bodies.shape[1]
         count = pool.model.particle_count
         self.live.q, self.live.qd = state.particle_q, state.particle_qd
         material = material_state.mpm
@@ -421,9 +432,9 @@ class ParticleStateCache:
         self.live.transform = material.particle_transform
         wp.launch(
             compute_tile_begins,
-            dim=pool.bodies.shape,
+            dim=pool.tracked_bodies.shape,
             inputs=[
-                self.body_counts,
+                self.tracked_body_counts,
                 tile64,
                 shape,
                 self.tile_lower,
@@ -532,7 +543,7 @@ class ParticleStateCache:
             restore_entering_tiles,
             dim=self.fresh_capacity,
             inputs=[
-                self.body_counts,
+                self.tracked_body_counts,
                 self.tile_begins,
                 self.prev_begins,
                 shape,
@@ -620,9 +631,11 @@ class ParticleStateCache:
         world = int(np.flatnonzero(errors)[0])
         bits = int(errors[world])
         if bits & ERROR_RECORDS:
-            raise RuntimeError(f"World {world}: particle cache capacity exceeded. Increase max_cached_particles.")
+            raise RuntimeError(
+                f"World {world}: particle cache capacity exceeded. Increase max_cached_particles_per_world."
+            )
         if bits & ERROR_TILES:
-            raise RuntimeError(f"World {world}: visited tile capacity exceeded. Increase max_visited_tiles.")
+            raise RuntimeError(f"World {world}: visited tile capacity exceeded. Increase max_visited_tiles_per_world.")
         raise RuntimeError(
             f"World {world}: the visited tiles need more simulation slots than are free. Give the model more"
             " spare particles."
@@ -643,7 +656,7 @@ class ParticleStateCache:
 
     def loaded_tiles(self, world: int) -> np.ndarray:
         """Return the tiles under the pools of a world, shape ``(count, 2)``. Reads from the device."""
-        begins = self.tile_begins[world].numpy()[: self.pool.body_counts[world]]
+        begins = self.tile_begins[world].numpy()[: self.pool.tracked_body_counts[world]]
         cells = np.stack(np.meshgrid(*(np.arange(n) for n in self.tile_shape), indexing="ij"), axis=-1)
         return (begins[:, None, :] + cells.reshape(1, -1, 2)).reshape(-1, 2)
 

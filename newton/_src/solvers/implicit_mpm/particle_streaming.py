@@ -559,9 +559,9 @@ class CachedParticleStreaming:
     """Pool of particles that follows anchor bodies and remembers the sand it leaves behind.
 
     The ground is divided into square tiles of ``tile_size``. Each anchor loads the tiles of its pool
-    footprint: the dynamic window plus a kinematic ring of width ``margin``. When a pool moves, the
+    footprint: the dynamic window plus a kinematic ring of width ``patch_margin``. When a pool moves, the
     tiles it leaves are saved to a per-world record store and their simulation slots are freed.
-    A record keeps the particle's position and the properties named in ``properties``; the others
+    A record keeps the particle's position and the properties named in ``cache_property``; the others
     return in the default material state. Tiles
     it enters are restored from that store, or generated from a tile template settled once at
     construction if they were never visited. Spare simulation slots hold no sand until a tile needs them.
@@ -584,21 +584,21 @@ class CachedParticleStreaming:
         state,
         *,
         body_indices,
-        size: Sequence[float],
-        margin: float,
+        patch_size: Sequence[float],
+        patch_margin: float,
         tile_size: float,
         depth: float,
         surface_mesh: wp.Mesh | Sequence[wp.Mesh],
         world_origins,
         tile_template,
         tile_radius: float,
-        max_cached_particles: int,
-        max_visited_tiles: int,
-        settle_time: float,
+        max_cached_particles_per_world: int,
+        max_visited_tiles_per_world: int,
+        settle_time_s: float,
         settle_speed: float,
         settle_dt: float,
         world_bounds=None,
-        properties: Sequence[str] | None = None,
+        cache_property: Sequence[str] | None = None,
         model=None,
     ):
         from .particle_cache import CACHE_PROPERTIES, ParticleStateCache  # noqa: PLC0415
@@ -611,22 +611,27 @@ class CachedParticleStreaming:
             raise ValueError("Particle streaming requires the MPM solver to own all particles in original order.")
         device = model.device
         world_count = model.world_count
-        self.window_size = tuple(float(v) for v in size)
-        self.margin = float(margin)
+        self.patch_size = tuple(float(v) for v in patch_size)
+        self.patch_margin = float(patch_margin)
         self.tile_size = float(tile_size)
-        if len(self.window_size) != 2 or min(self.window_size) <= 0.0 or self.margin <= 0.0 or self.tile_size <= 0.0:
-            raise ValueError("Streaming window size, margin and tile size must be positive.")
-        if self.tile_size > self.margin:
-            raise ValueError("Streaming tile size must not exceed the margin.")
-        self.pool_size = tuple(v + 2.0 * self.margin for v in self.window_size)
+        if (
+            len(self.patch_size) != 2
+            or min(self.patch_size) <= 0.0
+            or self.patch_margin <= 0.0
+            or self.tile_size <= 0.0
+        ):
+            raise ValueError("Streaming patch size, patch margin and tile size must be positive.")
+        if self.tile_size > self.patch_margin:
+            raise ValueError("Streaming tile size must not exceed the patch margin.")
+        self.pool_size = tuple(v + 2.0 * self.patch_margin for v in self.patch_size)
 
         indices = np.asarray(body_indices, dtype=np.int32)
         if indices.ndim == 1:
             indices = indices[:, None]
         if indices.ndim != 2 or indices.shape[0] != world_count or np.any(indices[:, 0] < 0):
             raise ValueError("Particle streaming needs at least one anchor body index per world.")
-        self.body_counts = (indices >= 0).sum(axis=1).astype(np.int32)
-        self.bodies = wp.array(indices, dtype=int, device=device)
+        self.tracked_body_counts = (indices >= 0).sum(axis=1).astype(np.int32)
+        self.tracked_bodies = wp.array(indices, dtype=int, device=device)
 
         particle_world = model.particle_world.numpy()
         if (
@@ -643,7 +648,7 @@ class CachedParticleStreaming:
         )
         particle_world = np.maximum(particle_world, 0)
         # A world without particles has no pool: its anchors load no tiles.
-        self.body_counts[np.bincount(particle_world, minlength=world_count) == 0] = 0
+        self.tracked_body_counts[np.bincount(particle_world, minlength=world_count) == 0] = 0
         origins = np.asarray(world_origins, dtype=np.float32)
         if origins.shape != (world_count, 3):
             raise ValueError("World origins must provide one entry per world.")
@@ -667,12 +672,12 @@ class CachedParticleStreaming:
         self.surface_bounds = bounds
         self.ray_z = float(bounds[:, 1, 2].max() + 1.0)
         self.ray_length = float(bounds[:, 1, 2].max() - bounds[:, 0, 2].min() + 2.0)
-        if properties is not None and set(properties) - set(CACHE_PROPERTIES):
+        if cache_property is not None and set(cache_property) - set(CACHE_PROPERTIES):
             raise ValueError(
-                f"Unknown cached particle properties {sorted(set(properties) - set(CACHE_PROPERTIES))}; "
+                f"Unknown cached particle properties {sorted(set(cache_property) - set(CACHE_PROPERTIES))}; "
                 f"choose from {sorted(CACHE_PROPERTIES)}."
             )
-        self.cache_properties = None if properties is None else tuple(properties)
+        self.cache_property = None if cache_property is None else tuple(cache_property)
         self.depth = float(depth)
         # Rectangle that holds each world's pool: its surface mesh, or one rectangle per world when the worlds
         # share a mesh but have separate grounds (``world_bounds`` as ``(world_count, 4)``: x min, y min, x max,
@@ -687,21 +692,16 @@ class CachedParticleStreaming:
         self.bounds_size = wp.array(limits[:, 2:] - limits[:, :2], dtype=wp.vec2, device=device)
         self.tile_template = np.asarray(tile_template, dtype=np.float32)
         self.tile_radius = float(tile_radius)
-        self.cache = ParticleStateCache(
+        self.particle_cache = ParticleStateCache(
             self,
             depth=self.depth,
-            max_cached_particles=max_cached_particles,
-            max_visited_tiles=max_visited_tiles,
-            settle_time=float(settle_time),
+            max_cached_particles_per_world=max_cached_particles_per_world,
+            max_visited_tiles_per_world=max_visited_tiles_per_world,
+            settle_time_s=float(settle_time_s),
             settle_speed=float(settle_speed),
             settle_dt=float(settle_dt),
-            properties=self.cache_properties,
+            cache_property=self.cache_property,
         )
-
-    @property
-    def window_centers(self) -> wp.array:
-        """Snapped pool centers [m], shape ``(world_count, anchors)``."""
-        return self.patch_centers
 
     @property
     def resting_revision(self) -> int:
@@ -710,7 +710,7 @@ class CachedParticleStreaming:
         Compare it with the value of an earlier call to learn whether :meth:`resting_particles` has to be read
         again. Reads one value from the device.
         """
-        return int(self.cache.revision.numpy()[0])
+        return int(self.particle_cache.revision.numpy()[0])
 
     @property
     def untouched_sand_height(self) -> float:
@@ -719,7 +719,7 @@ class CachedParticleStreaming:
         It is the top of the settled tile template: negative for a layer below the surface, positive for a layer
         resting on it. Reads from the device.
         """
-        cache = self.cache
+        cache = self.particle_cache
         heights = cache.template.q.numpy()[:, 2]
         layers = max(1, round(self.depth / (2.0 * self.tile_radius)))
         top = max(1, round(len(heights) / layers))
@@ -737,7 +737,7 @@ class CachedParticleStreaming:
         Returns:
             Tile indices, shape ``(count, 2)``.
         """
-        tiles = np.concatenate((self.cache.loaded_tiles(world), self.cache.stored_tiles(world)))
+        tiles = np.concatenate((self.particle_cache.loaded_tiles(world), self.particle_cache.stored_tiles(world)))
         return np.unique(tiles, axis=0).astype(np.int64)
 
     def resting_particles(self, world: int) -> tuple[wp.array[wp.vec3], wp.array[float]]:
@@ -752,7 +752,7 @@ class CachedParticleStreaming:
         Returns:
             Positions [m] and radii [m] of the particles, as new arrays on the particle device.
         """
-        cache = self.cache
+        cache = self.particle_cache
         saved = cache.saved_records(world)
         ring = np.flatnonzero((cache.layers.numpy() == 2) & (cache.worlds == world)).astype(np.int32)
         device = self.model.device
@@ -773,10 +773,10 @@ class CachedParticleStreaming:
         """
         wp.launch(
             update_patch_center,
-            dim=self.bodies.shape,
+            dim=self.tracked_bodies.shape,
             inputs=[
                 state.body_q,
-                self.bodies,
+                self.tracked_bodies,
                 self.origins,
                 self.bounds_center,
                 self.bounds_size,
@@ -788,8 +788,8 @@ class CachedParticleStreaming:
         )
         material_state = state if self._material_state is None else self._material_state
         # Everything stays on the device, so this is valid inside a CUDA graph.
-        self.cache.update(state, material_state)
-        wp.capture_if(self.cache.changed, lambda: self._refresh_particle_mass(material_state))
+        self.particle_cache.update(state, material_state)
+        wp.capture_if(self.particle_cache.changed, lambda: self._refresh_particle_mass(material_state))
         self.reset_requested.zero_()
 
     def post_step(self, state: newton.State) -> None:
@@ -839,7 +839,7 @@ class CachedParticleStreaming:
         if self.surface_miss_count.numpy()[0]:
             self.surface_miss_count.zero_()
             raise ValueError("Generated particles left the streaming surface mesh.")
-        self.cache.check_errors()
+        self.particle_cache.check_errors()
 
     def _restore_mass(self) -> None:
         """Leave the slots as last paged when streaming is disabled; spare slots hold no material to restore."""
@@ -873,8 +873,8 @@ class CachedParticleStreaming:
                 _mark_arrived_material,
                 dim=self.model.particle_count,
                 inputs=[
-                    self.cache.layers,
-                    self.cache.next_layers,
+                    self.particle_cache.layers,
+                    self.particle_cache.next_layers,
                     activity.base_material_flags,
                     activity.base_density,
                 ],

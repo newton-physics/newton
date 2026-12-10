@@ -2586,7 +2586,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         world_origins: Sequence[Sequence[float]] | np.ndarray | None = None,
         spawn_heights: Sequence[float] | np.ndarray | None = None,
         model: newton.Model | None = None,
-        cache: dict[str, Any] | None = None,
+        particle_cache: dict[str, Any] | None = None,
     ) -> ParticleStreaming | CachedParticleStreaming | None:
         """Configure an existing particle pool to follow anchor bodies.
 
@@ -2613,21 +2613,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 are placed at the body's pose in the model and do not follow it.
             world_origins: Positions of the initial pool centers [m].
             spawn_heights: Surface height used to author each initial pool [m].
-                Not used with ``cache``.
+                Not used with ``particle_cache``.
             model: Parent model of a coupled solver. The pool then writes the parent's
                 particle arrays, ``body_indices`` index the parent's bodies, and
                 ``update(state)`` takes the parent state. None for standalone MPM.
-            cache: None keeps a fixed pool whose recycled particles get the default
+            particle_cache: None keeps a fixed pool whose recycled particles get the default
                 material state. Otherwise the settings of a tile cache, which saves the
                 tiles a pool leaves and restores them on return: ``depth`` of the
                 particle layer [m], ``tile_template`` (positions [m] of one tile's
                 particles, Z relative to the surface: negative for a layer below the
                 surface, positive for a layer resting on it), ``tile_radius`` [m],
-                ``max_cached_particles`` and ``max_visited_tiles`` per world,
-                ``settle_time`` [s], ``settle_speed`` [m/s] and ``settle_dt`` [s] of the
+                ``max_cached_particles_per_world`` and ``max_visited_tiles_per_world``,
+                ``settle_time_s`` [s], ``settle_speed`` [m/s] and ``settle_dt`` [s] of the
                 one-time template settling run, and optionally ``world_bounds`` [m], one
                 rectangle (x min, y min, x max, y max) per world that holds its pool, and
-                ``properties``, the particle properties a saved tile keeps besides the
+                ``cache_property``, the particle properties a saved tile keeps besides the
                 positions: any of ``"particle_qd"``, ``"particle_qd_grad"``,
                 ``"particle_elastic_strain"``, ``"particle_Jp"``, ``"particle_stress"`` and
                 ``"particle_transform"``. Properties left out return in the default
@@ -2664,7 +2664,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             raise ValueError("Particle streaming requires a non-fixed grid that can follow the moving pool.")
         if (surface_mesh is None) == (surface_shapes is None):
             raise ValueError("Provide either the streaming surface mesh or the shapes that form the surface.")
-        if world_origins is None or (cache is None and spawn_heights is None):
+        if world_origins is None or (particle_cache is None and spawn_heights is None):
             raise ValueError("Provide the streaming world origins and spawn heights.")
         self._validate_reset_inputs(state)
         self.check_sparse_grid_rebuild_status()
@@ -2678,18 +2678,18 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if surface_shapes is not None:
             surface_mesh = surface_meshes_from_shapes(self.model if model is None else model, surface_shapes)
 
-        if cache is not None:
+        if particle_cache is not None:
             self._particle_streaming = CachedParticleStreaming(
                 self,
                 state,
                 body_indices=body_indices,
-                size=size,
-                margin=margin,
+                patch_size=size,
+                patch_margin=margin,
                 tile_size=tile_size,
                 surface_mesh=surface_mesh,
                 world_origins=world_origins,
                 model=model,
-                **cache,
+                **particle_cache,
             )
             return self._particle_streaming
         self._particle_streaming = ParticleStreaming(

@@ -77,7 +77,7 @@ distance, then compare forces against a full bed of the same resolution.
 Keeping the sand a pool leaves
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Passing ``cache`` to
+Passing ``particle_cache`` to
 :meth:`~newton.solvers.SolverImplicitMPM.set_particle_streaming` returns a
 :class:`~newton.solvers.CachedParticleStreaming` pool. The ground is divided
 into tiles of ``tile_size``. Tiles that leave the pool are saved to a
@@ -88,7 +88,7 @@ particle slots beyond one pool, since saved and restored tiles differ in
 their particle counts. Several anchors per world share the slots and the
 store. Capacity overruns are reported by the pool's ``check_status()``.
 
-The ``properties`` entry of ``cache`` names the particle properties a saved tile
+The ``cache_property`` entry of ``particle_cache`` names the particle properties a saved tile
 keeps besides the positions, for example ``["particle_qd", "particle_stress"]``.
 A property that is left out takes no memory in the store, and returning sand
 gets its default material state for that property. By default all are kept.

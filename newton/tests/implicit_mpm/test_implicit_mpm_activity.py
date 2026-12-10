@@ -650,14 +650,14 @@ def test_cached_streaming_restores_left_sand(test, device):
             "depth": depth,
             "tile_template": template,
             "tile_radius": radius,
-            "max_cached_particles": 4 * tiles_per_pool * len(template),
-            "max_visited_tiles": 64,
-            "settle_time": 0.05,
+            "max_cached_particles_per_world": 4 * tiles_per_pool * len(template),
+            "max_visited_tiles_per_world": 64,
+            "settle_time_s": 0.05,
             "settle_speed": 1.0,
             "settle_dt": 0.005,
         }
         if properties is not None:
-            cache["properties"] = properties
+            cache["cache_property"] = properties
         pool = solver.set_particle_streaming(
             state,
             body_indices=[[body]],
@@ -666,7 +666,7 @@ def test_cached_streaming_restores_left_sand(test, device):
             tile_size=tile,
             surface_mesh=surface,
             world_origins=[(0.0, 0.0, 0.0)],
-            cache=cache,
+            particle_cache=cache,
         )
         return model, state, pool
 
@@ -737,19 +737,19 @@ def test_cached_streaming_restores_left_sand(test, device):
         test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
         test.assertEqual(int(window().sum()), 4 * len(template))
         test.assertFalse(np.isclose(state.mpm.particle_Jp.numpy()[loaded()], 0.7).any())
-        test.assertEqual(pool.cache.cached_particle_counts, (tiles_per_pool * len(template),))
+        test.assertEqual(pool.particle_cache.cached_particle_counts, (tiles_per_pool * len(template),))
         np.testing.assert_allclose(state.particle_q.numpy()[loaded()][:, 0].mean(), 6.0 * tile, atol=1.0e-3)
         move(0.0)
         np.testing.assert_array_equal(np.isclose(state.mpm.particle_Jp.numpy(), 0.7) & loaded(), window())
         np.testing.assert_allclose(np.sort(state.particle_q.numpy()[window()], axis=0), before, atol=1.0e-6)
-        test.assertEqual(pool.cache.cached_particle_counts, (tiles_per_pool * len(template),))
+        test.assertEqual(pool.particle_cache.cached_particle_counts, (tiles_per_pool * len(template),))
 
     with test.subTest("selected properties"):
         # only the stress is kept in the store: sand that left the pool returns with its stress and position,
         # and with the default plastic volume ratio
         model, state, pool = make_pool(["particle_stress"])
-        test.assertEqual(pool.cache.saved.plastic.shape[0], 0)
-        test.assertGreater(pool.cache.saved.stress.shape[0], 0)
+        test.assertEqual(pool.particle_cache.saved.plastic.shape[0], 0)
+        test.assertGreater(pool.particle_cache.saved.stress.shape[0], 0)
         move(0.0)
         stress = np.where(window()[:, None, None], 3.0 * np.eye(3), 0.0).astype(np.float32)
         state.mpm.particle_stress.assign(stress)
@@ -797,13 +797,13 @@ def test_streaming_places_sand_on_each_worlds_shapes(test, device):
         tile_size=tile,
         surface_shapes=beds,
         world_origins=origins,
-        cache={
+        particle_cache={
             "depth": 0.1,
             "tile_template": template,
             "tile_radius": radius,
-            "max_cached_particles": 64 * len(template),
-            "max_visited_tiles": 64,
-            "settle_time": 0.05,
+            "max_cached_particles_per_world": 64 * len(template),
+            "max_visited_tiles_per_world": 64,
+            "settle_time_s": 0.05,
             "settle_speed": 1.0,
             "settle_dt": 0.005,
         },

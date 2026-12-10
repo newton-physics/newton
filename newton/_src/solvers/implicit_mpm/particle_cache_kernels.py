@@ -52,7 +52,7 @@ def surface_height(mesh: wp.uint64, x: float, y: float, ray_z: float, ray_length
 @wp.kernel(enable_backward=False)
 def update_patch_center(
     body_q: wp.array[wp.transform],
-    body_indices: wp.array2d[int],
+    tracked_bodies: wp.array2d[int],
     world_origin: wp.array[wp.vec3],
     bounds_center: wp.array[wp.vec2],
     bounds_size: wp.array[wp.vec2],
@@ -60,12 +60,24 @@ def update_patch_center(
     tile_size: float,
     patch_center: wp.array2d[wp.vec2],
 ):
-    """Snap the patch center [m] of each anchor body to the tile grid and keep the patch inside its world's bounds."""
+    """Snap the patch center of each tracked body to the tile grid and keep the pool on its world's surface.
+
+    Args:
+        body_q: Body transforms; the patch follows the XY position of its tracked body.
+        tracked_bodies: Body index of each world's tracked bodies, shape ``(world_count, tracked bodies)``;
+            -1 marks an unused entry.
+        world_origin: Origin of each world [m], from which the tile grid is measured.
+        bounds_center: Center [m] of the rectangle on the ground in which each world's pool may lie.
+        bounds_size: Size [m] of that rectangle.
+        pool_size: Footprint of a pool [m]: the patch plus its margin on both sides.
+        tile_size: Side of a tile [m]; the patch moves by whole tiles.
+        patch_center: Output patch centers [m]; an unused entry is placed far away.
+    """
     i, j = wp.tid()
-    if body_indices[i, j] < 0:
+    if tracked_bodies[i, j] < 0:
         patch_center[i, j] = wp.vec2(1.0e20)
         return
-    p = wp.transform_get_translation(body_q[body_indices[i, j]])
+    p = wp.transform_get_translation(body_q[tracked_bodies[i, j]])
     o = world_origin[i]
     center = bounds_center[i]
     allowed_patch_center_half = (bounds_size[i] - pool_size) * 0.5
@@ -365,7 +377,7 @@ def inside_window(tile: wp.vec2i, begin: wp.vec2i, shape: wp.vec2i) -> bool:
 
 @wp.kernel(enable_backward=False)
 def compute_tile_begins(
-    body_counts: wp.array[int],
+    tracked_body_counts: wp.array[int],
     tile_size: wp.float64,
     shape: wp.vec2i,
     lower: wp.array[wp.vec2i],
@@ -382,7 +394,7 @@ def compute_tile_begins(
     half_x = wp.float64(shape[0]) * wp.float64(0.5)
     half_y = wp.float64(shape[1]) * wp.float64(0.5)
     tile_f32 = wp.float32(tile_size)
-    if r < body_counts[w]:
+    if r < tracked_body_counts[w]:
         c = centers[w, r]
         qx = wp.float64(c[0] / tile_f32) - half_x
         qy = wp.float64(c[1] / tile_f32) - half_y
@@ -495,7 +507,7 @@ def save_outgoing(
 
 @wp.kernel(enable_backward=False)
 def restore_entering_tiles(
-    body_counts: wp.array[int],
+    tracked_body_counts: wp.array[int],
     begins: wp.array2d[wp.vec2i],
     prev_begins: wp.array2d[wp.vec2i],
     shape: wp.vec2i,
@@ -536,7 +548,7 @@ def restore_entering_tiles(
     w = tid // (regions * tiles_per_window)
     r = (tid // tiles_per_window) % regions
     t = tid % tiles_per_window
-    if r >= body_counts[w]:
+    if r >= tracked_body_counts[w]:
         return
     begin = begins[w, r]
     tile = wp.vec2i(begin[0] + t // shape[1], begin[1] + t % shape[1])
