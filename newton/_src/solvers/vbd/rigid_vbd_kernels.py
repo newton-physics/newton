@@ -1867,6 +1867,7 @@ def _evaluate_rigid_contact_for_body(
     offset_a_local: wp.vec3,
     offset_b_local: wp.vec3,
     contact_normal: wp.vec3,
+    penetration_depth: float,
     normal_primal_k: float,
     f_n: float,
     lam_n: float,
@@ -1881,8 +1882,14 @@ def _evaluate_rigid_contact_for_body(
 ):
     """Evaluate normal/sliding contact force, torque, and 3x3 Hessian blocks for one body of an active contact.
 
-    The caller applies the normal law and activity rule and passes ``normal_primal_k``, ``f_n``,
-    ``lam_n`` and ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and metric.
+    The caller applies the normal law and activity rule and passes ``penetration_depth`` (the
+    constraint value ``f_n`` is built from), ``normal_primal_k``, ``f_n``, ``lam_n`` and
+    ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and metric.
+
+    Normal damping strokes only over the penetration gained in this step: a contact separated at
+    the step start is damped from the moment it touches, not over the free flight before it. The
+    normal force then vanishes continuously as the penetration does, so the iterations reach a
+    fixed point even when the damper alone could stop the approach.
     The body solve calls this for its own body; :func:`evaluate_rigid_contact_normal_sliding`
     calls it for both bodies.
 
@@ -1906,6 +1913,9 @@ def _evaluate_rigid_contact_for_body(
     # Normal approach rate from the geometric points (not the rotating anchor).
     v_rel_n = (x_s_b_now - x_s_b_prev - x_s_a_now + x_s_a_prev) / dt
     v_dot_n = wp.dot(contact_normal, v_rel_n)
+    # Penetration rate since touching: the step-start depth is penetration_depth + v_dot_n * dt,
+    # and the free flight that closed a step-start gap does not stroke the damper.
+    v_dot_n += wp.max(-(penetration_depth + v_dot_n * dt), 0.0) / dt
 
     # Tangential slip from the surface anchor (required for finite-radius friction).
     v_rel_t = (x_c_b_now - x_c_b_prev - x_c_a_now + x_c_a_prev) / dt + surface_velocity
@@ -2042,6 +2052,7 @@ def evaluate_rigid_contact_normal_sliding(
         contact_offset_a_local,
         contact_offset_b_local,
         contact_normal,
+        penetration_depth,
         normal_primal_k,
         f_n,
         lam_n,
@@ -2066,6 +2077,7 @@ def evaluate_rigid_contact_normal_sliding(
         contact_offset_a_local,
         contact_offset_b_local,
         contact_normal,
+        penetration_depth,
         normal_primal_k,
         f_n,
         lam_n,
@@ -5301,6 +5313,7 @@ def create_accumulate_body_body_contacts_per_body():
                 rigid_contact_offset0[contact_idx],
                 rigid_contact_offset1[contact_idx],
                 contact_normal,
+                C_eff,
                 normal_primal_k,
                 f_n,
                 lam_n_eff,

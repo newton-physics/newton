@@ -3467,6 +3467,55 @@ def _body_body_contact_damping_ignores_rho(test, device):
         np.testing.assert_allclose(damping_low_rho, [0.0, 0.0, 2.0], rtol=1.0e-6, atol=1.0e-6)
 
 
+def _body_body_contact_damping_stops_thin_plate(test, device):
+    """Stop a fast thin plate on a thin support with damped contacts.
+
+    The plate starts each impact step separated and moves twice its thickness per step. If the
+    damper strokes over the free flight before touching, it alone exceeds the stopping force,
+    the iterates alternate between bouncing clear and free flight, and an even iteration count
+    ends below the support.
+    """
+    half_thickness = 0.001
+    support_top = 0.1
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=100.0, mu=0.4, density=2700.0)
+    builder.add_shape_box(
+        -1,
+        xform=wp.transform(wp.vec3(0.0, 0.0, support_top - half_thickness), wp.quat_identity()),
+        hx=0.075,
+        hy=0.015,
+        hz=half_thickness,
+        cfg=cfg,
+    )
+    body = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, support_top + 0.005 + half_thickness), wp.quat_identity())
+    )
+    builder.add_shape_box(body, hx=0.015, hy=0.075, hz=half_thickness, cfg=cfg)
+    builder.color()
+    model = builder.finalize(device=device)
+
+    solver = newton.solvers.SolverVBD(model, iterations=10)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    body_qd = state_0.body_qd.numpy()
+    body_qd[body, 2] = -5.0
+    state_0.body_qd.assign(body_qd)
+
+    lowest = np.inf
+    for _ in range(25):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, 0.002)
+        state_0, state_1 = state_1, state_0
+        lowest = min(lowest, float(state_0.body_q.numpy()[body, 2]))
+
+    # Penetration stays far below the plate thickness, and the plate comes to rest on top.
+    test.assertGreater(lowest, support_top + half_thickness - 0.5e-3)
+    test.assertAlmostEqual(float(state_0.body_q.numpy()[body, 2]), support_top + half_thickness, delta=0.1e-3)
+    test.assertLess(abs(float(state_0.body_qd.numpy()[body, 2])), 0.05)
+
+
 def _spring_damping_is_axial(test, device):
     """Spring damping damps length change, not tangential rigid rotation."""
     with wp.ScopedDevice(device):
@@ -7927,6 +7976,12 @@ add_function_test(
     TestSolverVBD,
     "test_body_body_contact_damping_ignores_rho",
     _body_body_contact_damping_ignores_rho,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_body_body_contact_damping_stops_thin_plate",
+    _body_body_contact_damping_stops_thin_plate,
     devices=devices,
 )
 add_function_test(
