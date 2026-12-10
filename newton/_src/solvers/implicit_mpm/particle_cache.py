@@ -61,6 +61,22 @@ CACHE_PROPERTIES = {
 """Particle properties a record may keep, by their state attribute name, and the record field that holds them."""
 
 
+MATERIAL_KEYS = (
+    "young_modulus",
+    "poisson_ratio",
+    "friction",
+    "damping",
+    "yield_pressure",
+    "tensile_yield_ratio",
+    "yield_stress",
+    "hardening",
+    "dilatancy",
+    "viscosity",
+    "hardening_rate",
+    "softening_rate",
+)
+
+
 def allocate_particle_state(count: int, device: wp.Device, properties=None) -> ParticleState:
     """Allocate the particle fields needed to resume the material solve.
 
@@ -77,22 +93,6 @@ def allocate_particle_state(count: int, device: wp.Device, properties=None) -> P
     for name, dtype in PARTICLE_FIELDS.items():
         setattr(data, name, wp.empty(0 if name in skipped else count, dtype=dtype, device=device))
     return data
-
-
-MATERIAL_KEYS = (
-    "young_modulus",
-    "poisson_ratio",
-    "friction",
-    "damping",
-    "yield_pressure",
-    "tensile_yield_ratio",
-    "yield_stress",
-    "hardening",
-    "dilatancy",
-    "viscosity",
-    "hardening_rate",
-    "softening_rate",
-)
 
 
 @wp.kernel(enable_backward=False)
@@ -396,9 +396,6 @@ class ParticleStateCache:
         self.live.radius = pool.model.particle_radius
         self.live.flags = pool.model.particle_flags
 
-    # ------------------------------------------------------------------------------------------------------------
-    # Device update
-    # ------------------------------------------------------------------------------------------------------------
     def update(self, state: newton.State, material_state: newton.State) -> None:
         """Save departing particles and restore or generate entering tiles; ``self.changed`` tells whether any moved.
 
@@ -631,9 +628,6 @@ class ParticleStateCache:
             " spare particles."
         )
 
-    # ------------------------------------------------------------------------------------------------------------
-    # Readback (drawing and tests only)
-    # ------------------------------------------------------------------------------------------------------------
     @property
     def cached_particle_counts(self) -> tuple[int, ...]:
         """Saved particle count per world (records in use)."""

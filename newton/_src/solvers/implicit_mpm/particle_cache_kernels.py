@@ -10,6 +10,36 @@ host checks on request.
 
 import warp as wp
 
+TILE_OFFSET = wp.constant(16384)
+TILE_RANGE = wp.constant(32768)
+"""Tile coordinates are packed as ``(x + OFFSET) * RANGE + (y + OFFSET)``, which needs ``|coordinate| < OFFSET``."""
+EMPTY = wp.constant(-1)
+NO_TILE = wp.constant(1_000_000_000)
+"""Begin coordinate of an unused or reset tile window; no tile lies inside it."""
+ERROR_RECORDS = wp.constant(1)
+ERROR_TILES = wp.constant(2)
+ERROR_SLOTS = wp.constant(4)
+
+FLAG_OUTGOING = wp.constant(0)
+FLAG_LAYER_CHANGES = wp.constant(1)
+FLAG_FRESH = wp.constant(2)
+FLAG_RESTORED = wp.constant(3)
+FLAG_RESET = wp.constant(4)
+
+
+@wp.struct
+class ParticleState:
+    q: wp.array[wp.vec3]
+    qd: wp.array[wp.vec3]
+    grad: wp.array[wp.mat33]
+    elastic: wp.array[wp.mat33]
+    plastic: wp.array[float]
+    stress: wp.array[wp.mat33]
+    transform: wp.array[wp.mat33]
+    mass: wp.array[float]
+    radius: wp.array[float]
+    flags: wp.array[int]
+
 
 @wp.func
 def surface_height(mesh: wp.uint64, x: float, y: float, ray_z: float, ray_length: float):
@@ -53,20 +83,6 @@ def update_patch_center(
             center[1] + allowed_patch_center_half[1],
         ),
     )
-
-
-@wp.struct
-class ParticleState:
-    q: wp.array[wp.vec3]
-    qd: wp.array[wp.vec3]
-    grad: wp.array[wp.mat33]
-    elastic: wp.array[wp.mat33]
-    plastic: wp.array[float]
-    stress: wp.array[wp.mat33]
-    transform: wp.array[wp.mat33]
-    mass: wp.array[float]
-    radius: wp.array[float]
-    flags: wp.array[int]
 
 
 @wp.func
@@ -269,23 +285,6 @@ def refresh_cached_properties(
     transfer_flags[i] = flags[i]
     material_flags[i] = flags[i]
     material_volume[i] = wp.where((flags[i] & 1) != 0, v, 0.0)
-
-
-TILE_OFFSET = wp.constant(16384)
-TILE_RANGE = wp.constant(32768)
-"""Tile coordinates are packed as ``(x + OFFSET) * RANGE + (y + OFFSET)``, which needs ``|coordinate| < OFFSET``."""
-EMPTY = wp.constant(-1)
-NO_TILE = wp.constant(1_000_000_000)
-"""Begin coordinate of an unused or reset tile window; no tile lies inside it."""
-ERROR_RECORDS = wp.constant(1)
-ERROR_TILES = wp.constant(2)
-ERROR_SLOTS = wp.constant(4)
-
-FLAG_OUTGOING = wp.constant(0)
-FLAG_LAYER_CHANGES = wp.constant(1)
-FLAG_FRESH = wp.constant(2)
-FLAG_RESTORED = wp.constant(3)
-FLAG_RESET = wp.constant(4)
 
 
 @wp.func
