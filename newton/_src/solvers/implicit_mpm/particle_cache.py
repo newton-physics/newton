@@ -116,7 +116,7 @@ def guard_container(q: wp.array[wp.vec3], qd: wp.array[wp.vec3], size: float):
     qd[i] = v
 
 
-def settle_template(
+def get_particle_settled_state(
     positions, size, depth, material, mass, radius, plastic, voxel_size, settle_time, settle_speed, settle_dt, device
 ):
     """Relax a block of particles under gravity between frictionless mirror walls for a fixed duration.
@@ -247,7 +247,7 @@ class SettledParticleStateTemplate:
         offsets[:, :2] = cells * tile_size
         block = (positions[None, :, :] + offsets[:, None, :]).reshape(-1, 3).astype(np.float32)
         with wp.ScopedDevice(device):
-            result = settle_template(
+            result = get_particle_settled_state(
                 block,
                 3.0 * tile_size,
                 depth,
