@@ -3769,13 +3769,18 @@ _ROTOR_POSITIONS = np.array([[1.0, 1.0, 0.0], [-1.0, 1.0, 0.0], [-1.0, -1.0, 0.0
 
 
 def _quadrotor_actuator(
-    body: int, body_com: wp.array, kd: float = 0.0, actuator_indices: Sequence[int] = range(4), **kwargs: Any
+    body: int,
+    body_com: wp.array,
+    kd: float = 0.0,
+    actuator_indices: Sequence[int] = range(4),
+    site_quat: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+    **kwargs: Any,
 ) -> Actuator:
-    """Build four rotor sites on *body* at ``(±arm, ±arm, 0)``, pushing along body z with alternating drag torque."""
+    """Build four rotor sites on *body* at ``(±arm, ±arm, 0)``, pushing along site z with alternating drag torque."""
     gears = np.zeros((4, 6))
     gears[:, 2] = 1.0
     gears[:, 5] = _ROTOR_DRAG * _ROTOR_SPIN
-    poses = np.hstack([_ROTOR_POSITIONS, np.tile([0.0, 0.0, 0.0, 1.0], (4, 1))])
+    poses = np.hstack([_ROTOR_POSITIONS, np.tile(site_quat, (4, 1))])
     return Actuator(
         indices=wp.full(4, body, dtype=wp.uint32),
         control=ActuatorControlPD(kp=wp.zeros(4, dtype=float), kd=wp.full(4, kd, dtype=float)),
@@ -3790,9 +3795,11 @@ def _quadrotor_actuator(
     )
 
 
-def _quadrotor_wrench(rot: np.ndarray, com: np.ndarray, thrust: np.ndarray) -> np.ndarray:
+def _quadrotor_wrench(
+    rot: np.ndarray, com: np.ndarray, thrust: np.ndarray, site_rot: np.ndarray | None = None
+) -> np.ndarray:
     """Return the world wrench about the center of mass of four rotors with *thrust* on a body rotated by *rot*."""
-    axis = rot[:, 2]
+    axis = (rot if site_rot is None else rot @ site_rot)[:, 2]
     force = axis * thrust.sum()
     levers = (_ROTOR_POSITIONS - com) @ rot.T
     torque = np.cross(levers, np.outer(thrust, axis)).sum(axis=0) + axis * _ROTOR_DRAG * (_ROTOR_SPIN @ thrust)
@@ -3823,15 +3830,22 @@ class TestTransmissionSite(unittest.TestCase):
         """Rotate each rotor's gear with the body and refer its moment to the center of mass.
 
         Body 1 is rolled by 30°, moves, spins and has its center of mass off
-        the body origin. Each rotor reads the velocity of its site along its
-        gear, so the PD effort is ``u - kd ṡ``. Body 1 receives the sum of the
+        the body origin, and the sites are pitched by 20° in the body frame,
+        so the rotor axis is the body rotation times the site rotation. Each
+        rotor reads the velocity of its site along its gear, so the PD effort
+        is ``u - kd ṡ``. Body 1 receives the sum of the
         rotor wrenches about its center of mass on top of the wrench already
         in ``body_f``; body 0 stays untouched.
         """
         kd = 0.5
         com = np.array([0.05, -0.02, 0.01])
         body_com = wp.array([np.zeros(3), com], dtype=wp.vec3)
-        actuator = _quadrotor_actuator(body=1, body_com=body_com, kd=kd)
+        pitch = math.radians(20.0)
+        site_rot = np.array(
+            [[math.cos(pitch), 0.0, math.sin(pitch)], [0.0, 1.0, 0.0], [-math.sin(pitch), 0.0, math.cos(pitch)]]
+        )
+        site_quat = (0.0, math.sin(0.5 * pitch), 0.0, math.cos(0.5 * pitch))
+        actuator = _quadrotor_actuator(body=1, body_com=body_com, kd=kd, site_quat=site_quat)
 
         angle = math.radians(30.0)
         rot = np.array(
@@ -3854,14 +3868,17 @@ class TestTransmissionSite(unittest.TestCase):
         actuator.step(state, control, dt=0.01)
 
         site_velocity = twist[:3] + np.cross(twist[3:], (_ROTOR_POSITIONS - com) @ rot.T)
-        s_dot = site_velocity @ rot[:, 2] + _ROTOR_DRAG * _ROTOR_SPIN * (rot[:, 2] @ twist[3:])
-        expected = prior + _quadrotor_wrench(rot, com, thrust - kd * s_dot)
+        axis = (rot @ site_rot)[:, 2]
+        s_dot = site_velocity @ axis + _ROTOR_DRAG * _ROTOR_SPIN * (axis @ twist[3:])
+        expected = prior + _quadrotor_wrench(rot, com, thrust - kd * s_dot, site_rot)
         np.testing.assert_allclose(control.body_f.numpy(), [np.zeros(6), expected], rtol=1e-5, atol=1e-5)
 
-        sensed = _quadrotor_actuator(body=1, body_com=body_com, kd=kd, sensor=_DoubledBodyVelocitySensor())
+        sensed = _quadrotor_actuator(
+            body=1, body_com=body_com, kd=kd, site_quat=site_quat, sensor=_DoubledBodyVelocitySensor()
+        )
         control.body_f.assign([np.zeros(6), prior])
         sensed.step(state, control, dt=0.01)
-        expected = prior + _quadrotor_wrench(rot, com, thrust - kd * 2.0 * s_dot)
+        expected = prior + _quadrotor_wrench(rot, com, thrust - kd * 2.0 * s_dot, site_rot)
         np.testing.assert_allclose(control.body_f.numpy(), [np.zeros(6), expected], rtol=1e-5, atol=1e-5)
 
         with self.assertRaisesRegex(NotImplementedError, "TransmissionSite"):
